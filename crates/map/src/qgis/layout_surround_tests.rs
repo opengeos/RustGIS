@@ -690,6 +690,7 @@ fn a_fixed_division_length_is_kept() {
         (r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="2.5" unitType="km" numSegments="2""#, 2.5),
         (r#"style="Single Box" numUnitsPerSegment="500" unitType="meters""#, 500.0),
         (r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="1" unitType="nautical miles""#, 1852.0),
+        (r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="3" unitType=" Kilometers ""#, 3.0),
     ];
     for (attrs, value) in kept {
         let (got, values_said) = one(attrs);

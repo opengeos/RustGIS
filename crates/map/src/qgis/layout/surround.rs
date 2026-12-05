@@ -391,8 +391,9 @@ pub(super) fn scale_bar_item(
         if line { &["lineSymbol", "divisionLineSymbol", "subdivisionLineSymbol"] } else { &["lineSymbol", "fillSymbol1", "fillSymbol2"] };
     counts.bar_symbols += usize::from(drawn_with.iter().any(|t| symbol_not_plain(item, t)));
     counts.bar_colors += usize::from(drawn.a() == 0 || text_color != color || (!line && stroke != color) || ticks);
-    let unit_type = item.attribute("unitType").map(str::trim).unwrap_or("meters");
-    let (units, abbr) = match unit_type {
+    // QGIS writes these in lower case; a hand-edited file may not.
+    let unit_type = item.attribute("unitType").map_or_else(|| "meters".to_owned(), |u| u.trim().to_ascii_lowercase());
+    let (units, abbr) = match unit_type.as_str() {
         "meters" | "m" => (ScaleUnits::Meters, Some("m")),
         "km" | "kilometers" => (ScaleUnits::Kilometers, Some("km")),
         "feet" | "ft" => (ScaleUnits::Feet, Some("ft")),
@@ -427,7 +428,7 @@ pub(super) fn scale_bar_item(
     // fitted between its bar's least and most widths (1), in units RustGIS can't measure in metres
     // (degrees, map units) or out of the lengths a bar takes: RustGIS picks its own to fill the
     // bar's box, said.
-    let division_value = fixed_division(item, units, unit_type);
+    let division_value = fixed_division(item, units, &unit_type);
     counts.bar_values += usize::from(division_value.is_none());
     // Its labels over the middle of their division (1), its bar in the middle or right of its box,
     // its height, its lines' width and its spacing other than RustGIS's (3 mm, 0.3 mm): drawn as
@@ -504,7 +505,7 @@ fn fixed_division(item: Node, units: ScaleUnits, unit_type: &str) -> Option<f64>
     let value = num(item, "numUnitsPerSegment").filter(|v| v.is_finite() && *v > 0.0)?;
     let value = match units {
         ScaleUnits::Auto => {
-            let metres = match unit_type.to_ascii_lowercase().as_str() {
+            let metres = match unit_type {
                 "nautical miles" | "nm" | "nautical" => 1852.0,
                 "yd" | "yards" => 0.9144,
                 "cm" | "centimeters" => 0.01,
