@@ -275,6 +275,12 @@ loss_codes! {
         "Curves, circles, rotated boxes or edges that follow the Earth's curve were read, drawn or written as straight segments.",
         "Keep the source file where exact curves matter: RustGIS draws curves as straight segments."
     ),
+    ApproximatedMultipatch => (
+        "approximated.multipatch",
+        Approximated,
+        "A multipatch was drawn as the outline of its points instead of its faces, because its faces could not be merged or none of them was seen from above.",
+        "Keep the source file where the 3D faces matter: RustGIS draws such a multipatch as the outline of its points."
+    ),
     ApproximatedOverview => (
         "approximated.overview",
         Approximated,
@@ -286,6 +292,24 @@ loss_codes! {
         Approximated,
         "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
         "Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back."
+    ),
+    DroppedPdfAppearance => (
+        "dropped.pdf-appearance",
+        Dropped,
+        "The PDF renderer could not draw some content or a mask.",
+        "Check the affected page against the original PDF."
+    ),
+    DroppedPlacement => (
+        "dropped.placement",
+        Dropped,
+        "A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict), so the page opens without them.",
+        "Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport."
+    ),
+    ApproximatedPdfFont => (
+        "approximated.pdf-font",
+        Approximated,
+        "PDF text is drawn with a substitute font.",
+        "Embed the original fonts in the PDF before importing it, and where an embedded font can't be read, regenerate the PDF with a readable copy of it."
     ),
     ApproximatedStyle => (
         "approximated.style",
