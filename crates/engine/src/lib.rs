@@ -3940,6 +3940,7 @@ impl Session {
 
     /// Lands a worker's notice under the admitted command, preserving the notice's metadata.
     pub(crate) fn relay_notice(&mut self, notice: Notice) {
+        let mark = self.last_notice_mark();
         self.publish_notice(
             Self::redacted(&notice.text),
             notice.severity,
@@ -3948,6 +3949,8 @@ impl Session {
             notice.written,
             notice.loss,
         );
+        // The reliefs it says go with it: a command that withdraws it gives them back (#3837).
+        self.tag_last_notice(mark, notice.reliefs);
     }
 
     /// The one publication path for the notice queue and the diagnostic history.
@@ -3994,11 +3997,28 @@ impl Session {
         if self.depth > 0 {
             self.reliefs_said_now.extend(reliefs.iter().copied());
         }
-        let given = self.notices_given;
+        let mark = self.last_notice_mark();
         self.notify_text(text, false);
-        if self.notices_given != given
-            && let Some(notice) = self.notices.last_mut()
-        {
+        self.tag_last_notice(mark, reliefs);
+    }
+
+    /// Where the next notice goes, to find it after it is said: how many were given, and how many
+    /// are held ([`Self::holding_notices`]).
+    fn last_notice_mark(&self) -> (u64, Option<usize>) {
+        (self.notices_given, self.held_notices.as_ref().map(Vec::len))
+    }
+
+    /// Gives the notice said since `mark`, given or held, the reliefs whose landing it says
+    /// (`Notice::reliefs`); a notice not said (a repeated error) takes none.
+    fn tag_last_notice(&mut self, (given, held): (u64, Option<usize>), reliefs: Vec<(u64, u32)>) {
+        let notice = if self.notices_given != given {
+            self.notices.last_mut()
+        } else if self.held_notices.as_ref().map(Vec::len) != held {
+            self.held_notices.as_mut().and_then(|h| h.last_mut())
+        } else {
+            None
+        };
+        if let Some(notice) = notice {
             notice.reliefs = reliefs;
         }
     }

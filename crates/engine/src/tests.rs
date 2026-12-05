@@ -9329,8 +9329,8 @@ fn odd_dem_tiff_b64(corner: f32) -> String {
     base64::engine::general_purpose::STANDARD.encode(geotiff::write(&r, 0).unwrap())
 }
 
-/// The notices of Shaded Reliefs drawn from values outside a land elevation since they were last
-/// taken, taken.
+/// Takes the notices of Shaded Reliefs drawn from values outside a land elevation said since they
+/// were last taken.
 fn out_of_range_notices(s: &mut Session) -> Vec<String> {
     let said = s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("values outside")).collect();
     s.notices.clear();
@@ -9422,7 +9422,7 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
     }
     let downloaded = dir.join("downloaded.rgis");
     std::fs::write(&downloaded, project.to_string()).unwrap();
-    // The holes and out-of-range notices since last taken, taken.
+    // Takes the holes and out-of-range notices said since they were last taken.
     let said = |s: &mut Session| {
         let said = s
             .notices
@@ -9483,10 +9483,7 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
             format!("time.export {}", json!({"path": to.display().to_string(), "width": 64, "height": 48})),
             then.to_string(),
         ]
-        .join(
-            "
-",
-        );
+        .join("\n");
         assert!(t.run("script.run", &json!({"script": script})).is_err());
         let during = said(&mut t);
         t.notice_landed_rasters();
@@ -9512,10 +9509,7 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
         format!("time.export {}", json!({"path": dir.join("frames3.zip").display().to_string(), "width": 64, "height": 48})),
         failing.clone(),
     ]
-    .join(
-        "
-",
-    );
+    .join("\n");
     assert!(t.run("script.run", &json!({"script": script})).is_err());
     assert!(t.map().layers.iter().any(|l| l.name == "odd"), "the removed relief is back");
     // The relief the export saw land, its file written, was said then, and stays said.
@@ -9525,6 +9519,19 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
     assert_eq!(after, landed[1..], "the relief removed and given back says its values as it lands");
     assert_eq!([during, after].concat(), landed, "each said once");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A landing notice said while a file's notices are held (an export offered for download) keeps
+/// the reliefs it says, held and relayed, so a command that withdraws it gives them back (#3837).
+#[test]
+fn a_held_landing_notice_keeps_its_reliefs() {
+    let mut s = Session::new(Project::default());
+    let (_, held) = s.holding_notices(|s| s.notify_landed(String::from("landed").into(), vec![(7, 1)]));
+    assert_eq!(held.iter().map(|n| n.reliefs.clone()).collect::<Vec<_>>(), [vec![(7, 1)]], "held with its reliefs");
+    for notice in held {
+        s.relay_notice(notice);
+    }
+    assert_eq!(s.notices.last().map(|n| (n.text.as_str(), n.reliefs.clone())), Some(("landed", vec![(7, 1)])), "relayed with them");
 }
 
 /// A texture outside 0 to 1 in a project file (written by hand) is set to the nearest the command
