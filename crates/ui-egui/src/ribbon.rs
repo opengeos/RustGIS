@@ -4727,6 +4727,8 @@ pub(crate) fn raster_mask_form(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgi
 /// Masking, display filters, aggregation and extrusion for feature layers.
 fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map::Layer) {
     let gt = layer.geometry_type();
+    // A heat map's settings get a column of their own: a fourth row would run into the caption.
+    let heat = layer.aggregation.as_ref().and_then(|a| a.heat.clone()).filter(|_| gt == GeometryType::Point);
     group(ui, "Drawing Effects", |ui| {
         col(ui, |ui| {
             mask_menu(ui, app, layer);
@@ -4757,7 +4759,6 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
             });
             if gt == GeometryType::Point {
                 let cur = layer.aggregation.clone();
-                let heat = cur.as_ref().and_then(|a| a.heat.clone());
                 small_menu(
                     ui,
                     app,
@@ -4784,14 +4785,16 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
                         }
                     },
                 );
-                if let Some(heat) = heat {
-                    let (id, numeric) = (layer.id, numeric_fields(layer));
-                    small_form_menu(ui, app, "count", "Heat Map", "The heat map's radius, weight, maximum and colours.", move |ui, app| {
-                        heat_map_controls(app, ui, id, &heat, &numeric)
-                    });
-                }
             }
         });
+        if let Some(heat) = heat {
+            let (id, numeric) = (layer.id, numeric_fields(layer));
+            col(ui, |ui| {
+                small_form_menu(ui, app, "count", "Heat Map", "The heat map's radius, weight, maximum and colours.", move |ui, app| {
+                    heat_map_controls(app, ui, id, &heat, &numeric)
+                });
+            });
+        }
     });
     if gt == GeometryType::Polygon {
         let x = layer.extrusion.clone();
