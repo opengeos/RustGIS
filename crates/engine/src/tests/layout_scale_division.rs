@@ -235,3 +235,17 @@ fn a_frame_zoomed_past_a_fixed_bar_says_the_width_it_needs() {
     s.run("layout.update", &json!({"element": frame, "scale": 9000})).unwrap();
     assert!(!s.notices_since(after).iter().any(|n| n.text.contains("its divisions need a box")));
 }
+
+/// Two such bars on one frame, both past their boxes after a zoom: one notice, with their count.
+#[test]
+fn two_fixed_bars_past_their_boxes_are_said_once() {
+    let (mut s, _) = barred(80.0, json!({"divisions": 2, "divisionValue": 200}));
+    let frame = s.project.layouts[0].first_frame().unwrap();
+    let p = json!({"kind": "scaleBar", "frame": frame, "x": 20, "y": 170, "w": 80, "h": 12, "divisions": 2, "divisionValue": 200});
+    s.run("layout.addElement", &p).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "scale": 3000})).unwrap();
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).filter(|t| t.contains("need")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("2 scale bars' divisions need wider boxes"), "{said:?}");
+}

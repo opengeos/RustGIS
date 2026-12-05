@@ -159,16 +159,34 @@ pub(in crate::cmd::layout) fn say_fit_unread(s: &mut Session, li: usize, id: u32
     }
 }
 
-/// Says that the scale bar `id` of the layout `li`, of asked divisions (#3741), is longer than
-/// its box: it is drawn whole, past the box's right edge. Said wherever the bar or its frame's
-/// view changes, since either changes the length the divisions need.
-pub(in crate::cmd::layout) fn say_bar_needed_width(s: &mut Session, li: usize, id: u32) {
-    let needed = s.project.layouts.get(li).and_then(|l| {
-        let e = l.element(id)?;
-        rustgis_render::layout::scale_bar_needed_width_mm(l, &s.project.maps, e).map(|w| (w, e.w, e.name.clone()))
-    });
-    if let Some((needed, w, name)) = needed {
-        s.warn(format!("{name}: its divisions need a box {needed:.1} mm wide; drawn past its {w:.1} mm box's right edge"));
+/// What the scale bar `id` of the layout `li`, of asked divisions (#3741), needs past its box:
+/// its name, the width its divisions need and its box's width, in millimetres. It is drawn whole,
+/// past the box's right edge. Asked wherever the bar or its frame's view changes, since either
+/// changes the length the divisions need.
+fn bar_needed_width(s: &Session, li: usize, id: u32) -> Option<(String, f64, f64)> {
+    let l = s.project.layouts.get(li)?;
+    let e = l.element(id)?;
+    rustgis_render::layout::scale_bar_needed_width_mm(l, &s.project.maps, e).map(|w| (e.name.clone(), w, e.w))
+}
+
+/// Says, in one notice, which of the scale bars `ids` of the layout `li` are drawn past their
+/// boxes and the width each needs: one bar by itself, several with their count.
+pub(in crate::cmd::layout) fn say_bars_needed_width(s: &mut Session, li: usize, ids: &[u32]) {
+    let past: Vec<_> = ids.iter().filter_map(|&id| bar_needed_width(s, li, id)).collect();
+    match past.as_slice() {
+        [] => {}
+        [(name, needed, w)] => {
+            s.warn(format!("{name}: its divisions need a box {needed:.1} mm wide; drawn past its {w:.1} mm box's right edge"));
+        }
+        many => {
+            let each: Vec<String> =
+                many.iter().map(|(name, needed, w)| format!("{name} needs {needed:.1} mm (its box {w:.1} mm)")).collect();
+            s.warn(format!(
+                "{} scale bars' divisions need wider boxes; drawn past their boxes' right edges: {}",
+                many.len(),
+                each.join(", ")
+            ));
+        }
     }
 }
 
@@ -185,7 +203,7 @@ pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, 
         _ => return,
     };
     if bar {
-        say_bar_needed_width(s, li, id);
+        say_bars_needed_width(s, li, &[id]);
     }
     let Some(loss) = text_fit_loss(s, li, id) else { return };
     // A scale bar's labels (#2581): its box too small for them, or one off the page.
