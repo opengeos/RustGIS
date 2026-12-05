@@ -1482,13 +1482,15 @@ fn texture_holes_notice(s: &mut Session, id: u32, r: &Raster) {
         return;
     }
     let text = holes_said(&l.name, holes);
-    s.notify(text, false);
+    s.notify_text(text, false);
 }
 
-/// What a texture's holes notice says of `layer`'s `holes` cells with no value.
-fn holes_said(layer: &str, holes: usize) -> String {
-    format!(
-        "'{layer}' has {holes} cell(s) with no value: its texture takes them at the model's mean height, as level ground, so the texture beside them is of that ground, and they get none"
+/// What a texture's holes notice says of `layer`'s `holes` cells with no value: the phrase
+/// translates, the layer's name stays literal.
+fn holes_said(layer: &str, holes: usize) -> crate::notice_text::NoticeText {
+    crate::notice_text::NoticeText::format(
+        "'{layer}' has {holes} cell(s) with no value: its texture takes them at the model's mean height, as level ground, so the texture beside them is of that ground, and they get none",
+        [("layer", layer.to_string().into()), ("holes", holes.to_string().into())],
     )
 }
 
@@ -1516,9 +1518,6 @@ fn holes_said_of_many(holes: &[(String, usize)]) -> crate::notice_text::NoticeTe
     )
 }
 
-/// The cells with no value a layer's Shaded Relief texture takes as level ground, from its band's
-/// statistics (`BandStats::no_value`, no pass over the cells): none when it has no texture, its
-/// pixels aren't held, it is read in place, or its band has no values (its texture isn't drawn).
 /// Whether a layer's Shaded Relief has a texture and its pixels are still being read whole (a
 /// download, not a read in place), so its holes can't be counted yet.
 fn texture_landing(l: &rustgis_map::Layer) -> bool {
@@ -1526,6 +1525,9 @@ fn texture_landing(l: &rustgis_map::Layer) -> bool {
     matches!(rl.style.renderer, RasterRenderer::ShadedRelief { texture, .. } if texture > 0.0)
 }
 
+/// The cells with no value a layer's Shaded Relief texture takes as level ground, from its band's
+/// statistics (`BandStats::no_value`, no pass over the cells): none when it has no texture, its
+/// pixels aren't held, it is read in place, or its band has no values (its texture isn't drawn).
 fn texture_holes(l: &rustgis_map::Layer) -> usize {
     let Some(rl) = l.raster.as_ref().filter(|rl| !rl.reads_in_place()) else { return 0 };
     let RasterRenderer::ShadedRelief { band, texture, .. } = rl.style.renderer else { return 0 };
@@ -1692,7 +1694,7 @@ pub(crate) fn say_landed_texture_holes(s: &mut Session) {
 fn say_holes(s: &mut Session, holes: &[(String, usize)]) {
     match holes {
         [] => {}
-        [(layer, n)] => s.notify(holes_said(layer, *n), false),
+        [(layer, n)] => s.notify_text(holes_said(layer, *n), false),
         _ => s.notify_text(holes_said_of_many(holes), false),
     }
 }
