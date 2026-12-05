@@ -1787,12 +1787,17 @@ curve, so every curve saves.
 ```
 
 **Open…** (`"path": "*.acv"`, or the file's contents as base64 `"data"` in the browser) reads a
-Photoshop curves file: its composite, red, green and blue curves replace the layer's. A file of
-more curves (CMYK or Lab) says how many that change tones it left out (`dropped.curve`).
+Photoshop curves file: its composite, red, green and blue curves replace the layer's. The file
+doesn't record the image's colour mode, so its first four curves are read as composite, red, green
+and blue whatever they were made for: a CMYK file's cyan, magenta and yellow curves are applied to
+red, green and blue. A file of more curves (CMYK or Lab) says how many that change tones it left
+out (`dropped.curve`). Save curves from an RGB image to bring them here.
 **Save…** (`raster.saveCurve`, `"path": "*.acv"`) writes the layer's curves as one, a channel
 without a curve as the straight line, so the curve moves between RustGIS and an image editor.
 Photoshop joins the points with its own spline, so between points the two can differ by a few
 tones. A project that holds a curve needs a RustGIS that draws one: an older one refuses it.
+A legend's class swatches (Classify, Unique Values, a colour table) show the colours the map draws,
+after brightness, contrast, gamma and the curve; a continuous ramp's bar shows the ramp itself.
 
 **See-through cells** of an image with an alpha band (RGBA, or grey and alpha) are left out of
 its colour bands' statistics. These are the cells the map draws fully see-through: an alpha of no

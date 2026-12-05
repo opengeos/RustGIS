@@ -8625,8 +8625,11 @@ fn raster_curve(
                     ctx.data_mut(|m| m.remove::<Vec<[u8; 2]>>(neutral_key));
                 }
                 // A straight line where the layer has none already changes nothing: no Undo step.
-                if !straight || held {
-                    let _ = app.run("raster.curve", json!({"layer": l.id, "channel": channel.code(), "points": points}));
+                // Refused (the layer gone meanwhile, say): said, not passed over.
+                if (!straight || held)
+                    && let Err(e) = app.run("raster.curve", json!({"layer": l.id, "channel": channel.code(), "points": points}))
+                {
+                    app.session.notify(e, true);
                 }
             };
             // A point is grabbed where the button went down, not where the drag was first seen (a
@@ -8687,8 +8690,9 @@ fn raster_curve(
                     .clicked()
                 {
                     ui.data_mut(|m| m.remove::<Vec<[u8; 2]>>(neutral_key));
-                    if held {
-                        let _ = app.run("raster.curve", json!({"layer": l.id, "channel": channel.code(), "reset": true}));
+                    // Refused (the layer gone meanwhile, say): said, not passed over.
+                    if held && let Err(e) = app.run("raster.curve", json!({"layer": l.id, "channel": channel.code(), "reset": true})) {
+                        app.session.notify(e, true);
                     }
                 }
                 let neutral_keys: Vec<egui::Id> =
@@ -8700,8 +8704,9 @@ fn raster_curve(
                     .clicked()
                 {
                     ui.data_mut(|m| neutral_keys.iter().for_each(|k| m.remove::<Vec<[u8; 2]>>(*k)));
-                    if set {
-                        let _ = app.run("raster.curve", json!({"layer": l.id, "reset": true}));
+                    // Refused (the layer gone meanwhile, say): said, not passed over.
+                    if set && let Err(e) = app.run("raster.curve", json!({"layer": l.id, "reset": true})) {
+                        app.session.notify(e, true);
                     }
                 }
                 if ui
