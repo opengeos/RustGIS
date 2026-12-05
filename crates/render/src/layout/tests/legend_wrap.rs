@@ -1,0 +1,250 @@
+//! A legend's names and labels broken into lines at a width (#3854).
+
+use super::*;
+use rustgis_map::layout::{LegendLevel, LegendStyles};
+
+const LONG: &str = "Protected areas for sustainable use and conservation";
+/// The width the tests wrap to, in mm.
+const WRAP: f64 = 30.0;
+
+/// A polygon layer named `name`, drawn in one red symbol without an outline.
+fn one(name: &str) -> Map {
+    let fill =
+        rustgis_map::Symbol { fill: Rgba::rgb(255, 0, 0), stroke_width: 0.0, ..rustgis_map::Symbol::default_for(GeometryType::Polygon, 0) };
+    shape_legend_map(GeometryType::Polygon, |l| {
+        l.name = name.into();
+        l.renderer = rustgis_map::Renderer::Single(fill);
+    })
+}
+
+/// A polygon layer named `name` in one class a value of `values`.
+fn classes(name: &str, values: &[&str]) -> Map {
+    let symbol = rustgis_map::Symbol::default_for(GeometryType::Polygon, 0);
+    shape_legend_map(GeometryType::Polygon, |l| {
+        l.name = name.into();
+        l.renderer = rustgis_map::Renderer::Unique {
+            field: "g".into(),
+            classes: values.iter().map(|v| (v.to_string(), symbol)).collect(),
+            other: symbol,
+            ramp: rustgis_map::Ramp::Ember,
+            class_labels: Default::default(),
+            other_label: None,
+            class_strokes: Default::default(),
+            other_strokes: Vec::new(),
+            class_fills: Default::default(),
+            other_fills: Vec::new(),
+            expression: None,
+            keep_order: false,
+        };
+    })
+}
+
+fn wrapping(mm: f64) -> LegendOptions<'static> {
+    LegendOptions { wrap: Some(mm), hide_other: true, ..opts(true) }
+}
+
+fn plain() -> LegendOptions<'static> {
+    LegendOptions { hide_other: true, ..opts(true) }
+}
+
+/// Of each row of `map`'s legend as `o` measures it: its lines and its height.
+fn rows_of(map: &Map, o: LegendOptions) -> Vec<(Vec<String>, f32)> {
+    let rows = legend_rows(map, None, &o);
+    let sides = symbol_sides(&rows, o.scale);
+    let sizes = RowSizes::of(&rows, &sides, o.size, o.look());
+    let m = Measured::new(&rows, &sides, &sizes);
+    m.lines.iter().cloned().zip(m.heights.iter().copied()).collect()
+}
+
+fn width_of(map: &Map, o: LegendOptions) -> f32 {
+    let rows = legend_rows(map, None, &o);
+    let sides = symbol_sides(&rows, o.scale);
+    let sizes = RowSizes::of(&rows, &sides, o.size, o.look());
+    widest(Measured::new(&rows, &sides, &sizes))
+}
+
+fn pitch(pt: f32) -> f32 {
+    (line_pitch_mm(f64::from(pt)) * PT_PER_MM) as f32
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+/// The legend of `map` under `o`, in a box `h` units high, a unit a pixel, on white.
+fn drawn(map: &Map, o: LegendOptions, h: f32) -> Pixmap {
+    let mut pm = Pixmap::new(600, 600).unwrap();
+    pm.fill(tiny_skia::Color::WHITE);
+    crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, 600.0, h).unwrap(), map, ("", 1), None, o, 1.0));
+    pm
+}
+
+/// The rows of pixels with ink right of `left`.
+fn inked_rows(pm: &Pixmap, left: u32) -> Vec<u32> {
+    (0..pm.height()).filter(|&y| (left..pm.width()).any(|x| pm.pixel(x, y).is_some_and(|p| p.red() < 128))).collect()
+}
+
+/// Right of a one-symbol row's patch.
+const TEXT_FROM: u32 = 21;
+
+#[test]
+fn a_long_name_is_broken_within_the_width_and_its_row_grows_by_its_lines() {
+    let map = one(LONG);
+    let before = rows_of(&map, plain());
+    let after = rows_of(&map, wrapping(WRAP));
+    let (lines, height) = &after[0];
+    assert!(lines.len() >= 2, "{lines:?}");
+    assert_eq!(lines.join(" "), LONG);
+    for line in lines {
+        let w = text::measure(line, LEGEND_NAME_PT, false);
+        assert!(f64::from(w) <= WRAP * PT_PER_MM + 0.5, "{line}: {w}");
+    }
+    assert!(close(*height, before[0].1 + (lines.len() - 1) as f32 * pitch(LEGEND_NAME_PT)), "{height}");
+    assert!(width_of(&map, wrapping(WRAP)) < width_of(&map, plain()) - 50.0);
+}
+
+#[test]
+fn a_name_that_fits_keeps_its_row() {
+    let map = one("Parks");
+    let (before, after) = (rows_of(&map, plain()), rows_of(&map, wrapping(WRAP)));
+    assert!(close(before[0].1, after[0].1));
+    assert!(close(width_of(&map, plain()), width_of(&map, wrapping(WRAP))));
+    assert!(drawn(&map, plain(), 600.0).data() == drawn(&map, wrapping(WRAP), 600.0).data());
+}
+
+#[test]
+fn a_head_and_its_class_labels_are_broken_at_their_own_sizes() {
+    let map = classes(LONG, &[LONG, "z"]);
+    let before = rows_of(&map, plain());
+    let after = rows_of(&map, wrapping(WRAP));
+    assert_eq!(after.len(), 3);
+    for (i, pt) in [(0, LEGEND_NAME_PT), (1, LEGEND_LABEL_PT)] {
+        let (lines, height) = &after[i];
+        assert!(lines.len() >= 2, "row {i}: {lines:?}");
+        assert!(close(*height, before[i].1 + (lines.len() - 1) as f32 * pitch(pt)), "row {i}: {height}");
+    }
+    assert!(close(after[2].1, before[2].1));
+}
+
+#[test]
+fn a_word_wider_than_the_width_is_broken_inside_and_a_written_line_break_is_kept() {
+    let word = "a".repeat(80);
+    let (lines, _) = &rows_of(&one(&word), wrapping(WRAP))[0];
+    assert!(lines.len() >= 2 && lines.concat() == word, "{lines:?}");
+    let (lines, _) = &rows_of(&one("North\nSouth"), wrapping(WRAP))[0];
+    assert_eq!(lines, &["North", "South"]);
+}
+
+#[test]
+fn a_larger_or_bolder_level_breaks_at_its_own_measure() {
+    let map = one(LONG);
+    let large = LegendStyles { layer: LegendLevel { size: Some(2.0), ..Default::default() }, ..Default::default() };
+    let usual = rows_of(&map, wrapping(WRAP))[0].0.len();
+    let larger = rows_of(&map, LegendOptions { styles: large, ..wrapping(WRAP) })[0].0.len();
+    assert!(larger > usual, "{larger} > {usual}");
+}
+
+#[test]
+fn every_line_is_drawn_and_the_next_row_starts_under_the_last() {
+    let mut map = one(LONG);
+    let below = one("Zzzz");
+    map.layers.extend(below.layers);
+    let rows = rows_of(&map, wrapping(WRAP));
+    assert!(rows[0].0.len() >= 2, "{rows:?}");
+    let first = rows[0].1;
+    let pm = drawn(&map, wrapping(WRAP), 600.0);
+    // Each line of the first row, centred a pitch apart from the middle of its usual row.
+    for (i, _) in rows[0].0.iter().enumerate() {
+        let middle = (LEGEND_ROW / 2.0 + pitch(LEGEND_NAME_PT) * i as f32) as u32;
+        assert!(inked_rows(&pm, TEXT_FROM).iter().any(|y| y.abs_diff(middle) <= 2), "line {i}");
+    }
+    let second = (first + LEGEND_ROW / 2.0) as u32;
+    assert!(inked_rows(&pm, TEXT_FROM).iter().any(|y| y.abs_diff(second) <= 2), "the next row");
+}
+
+#[test]
+fn a_patch_stays_beside_the_first_line() {
+    assert!(rows_of(&one(LONG), wrapping(WRAP))[0].0.len() >= 2);
+    let pm = drawn(&one(LONG), wrapping(WRAP), 600.0);
+    let red: Vec<u32> =
+        (0..pm.height()).filter(|&y| (0..16).any(|x| pm.pixel(x, y).is_some_and(|p| p.red() > 200 && p.green() < 60))).collect();
+    assert!(!red.is_empty() && red.iter().all(|&y| (y as f32) < LEGEND_ROW), "{red:?}");
+}
+
+#[test]
+fn a_row_the_box_has_no_height_for_is_left_out_whole() {
+    let map = one(LONG);
+    let height = rows_of(&map, wrapping(WRAP))[0].1;
+    assert!(inked_rows(&drawn(&map, wrapping(WRAP), height), 0).len() > 10);
+    assert_eq!(inked_rows(&drawn(&map, wrapping(WRAP), height - 2.0), 0), Vec::<u32>::new());
+}
+
+#[test]
+fn a_wrapped_row_stays_in_one_column() {
+    let values = [LONG.to_string(), format!("{LONG} b"), format!("{LONG} c")];
+    let map = classes("g", &values.each_ref().map(String::as_str));
+    let rows = legend_rows(&map, None, &wrapping(WRAP));
+    let sides = symbol_sides(&rows, 1e6);
+    let sizes = RowSizes::of(&rows, &sides, 1.0, wrapping(WRAP).look());
+    let m = Measured::new(&rows, &sides, &sizes);
+    let (starts, tallest) = balanced(m, 2);
+    assert_eq!(starts.len(), 2);
+    let columns: f32 = column_widths(m, &starts).iter().sum();
+    assert!(columns < 2.0 * width_of(&map, plain()));
+    assert!(tallest >= m.heights[0] + m.heights[1], "whole rows: {tallest}");
+}
+
+#[test]
+fn in_one_row_the_tallest_sets_the_height_and_first_lines_align() {
+    let mut map = one(LONG);
+    map.layers.extend(one("Parks").layers);
+    let o = || LegendOptions { one_row: true, ..wrapping(WRAP) };
+    let rows = rows_of(&map, o());
+    let entries: Vec<&(Vec<String>, f32)> = rows.iter().filter(|(lines, _)| lines.concat() != "").collect();
+    assert_eq!(entries.len(), 2);
+    assert!(close(entries[0].1, entries[1].1), "{entries:?}");
+    // Both patches are at the same height, beside their first lines.
+    let pm = drawn(&map, o(), 600.0);
+    let red = |p: tiny_skia::PremultipliedColorU8| p.red() > 200 && p.green() < 60 && p.blue() < 60;
+    let tops: Vec<u32> = (0..pm.width()).filter_map(|x| (0..pm.height()).find(|&y| pm.pixel(x, y).is_some_and(red))).collect();
+    // Within the pixel an edge can differ by; a line apart is 15.
+    assert!(!tops.is_empty() && tops.iter().all(|&y| y.abs_diff(tops[0]) <= 1), "{tops:?}");
+    assert!(tops[0] < LEGEND_ROW as u32);
+}
+
+#[test]
+fn in_one_row_a_wrapped_name_over_classes_moves_every_entry_down_alike() {
+    let mut map = classes(LONG, &["a", "b"]);
+    map.layers.extend(one("Parks").layers);
+    let rows = rows_of(&map, LegendOptions { one_row: true, ..wrapping(WRAP) });
+    let named = rows.iter().find(|(lines, _)| lines.len() > 1).expect("a wrapped name").1;
+    let short = rows.iter().filter(|(lines, height)| lines.len() <= 1 && close(*height, named)).count();
+    assert!(short >= 2, "the other columns' name lines are as tall: {rows:?}");
+}
+
+#[test]
+fn a_fit_breaks_anew_at_each_size_it_tries() {
+    let map = one(LONG);
+    let rows = legend_rows(&map, None, &wrapping(WRAP));
+    let look = wrapping(WRAP).look();
+    let (lines, full) = rows_of(&map, wrapping(WRAP))[0].clone();
+    assert!(lines.len() >= 2, "{lines:?}");
+    let fitted = fit_legend_patched(&rows, look, (1, LegendFit::AdjustSize), (600.0, full - 1.0), (1e6, 9.0));
+    assert!(fitted.fits() && fitted.text_size < 9.0, "{fitted:?}");
+    let small = LegendOptions { size: fitted.size, text_size: fitted.text_size, ..wrapping(WRAP) };
+    assert!(rows_of(&map, small)[0].1 <= full - 1.0);
+}
+
+#[test]
+fn a_halo_is_drawn_behind_every_line() {
+    let map = one(LONG);
+    let halo = rustgis_map::layout::TextHalo { on: true, width: 4.0, color: Some(Rgba::rgb(255, 0, 255)), ..Default::default() };
+    let count = rows_of(&map, wrapping(WRAP))[0].0.len();
+    assert!(count >= 2);
+    let pm = drawn(&map, LegendOptions { halo, ..wrapping(WRAP) }, 600.0);
+    let magenta = |p: tiny_skia::PremultipliedColorU8| p.red() > 200 && p.green() < 60 && p.blue() > 200;
+    for i in 0..count {
+        let middle = (LEGEND_ROW / 2.0 + pitch(LEGEND_NAME_PT) * i as f32) as u32;
+        assert!((TEXT_FROM..pm.width()).any(|x| (middle - 7..middle + 7).any(|y| pm.pixel(x, y).is_some_and(magenta))), "line {i}");
+    }
+}

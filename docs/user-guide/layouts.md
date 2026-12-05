@@ -610,6 +610,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     outline (each such mark of a stack of markers) gets a thin one in the legend's ink. The markers
     keep the size the map draws them at, and the block is never split between columns. Class rows
     stay as rows.
+  - **Wrapped names and labels** (`"wrapWidth"`: 5 to 2000 mm; 0, the default, for none): a layer
+    name or class label wider than this is broken into lines, at spaces and inside a longer word.
+    Its row grows by them, its patch beside the first one, and the legend's columns, its fit and its
+    cut-off notice measure the lines; a row the box has no height for is left out whole. The lines
+    are the same in every export. A block of nested sizes and the subtitle stay as they are.
   - **Area patch shape** (`"patchShape"`: `"rectangle"`, `"rounded"` or `"circle"`; a rectangle
     unless set; **Area patch** in the Format pane): the shape of the patch of a polygon row, a
     classified raster's class or a layer without geometry. `"rounded"` rounds its corners by a
