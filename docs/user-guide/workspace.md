@@ -362,7 +362,7 @@ Each layer keeps its look:
   expression, a point whose weight is empty counting 1 as in QGIS (a weight that doesn't read on
   the layer, or measures geometry, is left out, each point counting 1, noted); its fixed maximum,
   or none for the densest place in the view; and its colour ramp, a gradient with its stops or a
-  preset ramp's colours (blended, where QGIS steps between them). RustGIS fades the lowest
+  preset ramp's colours (each density taking the nearest, as in QGIS). RustGIS fades the lowest
   densities to transparent where QGIS paints its ramp's first colour over the whole view, and the
   legend shows the layer's point symbol, not a colour bar: both noted. A layer that isn't of
   points takes no heat map, noted.

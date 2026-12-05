@@ -307,8 +307,8 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
 }
 
 /// A heat map's QGIS colour ramp (`<colorramp>`) as a RustGIS ramp, and its first colour: a
-/// gradient with its stops, or a preset ramp's colours spaced evenly (blended, where QGIS steps
-/// between them). Another kind isn't read.
+/// gradient with its stops, or a preset ramp's colours, each density taking the nearest as in
+/// QGIS. Another kind isn't read.
 fn heat_ramp(c: Node, note: &mut impl FnMut(NoteKind, String)) -> Option<(Ramp, crate::Rgba)> {
     use crate::color::{CustomRamp, MAX_RAMP_STOPS, RampKind};
     let p = super::props(c);
@@ -334,22 +334,21 @@ fn heat_ramp(c: Node, note: &mut impl FnMut(NoteKind, String)) -> Option<(Ramp, 
                 .chain(std::iter::once((Some(1.0), last)))
                 .collect()
         }
-        "preset" => {
-            // QGIS gives each density the nearest of its colours; RustGIS blends between them.
-            note(NoteKind::Approximated, "its heat map's preset colours, drawn blended rather than in steps".into());
-            (0..MAX_RAMP_STOPS)
-                .map_while(|i| get(&format!("preset_color_{i}")).map(|v| super::color(v)))
-                .flatten()
-                .map(|c| (None, c))
-                .collect()
-        }
+        // QGIS gives each density the nearest of a preset ramp's colours, as a qualitative ramp
+        // picks its nearest swatch.
+        "preset" => (0..MAX_RAMP_STOPS)
+            .map_while(|i| get(&format!("preset_color_{i}")).map(|v| super::color(v)))
+            .flatten()
+            .map(|c| (None, c))
+            .collect(),
         other => {
             note(NoteKind::Approximated, format!("its heat map's {other} colour ramp, drawn with Inferno"));
             return None;
         }
     };
     let first = stops.first()?.1;
-    let ramp = CustomRamp::new("QGIS heat map", RampKind::Sequential, stops).ok()?;
+    let kind = if kind == "preset" { RampKind::Qualitative } else { RampKind::Sequential };
+    let ramp = CustomRamp::new("QGIS heat map", kind, stops).ok()?;
     Some((Ramp::Custom(Box::new(ramp)), first))
 }
 

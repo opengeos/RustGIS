@@ -4279,7 +4279,8 @@ fn a_heat_map_renderer_is_a_heat_map() {
         }
     }
 
-    // 20 points, an expression weight, a preset ramp of three colours (blended, noted).
+    // 20 points, an expression weight, a preset ramp of three colours, each density taking the
+    // nearest, as QGIS steps between them.
     let (s, report) = read("renderer-heatmapRenderer-points-expression-preset.qml");
     let h = s.heat.clone().unwrap();
     assert!((h.radius - 20.0 * 96.0 / 72.0).abs() < 1e-9, "{h:?}");
@@ -4288,7 +4289,11 @@ fn a_heat_map_renderer_is_a_heat_map() {
         (ramp_at(&h, 0.0), ramp_at(&h, 0.5), ramp_at(&h, 1.0)),
         (Rgba::new(0, 0, 255, 0), Rgba::rgb(0, 200, 0), Rgba::rgb(255, 255, 0))
     );
-    assert!(texts(&report).iter().any(|t| t.contains("preset colours, drawn blended")), "{:?}", report.notes);
+    assert_eq!(
+        (ramp_at(&h, 0.2), ramp_at(&h, 0.3), ramp_at(&h, 0.8)),
+        (Rgba::new(0, 0, 255, 0), Rgba::rgb(0, 200, 0), Rgba::rgb(255, 255, 0))
+    );
+    assert!(!texts(&report).iter().any(|t| t.contains("preset")), "{:?}", report.notes);
     // A layer without the field counts each point 1, noted.
     let mut l = crate::Layer::new(1, rustgis_data::Dataset::new("p", rustgis_data::GeometryType::Point, Vec::new()));
     s.apply(&mut l);
