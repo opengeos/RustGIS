@@ -9501,6 +9501,29 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
     // The export's file not written: what it said goes with the script, and is said at the next look.
     let unwritable = dir.join("no such folder").join("frames.zip");
     assert_eq!(export_then_fail(&unwritable, "# nothing after"), (Vec::new(), landed.map(String::from).to_vec()));
+
+    // A script that removes a relief still downloading, then looks at what landed (a time export)
+    // and fails: the relief comes back, still waiting, and is said as it lands.
+    let mut t = open(&downloaded);
+    said(&mut t);
+    let script = [
+        format!("layer.remove {}", json!({"layer": "odd"})),
+        format!("time.set {}", json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})),
+        format!("time.export {}", json!({"path": dir.join("frames3.zip").display().to_string(), "width": 64, "height": 48})),
+        failing.clone(),
+    ]
+    .join(
+        "
+",
+    );
+    assert!(t.run("script.run", &json!({"script": script})).is_err());
+    assert!(t.map().layers.iter().any(|l| l.name == "odd"), "the removed relief is back");
+    // The relief the export saw land, its file written, was said then, and stays said.
+    let during = said(&mut t);
+    land(&mut t);
+    let after = said(&mut t);
+    assert_eq!(after, landed[1..], "the relief removed and given back says its values as it lands");
+    assert_eq!([during, after].concat(), landed, "each said once");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
