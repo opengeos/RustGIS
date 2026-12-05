@@ -7298,6 +7298,8 @@ fn render_frame(
                         // (A polygon's too: its label point, after its pole.)
                         let mut line_alternatives = Vec::new();
                         let mut line_places = None;
+                        // A polygon's places are the fixed set of one that may stack and tries others.
+                        let mut fixed_places = false;
                         // Turned square to a line: no other places round its point.
                         let mut squared = false;
                         if let Some((mx, my)) = moved {
@@ -7656,6 +7658,7 @@ fn render_frame(
                             // any view: its first place, its label point, those further inside, then
                             // those round its box.
                             let fixed = may_stack && tries;
+                            fixed_places = fixed;
                             // Locked on two lines, the place it holds is that one on one line.
                             let locked_at =
                                 lock.as_ref().and_then(|k| k.get(&key)).map(|won| match won.place.checked_sub(STACKING_PLACES) {
@@ -7904,22 +7907,24 @@ fn render_frame(
                                     let mut slots = others();
                                     let mut won_place = usize::from(won.place);
                                     // A place past those on one line is one of them again, in the
-                                    // same order, on two.
-                                    if stacks && won_place > slots.len() {
+                                    // same order, on two. A polygon's that no longer stacks (turned
+                                    // by an expression since) keeps that place, on one line.
+                                    if (stacks || fixed_places) && won_place > slots.len() {
                                         won_place -= slots.len() + 1;
-                                        lock_stacked = true;
+                                        lock_stacked = stacks;
                                     }
                                     if let Some(i) = won_place.checked_sub(1) {
                                         if i < slots.len() {
                                             let at = slots.swap_remove(i);
                                             stack = at.way;
                                             (lx, ly, angle, glyphs) = (at.x, at.y, at.angle, at.glyphs);
-                                        } else if !is_point && curves.is_none() {
+                                        } else if !is_point && !matches!(g, Geometry::Polygon(_)) && curves.is_none() {
                                             // Do not slide a locked line to its middle when its saved
                                             // place cannot be represented. Without a valid saved place
                                             // there is also no truthful View Unplaced preview; never
                                             // invent one at the middle. Point alternatives have a fixed
-                                            // shape.
+                                            // shape, and a polygon's label that now follows a course,
+                                            // with no places to try, is labelled on it.
                                             continue;
                                         } else {
                                             lock_stacked = false;

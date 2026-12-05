@@ -209,3 +209,106 @@ fn a_polygons_curved_label_and_a_lines_label_are_not_stacked() {
     let r = render(&mut m, &v).unwrap();
     assert!(r.labels.iter().all(|l| l.text != TWO), "{:?}", r.labels);
 }
+
+/// [`view`] at `res` metres a pixel.
+fn zoomed(res: f64) -> View {
+    let v = view();
+    View { camera: Camera { res, ..v.camera }, ..v }
+}
+
+/// A long thin polygon, its name curved along its centre line where that has room for it.
+fn ribbon() -> (Map, u32) {
+    let (mut m, id) = area(NAME, WIDE_AREA);
+    let ring = [(-0.3, -0.02), (0.3, -0.02), (0.3, 0.02), (-0.3, 0.02), (-0.3, -0.02)].map(|(x, y)| Coord::new(x, y)).to_vec();
+    m.layer_mut(id).unwrap().dataset.features.set_geometry(0, Some(Geometry::Polygon(vec![vec![ring]])));
+    class(&mut m, id).placement = LabelPlacement::Curved;
+    (m, id)
+}
+
+#[test]
+fn a_curved_label_that_finds_no_course_stacks_and_stays_labelled_when_it_finds_one() {
+    let far = zoomed(1500.0);
+    let (mut m, _) = ribbon();
+    assert!(placed(&mut m, &far, NAME).unwrap().glyphs.is_empty(), "no room along it from here");
+    block_the_end(&mut m, &far, NAME);
+    m.label_display.locked = true;
+    assert_eq!(placed(&mut m, &far, NAME).unwrap().text, TWO);
+    m.layers.retain(|l| l.name != "hospitals");
+    let near = placed(&mut m, &view(), NAME).expect("on its course, not dropped");
+    assert!(!near.glyphs.is_empty() && near.text == NAME, "{near:?}");
+}
+
+/// A lock taken on two lines holds its place when the label stops stacking: on one line there.
+#[test]
+fn a_locked_stacked_polygon_label_turned_by_an_expression_afterwards_stays_where_it_was() {
+    let v = view();
+    for others in [false, true] {
+        let (mut m, id) = area(NAME, WIDE_AREA);
+        class(&mut m, id).other_positions = others;
+        block_until_not_on_one_line(&mut m, &v).unwrap();
+        m.label_display.locked = true;
+        let two = placed(&mut m, &v, NAME).unwrap();
+        m.layers.retain(|l| l.name != "hospitals");
+        class(&mut m, id).by.angle = Some("30".into());
+        let one = placed(&mut m, &v, NAME).expect("not dropped");
+        assert_eq!(one.text, NAME, "others {others}");
+        assert!((one.center_x() - two.center_x()).abs() < 1.0 && (one.y - two.y).abs() < 1.0, "{one:?} {two:?}");
+    }
+}
+
+/// A lock's number on two lines names the same place at another zoom, further inside and round.
+#[test]
+fn a_locked_stacked_place_further_inside_or_round_is_the_same_at_another_zoom() {
+    let v = view();
+    for (half, from) in [(WIDE_AREA, 28), (SMALL_AREA, 44)] {
+        let (mut m, id) = area(NAME, half);
+        class(&mut m, id).other_positions = true;
+        // A number on two lines past the first two places: further inside (28 to 43), round (44 to 51).
+        m.label_display.locked = true;
+        let mut tried = None;
+        for _ in 0..40 {
+            m.label_lock = None;
+            let l = placed(&mut m, &v, NAME).expect("a place left");
+            let won = m.label_lock.as_ref().unwrap()[0].1.place;
+            if won >= from {
+                tried = Some(l);
+                break;
+            }
+            let end = (l.center_x() + text::label_width(&l) / 2.0 - 3.0, l.y);
+            obstacle(&mut m, at(&v, end), 4.0);
+        }
+        let first = tried.expect("reached it");
+        assert_eq!(first.text, TWO);
+        m.layers.retain(|l| l.name != "hospitals");
+        let spot = at(&v, (first.center_x(), first.y));
+        let near = zoomed(90.0);
+        let again = placed(&mut m, &near, NAME).expect("still there");
+        assert_eq!(again.text, TWO, "from {from}");
+        let (x, y) = near.to_screen(lonlat_to_merc(spot));
+        assert!((again.center_x() - x as f32).abs() < 6.0 && (again.y - y as f32).abs() < 6.0, "from {from}: {again:?} {x} {y}");
+    }
+}
+
+/// A long strip with room round its middle line for one line of text but not two: further along it
+/// a label is tried on one line only.
+#[test]
+fn further_inside_a_label_stacks_only_where_both_lines_stay_inside() {
+    let v = view();
+    let (mut m, id) = area(NAME, WIDE_AREA);
+    let ring = [(-0.3, -0.011), (0.3, -0.011), (0.3, 0.011), (-0.3, 0.011), (-0.3, -0.011)].map(|(x, y)| Coord::new(x, y)).to_vec();
+    m.layer_mut(id).unwrap().dataset.features.set_geometry(0, Some(Geometry::Polygon(vec![vec![ring]])));
+    class(&mut m, id).other_positions = true;
+    let (mut further, mut stacked) = (0, Vec::new());
+    for _ in 0..40 {
+        let Some(l) = placed(&mut m, &v, NAME) else { break };
+        if l.text == TWO {
+            stacked.push((l.center_x(), l.y));
+        } else if (l.center_x() - 400.0).abs() > 40.0 {
+            further += 1;
+        }
+        let end = (l.center_x() + text::label_width(&l) / 2.0 - 3.0, l.y);
+        obstacle(&mut m, at(&v, end), 4.0);
+    }
+    assert!(further > 0, "tried further along on one line");
+    assert!(stacked.iter().all(|&(x, _)| (x - 400.0).abs() <= 40.0), "{stacked:?}");
+}

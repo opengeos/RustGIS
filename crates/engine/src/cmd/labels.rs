@@ -277,7 +277,8 @@ pub fn commands() -> Vec<C> {
                 Some(Value::Bool(on)) => Some(*on),
                 Some(_) => return Err("otherPositions must be true or false".into()),
             };
-            // A point's label that fits nowhere on one line tries its places on two (#3779).
+            // A point's or a polygon's label that fits nowhere on one line tries its places on two
+            // (#3779, #3849).
             let stack = match p.get("stack") {
                 None => None,
                 Some(Value::Null) => Some(false),
