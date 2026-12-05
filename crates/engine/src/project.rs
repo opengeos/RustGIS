@@ -125,6 +125,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-text-halo",
     "layout-legend-halo",
     "layout-element-rotation",
+    "layout-grid-halo",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -144,6 +145,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
+    "layout-legend-patch-shape",
     "layout-legend-font",
     "layout-legend-level-style",
     "layout-legend-level-size",
@@ -182,6 +184,7 @@ pub const CAPABILITIES: &[&str] = &[
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
     LINE_WIDTH_BY_CAPABILITY,
+    "raster-relief-preset",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -1923,9 +1926,7 @@ impl Project {
                 let fields = l.dataset.fields.len();
                 let extra = l.dataset.features.rows().filter(|f| f.values().len() > fields).count();
                 done.values_cut.add(extra, &l.name);
-                for f in &mut l.dataset.features {
-                    f.attrs.resize(fields, rustgis_data::Value::Null);
-                }
+                l.dataset.features.fit_values(fields);
                 l.touch_geometry();
             }
             read_in_place(m);
