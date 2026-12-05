@@ -1003,7 +1003,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   those. The element keeps its unturned box (X, Y, Width, Height), so moving and aligning work as
   before; its selection and handles follow the turned box. Every export draws it turned (PNG, PDF,
   GeoPDF, SVG). A north arrow's Rotation is added to its frame's bearing, so leave it at 0 for the
-  arrow to point north, and a turned profile no longer runs along its frame. Scripts set
+  arrow to point north. A profile turns about the middle of its own box: turned, it no longer lies
+  along its side of the frame, and it can cover the map or run off the page. Scripts set
   `"rotation": 90` on `layout.addElement` and `layout.update`; an angle outside -180 to 180 is kept
   as the same turn within it (450 is 90). Map frames turn with **Bearing**, lines and arrows with
   **Angle**, and the grids, extent indicators and section lines drawn on a frame take no rotation.
