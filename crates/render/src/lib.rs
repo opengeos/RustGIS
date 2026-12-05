@@ -2806,6 +2806,9 @@ struct Candidate {
     stack: Option<LabelPlacement>,
     /// Replaying a lock that took a place on two lines: its own place is that one.
     lock_stacked: bool,
+    /// Its own place is one only two lines fit, as a tilted view leaves a label with no place for
+    /// one in sight: tried on two, with the others.
+    two_only: bool,
     curves: Option<label_places::Curves>,
     line: Option<LinePlaces>,
     /// Offered row hint (a streamed chunk's row), verified against the feature id before use;
@@ -2979,6 +2982,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             alternatives: Vec::new(),
             stack: None,
             lock_stacked: false,
+            two_only: false,
             curves: None,
             line: None,
             row: usize::MAX,
@@ -8021,6 +8025,7 @@ fn render_frame(
                                 alternatives,
                                 stack,
                                 lock_stacked,
+                                two_only: false,
                                 curves: curves.take(),
                                 line: line_places.take(),
                                 row,
@@ -9588,8 +9593,8 @@ fn line_near_anchor(ctx: &Ctx<'_>, parts: &[Vec<Coord>], anchor: (f32, f32), ove
 }
 
 /// A label in a tilted view, at its place there (`at`: a place's in the view, if in sight). Its
-/// own place, or else the first of its alternatives in sight, is where it goes (on two lines, when
-/// only places for two are); the rest in sight are left to try. Left out with none in sight, or its
+/// own place, or else the first of its alternatives in sight, is where it goes (when only places
+/// for two lines are, it tries those, on two); the rest in sight are left to try. Left out with none in sight, or its
 /// icon out of sight.
 fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)> + Clone + Send + Sync + 'static)) -> Option<Candidate> {
     let feature = c.label.collide.callout_anchor.and_then(|[ax, ay]| at(c.label.x + ax, c.label.y + ay));
@@ -9611,12 +9616,12 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
                 }
             }
         }
-        // With none in sight for one line, the first only two lines fit, set on two.
+        // With none in sight for one line, the first only two lines fit.
         let mut first: LabelPlace = match first {
             Some(first) => first,
             None => {
                 let i = alternatives.iter().position(|p| p.two_only)?;
-                c.lock_stacked = true;
+                c.two_only = true;
                 alternatives.remove(i)
             }
         };
@@ -9949,7 +9954,18 @@ fn place_labels_with_previews(
         // Siblings are contiguous: hold just one temporary preview until the group finishes.
         let mut pending = None;
         for Candidate {
-            label: mut l, key, weight, alternatives, stack, lock_stacked, curves, line, remove_duplicates, marks_point, ..
+            label: mut l,
+            key,
+            weight,
+            alternatives,
+            stack,
+            lock_stacked,
+            two_only,
+            curves,
+            line,
+            remove_duplicates,
+            marks_point,
+            ..
         } in std::iter::once(head).chain(fallbacks)
         {
             let c = l.collide;
@@ -9984,7 +10000,7 @@ fn place_labels_with_previews(
                 std::iter::once((l.x, l.y, l.angle, Some(way))).chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way))).collect()
             });
             let mut stacked = None;
-            let original = LabelPlace::take(&mut l);
+            let original = LabelPlace { two_only, ..LabelPlace::take(&mut l) };
             // A failed curve at the middle still appears there once in View Unplaced.
             if curves.is_some() {
                 let (text, icon) = label_boxes(&l);
@@ -12005,6 +12021,7 @@ mod tests {
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
             stack: None,
             lock_stacked: false,
+            two_only: false,
             curves: None,
             line: None,
             row: 0,
@@ -12053,6 +12070,7 @@ mod tests {
             key: (1, 0, 0, 0),
             stack: None,
             lock_stacked: false,
+            two_only: false,
             curves: None,
             line: None,
             row: 0,
@@ -12097,6 +12115,7 @@ mod tests {
             key: (1, 0, 0, 0),
             stack: None,
             lock_stacked: false,
+            two_only: false,
             curves: None,
             line: None,
             row: 0,
@@ -12128,6 +12147,7 @@ mod tests {
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
             stack: None,
             lock_stacked: false,
+            two_only: false,
             curves: None,
             line: None,
             row: 0,
@@ -12188,6 +12208,7 @@ mod tests {
                         alternatives,
                         stack: None,
                         lock_stacked: false,
+                        two_only: false,
                         curves: None,
                         line: None,
                         row: usize::MAX,
