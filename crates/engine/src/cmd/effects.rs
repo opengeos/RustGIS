@@ -74,9 +74,10 @@ pub(crate) fn weighs_nothing_after_refresh(text: &str, e: &rustgis_data::query::
 }
 
 /// What is said of a weight [`Weighing::Unchecked`] names.
-pub(crate) fn unchecked_weight_note(layer: &str, named: &str, read: usize) -> String {
-    format!(
-        "{layer}: heat map weight {named} gives no number for the first {read} points (the rest of the layer isn't read for this), so the map may draw nothing; weigh by a numeric field or an expression of one"
+pub(crate) fn unchecked_weight_note(layer: &str, named: &str, read: usize) -> crate::notice_text::NoticeText {
+    crate::notice_text::NoticeText::format(
+        "{layer}: heat map weight {weight} gives no number for the first {count} points (the rest of the layer isn't read for this), so the map may draw nothing; weigh by a numeric field or an expression of one",
+        [("layer", layer.to_string().into()), ("weight", named.to_string().into()), ("count", read.to_string().into())],
     )
 }
 
@@ -94,7 +95,8 @@ fn judge_weight(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Da
     if let Expr::Field(i) = *e {
         let Some(f) = ds.fields.get(i).filter(|f| empty_weighs_nothing || !f.ty.is_numeric()) else { return Weighing::Weighs };
         let mut values = ds.features.rows().take(WEIGHT_ROWS_READ).map(|r| r.value(i)).filter(|v| !v.is_null()).peekable();
-        if values.peek().is_none() && !empty_weighs_nothing {
+        // An empty field is taken as new, when the whole layer was read.
+        if values.peek().is_none() && !empty_weighs_nothing && rows <= WEIGHT_ROWS_READ {
             return Weighing::Weighs;
         }
         return if values.any(|v| v.as_f64().is_some()) { Weighing::Weighs } else { nothing(quoted(&f.name), WEIGHT_ROWS_READ) };
@@ -120,7 +122,8 @@ fn judge_weight(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Da
             || read.is_empty()
             || ds.features.rows().take(WEIGHT_EXPRESSION_ROWS).any(|r| read.iter().any(|&i| !r.value(i).is_null()))
     };
-    if any || filled() { nothing(quoted(text), WEIGHT_EXPRESSION_ROWS) } else { Weighing::Weighs }
+    // Past the rows worked out, fields empty throughout them aren't taken as new: said, unchecked.
+    if any || rows > WEIGHT_EXPRESSION_ROWS || filled() { nothing(quoted(text), WEIGHT_EXPRESSION_ROWS) } else { Weighing::Weighs }
 }
 
 /// The heat map `layer.aggregation` sets on layer `id`: `heat` (the layer's current one, else
@@ -278,7 +281,7 @@ pub fn commands() -> Vec<C> {
             let r = with(s, p, |l| l.aggregation = agg)?;
             if let Some((named, read)) = unchecked {
                 let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
-                s.notify(unchecked_weight_note(&layer, &named, read), false);
+                s.notify_text(unchecked_weight_note(&layer, &named, read), false);
             }
             super::diagram::hidden_notice(s, id);
             super::layer::size_hidden_notice(s, id);

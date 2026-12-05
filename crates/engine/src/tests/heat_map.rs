@@ -299,4 +299,10 @@ fn an_unchecked_weight_is_said() {
         said.iter().any(|t| t.contains("Many: heat map weight 'upper(label)' gives no number for the first 100000 points")),
         "{said:?}"
     );
+    // A field empty throughout the rows read isn't taken as new on a layer that has more.
+    s.run("edit.addField", &json!({"layer": id, "name": "fresh", "type": "double"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.aggregation", &json!({"layer": id, "shape": "heatmap", "weight": "fresh * 2"})).unwrap();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("weight 'fresh * 2' gives no number for the first 100000 points")), "{said:?}");
 }

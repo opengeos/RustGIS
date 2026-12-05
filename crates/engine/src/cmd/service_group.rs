@@ -535,7 +535,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
         );
     }
     for (layer, named, read) in &heat_unchecked {
-        s.notify(crate::cmd::effects::unchecked_weight_note(layer, named, *read), false);
+        s.notify_text(crate::cmd::effects::unchecked_weight_note(layer, named, *read), false);
     }
     if !size_cleared.is_empty() {
         s.notify(

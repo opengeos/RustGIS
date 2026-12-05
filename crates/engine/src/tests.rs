@@ -33172,6 +33172,8 @@ fn repair_source_checks_the_heat_map_weight() {
     session.run("layer.aggregation", &json!({"layer":id, "shape":"heatmap", "weight":"visits * 2"})).unwrap();
     let error = session.run("layer.repairSource", &json!({"layer":id,"path":dir.join("text.fgb")})).unwrap_err();
     assert!(error.contains("field visits must remain numeric"), "{error}");
+    let error = session.run("layer.repairSource", &json!({"layer":id,"path":dir.join("without.fgb")})).unwrap_err();
+    assert!(error.contains("has no field visits, which Visits's heat map weight reads"), "{error}");
     std::fs::remove_dir_all(dir).ok();
 }
 
