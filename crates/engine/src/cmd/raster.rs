@@ -1469,19 +1469,22 @@ fn relief_texture(s: &Session, id: u32) -> f64 {
 /// beside them is of that level ground, and they get none themselves. Counted from the band's
 /// statistics (its cells less those with a value), not by a pass over the cells. A raster read in
 /// place, whose statistics may be its overview's, is left out: its texture isn't drawn, and the map
-/// says so. So is a colour band an alpha band makes see-through in places: its statistics leave
-/// out the see-through cells, which the texture takes as it finds them, so they can't count holes.
+/// says so. A band an alpha band makes see-through in places has statistics that leave out the
+/// see-through cells as well as the holes, while the texture takes the see-through cells as they
+/// are: its holes are counted by the texture's own rule instead, in one pass over that band.
 fn texture_holes_notice(s: &mut Session, id: u32, r: &Raster) {
     let Some(l) = s.map().layer(id) else { return };
     let Some(rl) = l.raster.as_ref().filter(|rl| !rl.reads_in_place()) else { return };
     let RasterRenderer::ShadedRelief { band, .. } = rl.style.renderer else { return };
-    if r.color.alpha(r.band_count()).is_some_and(|(_, colours)| colours.contains(&band)) {
-        return;
-    }
-    let Some(stats) = r.bands.get(band).map(|b| &b.stats) else { return };
+    let Some(b) = r.bands.get(band) else { return };
     let cells = (r.width as usize).saturating_mul(r.height as usize);
-    let holes = cells.saturating_sub(stats.count);
-    if holes == 0 || stats.count == 0 {
+    let holes = if r.color.alpha(r.band_count()).is_some_and(|(_, colours)| colours.contains(&band)) {
+        b.data.iter().filter(|v| !(r.is_valid(**v) && v.is_finite())).count()
+    } else {
+        cells.saturating_sub(b.stats.count)
+    };
+    // None, or all (the texture of a band with no values isn't drawn, and the map says so).
+    if holes == 0 || holes >= cells {
         return;
     }
     let text = format!(
