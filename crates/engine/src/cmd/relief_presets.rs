@@ -35,7 +35,7 @@ const LIGHT_DEFAULTS: &[(&str, fn() -> Value)] = &[
 ];
 
 /// The presets that come built in: id, label, and the settings they give (the rest at
-/// [`LIGHT_DEFAULTS`]). Values as first chosen; images on real DEMs may tune them.
+/// [`LIGHT_DEFAULTS`]). Values as first chosen; tests on real DEMs may tune them.
 pub const BUILT_IN: &[(&str, &str, &str)] = &[
     ("classic", "Classic", r##"{}"##),
     (
@@ -213,9 +213,13 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
         let value = settings.get(*key).filter(|v| !v.is_null()).cloned().unwrap_or_else(default);
         // A light `raster.symbology` reads as a number that isn't one would leave the layer's own
         // value, so the same preset would light layers differently: refused by name.
-        let number = |v: &Value| v.is_number() || v.as_str().is_some_and(|t| t.trim().parse::<f64>().is_ok());
+        // "NaN" and "inf" parse, but `raster.symbology` drops what isn't finite: refused too.
+        let number = |v: &Value| v.is_number() || v.as_str().is_some_and(|t| t.trim().parse::<f64>().is_ok_and(f64::is_finite));
         if NUMBERS.contains(key) && !value.is_null() && !number(&value) {
             return Err(format!("relief preset \"{label}\": \"{key}\" must be a number, or null for its default"));
+        }
+        if *key == "balanced" && !value.is_null() && !value.is_boolean() {
+            return Err(format!("relief preset \"{label}\": \"balanced\" must be true or false, or null for its default"));
         }
         // An object's keys left out or null go to their defaults too, not to the layer's.
         let value = match (value, object_defaults(key)) {
@@ -363,10 +367,19 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
                 "\"{held}\" is the name of a saved relief preset this version can't use (a newer RustGIS may have saved it): it is kept as it is, so pick another name"
             ));
         }
+        // A preset replaced keeps the name it was saved under, case and all: which of two names
+        // differing only in case is read at the next start goes by that spelling, so the light
+        // saved now is the one read back.
+        let mut name = name;
         match saved.keys().find(|k| same(k, &name)).cloned() {
             Some(old) => {
                 saved.remove(&old);
-                let said = format!("the relief preset saved as \"{old}\" is replaced");
+                let said = if old == name {
+                    format!("the relief preset saved as \"{old}\" is replaced")
+                } else {
+                    format!("the relief preset saved as \"{old}\" is replaced, and keeps that name")
+                };
+                name = old;
                 // Said where it happens too: the Save button keeps no answer.
                 s.notify(said.clone(), false);
                 warnings.push(said);

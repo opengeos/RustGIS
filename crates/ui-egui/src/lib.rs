@@ -4448,10 +4448,9 @@ impl RustGisApp {
                 o.insert("settings".into(), Value::Object(settings));
             }
             // The pane names the layer by its id, which another map's layer can have: the step
-            // names it as a replay finds it, unless another layer of the map shares that name
-            // (case aside), when a name would replay on the first of them and the id is kept.
-            // A name another layer shares would replay on the first of them; an id may name another
-            // layer on another map: the id is kept, and that is said, once a recording for each name.
+            // names it by its name, unless another layer of the map shares that name (case aside).
+            // Then a name would replay on the first of them, so the id is kept and that is said,
+            // once a recording for each name (on another map the id may be another layer's).
             let map = self.session.map();
             let named = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).and_then(|id| map.layer(id));
             let shared = named.filter(|l| map.layers.iter().filter(|o| o.name.to_lowercase() == l.name.to_lowercase()).count() > 1);
@@ -9851,6 +9850,13 @@ mod record_tests {
         let steps = app.ws.recording.as_deref().unwrap_or_default();
         assert_eq!(steps.first().map(|s| s.params["layer"].clone()), Some(json!(second)));
         assert!(app.session.notices.iter().any(|n| n.text.contains("by its number")), "the id kept is said");
+        // Replayed on another map, the id names whatever layer holds it there: none on a new map,
+        // so the step is refused by name rather than applied elsewhere or passed over silently.
+        let recorded = steps.first().map(|s| s.params.clone()).unwrap_or_default();
+        app.session.run("map.new", &json!({"name": "Other"})).unwrap();
+        assert!(app.session.map().layer(second).is_none());
+        let e = app.session.run("raster.reliefPreset", &recorded).unwrap_err();
+        assert!(e.contains(&second.to_string()) || e.to_lowercase().contains("layer"), "{e}");
     }
 
     /// A background run's `gp.finish` is recorded as the `gp.run` it finished.

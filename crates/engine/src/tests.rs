@@ -8910,6 +8910,19 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     assert_eq!(s.relief_presets_unread.get("mine"), Some(&json!({"glow": 2})));
     assert!(s.relief_presets.get("Mine").is_some_and(|v| v.get("altitude") != Some(&json!(1))), "replaced with the layer's light");
     assert!(s.notices[mark..].iter().any(|n| n.text.contains("is replaced")), "{:?}", &s.notices[mark..]);
+    // Two names differing in case: the one kept sorts first. Saving under another spelling keeps
+    // the kept one's, so the light saved now is the one a restart reads, not the old variant.
+    let mut t = with_raster();
+    t.run("raster.symbology", &json!({"type": "shadedRelief", "altitude": 33})).unwrap();
+    let (kept, passed) = crate::cmd::relief_presets::read_saved(r#"{"MINE": {"altitude": 1}, "Mine": {"altitude": 2}}"#).unwrap();
+    assert!(kept.contains_key("MINE") && passed.contains_key("Mine"));
+    (t.relief_presets, t.relief_presets_unread) = (kept, passed);
+    let mark = t.notices.len();
+    t.run("raster.saveReliefPreset", &json!({"save": "mine"})).unwrap();
+    assert!(t.notices[mark..].iter().any(|n| n.text.contains("keeps that name")), "{:?}", &t.notices[mark..]);
+    let (again, unread) = crate::cmd::relief_presets::read_saved(&crate::cmd::relief_presets::to_saved(&t)).unwrap();
+    assert_eq!(again.get("MINE").and_then(|v| v.get("altitude")), Some(&json!(33.0)), "the light saved now is read back");
+    assert_eq!(unread.get("Mine"), Some(&json!({"altitude": 2})), "the old variant stays as it was");
 }
 
 /// A light that isn't a number in a preset is refused by name, not left to the layer's value; a
@@ -8921,8 +8934,14 @@ fn relief_presets_refuse_lights_that_arent_numbers_and_reach_scripts() {
     let mut s = with_raster();
     s.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.7})).unwrap();
     for key in ["shadow", "sky", "fill", "azimuth"] {
-        let e = s.run("raster.reliefPreset", &json!({"preset": "x", "settings": { key: "dark" }})).unwrap_err();
-        assert!(e.contains(&format!("\"{key}\"")) && e.contains("must be a number"), "{key}: {e}");
+        for junk in ["dark", "NaN", "inf", "-inf"] {
+            let e = s.run("raster.reliefPreset", &json!({"preset": "x", "settings": { key: junk }})).unwrap_err();
+            assert!(e.contains(&format!("\"{key}\"")) && e.contains("must be a number"), "{key} {junk}: {e}");
+        }
+    }
+    for junk in [json!(2), json!([true]), json!({"on": true}), json!("yes")] {
+        let e = s.run("raster.reliefPreset", &json!({"preset": "x", "settings": {"balanced": junk}})).unwrap_err();
+        assert!(e.contains("\"balanced\"") && e.contains("true or false"), "{junk}: {e}");
     }
     s.run("raster.reliefPreset", &json!({"preset": "x", "settings": {"shadow": "0.4"}})).unwrap();
     s.relief_presets.insert("Mine".into(), json!({"altitude": 12}));
