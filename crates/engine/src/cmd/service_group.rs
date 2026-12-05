@@ -418,15 +418,15 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             }
             // A heat map's weight that no longer reads, or reads a field the service now gives as text
             // with no numbers, would weigh nothing: each point counts 1 again, as deleting its field
-            // does (#882 piece 8b). An answer the service cut short is judged only by whether the
-            // weight still reads: the points it left out might weigh.
+            // does (#882 piece 8b). An answer the service cut short keeps the weight: the points it
+            // left out might hold its field and weigh, and the next whole answer judges it.
             if let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut())
                 && let Some(w) = h.weight.as_deref()
             {
                 use crate::cmd::effects::Weighing;
                 let weighing = match rustgis_data::query::parse_fields(w, &layer.dataset) {
+                    _ if partial => Weighing::Weighs,
                     Err(_) => Weighing::Nothing(String::new()),
-                    Ok(_) if partial => Weighing::Weighs,
                     Ok(e) => crate::cmd::effects::weighs_nothing_after_refresh(w, &e, &layer.dataset),
                 };
                 match weighing {

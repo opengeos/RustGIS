@@ -414,7 +414,8 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
     // and kept as saved until the heat map is next changed. A weight that doesn't read weighs
     // nothing (#882 piece 8b).
     let (mut radius_held, mut max_dropped, mut unweighed, mut unchecked) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for l in &all {
+    // Only point layers draw a heat map; another layer's (its source changed) draws nothing from it.
+    for l in all.iter().filter(|l| l.geometry_type() == rustgis_data::GeometryType::Point) {
         let Some(h) = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()) else { continue };
         if h.drawn_radius().to_bits() != h.radius.to_bits() {
             radius_held.push(&l.name);

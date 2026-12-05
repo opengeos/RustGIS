@@ -47290,6 +47290,17 @@ fn ogc_refresh_clears_a_heat_map_weight_whose_field_goes() {
     s.run("service.refresh", &json!({"group":group})).unwrap();
     assert_eq!(weight(&s), None);
     assert_eq!(said(&s), 4);
+    // An answer the service cut short keeps the weight, even when the points it gave lack its
+    // field: those it left out might hold it.
+    server.set(ITEMS, &features(json!({"name":"Place", "value":12})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    s.run("layer.aggregation", &json!({"layer":layer, "shape":"heatmap", "weight":"value"})).unwrap();
+    let mut cut: Value = serde_json::from_str(&features(json!({"name":"Place"}))).unwrap();
+    cut["exceededTransferLimit"] = json!(true);
+    server.set(ITEMS, &cut.to_string());
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s).as_deref(), Some("value"));
+    assert_eq!(said(&s), 4);
 }
 
 #[test]

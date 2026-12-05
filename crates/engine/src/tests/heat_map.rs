@@ -35,6 +35,9 @@ fn a_point_layer_draws_as_a_heat_map() {
     assert_eq!((heat(&s, "Cities").unwrap().radius, heat(&s, "Cities").unwrap().metres), (1000.0, true));
     s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "radius": 50000})).unwrap();
     assert_eq!(heat(&s, "Cities").unwrap().radius, 50000.0, "metres go past 200");
+    // The unit the heat map already has, given again, keeps its radius.
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "radiusUnit": "meters"})).unwrap();
+    assert_eq!(heat(&s, "Cities").unwrap().radius, 50000.0);
     s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "radiusUnit": "points"})).unwrap();
     assert_eq!((heat(&s, "Cities").unwrap().radius, heat(&s, "Cities").unwrap().metres), (20.0, false));
     // Refused, changing nothing.
@@ -232,6 +235,21 @@ fn a_hand_edited_heat_map_is_said_on_open() {
     s.run("layer.aggregation", &json!({"layer": layer, "shape": "heatmap", "ramp": "Viridis", "weight": null})).unwrap();
     let h = s.map().layers[0].aggregation.as_ref().and_then(|a| a.heat.clone()).unwrap();
     assert_eq!((h.radius, h.max), (rustgis_map::effects::HEAT_RADIUS_POINTS.0, None));
+}
+
+/// A heat map kept on a layer that isn't of points (its source changed) draws nothing, so its
+/// settings out of range are not said (#882 piece 8b).
+#[test]
+fn a_heat_map_on_no_points_is_not_said() {
+    let mut text: serde_json::Value = serde_json::from_str(include_str!("../../../../schema/fixtures/heat_map.rgis")).unwrap();
+    let layer = &mut text["maps"][0]["layers"][0];
+    layer["dataset"]["geometry_type"] = json!("Polygon");
+    layer["dataset"]["features"] = json!([]);
+    layer["aggregation"]["heat"]["radius"] = json!(0.0);
+    layer["aggregation"]["heat"]["weight"] = json!("nope * 2");
+    let mut p = Project::from_json(&text.to_string()).unwrap();
+    let said: Vec<String> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+    assert!(!said.iter().any(|t| t.contains("heat map")), "{said:?}");
 }
 
 /// A radius out of range alone leaves a valid fixed maximum unsaid (#882 piece 8b).
