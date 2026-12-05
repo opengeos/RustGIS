@@ -379,3 +379,29 @@ fn attaching_puts_the_script_tab_back_where_it_was() {
     assert_eq!(h.state().ui.right_open, tabs);
     assert_eq!(h.state().ui.right, Some(RightPane::Script));
 }
+
+/// Whether window `of` was asked for the user's attention, which Wayland gives a window that
+/// can't be brought forward.
+fn asked_attention(of: ViewportId) -> bool {
+    let attention = ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational);
+    WINDOW.with_borrow(|w| w.asked.iter().any(|(to, c)| *to == of && *c == attention))
+}
+
+#[test]
+fn a_window_that_cant_come_forward_asks_for_attention_and_says_what_it_waits_for() {
+    let mut h = harness("", true);
+    h.state_mut().ui.keymap.assign(crate::keymap::Chord::parse("Mod+Shift+Y").unwrap(), "ui.commandSearch", Value::Null);
+    detach(&mut h);
+    WINDOW.with_borrow_mut(|w| w.asked.clear());
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Y);
+    assert!(asked_attention(ViewportId::ROOT));
+    assert!(shown().iter().any(|t| t == "Command Search is open in the main window."), "{:?}", shown());
+    h.state_mut().ui.command_search = None;
+    WINDOW.with_borrow_mut(|w| w.asked.clear());
+    steps(&mut h);
+    assert!(!asked_attention(ViewportId::ROOT));
+    assert!(!shown().iter().any(|t| t.ends_with("in the main window.")));
+    // Called for from the main window, the script's asks too.
+    run(&mut h, "ui.pane.script", Value::Null);
+    assert!(asked_attention(viewport()));
+}

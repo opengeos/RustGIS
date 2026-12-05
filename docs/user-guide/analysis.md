@@ -2003,8 +2003,8 @@ script and results, and `ui.script.window` does either (`{"detached": true}` or 
 of the two without it). While it is out, opening the Script pane says where the editor is and brings
 its window forward. In the desktop window the shortcuts with Ctrl (⌘) work as in the app, keys
 without it stay in the window, **Details…** and the right-click menu open there, and a dialog or the
-command search comes up in the main window, which comes forward (on Wayland, where a window can't
-raise another, click it); the editor waits while one asks.
+command search comes up in the main window, which comes forward; the editor waits while one asks,
+and says so. On Wayland a window can't raise itself: the system draws attention to it instead.
 The help of a command's parameters shows by the cursor, short, with **More**. The window isn't
 remembered the next time the app starts.
 

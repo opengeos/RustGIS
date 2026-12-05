@@ -116,6 +116,13 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
         crate::chrome::window_shortcuts(app, &ctx);
         egui::CentralPanel::default().show(ui, |ui| {
             if waits {
+                // What greys the editor out, where the main window can't come forward to show it.
+                let what = if app.ui.command_search.is_some() {
+                    tl!("Command Search is open in the main window.")
+                } else {
+                    tl!("A question waits for its answer in the main window.")
+                };
+                ui.add(egui::Label::new(egui::RichText::new(what).strong()).wrap());
                 ui.disable();
             }
             crate::analysispane::script_editor(app, ui, &t);
@@ -123,11 +130,18 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
         crate::analysispane::script_details(app, &ctx);
         crate::fieldmenu::show(app, &ctx);
         if asked_of_the_main_window(app) != asked {
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+            come_forward(&ctx, ViewportId::ROOT);
         } else if forward {
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            come_forward(&ctx, viewport());
         }
     });
+}
+
+/// Brings window `to` forward; where a window can't raise itself (Wayland), the system is asked to
+/// draw the user's attention to it.
+fn come_forward(ctx: &egui::Context, to: ViewportId) {
+    ctx.send_viewport_cmd_to(to, ViewportCommand::Focus);
+    ctx.send_viewport_cmd_to(to, ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
 }
 
 /// The window where the app can't open one of the system's (the browser): its keys, dialogs and
