@@ -534,8 +534,22 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             false,
         );
     }
-    for (layer, named, read) in &heat_unchecked {
-        s.notify_text(crate::cmd::effects::unchecked_weight_note(layer, named, *read), false);
+    // One notice of the kind: a lone layer's names its weight and the points read, several are
+    // counted and named.
+    match heat_unchecked.as_slice() {
+        [] => {}
+        [(layer, named, read)] => s.notify_text(crate::cmd::effects::unchecked_weight_note(layer, named, *read), false),
+        several => {
+            let names: Vec<&str> = several.iter().map(|(layer, _, _)| layer.as_str()).collect();
+            s.notify(
+                format!(
+                    "heat maps whose weight gives no number for the points read to check it may draw nothing; a layer this large isn't read whole for this ({}: {})",
+                    names.len(),
+                    names.join(", ")
+                ),
+                false,
+            );
+        }
     }
     if !size_cleared.is_empty() {
         s.notify(
