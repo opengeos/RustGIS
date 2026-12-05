@@ -708,7 +708,9 @@ impl Style {
         }
         if let Some(w) = h.weight.take() {
             // A field's name on its own QGIS looks up before reading an expression.
-            let read = match layer.dataset.field_index(w.trim()) {
+            let read = match layer.dataset.field_index(w.trim()).and_then(|i| layer.dataset.fields.get(i)) {
+                // RustGIS's expressions can't name a field with a double quote in its name.
+                Some(f) if f.name.contains('"') => Err("its name holds a double quote".to_string()),
                 Some(_) => Ok(()),
                 None => rustgis_data::query::parse_fields(&w, &layer.dataset).map(|_| ()),
             };
