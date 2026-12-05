@@ -1299,11 +1299,15 @@ pub(crate) fn add_named_bytes_read(
 }
 
 fn symbology(s: &mut Session, p: &Value) -> CmdResult {
-    let (id, r) = get(s, p)?;
-    let kind = symbology_kind(p);
-    // The light colours (#3772) light only a Shaded Relief: given to another renderer, they are
-    // passed over, and that is said.
-    // `null` clears a colour, which asks nothing of another renderer: not said.
+    let done = symbology_applied(s, p)?;
+    say_unused_light_colours(s, p);
+    Ok(done)
+}
+
+/// The light colours (#3772) given to a renderer other than a Shaded Relief, which passes them
+/// over: said once the command has done what it was asked, so a refused one says only its error.
+/// `null` clears a colour, which asks nothing of another renderer: not said.
+fn say_unused_light_colours(s: &mut Session, p: &Value) {
     let unused: Vec<&str> = ["sunColor", "shadowColor"].into_iter().filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).collect();
     if !unused.is_empty() && !symbology_is_relief(p) {
         use crate::notice_text::NoticeText;
@@ -1313,6 +1317,11 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         };
         s.notify_text(key, false);
     }
+}
+
+fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
+    let (id, r) = get(s, p)?;
+    let kind = symbology_kind(p);
     // A custom ramp deleted from the project is still found on the raster that uses it.
     let ramp = ps(p, "ramp")
         .map(|n| {

@@ -8803,6 +8803,10 @@ fn shaded_relief_keeps_its_coloured_light() {
     let mark = s.notices.len();
     s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
     assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only a Shaded Relief's light")));
+    // A refused command says only its error, not that a colour was ignored.
+    let mark = s.notices.len();
+    assert!(s.run("raster.symbology", &json!({"type": "bogus", "sunColor": "#FFEDCC"})).is_err());
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only a Shaded Relief's light")));
     // null clears a colour: nothing is ignored, nothing said.
     let mark = s.notices.len();
     s.run("raster.symbology", &json!({"type": "stretch", "sunColor": null})).unwrap();
