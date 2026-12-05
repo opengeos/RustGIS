@@ -90,7 +90,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?, "brightness"?: -100..100, "contrast"?: -100..100, "gamma"?: 0.1..10}"#),
         C::new("raster.curve", "Curve", "Style › Enhancement", curve).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .when(need_raster)
-            .params(r#"{"layer"?, "points"?: [[input, output], …] | null (a tone curve over the layer's drawn colours, after its symbology and brightness, contrast and gamma: 2 to 32 points from 0 to 255, each input once, joined by a monotone cubic that never overshoots, flat before the first point and past the last; null or a straight line leaves the channel as it is), "channel"?: "all"|"red"|"green"|"blue" (the curve points or reset set; default all, the composite, applied after each channel's own), "path"?: "*.acv" (a Photoshop curves file: its composite, red, green and blue curves replace the layer's; Photoshop joins points with its own spline, which can differ a little between them), "data"?: "the .acv file's contents, base64 (the browser gives a picked file this way)", "reset"?: bool (every channel back to a straight line, or only the channel given)}"#),
+            .params(r#"{"layer"?, "points"?: [[input, output], …] | null (a tone curve over the layer's drawn colours, after its symbology and brightness, contrast and gamma: 2 to 19 points (the most a Photoshop curves file holds) from 0 to 255, each input once, joined by a monotone cubic that never overshoots, flat before the first point and past the last; null or a straight line leaves the channel as it is), "channel"?: "all"|"red"|"green"|"blue" (the curve points or reset set; default all, the composite, applied after each channel's own), "path"?: "*.acv" (a Photoshop curves file: its composite, red, green and blue curves replace the layer's; Photoshop joins points with its own spline, which can differ a little between them), "data"?: "the .acv file's contents, base64 (the browser gives a picked file this way)", "reset"?: bool (every channel back to a straight line, or only the channel given)}"#),
         C::new("raster.saveCurve", "Save Curve", "Style › Enhancement", |s, p| super::items::save_item(s, "raster.saveCurve", "toneCurve", p))
             .roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
@@ -115,7 +115,22 @@ fn curve(s: &mut Session, p: &Value) -> CmdResult {
         None => None,
         Some(c) => Some(c.as_str().and_then(Channel::from_code).ok_or_else(|| format!("unknown channel {c}: all, red, green or blue"))?),
     };
-    let file = match (ps(p, "data"), ps(p, "path")) {
+    // One of points, a curves file and reset, checked before any file is read.
+    let points = p.get("points");
+    let reset = b(p, "reset") == Some(true);
+    let (data, path) = (ps(p, "data"), ps(p, "path"));
+    if data.is_some() && path.is_some() {
+        return Err("give the curves file as path or as data, not both".into());
+    }
+    match [data.is_some() || path.is_some(), points.is_some(), reset].into_iter().filter(|given| *given).count() {
+        0 => return Err("points, a curves file (path or data) or reset is required".into()),
+        1 => {}
+        _ => return Err("give one of points, a curves file (path or data) or reset".into()),
+    }
+    if (data.is_some() || path.is_some()) && channel.is_some() {
+        return Err("a curves file sets every channel: leave out channel".into());
+    }
+    let file = match (data, path) {
         (Some(d), _) => {
             use base64::Engine;
             if d.len() as u64 > curve::ACV_MAX_BYTES.saturating_mul(4) / 3 + 4 {
@@ -126,16 +141,6 @@ fn curve(s: &mut Session, p: &Value) -> CmdResult {
         (None, Some(path)) => Some(crate::project::read_file(Path::new(path), curve::ACV_MAX_BYTES)?),
         (None, None) => None,
     };
-    let points = p.get("points");
-    let reset = b(p, "reset") == Some(true);
-    match [file.is_some(), points.is_some(), reset].into_iter().filter(|given| *given).count() {
-        0 => return Err("points, a curves file (path or data) or reset is required".into()),
-        1 => {}
-        _ => return Err("give one of points, a curves file (path or data) or reset".into()),
-    }
-    if file.is_some() && channel.is_some() {
-        return Err("a curves file sets every channel: leave out channel".into());
-    }
     let read = file.map(|bytes| curve::read_acv(&bytes)).transpose()?;
     let points = match points {
         None => None,

@@ -1770,7 +1770,8 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 steepen only the mid-tones. It acts on the layer's final colours, after its symbology (Shaded
 Relief included) and brightness, contrast and gamma. The Symbology pane's **Curve** section shows
 it over a histogram of the tones the layer draws before it (a Shaded Relief's histogram is worked
-out from its sun alone, so it is close to the drawn one, not equal): drag a point to move it,
+out from its sun alone, so it is close to the drawn one, not equal; with dynamic range adjustment
+the map stretches the pixels in view, while the histogram reads the whole raster): drag a point to move it,
 double-click to add one, right-click a point to remove it. **Channel** picks the composite (**All**,
 every colour channel) or **Red**, **Green** or **Blue** alone; each channel's own curve applies
 first, then the composite. **Reset** puts the channel back to a straight line, **Reset All** every
@@ -1778,7 +1779,8 @@ channel.
 
 The points are joined by a monotone cubic (Fritsch and Carlson, 1980), so between two points the
 curve never overshoots or turns a tone back; before the first point and past the last it keeps
-their tones. A curve has 2 to 32 points, each input once.
+their tones. A curve has 2 to 19 points, each input once: 19 is the most a Photoshop curves file holds for a
+curve, so every curve saves.
 
 ```json
 {"layer": "relief", "points": [[0, 30], [64, 70], [192, 200], [255, 255]], "channel": "all"}

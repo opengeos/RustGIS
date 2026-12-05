@@ -113,8 +113,9 @@ pub struct AcvRead {
 }
 
 impl ToneCurve {
-    /// Most points a curve holds. Photoshop's own curves hold up to 16; files may hold a few more.
-    pub const MAX_POINTS: usize = 32;
+    /// Most points a curve holds: 19, the most a Photoshop curves file holds for a curve, so every
+    /// curve made here can be saved as one without losing a point.
+    pub const MAX_POINTS: usize = 19;
 
     /// Whether every channel is left as it is.
     pub fn is_identity(&self) -> bool {
@@ -419,7 +420,7 @@ mod tests {
         assert!(checked_points(&[[0.0, 0.0], [0.4, 9.0]]).unwrap_err().contains("input 0"), "the same input once rounded");
         assert!(checked_points(&[[0.0, 0.0], [256.0, 9.0]]).is_err());
         assert!(checked_points(&[[0.0, f64::NAN], [255.0, 9.0]]).is_err());
-        assert!(checked_points(&vec![[0.0, 0.0]; 33]).is_err());
+        assert!(checked_points(&vec![[0.0, 0.0]; 20]).is_err());
     }
 
     /// Each channel's own curve, then the composite.
@@ -475,7 +476,7 @@ mod tests {
         assert_eq!(c.all, vec![[0, 10], [255, 200]], "sorted");
         // Points that can't all be kept are refused, not cut down.
         assert!(serde_json::from_str::<ToneCurve>(r#"{"all": [[0, 10], [0, 20], [255, 255]]}"#).is_err());
-        let many: Vec<[u8; 2]> = (0..33u8).map(|i| [i * 7, i]).collect();
+        let many: Vec<[u8; 2]> = (0..20u8).map(|i| [i * 7, i]).collect();
         assert!(serde_json::from_str::<ToneCurve>(&serde_json::json!({ "all": many }).to_string()).is_err());
         assert!(c.red.is_empty() && c.green.is_empty(), "a straight line or one point is none");
         assert_eq!(serde_json::to_string(&ToneCurve::default()).unwrap(), "{}");

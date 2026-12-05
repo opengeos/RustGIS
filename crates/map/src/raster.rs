@@ -2981,7 +2981,7 @@ impl<'a> Colorizer<'a> {
     }
 }
 
-/// Most cells [`RasterStyle::tone_histogram`] reads.
+/// Most cells [`RasterStyle::tone_histogram`] reads (128 × 128).
 const TONE_HISTOGRAM_CELLS: u64 = 1 << 14;
 
 impl RasterStyle {
@@ -2989,15 +2989,21 @@ impl RasterStyle {
     /// cells spread evenly over `r`: for [`Channel::All`] each colour's luma (Rec. 601), otherwise
     /// the channel's own value. A Shaded Relief is lit here by its sun alone, without cast shadows,
     /// sky, fill light or its other effects, so its histogram is close to the drawn one, not equal. Cells drawn see-through are left out.
-    pub fn tone_histogram(&self, r: &Raster, channel: crate::curve::Channel) -> [u32; 256] {
+    ///
+    /// `stats` are the renderer bands' statistics without the masked pixels, as the map is drawn
+    /// with ([`RasterLayer::masked_stats`]). With dynamic range adjustment the map stretches the
+    /// pixels in view, which this, reading the whole raster, doesn't.
+    pub fn tone_histogram(&self, r: &Raster, stats: Option<&[BandStats]>, channel: crate::curve::Channel) -> [u32; 256] {
         let mut counts = [0u32; 256];
         let style = RasterStyle { curve: ToneCurve::default(), ..self.clone() };
-        let colorizer = Colorizer::new(&style, r, None);
+        let colorizer = Colorizer::new(&style, r, stats);
         let (w, h) = (u64::from(r.width), u64::from(r.height));
         if w == 0 || h == 0 {
             return counts;
         }
-        let step = ((w * h) as f64 / TONE_HISTOGRAM_CELLS as f64).sqrt().ceil().max(1.0) as i64;
+        // A step each way, so at most 128 × 128 cells are read whatever the raster's shape.
+        let side = (TONE_HISTOGRAM_CELLS as f64).sqrt();
+        let (step_x, step_y) = ((w as f64 / side).ceil().max(1.0) as i64, (h as f64 / side).ceil().max(1.0) as i64);
         let bands = style.renderer.bands();
         // Cells the map draws see-through (an alpha band's), left out as its statistics leave them.
         let hidden = bands.first().and_then(|&b| r.see_through_cells(b));
@@ -3012,7 +3018,7 @@ impl RasterStyle {
             let mut col = 0i64;
             while col < w as i64 {
                 if hidden.as_ref().is_some_and(|see_through| see_through(row as usize * w as usize + col as usize)) {
-                    col += step;
+                    col += step_x;
                     continue;
                 }
                 for (v, &b) in vals.iter_mut().zip(&bands) {
@@ -3040,9 +3046,9 @@ impl RasterStyle {
                         *n = n.saturating_add(1);
                     }
                 }
-                col += step;
+                col += step_x;
             }
-            row += step;
+            row += step_y;
         }
         counts
     }

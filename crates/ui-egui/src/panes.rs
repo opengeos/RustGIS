@@ -8274,7 +8274,14 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
 /// over the histogram of the tones the layer draws before it. Drag a point to move it (the curve
 /// follows in the section; letting go runs `raster.curve` once, one Undo step, and a drag that ends
 /// any other way changes nothing), double-click to add one, right-click a point to remove it.
-fn raster_curve(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, d: &rustgis_engine::data::raster::Raster, style: &RasterStyle, t: &Tokens) {
+fn raster_curve(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    l: &Layer,
+    d: &std::sync::Arc<rustgis_engine::data::raster::Raster>,
+    style: &RasterStyle,
+    t: &Tokens,
+) {
     use rustgis_engine::map::curve::{self, Channel, ToneCurve};
     let set = !style.curve.is_identity();
     let title = if set { format!("{} ●", tl!("Curve")) } else { tl!("Curve").to_string() };
@@ -8337,21 +8344,26 @@ fn raster_curve(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, d: &rustgis_engine
             let painter = ui.painter_at(rect.expand(1.0));
             painter.rect_filled(rect, CornerRadius::same(2), t.pane);
             // The tones drawn before the curve, as a square root so the few stay visible.
-            // Worked out again only when the layer's pixels, its style (but the curve) or the channel
-            // change.
+            // Worked out again only when the layer's pixels (the same raster held, not one at the
+            // same address), its style but the curve, or the channel change.
+            type Kept = (std::sync::Arc<rustgis_engine::data::raster::Raster>, RasterStyle, usize, [u32; 256]);
             let hist_key = egui::Id::unique(("curve_histogram", l.id));
-            let identity = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (std::ptr::from_ref(d) as usize, picked).hash(&mut h);
-                format!("{:?}", rustgis_engine::map::raster::RasterStyle { curve: ToneCurve::default(), ..style.clone() }).hash(&mut h);
-                h.finish()
-            };
-            let hist = match ui.data(|m| m.get_temp::<(u64, [u32; 256])>(hist_key)).filter(|(k, _)| *k == identity) {
-                Some((_, hist)) => hist,
+            let kept = ui.data(|m| m.get_temp::<Kept>(hist_key)).filter(|(raster, made_from, ch, _)| {
+                std::sync::Arc::ptr_eq(raster, d)
+                    && *ch == picked
+                    // What colours the tones, the curve aside (rotation and resampling don't).
+                    && made_from.renderer == style.renderer
+                    && made_from.stretch == style.stretch
+                    && made_from.dra == style.dra
+                    && (made_from.brightness, made_from.contrast, made_from.gamma) == (style.brightness, style.contrast, style.gamma)
+                    && made_from.mask == style.mask
+            });
+            let hist = match kept {
+                Some((.., hist)) => hist,
                 None => {
-                    let hist = style.tone_histogram(d, channel);
-                    ui.data_mut(|m| m.insert_temp(hist_key, (identity, hist)));
+                    let stats = l.raster.as_ref().and_then(|r| r.masked_stats());
+                    let hist = style.tone_histogram(d, stats.as_deref().map(Vec::as_slice), channel);
+                    ui.data_mut(|m| m.insert_temp(hist_key, (d.clone(), style.clone(), picked, hist)));
                     hist
                 }
             };
@@ -8398,9 +8410,11 @@ fn raster_curve(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, d: &rustgis_engine
             let run = |app: &mut RustGisApp, points: &[[u8; 2]]| {
                 let _ = app.run("raster.curve", json!({"layer": l.id, "channel": channel.code(), "points": points}));
             };
+            // A point is grabbed where the button went down, not where the drag was first seen (a
+            // fast move can be far from it by then).
             if resp.drag_started()
                 && dragging.is_none()
-                && let Some(i) = resp.interact_pointer_pos().and_then(near)
+                && let Some(i) = ui.input(|input| input.pointer.press_origin()).and_then(near)
             {
                 dragging = Some((picked, i, shown.clone()));
             }
@@ -8415,8 +8429,10 @@ fn raster_curve(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, d: &rustgis_engine
                     }
                 }
                 if resp.drag_stopped() {
+                    // Let go over the curve, it is set; anywhere else the drag is dropped.
                     ui.data_mut(|m| m.remove::<(usize, usize, Vec<[u8; 2]>)>(drag_key));
-                    if moved != shown {
+                    let inside = resp.interact_pointer_pos().is_some_and(|q| rect.contains(q));
+                    if inside && moved != shown {
                         run(app, &moved);
                     }
                 } else {

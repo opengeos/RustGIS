@@ -8687,7 +8687,7 @@ fn raster_tone_curve_is_set_saved_and_read_back() {
     s.run("raster.curve", &json!({"channel": "Blue", "points": [[255, 240], [0, 10]]})).unwrap();
     assert_eq!(tone(&s).blue, vec![[0, 10], [255, 240]], "sorted, by channel");
     for (refused, says) in [
-        (json!({"points": [[0, 0]]}), "2 to 32"),
+        (json!({"points": [[0, 0]]}), "2 to 19"),
         (json!({"points": [[0, 0], [0, 9]]}), "input 0"),
         (json!({"points": [[0, 0], [300, 9]]}), "outside 0 to 255"),
         (json!({"points": "steep"}), "[[input, output]"),
@@ -8696,6 +8696,7 @@ fn raster_tone_curve_is_set_saved_and_read_back() {
         (json!({"channel": true, "reset": true}), "unknown channel"),
         (json!({"points": points, "reset": true}), "one of"),
         (json!({"data": "%%%"}), "base64"),
+        (json!({"data": "AAQABA==", "path": "c.acv"}), "not both"),
         (json!({"data": "AAIAAQ=="}), "Photoshop curves file"),
     ] {
         let e = s.run("raster.curve", &refused).unwrap_err();

@@ -2326,7 +2326,9 @@ pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     if !meta.is_file() {
         return Err(format!("{} isn't a file", path.display()));
     }
-    let too_large = || format!("{} is too large (maximum {} MiB)", path.display(), max >> 20);
+    // In MiB, or KiB under one MiB (a small cap would read "0 MiB").
+    let cap = if max >= 1 << 20 { format!("{} MiB", max >> 20) } else { format!("{} KiB", max >> 10) };
+    let too_large = || format!("{} is too large (maximum {cap})", path.display());
     if meta.len() > max {
         return Err(too_large());
     }
