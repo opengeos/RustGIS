@@ -330,9 +330,9 @@ fn infos() -> &'static Mutex<HashMap<String, State>> {
 type Bands = Arc<cog::Tile>;
 
 enum TileState {
-    /// Decoded: its bands, sample count, last use, reach and unique header identity.
+    /// Decoded: its bands, sample count, last use, reach and version identity.
     Ready(Bands, usize, u64, crate::address::Reach, u64),
-    /// Being read: waiters, starting reach and unique identity of the header it decodes with.
+    /// Being read: waiters, starting reach and the version identity it decodes with.
     Loading(Vec<Box<dyn FnOnce(Result<Bands, String>) + Send>>, crate::address::Reach, u64),
 }
 
@@ -487,9 +487,11 @@ pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
                         if !waiting {
                             with_drawn_info(url, look.cube, Box::new(|_| crate::cache::notify()));
                         }
-                        return Ok(None);
                     }
                 }
+                // The current snapshot stays drawable while its shared probe is pending. A
+                // synchronous mismatch must still fail before handing its cached tiles back.
+                info.remote.check()?;
                 return drawn(info, look.cube).map(Some);
             }
             Some(State::Loading(..)) => return Ok(None),
@@ -653,7 +655,7 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
             let mut r = r;
             let mut transient =
                 r.as_ref().err().is_some_and(|e| revision_changed(e) || !crate::cache::keep_failure(e, &crate::cache::current_still()));
-            let waiting = crate::cache::change_cog_header(&key, || {
+            let (waiting, r, transient) = crate::cache::change_cog_header(&key, || {
                 let mut i = infos().lock().unwrap_or_else(|e| e.into_inner());
                 if started_reach > crate::cache::ceiling_for(&key) {
                     r = Err(REACH_CHANGED.into());
@@ -662,12 +664,19 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                 // Delay retirement until the replacement's validator is known. A reach-only
                 // load with the same version keeps rendered entries and pending completions.
                 let changed = match i.get(&key) {
-                    Some(State::Loading(_, _, Some(previous))) => match &r {
-                        Ok(info) => !previous.remote.same_version(&info.remote),
+                    Some(State::Loading(_, _, Some(previous))) => match &mut r {
+                        Ok(info) => {
+                            let same = previous.remote.same_version(&info.remote);
+                            if same {
+                                info.id = previous.id;
+                            }
+                            !same
+                        }
                         Err(error) => revision_changed(error),
                     },
                     _ => false,
                 };
+                let r = r.map(Arc::new);
                 let old = match &r {
                     Ok(info) => {
                         LANDED.fetch_add(1, Ordering::Relaxed);
@@ -684,7 +693,7 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                     Some(State::Loading(w, _, _)) => w,
                     _ => Vec::new(),
                 };
-                (waiting, changed)
+                ((waiting, r, transient), changed)
             });
             if let Err(error) = &r
                 && !transient
@@ -845,7 +854,7 @@ fn local_read_allowed(url: &str, ceiling: crate::address::Reach) -> Result<(), S
 /// and doesn't say it answers ranges isn't read as a GeoTIFF at all (a server ignoring the range
 /// would send its whole answer); a GeoTIFF mislabelled so on a server that answers ranges is still
 /// read. Without an answer, the first [`HEAD`] bytes are read as for any other file.
-fn load(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
+fn load(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<Info, String>) + Send>) {
     // A file on this computer: its header read from the file, as any other part of it is.
     if is_local_file(&url) {
         if let Err(e) = local_read_allowed(&url, ceiling) {
@@ -854,9 +863,9 @@ fn load(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result
         }
         // The revision the header is read at, taken before it is read, kept with the header.
         #[cfg(not(target_arch = "wasm32"))]
-        let done: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send> = {
+        let done: Box<dyn FnOnce(Result<Info, String>) + Send> = {
             let revision = rustgis_data::raster::FileRevision::of(std::path::Path::new(&url));
-            Box::new(move |r: Result<Arc<Info>, String>| {
+            Box::new(move |r: Result<Info, String>| {
                 if let (Ok(info), Some(revision)) = (&r, revision) {
                     let _ = info.revision.set(revision);
                 }
@@ -906,7 +915,7 @@ fn header_length(announced: Option<u64>) -> u64 {
 }
 
 /// Reads a file's first `len` bytes, then whatever more the IFDs need.
-fn read_header(url: String, len: u64, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
+fn read_header(url: String, len: u64, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<Info, String>) + Send>) {
     let u = url.clone();
     let remote = Arc::new(RemoteRevision::default());
     let revision = remote.clone();
@@ -930,7 +939,7 @@ fn step(
     rounds: usize,
     ceiling: crate::address::Reach,
     remote: Arc<RemoteRevision>,
-    done: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>,
+    done: Box<dyn FnOnce(Result<Info, String>) + Send>,
 ) {
     match cog::layout(&have) {
         Ok(Parse::Done(layout)) => stats(url, have, *layout, ceiling, remote, done),
@@ -998,7 +1007,7 @@ fn stats(
     layout: Layout,
     ceiling: crate::address::Reach,
     remote: Arc<RemoteRevision>,
-    done: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>,
+    done: Box<dyn FnOnce(Result<Info, String>) + Send>,
 ) {
     let transformer = match layout.crs.transformer() {
         Ok(t) => t,
@@ -1050,7 +1059,7 @@ fn stats(
         _ => false,
     };
     let bytes = layout.data_type == "UInt8";
-    let info = Arc::new(Info {
+    let info = Info {
         id: next_header(),
         remote,
         reach: ceiling,
@@ -1067,7 +1076,7 @@ fn stats(
         alpha,
         #[cfg(not(target_arch = "wasm32"))]
         revision: OnceLock::new(),
-    });
+    };
     // 8-bit colour images are shown as they are; others between the coarsest overview's
     // percentiles (a palette image's own look needs none: its table colours its values, see
     // `with_stretch`).
@@ -1651,8 +1660,8 @@ fn get_tile_at(
     let per_band = (l.tile_width as usize) * (l.tile_height as usize);
     let samples = per_band * nb;
     let started_reach = ceiling.min(info.reach).min(crate::cache::ceiling_for(&url));
-    // Join only the same header, for remote replacements as for local ones (#2814).
-    // A new header waits for older I/O to finish, then requests its own tile.
+    // Join only the same version, for remote replacements as for local ones (#2814).
+    // A changed version waits for older I/O to finish, then requests its own tile.
     let header = info.id;
     let joins = |reach: crate::address::Reach, from: u64| reach == started_reach && from == header;
     // A tile the file leaves out (GDAL's sparse files: no bytes) holds 0, or no data where the file
@@ -2611,7 +2620,7 @@ mod tests {
         info.remote.validation.lock().unwrap().checked = Some(Instant::now() - VALID_FOR);
         let cached = (0..20).filter(|_| draw().raster.is_some()).count();
         assert_eq!(held.lock().unwrap().len(), 1, "expired draws share one probe");
-        assert_eq!(cached, 0, "no stale pixels while validation is pending");
+        assert_eq!(cached, 20, "cached detail stays visible while validation is pending");
         let done = held.lock().unwrap().pop().unwrap();
         done(Ok(crate::cache::Fetched {
             bytes: vec![0],
@@ -2629,7 +2638,7 @@ mod tests {
             next.1 = "\"two\"";
         }
         info.remote.validation.lock().unwrap().checked = Some(Instant::now() - VALID_FOR);
-        assert!(draw().pending);
+        assert_eq!(draw().raster.unwrap().bands[0].data, vec![1.], "pending validation retains cached pixels");
         let done = held.lock().unwrap().pop().unwrap();
         done(Ok(crate::cache::Fetched {
             bytes: vec![0],
@@ -2683,7 +2692,10 @@ mod tests {
     fn same_version_reach_reload_keeps_rendered_revision() {
         let _turn = crate::cache::turn();
         let file = cog::example(32, 16);
+        let fetched = Arc::new(AtomicU64::new(0));
+        let requests = fetched.clone();
         crate::cache::set_fetcher_with_origin(move |address, ceiling, done, _| {
+            requests.fetch_add(1, Ordering::Relaxed);
             let (a, b) = crate::cache::split_range(&address).1.unwrap();
             done(Ok(crate::cache::Fetched {
                 bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(),
@@ -2693,10 +2705,22 @@ mod tests {
         });
         let url = "https://same-version-reach.example/image.tif";
         let old = info_blocking(url).unwrap();
+        let tile = |info: Arc<Info>, index| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            get_tile_at(info, url.into(), 0, index, crate::address::Reach::Public, Box::new(move |r| tx.send(r).unwrap()));
+            rx.recv().unwrap().unwrap()
+        };
+        // Public range responses may be reused by both Public and Local readers.
+        let first = tile(old.clone(), 0);
+        let second = tile(old.clone(), 1);
+        assert_eq!(fetched.load(Ordering::Relaxed), 3);
         let epoch = crate::cache::archive_epoch(url);
         let new = crate::cache::held_to_public(true, || info_blocking(url)).unwrap();
         assert!(!Arc::ptr_eq(&old, &new));
         assert_eq!(crate::cache::archive_epoch(url), epoch, "a same-version reach change does not evict rendered tiles");
+        assert!(Arc::ptr_eq(&tile(new.clone(), 0), &first), "the first compatible tile is reused");
+        assert!(Arc::ptr_eq(&tile(new, 1), &second), "same-version reload reuses compatible tiles");
+        assert_eq!(fetched.load(Ordering::Relaxed), 4, "only the replacement header is fetched");
         forget_file(url);
     }
 
