@@ -147,6 +147,29 @@ fn mcp_save_stops_waiting_for_a_client_that_never_reads() {
 }
 
 #[test]
+fn mcp_save_stops_a_session_whose_client_stalls() {
+    let dir = TempDir::new("mcp-save-stall");
+    let mut child = start_server(&dir);
+    // More replies than the pipe and the queue hold, stdin closed behind them, stdout never read:
+    // the server can't see the end of input, so it takes the client as stalled, saves and stops.
+    let _unread = child.stdout.take();
+    let mut stdin = child.stdin.take().unwrap();
+    let _feed = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = writeln!(stdin, "{}", rename_request());
+            for id in 3..400 {
+                if writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/list"})).is_err() {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+    let out = assert_saved_within(child, &dir, std::time::Duration::from_secs(90));
+    assert!(out.contains("hasn't read a reply"), "{out}");
+    assert!(out.contains("replies were not delivered"), "{out}");
+}
+
+#[test]
 fn mcp_save_delivers_queued_replies_after_end_of_input() {
     let dir = TempDir::new("mcp-save-drain");
     let mut child = start_server(&dir);
@@ -216,7 +239,7 @@ fn assert_saved(child: Child, dir: &TempDir) {
     assert_saved_within(child, dir, std::time::Duration::from_secs(10));
 }
 
-fn assert_saved_within(mut child: Child, dir: &TempDir, wait: std::time::Duration) {
+fn assert_saved_within(mut child: Child, dir: &TempDir, wait: std::time::Duration) -> String {
     // Wait without closing stdin so a signal or failed reply must stop the server on its own.
     let deadline = std::time::Instant::now() + wait;
     while child.try_wait().unwrap().is_none() {
@@ -228,12 +251,13 @@ fn assert_saved_within(mut child: Child, dir: &TempDir, wait: std::time::Duratio
         std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: bound the wait for a child that failed to stop.
     }
     let out = child.wait_with_output().unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "{err}");
     assert!(err.contains("Saved out.rgis"), "{err}");
 
     let project = rustgis_engine::Project::load(&dir.0.join("out.rgis")).unwrap();
     assert_eq!(project.map().layers[0].name, "Renamed records");
+    err
 }
 
 #[test]

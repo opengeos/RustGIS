@@ -5,6 +5,7 @@ use std::io::Write;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -16,6 +17,9 @@ const REPLIES_HELD: usize = 16;
 const BYTES_HELD: u32 = 32 << 20;
 /// How long, after the save, the replies still queued may take to reach the client.
 const DRAIN: Duration = Duration::from_secs(5);
+/// How long a reply may wait for room before the server takes the client as stalled, saves and
+/// stops (it can't otherwise see the client's end of input, queued behind the unread requests).
+const STALL: Duration = Duration::from_secs(30);
 
 /// The server's input and output when it must save on the way out: `read` waits for framed stdin
 /// or a stop, and `write` hands each reply to a writer thread, so a client that stops reading
@@ -23,9 +27,10 @@ const DRAIN: Duration = Duration::from_secs(5);
 /// or the writer ending because a reply couldn't be written (the client hung up); after one,
 /// `read` reports end of input and `write` fails, so the server saves and exits. The replies held
 /// for a client that stops reading are bounded in number and bytes; past either the server waits
-/// for room or a stop, whichever is first. After the save, `finish` lets the writer deliver the
+/// for room or a stop, for up to `STALL`. After the save, `finish` lets the writer deliver the
 /// replies still queued, for up to `DRAIN`, unless a shutdown signal came first or comes
-/// meanwhile. Both threads may still be blocked when the main thread exits, so they are detached.
+/// meanwhile, and says on stderr how many replies were never delivered. Both threads may still be
+/// blocked when the main thread exits, so they are detached.
 #[expect(clippy::type_complexity, reason = "three closures that share one runtime and one set of signal streams")]
 pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String>, Error>, impl FnMut(&str) -> bool, impl FnOnce()), String>
 {
@@ -48,6 +53,8 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
     let bytes = Arc::new(Semaphore::new(usize::try_from(BYTES_HELD).unwrap_or(usize::MAX)));
     // Closed when the writer thread ends: every queued reply written, or the client gone.
     let (writing, mut written) = tokio::sync::oneshot::channel::<()>();
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&delivered);
     std::thread::Builder::new()
         .name("mcp-stdout".into())
         .spawn(move || {
@@ -58,6 +65,7 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
                 if writeln!(stdout, "{reply}").and_then(|()| stdout.flush()).is_err() {
                     break;
                 }
+                counted.fetch_add(1, Ordering::Relaxed);
             }
         })
         .map_err(setup_error)?;
@@ -105,19 +113,35 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
         move |cx: &mut Context<'_>| stop_signal(cx) || writer_gone(cx)
     };
     let reply = Rc::new(RefCell::new(Some(reply)));
+    let sent = Rc::new(Cell::new(0_usize));
     let write = {
-        let (runtime, stopped, reply) = (Rc::clone(&runtime), stopped.clone(), Rc::clone(&reply));
+        let (runtime, stopped, reply, sent) = (Rc::clone(&runtime), stopped.clone(), Rc::clone(&reply), Rc::clone(&sent));
         move |line: &str| {
             let Some(sender) = reply.borrow().clone() else { return false };
             let size = u32::try_from(line.len()).unwrap_or(u32::MAX).clamp(1, BYTES_HELD);
-            runtime.block_on(async {
-                let Some(Ok(share)) = until_stopped(&stopped, Arc::clone(&bytes).acquire_many_owned(size)).await else {
-                    return false;
-                };
-                let Some(Ok(room)) = until_stopped(&stopped, sender.reserve()).await else { return false };
-                room.send((line.to_string(), share));
-                true
-            })
+            let handed = runtime.block_on(async {
+                // Built inside the runtime: its timer needs one.
+                tokio::time::timeout(STALL, async {
+                    let Some(Ok(share)) = until_stopped(&stopped, Arc::clone(&bytes).acquire_many_owned(size)).await else {
+                        return false;
+                    };
+                    let Some(Ok(room)) = until_stopped(&stopped, sender.reserve()).await else { return false };
+                    room.send((line.to_string(), share));
+                    true
+                })
+                .await
+            });
+            match handed {
+                Ok(true) => {
+                    sent.set(sent.get() + 1);
+                    true
+                }
+                Ok(false) => false,
+                Err(_) => {
+                    eprintln!("rustgis-cli: the client hasn't read a reply in {} s; stopping", STALL.as_secs());
+                    false
+                }
+            }
         }
     };
     let read = {
@@ -135,13 +159,16 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
     let finish = move || {
         // No more replies: the writer ends once it has written those queued.
         drop(reply.borrow_mut().take());
-        if signalled.get() {
-            return;
+        if !signalled.get() {
+            let ended = std::future::poll_fn(|cx| if writer_gone(cx) { Poll::Ready(()) } else { Poll::Pending });
+            runtime.block_on(async {
+                let _ = tokio::time::timeout(DRAIN, until_stopped(&stop_signal, ended)).await;
+            });
         }
-        let ended = std::future::poll_fn(|cx| if writer_gone(cx) { Poll::Ready(()) } else { Poll::Pending });
-        runtime.block_on(async {
-            let _ = tokio::time::timeout(DRAIN, until_stopped(&stop_signal, ended)).await;
-        });
+        let lost = sent.get().saturating_sub(delivered.load(Ordering::Relaxed));
+        if lost > 0 {
+            eprintln!("rustgis-cli: {lost} replies were not delivered: the client stopped reading");
+        }
     };
     Ok((read, write, finish))
 }
