@@ -58044,6 +58044,11 @@ fn the_rows_of_a_box_keep_their_address_range_and_box() {
     let mut b = Session::new(Project::default());
     b.run("project.openText", &json!({"text": fixture_text.replace(public, &bound)})).unwrap();
     assert_eq!(rows(&b).map(|g| g.url), Some(public.to_string()));
+    // So it is from a layer file holding it.
+    let layer = serde_json::from_str::<Value>(fixture_text).unwrap()["maps"][0]["layers"][0].to_string();
+    let mut l = Session::new(Project::default());
+    l.run("layer.addLayerFile", &json!({"text": layer.replace(public, &bound)})).unwrap();
+    assert_eq!(rows(&l).map(|g| g.url), Some(public.to_string()));
     // A range read whole keeps no box, and needs nothing more of a reader.
     let mut u = Session::new(Project::default());
     u.run("layer.addUrl", &json!({"url": url, "bytes": [0, 87]})).unwrap();
