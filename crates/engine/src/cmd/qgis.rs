@@ -3274,7 +3274,12 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
         s.project.layouts.push(layout);
     }
     if past_box > 0 {
-        s.notify(format!("QGIS import: {}", bars_past_box_note(past_box)), false);
+        s.notify(
+            format!(
+                "{past_box} of the QGIS project's scale bars drawn past their boxes' right edges: their kept divisions need wider boxes"
+            ),
+            false,
+        );
         let mut past = Report::default();
         past.approximated("", bars_past_box_note(past_box));
         if let Some(notes) = answer.get_mut("notes").and_then(Value::as_array_mut) {

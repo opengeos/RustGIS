@@ -269,8 +269,15 @@ fn a_kept_scale_division_past_its_box_is_said() {
       </Layout></Layouts></qgis>"#
         )
     };
+    // Said once, counting the one bar.
     let said = |notes: &[serde_json::Value]| {
-        notes.iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("scale bars whose kept divisions need a wider box")))
+        let said: Vec<&str> = notes
+            .iter()
+            .filter_map(|n| n["text"].as_str())
+            .filter(|t| t.contains("scale bars whose kept divisions need a wider box"))
+            .collect();
+        assert!(said.len() <= 1 && said.iter().all(|t| t.ends_with("(1)")), "{said:?}");
+        !said.is_empty()
     };
     for (per_segment, past) in [("1", true), ("0.1", false)] {
         let text = qgs(per_segment);
