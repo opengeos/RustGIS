@@ -266,10 +266,10 @@ fn level_row(
     let LevelRow { level, caption, keys: [size_key, bold_key, color_key], names: [size_name, bold_name, ink_name, color_name], usual } =
         row;
     ui.label(caption);
-    // A line each for the size and weight, the check and the colour button: more beside each other
-    // don't fit the pane's width, and a wrapped row inside the grid is drawn over the next.
+    // The size and weight, then a line each for the check and the colour button: all beside each
+    // other don't fit the pane's width. The weight goes under the size where those two don't either
+    // (#3757); the block around the wrapped row gives its grid row the height of both lines.
     ui.vertical(|ui| {
-        // The weight goes under the size where the two don't fit side by side (#3757).
         ui.horizontal_wrapped(|ui| {
             let current = level.size.unwrap_or(1.0) * 100.0;
             let mut percent = current;
