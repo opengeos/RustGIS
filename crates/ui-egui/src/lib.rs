@@ -3855,6 +3855,7 @@ impl RustGisApp {
         pluginpanel::cancel_pick(self);
         // Nor are a spectral profile's points read on a namesake raster of the new one.
         self.workflow.spectral.clear();
+        self.workflow.spectral.clear_zone();
         crate::analysispane::forget_similar(&mut self.workflow);
         (self.workflow.result, self.workflow.error) = (None, None);
         self.ws.task_edit = None;

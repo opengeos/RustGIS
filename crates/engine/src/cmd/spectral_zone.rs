@@ -121,7 +121,7 @@ impl TileUnion {
     }
 }
 struct Planning {
-    window: rasterops::ZonalWindow,
+    vertices: usize,
     part: usize,
     ring: usize,
     vertex: usize,
@@ -132,41 +132,37 @@ struct Planning {
 impl Planning {
     fn new(plan: &Plan) -> Result<Self, String> {
         let limit = rustgis_data::memory::planned(1 << 20, 16 << 20, 1);
-        // Includes both heaps' geometric capacity growth and the fixed subdivision scratch.
+        // Includes both heaps' geometric capacity growth, shared part boxes and subdivision scratch.
         // Geometry has its separate snapshot cap.
-        if plan.rings.len() > limit.saturating_sub(16 << 10) / 128 {
+        if plan.rings.len() > limit.saturating_sub(16 << 10) / 192 {
             return Err(format!("the zone's part windows exceed the {limit}-byte planning budget; simplify or split the polygon first"));
         }
         rustgis_data::progress::begin(plan.rings.len());
-        Ok(Self {
-            window: rasterops::ZonalWindow::new(&plan.raster, plan.crs)?,
-            part: 0,
-            ring: 0,
-            vertex: 0,
-            extent: Extent::EMPTY,
-            total: 0,
-            projecting: None,
-        })
+        Ok(Self { vertices: 0, part: 0, ring: 0, vertex: 0, extent: Extent::EMPTY, total: 0, projecting: None })
     }
-    // At most 256 vertices/containers or 32 coordinate projections per step, including
-    // adaptive subdivisions. One coordinate operation cannot be interrupted.
-    fn step(&mut self, plan: &Plan, info: &cog::Info, tiles: &mut TileUnion) -> Result<bool, String> {
+    // At most 256 vertices/containers, 32 coordinate projections (including adaptive
+    // subdivisions) or 128 index entries per step. One coordinate operation cannot be interrupted.
+    fn step(&mut self, plan: &Plan, info: &cog::Info, tiles: &mut TileUnion, setup: &mut rasterops::ZonalSetup) -> Result<bool, String> {
         if let Some(part) = plan.rings.get(self.part) {
             for _ in 0..256 {
                 let Some(ring) = part.get(self.ring) else {
                     let level = info.layout.levels.first().ok_or("no full-resolution grid")?;
                     let cursor = self
                         .projecting
-                        .get_or_insert_with(|| self.window.start(&info.layout.transform, (level.width, level.height), &self.extent));
-                    let Some((cols, rows)) = self.window.step(&plan.raster, cursor) else {
+                        .get_or_insert_with(|| setup.start(&info.layout.transform, (level.width, level.height), &self.extent));
+                    let Some((cols, rows)) = setup.project_step(&plan.raster, cursor) else {
                         return Ok(false);
                     };
                     self.projecting = None;
-                    tiles.insert(
-                        cols.start / level.tile_width.max(1)..cols.end.div_ceil(level.tile_width.max(1)),
-                        rows.start / level.tile_height.max(1)..rows.end.div_ceil(level.tile_height.max(1)),
-                        level.across(),
-                    );
+                    if !cols.is_empty() && !rows.is_empty() {
+                        tiles.insert(
+                            cols.start / level.tile_width.max(1)..cols.end.div_ceil(level.tile_width.max(1)),
+                            rows.start / level.tile_height.max(1)..rows.end.div_ceil(level.tile_height.max(1)),
+                            level.across(),
+                        );
+                    }
+                    setup.push(self.extent, self.vertices);
+                    self.vertices = 0;
                     self.part += 1;
                     self.ring = 0;
                     self.vertex = 0;
@@ -176,12 +172,16 @@ impl Planning {
                 };
                 if let Some(point) = ring.get(self.vertex) {
                     self.extent.expand(*point);
+                    self.vertices = self.vertices.saturating_add(1);
                     self.vertex += 1;
                 } else {
                     self.ring += 1;
                     self.vertex = 0;
                 }
             }
+            return Ok(false);
+        }
+        if !setup.prepare_step() {
             return Ok(false);
         }
         match tiles.step() {
@@ -204,6 +204,7 @@ struct Scan {
     info: Arc<cog::Info>,
     reader: cog::area::Reader,
     planning: Option<Planning>,
+    setup: rasterops::ZonalSetup,
     tiles: TileUnion,
     current: std::ops::Range<u64>,
     sums: Vec<f64>,
@@ -218,12 +219,14 @@ impl Scan {
         }
         let reader = cog::area::Reader::new(info.clone(), plan.path.clone())?;
         let planning = Some(Planning::new(&plan)?);
+        let setup = rasterops::ZonalSetup::new(&plan.raster, plan.crs)?;
         Ok(Self {
             sums: vec![0.; plan.raster.band_count()],
             plan,
             info,
             reader,
             planning,
+            setup,
             tiles: TileUnion::default(),
             current: 0..0,
             count: 0,
@@ -240,15 +243,15 @@ impl Scan {
         Ok(scan)
     }
     fn poll(&mut self) -> Result<Visit, String> {
-        // At most 512 coordinate projections or 4096 extent vertices between native checks.
-        // The browser pump also checks its captured cancellation flag on every batch.
+        // At most 512 projections, 4096 extent vertices or 2048 index entries between native
+        // checks. The browser pump also checks its captured cancellation flag on every batch.
         if self.checks == 0 {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             self.checks = 16;
         }
         self.checks -= 1;
         if let Some(planning) = &mut self.planning {
-            if planning.step(&self.plan, &self.info, &mut self.tiles)? {
+            if planning.step(&self.plan, &self.info, &mut self.tiles, &mut self.setup)? {
                 let total = usize::try_from(planning.total).map_err(|_| "too many zone tiles")?;
                 self.tiles.restart();
                 self.planning = None;
@@ -277,16 +280,9 @@ impl Scan {
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn answer(&mut self, tile: cog::area::Tile) -> Result<(), String> {
-        let all = (0..self.sums.len()).collect::<Vec<_>>();
-        let (sums, n, rounded) = rasterops::zonal_sums_in(
-            &tile.raster,
-            self.plan.crs,
-            &all,
-            &self.plan.rings,
-            &self.info.layout.transform,
-            tile.origin,
-            &|b, i| tile.rounded_at(b, i),
-        )?;
+        let (sums, n, rounded) =
+            self.setup
+                .sums_in(&tile.raster, &self.plan.rings, (&self.info.layout.transform, tile.origin), &|b, i| tile.rounded_at(b, i))?;
         self.accept(sums, n, rounded)
     }
     fn accept(&mut self, sums: Vec<f64>, n: usize, rounded: u64) -> Result<(), String> {
@@ -396,7 +392,7 @@ impl Reducing {
         let started = web_time::Instant::now();
         let rows = self.row..self.row.saturating_add(32).min(self.tile.raster.height);
         if self.piece.is_none() {
-            self.piece = Some(rasterops::ZonalPiece::new(&self.tile.raster, scan.plan.crs, &scan.plan.rings, rows.clone())?);
+            self.piece = Some(rasterops::ZonalPiece::new(&self.tile.raster, &scan.setup, rows.clone())?);
         }
         if started.elapsed() >= web_time::Duration::from_millis(4) {
             return Ok(false);
@@ -406,7 +402,7 @@ impl Reducing {
         // operation cannot be interrupted. Aggregation never depends on this deadline.
         loop {
             let piece = self.piece.as_mut().ok_or("no zone reduction")?;
-            if piece.step(&self.tile.raster, &scan.plan.rings, (&scan.info.layout.transform, self.tile.origin), &|b, i| {
+            if piece.step(&self.tile.raster, &scan.setup, &scan.plan.rings, (&scan.info.layout.transform, self.tile.origin), &|b, i| {
                 self.tile.rounded_at(b, i)
             })? {
                 break;
@@ -611,7 +607,7 @@ mod tests {
                 Coord::new(x, y),
             ]]
         };
-        let parts = vec![square(10.004, 45.996), square(15.164, 40.836), square(10.004, 45.996)];
+        let parts = vec![square(10.004, 45.996), square(15.164, 40.836), square(10.004, 45.996), square(16., 45.), square(11., 40.)];
         s.map_mut().layer_mut(polygon).unwrap().dataset.features.set_geometry(0, Some(Geometry::Polygon(parts)));
         let plan = prepare(&s, &json!({"layer":id,"zone":"zone"})).unwrap();
         let info = cog::area::info_blocking(&path).unwrap();

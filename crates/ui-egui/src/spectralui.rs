@@ -135,10 +135,9 @@ impl Spectral {
         self.zone = None;
     }
 
-    /// Empties it.
+    /// Clears the point profile. Completed zone statistics have their own Clear command.
     pub fn clear(&mut self) {
         self.pending.clear();
-        self.zone = None;
         self.samples.clear();
         self.message = None;
     }
@@ -562,10 +561,12 @@ fn zone_result(app: &mut RustGisApp, ui: &mut Ui) {
     }
     let mut clear = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label(crate::i18n::fmt(
-            "Zone means: {zone} ({pixels} pixels)",
-            &[("zone", &zone.name), ("pixels", &zone.answer.get("pixels").and_then(Value::as_u64).unwrap_or(0).to_string())],
-        ));
+        let pixels = zone.answer.get("pixels").and_then(Value::as_u64).unwrap_or(0);
+        ui.label(if pixels == 1 {
+            crate::i18n::fmt("Zone means: {zone} (1 pixel)", &[("zone", &zone.name)])
+        } else {
+            crate::i18n::fmt("Zone means: {zone} ({pixels} pixels)", &[("zone", &zone.name), ("pixels", &pixels.to_string())])
+        });
         clear = ui.button(tl!("Clear zone result")).clicked();
     });
     let bands = zone.answer.get("bands").and_then(Value::as_array);
@@ -951,6 +952,16 @@ mod tests {
     }
 
     #[test]
+    fn clearing_points_preserves_a_completed_zone() {
+        let mut app = app_with_scene(false);
+        let id = app.session.map().layer_by_name("scene").unwrap().id;
+        app.session.run("layer.template", &json!({"template":"polygons","name":"zone"})).unwrap();
+        app.workflow.spectral.zone = Some(ZoneResult::capture(&app.session, id, "zone", json!({"pixels":1})).unwrap());
+        app.workflow.spectral.clear();
+        assert!(app.workflow.spectral.zone.is_some());
+    }
+
+    #[test]
     fn a_completed_zone_follows_raster_renames_without_replacing_another_point_profile() {
         use egui_kittest::kittest::Queryable;
         for other_points in [false, true] {
@@ -984,7 +995,7 @@ mod tests {
             h.state_mut().workflow.section = SECTION;
             h.run_steps(1);
             assert_eq!(h.state().workflow.layer, "renamed again");
-            h.get_by_label("Zone means: zone (1 pixels)");
+            h.get_by_label("Zone means: zone (1 pixel)");
             let depth = h.state().session.undo_depth();
             h.state_mut().run("ui.spectral.clearZone", json!({})).unwrap();
             assert!(h.state().workflow.spectral.zone.is_none());

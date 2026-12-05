@@ -1266,6 +1266,17 @@ fn clipboard() -> Option<web_sys::Clipboard> {
     Some(navigator.clipboard())
 }
 
+/// Waits `ms`; an error when no timer can be set (the caller gives up rather than spin).
+pub(crate) async fn delay(ms: i32) -> Result<(), String> {
+    let window = web_sys::window().ok_or("no window")?;
+    let mut timed = Ok(());
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        timed = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms).map(drop);
+    });
+    timed.map_err(|_| "the browser could not schedule a timer".to_string())?;
+    wasm_bindgen_futures::JsFuture::from(promise).await.map(drop).map_err(|e| format!("{e:?}"))
+}
+
 /// The browser's services. Embedded, settings live in memory for the visit: the page that embeds
 /// the app must not read what the user saved on the site.
 /// `?embed` and a pull request preview never touch browser storage: embedded, preferences aren't
@@ -1274,7 +1285,7 @@ fn clipboard() -> Option<web_sys::Clipboard> {
 fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, embedded: bool, preview: bool) -> Services {
     rustgis_ui_egui::rustgis_engine::cooperative::install(|resume| {
         wasm_bindgen_futures::spawn_local(async move {
-            let result = crate::arcgis::sleep(0).await.map_err(|_| "the browser could not schedule the next part of the read".to_string());
+            let result = delay(0).await.map_err(|_| "the browser could not schedule the next part of the read".to_string());
             resume(result);
         });
     });

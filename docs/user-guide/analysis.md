@@ -2182,7 +2182,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   pixels, one bounded tile at a time, with progress and Cancel on desktop and asynchronous reads
   in the browser. The pane shows the pixel count and each band's mean. A pixel counts only when
   every band has a finite, valid value; holes are excluded and overlapping polygon parts count
-  each pixel once. Separated parts leave the intervening tiles unread. Browser planning and
+  each pixel once. Separated parts leave the intervening tiles unread unless conservative projection bounds
+  require a larger window, including a whole-raster fallback when a part bounds a pole. Browser planning and
   reduction yield so Cancel remains available. A changed raster or polygon discards the
   outstanding answer. A tile too large
   for the memory budget is refused: clip the source or use a file with smaller tiles. A zone
