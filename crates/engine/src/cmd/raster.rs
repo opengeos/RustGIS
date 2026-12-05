@@ -1376,7 +1376,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                     RasterRenderer::ShadedRelief { terrain_type, flats, generalize, texture, adapt, .. } => {
                         (terrain_type, flats, generalize, texture, adapt)
                     }
-                    _ => (0.0, None, 0.0, 0.0),
+                    _ => (0.0, None, 0.0, 0.0, 0.0),
                 };
                 RasterRenderer::ShadedRelief {
                     band: bi,
@@ -1519,10 +1519,11 @@ fn relief_aerial(v: Option<f64>) -> Result<f64, String> {
 /// the maps `range` (a file written by hand, #3434 review) set to the nearest `raster.symbology`
 /// takes, as it is drawn: past the widest, the widest; below 0 or not a number, none. Said, with
 /// the layers, their maps and how many, as a project opens, maps are imported, layer files are
-/// added and an offline area's map opens.
-pub(crate) fn say_generalize_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: impl Fn(&rustgis_map::Layer) -> bool) {
+/// added and an offline area's map opens. Its light adapted to the landforms (#3149) likewise, within
+/// 0 to 45°.
+pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: impl Fn(&rustgis_map::Layer) -> bool) {
     let mut set = Vec::new();
-    for m in s.project.maps.get_mut(range).unwrap_or_default() {
+    for m in s.project.maps.get_mut(range.clone()).unwrap_or_default() {
         let map = m.name.clone();
         for l in m.layers.iter_mut().filter(|l| which(l)) {
             let name = l.name.clone();
@@ -1544,6 +1545,37 @@ pub(crate) fn say_generalize_out_of_range(s: &mut Session, range: std::ops::Rang
         _ => s.notify(
             format!(
                 "{} Shaded Reliefs had a generalisation outside 0 to {GENERALIZE_MAX} m, so each is set to the nearest it can be: {}",
+                set.len(),
+                set.join(", ")
+            ),
+            false,
+        ),
+    }
+    // Its light adapted to the landforms (#3149): past 45°, 45°; below 0 or not a number, none.
+    let max = rustgis_map::adapt::ADAPT_MAX;
+    let mut set = Vec::new();
+    for m in s.project.maps.get_mut(range).unwrap_or_default() {
+        let map = m.name.clone();
+        for l in m.layers.iter_mut().filter(|l| which(l)) {
+            let name = l.name.clone();
+            if let Some(RasterRenderer::ShadedRelief { adapt, .. }) = l.raster.as_mut().map(|r| &mut r.style.renderer)
+                && !(0.0..=max).contains(adapt)
+            {
+                let to = if *adapt > max { max } else { 0.0 };
+                set.push(format!("{name} in {map} ({adapt}°, now {to}°)"));
+                *adapt = to;
+            }
+        }
+    }
+    match set.as_slice() {
+        [] => {}
+        [one] => s.notify(
+            format!("{one}: its Shaded Relief's light adapted to the landforms was outside 0 to {max}°, so it is set to the nearest it can be"),
+            false,
+        ),
+        _ => s.notify(
+            format!(
+                "{} Shaded Reliefs had their light adapted to the landforms outside 0 to {max}°, so each is set to the nearest it can be: {}",
                 set.len(),
                 set.join(", ")
             ),

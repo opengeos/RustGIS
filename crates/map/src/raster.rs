@@ -1265,7 +1265,10 @@ enum Grid {
         low: f64,
         high: f64,
     },
-    Turns { azimuth: f64, adapt: f64 },
+    Turns {
+        azimuth: f64,
+        adapt: f64,
+    },
 }
 
 impl Grid {

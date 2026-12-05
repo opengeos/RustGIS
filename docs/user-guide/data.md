@@ -1940,10 +1940,10 @@ about 30° is safe: a large turn brings the light round toward the south in plac
 tend to see relief inverted. 0, the default, lights everything from one azimuth. The turns are
 worked out once for the layer's band, mask, azimuth and setting, off the map's frame on the desktop
 (like cast shadows: drawn without them for the moment that takes, then with them, and an export
-waits); they hold about 7 times the band's memory while worked out and a byte a cell after, and a
+waits); they hold about 6 times the band's memory while worked out (more for a raster a row or a column wide) and a byte a cell after, and a
 DEM past the memory planned for them is drawn with one light, which is said. In the browser they
-are worked out for rasters of at most 500,000 cells. In a script, `"adapt": 30` sets it, and `null`
-or 0 removes it.
+are worked out for rasters of at most 500,000 cells. A value outside 0 to 45 in a file written by hand is set to the nearest and
+said as it opens. In a script, `"adapt": 30` sets it, and `null` or 0 removes it.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

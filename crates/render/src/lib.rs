@@ -5932,7 +5932,14 @@ fn render_frame(
                 };
                 let (shadow, sky) = (lit(rl.cast_shadows(false, owner, shadows_landed)), lit(rl.sky_view(false, owner, shadows_landed)));
                 let texture = lit(rl.texture_light(false, owner, shadows_landed));
-                let turns = lit(rl.light_turns(false, owner, shadows_landed));
+                // The light's turns still to come are said as such, not as shadows (#3149).
+                let turns = match rl.light_turns(false, owner, shadows_landed) {
+                    rustgis_map::raster::CastShadows::Pending if full_res_rasters => {
+                        TURNS_TO_COME.with(|c| c.set(true));
+                        None
+                    }
+                    got => lit(got),
+                };
                 let light = raster::Lights {
                     shadow: shadow.as_deref().map(Vec::as_slice),
                     sky: sky.as_deref().map(Vec::as_slice),
@@ -10730,6 +10737,9 @@ thread_local! {
     static NO_TILE_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A frame drawn at full resolution had cast shadows still to come (see [`shadows_said`]).
     static SHADOWS_TO_COME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A frame drawn at full resolution had its light's turns toward the landforms still to come
+    /// (#3149, see [`shadows_said`]).
+    static TURNS_TO_COME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Why layers drawn on this thread were drawn without their cast shadows, each said once (see
     /// [`shadows_said`]).
     static SHADOW_NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -10748,8 +10758,28 @@ pub struct ShadowsSaid {
     /// changes from one frame to the next.
     pub keys: Vec<String>,
     /// Some were drawn without them still being worked out (on the interface's thread, which
-    /// doesn't wait): drawn again once they land, they show them.
+    /// doesn't wait): drawn again once they land, they show them. Any of the light grids: cast
+    /// shadows, sky, texture or the light's turns.
     pub to_come: bool,
+    /// Of those, cast shadows, sky visibility or texture.
+    pub shadows_to_come: bool,
+    /// Of those, the light's turns toward the landforms (#3149): drawn with one light meanwhile.
+    pub turns_to_come: bool,
+}
+
+impl ShadowsSaid {
+    /// What was drawn without grids still to come, naming which, or none when none was.
+    pub fn to_come_text(&self) -> Option<String> {
+        let what = match (self.shadows_to_come, self.turns_to_come) {
+            (true, true) => "the cast shadows, sky visibility, texture or light adapted to the landforms",
+            (true, false) => "the cast shadows, sky visibility or texture",
+            (false, true) => "the light adapted to the landforms (drawn with one light)",
+            (false, false) => return None,
+        };
+        Some(format!(
+            "made without {what} still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
+        ))
+    }
 }
 
 /// Runs `f`, which draws maps or pages on this thread, and gives what its frames said of their
@@ -10774,7 +10804,8 @@ fn take_said() -> ShadowsSaid {
             notices.push(e);
         }
     }
-    ShadowsSaid { notices, keys, to_come: SHADOWS_TO_COME.with(|c| c.replace(false)) }
+    let (shadows_to_come, turns_to_come) = (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false)));
+    ShadowsSaid { notices, keys, to_come: shadows_to_come || turns_to_come, shadows_to_come, turns_to_come }
 }
 
 /// Starts the kind of what an export or page says of a layer drawn from less than it needs; what
@@ -10839,13 +10870,16 @@ pub(crate) fn without_tile_wait<T>(f: impl FnOnce() -> T) -> T {
 /// Runs `f`, which draws one frame, and whether that frame had cast shadows still to come; what
 /// frames before it said is kept for [`shadows_said`].
 pub(crate) fn frame_with_shadows_to_come<T>(f: impl FnOnce() -> T) -> (T, bool) {
-    let before = SHADOWS_TO_COME.with(|c| c.replace(false));
+    let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false)));
     let out = f();
-    let to_come = SHADOWS_TO_COME.with(|c| c.replace(before));
-    if to_come {
+    let now = (SHADOWS_TO_COME.with(|c| c.replace(before.0)), TURNS_TO_COME.with(|c| c.replace(before.1)));
+    if now.0 {
         SHADOWS_TO_COME.with(|c| c.set(true));
     }
-    (out, to_come)
+    if now.1 {
+        TURNS_TO_COME.with(|c| c.set(true));
+    }
+    (out, now.0 || now.1)
 }
 
 /// Waits for the cast shadows, sky and texture of the map's Shaded Relief layers drawn in `view` (visible, in
@@ -10898,9 +10932,10 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     // What it says of cast shadows (still to come, layers drawn without them) is the last pass's
     // to say: an earlier one's may have been drawn again with them. What frames before it said
     // is kept (see `shadows_said`).
-    let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), take_shadow_notices());
+    let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), take_shadow_notices(), TURNS_TO_COME.with(|c| c.replace(false)));
     let r = complete_passes(map, view, record, failed_source, env);
     SHADOWS_TO_COME.with(|c| c.set(before.0 || c.get()));
+    TURNS_TO_COME.with(|c| c.set(before.2 || c.get()));
     let drawn = take_shadow_notices();
     // A layer drawn from less than it needs (a tile layer whose tiles failed, a raster read in
     // place drawn from a coarser level) leaves its part empty or coarse, which in a finished
@@ -10951,6 +10986,7 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
         }
         drawn_at = now;
         SHADOWS_TO_COME.with(|c| c.set(false));
+        TURNS_TO_COME.with(|c| c.set(false));
         take_shadow_notices();
         r = render_cpu(map, view, true, record, failed_source, env)?;
     }
@@ -11098,7 +11134,8 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     let revisions = archive_revisions([&*map]);
     // Layers drawn without their cast shadows are said as gaps, not as tile layers that failed;
     // what frames before it said is kept for `shadows_said`.
-    let (before, before_come) = (take_shadow_notices(), SHADOWS_TO_COME.with(|c| c.replace(false)));
+    let (before, before_come) =
+        (take_shadow_notices(), (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false))));
     // So is what it approximated: its own, said with it.
     let approximated_before = approximations::keep();
     let r = render_exported(map, view).map(|mut r| {
@@ -11108,7 +11145,14 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
         r.pixmap = pm.into_pixmap();
         r
     });
-    let (shadows, to_come) = (take_shadow_notices(), SHADOWS_TO_COME.with(|c| c.replace(before_come)));
+    let (shadows, to_come) = (
+        take_shadow_notices(),
+        ShadowsSaid {
+            shadows_to_come: SHADOWS_TO_COME.with(|c| c.replace(before_come.0)),
+            turns_to_come: TURNS_TO_COME.with(|c| c.replace(before_come.1)),
+            ..ShadowsSaid::default()
+        },
+    );
     SHADOW_NOTICES.with(|n| *n.borrow_mut() = before);
     let approximated = approximations::take();
     approximations::restore(approximated_before);
@@ -11116,11 +11160,8 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     // Tile layers that couldn't be drawn are among what it approximated (see `complete`).
     let mut gaps: Vec<_> = shadows.into_iter().map(rustgis_data::loss::Note::from).collect();
     gaps.extend(approximated);
-    if to_come {
-        gaps.push(
-            "made without the cast shadows, sky visibility or texture still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
-                .into(),
-        );
+    if let Some(text) = to_come.to_come_text() {
+        gaps.push(text.into());
     }
     if r.tiles_pending {
         gaps.push("some tiles were still on their way when the export stopped waiting, so parts of tile layers are empty: export again once the map has drawn them".into());
@@ -19788,3 +19829,21 @@ mod obstacle_labels_tests;
 
 #[cfg(test)]
 mod stack_labels_tests;
+
+#[cfg(test)]
+mod to_come_tests {
+    use super::ShadowsSaid;
+
+    /// What was drawn without grids still to come names which (#3149): cast shadows and the like,
+    /// the light's turns toward the landforms, both, or nothing.
+    #[test]
+    fn the_notice_names_the_grids_still_to_come() {
+        let said = |shadows_to_come, turns_to_come| ShadowsSaid { shadows_to_come, turns_to_come, ..ShadowsSaid::default() };
+        assert_eq!(said(false, false).to_come_text(), None);
+        let shadows = said(true, false).to_come_text().unwrap_or_default();
+        assert!(shadows.contains("cast shadows, sky visibility or texture") && !shadows.contains("landforms"), "{shadows}");
+        let turns = said(false, true).to_come_text().unwrap_or_default();
+        assert!(turns.contains("light adapted to the landforms") && !turns.contains("cast shadows"), "{turns}");
+        assert!(said(true, true).to_come_text().unwrap_or_default().contains("texture or light adapted to the landforms"));
+    }
+}

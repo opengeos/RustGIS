@@ -96,17 +96,31 @@ const ONE_THREAD_BELOW: usize = 64 * 1024;
 /// What the work plans for when the memory isn't known: 768 MiB.
 const FLOOR: usize = 768 << 20;
 
-/// The bytes [`turns`] holds while it works for `r`, at its most: the heights, the axes' two grids
-/// and a smoothing's sums and weights with their turned copies (4 bytes a cell each), and the turn
-/// grid kept (1).
-pub fn turns_bytes(r: &Raster) -> usize {
-    (r.width as usize).saturating_mul(r.height as usize).saturating_mul(29)
+/// The bytes [`turns`] holds while it works for `r` on `threads` threads, at its most: while one
+/// axis grid is smoothed, the heights, both axis grids (one being smoothed, the other's smoothing
+/// or itself) and the turn grid kept (13 bytes a cell), beside the smoothing's own work: its sums
+/// and weights and the copy it turns them into (12 bytes a cell), or its sums and weights and each
+/// worker's line buffers (three `f64` lines as long as a row or a column, with the boxes' reach
+/// either side), whichever is more. A grid a row or a column wide, whose lines are as long as
+/// itself, holds most.
+pub fn turns_bytes(r: &Raster, threads: usize) -> usize {
+    let (w, h) = (r.width as usize, r.height as usize);
+    let cells = w.saturating_mul(h);
+    let threads = if cells < ONE_THREAD_BELOW { 1 } else { threads.max(1) };
+    let reach: usize = box_radii(MAJOR_SIGMA).iter().sum();
+    let lines = [(w, h), (h, w)]
+        .into_iter()
+        .map(|(len, count)| threads.clamp(1, count.max(1)).saturating_mul(len.saturating_add(2 * reach).saturating_mul(24)))
+        .max()
+        .unwrap_or(0);
+    let work = cells.saturating_mul(12).max(cells.saturating_mul(8).saturating_add(lines));
+    cells.saturating_mul(13).saturating_add(work)
 }
 
 /// The turn of the light on each cell of `band` (see [`byte_turn`]), row by row as the raster's
 /// pixels are, for a sun at `azimuth` and the layer's `adapt` (0 to [`ADAPT_MAX`] degrees). Cells
 /// that are no data or masked, and every cell when `adapt` is 0, have none. It holds what
-/// [`turns_bytes`] counts (about 7 times a `Float32` band) and refuses past what
+/// [`turns_bytes`] counts (about 6 times a `Float32` band for most grids) and refuses past what
 /// [`rustgis_data::memory::planned`] gives ([`Unlit::TurnsTooLarge`]). Lines are split over up to
 /// `threads` threads, each the same as on one, and it looks at `stop` and the run's Cancel
 /// ([`rustgis_data::progress`]) between lines.
@@ -136,7 +150,7 @@ fn turns_within(
 ) -> Result<Vec<u8>, Unlit> {
     let (w, h) = (r.width as usize, r.height as usize);
     let cells = w.checked_mul(h).ok_or(Unlit::NoMemory)?;
-    let bytes = turns_bytes(r);
+    let bytes = turns_bytes(r, threads);
     if bytes > limit {
         return Err(Unlit::TurnsTooLarge { bytes, limit });
     }
@@ -192,8 +206,13 @@ fn turns_within(
         }
     }
     drop(general);
-    let ax = gaussian(&ax, w, h, TURN_SIGMA, threads, &check)?;
-    let ay = gaussian(&ay, w, h, TURN_SIGMA, threads, &check)?;
+    // Each axis grid is let go as soon as its smoothing is made, so at most three of these grids are
+    // held beside a smoothing's work (see `turns_bytes`).
+    let sx = gaussian(&ax, w, h, TURN_SIGMA, threads, &check)?;
+    drop(ax);
+    let sy = gaussian(&ay, w, h, TURN_SIGMA, threads, &check)?;
+    drop(ay);
+    let (ax, ay) = (sx, sy);
     // Each cell's turn from its smoothed axis, the axis's length weighting it as the slope did.
     let mut raw = filled(cells, f32::NAN)?;
     for ((t, x), (y, z)) in raw.iter_mut().zip(&ax).zip(ay.iter().zip(&heights)) {
@@ -263,7 +282,7 @@ fn pass_lines(
     }
     let lines = grid.len() / len;
     let per = lines.div_ceil(threads.clamp(1, lines.max(1))).max(1);
-    each_part(grid.chunks_mut(per * len).collect(), |part: &mut [f32]| {
+    crate::shadow::each_part(grid.chunks_mut(per * len).collect(), |part: &mut [f32]| {
         let (mut line, mut buf, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
         for cells in part.chunks_mut(len) {
             check()?;
@@ -293,7 +312,7 @@ fn transposed(
     }
     let per = len.div_ceil(threads.clamp(1, len)).max(1);
     let parts: Vec<(usize, &mut [f32])> = out.chunks_mut(per * lines).enumerate().collect();
-    each_part(parts, |(k, part): (usize, &mut [f32])| {
+    crate::shadow::each_part(parts, |(k, part): (usize, &mut [f32])| {
         for (n, turned) in part.chunks_mut(lines).enumerate() {
             check()?;
             let col = k * per + n;
@@ -304,31 +323,6 @@ fn transposed(
         Ok(())
     })?;
     Ok(out)
-}
-
-/// Runs `run` on each of `parts`, each on a thread of its own when there is more than one (a
-/// thread the system refuses runs its part here: it costs speed, not the grid).
-fn each_part<P: Send>(parts: Vec<P>, run: impl Fn(P) -> Result<(), Unlit> + Sync) -> Result<(), Unlit> {
-    if parts.len() <= 1 {
-        return parts.into_iter().try_for_each(run);
-    }
-    let run = &run;
-    let slots: Vec<std::sync::Mutex<Option<P>>> = parts.into_iter().map(|p| std::sync::Mutex::new(Some(p))).collect();
-    let take = |slot: &std::sync::Mutex<Option<P>>| slot.lock().ok().and_then(|mut p| p.take());
-    let results = std::thread::scope(|scope| {
-        let mut refused = Vec::new();
-        let mut handles = Vec::new();
-        for slot in &slots {
-            match std::thread::Builder::new().spawn_scoped(scope, move || take(slot).map_or(Ok(()), run)) {
-                Ok(handle) => handles.push(handle),
-                Err(_) => refused.push(slot),
-            }
-        }
-        let mut results: Vec<Result<(), Unlit>> = refused.into_iter().filter_map(take).map(run).collect();
-        results.extend(handles.into_iter().map(|h| h.join().unwrap_or(Err(Unlit::Failed))));
-        results
-    });
-    results.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -408,6 +402,26 @@ mod tests {
         assert!(byte_turn(across[a.1 * n + a.0]).abs() < 5.0);
         // The same on any number of threads.
         assert_eq!(turns(&dem, 0, &mask, 315.0, 30.0, 4, &stop).unwrap(), grid);
+        // Large enough for several threads (past `ONE_THREAD_BELOW`), the same bit for bit too.
+        let large = ridge("adapt-large", 300);
+        let one = turns(&large, 0, &mask, 315.0, 30.0, 1, &stop).unwrap();
+        assert_eq!(turns(&large, 0, &mask, 315.0, 30.0, 4, &stop).unwrap(), one);
+        assert_eq!(turns(&large, 0, &mask, 315.0, 30.0, 7, &stop).unwrap(), one);
+    }
+
+    /// The memory planned: 25 bytes a cell on an ordinary grid, and more for one a row wide, whose
+    /// lines are as long as itself.
+    #[test]
+    fn the_plan_counts_the_grids_and_the_line_buffers() {
+        let square = ridge("adapt-plan", 300);
+        let cells = 300 * 300;
+        assert_eq!(turns_bytes(&square, 1), 25 * cells);
+        assert_eq!(turns_bytes(&square, 8), 25 * cells, "eight workers' lines fit in the smoothing's copy");
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 30.0, pixel_width: 30.0, pixel_height: -30.0 };
+        let n = 100_000usize;
+        let row =
+            Raster::new("adapt-row", n as u32, 1, vec![vec![1.0; n]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        assert!(turns_bytes(&row, 1) > 13 * n + 8 * n + 24 * n, "{}", turns_bytes(&row, 1));
     }
 
     fn r_value(r: &Raster, c: usize, row: usize) -> f32 {
@@ -430,7 +444,7 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         assert_eq!(turns(&r, 0, &RasterMask::default(), 315.0, 30.0, 1, &stop), Err(Unlit::Stopped));
         let stop = AtomicBool::new(false);
-        let bytes = turns_bytes(&r);
+        let bytes = turns_bytes(&r, 1);
         assert_eq!(
             turns_within(&r, 0, &RasterMask::default(), 315.0, 30.0, 1, &stop, bytes - 1),
             Err(Unlit::TurnsTooLarge { bytes, limit: bytes - 1 })

@@ -8724,6 +8724,21 @@ fn shaded_relief_keeps_its_adapted_light() {
         }
         other => panic!("{other:?}"),
     }
+    // With texture shading (#3146) too: both grids land, and an export waits for and draws both.
+    // (No command sets the texture yet: set on the layer as a project holds it.)
+    for rl in s.map_mut().layers.iter_mut().filter_map(|l| l.raster.as_mut()) {
+        if let rustgis_map::RasterRenderer::ShadedRelief { texture, .. } = &mut rl.style.renderer {
+            *texture = 0.5;
+        }
+    }
+    let rl = s.map().layers.iter().find_map(|l| l.raster.as_ref()).unwrap().clone();
+    let texture = rl.texture_light(true, (0, 1), || {});
+    assert!(matches!(texture, rustgis_map::raster::CastShadows::Ready(_)), "{texture:?}");
+    assert!(matches!(rl.light_turns(true, (0, 1), || {}), rustgis_map::raster::CastShadows::Ready(_)), "adapt kept beside texture");
+    let png = std::env::temp_dir().join(format!("rustgis-adapt-texture-{}.png", std::process::id()));
+    let out = s.run("share.exportMap", &json!({"path": png.display().to_string(), "width": 200, "height": 150}));
+    let _ = std::fs::remove_file(&png);
+    out.unwrap();
     s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": 45})).unwrap();
     let text = saved(&mut s);
     assert!(text.contains("\"adapt\":45.0") && text.contains("shaded-relief-adapt"), "saved, and required by name");
@@ -8751,6 +8766,45 @@ fn shaded_relief_keeps_its_adapted_light() {
     let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap();
     assert_eq!(adapt(&Session::new(fixture.clone())), 30.0);
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-adapt"]));
+}
+
+/// A Shaded Relief's light adapted to the landforms outside 0 to 45° in a file (written by hand)
+/// is set to the nearest, past 45° to 45° and below 0 to none, as the project opens, and said with
+/// how many (#3149 review); the fixture, inside the range, says nothing.
+#[test]
+fn an_adapted_light_out_of_range_in_a_file_is_set_within_it_and_said() {
+    use rustgis_map::RasterRenderer;
+    let adapt = |l: &rustgis_map::Layer| match l.raster.as_ref().map(|r| &r.style.renderer) {
+        Some(RasterRenderer::ShadedRelief { adapt, .. }) => *adapt,
+        other => panic!("{other:?}"),
+    };
+    let said =
+        |s: &Session| s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("adapted to the landforms")).collect::<Vec<_>>();
+    let clean = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap();
+    let mut quiet = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut quiet, clean.clone());
+    assert!(said(&quiet).is_empty(), "{:?}", said(&quiet));
+    let mut text = serde_json::to_value(&clean).unwrap();
+    let layer = text["maps"][0]["layers"][0].clone();
+    text["maps"][0]["layers"][0]["raster"]["style"]["renderer"]["ShadedRelief"]["adapt"] = json!(90.0);
+    let mut second = layer;
+    second["id"] = json!(2);
+    second["name"] = json!("dem2");
+    second["raster"]["style"]["renderer"]["ShadedRelief"]["adapt"] = json!(-3.0);
+    text["maps"][0]["layers"].as_array_mut().unwrap().push(second);
+    let lossy = Project::from_json(&text.to_string()).unwrap();
+    let mut s = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut s, lossy);
+    let layers = &s.project.maps[0].layers;
+    assert_eq!((adapt(&layers[0]), adapt(&layers[1])), (45.0, 0.0));
+    let notes = said(&s);
+    assert!(
+        notes.len() == 1
+            && notes[0].starts_with("2 Shaded Reliefs")
+            && notes[0].contains("dem in Map (90°, now 45°)")
+            && notes[0].contains("dem2 in Map (-3°, now 0°)"),
+        "{notes:?}"
+    );
 }
 
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0

@@ -3981,10 +3981,20 @@ mod tests {
     fn bilinear_relief_blends_the_cast_shadows_too() {
         // Cell 2 in full shadow in every row, the others lit.
         let light: Vec<u8> = [255, 255, 0, 255, 255, 255].repeat(3);
-        let nearest =
-            relief_row(Resampling::Nearest, None, &[], Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None }, false);
-        let bilinear =
-            relief_row(Resampling::Bilinear, None, &[], Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None }, false);
+        let nearest = relief_row(
+            Resampling::Nearest,
+            None,
+            &[],
+            Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None },
+            false,
+        );
+        let bilinear = relief_row(
+            Resampling::Bilinear,
+            None,
+            &[],
+            Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None },
+            false,
+        );
         let (lit, dark) = (nearest[149].unwrap(), nearest[249].unwrap());
         assert!(dark < lit && nearest[198] == Some(lit) && nearest[199] == Some(dark), "{lit} {dark}");
         assert_eq!((bilinear[149], bilinear[249]), (Some(lit), Some(dark)));
