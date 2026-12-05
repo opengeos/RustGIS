@@ -343,7 +343,12 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
         if built_in(gone).is_some() {
             return Err(format!("\"{gone}\" is a built-in relief preset, which can't be removed"));
         }
-        let key = saved.keys().find(|k| same(k, gone)).cloned().ok_or_else(|| format!("no relief preset is saved as \"{gone}\""))?;
+        let key = saved.keys().find(|k| same(k, gone)).cloned().ok_or_else(|| match unread.keys().find(|k| same(k, gone)) {
+            Some(held) => format!(
+                "\"{held}\" is a saved relief preset this version can't use (a newer RustGIS may have saved it), so it is kept as it is and can't be removed here"
+            ),
+            None => format!("no relief preset is saved as \"{gone}\""),
+        })?;
         saved.remove(&key);
         // What a restart would read now, read now: a second entry under the name, or one passed
         // over at the limit, takes the room, so it can be applied and removed in turn.

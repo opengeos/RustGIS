@@ -8904,6 +8904,9 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     assert!(crate::cmd::relief_presets::same("Ação", "AÇÃO"));
     // A name held by an entry passed over is said as saved but unusable, not as no preset.
     s.relief_presets_unread.insert("Elsewhere".into(), json!({"glow": 3}));
+    let e = s.run("raster.saveReliefPreset", &json!({"remove": "elsewhere"})).unwrap_err();
+    assert!(e.contains("\"Elsewhere\"") && e.contains("can't be removed here"), "{e}");
+    assert!(s.relief_presets_unread.contains_key("Elsewhere"), "kept as it was");
     let e = s.run("raster.reliefPreset", &json!({"preset": "ELSEWHERE"})).unwrap_err();
     assert!(e.contains("is saved, but this version can't use it"), "{e}");
     // A kept preset with a setting a newer RustGIS saved isn't saved over, so it isn't lost.
