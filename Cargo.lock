@@ -5582,6 +5582,7 @@ version = "0.9.0"
 dependencies = [
  "egui",
  "egui_kittest",
+ "rustgis-data",
  "rustgis-ui-egui",
  "serde_json",
  "web-time",

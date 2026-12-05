@@ -381,9 +381,10 @@ pub(crate) fn join_field_prepared(
     // the new columns are new memory.
     let mut joined: Vec<Vec<Value>> = transfer_indices.iter().map(|_| Vec::with_capacity(target_len)).collect();
 
+    let excess_columns = target.features.width() > target.fields.len();
     for t_feat in target.features.rows() {
         crate::control::check()?;
-        if t_feat.values().len() > target.fields.len() {
+        if excess_columns && t_feat.values().skip(target.fields.len()).any(|v| !v.is_null()) {
             return Err(format!(
                 "target feature {} has {} attributes, exceeding schema field count {}",
                 t_feat.id(),
@@ -1188,6 +1189,11 @@ mod tests {
         };
         let err = join_field(&target, &source, &opts).unwrap_err();
         assert!(err.contains("exceeding schema field count"));
+
+        target.features.set_value(0, 1, Value::Null);
+        let (out, _) = join_field(&target, &source, &opts).unwrap();
+        assert_eq!(out.features.width(), 2);
+        assert_eq!(out.value(0, 1), &Value::Text("ok".into()));
     }
 
     #[test]

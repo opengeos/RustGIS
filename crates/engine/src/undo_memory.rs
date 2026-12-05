@@ -832,13 +832,7 @@ fn rows(project: &Project) -> impl Iterator<Item = &Features> {
         .filter(|features| !features.is_empty())
 }
 
-/// What an allocation of `bytes` takes from the system allocator: a header and 16-byte rounding,
-/// 32 bytes at the least (glibc's malloc; others are alike). It is most of a short text's cost:
-/// a layer of short texts measured about 0.74 GB a copy where its bytes alone came to 0.54
-/// (#2431). Nothing is allocated for none.
-pub(crate) fn block(bytes: usize) -> usize {
-    if bytes == 0 { 0 } else { bytes.saturating_add(8 + 15).max(32) & !15 }
-}
+pub(crate) use rustgis_data::memory::allocation_block as block;
 
 #[cfg(test)]
 mod tests {

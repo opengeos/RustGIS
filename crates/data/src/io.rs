@@ -7075,11 +7075,21 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
     };
     let mut losses = TextLosses::default();
     // Converted a run at a time, on several threads where that pays; only their geometry is.
-    let all: Vec<crate::RowRef<'_>> = ds.features.rows().collect();
-    let mut rest: &[crate::RowRef<'_>] = &all;
-    while !rest.is_empty() {
-        let (run, after) = rest.split_at(run_of(rest, 8192, 1 << 16)?);
-        rest = after;
+    let mut rows = ds.features.rows().peekable();
+    let mut run = Vec::new();
+    while rows.peek().is_some() {
+        let mut vertices = 0usize;
+        run.clear();
+        for row in rows.by_ref().take(8192) {
+            crate::progress::check()?;
+            if let Some(g) = row.geometry() {
+                g.for_each_coord(|_| vertices = vertices.saturating_add(1));
+            }
+            run.push(row);
+            if vertices >= 1 << 16 {
+                break;
+            }
+        }
         let mut placed: Vec<crate::Feature> =
             run.iter().map(|f| crate::Feature { id: f.id(), geometry: f.geometry().cloned(), attrs: Vec::new() }).collect();
         project_each_leaving_out(&mut placed, &to, false)?;
@@ -7087,23 +7097,6 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
         losses += TextLosses::of_rows(rows, &ds.fields, ds.geometry_type, ext, name_field);
     }
     Ok(losses)
-}
-
-/// How many of `features` to take next: at most `most` and at least one, ended once they hold
-/// `vertices` vertices or more.
-fn run_of(features: &[crate::RowRef<'_>], most: usize, vertices: usize) -> Result<usize> {
-    let (mut n, mut held) = (0usize, 0usize);
-    for f in features.iter().take(most) {
-        crate::progress::check()?;
-        if n > 0 && held >= vertices {
-            break;
-        }
-        if let Some(g) = f.geometry() {
-            g.for_each_coord(|_| held += 1);
-        }
-        n += 1;
-    }
-    Ok(n)
 }
 
 /// KML fields whose name is blank once trimmed, with values in the placemarks written: each is

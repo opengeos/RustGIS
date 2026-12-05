@@ -274,8 +274,8 @@ pub struct Feature {
 mod rows_copy {
     use std::cell::RefCell;
 
-    /// The hook, and how many more bytes copies may take before it is called.
-    type Hook = (Box<dyn FnOnce()>, u64);
+    /// The hook and its remaining allowance. None calls it on the first shared copy.
+    type Hook = (Box<dyn FnOnce()>, Option<u64>);
 
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -284,15 +284,24 @@ mod rows_copy {
     /// Counts a copy of `bytes` against the room left, calling the hook (taken out first, so it
     /// runs once and may itself change rows) when the copy doesn't fit in it.
     pub(super) fn fire(bytes: usize) {
+        charge(bytes, true);
+    }
+
+    pub(super) fn allocate(bytes: usize) {
+        charge(bytes, false);
+    }
+
+    fn charge(bytes: usize, copy: bool) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         let due = HOOK
             .try_with(|h| {
                 let mut h = h.borrow_mut();
                 match h.as_mut() {
-                    Some((_, room)) if bytes < *room => {
+                    Some((_, Some(room))) if bytes <= *room => {
                         *room -= bytes;
                         None
                     }
+                    Some((_, None)) if !copy => None,
                     _ => h.take().map(|(hook, _)| hook),
                 }
             })
@@ -314,7 +323,7 @@ mod rows_copy {
         }
     }
 
-    pub(super) fn with<R>(room: u64, hook: Box<dyn FnOnce()>, f: impl FnOnce() -> R) -> (R, bool) {
+    pub(super) fn with<R>(room: Option<u64>, hook: Box<dyn FnOnce()>, f: impl FnOnce() -> R) -> (R, bool) {
         let previous = HOOK.try_with(|h| h.borrow_mut().replace((hook, room))).unwrap_or(None);
         let restore = Restore(Some(previous));
         let result = f();
@@ -330,14 +339,14 @@ mod rows_copy {
 /// before writing keeps them. Any shared rows `f` copies call it, not only those it set out to
 /// change. A hook set before is put back afterwards.
 pub fn before_rows_copy<R>(hook: Box<dyn FnOnce()>, f: impl FnOnce() -> R) -> (R, bool) {
-    rows_copy::with(0, hook, f)
+    rows_copy::with(None, hook, f)
 }
 
-/// [`before_rows_copy`], calling `hook` only once the copies `f` makes no longer fit in `room`
-/// bytes: an edit copies only the parts of the rows it changes, so one that changes a few values
+/// [`before_rows_copy`], calling `hook` once the copies and new column buffers tracked during `f`
+/// no longer fit in `room` bytes: an edit copies only the parts it changes, so one that changes a few values
 /// fits in memory that is free and needs no older Undo step freed for it.
 pub fn before_rows_copy_past<R>(room: u64, hook: Box<dyn FnOnce()>, f: impl FnOnce() -> R) -> (R, bool) {
-    rows_copy::with(room, hook, f)
+    rows_copy::with(Some(room), hook, f)
 }
 
 /// A dataset's features, shared until changed: cloning them (an undo snapshot, a copy of the
@@ -361,6 +370,7 @@ pub struct Features {
 }
 
 pub use columns::Table;
+use columns::measured;
 
 /// One piece of a layer's storage that copies of it share (a part of a column, or of the ids or
 /// geometry), without keeping it: what Undo's memory budget counts once however many snapshots
@@ -390,31 +400,14 @@ impl Piece {
     /// allocator's header and rounding); 0 once nothing holds it.
     pub fn measure(&self, block: impl Fn(usize) -> usize) -> usize {
         let Some(held) = self.held.upgrade() else { return 0 };
-        let vec = |cap: usize, size: usize| block(cap.saturating_mul(size));
         if let Some(values) = held.downcast_ref::<Vec<Value>>() {
-            return values.iter().fold(vec(values.capacity(), size_of::<Value>()), |n, v| {
-                n.saturating_add(match v {
-                    Value::Text(s) => block(s.capacity()),
-                    _ => 0,
-                })
-            });
+            return measured(values, &block);
         }
         if let Some(ids) = held.downcast_ref::<Vec<u64>>() {
-            return vec(ids.capacity(), size_of::<u64>());
+            return measured(ids, &block);
         }
         if let Some(geoms) = held.downcast_ref::<Vec<Option<Geometry>>>() {
-            let ring = |r: &Vec<Coord>| vec(r.capacity(), size_of::<Coord>());
-            let parts = |p: &Vec<Vec<Coord>>| p.iter().fold(vec(p.capacity(), size_of::<Vec<Coord>>()), |n, r| n.saturating_add(ring(r)));
-            return geoms.iter().fold(vec(geoms.capacity(), size_of::<Option<Geometry>>()), |n, g| {
-                n.saturating_add(match g {
-                    None | Some(Geometry::Point(_)) => 0,
-                    Some(Geometry::MultiPoint(p)) => ring(p),
-                    Some(Geometry::Line(p)) => parts(p),
-                    Some(Geometry::Polygon(p)) => {
-                        p.iter().fold(vec(p.capacity(), size_of::<Vec<Vec<Coord>>>()), |n, r| n.saturating_add(parts(r)))
-                    }
-                })
-            });
+            return measured(geoms, &block);
         }
         0
     }
@@ -549,6 +542,7 @@ impl IntoIterator for Features {
     }
 }
 
+/// Borrows each row as a [`RowRef`]. Use [`RowRef::to_feature`] when an owned row is needed.
 impl<'a> IntoIterator for &'a Features {
     type Item = RowRef<'a>;
     type IntoIter = row_access::RowsIter<'a>;
@@ -581,7 +575,22 @@ impl schemars::JsonSchema for Features {
 
 impl<'de> Deserialize<'de> for Features {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Features, D::Error> {
-        Vec::<Feature>::deserialize(d).map(Features::from)
+        let rows = Vec::<Feature>::deserialize(d)?;
+        let width = rows.iter().map(|row| row.attrs.len()).max().unwrap_or(0);
+        let padding = rows.iter().fold(0usize, |n, row| n.saturating_add(width - row.attrs.len()));
+        // One anomalously wide row can otherwise multiply a small saved layer into a huge
+        // dense table before project repair has a chance to report excess attributes.
+        const PADDING_FLOOR: usize = 64 << 20;
+        const PADDING_CEILING: usize = 512 << 20;
+        let bytes = padding.saturating_mul(size_of::<Value>());
+        if bytes > PADDING_FLOOR && bytes > memory::planned(PADDING_FLOOR, PADDING_CEILING, 1) {
+            return Err(serde::de::Error::custom(
+                "row widths would add too much attribute padding: repair the layer's extra attributes before opening it",
+            ));
+        }
+        let mut features = Features::default();
+        features.try_extend_read(rows, width).map_err(|_| serde::de::Error::custom("not enough memory to store the layer's rows"))?;
+        Ok(features)
     }
 }
 
@@ -1571,7 +1580,8 @@ impl Dataset {
             Ok::<(), String>(())
         })?;
         let width = results.features.width();
-        for (i, stored) in restored {
+        for (restored_row, (i, stored)) in restored.into_iter().enumerate() {
+            stop_when_asked(restored_row)?;
             for (k, field) in results.fields.iter().enumerate().take(width) {
                 let v = self.field_index(&field.name).and_then(|j| stored.values().nth(j)).cloned().unwrap_or(Value::Null);
                 results.features.set_value(i, k, v);
@@ -1918,7 +1928,7 @@ mod tests {
             ds
         };
         let mut ds = made(48.0);
-        let (held, copied) = rows_copy::with(0, Box::new(|| {}), || ds.hold_in(utm));
+        let (held, copied) = before_rows_copy(Box::new(|| {}), || ds.hold_in(utm));
         held.unwrap();
         assert!(!copied && ds.coord_crs() == utm, "converted where the rows are");
         let Some(Geometry::Point(c)) = ds.features[0].geometry else { panic!("no point") };
@@ -2029,6 +2039,43 @@ mod tests {
         // Said in words, read back as a cancel by those that wrap it.
         assert!(matches!(ds.in_lonlat().map_err(DataError::of_conversion), Err(DataError::Cancelled)));
         assert!(matches!(DataError::of_conversion("no such system".into()), DataError::Format(_)));
+    }
+
+    #[test]
+    fn row_copies_can_use_all_the_available_room() {
+        let (_, fired) = before_rows_copy_past(10, Box::new(|| panic!("these copies fit")), || {
+            rows_copy::fire(4);
+            rows_copy::fire(6);
+        });
+        assert!(!fired);
+        assert!(before_rows_copy_past(10, Box::new(|| {}), || rows_copy::fire(11)).1);
+        assert!(before_rows_copy(Box::new(|| {}), || rows_copy::fire(0)).1);
+    }
+
+    #[test]
+    fn building_a_new_column_charges_for_its_cells_before_installing_it() {
+        let mut features = Features::from(vec![Feature::new(1, None, vec![])]);
+        let budget = memory::allocation_block(size_of::<Value>()) as u64;
+        let ((), fired) = before_rows_copy_past(budget - 1, Box::new(|| {}), || features.add_column(Value::Null));
+        assert!(fired);
+        assert_eq!(features.value(0, 0), &Value::Null);
+        let ((), fired) = before_rows_copy(Box::new(|| panic!("no existing column was copied")), || features.add_column(Value::Null));
+        assert!(!fired);
+    }
+
+    #[test]
+    fn cancellation_reaches_restoring_attributes_to_unplaced_rows() {
+        let mut ds = Dataset::new("held", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.held_in = raster::Crs::Epsg(4269);
+        ds.push(Some(Geometry::Point(Coord::new(1000.0, 1000.0))), vec![Value::Text("stored".into())]);
+        let mut result = Dataset::new("result", GeometryType::Point, ds.fields.clone());
+        result.push(None, vec![Value::Null]);
+        let restored = ds.results_from_lonlat(result.clone()).unwrap();
+        assert_eq!(restored.features.value(0, 0), &Value::Text("stored".into()));
+        // One check for the unplaced scan, one before write-back and one for its geometry.
+        let probe = std::sync::Arc::new(progress::tests::Counted { after_checks: Some(3), ..Default::default() });
+        let _guard = progress::install(Some(probe));
+        assert!(matches!(ds.results_from_lonlat(result), Err(e) if e == DataError::Cancelled.to_string()));
     }
 
     /// A merge in longitude/latitude written back to a held dataset: what it left as it was stays

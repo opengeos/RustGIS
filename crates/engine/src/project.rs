@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use rustgis_data::loss::LossCode;
-use rustgis_data::{Dataset, Feature, Field, GeometryType};
+use rustgis_data::{Dataset, Features, Field, GeometryType};
 use rustgis_map::Map;
 use serde::{Deserialize, Serialize};
 
@@ -674,7 +674,8 @@ struct TableFile {
     name: String,
     geometry_type: GeometryType,
     fields: Vec<Field>,
-    features: Vec<Feature>,
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<rustgis_data::Feature>"))]
+    features: Features,
     #[serde(default)]
     source: Option<String>,
     #[serde(default)]
@@ -701,7 +702,7 @@ impl From<TableFile> for Table {
                 name,
                 geometry_type,
                 fields,
-                features: features.into(),
+                features,
                 source,
                 dbf_encoding,
                 crs,
@@ -3678,4 +3679,22 @@ mod login_binding_tests {
         project.map_mut().tiles[0].time_urls.clear();
         assert_eq!(project.saved_text(None).unwrap().1.layer_addresses(), 0, "a clean tile loses no login");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn opening_a_ragged_table_bounds_dense_padding() {
+    let fixture = include_str!("../../../schema/fixtures/ragged_table.rgis");
+    let clean = Project::from_json(fixture).unwrap();
+    let read = &clean.tables[0].dataset.features;
+    assert_eq!(read.value(0, 0), &rustgis_data::Value::Null);
+    assert_eq!(read.value(1, 0), &rustgis_data::Value::Text("Second".into()));
+
+    // A small file with one wide row would otherwise allocate over 512 MiB of padding.
+    let mut expanded: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    let mut rows = vec![expanded["tables"][0]["features"][0].clone(); 6_000];
+    rows.push(serde_json::json!({"id": 6001, "geometry": null, "attrs": vec!["Null"; 5000]}));
+    expanded["tables"][0]["features"] = serde_json::Value::Array(rows);
+    let error = Project::from_json(&expanded.to_string()).unwrap_err();
+    assert!(error.contains("too much attribute padding"), "{error}");
 }

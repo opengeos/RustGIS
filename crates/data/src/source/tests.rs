@@ -769,6 +769,50 @@ fn materialize_refuses_oversized_and_incomplete_sources() {
     assert_eq!(report.skipped, 1);
 }
 
+#[test]
+fn whole_read_budget_includes_padding_when_a_later_batch_widens() {
+    struct Ragged(SourceInfo);
+    impl FeatureSource for Ragged {
+        fn info(&self) -> &SourceInfo {
+            &self.0
+        }
+        fn read(&self, _: &Request) -> Result<Batch> {
+            let mut features = Vec::new();
+            let batch = self.visit_chunks(None, usize::MAX, &mut |chunk| {
+                features.extend(chunk);
+                Ok(())
+            })?;
+            Ok(Batch { features, ..batch })
+        }
+        fn visit_chunks(&self, _: Option<Extent>, _: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+            visit((0..16).map(|id| Feature::new(id, None, vec![])).collect())?;
+            visit(vec![Feature::new(16, None, vec![Value::Null; 64])])?;
+            Ok(Batch { matched: 17, complete: true, ..Batch::default() })
+        }
+    }
+    let source = Ragged(SourceInfo {
+        name: "ragged".into(),
+        format: "Test",
+        geometry_type: GeometryType::None,
+        fields: vec![],
+        extent: Extent::EMPTY,
+        count: Some(17),
+        crs: "EPSG:4326".into(),
+        indexed: false,
+        notes: Default::default(),
+        zm_dropped: false,
+    });
+    assert!(
+        matches!(read_chunks(&source, 4096, Some("padding exceeds the budget")), Err(DataError::Format(e)) if e == "padding exceeds the budget")
+    );
+    assert!(
+        matches!(materialize_up_to(&source, 4096, "padding exceeds the budget"), Err(DataError::Format(e)) if e == "padding exceeds the budget")
+    );
+    let (_, read) = read_chunks(&source, 1 << 20, None).unwrap();
+    assert_eq!((read.len(), read.width()), (17, 64));
+    assert_eq!(read.value(0, 63), &Value::Null);
+}
+
 /// A whole read of a source that can be read a chunk at a time holds what one read gives, and is
 /// refused once its features outgrow the memory budget (#1111).
 #[test]

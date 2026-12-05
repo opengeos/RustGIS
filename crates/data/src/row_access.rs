@@ -234,6 +234,11 @@ impl Features {
         self.table.bytes()
     }
 
+    /// Heap storage these rows will hold after conversion to columns.
+    pub fn held_bytes_for_rows(rows: &[Feature]) -> usize {
+        crate::Table::held_bytes_for_rows(rows)
+    }
+
     /// Row `row`, if there is one.
     #[inline]
     pub fn row(&self, row: usize) -> Option<RowRef<'_>> {
@@ -315,8 +320,8 @@ impl Features {
         Ok(old)
     }
 
-    /// Says whether there is the memory for `n` more rows, before a tool pushes them: running out
-    /// partway would be a crash. Nothing changes; rows are stored in parts that grow as they fill.
+    /// Advisory allocator check for tools that push rows individually. It does not hold a
+    /// reservation. Readers reserve their actual destination vectors via `try_extend_read`.
     pub fn try_reserve_rows(&mut self, n: usize) -> Result<(), std::collections::TryReserveError> {
         // The parts' vectors of values, ids and geometry for `n` rows, asked for and given back.
         let cells = n.saturating_mul(self.width().saturating_add(2));
@@ -405,10 +410,7 @@ impl Features {
     /// there isn't one per row.
     pub fn with_geometry(&self, geometry: Vec<Option<Geometry>>) -> Result<Features, Vec<Option<Geometry>>> {
         let n = geometry.len();
-        if n != self.len() {
-            return Err(geometry);
-        }
-        let Some(table) = self.table.with_geometry(geometry) else { return Err(Vec::new()) };
+        let table = self.table.with_geometry(geometry)?;
         Ok(Features { table: Arc::new(table), shapes: Default::default(), max_id: Some(n as u64), id_floor: 0 })
     }
 
@@ -443,8 +445,8 @@ impl Features {
         if values.len() != self.len() || field >= self.table.ncols() {
             return Err(values);
         }
-        let (t, _) = self.table_mut(false);
-        t.replace_column(field, values, true)
+        let (t, mut copy) = self.table_mut(false);
+        t.replace_column(field, values, true, &mut copy)
     }
 
     /// Sets column `field` to `values`, one per row in order, dropping the old ones (Calculate
@@ -454,8 +456,8 @@ impl Features {
         if values.len() != self.len() || field >= self.table.ncols() {
             return Err(values);
         }
-        let (t, _) = self.table_mut(false);
-        t.replace_column(field, values, false).map(drop)
+        let (t, mut copy) = self.table_mut(false);
+        t.replace_column(field, values, false, &mut copy).map(drop)
     }
 
     /// From now on, new rows ([`crate::Dataset::push`]) are given ids above `id`, even once the rows
@@ -515,6 +517,14 @@ impl Features {
         t.extend(rows, &mut copy);
     }
 
+    /// Appends rows to a fresh reader-owned table, propagating allocation failures. A reader
+    /// discards the table if allocation fails.
+    pub(crate) fn try_extend_read(&mut self, rows: Vec<Feature>, width: usize) -> Result<(), std::collections::TryReserveError> {
+        self.max_id = None;
+        let (table, _) = self.table_mut(true);
+        table.try_extend_read(rows, width)
+    }
+
     /// Removes row `row`, moving the rows after it up one, and returns it; `None`, and nothing
     /// changes, when there is no row `row`.
     pub fn remove_row(&mut self, row: usize) -> Option<Feature> {
@@ -566,8 +576,9 @@ impl Features {
     /// Runs `f` on every row's id and geometry, as features without values, for work that rewrites
     /// geometry in place (a change of coordinate system); the geometry and ids are put back by
     /// position afterwards, the values untouched. Geometry is moved, not copied, except out of
-    /// parts a copy of the layer (an Undo snapshot) holds. `f` must leave the rows in place: rows
-    /// it adds are dropped, and rows it removes leave the rows after them as they were.
+    /// parts a copy of the layer (an Undo snapshot) holds. The slice keeps row positions and count.
+    /// Changes made by `f` are put back even when it returns an error. Callers doing fallible work
+    /// use a copy and discard it on error, since taking a geometry before failing can leave it empty.
     pub fn with_geometry_rows<R>(&mut self, f: impl FnOnce(&mut [Feature]) -> R) -> R {
         let (t, mut copy) = self.table_mut(true);
         let mut rows = t.take_geometry(&mut copy);
