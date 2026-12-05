@@ -1285,15 +1285,11 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     // drawn, which the map says of the layer it draws ([`Layer::unplaced`]).
                     let (lonlat, _) = l.dataset.in_lonlat_leaving_out()?;
                     layer.dataset.held_in = rustgis_data::raster::Crs::LonLat;
-                    layer.dataset.features = lonlat
-                        .features
-                        .iter()
-                        .map(|f| {
-                            let mut f = f.clone();
-                            f.geometry = f.geometry.as_ref().map(sketch);
-                            f
-                        })
-                        .collect();
+                    let mut features = rustgis_data::Features::default();
+                    for f in lonlat.features.rows() {
+                        features.push_parts(f.id(), f.geometry().map(sketch), f.values().cloned().collect());
+                    }
+                    layer.dataset.features = features;
                     layer.touch_geometry();
                     layer.selection.clear();
                     layer.labels.enabled = false;
