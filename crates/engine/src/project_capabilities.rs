@@ -531,13 +531,18 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
 /// reader runs it without the key, saying nothing, so ridges along the light would vanish. Read as
 /// the command reads it (its type, and a numeric string is its number): `null` and 0 ask for one
 /// light, which an older reader draws, a turn it refuses is never saved, and another renderer reads
-/// none.
+/// none. A recorded `raster.reliefPreset` step's settings are read the same way.
 fn command_sets_adapt(id: &str, params: &Value) -> bool {
     match id {
         "raster.symbology" => {
             crate::cmd::raster::symbology_is_relief(params)
                 && crate::cmd::f(params, "adapt").is_some_and(|v| crate::cmd::raster::relief_adapt(Some(v)).is_ok_and(|a| a > 0.0))
         }
+        // A recorded preset step holds the preset's settings, which carry the adapted light too.
+        "raster.reliefPreset" => params
+            .get("settings")
+            .and_then(|s| crate::cmd::f(s, "adapt"))
+            .is_some_and(|v| crate::cmd::raster::relief_adapt(Some(v)).is_ok_and(|a| a > 0.0)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_adapt)),
         _ => false,
     }
@@ -3666,6 +3671,10 @@ mod tests {
             // Commands an older reader doesn't have, whatever they are given.
             (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "classic"})),
             (&["raster-relief-preset"], "raster.saveReliefPreset", json!({"remove": "Mine"})),
+            // A recorded preset step whose settings adapt the light needs that too; none, null or 0 don't.
+            (&["shaded-relief-adapt", "raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"adapt": 30}})),
+            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"adapt": 0}})),
+            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"adapt": null}})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {}})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "hillshade", "flats": {"amount": "0.5"}})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0}})),
