@@ -181,7 +181,8 @@ pub fn render_region(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInf
 /// How far past a map frame's box, in millimetres, its border and grid labels may reach.
 fn frame_reach(e: &rustgis_map::layout::Element) -> f64 {
     match &e.kind {
-        // Outside, as far as a label of 16 characters, longer than any a grid writes (#3847).
+        // Outside, as far as 16 ems of its labels' size, wider than any label a real coordinate
+        // system gives (#3847).
         ElementKind::MapFrame { grid: Some(g), border_width, .. } if g.labels_outside() => {
             10.0 + (g.label_size * 16.0 + border_width.max(0.0)) / PT_PER_MM
         }
