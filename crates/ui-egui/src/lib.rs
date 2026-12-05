@@ -4437,15 +4437,17 @@ impl RustGisApp {
             }
             finished = again;
             (id, &finished)
-        } else if id == "raster.reliefPreset" && params.get("settings").is_none_or(Value::is_null) {
+        } else if id == "raster.reliefPreset" {
             // A preset is named: a saved one lives in this app's preferences, and a built-in one
-            // may change between versions. The step holds the settings it applied, so a replay
-            // elsewhere lights the layer the same.
+            // may change between versions. The step holds the settings it applied (those given
+            // with it, as they are), so a replay elsewhere lights the layer the same.
             let mut again = params.clone();
-            let name = params.get("preset").and_then(Value::as_str).unwrap_or_default();
-            let settings = rustgis_engine::cmd::relief_presets::settings_of(&self.session, name);
-            if let (Some(o), Some(settings)) = (again.as_object_mut(), settings) {
-                o.insert("settings".into(), Value::Object(settings));
+            if params.get("settings").is_none_or(Value::is_null) {
+                let name = params.get("preset").and_then(Value::as_str).unwrap_or_default();
+                let settings = rustgis_engine::cmd::relief_presets::settings_of(&self.session, name);
+                if let (Some(o), Some(settings)) = (again.as_object_mut(), settings) {
+                    o.insert("settings".into(), Value::Object(settings));
+                }
             }
             // The pane names the layer by its id, which another map's layer can have: the step
             // names it by its name, unless another layer of the map shares that name (case aside).
@@ -4674,7 +4676,17 @@ impl RustGisApp {
     /// changed them (#3150), with the entries this version passed over as they were. Not for an
     /// embedded session, which leaves the host's preferences alone.
     fn save_relief_presets(&mut self) {
-        if self.session.relief_presets == self.ui.relief_presets_saved || self.ui.relief_presets_unreadable {
+        if self.session.relief_presets == self.ui.relief_presets_saved {
+            return;
+        }
+        // The preference couldn't be read, so it is never written over: a preset saved or removed
+        // now lasts until the app closes, and that is said as it happens, not only at launch.
+        if self.ui.relief_presets_unreadable {
+            self.ui.relief_presets_saved = self.session.relief_presets.clone();
+            self.session.notify(
+                tl!("The saved relief presets couldn't be read when the app started, so this change isn't kept with the preferences: it lasts until the app closes.").to_string(),
+                true,
+            );
             return;
         }
         // Entries passed over are written back as they were: `raster.saveReliefPreset` refuses a
@@ -9817,6 +9829,16 @@ mod record_tests {
         assert_eq!(held.len(), 51, "50 kept (the one past the limit read in the room freed) and the unusable one: none dropped");
         assert!(again.session.relief_presets.contains_key("zOver"), "room now: the one past the limit is read");
         assert_eq!(again.session.relief_presets_unread.get("Bad"), Some(&json!(3)), "kept as it was");
+        // Preferences that can't be read are never written over, and a change is said as it is made.
+        if let Ok(mut p) = prefs.lock() {
+            p.insert(crate::RELIEF_PRESETS_PREF.to_string(), "[1]".to_string());
+        }
+        let mut broken = start(&prefs);
+        broken.session.relief_presets.insert("New".into(), json!({}));
+        let mark = broken.session.notices.len();
+        broken.save_relief_presets();
+        assert!(broken.session.notices[mark..].iter().any(|n| n.text.contains("lasts until the app closes")));
+        assert_eq!(prefs.lock().ok().and_then(|p| p.get(crate::RELIEF_PRESETS_PREF).cloned()), Some("[1]".to_string()), "left as it was");
     }
 
     /// A relief preset is recorded with the settings it applied (#3150), so a replay doesn't
@@ -9833,6 +9855,12 @@ mod record_tests {
             steps.iter().map(|s| s.params.clone()).collect::<Vec<_>>(),
             [json!({"preset": "mine", "settings": {"altitude": 30}}), json!({"preset": "x", "settings": {"zFactor": 2}})]
         );
+        // Settings given with the step are kept as they are, and its layer is named all the same.
+        let (first_id, first_name) = app.session.map().layers.first().map(|l| (l.id, l.name.clone())).unwrap_or_default();
+        app.ws.recording = Some(Vec::new());
+        app.record_step("raster.reliefPreset", &json!({"layer": first_id, "preset": "x", "settings": {"zFactor": 3}}), None);
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(steps.first().map(|s| s.params.clone()), Some(json!({"layer": first_name, "preset": "x", "settings": {"zFactor": 3}})));
         // A layer named by its id, which another map's layer can have, is recorded by its name.
         let (id, name) = app.session.map().layers.first().map(|l| (l.id, l.name.clone())).unwrap_or_default();
         app.ws.recording = Some(Vec::new());
