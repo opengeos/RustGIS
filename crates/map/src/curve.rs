@@ -301,7 +301,24 @@ pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
     // of the channels whose curves follow (composite first): a header that doesn't read as a count
     // is read so, the curves then going to the channels its bits name.
     let by_count = if second > 0 && usize::from(second) <= ACV_MAX_CURVES {
-        curves_from(bytes, (0..usize::from(second)).collect()).map(|(read, _)| read)
+        curves_from(bytes, (0..usize::from(second)).collect()).map(|(mut read, end)| {
+            // A `Crv ` extension after the curves names each curve's channel: where it holds
+            // other curves for the composite, red, green or blue, it is the one read.
+            if let Some(ext) = extension(bytes, end) {
+                let mut named = AcvRead::default();
+                for (slot, points) in ext {
+                    match Channel::ALL.get(slot) {
+                        Some(&c) => named.curve.set(c, points),
+                        None if !is_identity(&points) => named.dropped += 1,
+                        None => {}
+                    }
+                }
+                if named.curve != read.curve {
+                    read = named;
+                }
+            }
+            read
+        })
     } else {
         Err(format!("{}: it says it holds {second} curves", not()))
     };
@@ -311,8 +328,8 @@ pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
             // curve isn't re-read with its curves going to the wrong channels.
             let slots: Vec<usize> = (0..16).filter(|b| second & (1 << b) != 0).collect();
             match curves_from(bytes, slots) {
-                // The whole file, or its curves then Adobe's `Crv ` extension block after them.
-                Ok((read, end)) if end == bytes.len() || bytes.get(end..).is_some_and(|rest| rest.starts_with(b"Crv ")) => Ok(read),
+                // The whole file, or its curves then a whole, valid `Crv ` extension after them.
+                Ok((read, end)) if end == bytes.len() || extension(bytes, end).is_some() => Ok(read),
                 _ => Err(e),
             }
         }
@@ -320,9 +337,49 @@ pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
     }
 }
 
+/// A `Crv ` extension block at `at` running exactly to the end of `bytes`: the signature, a version
+/// word (4), a count, then for each curve its channel index (0 the composite, then the channels) and
+/// its points, as a curve is stored above. Each curve with its channel; none for anything else, so a
+/// tail that only starts like one is not taken for it. (The layout is as Adobe's Photoshop file
+/// format describes the extension; not checked here against the published page.)
+fn extension(bytes: &[u8], at: usize) -> Option<Vec<(usize, Vec<Point>)>> {
+    let rest = bytes.get(at..)?;
+    if !rest.starts_with(b"Crv ") {
+        return None;
+    }
+    let mut pos = at + 4;
+    let mut word = || -> Option<u16> {
+        let b = bytes.get(pos..pos + 2)?;
+        pos += 2;
+        Some(u16::from_be_bytes([b.first().copied()?, b.get(1).copied()?]))
+    };
+    if word()? != 4 {
+        return None;
+    }
+    let count = usize::from(word()?);
+    if count == 0 || count > ACV_MAX_CURVES {
+        return None;
+    }
+    let mut curves = Vec::with_capacity(count);
+    for _ in 0..count {
+        let slot = usize::from(word()?);
+        let n = usize::from(word()?);
+        if !(2..=ToneCurve::MAX_POINTS).contains(&n) {
+            return None;
+        }
+        let mut raw = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (output, input) = (word()?, word()?);
+            raw.push([f64::from(input), f64::from(output)]);
+        }
+        curves.push((slot, checked_points(&raw).ok()?));
+    }
+    (pos == bytes.len()).then_some(curves)
+}
+
 /// The curves of a curves file from its fifth byte, the `i`-th going to the channel of slot
 /// `slots[i]` (composite, red, green, blue; a slot past them is counted as dropped when it changes
-/// tones). Bytes after the curves are left: a version 4 file goes on with the same curves again.
+/// tones). Bytes after the curves are left to the caller, a `Crv ` extension ([`extension`]).
 /// With the curves, where they end.
 fn curves_from(bytes: &[u8], slots: Vec<usize>) -> Result<(AcvRead, usize), String> {
     let not = || "not a Photoshop curves file (.acv)".to_string();
@@ -480,10 +537,42 @@ mod tests {
         let read = read_acv(&bitmap).unwrap();
         assert_eq!((read.curve.red.clone(), read.curve.blue.clone()), (vec![[0, 20], [255, 255]], vec![[0, 0], [255, 200]]));
         assert!(read.curve.all.is_empty() && read.curve.green.is_empty());
-        // Adobe's `Crv ` extension after the curves of a version 1 bitmap file is accepted.
+        // A whole `Crv ` extension after a version 1 bitmap file's curves is accepted; a tail that
+        // only starts like one isn't (a count file short of its curves stays refused, not re-read
+        // as a bitmap that sends its curve to green).
+        let ext = |curves: &[(u16, &[[u16; 2]])]| {
+            let mut e = b"Crv ".to_vec();
+            e.extend_from_slice(&4u16.to_be_bytes());
+            e.extend_from_slice(&(curves.len() as u16).to_be_bytes());
+            for (slot, pts) in curves {
+                e.extend_from_slice(&slot.to_be_bytes());
+                e.extend_from_slice(&(pts.len() as u16).to_be_bytes());
+                for [input, output] in pts.iter() {
+                    e.extend_from_slice(&output.to_be_bytes());
+                    e.extend_from_slice(&input.to_be_bytes());
+                }
+            }
+            e
+        };
         let mut extended = bitmap.clone();
-        extended.extend_from_slice(b"Crv \0\0\0\x01");
+        extended.extend(ext(&[(1, &[[0, 20], [255, 255]]), (3, &[[0, 0], [255, 200]])]));
         assert_eq!(read_acv(&extended).map(|r| r.curve), read_acv(&bitmap).map(|r| r.curve));
+        let mut short = vec![0, 1, 0, 4, 0, 2, 0, 0, 0, 0, 0, 255, 0, 255];
+        short.extend_from_slice(b"Crv ");
+        assert!(read_acv(&short).is_err(), "a tail that only starts like an extension");
+        // A version 4 file whose extension names other curves for its channels: those are read.
+        let mut c4 = ToneCurve::default();
+        c4.set(Channel::Red, vec![[0, 10], [255, 240]]);
+        let mut v4 = write_acv(&c4);
+        v4.extend(ext(&[(2, &[[0, 30], [255, 220]])]));
+        let read4 = read_acv(&v4).unwrap();
+        assert!(read4.curve.red.is_empty() && read4.curve.green == vec![[0, 30], [255, 220]], "{:?}", read4.curve);
+        // A bitmap of slots 1 and 4: the second curve has no channel, so it is counted as dropped.
+        let mut slot4 = vec![0, 1, 0, 0x12];
+        slot4.extend_from_slice(&[0, 2, 0, 20, 0, 0, 0, 255, 0, 255]);
+        slot4.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 200, 0, 255]);
+        let read = read_acv(&slot4).unwrap();
+        assert_eq!((read.curve.red.clone(), read.dropped), (vec![[0, 20], [255, 255]], 1));
         for junk in
             [&b""[..], &[0, 1], &[0, 2, 0, 1], &[0, 1, 0, 1, 0, 2, 0, 0], &[0, 1, 0, 1, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0], &[0, 1, 255, 255]]
         {

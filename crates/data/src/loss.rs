@@ -188,7 +188,7 @@ loss_codes! {
     DroppedCurve => (
         "dropped.curve",
         Dropped,
-        "A curves file held more curves than the composite, red, green and blue that a raster layer's tone curve has, and those that change tones were not read, often a CMYK or Lab file's curves past its fourth. A curves file doesn't record its colour mode, so its first four curves are always read as composite, red, green and blue (a version 1 file whose header is a bitmap of channels, each curve to the channel its bit names).",
+        "A curves file held curves a raster layer's tone curve has no channel for (past the fourth in a file that lists them in order, often a CMYK or Lab file's, or in a slot past blue in a version 1 file whose header is a bitmap of channels), and those that change tones were not read. A curves file doesn't record its colour mode: curves listed in order are read as composite, red, green and blue, and a bitmap header's go to the channels its bits name.",
         "Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.",
     ),
     DroppedReference => (
