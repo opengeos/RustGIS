@@ -1735,7 +1735,8 @@ For a remote GeoTIFF read in place (HTTP or S3), RustGIS keeps the strong ETag f
 response that reads the TIFF header, or Last-Modified when there is no strong ETag, and compares
 it with later range responses.
 If that validator changes or disappears, the read fails. Add the raster's web address again
-with **Add Data**, then run the query again. Cached headers share one revalidation at most every
+with **Add Data**, then run the query again. If it was added through a saved S3 connection,
+browse that same connection and add the object again. Cached headers share one revalidation at most every
 five seconds, so repeated draws do not each make a request. Failed revalidation probes leave the
 cached snapshot available; any data ranges still check their own responses.
 Decoded tiles belong to the header that read them, so a new header cannot reuse an old version's

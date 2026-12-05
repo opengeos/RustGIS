@@ -240,9 +240,11 @@ pub struct Window {
 
 /// Tiles whose read failed lately, and until when they aren't asked for again ([`RETRY`] after, or
 /// as long as their server asked to be left), so a map drawn again and again doesn't ask for them
-/// each time. The map is drawn again when that time comes.
-pub(super) fn failed() -> &'static Mutex<HashMap<(String, usize, u32), Instant>> {
-    static F: OnceLock<Mutex<HashMap<(String, usize, u32), Instant>>> = OnceLock::new();
+/// each time. A cooldown belongs to its header, so neither an earlier failure nor a late old
+/// completion suppresses tiles of a replacement. The map is drawn again when the wait ends.
+type FailedKey = (String, usize, u32, u64);
+pub(super) fn failed() -> &'static Mutex<HashMap<FailedKey, Instant>> {
+    static F: OnceLock<Mutex<HashMap<FailedKey, Instant>>> = OnceLock::new();
     F.get_or_init(Mutex::default)
 }
 
@@ -254,7 +256,7 @@ const MAX_FAILED: usize = 4096;
 /// then; a dropped or retired read is no resource failure (see [`crate::cache::keep_failure`]):
 /// not remembered, it is asked for again when it is drawn next, and the tiles that
 /// pushed it out draw the map as they land.
-fn tile_landed(key: (String, usize, u32), r: &Result<Bands, String>) {
+fn tile_landed(key: FailedKey, r: &Result<Bands, String>) {
     match r {
         Err(e)
             if e == super::REACH_CHANGED
@@ -289,13 +291,13 @@ pub(super) fn forget_failed(file: Option<&str>) {
 
 /// Forgets the failed tiles of every file `of` picks.
 pub(super) fn forget_failed_where(of: impl Fn(&str) -> bool) {
-    failed().lock().unwrap_or_else(|e| e.into_inner()).retain(|(u, _, _), _| !of(u));
+    failed().lock().unwrap_or_else(|e| e.into_inner()).retain(|(u, ..), _| !of(u));
 }
 
-fn forget_failed_in(f: &mut HashMap<(String, usize, u32), Instant>, file: Option<&str>) {
+fn forget_failed_in(f: &mut HashMap<FailedKey, Instant>, file: Option<&str>) {
     match file {
         None => f.clear(),
-        Some(file) => f.retain(|(u, _, _), _| u != file),
+        Some(file) => f.retain(|(u, ..), _| u != file),
     }
 }
 
@@ -303,7 +305,7 @@ fn forget_failed_in(f: &mut HashMap<(String, usize, u32), Instant>, file: Option
 /// first; failing that, the one whose wait ends soonest (asked for again a little early, once)
 /// makes room, rather than the new one, which would be asked for again at each draw, whatever its
 /// server asked for.
-fn remember_failed(f: &mut HashMap<(String, usize, u32), Instant>, key: (String, usize, u32), until: Instant) {
+fn remember_failed(f: &mut HashMap<FailedKey, Instant>, key: FailedKey, until: Instant) {
     if f.len() >= MAX_FAILED && !f.contains_key(&key) {
         let now = Instant::now();
         f.retain(|_, at| now < *at);
@@ -361,7 +363,7 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
         f.retain(|_, until| now < *until);
         // Those failed lately wait; the map draws again when the first may be asked for.
         let mut next: Option<Instant> = None;
-        ask.retain(|c| match f.get(&(file.to_string(), level, *c)) {
+        ask.retain(|c| match f.get(&(file.to_string(), level, *c, info.id)) {
             Some(until) => {
                 next = Some(next.map_or(*until, |n| n.min(*until)));
                 false
@@ -378,7 +380,7 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
     // again at the next draw. The rest are asked for as the map draws again (a tile landing draws
     // it), and are on their way till then.
     for c in ask.into_iter().take(AT_ONCE) {
-        let key = (file.to_string(), level, c);
+        let key = (file.to_string(), level, c, info.id);
         get_tile(info.clone(), file.to_string(), level, c, Box::new(move |r| tile_landed(key, &r)));
         // A tile the file leaves out (a sparse file's) is kept at once: not waited for.
         if let Some(b) = tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), level, c), info.reach, info.id) {
@@ -391,7 +393,7 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
     let missing: Vec<u32> = chunks.iter().copied().filter(|c| !kept.contains_key(c)).collect();
     let (pending, waiting) = {
         let f = failed().lock().unwrap_or_else(|e| e.into_inner());
-        let failed_now = |c: &u32| f.contains_key(&(file.to_string(), level, *c));
+        let failed_now = |c: &u32| f.contains_key(&(file.to_string(), level, *c, info.id));
         (missing.iter().any(|c| !failed_now(c)), waiting || missing.iter().any(failed_now))
     };
     let (mut data, gaps) = assemble(&info, level, (c0, c1), (r0, r1), bands, |c| kept.get(&c).cloned());
@@ -690,7 +692,7 @@ mod tests {
     fn failed_tiles_make_room_for_the_newest() {
         let mut f = HashMap::new();
         let now = Instant::now();
-        let key = |i: u32| ("https://x.org/a.tif".to_string(), 0usize, i);
+        let key = |i: u32| ("https://x.org/a.tif".to_string(), 0usize, i, 0);
         for i in 0..MAX_FAILED as u32 {
             remember_failed(&mut f, key(i), now + std::time::Duration::from_secs(60 + u64::from(i)));
         }
@@ -708,7 +710,7 @@ mod tests {
     fn a_dropped_tile_isnt_remembered_as_failed() {
         let _turn = crate::cache::turn();
         let _alarm = crate::cache::alarm_turn();
-        let key = |c: u32| ("test://dropped.tif".to_string(), 0usize, c);
+        let key = |c: u32| ("test://dropped.tif".to_string(), 0usize, c, 0);
         tile_landed(key(1), &Err(crate::cache::DROPPED.to_string()));
         assert!(!failed().lock().unwrap().contains_key(&key(1)));
         tile_landed(key(2), &Err("HTTP 503".to_string()));
@@ -727,7 +729,7 @@ mod tests {
     fn review_replacement_is_not_a_tile_failure() {
         let _turn = crate::cache::turn();
         let _alarm = crate::cache::alarm_turn();
-        let key = ("https://retired-window.example/a.tif".into(), 0, 0);
+        let key = ("https://retired-window.example/a.tif".into(), 0, 0, 0);
         tile_landed(key.clone(), &Err(super::super::REMOTE_CHANGED.into()));
         assert!(!failed().lock().unwrap().contains_key(&key), "a replacement's tile must retry immediately");
     }
@@ -737,8 +739,8 @@ mod tests {
     #[test]
     fn failed_tiles_are_forgotten_with_their_file() {
         let until = Instant::now() + std::time::Duration::from_secs(60);
-        let a = ("test://forgotten-a.tif".to_string(), 0usize, 1u32);
-        let b = ("test://forgotten-b.tif".to_string(), 0usize, 1u32);
+        let a = ("test://forgotten-a.tif".to_string(), 0usize, 1u32, 0);
+        let b = ("test://forgotten-b.tif".to_string(), 0usize, 1u32, 0);
         let mut f = HashMap::new();
         remember_failed(&mut f, a.clone(), until);
         remember_failed(&mut f, b.clone(), until);

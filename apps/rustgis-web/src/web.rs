@@ -980,10 +980,11 @@ async fn fetch_reached(
             if whole_tail.is_some_and(|n| bytes.len() as u64 > n) {
                 return Err(message_with_address(&url, cache::NO_RANGES));
             }
-            Ok(cache::Fetched { validators: cache::Validators::from_headers(
+            let validators = cache::Validators::from_headers(
                 resp.headers().get("etag").ok().flatten().as_deref(),
                 resp.headers().get("last-modified").ok().flatten().as_deref(),
-            ), bytes, origin: address::Origin::named(&url).retain_binding(&bound)? })
+            );
+            Ok(cache::Fetched { validators, bytes, origin: address::Origin::named(&url).retain_binding(&bound)? })
         }
         .await;
         cache::check_still(&still)?;
