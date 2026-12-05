@@ -1130,6 +1130,12 @@ impl SourceLayer {
         self.display_read_said = self.reads;
         true
     }
+    /// [`SourceLayer::take_display_window`] for the map's own layer: not the window a copy of it
+    /// read first and gave as news ([`SourceLayer::take_noted`]), looked at already.
+    pub fn take_display_news(&mut self) -> bool {
+        self.take_display_window() && (self.noted_window.is_none() || self.noted_window != self.window.as_ref().map(WindowKey::from))
+    }
+
     /// The original local file, excluding embedded data, databases and query results.
     pub fn linked_file(&self) -> Option<&str> {
         if self.embedded.is_some() || self.postgis.is_some() || self.mysql.is_some() || self.sqlserver.is_some() {
@@ -2192,7 +2198,10 @@ impl SourceLayer {
         }
         let read = copy.window.as_ref().map(WindowKey::from);
         let news = read != self.window.as_ref().map(WindowKey::from) && read != self.noted_window;
-        self.noted_window = read.or(self.noted_window);
+        // Only a window given as news: one this layer holds may still be waiting for its own check.
+        if news {
+            self.noted_window = read;
+        }
         news
     }
 
@@ -2220,6 +2229,8 @@ impl SourceLayer {
         if self.query.as_ref().map(|q| (q.text.as_str(), q.fields.as_slice(), q.env.page.as_ref())) != text.map(|t| (t, fields, page)) {
             let reread = self.handle.as_ref().is_some_and(|h| h.visits_chunks())
                 || [text, self.query.as_ref().map(|q| q.text.as_str())].into_iter().flatten().any(rustgis_data::query::reads_row_number);
+            // A window read by another query keeps other rows: what a copy showed doesn't stand.
+            self.noted_window = None;
             self.query = text.map(|t| Query {
                 text: t.to_string(),
                 fields: fields.to_vec(),
@@ -2723,6 +2734,12 @@ mod tests {
         live.take_noted(&mut copy);
         (copy.window, copy.reads) = (Some(window), 3);
         assert!(!live.take_noted(&mut copy));
+        (live.window, live.reads) = (Some(window), 1);
+        assert!(!live.take_display_news());
+        // Read by another query, the same window is looked at.
+        live.set_query(Some("1 = 1"), &[], &Default::default());
+        (live.window, live.reads) = (Some(window), 2);
+        assert!(live.take_display_news());
     }
 
     /// Text read as null or not UTF-8, and other read notes, go back from a copy once.

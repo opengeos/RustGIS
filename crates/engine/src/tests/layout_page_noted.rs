@@ -210,9 +210,8 @@ fn nothing_is_taken_from_a_copy_of_a_source_opened_anew_since() {
     assert_eq!(said(&s, mark, "aren't dates"), 0);
 }
 
-#[test]
-fn ambiguous_areas_in_a_window_a_copy_read_are_said_once() {
-    let dir = Dir::new("areas");
+/// A project of one streamed layer with a ring whose area is ambiguous, labelled with it.
+fn polar(dir: &Dir) -> Session {
     let path = dir.0.join("polar.geojson");
     std::fs::write(
         &path,
@@ -220,7 +219,32 @@ fn ambiguous_areas_in_a_window_a_copy_read_are_said_once() {
     )
     .unwrap();
     let mut s = streamed(&path);
-    s.project.maps[0].layers[0].definition_query = Some("$area IS NULL OR $area > 0".into());
+    s.project.maps[0].layers[0].labels.default.by.text = Some("$area".into());
+    s
+}
+
+#[test]
+fn ambiguous_areas_a_copy_read_first_arent_said_again_by_the_map_view() {
+    let dir = Dir::new("areas-then-view");
+    let mut s = polar(&dir);
+    // The map view holds no window yet, as when only the page has drawn the layer.
+    s.notice_landed_rasters();
+    s.project.maps[0].layers[0].source.as_mut().unwrap().reset();
+    let mark = s.notice_mark();
+    let mut copy = s.page_maps();
+    read(copy.maps_mut());
+    s.land_noted(&mut copy);
+    assert_eq!(said(&s, mark, "area is ambiguous"), 1);
+    read(&mut s.project.maps);
+    s.notice_landed_rasters();
+    assert_eq!(s.project.maps[0].layers[0].source.as_ref().unwrap().error, None);
+    assert_eq!(said(&s, mark, "area is ambiguous"), 1);
+}
+
+#[test]
+fn ambiguous_areas_in_a_window_a_copy_read_are_said_once() {
+    let dir = Dir::new("areas");
+    let mut s = polar(&dir);
     let mark = s.notice_mark();
     for _ in 0..2 {
         let mut copy = s.page_maps();
