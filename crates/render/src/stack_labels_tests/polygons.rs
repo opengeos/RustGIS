@@ -337,19 +337,19 @@ fn a_stacking_polygons_slots_match_the_places_round_a_box() {
     assert_eq!(LabelPlacement::Center.alternatives().count(), ROUND_PLACES);
 }
 
-/// Only a class that may stack keeps its label when a lock's number has no place for it: another
-/// polygon's, as before, is left out rather than put somewhere it never was.
+/// A lock's number on two lines, one past those on one, brings a polygon that may stack back to its
+/// own place; any other number it has no place for leaves it out, as it does every polygon.
 #[test]
-fn a_polygon_that_does_not_stack_is_left_out_with_a_lock_it_has_no_place_for() {
+fn a_polygon_with_a_lock_it_has_no_place_for_is_left_out() {
     let v = view();
-    for stack in [false, true] {
+    for (stack, place, shown) in [(false, 1, false), (true, 1, true), (false, 5, false), (true, 5, false)] {
         let (mut m, id) = area(NAME, WIDE_AREA);
         class(&mut m, id).stack = stack;
         m.label_display.locked = true;
         placed(&mut m, &v, NAME).unwrap();
         for (_, w) in m.label_lock.as_mut().unwrap() {
-            w.place = 1;
+            w.place = place;
         }
-        assert_eq!(placed(&mut m, &v, NAME).is_some(), stack, "stack {stack}");
+        assert_eq!(placed(&mut m, &v, NAME).is_some(), shown, "stack {stack}, place {place}");
     }
 }
