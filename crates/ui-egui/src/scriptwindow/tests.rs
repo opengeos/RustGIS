@@ -405,3 +405,18 @@ fn a_window_that_cant_come_forward_asks_for_attention_and_says_what_it_waits_for
     run(&mut h, "ui.pane.script", Value::Null);
     assert!(asked_attention(viewport()));
 }
+
+#[test]
+fn what_the_main_window_asks_by_itself_is_told_too() {
+    let mut h = harness("", true);
+    detach(&mut h);
+    WINDOW.with_borrow_mut(|w| w.asked.clear());
+    // As a run lands: outside the script window's pass.
+    h.state_mut().ui.command_search = Some(String::new());
+    steps(&mut h);
+    assert!(asked_attention(ViewportId::ROOT));
+    // Once, not again each frame it stays up.
+    WINDOW.with_borrow_mut(|w| w.asked.clear());
+    steps(&mut h);
+    assert!(!asked_attention(ViewportId::ROOT));
+}

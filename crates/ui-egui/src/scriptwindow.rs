@@ -28,6 +28,9 @@ pub(crate) struct Detached {
     /// The box had the keys when the editor began to wait for the main window, which gives them
     /// back.
     refocus: bool,
+    /// What the main window had up as the window's last pass ended: what comes up between two, a
+    /// run's question, is told as what the window's own keys open.
+    seen: Asked,
 }
 
 /// `ui.script.window {"detached": …}`; without it, the other of the two.
@@ -102,7 +105,7 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
             app.workflow.script_window.asked = Some(false);
         }
-        let asked = asked_of_the_main_window(app);
+        let seen = std::mem::take(&mut app.workflow.script_window.seen);
         // Disabled, the box drops the keys: they are given back once the main window is answered,
         // as is a call for them that came meanwhile.
         if waits {
@@ -129,7 +132,10 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
         });
         crate::analysispane::script_details(app, &ctx);
         crate::fieldmenu::show(app, &ctx);
-        if asked_of_the_main_window(app) != asked {
+        let asked = asked_of_the_main_window(app);
+        app.workflow.script_window.seen = asked;
+        // Only as something comes up: an answered one leaves the user where they are.
+        if asked != seen && asked != Asked::default() {
             come_forward(&ctx, ViewportId::ROOT);
         } else if forward {
             come_forward(&ctx, viewport());
@@ -168,8 +174,11 @@ fn inside_the_app(app: &mut RustGisApp, ctx: &egui::Context, size: egui::Vec2, f
     }
 }
 
+/// The dialog up in the main window, and what else it may have up to be answered or used.
+type Asked = (Option<&'static str>, [bool; 5]);
+
 /// What the main window shows to be answered or used: it comes forward when this changes.
-fn asked_of_the_main_window(app: &RustGisApp) -> (Option<&'static str>, [bool; 5]) {
+fn asked_of_the_main_window(app: &RustGisApp) -> Asked {
     let up =
         [app.ui.command_search.is_some(), app.ui.backstage, crate::saveprompt::waiting(app), app.map.deleting.is_some(), app.mb.asking()];
     (app.dialogs.open, up)

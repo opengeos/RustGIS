@@ -1998,15 +1998,15 @@ itself, and accepting keeps that quote. Pasting adds nothing.
 
 The **Script** pane's **Detach** moves its editor to a window of its own, with the script's lines
 numbered: a system window on the desktop, a window inside the app in the browser. The pane's Script
-tab closes, and with no other tab the map takes its room. **Attach**, or closing the window, puts the editor back in the pane with the same
-script and results, and `ui.script.window` does either (`{"detached": true}` or `false`; the other
-of the two without it). While it is out, opening the Script pane says where the editor is and brings
-its window forward. In the desktop window the shortcuts with Ctrl (⌘) work as in the app, keys
-without it stay in the window, **Details…** and the right-click menu open there, and a dialog or the
-command search comes up in the main window, which comes forward; the editor waits while one asks,
-and says so. On Wayland a window can't raise itself: the system draws attention to it instead.
-The help of a command's parameters shows by the cursor, short, with **More**. The window isn't
-remembered the next time the app starts.
+tab closes, and with no other tab the map takes its room. **Attach**, or closing the window, puts
+the editor back in the pane with the same script and results, and `ui.script.window` does either
+(`{"detached": true}` or `false`; the other of the two without it). While it is out, opening the
+Script pane says where the editor is and brings its window forward. In the desktop window the
+shortcuts with Ctrl (⌘) work as in the app, keys without it stay in the window, **Details…** and
+the right-click menu open there, and a dialog or the command search comes up in the main window,
+which comes forward; the editor waits while one asks, and says so. On Wayland a window can't raise
+itself: the system draws attention to it instead. The help of a command's parameters shows by the
+cursor, short, with **More**. The window isn't remembered the next time the app starts.
 
 Ctrl+F (⌘+F on macOS) in the Script box opens a find bar over the box's top right, as a code editor
 does, with the selected text, if it is one line of up to 200 characters (the most each field takes:
