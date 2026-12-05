@@ -2124,7 +2124,7 @@ MIIE
                 recent[MAX_RECENT - 1]["future"] = json!({"a": 1});
                 recent[MAX_RECENT - 1]["extra"] = json!({"future": 2});
             }
-            let oldest = recent[MAX_RECENT - 1].clone();
+            let oldest = recent[MAX_RECENT - 1]["address"].clone();
             let stored = json!({"recent": recent}).to_string();
             let mut sources = Sources::from_json(&stored);
             sources.note(Source { kind: "file".into(), address: "/new.csv".into(), ..Source::default() });
@@ -2135,7 +2135,12 @@ MIIE
                 let saved: Value = serde_json::from_str(&sources.to_json()).unwrap();
                 assert_eq!(sources.recent.len(), MAX_RECENT);
                 assert_eq!(sources.kept.over, usize::from(with_details));
-                assert_eq!(saved["recent"].as_array().unwrap().iter().filter(|row| **row == oldest).count(), usize::from(with_details));
+                let rows: Vec<_> = saved["recent"].as_array().unwrap().iter().filter(|row| row["address"] == oldest).collect();
+                assert_eq!(rows.len(), usize::from(with_details));
+                if let Some(row) = rows.first() {
+                    assert_eq!(row["future"], json!({"a": 1}));
+                    assert_eq!(row["extra"], json!({"future": 2}));
+                }
             }
         }
     }
