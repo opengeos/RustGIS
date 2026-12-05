@@ -23256,22 +23256,8 @@ fn a_layouts_page_takes_a_colour() {
     assert!(saved["layouts"].as_array().unwrap().last().unwrap().get("paper").is_none());
 }
 
-/// An unknown basemap is refused with the names there are, and "none" means blank (#3742).
-#[test]
-fn an_unknown_basemap_names_the_basemaps() {
-    let mut s = Session::new(Project::default());
-    let e = s.run("map.basemap", &json!({"name": "nope"})).unwrap_err();
-    assert!(e.contains("'nope'"), "{e}");
-    for b in rustgis_map::Basemap::ALL {
-        assert!(e.contains(b.code()), "{e} misses {}", b.code());
-    }
-    assert!(e.ends_with("atlas or blank (\"none\" is blank)"), "{e}");
-    s.run("map.basemap", &json!({"name": "paper"})).unwrap();
-    s.run("map.basemap", &json!({"name": "None"})).unwrap();
-    assert_eq!(s.map().basemap, rustgis_map::Basemap::Blank);
-}
-
-/// An unknown basemap's refusal changes neither the map nor Undo (#3754).
+/// An unknown basemap's refusal names the basemaps there are and changes neither the map nor
+/// Undo (#3754); "none" means blank (#3742).
 #[test]
 fn an_unknown_basemap_names_the_available_basemaps_without_changing_the_map() {
     let mut s = Session::new(Project::default());
@@ -23286,7 +23272,11 @@ fn an_unknown_basemap_names_the_available_basemaps_without_changing_the_map() {
         }
         assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
         assert_eq!(s.undo_depth(), depth);
+        assert!(error.ends_with("atlas or blank (\"none\" is blank)"), "{error}");
     }
+    s.run("map.basemap", &json!({"name": "paper"})).unwrap();
+    s.run("map.basemap", &json!({"name": "None"})).unwrap();
+    assert_eq!(s.map().basemap, rustgis_map::Basemap::Blank);
 }
 
 /// A blank basemap's paper colour (#2532): kept until null or another basemap, opaque #RRGGBB only,
