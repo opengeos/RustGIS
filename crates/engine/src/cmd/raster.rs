@@ -1705,11 +1705,11 @@ fn say_adapt_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which:
         0 => return,
         1 => NoticeText::format(
             "{layer}: its Shaded Relief's light adapted to the landforms was outside 0 to {max}°, so it is set to the nearest it can be",
-            [("layer", NoticeText::list(set)), ("max", max.to_string().into())],
+            [("layer", NoticeText::list_capped(set)), ("max", max.to_string().into())],
         ),
         n => NoticeText::format(
             "{count} Shaded Reliefs had their light adapted to the landforms outside 0 to {max}°, so each is set to the nearest it can be: {layers}",
-            [("count", n.to_string().into()), ("max", max.to_string().into()), ("layers", NoticeText::list(set))],
+            [("count", n.to_string().into()), ("max", max.to_string().into()), ("layers", NoticeText::list_capped(set))],
         ),
     };
     s.notify_loss(rustgis_data::loss::LossCode::ChangedRepaired, text);

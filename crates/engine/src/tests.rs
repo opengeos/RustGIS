@@ -8810,6 +8810,23 @@ fn an_adapted_light_out_of_range_in_a_file_is_set_within_it_and_said() {
         |s: &Session| s.notices.iter().filter(|n| n.text.contains("adapted to the landforms")).map(|n| n.loss()).collect::<Vec<_>>();
     assert_eq!(codes(&s), [Some(rustgis_data::loss::LossCode::ChangedRepaired)]);
     assert!(codes(&quiet).is_empty());
+    // Many layers: five named, the rest counted, so the notice stays a few phrases deep.
+    let mut many = serde_json::to_value(&clean).unwrap();
+    let first = many["maps"][0]["layers"][0].clone();
+    let layers: Vec<Value> = (0..8)
+        .map(|i| {
+            let mut l = first.clone();
+            l["id"] = json!(i + 1);
+            l["name"] = json!(format!("dem{i}"));
+            l["raster"]["style"]["renderer"]["ShadedRelief"]["adapt"] = json!(90.0);
+            l
+        })
+        .collect();
+    many["maps"][0]["layers"] = json!(layers);
+    let mut t = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut t, Project::from_json(&many.to_string()).unwrap());
+    let notes = said(&t);
+    assert!(notes.len() == 1 && notes[0].starts_with("8 Shaded Reliefs") && notes[0].ends_with("; 3 more"), "{notes:?}");
 }
 
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0

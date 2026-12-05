@@ -1946,7 +1946,8 @@ in the background waits, while one drawn on the interface's thread, such as a sc
 with one light and a warning that the turns were still to come: export it again once they have
 landed); they hold about 6 times the band's memory while worked out (more for a raster a row or a
 column wide) and a byte a cell after, and a DEM past the memory planned for them is drawn with one
-light, which is said. In the browser they are worked out for rasters of at most 500,000 cells. A
+light, which is said; a raster archive export refuses it then, as it does when cast shadows can't
+be worked out, rather than write the archive without them. In the browser they are worked out for rasters of at most 500,000 cells. A
 value outside 0 to 45 in a file written by hand is set to the nearest and said as it opens
 (`changed.repaired`). In a script, `"adapt": 30` sets it, and `null` or 0 removes it.
 
