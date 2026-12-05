@@ -212,7 +212,7 @@ fn surfaces() -> Vec<Surface> {
         a.session.active_layout.is_some() && with_pane(a)
     }));
     // An element selected, so its Format rows are checked: a legend, whose Fit and Sizes lists show
-    // the value chosen, here the longest of Fit's (#3757).
+    // the value chosen, here the longest of each (#3757).
     let blank = ("layout.new", json!({"page": "a4", "template": "blank"}));
     let frame = ("layout.addFrame", json!({}));
     all.push(
@@ -220,7 +220,7 @@ fn surfaces() -> Vec<Surface> {
             a.ui.right == Some(RightPane::Format) && a.layout.selected.is_some()
         })
         .then(|app, _| {
-            let legend = json!({"kind": "legend", "fit": "adjustColumnsAndSize"});
+            let legend = json!({"kind": "legend", "fit": "adjustColumnsAndSize", "sizes": "nested"});
             let added = app.run("layout.addElement", legend).expect("a legend is added");
             app.layout.selected = added["element"].as_u64().map(|id| id as u32);
         }),
