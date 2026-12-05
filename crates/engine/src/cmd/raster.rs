@@ -141,16 +141,27 @@ fn curve(s: &mut Session, p: &Value) -> CmdResult {
             if d.len() as u64 > curve::ACV_MAX_BYTES.saturating_mul(4) / 3 + 4 {
                 return Err(format!("the curves file is too large (at most {} KiB)", curve::ACV_MAX_BYTES >> 10));
             }
-            Some(base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|_| "data must be base64".to_string())?)
+            let bytes = base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|_| "data must be base64".to_string())?;
+            // The same limit as a file read from its path, on the bytes it decodes to.
+            if bytes.len() as u64 > curve::ACV_MAX_BYTES {
+                return Err(format!("the curves file is too large (at most {} KiB)", curve::ACV_MAX_BYTES >> 10));
+            }
+            Some(bytes)
         }
         (None, Some(path)) => Some(crate::project::read_file(Path::new(path), curve::ACV_MAX_BYTES)?),
         (None, None) => None,
     };
     let read = file.map(|bytes| curve::read_acv(&bytes)).transpose()?;
+    // Values between whole tones are rounded to them: said, with how many.
+    let mut rounded = 0usize;
     let points = match points {
         None => None,
         Some(Value::Null) => Some(Vec::new()),
-        Some(v) => Some(curve::checked_points(&curve_points(v)?)?),
+        Some(v) => {
+            let raw = curve_points(v)?;
+            rounded = raw.iter().flatten().filter(|t| t.fract() != 0.0).count();
+            Some(curve::checked_points(&raw)?)
+        }
     };
     let (id, _) = get(s, p)?;
     let rl = s.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()).ok_or("no such layer")?;
@@ -171,6 +182,11 @@ fn curve(s: &mut Session, p: &Value) -> CmdResult {
         Some(rustgis_data::loss::LossCode::DroppedCurve),
         "{n} curve(s) of the curves file past its composite, red, green and blue not read (a CMYK or Lab file's)",
         u32::try_from(dropped).unwrap_or(u32::MAX),
+    );
+    s.notify_counted(
+        Some(rustgis_data::loss::LossCode::ChangedRounded),
+        "{n} curve value(s) between whole tones rounded to the nearest tone",
+        u32::try_from(rounded).unwrap_or(u32::MAX),
     );
     Ok(answer)
 }

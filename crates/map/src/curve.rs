@@ -133,7 +133,7 @@ impl ToneCurve {
     }
 
     /// Sets a channel's points, already checked ([`checked_points`]); points that leave every tone
-    /// as they are, or none, leave the channel as it is.
+    /// as they are, or none, clear the channel's curve (a straight line).
     pub fn set(&mut self, c: Channel, points: Vec<Point>) {
         let points = if points.len() < 2 || is_identity(&points) { Vec::new() } else { points };
         match c {

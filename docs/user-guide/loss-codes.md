@@ -187,7 +187,7 @@ before any export, without a code.
 
 ### `dropped.curve` { #dropped.curve }
 
-A curves file held more curves than the composite, red, green and blue that a raster layer's tone curve has, and those that change tones were not read: a CMYK or Lab file's curves past its fourth.
+A curves file held more curves than the composite, red, green and blue that a raster layer's tone curve has, and those that change tones were not read: a CMYK or Lab file's curves past its fourth. A curves file doesn't record its colour mode, so its first four curves are always read as composite, red, green and blue.
 
 **Where you see it:** reading a Photoshop curves file (`.acv`) into a raster layer's tone curve
 (`raster.curve`). A curve past the fourth that leaves every tone as it is isn't a loss and isn't

@@ -2991,6 +2991,7 @@ mod tests {
             "shaded-relief-texture" if wanted => {
                 Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_texture.rgis")).unwrap()
             }
+            "raster-tone-curve" if wanted => Project::from_json(include_str!("../../../schema/fixtures/raster_tone_curve.rgis")).unwrap(),
             _ => Project::default(),
         };
         let mut s = crate::Session::new(base);
@@ -3056,6 +3057,7 @@ mod tests {
             "label-obstacles",
             "shaded-relief-generalize",
             "shaded-relief-texture",
+            "raster-tone-curve",
             "layout-legend-patch-size",
             "layout-legend-font",
             "layout-legend-level-style",

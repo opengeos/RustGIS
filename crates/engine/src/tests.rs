@@ -8782,6 +8782,24 @@ fn raster_tone_curve_is_set_saved_and_read_back() {
     let fixture = Project::from_json(include_str!("../../../schema/fixtures/raster_tone_curve.rgis")).unwrap();
     assert_eq!(tone(&Session::new(fixture.clone())).all, vec![[0, 30], [64, 70], [192, 200], [255, 255]]);
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["raster-tone-curve"]));
+    // Values between whole tones are rounded, and that is said with its code; whole ones aren't.
+    let mark = s.notices.len();
+    s.run("raster.curve", &json!({"points": [[0, 0.5], [128.4, 64], [255, 255]]})).unwrap();
+    let rounded: Vec<_> = s.notices[mark..].iter().filter(|n| n.text.contains("rounded")).map(|n| (n.text.clone(), n.loss())).collect();
+    assert!(
+        rounded.len() == 1 && rounded[0].0.contains('2') && rounded[0].1 == Some(rustgis_data::loss::LossCode::ChangedRounded),
+        "{rounded:?}"
+    );
+    let mark = s.notices.len();
+    s.run("raster.curve", &json!({"points": [[0, 0], [128, 64], [255, 255]]})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("rounded")));
+    // Data past the limit is refused as a file read from its path is, on the bytes it decodes to.
+    {
+        use base64::Engine;
+        let big = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 64 * 1024 + 2]);
+        let e = s.run("raster.curve", &json!({"data": big})).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+    }
 }
 
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0
