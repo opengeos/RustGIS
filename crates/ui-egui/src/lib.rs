@@ -4739,8 +4739,8 @@ impl RustGisApp {
                 }
                 None => toggle_right(&mut self.ui, RightPane::Sql),
             },
-            // Opens the Workflows pane at a section (staying open when switching sections).
             "ui.spectral.clearZone" => self.workflow.spectral.clear_zone(),
+            // Opens the Workflows pane at a section (staying open when switching sections).
             "ui.pane.workflows" => {
                 let section = p.get("section").and_then(Value::as_str);
                 // A section of an extension that is off is refused before anything changes.

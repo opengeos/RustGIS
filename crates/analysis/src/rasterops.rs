@@ -1566,8 +1566,8 @@ fn zonal_sums_on(
 }
 
 /// A resumable 32-row piece, in the same part/row/cell order as native zonal totals.
-/// Each step prepares one part's window or visits a vertex-weighted, bounded number of cells.
-/// A single window calculation, containment test, or bounded index build cannot be interrupted.
+/// Each step projects a bounded part of a window or visits a vertex-weighted number of cells.
+/// A single coordinate projection, containment test, or bounded index build cannot be interrupted.
 pub struct ZonalPiece {
     zone: ZoneIn,
     boxes: Vec<Extent>,
@@ -1575,6 +1575,7 @@ pub struct ZonalPiece {
     slice: Range<u32>,
     part: usize,
     window: Option<(Range<u32>, Range<u32>)>,
+    projecting: Option<WindowProjection>,
     at: (u32, u32),
     bands: Vec<usize>,
     sums: Vec<f64>,
@@ -1604,6 +1605,7 @@ impl ZonalPiece {
             slice,
             part: 0,
             window: None,
+            projecting: None,
             at: (0, 0),
             sums: vec![0.; bands.len()],
             bands,
@@ -1625,7 +1627,12 @@ impl ZonalPiece {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let Some(extent) = self.boxes.get(self.part) else { return Ok(true) };
         if self.window.is_none() {
-            let (cols, rows) = self.zone.window(r, extent);
+            let zone = &self.zone;
+            let cursor = self.projecting.get_or_insert_with(|| zone.window_cursor(&r.transform, (r.width, r.height), extent));
+            let Some((cols, rows)) = cursor.step(|c| zone.grid(r, c)) else {
+                return Ok(false);
+            };
+            self.projecting = None;
             let start = rows.start.max(self.slice.start);
             let rows = start..rows.end.min(self.slice.end).max(start);
             self.at = (cols.start, rows.start);
@@ -1708,6 +1715,24 @@ fn zone_sample(
     Ok(Some((values, changed)))
 }
 
+/// Conservative extent projection for resumable source-window planning.
+/// The caller can accumulate a part's extent in bounded vertex batches before projecting it.
+pub struct ZonalWindow(ZoneIn);
+impl ZonalWindow {
+    /// Uses the same CRS and pole handling as held-raster zonal statistics.
+    pub fn new(r: &Raster, from: Crs) -> Result<Self, String> {
+        ZoneIn::new(r, from).map(Self)
+    }
+    /// Starts one extent without projecting its edges or interior yet.
+    pub fn start(&self, gt: &GeoTransform, size: (u32, u32), extent: &Extent) -> WindowProjection {
+        self.0.window_cursor(gt, size, extent)
+    }
+    /// Advances at most 32 projection calls, returning the conservative window only on completion.
+    pub fn step(&self, r: &Raster, cursor: &mut WindowProjection) -> Option<(Range<u32>, Range<u32>)> {
+        cursor.step(|c| self.0.grid(r, c))
+    }
+}
+
 /// The bounded full-resolution window a spectral zone can touch. Uses the same pole,
 /// projection and curved-edge handling as held-raster zonal statistics.
 pub fn zonal_window_on(
@@ -1773,6 +1798,10 @@ impl ZoneIn {
     /// interior samples for a zone in a system of its own.
     pub(crate) fn window(&self, r: &Raster, e: &Extent) -> (Range<u32>, Range<u32>) {
         self.window_on(r, &r.transform, (r.width, r.height), e)
+    }
+
+    fn window_cursor(&self, gt: &GeoTransform, size: (u32, u32), e: &Extent) -> WindowProjection {
+        WindowProjection::new(*gt, size, *e, matches!(self, Self::Own { .. }), self.holds_a_pole(e))
     }
 
     /// [`ZoneIn::window`] on a grid of `r`'s system placed by `gt`, `size` columns and rows: the
@@ -1913,6 +1942,161 @@ fn sums_under_rows<E: From<crate::control::Cancelled>>(
     Ok((sums, n, rounded))
 }
 
+type WindowStretch = (f64, (f64, f64), f64, (f64, f64), u32);
+
+/// Resumable conservative projection of a zone's extent onto a raster grid.
+/// Created and advanced by [`ZonalWindow`]; retains only a depth-bounded subdivision stack.
+pub struct WindowProjection {
+    transform: GeoTransform,
+    size: (u32, u32),
+    extent: Extent,
+    sides: [(Coord, Coord); 4],
+    side: usize,
+    sample: u32,
+    last: Option<(f64, (f64, f64))>,
+    stretches: Vec<WindowStretch>,
+    bounds: (f64, f64, f64, f64),
+    phase: WindowPhase,
+    interior: bool,
+    inside: u32,
+    result: Option<(Range<u32>, Range<u32>)>,
+}
+enum WindowPhase {
+    Samples,
+    Refine,
+    Interior,
+}
+impl WindowProjection {
+    fn new(transform: GeoTransform, size: (u32, u32), extent: Extent, interior: bool, whole: bool) -> Self {
+        let result = if whole {
+            Some((0..size.0, 0..size.1))
+        } else if extent.is_empty() {
+            Some((0..0, 0..0))
+        } else {
+            None
+        };
+        Self {
+            transform,
+            size,
+            extent,
+            interior,
+            result,
+            sides: [
+                (Coord::new(extent.min_x, extent.min_y), Coord::new(extent.max_x, extent.min_y)),
+                (Coord::new(extent.max_x, extent.min_y), Coord::new(extent.max_x, extent.max_y)),
+                (Coord::new(extent.max_x, extent.max_y), Coord::new(extent.min_x, extent.max_y)),
+                (Coord::new(extent.min_x, extent.max_y), Coord::new(extent.min_x, extent.min_y)),
+            ],
+            side: 0,
+            sample: 0,
+            last: None,
+            stretches: Vec::new(),
+            bounds: (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            phase: WindowPhase::Samples,
+            inside: 0,
+        }
+    }
+    fn at(&self, t: f64) -> Option<Coord> {
+        let (a, b) = self.sides.get(self.side)?;
+        Some(Coord::new(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)))
+    }
+    fn whole(&mut self) {
+        self.result = Some((0..self.size.0, 0..self.size.1));
+    }
+    fn finish(&mut self) {
+        let clamp = |v: f64, n: u32| v.clamp(0., f64::from(n)) as u32;
+        let (c0, r0, c1, r1) = self.bounds;
+        self.result = Some((clamp(c0, self.size.0)..clamp(c1, self.size.0), clamp(r0, self.size.1)..clamp(r1, self.size.1)));
+    }
+    // At most 32 projection calls, including adaptive subdivisions and interior samples.
+    fn step(&mut self, to_grid: impl Fn(Coord) -> Option<Coord>) -> Option<(Range<u32>, Range<u32>)> {
+        let transform = self.transform;
+        let place = |c: Coord| {
+            let (col, row) = transform.to_pixel(to_grid(c)?);
+            (col.is_finite() && row.is_finite()).then_some((col, row))
+        };
+        for _ in 0..32 {
+            if self.result.is_some() {
+                return self.result.clone();
+            }
+            match self.phase {
+                WindowPhase::Samples => {
+                    let t = f64::from(self.sample) / 64.;
+                    let Some(p) = self.at(t).and_then(place) else {
+                        self.whole();
+                        continue;
+                    };
+                    if let Some((t0, p0)) = self.last {
+                        self.stretches.push((t0, p0, t, p, 0));
+                    }
+                    self.last = Some((t, p));
+                    self.sample += 1;
+                    if self.sample > 64 {
+                        self.phase = WindowPhase::Refine;
+                    }
+                }
+                WindowPhase::Refine => {
+                    let Some((t0, p0, t1, p1, depth)) = self.stretches.pop() else {
+                        self.side += 1;
+                        self.sample = 0;
+                        self.last = None;
+                        if self.side < 4 {
+                            self.phase = WindowPhase::Samples;
+                        } else {
+                            let (c0, r0, c1, r1) = self.bounds;
+                            self.bounds = (c0.floor() - 2., r0.floor() - 2., c1.ceil() + 2., r1.ceil() + 2.);
+                            if self.interior {
+                                self.phase = WindowPhase::Interior;
+                            } else {
+                                self.finish();
+                            }
+                        }
+                        continue;
+                    };
+                    for (col, row) in [p0, p1] {
+                        let (c0, r0, c1, r1) = self.bounds;
+                        self.bounds = (c0.min(col), r0.min(row), c1.max(col), r1.max(row));
+                    }
+                    let len = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+                    let far = p0.0.max(p1.0) + len < 0.
+                        || p0.0.min(p1.0) - len > f64::from(self.size.0)
+                        || p0.1.max(p1.1) + len < 0.
+                        || p0.1.min(p1.1) - len > f64::from(self.size.1);
+                    if len <= 1. || depth >= 40 || far {
+                        continue;
+                    }
+                    let tm = (t0 + t1) / 2.;
+                    let Some(pm) = self.at(tm).and_then(place) else {
+                        self.whole();
+                        continue;
+                    };
+                    self.stretches.push((t0, p0, tm, pm, depth + 1));
+                    self.stretches.push((tm, pm, t1, p1, depth + 1));
+                }
+                WindowPhase::Interior => {
+                    if self.inside >= 225 {
+                        self.finish();
+                        continue;
+                    }
+                    let (i, j) = (self.inside / 15 + 1, self.inside % 15 + 1);
+                    let (u, v) = (f64::from(i) / 16., f64::from(j) / 16.);
+                    let e = &self.extent;
+                    let Some((col, row)) = place(Coord::new(e.min_x + u * (e.max_x - e.min_x), e.min_y + v * (e.max_y - e.min_y))) else {
+                        self.whole();
+                        continue;
+                    };
+                    let (c0, r0, c1, r1) = self.bounds;
+                    if !(c0..=c1).contains(&col) || !(r0..=r1).contains(&row) {
+                        self.whole();
+                    }
+                    self.inside += 1;
+                }
+            }
+        }
+        self.result.clone()
+    }
+}
+
 /// The columns and rows of `r` whose cell centres can fall in the extent `e`, in the zone's system
 /// (`to_grid` places it in the raster's): its outline placed on the raster's grid, with two cells
 /// to spare. Each side is sampled, and each stretch between samples near the raster is halved until
@@ -1935,69 +2119,14 @@ fn zone_window(
     interior: bool,
     to_grid: impl Fn(Coord) -> Option<Coord>,
 ) -> (Range<u32>, Range<u32>) {
-    if e.is_empty() {
-        return (0..0, 0..0);
-    }
-    const SAMPLES: u32 = 64;
-    // Halvings of a stretch: past 2^-40 of a side it is far below a cell.
-    const DEPTH: u32 = 40;
-    let whole = (0..width, 0..height);
-    let (w, h) = (f64::from(width), f64::from(height));
-    let place = |ll: Coord| {
-        let (col, row) = gt.to_pixel(to_grid(ll)?);
-        (col.is_finite() && row.is_finite()).then_some((col, row))
-    };
-    let sides: [(Coord, Coord); 4] = [
-        (Coord::new(e.min_x, e.min_y), Coord::new(e.max_x, e.min_y)),
-        (Coord::new(e.max_x, e.min_y), Coord::new(e.max_x, e.max_y)),
-        (Coord::new(e.max_x, e.max_y), Coord::new(e.min_x, e.max_y)),
-        (Coord::new(e.min_x, e.max_y), Coord::new(e.min_x, e.min_y)),
-    ];
-    let (mut c0, mut r0, mut c1, mut r1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut stretches = Vec::new();
-    for (a, b) in sides {
-        let at = |t: f64| Coord::new(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
-        let mut last = None;
-        for i in 0..=SAMPLES {
-            let t = f64::from(i) / f64::from(SAMPLES);
-            let Some(p) = place(at(t)) else { return whole };
-            if let Some((t0, p0)) = last {
-                stretches.push((t0, p0, t, p, 0));
-            }
-            last = Some((t, p));
-        }
-        while let Some((t0, p0, t1, p1, depth)) = stretches.pop() {
-            for (col, row) in [p0, p1] {
-                (c0, r0, c1, r1) = (c0.min(col), r0.min(row), c1.max(col), r1.max(row));
-            }
-            let len = (p1.0 - p0.0).hypot(p1.1 - p0.1);
-            let far = p0.0.max(p1.0) + len < 0.0 || p0.0.min(p1.0) - len > w || p0.1.max(p1.1) + len < 0.0 || p0.1.min(p1.1) - len > h;
-            if len <= 1.0 || depth >= DEPTH || far {
-                continue;
-            }
-            let tm = (t0 + t1) / 2.0;
-            let Some(pm) = place(at(tm)) else { return whole };
-            stretches.push((t0, p0, tm, pm, depth + 1));
-            stretches.push((tm, pm, t1, p1, depth + 1));
+    let mut cursor = WindowProjection::new(*gt, (width, height), *e, interior, false);
+    // Synchronous callers finish one extent here; source planning and browser reduction
+    // advance the same cursor between cancellation checks and host turns instead.
+    loop {
+        if let Some(window) = cursor.step(&to_grid) {
+            return window;
         }
     }
-    let (c0, r0, c1, r1) = (c0.floor() - 2.0, r0.floor() - 2.0, c1.ceil() + 2.0, r1.ceil() + 2.0);
-    if interior {
-        const INSIDE: u32 = 16;
-        for i in 1..INSIDE {
-            for j in 1..INSIDE {
-                let (u, v) = (f64::from(i) / f64::from(INSIDE), f64::from(j) / f64::from(INSIDE));
-                let Some((col, row)) = place(Coord::new(e.min_x + u * (e.max_x - e.min_x), e.min_y + v * (e.max_y - e.min_y))) else {
-                    return whole;
-                };
-                if !(c0..=c1).contains(&col) || !(r0..=r1).contains(&row) {
-                    return whole;
-                }
-            }
-        }
-    }
-    let clamp = |v: f64, n: u32| v.clamp(0.0, f64::from(n)) as u32;
-    ((clamp(c0, width)..clamp(c1, width)), (clamp(r0, height)..clamp(r1, height)))
 }
 
 /// Each class's mean of `bands` over the pixels under its training polygons (lon/lat rings, each
@@ -3105,10 +3234,35 @@ mod tests {
         assert_eq!(classes, vec![1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
     }
 
-    /// Zonal means test only the cells in their zone's window (#1252), and give what testing
-    /// every cell gives, to the bit: on a longitude/latitude raster and a projected one, with a
-    /// hole cut out (and one reaching past its outer ring, which counts nowhere), slanted edges,
-    /// and edges through cell centres.
+    #[test]
+    fn resumable_zone_window_bounds_and_projection_budget() {
+        use std::cell::Cell;
+        let transform = GeoTransform { origin_x: 0., origin_y: 100., pixel_width: 1., pixel_height: -1. };
+        let extent = Extent::new(0., 0., 100., 100.);
+        for interior in [false, true] {
+            let mut cursor = WindowProjection::new(transform, (128, 128), extent, interior, false);
+            let calls = Cell::new(0usize);
+            let project = |c: Coord| {
+                calls.set(calls.get() + 1);
+                (!(c.x == 50. && c.y == 50.)).then_some(c)
+            };
+            let mut turns = 0;
+            let result = loop {
+                let before = calls.get();
+                let result = cursor.step(project);
+                assert!(calls.get() - before <= 32);
+                turns += 1;
+                assert!(turns < 4096);
+                if let Some(result) = result {
+                    break result;
+                }
+            };
+            assert!(turns > 1);
+            assert!(calls.get() > 260, "adaptive edge projection must also be sliced");
+            assert_eq!(result, if interior { (0..128, 0..128) } else { (0..102, 0..102) });
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn streamed_zone_totals_are_bitwise_identical_with_one_or_several_threads() {
@@ -3150,6 +3304,10 @@ mod tests {
         assert_eq!(one.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), many.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 
+    /// Zonal means test only the cells in their zone's window (#1252), and give what testing
+    /// every cell gives, to the bit: on a longitude/latitude raster and a projected one, with a
+    /// hole cut out (and one reaching past its outer ring, which counts nowhere), slanted edges,
+    /// and edges through cell centres.
     #[test]
     fn zonal_means_are_those_of_testing_every_cell() {
         // Every cell tested, its centre in longitude/latitude, as zonal means did.

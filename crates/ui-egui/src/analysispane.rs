@@ -741,9 +741,7 @@ fn settle_section(app: &mut RustGisApp) {
 pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     settle_section(app);
     // Follow the admitted raster before the shared picker replaces a vanished name.
-    if app.workflow.section == "spectral" {
-        crate::spectralui::follow_rename(app);
-    }
+    crate::spectralui::follow_rename(app);
     egui::ComboBox::from_id_salt("wf_section")
         .selected_text(tl!(SECTIONS.iter().find(|s| s.0 == app.workflow.section).map_or("", |s| s.1)))
         .width(ui.available_width() - 8.0)

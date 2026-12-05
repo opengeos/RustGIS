@@ -188,7 +188,13 @@ pub fn follow_rename(app: &mut RustGisApp) {
         .zone
         .as_ref()
         .filter(|zone| zone.source.current(&app.session) && zone.polygon.current(&app.session))
-        .and_then(|zone| app.session.map().layer(zone.layer).map(|layer| (zone.raster_name.clone(), layer.name.clone())));
+        .and_then(|zone| {
+            app.session
+                .map()
+                .layer(zone.layer)
+                .filter(|layer| layer.name != zone.raster_name)
+                .map(|layer| (zone.raster_name.clone(), layer.name.clone()))
+        });
     if let Some((old, name)) = renamed {
         if app.workflow.layer == old {
             app.workflow.layer = name.clone();
@@ -525,7 +531,7 @@ fn reading(app: &mut RustGisApp, ui: &mut Ui) {
             let zone = app.workflow.spectral.pending.front().is_some_and(|p| p.params.get("zone").and_then(Value::as_str).is_some());
             ui.label(if zone { tl!("Reading full-resolution spectral zone…") } else { tl!("Reading full-resolution spectral point…") });
             if zone && let Some((done, total)) = app.workflow.spectral.pending.front().and_then(|p| p.control.progress()) {
-                ui.label(crate::i18n::fmt("{done} of {total} tiles", &[("done", &done.to_string()), ("total", &total.to_string())]));
+                ui.label(crate::i18n::fmt("{done} of {total} steps", &[("done", &done.to_string()), ("total", &total.to_string())]));
             }
             let waiting = app.workflow.spectral.pending.len().saturating_sub(1);
             if waiting > 0 {
@@ -972,7 +978,10 @@ mod tests {
                 .allow_missing_glyphs()
                 .with_size(vec2(420., 640.))
                 .build_ui_state(|ui, app: &mut RustGisApp| crate::analysispane::workflows(app, ui, &Tokens::get(ui.ctx())), app);
+            h.state_mut().workflow.section = "indices";
             h.state_mut().session.run("layer.rename", &json!({"layer":id,"name":"renamed again"})).unwrap();
+            h.run_steps(1);
+            h.state_mut().workflow.section = SECTION;
             h.run_steps(1);
             assert_eq!(h.state().workflow.layer, "renamed again");
             h.get_by_label("Zone means: zone (1 pixels)");
