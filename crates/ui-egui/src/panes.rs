@@ -8498,7 +8498,7 @@ fn coloured_light(
             let input_label = ui.label(if which == 0 { tl!("Sun colour") } else { tl!("Shadow colour") });
             let now = if which == 0 { sun } else { shadow }.unwrap_or(white);
             let mut c = egui::Color32::from_rgb(now.r(), now.g(), now.b());
-            let resp = crate::widgets::color_button(ui, &mut c)
+            let resp = crate::widgets::opaque_color_button(ui, &mut c)
                 .labelled_by(input_label.id)
                 .on_hover_text(tl!("Only the hue counts on a grey relief: its brightness is kept. A grey or black colour is white light."));
             if resp.changed() {
