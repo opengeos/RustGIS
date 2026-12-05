@@ -131,6 +131,7 @@ pub const CAPABILITIES: &[&str] = &[
     "offline-map-area-id",
     "crs-wkt",
     "zarr-window",
+    "grib-rows-source",
     "blank-paper",
     "blank-paper-white",
     "layout-frame-border",
@@ -3032,6 +3033,11 @@ pub(crate) fn layout_notices(
     say(LossCode::DroppedReference, "{name}: the map series of {n} layout(s) removed, its map frame missing, {when} (in {places})", |r| {
         r.series_removed
     });
+    say(
+        LossCode::DroppedValue,
+        "{name}: {n} layout element(s) with a font name that couldn't be kept left without one {when} (in {places})",
+        |r| r.fonts_unread,
+    );
     notices
 }
 

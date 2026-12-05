@@ -1783,7 +1783,7 @@ fn command_uses_legend_halo(id: &str, params: &Value) -> bool {
 /// Whether a layout element other than a text is turned: an older reader would draw it upright.
 fn turned_elements(e: &rustgis_map::layout::Element) -> bool {
     use rustgis_map::layout::ElementKind;
-    e.rotation != 0.0 && !matches!(e.kind, ElementKind::Text { .. } | ElementKind::MapFrame { .. } | ElementKind::Line { .. })
+    e.rotation != 0.0 && e.kind.takes_rotation() && !matches!(e.kind, ElementKind::Text { .. })
 }
 
 /// A layout command that turns an element other than a text, read as
@@ -2101,6 +2101,12 @@ fn zarr_window(layer: &Layer) -> bool {
     layer.raster.as_ref().and_then(|r| r.time_zarr.as_ref()).is_some_and(|z| z.window.is_some())
 }
 
+/// Whether a raster keeps where its rows were read from (#3055): an older reader would save it
+/// again without the address, range and box.
+fn grib_rows(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.rows.is_some())
+}
+
 /// Whether a dataset is saved in a coordinate system of its own (`Dataset::held_in`): an older
 /// reader would take its coordinates for longitude/latitude, and save it again without its
 /// system (one with no features too, such as a template's layers).
@@ -2187,6 +2193,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.has_picture_markers(), "picture-markers"),
         (layer.any_picture(svg_picture), "svg-markers"),
         (zarr_window(layer), "zarr-window"),
+        (grib_rows(layer), "grib-rows-source"),
         // Masked by a raster's values (#3147): an older reader would draw it whole and save it so.
         (layer.raster_mask.is_some(), "layer-raster-mask"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
@@ -2220,10 +2227,11 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         mut sized,
         mut pictures,
         mut zarr,
+        mut rows,
         mut mgrs,
         mut on_top,
         mut grid_color,
-    ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
@@ -2287,6 +2295,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
         svg |= map.layers.iter().any(|layer| layer.any_picture(svg_picture));
         zarr |= map.layers.iter().any(zarr_window);
+        rows |= map.layers.iter().any(grib_rows);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
@@ -2321,6 +2330,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (pictures, "picture-markers"),
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
+        (rows, "grib-rows-source"),
         (raster_mask, "layer-raster-mask"),
         (credit, "layer-credit"),
         (class_order, UNIQUE_KEEP_ORDER),
