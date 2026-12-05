@@ -417,7 +417,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             if let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut())
                 && h.weight.as_deref().is_some_and(|w| match rustgis_data::query::parse_fields(w, &layer.dataset) {
                     Err(_) => true,
-                    Ok(e) => crate::cmd::effects::weighs_nothing(&e, &layer.dataset).is_some(),
+                    Ok(e) => crate::cmd::effects::weighs_nothing(w, &e, &layer.dataset).is_some(),
                 })
             {
                 h.weight = None;

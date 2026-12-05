@@ -32,18 +32,34 @@ fn need_polygons(s: &Session) -> Option<&'static str> {
 /// with `layer.aggregation`, a project's opening and a service refresh.
 pub(crate) const WEIGHT_ROWS_READ: usize = 1_000_000;
 
-/// The field a heat map's weight is, when it is a bare field none of whose values reads as a
-/// number (a text field of names, a date field): every point would weigh nothing and the map stay
-/// blank. A text field holding numbers ("12") weighs, so it isn't named, nor a field with no
-/// values yet (a new layer). The scan stops at the first number; on a larger layer, the first
-/// [`WEIGHT_ROWS_READ`] rows decide (a field of names a million rows long with a number after
-/// them is refused, and `to_real()` of it still weighs).
-pub(crate) fn weighs_nothing<'a>(e: &rustgis_data::query::Expr, ds: &'a rustgis_data::Dataset) -> Option<&'a str> {
-    let rustgis_data::query::Expr::Field(i) = *e else { return None };
-    let f = ds.fields.get(i).filter(|f| !f.ty.is_numeric())?;
-    let mut values = ds.features.rows().take(WEIGHT_ROWS_READ).map(|r| r.value(i)).filter(|v| !v.is_null()).peekable();
+/// The most rows an expression weight is worked out for by [`weighs_nothing`]: an expression
+/// costs more a row than reading a field.
+pub(crate) const WEIGHT_EXPRESSION_ROWS: usize = 100_000;
+
+/// What a heat map's weight `text` (parsed as `e`) is, quoted for a message, when it gives no
+/// number for any row: every point would weigh nothing and the map stay blank. A bare field is
+/// read (a text field of names, a date field; a text field holding numbers, "12", weighs); an
+/// expression is worked out row by row (`label * 2` of a field of names). Nothing is named on a
+/// layer with no rows or only empty values, nor for an expression that reads a variable (`@`),
+/// which drawing gives its own values. The scan stops at the first number; on a larger layer, the
+/// first [`WEIGHT_ROWS_READ`] rows decide for a field, [`WEIGHT_EXPRESSION_ROWS`] for an expression.
+pub(crate) fn weighs_nothing(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Dataset) -> Option<String> {
+    use rustgis_data::query::Expr;
+    let (named, mut values): (String, Box<dyn Iterator<Item = rustgis_data::Value> + '_>) = match *e {
+        Expr::Field(i) => {
+            let f = ds.fields.get(i).filter(|f| !f.ty.is_numeric())?;
+            (format!("'{}'", f.name), Box::new(ds.features.rows().take(WEIGHT_ROWS_READ).map(move |r| r.value(i).clone())))
+        }
+        _ if text.contains('@') => return None,
+        _ => {
+            let env = rustgis_data::query::Env::default();
+            let rows = ds.features.len().min(WEIGHT_EXPRESSION_ROWS);
+            (format!("'{}'", text.trim()), Box::new((0..rows).map(move |row| rustgis_data::query::value(e, ds, row, &env))))
+        }
+    };
+    let mut values = values.by_ref().filter(|v| !v.is_null()).peekable();
     values.peek()?;
-    (!values.any(|v| v.as_f64().is_some())).then_some(f.name.as_str())
+    (!values.any(|v| v.as_f64().is_some())).then_some(named)
 }
 
 /// The heat map `layer.aggregation` sets on layer `id`: `heat` (the layer's current one, else
@@ -74,10 +90,9 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMa
         Some(Value::String(t)) => {
             let ds = &s.map().layer(id).ok_or("no such layer")?.dataset;
             let e = rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
-            if let Some(name) = weighs_nothing(&e, ds) {
+            if let Some(named) = weighs_nothing(t, &e, ds) {
                 return Err(format!(
-                    "weight: '{name}' holds no numbers (in its first {} rows at most), so every point would weigh nothing; weigh by a numeric field, or by to_real() of it if numbers come later",
-                    WEIGHT_ROWS_READ
+                    "weight: {named} gives no number for any point (of the first {WEIGHT_ROWS_READ} at most), so every point would weigh nothing; weigh by a numeric field or an expression of one, or by to_real() of a field whose numbers come later"
                 ));
             }
             heat.weight = Some(t.trim().to_string());
@@ -175,7 +190,19 @@ pub fn commands() -> Vec<C> {
                 }
                 Some(o) => return Err(format!("unknown aggregation shape '{o}'")),
             };
+            // A key the chosen shape doesn't take is said, not silently dropped.
+            let given = |keys: &[&'static str]| keys.iter().copied().filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).collect::<Vec<_>>();
+            let ignored = match agg.as_ref() {
+                Some(a) if a.heat.is_some() => given(&["size"]).into_iter().map(|k| (k, "heat maps")).collect::<Vec<_>>(),
+                Some(_) => given(&["radius", "radiusUnit", "weight", "max", "ramp"]).into_iter().map(|k| (k, "bins")).collect(),
+                None => Vec::new(),
+            };
             let r = with(s, p, |l| l.aggregation = agg)?;
+            if let Some((_, shape)) = ignored.first() {
+                let keys: Vec<&str> = ignored.iter().map(|(k, _)| *k).collect();
+                let them = if keys.len() == 1 { "it was" } else { "they were" };
+                s.notify(format!("layer.aggregation: {shape} don't take {}, so {them} ignored", keys.join(", ")), false);
+            }
             super::diagram::hidden_notice(s, id);
             super::layer::size_hidden_notice(s, id);
             Ok(r)

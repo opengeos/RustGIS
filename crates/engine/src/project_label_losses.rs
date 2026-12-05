@@ -422,8 +422,11 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
         if h.max.is_some() && h.drawn_max().is_none() {
             max_dropped.push(&l.name);
         }
-        let reads = h.weight.as_deref().map(|w| rustgis_data::query::parse_fields(w, &l.dataset));
-        if reads.as_ref().is_some_and(|r| r.as_ref().map_or(true, |e| crate::cmd::effects::weighs_nothing(e, &l.dataset).is_some())) {
+        let unread = h.weight.as_deref().is_some_and(|w| match rustgis_data::query::parse_fields(w, &l.dataset) {
+            Err(_) => true,
+            Ok(e) => crate::cmd::effects::weighs_nothing(w, &e, &l.dataset).is_some(),
+        });
+        if unread {
             unweighed.push(&l.name);
         }
     }
