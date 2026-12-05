@@ -35,10 +35,9 @@ fn failures(h: &egui_kittest::Harness<'static, RustGisApp>) -> Vec<String> {
     h.state().session.notices.iter().filter(|n| n.text.contains("couldn't be drawn")).map(|n| n.text.clone()).collect()
 }
 
-/// A page that can't be drawn keeps the picture drawn before, says why once, and isn't drawn
-/// again until it changes or something lands.
-#[test]
-fn a_page_that_cannot_be_drawn_says_so_once_and_keeps_the_picture_before() {
+/// A layer read in place from a file of the test's own, and the app with a blank layout "Fails"
+/// open on a map frame.
+fn framing_a_streamed_layer() -> (Dir, std::path::PathBuf, RustGisApp) {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let dir = Dir(std::env::temp_dir().join(format!("rustgis-page-fails-{}-{nanos}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
@@ -50,21 +49,78 @@ fn a_page_that_cannot_be_drawn_says_so_once_and_keeps_the_picture_before() {
     app.run("layer.addData", json!({"path": shp.display().to_string(), "stream": true})).unwrap();
     app.run("layout.new", json!({"name": "Fails", "template": "blank"})).unwrap();
     app.run("layout.addFrame", json!({})).unwrap();
+    (dir, shp, app)
+}
+
+/// Removes the layer's file and adds a legend that counts: it reads its layers whole, which the
+/// file now refuses, so the page can't be drawn.
+fn break_the_page(h: &mut egui_kittest::Harness<'static, RustGisApp>, shp: &std::path::Path) {
+    std::fs::remove_file(shp).unwrap();
+    h.state_mut().run("layout.addElement", json!({"kind": "legend", "showCounts": true})).unwrap();
+    h.run_steps(5);
+}
+
+/// A page that can't be drawn keeps the picture drawn before, says why once, and isn't drawn
+/// again until it changes or something lands.
+#[test]
+fn a_page_that_cannot_be_drawn_says_so_once_and_keeps_the_picture_before() {
+    let (_dir, shp, app) = framing_a_streamed_layer();
     let mut h = view(app);
     assert!(h.state().layout.texture.is_some(), "the page is drawn while the file is there");
     assert!(failures(&h).is_empty(), "{:?}", failures(&h));
 
-    std::fs::remove_file(&shp).unwrap();
-    // A legend that counts reads its layers whole, which the file now refuses.
-    h.state_mut().run("layout.addElement", json!({"kind": "legend", "showCounts": true})).unwrap();
-    h.run_steps(5);
+    break_the_page(&mut h, &shp);
     assert_eq!(failures(&h).len(), 1, "{:?}", h.state().session.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
     assert!(h.state().layout.texture.is_some(), "the picture drawn before stays");
-    assert!(h.state().layout.text_losses.is_some(), "and what the Format pane says of its texts");
     assert!(h.state().layout.key.is_some_and(|k| k.0 == h.state().session.revision), "not tried again on every frame");
     assert_eq!(super::tests::busy_marks(&h), 0, "a page that failed isn't still loading");
+    h.run_steps(30);
+    let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(delay > std::time::Duration::from_secs(1), "no timer while nothing lands: {delay:?}");
 
     h.state_mut().layout.redraw();
     h.run_steps(3);
     assert_eq!(failures(&h).len(), 1, "the same failure is said once: {:?}", failures(&h));
+
+    // The texts are looked at whether or not the page could be drawn.
+    let long = "a text far too long for its box ".repeat(20);
+    let added = h.state_mut().run("layout.addElement", json!({"kind": "text", "text": long, "x": 10, "y": 10, "w": 30, "h": 8}));
+    let id = added.unwrap()["element"].as_u64().unwrap();
+    h.run_steps(5);
+    let losses = h.state().layout.text_losses.clone().expect("the Format pane is told").1;
+    assert!(losses.iter().any(|l| u64::from(l.id) == id), "{losses:?}");
+}
+
+/// Another layout that can't be drawn doesn't show the picture of the one open before it.
+#[test]
+fn a_layout_that_cannot_be_drawn_does_not_show_anothers_picture() {
+    let (_dir, shp, mut app) = framing_a_streamed_layer();
+    app.run("layout.new", json!({"name": "Other", "template": "blank"})).unwrap();
+    let mut h = view(app);
+    assert!(h.state().layout.texture.is_some());
+    h.state_mut().run("layout.activate", json!({"name": "Fails"})).unwrap();
+    break_the_page(&mut h, &shp);
+    h.state_mut().run("layout.activate", json!({"name": "Other"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().layout.texture.is_some(), "a page that can be drawn is shown");
+    h.state_mut().run("layout.activate", json!({"name": "Fails"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().layout.texture.is_none(), "not the other layout's picture");
+}
+
+/// A page refused only because a tile archive was reloaded under it is no failure to report: it
+/// is drawn again.
+#[test]
+fn a_page_drawn_under_an_archive_reload_says_nothing_and_is_tried_again() {
+    let mut app = RustGisApp::with_sample();
+    let ctx = egui::Context::default();
+    let key = (app.session.revision, 0, [100, 100], 960, 297, 210);
+    let failed = rustgis_engine::cmd::layout::ViewFailed {
+        error: rustgis_engine::render::ARCHIVE_CHANGED.to_string(),
+        text_losses: Vec::new(),
+        text_note: None,
+    };
+    super::page_failed(&mut app, &ctx, "Fails", key, (0, 0), std::time::Duration::ZERO, failed);
+    assert!(app.session.notices.iter().all(|n| !n.text.contains("couldn't be drawn")));
+    assert!(app.layout.key.is_none(), "drawn again at the next frame");
 }

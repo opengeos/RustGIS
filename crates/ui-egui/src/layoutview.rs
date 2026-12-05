@@ -11,7 +11,7 @@ use rustgis_engine::map::layout::{ElementKind, Layout, PT_PER_MM, frame_camera, 
 use serde_json::json;
 
 mod actions;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod drawn_tests;
 mod format;
 mod handles;
@@ -273,6 +273,8 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.typing.clear();
         app.layout.sent.clear();
         app.layout.viewed = None;
+        app.layout.texture = None;
+        app.layout.key = None;
         app.layout.text_warning = None;
         app.layout.section_warning = None;
         app.layout.picture_warning = None;
@@ -364,6 +366,9 @@ impl LayoutView {
         self.pictures_checked = None;
         self.profile_warning.clear();
         self.text_losses = None;
+        // Never another layout's picture, which stays when this one's page can't be drawn.
+        self.texture = None;
+        self.key = None;
         if let Some(old) = self.viewed.replace(name.to_string()) {
             self.views.insert(old, (self.zoom, self.pan));
         }
@@ -410,6 +415,58 @@ fn shown_layout(app: &mut RustGisApp, li: usize) -> Option<std::sync::Arc<Layout
     }
 }
 
+/// Says the texts cut off on the page of the project's layout `li`, and keeps them for the
+/// Format pane.
+fn say_texts(
+    app: &mut RustGisApp,
+    ctx: &egui::Context,
+    li: usize,
+    losses: Vec<rustgis_engine::render::layout::TextLoss>,
+    note: Option<String>,
+) {
+    if note != app.layout.text_warning {
+        if let Some(note) = &note {
+            app.session.warn(note.clone());
+        }
+        app.layout.text_warning = note;
+    }
+    // The Format pane is drawn before the page: a count that changed shows on the next frame,
+    // without waiting for an input event.
+    let losses = Some((li, losses));
+    if app.layout.text_losses != losses {
+        app.layout.text_losses = losses;
+        ctx.request_repaint();
+    }
+}
+
+/// What the page of the layout named `name` not being drawn for `key` leaves: the picture drawn
+/// before. Said once, and not drawn again on every frame: only once the page changes or something
+/// lands, which may be what it was missing. A page refused only because a tile archive was
+/// reloaded under it says nothing and is drawn again at the next frame. `landed` is [`landings`]
+/// when its drawing started, which took `cost`.
+fn page_failed(
+    app: &mut RustGisApp,
+    ctx: &egui::Context,
+    name: &str,
+    key: PageKey,
+    landed: (u64, u64),
+    cost: std::time::Duration,
+    failed: rustgis_engine::cmd::layout::ViewFailed,
+) {
+    say_texts(app, ctx, key.1, failed.text_losses, failed.text_note);
+    if failed.error == rustgis_engine::render::ARCHIVE_CHANGED {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        return;
+    }
+    app.layout.key = Some(key);
+    app.layout.page_wait = Some(PageWait { landed, frames: true, drawn: None, pause: redraw_pause(cost) });
+    if app.layout.page_error.as_ref() != Some(&failed.error) {
+        let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", name), ("error", &failed.error)]);
+        app.session.notify(said, true);
+        app.layout.page_error = Some(failed.error);
+    }
+}
+
 /// Shows `drawn`, the page of the project's layout `li` drawn for `key`, and says what
 /// is said of it. `landed` is [`landings`] when its drawing started, at `started`.
 fn show_page(
@@ -430,12 +487,7 @@ fn show_page(
     app.layout.key = Some(key);
     app.layout.page_error = None;
     say_frame_shadows(app, &drawn.shadows);
-    if drawn.text_note != app.layout.text_warning {
-        if let Some(note) = &drawn.text_note {
-            app.session.warn(note.clone());
-        }
-        app.layout.text_warning = drawn.text_note;
-    }
+    say_texts(app, ctx, li, drawn.text_losses, drawn.text_note);
     if drawn.section_note != app.layout.section_warning {
         // (The command that added or moved one has just said so.)
         if let Some(note) = drawn.section_note.as_ref().filter(|n| app.session.notices.last().is_none_or(|last| last.text != **n)) {
@@ -455,13 +507,6 @@ fn show_page(
             }
         }
         app.layout.profile_warning = drawn.profiles;
-    }
-    // The Format pane is drawn before the page: a count that changed shows on the next frame,
-    // without waiting for an input event.
-    let losses = Some((li, drawn.text_losses));
-    if app.layout.text_losses != losses {
-        app.layout.text_losses = losses;
-        ctx.request_repaint();
     }
     // Tiles aren't waited for, so they don't hold the window (#3253): a frame drawn short of them
     // or of cast shadows is drawn again as they land, and one short of legend pictures once they
@@ -552,19 +597,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         let started = web_time::Instant::now();
         match rustgis_engine::cmd::layout::draw_view_page(&layout, &mut app.session.project.maps, dpi, &info, pictures) {
             Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
-            // The picture drawn before stays. Said once, and not drawn again on every frame: only
-            // once the page changes or something lands, which may be what it was missing.
-            Err(error) => {
-                app.layout.key = Some(key);
-                let pause = redraw_pause(started.elapsed());
-                app.layout.page_wait = Some(PageWait { landed, frames: true, drawn: None, pause });
-                if app.layout.page_error.as_ref() != Some(&error) {
-                    let said =
-                        crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", &layout.name), ("error", &error)]);
-                    app.session.notify(said, true);
-                    app.layout.page_error = Some(error);
-                }
-            }
+            Err(failed) => page_failed(app, ui.ctx(), &layout.name, key, landed, started.elapsed(), *failed),
         }
     }
     // A page that failed waits for something to land, with no timer until something has.
