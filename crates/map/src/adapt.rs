@@ -35,7 +35,7 @@ use crate::raster::RasterMask;
 use crate::shadow::Unlit;
 
 /// The largest turn a layer's `adapt` sets, in degrees: a larger one brings the light round toward
-/// the south in places, where readers tend to see relief inverted.
+/// the south in places, which can make the relief harder to read.
 pub const ADAPT_MAX: f64 = 45.0;
 
 /// The Gaussian the major landforms are read through, in cells.
@@ -496,5 +496,22 @@ mod tests {
             turns_within(&r, 0, &RasterMask::default(), 315.0, 30.0, 1, &stop, bytes - 1),
             Err(Unlit::TurnsTooLarge { bytes, limit: bytes - 1 })
         );
+        // The run's Cancel, through its probe, stops the work too (on one thread, where the probe
+        // is installed).
+        struct Cancelled;
+        impl rustgis_data::progress::Probe for Cancelled {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let _probe = rustgis_data::progress::install(Some(std::sync::Arc::new(Cancelled)));
+        let fresh = AtomicBool::new(false);
+        assert!(matches!(turns(&r, 0, &RasterMask::default(), 315.0, 30.0, 1, &fresh), Err(Unlit::Stopped)));
+        drop(_probe);
+        // An adapt below one step (about a third of a degree) turns no cell, as the guide says.
+        let small = turns(&r, 0, &RasterMask::default(), 315.0, 0.2, 1, &fresh).unwrap();
+        assert!(small.iter().all(|b| *b == NO_TURN));
     }
 }

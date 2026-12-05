@@ -1968,7 +1968,8 @@ a ridge exactly along the light either turn serves, and the light may turn eithe
 follows Marston and Jenny (2015, *Improving the representation of major landforms in analytical
 relief shading*). The fill light turns with the sun; cast shadows keep the sun's own azimuth. Up to
 about 30° is a sensible limit (a rule of thumb, not measured): a large turn brings the light round
-toward the south in places, where readers tend to see relief inverted. 0, the default, lights everything from one azimuth. The turns are
+toward the south in places, which can make the relief harder to read. 0, the default, lights everything from one azimuth;
+below about a third of a degree (the turn is held in steps of 45/127°), no cell turns. The turns are
 worked out once for the layer's band, mask, azimuth and setting, off the map's frame on the desktop
 (like cast shadows: drawn without them for the moment that takes, then with them; an export run
 in the background waits, while one drawn on the interface's thread, such as a script's, is written
