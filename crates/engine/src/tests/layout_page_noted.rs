@@ -21,7 +21,8 @@ impl Drop for Dir {
     }
 }
 
-/// A Shapefile of two points with a date field, `bad` writing a day that doesn't exist.
+/// A Shapefile of two points with a date field, `bad` writing a day that doesn't exist. Called
+/// again, it writes the files back.
 fn shapefile(dir: &Dir, bad: bool) -> std::path::PathBuf {
     let mut ds = Dataset::new("permits", GeometryType::Point, vec![Field::new("issued", FieldType::Date)]);
     for (i, day) in ["2026-03-05", "1999-12-31"].into_iter().enumerate() {
@@ -179,6 +180,25 @@ fn a_copy_that_reads_well_leaves_a_failure_the_layer_had_after_it_was_made() {
     s.notice_landed_rasters();
     s.land_noted(&mut copy);
     assert!(s.project.maps[0].layers[0].source.as_ref().unwrap().error.is_some());
+}
+
+#[test]
+fn a_failure_the_layer_had_still_to_say_is_said_beside_the_copys() {
+    let dir = Dir::new("both");
+    let shp = shapefile(&dir, false);
+    let mut s = streamed(&shp);
+    let mut copy = s.page_maps();
+    std::fs::remove_file(&shp).unwrap();
+    std::fs::remove_file(shp.with_extension("dbf")).unwrap();
+    read_at(copy.maps_mut(), 0.4);
+    // The map view's own read, after the copy's, failed otherwise.
+    let live = "the connection was reset";
+    s.project.maps[0].layers[0].source.as_mut().unwrap().error = Some(live.into());
+    let copied = copy.maps_mut()[0].layers[0].source.as_ref().unwrap().error.clone().unwrap();
+    assert_ne!(live, copied, "the two reads should fail differently");
+    let mark = s.notice_mark();
+    s.land_noted(&mut copy);
+    assert_eq!((said(&s, mark, live), said(&s, mark, &copied)), (1, 1));
 }
 
 #[test]

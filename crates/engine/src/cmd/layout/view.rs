@@ -43,7 +43,9 @@ impl Session {
     /// What was noted leaves the copy, so landing it again after another drawing says nothing
     /// twice; a layer removed or opened anew since keeps its own.
     pub fn land_noted(&mut self, copy: &mut PageMaps) {
-        let mut windows = Vec::new();
+        // What the layers still had to say comes first: what the copy noted may replace it.
+        self.notice_landed_pixels();
+        let mut shown = Vec::new();
         for layer in copy.maps.iter_mut().flat_map(|m| &mut m.layers) {
             let instance = layer.instance_id();
             let live = self.project.maps.iter_mut().flat_map(|m| &mut m.layers).find(|l| l.instance_id() == instance);
@@ -51,10 +53,10 @@ impl Session {
                 && let Some(source) = &mut layer.source
                 && live.take_noted(source)
             {
-                windows.push(&*layer);
+                shown.push(&*layer);
             }
         }
-        if let Some(message) = crate::cmd::design::display_area_messages(windows.into_iter()) {
+        if let Some(message) = crate::cmd::design::display_area_messages(shown.into_iter()) {
             self.notify(message, false);
         }
         self.notice_landed_pixels();

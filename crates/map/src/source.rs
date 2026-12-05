@@ -2197,7 +2197,7 @@ impl SourceLayer {
             _ => {}
         }
         let read = copy.window.as_ref().map(WindowKey::from);
-        let news = read != self.window.as_ref().map(WindowKey::from) && read != self.noted_window;
+        let news = read.is_some() && read != self.window.as_ref().map(WindowKey::from) && read != self.noted_window;
         // Only a window given as news: one this layer holds may still be waiting for its own check.
         if news {
             self.noted_window = read;
@@ -2733,6 +2733,12 @@ mod tests {
         (copy.window, copy.reads) = (None, 2);
         live.take_noted(&mut copy);
         (copy.window, copy.reads) = (Some(window), 3);
+        assert!(!live.take_noted(&mut copy));
+        // Nor is holding none, beside a layer that holds one, which keeps what was given.
+        live.window = Some(super::Window { extent: rustgis_geom::Extent::new(2.0, 2.0, 3.0, 3.0), ..window });
+        (copy.window, copy.reads) = (None, 4);
+        assert!(!live.take_noted(&mut copy));
+        (copy.window, copy.reads) = (Some(window), 5);
         assert!(!live.take_noted(&mut copy));
         (live.window, live.reads) = (Some(window), 1);
         assert!(!live.take_display_news());
