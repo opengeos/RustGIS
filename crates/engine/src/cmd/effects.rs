@@ -44,10 +44,9 @@ pub(crate) enum Weighing {
     Weighs,
     /// No row gives a number: every point would weigh nothing and the map stay blank.
     Nothing(String),
-    /// None of the rows read gives a number, but the layer has more than are read
-    /// ([`WEIGHT_ROWS_READ`] for a field, [`WEIGHT_EXPRESSION_ROWS`] for an expression): a later
-    /// row might, so it is said rather than refused.
-    /// The weight, quoted, and the rows read.
+    /// The weight, quoted, and the rows read: none of those gives a number, but the layer has
+    /// more ([`WEIGHT_ROWS_READ`] read for a field, [`WEIGHT_EXPRESSION_ROWS`] for an
+    /// expression), and a later row might, so it is said rather than refused.
     Unchecked(String, usize),
 }
 
@@ -115,7 +114,12 @@ fn judge_weight(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Da
     // Null on every row is judged only when a field it reads holds a value: one reading new,
     // empty fields isn't, as an empty field isn't.
     let read: Vec<usize> = (0..ds.fields.len()).filter(|&i| rustgis_data::query::reads_field(e, i)).collect();
-    let filled = || empty_weighs_nothing || read.is_empty() || ds.features.rows().any(|r| read.iter().any(|&i| !r.value(i).is_null()));
+    // Within the rows worked out: a field empty throughout them is taken as new, as an empty field is.
+    let filled = || {
+        empty_weighs_nothing
+            || read.is_empty()
+            || ds.features.rows().take(WEIGHT_EXPRESSION_ROWS).any(|r| read.iter().any(|&i| !r.value(i).is_null()))
+    };
     if any || filled() { nothing(quoted(text), WEIGHT_EXPRESSION_ROWS) } else { Weighing::Weighs }
 }
 

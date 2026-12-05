@@ -1497,8 +1497,8 @@ fn field_alias(s: &mut Session, p: &Json) -> CmdResult {
 
 /// `edit.deleteField`: removes a field and the references to it (symbology and its expressions
 /// by feature, labels and their expressions by feature, the data design, diagrams, the
-/// extrusion's height and base, the marker rotation, a heat map's weight), or refuses while the definition query, a
-/// display filter or the time slider reads it.
+/// extrusion's height and base, the marker rotation, a heat map's weight), or refuses while the
+/// definition query, a display filter or the time slider reads it.
 /// A standalone table's field just goes: nothing refers to it. Its rows are changed on the
 /// desktop worker ([`table_ahead`]), with progress and Cancel.
 fn delete_field(s: &mut Session, p: &Json) -> CmdResult {

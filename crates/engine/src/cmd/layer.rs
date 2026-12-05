@@ -1023,8 +1023,9 @@ fn set_proportional(r: &mut Renderer, given: &ProportionalSizes, kept: Option<(f
 }
 
 /// Says when a layer's size mapping doesn't show because its points are aggregated into bins or
-/// drawn as a heat map, which is drawn instead of them. Called by `layer.sizeBy` and `layer.aggregation`, whichever
-/// comes second, as for a diagram ([`super::diagram::hidden_notice`]).
+/// drawn as a heat map, which is drawn instead of them. Called by `layer.sizeBy` and
+/// `layer.aggregation`, whichever comes second, as for a diagram
+/// ([`super::diagram::hidden_notice`]).
 pub(crate) fn size_hidden_notice(s: &mut Session, id: u32) {
     let text = s
         .map()
