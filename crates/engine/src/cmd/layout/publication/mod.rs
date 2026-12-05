@@ -263,6 +263,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             .collect();
         crate::render::layout::statistic_figures(s.map(), comma, &texts)
     };
+    // A day-first sheet draws {date} as dd/mm/yyyy (#3740).
+    let date_like = if language.day_first { "00/00/0000" } else { "0000-00-00" };
     let drawn = move |t: &str| {
         // Most text has no token: measured as it is.
         if !t.contains('{') {
@@ -270,7 +272,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         }
         let t = stats.iter().fold(t.to_string(), |t, (token, figure)| t.replace(token.as_str(), figure));
         [
-            ("{date}", "0000-00-00"),
+            ("{date}", date_like),
             ("{time}", "00:00"),
             ("{scale}", "1:10,000,000"),
             ("{pages}", "00"),
