@@ -646,7 +646,7 @@ mod tests {
         let decode = |b64: &str, side| png_bytes(b64).and_then(|p| decode_png(&p, side));
         let dimensions = |b64: &str, side| png_bytes(b64).and_then(|p| png_dimensions(&p, side));
         let small = decode(&format!("{}\n", b64(&png(1, 1))), MAX_IMAGE_SIDE).expect("a small PNG decodes, line break and all");
-        assert_eq!(small.size, [1, 1]);
+        assert_eq!(small.resolution(), [1, 1]);
         // A header claiming a huge image is refused before anything that size is allocated.
         assert!(decode(&b64(&png(100_000, 100_000)), MAX_IMAGE_SIDE).is_none());
         // Nor one over the GPU's largest texture.
