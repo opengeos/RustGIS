@@ -753,7 +753,14 @@ fn selected_rows_alone_are_counted_as_asked_for() {
 fn unsorted_said(s: &mut Session, command: &str, p: Value) -> Vec<String> {
     let mark = s.notice_mark();
     s.run(command, &p).unwrap();
-    s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("no longer")).collect()
+    s.notices_since(mark)
+        .iter()
+        .filter_map(|notice| {
+            let missing_sort = notice.text.contains("no longer");
+            assert_eq!(notice.loss() == Some(rustgis_data::loss::LossCode::ChangedRepaired), missing_sort, "{}", notice.text);
+            missing_sort.then(|| notice.text.clone())
+        })
+        .collect()
 }
 
 /// A table sorted by a field its layer then loses draws in the layer's order: a change to it, an
