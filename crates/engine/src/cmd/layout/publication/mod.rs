@@ -2141,6 +2141,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 }
             }
         }
+        if dark_paper.is_some() {
+            // The arrow can land over light water or data, including imagery still loading.
+            l.add("North Arrow Box", r, surround_box(paper));
+        }
         l.add("North Arrow", r, arrow_kind);
     }
     // In a panel, the legend under the locator, as tall as it needs within what is left.
@@ -2173,6 +2177,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 })
                 && crate::render::layout::frame_plain_under(s.map_mut(), center, scale, (fw, fh), (r.0 - fx, r.1 - fy, r.2, r.3), 384)
         });
+    // A bare legend was proved to lie over a light, plain map colour, so it uses dark ink.
+    let legend_ink = if legend_bare { None } else { surround_ink };
     let mut legend_id = None;
     if let Some(r) = legend_rect {
         let (lw, lh) = (r.2, r.3);
@@ -2180,7 +2186,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             "Legend Box",
             r,
             if card {
-                pub_card(Rgba::rgb(0xFF, 0xFF, 0xFF), Rgba::new(0x2B, 0x26, 0x20, 60), 0.4, card_r)
+                let fill = if dark_paper.is_some() { paper } else { Rgba::rgb(0xFF, 0xFF, 0xFF) };
+                pub_card(fill, Rgba::new(0x2B, 0x26, 0x20, 60), 0.4, card_r)
             } else {
                 surround_box(if legend_bare { clear } else { paper })
             },
@@ -2240,7 +2247,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     one_row: false,
                     columns: legend_cols,
                     labels: Default::default(),
-                    color: surround_ink,
+                    color: legend_ink,
                     text_size: legend_pt,
                     fit: LegendFit::Manual,
                     show_layer_names: LayerNames::Shown,
@@ -2270,7 +2277,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     ticks: 5,
                     tick_side: TickSide::End,
                     reverse: false,
-                    color: surround_ink,
+                    color: legend_ink,
                     text_size: COLORBAR_TEXT_PT,
                     decimals: None,
                 },
