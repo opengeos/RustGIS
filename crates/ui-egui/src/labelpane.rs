@@ -1693,8 +1693,25 @@ mod tests {
         h.get_by_role_and_label(Role::CheckBox, BOX).click();
         h.run();
         assert!(!on(&h));
-        // Showing all labels, it does nothing, and is kept for when they aren't.
         let cities = layer_id(h.state(), "Cities");
+        // Square to a line or along a guide, a label that finds none still stacks: the box stays.
+        for change in [
+            json!({"position": "perpendicular", "to": {"layer": "Rivers"}}),
+            json!({"position": "auto", "guide": {"layer": "Rivers"}}),
+        ] {
+            let mut p = change.clone();
+            p["layer"] = json!(cities);
+            h.state_mut().session.run("labels.placement", &p).unwrap();
+            h.run();
+            h.get_by_role_and_label(Role::CheckBox, BOX).click();
+            h.run();
+            assert!(on(&h), "{change}");
+            h.get_by_role_and_label(Role::CheckBox, BOX).click();
+            h.run();
+            assert!(!on(&h), "{change}");
+        }
+        h.state_mut().session.run("labels.placement", &json!({"layer": cities, "guide": null})).unwrap();
+        // Showing all labels, it does nothing, and is kept for when they aren't.
         h.state_mut().session.run("labels.placement", &json!({"layer": cities, "showAll": true})).unwrap();
         h.run();
         h.get_by_role_and_label(Role::CheckBox, BOX).click();
