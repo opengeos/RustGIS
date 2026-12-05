@@ -171,7 +171,12 @@ pub(super) fn scale_bar_rows(
         let hover = tl!("Each division this long, in the bar's units (metres with automatic units), whatever the box's width");
         if ui.checkbox(&mut on, "").labelled_by(input_label.id).on_hover_text(hover).changed() {
             let value = if on {
-                rustgis_engine::render::layout::scale_bar_division(layout, &app.session.project.maps, e).map_or(json!(100.0), |v| json!(v))
+                rustgis_engine::render::layout::scale_bar_division(layout, &app.session.project.maps, e).map_or(json!(100.0), |v| {
+                    // A bar drawn shorter than the shortest division a bar takes starts at that.
+                    let range =
+                        rustgis_engine::map::layout::MIN_SCALE_DIVISION_VALUE..=rustgis_engine::map::layout::MAX_SCALE_DIVISION_VALUE;
+                    json!(v.clamp(*range.start(), *range.end()))
+                })
             } else {
                 Value::Null
             };
