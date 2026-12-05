@@ -1082,8 +1082,8 @@ range); **Aggregation** draws points as hexagon or square bins coloured by count
 oblique view on an untilted flat map and in perspective on a tilted map; the globe draws the
 polygons flat. See [Rotating and tilting the map](maps.md#navigating). On a tilted map, a masked or
 swiped layer's extrusions stand up only where its ground shows them, each by the ground at its
-footprint's middle: a building across the mask's edge or the swipe divider stands up whole or not
-at all.
+footprint's middle, read on a margin of about 30% of each band's picture past the view's edge: a
+building across the mask's edge or the swipe divider stands up whole or not at all.
 
 An extrusion can stand on a **base**: its walls rise from the base to the base plus the height,
 so a balcony or a bridge floats above the ground. The base is a numeric field's value (such as the
