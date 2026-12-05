@@ -86,9 +86,9 @@ fn a_shaped_frames_labels_go_round_its_box() {
 
 #[test]
 fn a_region_beside_the_frame_shows_its_labels() {
-    let (l, mut maps) = page(outside(), FrameShape::Rectangle);
-    // 12 mm left of the frame and 10 mm clear of its box.
-    let pm = render_region(&l, &mut maps, 254.0, &PageInfo::default(), [0.0, 25.0, 24.0, 50.0]).unwrap();
+    let (l, mut maps) = page(Grid { label_size: 24.0, step: 30.0, ..outside() }, FrameShape::Rectangle);
+    // It ends 10.1 mm left of the frame, past the 10 mm a frame with labels inside reaches.
+    let pm = render_region(&l, &mut maps, 254.0, &PageInfo::default(), [0.0, 25.0, 14.9, 50.0]).unwrap();
     assert!(pm.pixels().iter().any(|p| p.red() < 90));
 }
 

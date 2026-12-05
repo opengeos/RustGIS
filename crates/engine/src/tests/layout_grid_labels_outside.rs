@@ -124,7 +124,8 @@ fn a_saved_command_that_puts_labels_outside_requires_it() {
     }
 }
 
-/// A frame against the page's edge draws what fits, and the export says the rest is cut.
+/// Frames against the page's edge draw what fits, and each export says the rest is cut, once,
+/// counting and naming them, as a loss.
 #[test]
 fn labels_that_leave_the_page_are_said_by_an_export() {
     let (mut s, id) = gridded(json!({"labelPosition": "outside"}));
@@ -134,11 +135,48 @@ fn labels_that_leave_the_page_are_said_by_an_export() {
     let said = |s: &mut Session, ext: &str| {
         let mark = s.notice_mark();
         s.run("layout.export", &json!({"path": dir.join(format!("page.{ext}")), "dpi": 72})).unwrap();
-        s.notices_since(mark).iter().filter(|n| n.text.contains("grid labels")).count()
+        s.notices_since(mark).iter().filter(|n| n.text.contains("grid labels")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>()
     };
-    let inside: Vec<_> = ["png", "svg", "pdf"].map(|ext| said(&mut s, ext)).to_vec();
+    for ext in ["png", "svg", "pdf"] {
+        assert!(said(&mut s, ext).is_empty(), "{ext}");
+    }
     s.run("layout.update", &json!({"element": id, "x": 0, "y": 0})).unwrap();
-    let flush: Vec<_> = ["png", "svg", "pdf"].map(|ext| said(&mut s, ext)).to_vec();
+    let second = s.run("layout.addFrame", &json!({"x": 0, "y": 100, "w": 60, "h": 60})).unwrap();
+    s.run("layout.addElement", &json!({"kind": "grid", "frame": second["element"], "step": 30, "labelPosition": "outside"})).unwrap();
+    for ext in ["png", "svg", "pdf"] {
+        let found = said(&mut s, ext);
+        assert_eq!(found.len(), 1, "{ext}: {found:?}");
+        assert!(found[0].0.contains("2 map frame(s)"), "{ext}: {found:?}");
+        assert_eq!(found[0].1, Some(rustgis_data::loss::LossCode::DroppedOffPage), "{ext}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!((inside, flush), (vec![0, 0, 0], vec![1, 1, 1]));
+}
+
+#[test]
+fn opening_a_damaged_label_position_says_so() {
+    let (s, id) = gridded(json!({"labelPosition": "outside"}));
+    let mut project = serde_json::to_value(&s.project).unwrap();
+    let at = s.project.layouts[0].elements.iter().position(|e| u64::from(e.id) == id).unwrap();
+    project["layouts"][0]["elements"][at]["kind"]["MapFrame"]["grid"]["label_position"] = json!("around");
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("project.openText", &json!({"text": project.to_string()})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(
+        said.iter().any(|n| n.text.contains("label position") && n.loss().is_some()),
+        "{:?}",
+        said.iter().map(|n| &n.text).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_saved_import_of_a_grid_with_labels_outside_requires_it() {
+    for (params, required) in [(json!({"labelPosition": "outside"}), true), (json!({}), false)] {
+        let (s, _) = gridded(params);
+        let mut document = serde_json::to_value(Project::default()).unwrap();
+        let import = json!({"text": serde_json::to_string(&s.project.layouts[0]).unwrap()});
+        document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Grid", "command": "layout.import", "params": import}]}]);
+        let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+        assert_eq!(requires(&saved), required);
+    }
 }

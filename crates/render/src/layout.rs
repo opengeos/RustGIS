@@ -189,17 +189,6 @@ fn frame_reach(e: &rustgis_map::layout::Element) -> f64 {
     }
 }
 
-/// Says that a map frame's grid labels outside it run off the page (#3847).
-fn grid_labels_cut(id: u32, name: &str, layout: &str) {
-    crate::approximations::note(
-        format!("\0grid labels cut {id} {layout}"),
-        format!(
-            "grid labels of the map frame \"{}\" run off the page, so they are cut off; moving the frame in from the page's edge would show them",
-            notice_cut(name)
-        ),
-    );
-}
-
 /// Whether element `e`'s box, as it is turned, grown by `margin` millimetres, meets `region`
 /// (`[x, y, w, h]` mm).
 pub fn meets(e: &rustgis_map::layout::Element, [x, y, w, h]: [f64; 4], margin: f64) -> bool {
@@ -989,7 +978,12 @@ fn draw_page(
                     let page = ((layout.width * k) as f32, (layout.height * k) as f32);
                     if plan.outside_reach(at, push).is_some_and(|[l, t, r, b]| l < -0.5 || t < -0.5 || r > page.0 + 0.5 || b > page.1 + 0.5)
                     {
-                        grid_labels_cut(e.id, &e.name, &layout.name);
+                        crate::approximations::grid_labels_cut(format!(
+                            "\"{}\" ({}) in \"{}\"",
+                            notice_cut(&e.name),
+                            e.id,
+                            notice_cut(&layout.name)
+                        ));
                     }
                     plan.paint_outside(&mut pm, (x0, y0), push);
                 }
