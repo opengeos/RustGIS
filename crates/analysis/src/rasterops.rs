@@ -1589,6 +1589,7 @@ impl ZonalSetup {
 /// A single coordinate projection or containment test cannot be interrupted.
 pub struct ZonalPiece {
     parts: usize,
+    earlier: bool,
     slice: Range<u32>,
     part: usize,
     window: Option<(Range<u32>, Range<u32>)>,
@@ -1599,6 +1600,8 @@ pub struct ZonalPiece {
     count: usize,
     rounded: u64,
     cells: usize,
+    #[cfg(test)]
+    preflights: usize,
 }
 impl ZonalPiece {
     /// The raster, prepared setup and rings must remain the same through every step of this piece.
@@ -1608,7 +1611,10 @@ impl ZonalPiece {
         }
         let bands: Vec<_> = (0..r.band_count()).collect();
         Ok(Self {
+            #[cfg(test)]
+            preflights: 0,
             parts: setup.boxes.len(),
+            earlier: false,
             slice,
             part: 0,
             window: None,
@@ -1644,6 +1650,17 @@ impl ZonalPiece {
             let start = rows.start.max(self.slice.start);
             let rows = start..rows.end.min(self.slice.end).max(start);
             self.at = (cols.start, rows.start);
+            // Part zero cannot overlap an earlier part. Later parts keep this preflight
+            // across cell batches; only their per-cell containment query repeats.
+            self.earlier = self.part > 0 && !cols.is_empty() && !rows.is_empty() && {
+                #[cfg(test)]
+                {
+                    self.preflights += 1;
+                }
+                setup.index.as_ref().is_some_and(|ix| {
+                    ix.any_candidate(extent, |j| j < self.part && setup.boxes.get(j).is_some_and(|b| b.intersects(extent)))
+                })
+            };
             self.window = Some((cols, rows));
             return Ok(false);
         }
@@ -1653,14 +1670,12 @@ impl ZonalPiece {
             setup.boxes.get(index).is_some_and(|b| b.contains(point))
                 && parts.get(index).is_some_and(|rings| rustgis_data::geometry::polygon_contains(rings, point))
         };
-        let earlier = setup
-            .index
-            .as_ref()
-            .filter(|ix| ix.any_candidate(extent, |j| j < part && setup.boxes.get(j).is_some_and(|b| b.intersects(extent))));
+        let earlier = setup.index.as_ref().filter(|_| self.earlier);
         for _ in 0..self.cells {
             if cols.is_empty() || self.at.1 >= rows.end {
                 self.part += 1;
                 self.window = None;
+                self.earlier = false;
                 return Ok(false);
             }
             let (col, row) = self.at;
@@ -3223,6 +3238,53 @@ mod tests {
             assert!(calls.get() > 260, "adaptive edge projection must also be sliced");
             assert_eq!(result, if interior { (0..128, 0..128) } else { (0..102, 0..102) });
         }
+    }
+
+    #[test]
+    fn zone_overlap_preflight_runs_once_per_later_part_across_cell_batches() {
+        let r = Raster::new(
+            "zone",
+            16,
+            16,
+            vec![(0..256).map(|i| if i == 17 { f32::NAN } else { (i as f32 / 7.).sin() * 1000. }).collect()],
+            GeoTransform { origin_x: 0., origin_y: 16., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let rect =
+            |x0, y0, x1, y1| vec![vec![Coord::new(x0, y0), Coord::new(x1, y0), Coord::new(x1, y1), Coord::new(x0, y1), Coord::new(x0, y0)]];
+        let parts = vec![rect(0., 4., 12., 16.), rect(1., 4., 13., 16.), rect(15.4, 0.4, 15.6, 0.6)];
+        let mut setup = ZonalSetup::new(&r, Crs::LonLat).unwrap();
+        for part in &parts {
+            let extent = part.iter().flatten().fold(Extent::EMPTY, |mut e, c| {
+                e.expand(*c);
+                e
+            });
+            setup.push(extent, part.iter().map(Vec::len).sum());
+        }
+        while !setup.prepare_step() {}
+        let mut piece = ZonalPiece::new(&r, &setup, 0..16).unwrap();
+        while !piece.step(&r, &setup, &parts, (&r.transform, (0, 0)), &|_, _| false).unwrap() {}
+        assert_eq!(piece.preflights, 2, "part zero needs no preflight; later parts reuse theirs across batches");
+        let made = piece.finish().unwrap();
+        let borrowed: Vec<_> = parts.iter().map(Vec::as_slice).collect();
+        let zone = ZoneIn::new(&r, Crs::LonLat).unwrap();
+        let expected = sums_under_rows(
+            &r,
+            &zone,
+            &[0],
+            &borrowed,
+            (0..16, Some((&r.transform, (0, 0)))),
+            |col, row| zone_sample(&r, &[0], &|_, _| false, col, row),
+            |_| Ok::<(), String>(()),
+        )
+        .unwrap();
+        assert_eq!(made.1, 156);
+        assert_eq!((made.1, made.2), (expected.1, expected.2));
+        assert_eq!(made.0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.0.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

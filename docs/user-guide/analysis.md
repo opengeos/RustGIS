@@ -2171,7 +2171,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   (desktop) writes a row per band (its number, name and wavelength) and a column per point. From
   scripts, `{"layer": "scene", "points": [[-43.95, -19.92], [-43.96, -19.93]]}` gives one profile
   per point (up to 1,000; a point off the raster keeps its place with null values, and is said),
-  `{"lon", "lat"}` one pixel and `{"zone": "polygons"}` the mean in the selected or first polygon
+  `{"lon", "lat"}` one pixel and `{"zone": "polygons"}` (polygon layer name or id) the mean
+  in its selected or first polygon
   (on the desktop, a script's zone is worked out in the background with the script, up to the
   first line that stops it, as said under **Script**; one after it holds the window);
   every answer has the band names and, when the file gives any, `"wavelengths"` in nanometres.

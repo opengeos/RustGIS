@@ -63,7 +63,7 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"before": raster, "after": raster, "band"?: 1-based, "method"?: "difference"|"ratio"|"percent", "name"?, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("raster.spectral", "Spectral Analysis", "Imagery › Image Analysis", spectral).inputs(spectral_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"layer": raster name|id, "lon"?, "lat"?, "points"?: [[lon, lat], …] (up to 1000: full-resolution pixels for in-place rasters; a profile each, in "profiles"; one off the raster has a null pixel and values, and is said), "zone"?: polygon layer (the mean of the full-resolution pixels for in-place rasters, in every part of its selected or first polygon)}"#),
+            .params(r#"{"layer": raster name|id, "lon"?, "lat"?, "points"?: [[lon, lat], …] (up to 1000: full-resolution pixels for in-place rasters; a profile each, in "profiles"; one off the raster has a null pixel and values, and is said), "zone"?: polygon layer name|id (the mean of the full-resolution pixels for in-place rasters, in every part of its selected or first polygon)}"#),
         C::new("raster.classify", "Classification Wizard", "Imagery › Image Classification", |s, p| {
             super::workflows::made_or_ran(s, p, "raster.classify")
         }).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -1408,9 +1408,13 @@ pub(crate) use spectral_point::{PointRead, PointsAhead};
 #[derive(Clone)]
 pub struct SpectralZoneSource(spectral_zone::Identity);
 impl SpectralZoneSource {
-    /// Captures the selected polygon's source after a successful query.
+    /// Captures the selected polygon's source before a query.
     pub fn capture(s: &Session, name: &str) -> Result<Self, String> {
         spectral_zone::Identity::capture(s, name).map(Self)
+    }
+    /// Captures a polygon by its admitted id, independently of later name reuse.
+    pub fn capture_id(s: &Session, id: u32) -> Result<Self, String> {
+        spectral_zone::Identity::capture_id(s, id).map(Self)
     }
     /// Whether the map, polygon data, CRS and selected row still match.
     pub fn current(&self, s: &Session) -> bool {
@@ -1434,7 +1438,7 @@ pub(super) fn spectral_ahead(s: &mut Session, p: &Value) -> Result<Option<super:
     }
     let plan = spectral_point::prepare(s, p)?;
     let key = spectral_point::key(s, p)?;
-    let name = if spectral_zone(p).is_some() { "Read Spectral Zone" } else { "Read Spectral Points" };
+    let name = if spectral_zone(s.map(), p)?.is_some() { "Read Spectral Zone" } else { "Read Spectral Points" };
     #[cfg(not(target_arch = "wasm32"))]
     {
         Ok(Some(super::reads::ahead(name, key, move || plan.read())))
@@ -1450,7 +1454,7 @@ pub(crate) fn check_spectral_landing(s: &Session, p: &Value) -> Result<(), Strin
     if spectral_reads_in_place(s, p) || s.read_ahead.is_some() {
         let key = spectral_point::key(s, p)?;
         if !s.read_ahead.as_ref().is_some_and(|ready| ready.key == key && ready.value.is::<Result<spectral_point::Prepared, String>>()) {
-            return Err(if spectral_zone(p).is_some() {
+            return Err(if spectral_zone(s.map(), p)?.is_some() {
                 "the prepared spectral zone is missing or changed; run the zone query again"
             } else {
                 "the prepared spectral points are missing or changed; pick the point again"
@@ -1477,7 +1481,7 @@ fn spectral_with_source_reads(s: &mut Session, p: &Value, synchronous_source_rea
     // A zone is read before points, and points before one point: what isn't read is said, once
     // what is read has been.
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    let zone = spectral_zone(p);
+    let zone = spectral_zone(s.map(), p)?.map(str::to_owned);
     let point = given("lon") || given("lat");
     let left_out = match (zone.is_some() && given("points"), (zone.is_some() || given("points")) && point) {
         (true, true) => Some("points, lon and lat"),
@@ -1490,7 +1494,7 @@ fn spectral_with_source_reads(s: &mut Session, p: &Value, synchronous_source_rea
     // reported overview answer; app, Assistant and MCP reads arrive with a prepared result.
     let full_resolution =
         ready.is_some() || (synchronous_source_reads && spectral_point::synchronous_available(s) && spectral_reads_in_place(s, p));
-    let v = if full_resolution { spectral_point::query(s, p, ready)?.land(s)? } else { spectral_read(s, p, &r, zone)? };
+    let v = if full_resolution { spectral_point::query(s, p, ready)?.land(s)? } else { spectral_read(s, p, &r, zone.as_deref())? };
     let count = v
         .get("profiles")
         .and_then(Value::as_array)
@@ -3650,7 +3654,7 @@ fn change_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::In
 /// Binds the primary raster and optional literal zone polygon.
 fn spectral_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let s = input;
-    super::Inputs::named(s.map(), std::iter::once(raster_name(s.map(), p)?).chain(spectral_zone(p)))
+    super::Inputs::named(s.map(), std::iter::once(raster_name(s.map(), p)?).chain(spectral_zone(s.map(), p)?))
 }
 /// Binds the primary raster and the actual training polygon selector.
 fn supervised_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
@@ -3718,9 +3722,9 @@ pub(crate) fn training_name(p: &Value) -> Result<&str, String> {
 fn change_names(p: &Value) -> Result<[&str; 2], String> {
     Ok([ps(p, "before").ok_or("before is required")?, ps(p, "after").ok_or("after is required")?])
 }
-/// Selects only a string zone, as the spectral executor does.
-fn spectral_zone(p: &Value) -> Option<&str> {
-    ps(p, "zone")
+/// Resolves a zone by the same name/id selector used by its executor and input binding.
+fn spectral_zone<'a>(map: &'a rustgis_map::Map, p: &'a Value) -> Result<Option<&'a str>, String> {
+    super::given_layer_name(map, p, "zone")
 }
 /// Only the clip operation consumes the polygon selector.
 fn clip_polygon(p: &Value) -> Option<&str> {

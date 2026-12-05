@@ -21,7 +21,11 @@ pub(super) struct Identity {
 }
 impl Identity {
     pub(super) fn capture(s: &Session, name: &str) -> Result<Self, String> {
-        let polygon = s.map().layer_by_name(name).ok_or("no zone")?;
+        let id = s.map().layer_by_name(name).ok_or("no zone")?.id;
+        Self::capture_id(s, id)
+    }
+    pub(super) fn capture_id(s: &Session, id: u32) -> Result<Self, String> {
+        let polygon = s.map().layer(id).ok_or("no zone")?;
         Ok(Self {
             map: s.map().instance_id(),
             id: polygon.id,
@@ -56,7 +60,7 @@ pub(super) struct Plan {
     rings: Vec<Vec<Vec<Coord>>>,
 }
 pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
-    let name = spectral_zone(p).ok_or("no spectral zone")?;
+    let name = spectral_zone(s.map(), p)?.ok_or("no spectral zone")?;
     let (crs, rings) = zone_rings(s, name)?;
     let layer = s.map().layer_by_name(raster_name(s.map(), p)?).ok_or("no raster layer")?;
     let raster = layer.raster.as_ref().ok_or("no raster")?;

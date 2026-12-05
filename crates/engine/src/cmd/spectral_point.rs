@@ -6,7 +6,7 @@ use crate::render::rustgis_tiles::cog;
 pub(super) fn key(s: &Session, p: &Value) -> Result<String, String> {
     let name = raster_name(s.map(), p)?;
     let layer = s.map().layer_by_name(name).ok_or("no raster layer")?;
-    let zone = match spectral_zone(p) {
+    let zone = match spectral_zone(s.map(), p)? {
         Some(name) => format!(":zone:{}", s.map().layer_by_name(name).ok_or("no polygon layer")?.id),
         None => String::new(),
     };
@@ -93,7 +93,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     let name = raster_name(s.map(), p)?;
     let layer = s.map().layer_by_name(name).ok_or("no raster layer")?;
     let raster = layer.raster.as_ref().ok_or("no raster")?;
-    if spectral_zone(p).is_some() {
+    if spectral_zone(s.map(), p)?.is_some() {
         return Ok(Plan {
             source: Source::capture(s, layer.id)?,
             path: String::new(),

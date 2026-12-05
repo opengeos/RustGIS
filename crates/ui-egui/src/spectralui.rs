@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::RustGisApp;
 use crate::theme::{Tokens, regular, semibold};
+use rustgis_engine::cmd::imagery::SpectralZoneSource;
 
 /// The most points compared, a line each (as the Time Series pane keeps).
 pub const MAX_POINTS: usize = 6;
@@ -58,7 +59,7 @@ pub struct Spectral {
 }
 
 struct ZoneResult {
-    polygon: rustgis_engine::cmd::imagery::SpectralZoneSource,
+    polygon: SpectralZoneSource,
     raster_name: String,
     source: rustgis_engine::image_grid::Source,
     layer: u32,
@@ -67,13 +68,15 @@ struct ZoneResult {
 }
 
 impl ZoneResult {
-    fn capture(s: &rustgis_engine::Session, layer: u32, name: &str, answer: Value) -> Result<Self, String> {
+    fn capture(s: &rustgis_engine::Session, layer: u32, polygon: SpectralZoneSource, answer: Value) -> Result<Self, String> {
+        let name =
+            polygon.name(s).ok_or_else(|| tl!("Spectral zone result discarded: its raster or polygon changed.").to_string())?.to_string();
         Ok(Self {
             source: rustgis_engine::image_grid::Source::capture(s, layer)?,
-            polygon: rustgis_engine::cmd::imagery::SpectralZoneSource::capture(s, name)?,
+            polygon,
             raster_name: s.map().layer(layer).ok_or("no raster layer")?.name.clone(),
             layer,
-            name: name.to_string(),
+            name,
             answer,
         })
     }
@@ -88,6 +91,7 @@ struct Pending {
     layer_id: u32,
     chart_last: u32,
     at: Option<rustgis_engine::geom::Coord>,
+    zone: Option<SpectralZoneSource>,
     params: Value,
     ahead: Option<rustgis_engine::cmd::reads::ReadAhead>,
 }
@@ -378,6 +382,19 @@ fn begin(app: &mut RustGisApp, mut params: Value, at: Option<rustgis_engine::geo
     let layer = app.session.map().layer(layer_id).ok_or("no spectral layer")?.name.clone();
     // Admission and landing must follow the same raster even if its name is reused.
     params.as_object_mut().ok_or("read parameters must be an object")?.insert("layer".into(), json!(layer_id));
+    // Keep the admitted polygon identity just as the raster id is kept above. A rename
+    // changes the label, not the source, and a namesake must never consume its answer.
+    let zone = if let Some(selector) = params.get("zone").filter(|v| !v.is_null()) {
+        if !selector.is_string() && !selector.is_number() {
+            return Err(tl!("A zone is a polygon layer's name or id.").to_string());
+        }
+        let id = app.session.layer_id(&json!({"layer": selector}))?;
+        let source = SpectralZoneSource::capture_id(&app.session, id)?;
+        params.as_object_mut().ok_or("read parameters must be an object")?.insert("zone".into(), json!(id));
+        Some(source)
+    } else {
+        None
+    };
     let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "raster.spectral", &params)?;
     if at.is_none() {
         app.run("ui.pane.workflows", json!({"section": SECTION}))?;
@@ -393,6 +410,7 @@ fn begin(app: &mut RustGisApp, mut params: Value, at: Option<rustgis_engine::geo
         layer_id,
         chart_last,
         at,
+        zone,
         params,
         ahead: Some(ahead),
     });
@@ -434,7 +452,7 @@ pub(crate) fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
         ctx.request_repaint_after(web_time::Duration::from_millis(100));
         return;
     };
-    let Some(pending) = app.workflow.spectral.pending.pop_front() else { return };
+    let Some(mut pending) = app.workflow.spectral.pending.pop_front() else { return };
     // Landing or discarding this answer launches the next read; its callback only fills a slot.
     if !app.workflow.spectral.pending.is_empty() {
         ctx.request_repaint_after(web_time::Duration::from_millis(100));
@@ -482,7 +500,7 @@ pub(crate) fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
                 app.workflow.spectral.message = Some((crate::i18n::fmt("Spectral read failed: {error}", &[("error", &error)]), true))
             }
             Ok(answer) => {
-                if let Some(zone) = pending.params.get("zone").and_then(Value::as_str) {
+                if let Some(zone) = pending.zone.take() {
                     match ZoneResult::capture(&app.session, pending.layer_id, zone, answer) {
                         Ok(result) => app.workflow.spectral.zone = Some(result),
                         Err(error) => app.workflow.spectral.message = Some((error, true)),
@@ -527,7 +545,7 @@ fn reading(app: &mut RustGisApp, ui: &mut Ui) {
         let mut cancel = false;
         ui.horizontal_wrapped(|ui| {
             ui.spinner();
-            let zone = app.workflow.spectral.pending.front().is_some_and(|p| p.params.get("zone").and_then(Value::as_str).is_some());
+            let zone = app.workflow.spectral.pending.front().is_some_and(|p| p.zone.is_some());
             ui.label(if zone { tl!("Reading full-resolution spectral zone…") } else { tl!("Reading full-resolution spectral point…") });
             if zone && let Some((done, total)) = app.workflow.spectral.pending.front().and_then(|p| p.control.progress()) {
                 ui.label(crate::i18n::fmt("{done} of {total} steps", &[("done", &done.to_string()), ("total", &total.to_string())]));
@@ -933,8 +951,15 @@ mod tests {
             );
             let polygon = app.session.map_mut().add_dataset(polygon);
             app.workflow.layer = "scene".into();
-            app.workflow.spectral.zone =
-                Some(ZoneResult::capture(&app.session, id, "zone", json!({"bands":["one"],"values":[7.],"pixels":1})).unwrap());
+            app.workflow.spectral.zone = Some(
+                ZoneResult::capture(
+                    &app.session,
+                    id,
+                    SpectralZoneSource::capture(&app.session, "zone").unwrap(),
+                    json!({"bands":["one"],"values":[7.],"pixels":1}),
+                )
+                .unwrap(),
+            );
             let mut h = egui_kittest::Harness::builder()
                 .allow_missing_glyphs()
                 .with_size(vec2(420., 640.))
@@ -956,7 +981,9 @@ mod tests {
         let mut app = app_with_scene(false);
         let id = app.session.map().layer_by_name("scene").unwrap().id;
         app.session.run("layer.template", &json!({"template":"polygons","name":"zone"})).unwrap();
-        app.workflow.spectral.zone = Some(ZoneResult::capture(&app.session, id, "zone", json!({"pixels":1})).unwrap());
+        app.workflow.spectral.zone = Some(
+            ZoneResult::capture(&app.session, id, SpectralZoneSource::capture(&app.session, "zone").unwrap(), json!({"pixels":1})).unwrap(),
+        );
         app.workflow.spectral.clear();
         assert!(app.workflow.spectral.zone.is_some());
     }
@@ -974,8 +1001,15 @@ mod tests {
             }
             app.session.run("layer.template", &json!({"template":"polygons","name":"zone"})).unwrap();
             app.workflow.layer = "scene".into();
-            app.workflow.spectral.zone =
-                Some(ZoneResult::capture(&app.session, id, "zone", json!({"bands":["one"],"values":[7.],"pixels":1})).unwrap());
+            app.workflow.spectral.zone = Some(
+                ZoneResult::capture(
+                    &app.session,
+                    id,
+                    SpectralZoneSource::capture(&app.session, "zone").unwrap(),
+                    json!({"bands":["one"],"values":[7.],"pixels":1}),
+                )
+                .unwrap(),
+            );
             let points = app.workflow.spectral.samples.clone();
             app.session.run("layer.rename", &json!({"layer":id,"name":"renamed"})).unwrap();
             follow_rename(&mut app);
@@ -1001,6 +1035,59 @@ mod tests {
             assert!(h.state().workflow.spectral.zone.is_none());
             assert_eq!(h.state().session.undo_depth(), depth);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_zone_follows_a_polygon_rename_even_when_the_old_name_is_reused() {
+        use base64::Engine;
+        use rustgis_engine::data::{Dataset, Geometry, GeometryType};
+        use rustgis_engine::geom::Coord;
+        let mut failed = Vec::new();
+        for reused in [false, true] {
+            let mut app = app_with_scene(false);
+            let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+            std::fs::write(file.path(), base64::engine::general_purpose::STANDARD.decode(rgb_tiff_b64(false)).unwrap()).unwrap();
+            let id = app.session.map().layer_by_name("scene").unwrap().id;
+            let raster = app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+            raster.path = Some(file.path().display().to_string());
+            raster.in_place = true;
+            let mut polygon = Dataset::new("zone", GeometryType::Polygon, vec![]);
+            polygon.push(
+                Some(Geometry::Polygon(vec![vec![vec![
+                    Coord::new(10., 44.96),
+                    Coord::new(10.04, 44.96),
+                    Coord::new(10.04, 45.),
+                    Coord::new(10., 45.),
+                    Coord::new(10., 44.96),
+                ]]])),
+                vec![],
+            );
+            let polygon = app.session.map_mut().add_dataset(polygon);
+            app.reads_off_frame = true;
+            app.run("raster.spectral", json!({"layer":id,"zone":"zone"})).unwrap();
+            assert!(!app.workflow.spectral.pending.is_empty());
+            app.session.run("layer.rename", &json!({"layer":polygon,"name":"renamed zone"})).unwrap();
+            if reused {
+                app.session.run("layer.template", &json!({"template":"polygons","name":"zone"})).unwrap();
+            }
+            let ctx = egui::Context::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !app.workflow.spectral.pending.is_empty() {
+                assert!(std::time::Instant::now() < deadline, "zone did not complete");
+                follow(&mut app, &ctx);
+                std::thread::yield_now();
+            }
+            let Some(zone) = &app.workflow.spectral.zone else {
+                failed.push(format!("reused={reused}: {:?}", app.workflow.spectral.message));
+                continue;
+            };
+            assert_eq!(zone.name, "renamed zone");
+            assert_eq!(zone.answer["pixels"], 16);
+            assert_eq!(zone.answer["values"], json!([37.5, 27.5, 17.5]));
+            assert!(zone.polygon.current(&app.session));
+        }
+        assert!(failed.is_empty(), "{}", failed.join("; "));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1143,6 +1230,7 @@ mod tests {
                 chart_last: app.workflow.spectral.last,
                 at: Some(rustgis_engine::geom::Coord::new(10.005, 44.995)),
                 params,
+                zone: None,
                 ahead: None,
             });
             app.workflow.layer = "other".into();
@@ -1185,6 +1273,7 @@ mod tests {
                     chart_last: 0,
                     at: None,
                     params: json!({"layer":id}),
+                    zone: None,
                     ahead: None,
                 });
             }
@@ -1211,6 +1300,7 @@ mod tests {
             chart_last: 0,
             at: None,
             params: json!({"layer":id}),
+            zone: None,
             ahead: None,
         });
         app.session.run("layer.remove", &json!({"layer":id})).unwrap();
