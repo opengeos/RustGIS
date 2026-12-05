@@ -1,10 +1,9 @@
 //! Shaded Relief presets (#3150): a saved set of a relief's lighting settings, applied in one click.
 //! A preset holds only the light (sun, Z factor, cast shadows and their softness, sky, fill light,
-//! ambient, balanced light, aerial perspective, terrain type, flat-area detail, generalisation, texture
-//! shading and rock), not the colour ramp, stretch or resampling: the ramp belongs to the data and the map's
-//! purpose, the light to the terrain, so one preset serves many maps.
-//!
-//! A few come built in ([`BUILT_IN`]); those the user saves are kept with the app's preferences
+//! ambient, balanced light, aerial perspective, terrain type, flat-area detail, generalisation,
+//! texture shading and rock), not the colour ramp, stretch or resampling: the ramp belongs to the
+//! data and the map's purpose, the light to the terrain, so one preset serves many maps. A few come
+//! built in ([`BUILT_IN`]); those the user saves are kept with the app's preferences
 //! (`Session::relief_presets`), not the project, which holds only the values applied. A preset is
 //! `raster.symbology`'s keys for a Shaded Relief, so a setting a later RustGIS adds joins them
 //! without a new format; one this version doesn't know is kept, and said when applied.

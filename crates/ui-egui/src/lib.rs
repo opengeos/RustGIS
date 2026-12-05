@@ -9771,11 +9771,14 @@ mod record_tests {
     #[test]
     fn relief_presets_passed_over_survive_a_removal_and_a_restart() {
         use std::sync::{Arc, Mutex};
-        let mut saved: serde_json::Map<String, serde_json::Value> = (0..50).map(|i| (format!("p{i:02}"), json!({"altitude": 30 + i}))).collect();
+        let mut saved: serde_json::Map<String, serde_json::Value> =
+            (0..50).map(|i| (format!("p{i:02}"), json!({"altitude": 30 + i}))).collect();
         saved.insert("zOver".into(), json!({"altitude": 20, "glow": 1}));
         saved.insert("Bad".into(), json!(3));
-        let prefs =
-            Arc::new(Mutex::new(std::collections::BTreeMap::from([(crate::RELIEF_PRESETS_PREF.to_string(), serde_json::Value::Object(saved).to_string())])));
+        let prefs = Arc::new(Mutex::new(std::collections::BTreeMap::from([(
+            crate::RELIEF_PRESETS_PREF.to_string(),
+            serde_json::Value::Object(saved).to_string(),
+        )])));
         let start = |prefs: &Arc<Mutex<std::collections::BTreeMap<String, String>>>| {
             let (read, write) = (prefs.clone(), prefs.clone());
             let services = crate::Services {

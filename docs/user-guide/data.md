@@ -1928,8 +1928,8 @@ in a file written by hand is set to the nearest and said as it opens. In a scrip
 **Relief presets**, at the top of a Shaded Relief layer's settings in the Symbology pane, light it
 in one click with a saved set of its light: the sun's azimuth and altitude, Z factor, cast shadows
 and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
-terrain type, flat-area detail, generalisation, texture shading and rock. A setting a preset leaves out goes to its
-default, as does one set to `null` (an object's keys too). The colour ramp, band, stretch and
+terrain type, flat-area detail, generalisation, texture shading and rock. A setting a preset
+leaves out goes to its default, as does one set to `null` (an object's keys too). The colour ramp, band, stretch and
 resampling of a Shaded Relief stay: they belong to the data and the map, the light to the terrain.
 A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or grey when it has none (an
 RGB image, a colour table) or a qualitative one (Unique Values), and takes the stretch a new Shaded
