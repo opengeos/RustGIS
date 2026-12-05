@@ -1927,8 +1927,8 @@ in a file written by hand is set to the nearest and said as it opens. In a scrip
 
 **Coloured light**, on a Shaded Relief layer (`raster.symbology` `"sunColor"` and `"shadowColor"`,
 colours `#RRGGBB`), tints the light as the sun and the sky do: the sun's direct light by the sun
-colour, and the ambient and fill light, which come from the sky, by the shadow colour. Swiss relief
-artists paint lit slopes yellowish and shaded ones bluish-grey; the difference of temperature makes
+colour, and the ambient and fill light, which come from the sky, by the shadow colour. Hand-shaded relief
+maps have long drawn lit slopes warm and shaded ones cool; the difference of temperature can make
 the volume read more strongly than brightness alone.
 
 Each colour is scaled to unit luminance (Rec. 709 weights on the sRGB values) before it is used, so
@@ -1950,7 +1950,8 @@ direct × sun + fill × shadow*.
 The **Coloured light** check box in the Symbology pane turns it on with a sun of `#FFFBF3` and a
 shadow of `#95A7BB`, the tones of a hand-finished relief map, and shows a colour for each. The
 aerial haze and the rock setting are unchanged, but rock is blended into the colour before the
-light, so the rock drawn is lit, and tinted, like the ground around it.
+light, so the rock drawn is lit, and tinted, like the ground around it. A layout's colour bar draws
+the relief's flat-ground colours through the same light, so it shows them tinted too.
 
 A colour left out of a `raster.symbology` call keeps its current value; `null` clears it to white,
 which is also what a relief that never set one draws: today's pixels. `#FFFFFF` draws exactly as

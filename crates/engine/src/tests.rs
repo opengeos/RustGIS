@@ -8757,11 +8757,10 @@ fn shaded_relief_keeps_its_coloured_light() {
     let mut quiet = Session::new(Project::default());
     crate::cmd::project::reset_to(&mut quiet, fixture.clone());
     assert!(repaired(&quiet).is_empty(), "{:?}", repaired(&quiet));
-    let text = include_str!("../../../schema/fixtures/shaded_relief_light_color.rgis")
-        .replacen("\"sun_color\":[255,251,243,255]", "\"sun_color\":[0,0,0,255]", 1)
-        .replacen("\"shadow_color\":[149,167,187,255]", "\"shadow_color\":[149,167,187,128]", 1);
+    // The fixture of a file written by hand: a black sun colour and a see-through shadow colour.
+    let text = include_str!("../../../schema/fixtures/shaded_relief_light_color_repaired.rgis");
     let mut t = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut t, Project::from_json(&text).unwrap());
+    crate::cmd::project::reset_to(&mut t, Project::from_json(text).unwrap());
     assert_eq!(colours(&t), (None, Some("#95A7BB".into())));
     // One colour alone is said in the singular, with its code.
     let one = include_str!("../../../schema/fixtures/shaded_relief_light_color.rgis").replacen(
