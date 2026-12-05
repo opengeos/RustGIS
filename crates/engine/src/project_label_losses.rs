@@ -403,7 +403,7 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
     let mut notices = Vec::new();
     if !binned.is_empty() {
         notices.push(format!(
-            "{} layer(s) ({}): the diagram doesn't show while the points are aggregated into bins; turn Aggregation off to see it",
+            "{} layer(s) ({}): the diagram doesn't show while the points are aggregated into bins or drawn as a heat map; turn Aggregation off to see it",
             binned.len(),
             names(&binned)
         ));

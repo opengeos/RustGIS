@@ -64,6 +64,8 @@ mod cube_strips;
 #[path = "tests/plugin_summaries.rs"]
 mod plugin_summaries;
 
+#[path = "tests/heat_map.rs"]
+mod heat_map;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
 mod label_stack;
@@ -3970,7 +3972,7 @@ fn a_line_layer_is_widened_by_a_field() {
     assert_eq!((width_of(&s, 1), width_of(&s, 3), width_of(&s, 5)), (0.5, 3.25, 6.0));
     // Only points are binned: lines kept under an aggregation setting (a point layer's source
     // replaced by lines) draw their widths, and nothing says they're hidden.
-    s.map_mut().layer_mut(id).unwrap().aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 24.0 });
+    s.map_mut().layer_mut(id).unwrap().aggregation = Some(rustgis_map::effects::Aggregation::bins(true, 24.0));
     let mark = s.notice_mark();
     s.run("layer.sizeBy", &json!({"layer": "Rivers", "field": "order"})).unwrap();
     assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("aggregated")), "no bins to hide the widths");
@@ -46827,6 +46829,36 @@ fn ogc_refresh_clears_a_size_mapping_whose_field_goes() {
     assert_eq!(said(&s), 1);
     s.run("edit.undo", &Value::Null).unwrap();
     assert!(s.map().layer(layer).unwrap().size_by.is_some(), "undo brings it back");
+}
+
+/// A refresh that drops the field a heat map is weighed by counts each point 1 and says so; one
+/// that keeps it keeps the weight without a word (#882 piece 8b).
+#[test]
+fn ogc_refresh_clears_a_heat_map_weight_whose_field_goes() {
+    use ogc_server::{ITEMS, Server, fixture_features};
+    let server = Server::group_fixture();
+    let features = |properties: Value| {
+        let mut doc: Value = serde_json::from_str(fixture_features()).unwrap();
+        doc["features"][0]["properties"] = properties;
+        doc.to_string()
+    };
+    server.set(ITEMS, &features(json!({"name":"Place", "value":12})));
+    let mut s = Session::new(Project::default());
+    let group = s.run("service.import", &json!({"url":server.root()})).unwrap()["group"].clone();
+    let layer = s.map().layer_by_name("Places").unwrap().id;
+    s.run("layer.aggregation", &json!({"layer":layer, "shape":"heatmap", "weight":"value * 2"})).unwrap();
+    let weight = |s: &Session| s.map().layer(layer).unwrap().aggregation.as_ref().and_then(|a| a.heat.as_ref()?.weight.clone());
+    let said = |s: &Session| s.notices.iter().filter(|n| n.text.contains("count each point 1 (1: Places)")).count();
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s).as_deref(), Some("value * 2"));
+    assert_eq!(said(&s), 0);
+    server.set(ITEMS, &features(json!({"name":"Place"})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s), None);
+    assert!(s.map().layer(layer).unwrap().aggregation.as_ref().is_some_and(|a| a.heat.is_some()), "still a heat map");
+    assert_eq!(said(&s), 1);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(weight(&s).as_deref(), Some("value * 2"), "undo brings it back");
 }
 
 #[test]

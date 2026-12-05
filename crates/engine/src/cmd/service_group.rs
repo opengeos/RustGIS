@@ -373,6 +373,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     let mut notes = Vec::new();
     let mut singled = Vec::new();
     let mut size_cleared = Vec::new();
+    let mut heat_cleared = Vec::new();
     let mut area_notes = Vec::new();
     let mut moved = 0;
     for ((mut child, mut dataset, anonymous), existing) in reads.into_iter().zip(matches) {
@@ -409,6 +410,14 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             if layer.size_by.as_ref().is_some_and(|by| !numeric(&by.field)) {
                 layer.size_by = None;
                 size_cleared.push(layer.name.clone());
+            }
+            // A heat map's weight that no longer reads would weigh nothing: each point counts 1
+            // again, as deleting its field does (#882 piece 8b).
+            if let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut())
+                && h.weight.as_deref().is_some_and(|w| rustgis_data::query::parse_fields(w, &layer.dataset).is_err())
+            {
+                h.weight = None;
+                heat_cleared.push(layer.name.clone());
             }
             // (Labels by a text expression that still reads need no field.)
             let reads = |t: &Option<String>, ds: &rustgis_data::Dataset| {
@@ -492,6 +501,16 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
                 "layers whose classes read fields the refreshed service no longer has, or no longer read as numbers, or whose class expression no longer reads, are drawn with a single symbol ({}: {})",
                 singled.len(),
                 singled.join(", ")
+            ),
+            false,
+        );
+    }
+    if !heat_cleared.is_empty() {
+        s.notify(
+            format!(
+                "heat maps whose weight no longer reads against the refreshed fields count each point 1 ({}: {})",
+                heat_cleared.len(),
+                heat_cleared.join(", ")
             ),
             false,
         );

@@ -1,8 +1,9 @@
 //! Style tab effects: blending, masking, swipe, raster rotation, display
-//! filters, point aggregation, and extrusion with face culling, lighting and shadows.
+//! filters, point aggregation (bins or a heat map), and extrusion with face culling, lighting and
+//! shadows.
 
 use rustgis_data::GeometryType;
-use rustgis_map::effects::{Aggregation, Blend, DisplayFilter, Extrusion, ValueMask};
+use rustgis_map::effects::{Aggregation, Blend, DisplayFilter, Extrusion, HeatMap, ValueMask};
 use serde_json::{Value, json};
 
 use super::layer::with;
@@ -24,6 +25,49 @@ fn need_polygons(s: &Session) -> Option<&'static str> {
         Some(_) => Some("this works on polygon layers"),
         None => Some("select a layer in the Layers pane first"),
     }
+}
+
+/// The heat map `layer.aggregation` sets on layer `id`: `heat` (the layer's current one, else
+/// the default) with the keys `p` gives.
+fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMap, String> {
+    match p.get("radiusUnit") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(u)) => match u.as_str() {
+            "points" => heat.metres = false,
+            "metres" | "meters" => heat.metres = true,
+            o => return Err(format!("unknown radiusUnit '{o}': points or metres")),
+        },
+        Some(_) => return Err("radiusUnit is \"points\" or \"metres\"".into()),
+    }
+    if let Some(v) = p.get("radius").filter(|v| !v.is_null()) {
+        heat.radius = v.as_f64().ok_or("radius is a number")?;
+    } else if p.get("radiusUnit").is_some_and(|u| !u.is_null()) {
+        // A unit given alone: the default radius in that unit, not the old number in a new unit.
+        heat.radius = if heat.metres { 1000.0 } else { HeatMap::default().radius };
+    }
+    match p.get("weight") {
+        None => {}
+        Some(Value::Null) => heat.weight = None,
+        Some(Value::String(t)) if t.trim().is_empty() => heat.weight = None,
+        Some(Value::String(t)) => {
+            let ds = &s.map().layer(id).ok_or("no such layer")?.dataset;
+            rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
+            heat.weight = Some(t.trim().to_string());
+        }
+        Some(_) => return Err("weight is a numeric field's name or an expression, or null".into()),
+    }
+    match p.get("max") {
+        None => {}
+        Some(Value::Null) => heat.max = None,
+        Some(v) => heat.max = Some(v.as_f64().ok_or("max is a number above 0, or null")?),
+    }
+    match p.get("ramp") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(name)) => heat.ramp = s.ramp(name)?,
+        Some(_) => return Err("ramp is a colour ramp's name".into()),
+    }
+    heat.check()?;
+    Ok(heat)
 }
 
 pub fn commands() -> Vec<C> {
@@ -89,12 +133,19 @@ pub fn commands() -> Vec<C> {
             if s.map().layer(id).map(|l| l.geometry_type()) != Some(GeometryType::Point) {
                 return Err("aggregation bins point layers".into());
             }
+            let current = s.map().layer(id).and_then(|l| l.aggregation.clone());
+            if p.get("shape").is_some_and(|v| !v.is_null() && !v.is_string()) {
+                return Err("shape is \"hexagon\", \"square\", \"heatmap\" or \"none\"".into());
+            }
             let agg = match ps(p, "shape") {
                 None | Some("none") => None,
-                Some(sh @ ("hexagon" | "square")) => {
-                    Some(Aggregation { hexagons: sh == "hexagon", size: f(p, "size").unwrap_or(24.0).clamp(4.0, 400.0) })
+                Some(sh @ ("hexagon" | "square")) => Some(Aggregation::bins(sh == "hexagon", f(p, "size").unwrap_or(24.0).clamp(4.0, 400.0))),
+                Some("heatmap") => {
+                    let heat = heat_map(s, p, id, current.as_ref().and_then(|a| a.heat.clone()).unwrap_or_default())?;
+                    let (hexagons, size) = current.as_ref().map_or((true, 24.0), |a| (a.hexagons, a.size));
+                    Some(Aggregation { hexagons, size, heat: Some(heat) })
                 }
-                Some(o) => return Err(format!("unknown bin shape '{o}'")),
+                Some(o) => return Err(format!("unknown aggregation shape '{o}'")),
             };
             let r = with(s, p, |l| l.aggregation = agg)?;
             super::diagram::hidden_notice(s, id);
@@ -104,7 +155,9 @@ pub fn commands() -> Vec<C> {
         .roles(&[])
         .effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
-        .params(r#"{"layer"?, "shape": "hexagon"|"square"|"none", "size"?: points}"#),
+        .params(
+            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"none", "size"?: points (bins: 4 to 400, default 24), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: a numeric field or an expression|null (heatmap: each point's weight; a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap: a key left out keeps the layer's current heat map setting)"#,
+        ),
         C::new("layer.extrusion", "Layer Extrusion", "Style › Extrusion", extrusion)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
