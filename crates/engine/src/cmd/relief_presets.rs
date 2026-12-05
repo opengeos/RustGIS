@@ -1,0 +1,271 @@
+//! Shaded Relief presets (#3150): a saved set of a relief's lighting settings, applied in one click.
+//! A preset holds only the light (sun, Z factor, cast shadows and their softness, sky, fill light,
+//! ambient, balanced light, aerial perspective, terrain type, flat-area detail, generalisation and
+//! rock), not the colour ramp, stretch or resampling: the ramp belongs to the data and the map's
+//! purpose, the light to the terrain, so one preset serves many maps.
+//!
+//! A few come built in ([`BUILT_IN`]); those the user saves are kept with the app's preferences
+//! (`Session::relief_presets`), not the project, which holds only the values applied. A preset is
+//! `raster.symbology`'s keys for a Shaded Relief, so a setting a later RustGIS adds joins them
+//! without a new format; one this version doesn't know is kept, and said when applied.
+
+use serde_json::{Map, Value, json};
+
+use super::ps;
+use crate::{CmdResult, CommandSpec as C, Session};
+use rustgis_map::raster::RasterRenderer;
+
+/// The keys a preset holds, with what each is when a preset leaves it out: the defaults of a new
+/// Shaded Relief, so applying a preset sets every light, whatever the layer had.
+const LIGHT_DEFAULTS: &[(&str, fn() -> Value)] = &[
+    ("azimuth", || json!(315.0)),
+    ("altitude", || json!(45.0)),
+    ("zFactor", || json!(1.0)),
+    ("shadow", || json!(0.0)),
+    ("shadowSoftness", || Value::Null),
+    ("sky", || json!(0.0)),
+    ("fill", || json!(0.0)),
+    ("ambient", || Value::Null),
+    ("balanced", || json!(false)),
+    ("aerial", || Value::Null),
+    ("terrain", || Value::Null),
+    ("flats", || json!(false)),
+    ("generalize", || Value::Null),
+    ("rock", || json!(false)),
+];
+
+/// The presets that come built in: id, label, and the settings they give (the rest at
+/// [`LIGHT_DEFAULTS`]). Values as first chosen; images on real DEMs may tune them.
+pub const BUILT_IN: &[(&str, &str, &str)] = &[
+    ("classic", "Classic", r##"{}"##),
+    (
+        "alpine",
+        "Alpine",
+        r##"{"altitude": 30, "shadow": 0.8, "shadowSoftness": 3, "sky": 0.5, "fill": 0.15, "rock": {"from": 25, "to": 40, "color": "#B2ACA4"}}"##,
+    ),
+    ("plain", "Plain", r##"{"zFactor": 4, "balanced": true, "terrain": 0.5, "flats": {"amount": 0.8, "size": 6}}"##),
+    ("softPrint", "Soft for print", r##"{"shadow": 0.3, "shadowSoftness": 10, "sky": 0.3, "fill": 0.2, "ambient": 0.6}"##),
+    (
+        "rollingHills",
+        "Rolling hills (humid tropics)",
+        r##"{"azimuth": 309, "altitude": 22, "zFactor": 2, "terrain": 0.35, "generalize": 60, "sky": 0.6, "fill": 0.1, "shadow": 0.3, "shadowSoftness": 8, "aerial": 0.2, "flats": {"amount": 0.4, "size": 6}, "balanced": true, "ambient": 0.45}"##,
+    ),
+    (
+        "coastalEscarpment",
+        "Coastal plain and escarpment",
+        r##"{"azimuth": 309, "altitude": 22, "zFactor": 1.3, "terrain": 0.3, "generalize": 30, "sky": 0.4, "fill": 0.35, "shadow": 0.2, "shadowSoftness": 8, "flats": {"amount": 0.8, "size": 4}, "rock": {"from": 32, "to": 48, "color": "#B2ACA4"}, "balanced": true, "ambient": 0.45}"##,
+    ),
+];
+
+/// Longest name a saved preset takes.
+pub const MAX_NAME: usize = 40;
+/// Most presets saved.
+pub const MAX_SAVED: usize = 50;
+
+pub fn commands() -> Vec<C> {
+    vec![
+        C::new("raster.reliefPreset", "Relief Preset", "Style › Rendering", apply).roles(&[]).effects(crate::policy::Effects::NONE)
+            .when(super::raster::need_raster)
+            .params(r##"{"layer"?, "preset": "a preset's name: one built in (\"classic\", today's defaults; \"alpine\", low sun, strong shadows, rock; \"plain\", high Z factor, balanced, flat-area detail; \"softPrint\", light shadows, high ambient; \"rollingHills\", for seas of convex hills in the humid tropics; \"coastalEscarpment\", for a coastal plain under a steep range) or one saved with raster.saveReliefPreset (the layer becomes a Shaded Relief lit by the preset's sun, Z factor, cast shadows, sky, fill light, ambient, balanced light, aerial perspective, terrain type, flat-area detail, generalisation and rock, each one the preset leaves out at its default; its band and colour ramp, stretch and resampling are kept)"}"##),
+        C::new("raster.saveReliefPreset", "Save Relief Preset", "Style › Rendering", save).roles(&[]).effects(crate::policy::Effects::NONE)
+            .view()
+            .params(r##"{"layer"?, "save"?: "a name (1 to 40 characters, not a built-in preset's) to save the Shaded Relief layer's light under, with the app's preferences (at most 50; one saved under it already, case aside, is replaced)", "remove"?: "a saved preset's name, to remove it"}"##),
+    ]
+}
+
+/// Whether two preset names are the same, case aside.
+fn same(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// The built-in preset `name` names (its id or its label), with its settings.
+pub fn built_in(name: &str) -> Option<(&'static str, Map<String, Value>)> {
+    let (id, _, settings) = BUILT_IN.iter().find(|(id, label, _)| same(id, name) || same(label, name))?;
+    match serde_json::from_str(settings) {
+        Ok(Value::Object(m)) => Some((id, m)),
+        _ => None,
+    }
+}
+
+/// Every preset's name, the built-in ones' ids first, then those saved.
+pub fn names(s: &Session) -> Vec<String> {
+    BUILT_IN.iter().map(|(id, _, _)| (*id).to_string()).chain(s.relief_presets.keys().cloned()).collect()
+}
+
+/// Whether this version would use a saved preset `name` with `settings`: a name it saves, and an
+/// object of settings.
+pub fn usable_saved(name: &str, settings: &Value) -> bool {
+    check_name(name).is_ok() && settings.is_object()
+}
+
+/// The presets saved as the preferences keep them (a JSON object of names and settings), and the
+/// entries passed over, as they were: not an object of settings, a name it wouldn't save, a name
+/// twice (case aside), or past [`MAX_SAVED`]. `None` for text that isn't such an object.
+pub fn read_saved(text: &str) -> Option<(Map<String, Value>, Map<String, Value>)> {
+    let Ok(Value::Object(entries)) = serde_json::from_str::<Value>(text) else { return None };
+    let (mut kept, mut passed) = (Map::new(), Map::new());
+    for (name, settings) in entries {
+        if usable_saved(&name, &settings) && !kept.keys().any(|k| same(k, &name)) && kept.len() < MAX_SAVED {
+            kept.insert(name, settings);
+        } else {
+            passed.insert(name, settings);
+        }
+    }
+    Some((kept, passed))
+}
+
+/// A name a preset can be saved under: 1 to [`MAX_NAME`] characters without control characters or
+/// spaces at its ends, and not a built-in preset's id or label.
+fn check_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.trim() != name || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Err(format!("a relief preset's name is 1 to {MAX_NAME} characters, without control characters"));
+    }
+    if built_in(name).is_some() {
+        return Err(format!("\"{name}\" is a built-in relief preset: choose another name"));
+    }
+    Ok(())
+}
+
+/// `raster.reliefPreset`: draws the layer as a Shaded Relief lit by a preset, its band and colour
+/// ramp kept. A saved preset's setting this version doesn't know is left out, and said.
+fn apply(s: &mut Session, p: &Value) -> CmdResult {
+    let name = ps(p, "preset").ok_or("preset is required: a built-in preset's name, or one saved")?;
+    let (label, settings) = match built_in(name) {
+        Some((id, m)) => (id.to_string(), m),
+        None => {
+            let (key, v) = s
+                .relief_presets
+                .iter()
+                .find(|(k, _)| same(k, name))
+                .ok_or_else(|| format!("no relief preset \"{name}\": the built-in ones are {}", builtin_ids()))?;
+            let m = v.as_object().cloned().ok_or_else(|| format!("the relief preset \"{key}\" holds no settings"))?;
+            (key.clone(), m)
+        }
+    };
+    let id = s.layer_id(p)?;
+    let renderer = s.map().layer(id).and_then(|l| l.raster.as_ref()).map(|r| r.style.renderer.clone());
+    let mut params = Map::new();
+    params.insert("layer".into(), json!(id));
+    params.insert("type".into(), json!("shadedRelief"));
+    // The band and colour ramp stay: a preset is the light alone.
+    match &renderer {
+        Some(RasterRenderer::ShadedRelief { band, ramp, .. }) => {
+            params.insert("band".into(), json!(band + 1));
+            match ramp {
+                Some(r) => params.insert("ramp".into(), json!(r.name())),
+                None => params.insert("grey".into(), json!(true)),
+            };
+        }
+        Some(r) => {
+            if let Some(b) = r.bands().first() {
+                params.insert("band".into(), json!(b + 1));
+            }
+        }
+        None => {}
+    }
+    for (key, default) in LIGHT_DEFAULTS {
+        params.insert((*key).to_string(), settings.get(*key).cloned().unwrap_or_else(default));
+    }
+    let unknown: Vec<&str> = settings.keys().map(String::as_str).filter(|k| !LIGHT_DEFAULTS.iter().any(|(d, _)| d == k)).collect();
+    super::raster::symbology(s, &Value::Object(params))?;
+    if !unknown.is_empty() {
+        s.notify(
+            format!(
+                "relief preset \"{label}\": settings this version doesn't know were left out: {} (a newer RustGIS saved them)",
+                unknown.join(", ")
+            ),
+            false,
+        );
+    }
+    Ok(json!({"preset": label}))
+}
+
+/// The built-in presets' ids, for a message.
+fn builtin_ids() -> String {
+    BUILT_IN.iter().map(|(id, _, _)| *id).collect::<Vec<_>>().join(", ")
+}
+
+/// The light of a Shaded Relief as a preset: every key of [`LIGHT_DEFAULTS`].
+pub fn preset_of(renderer: &RasterRenderer) -> Option<Map<String, Value>> {
+    let RasterRenderer::ShadedRelief {
+        azimuth,
+        altitude,
+        z_factor,
+        shadow,
+        sky,
+        fill,
+        rock,
+        ambient,
+        balanced,
+        shadow_softness,
+        aerial,
+        terrain_type,
+        flats,
+        generalize,
+        ..
+    } = renderer
+    else {
+        return None;
+    };
+    let mut m = Map::new();
+    m.insert("azimuth".into(), json!(azimuth));
+    m.insert("altitude".into(), json!(altitude));
+    m.insert("zFactor".into(), json!(z_factor));
+    m.insert("shadow".into(), json!(shadow));
+    m.insert("shadowSoftness".into(), json!(shadow_softness));
+    m.insert("sky".into(), json!(sky));
+    m.insert("fill".into(), json!(fill));
+    m.insert("ambient".into(), json!(ambient));
+    m.insert("balanced".into(), json!(balanced));
+    m.insert("aerial".into(), json!(aerial));
+    m.insert("terrain".into(), json!(terrain_type));
+    m.insert("flats".into(), flats.map_or(json!(false), |f| json!({"amount": f.amount, "size": f.size})));
+    m.insert("generalize".into(), json!(generalize));
+    m.insert("rock".into(), rock.map_or(json!(false), |r| json!({"from": r.from, "to": r.to, "color": r.color.hex()})));
+    Some(m)
+}
+
+/// `raster.saveReliefPreset`: saves the Shaded Relief layer's light as a preset, or removes a saved
+/// one; a removal first. Kept with the app's preferences, not the project, so it leaves no Undo
+/// step. Answers every preset's name.
+fn save(s: &mut Session, p: &Value) -> CmdResult {
+    let text = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) => Ok(Some(v.trim().to_string())),
+        Some(_) => Err(format!("{key} is a relief preset's name")),
+    };
+    let (remove, name) = (text("remove")?, text("save")?);
+    if remove.is_none() && name.is_none() {
+        return Err("save (a name) or remove (a saved preset's name) is required".into());
+    }
+    let mut saved = s.relief_presets.clone();
+    let mut warnings = Vec::new();
+    if let Some(gone) = &remove {
+        if built_in(gone).is_some() {
+            return Err(format!("\"{gone}\" is a built-in relief preset, which can't be removed"));
+        }
+        let key = saved.keys().find(|k| same(k, gone)).cloned().ok_or_else(|| format!("no relief preset is saved as \"{gone}\""))?;
+        saved.remove(&key);
+    }
+    if let Some(name) = name {
+        check_name(&name)?;
+        let id = s.layer_id(p)?;
+        let l = s.map().layer(id).ok_or("no such layer")?;
+        let light = l
+            .raster
+            .as_ref()
+            .and_then(|r| preset_of(&r.style.renderer))
+            .ok_or_else(|| format!("{} isn't drawn as a Shaded Relief: a preset is a relief's light", l.name))?;
+        match saved.keys().find(|k| same(k, &name)).cloned() {
+            Some(old) => {
+                saved.remove(&old);
+                warnings.push(format!("the relief preset saved as \"{old}\" is replaced"));
+            }
+            None if saved.len() >= MAX_SAVED => return Err(format!("at most {MAX_SAVED} relief presets are saved: remove one first")),
+            None => {}
+        }
+        saved.insert(name, Value::Object(light));
+    }
+    s.relief_presets = saved;
+    Ok(json!({"presets": names(s), "warnings": warnings}))
+}

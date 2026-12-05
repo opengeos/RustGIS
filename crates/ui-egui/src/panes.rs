@@ -7973,6 +7973,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 }
                 p
             };
+            relief_presets(app, ui, l.id);
             band_combo(app, ui, "Band", *band, &|i| ("raster.symbology".into(), relief(i, az, alt, zf, sh)));
             egui::Grid::new("relief").num_columns(2).spacing(vec2(10.0, 4.0)).show(ui, |ui| {
                 let mut rows = vec![
@@ -8222,6 +8223,60 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     ui.separator();
     ui.label(egui::RichText::new(tl!("Layer")).size(11.5).color(t.text_dim));
     transparency_row(app, ui, l);
+}
+
+/// Shaded Relief presets (#3150): apply one, built in or saved, to the layer's light; save its light
+/// under a name, kept with the app's preferences; remove one saved.
+fn relief_presets(app: &mut RustGisApp, ui: &mut Ui, layer: u32) {
+    use rustgis_engine::cmd::relief_presets::BUILT_IN;
+    let saved: Vec<String> = app.session.relief_presets.keys().cloned().collect();
+    ui.horizontal_wrapped(|ui| {
+        let input_label = ui.label(tl!("Preset"));
+        egui::ComboBox::from_id_salt(("relief_preset", layer))
+            .selected_text(tl!("Apply…"))
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                for (id, label, _) in BUILT_IN {
+                    if ui.selectable_label(false, tl!(*label)).clicked() {
+                        let _ = app.run("raster.reliefPreset", json!({"layer": layer, "preset": id}));
+                    }
+                }
+                if !saved.is_empty() {
+                    ui.separator();
+                    for name in &saved {
+                        if ui.selectable_label(false, name).clicked() {
+                            let _ = app.run("raster.reliefPreset", json!({"layer": layer, "preset": name}));
+                        }
+                    }
+                }
+            })
+            .response
+            .labelled_by(input_label.id)
+            .on_hover_text(tl!("Lights the relief with a preset's sun, Z factor, shadows, sky and other light settings; its colours stay"));
+    });
+    ui.horizontal_wrapped(|ui| {
+        // The name typed is kept here until it is saved.
+        let key = egui::Id::unique(("relief_preset_name", layer));
+        let mut name = ui.data(|m| m.get_temp::<String>(key)).unwrap_or_default();
+        ui.add(egui::TextEdit::singleline(&mut name).hint_text(tl!("Preset name")).desired_width(120.0));
+        let save = ui
+            .add_enabled(!name.trim().is_empty(), egui::Button::new(tl!("Save Preset")))
+            .on_hover_text(tl!("Saves this relief's light under the name, for any map"));
+        if save.clicked() && app.run("raster.saveReliefPreset", json!({"layer": layer, "save": name.trim()})).is_ok() {
+            name.clear();
+        }
+        ui.data_mut(|m| m.insert_temp(key, name));
+        if !saved.is_empty() {
+            ui.menu_button(tl!("Remove Preset"), |ui| {
+                for gone in &saved {
+                    if ui.button(gone).clicked() {
+                        let _ = app.run("raster.saveReliefPreset", json!({"remove": gone}));
+                        ui.close();
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// Shaded Relief's Rock on steep slopes (#1913): a check box and, when it is on, the slopes in

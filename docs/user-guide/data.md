@@ -1925,6 +1925,30 @@ said, and an export refuses it: a smaller size or view draws it whole. A value o
 in a file written by hand is set to the nearest and said as it opens. In a script,
 `"generalize": 90` sets it, and `null` or 0 removes it.
 
+**Relief presets**, at the top of a Shaded Relief layer's settings in the Symbology pane, light it
+in one click with a saved set of its light: the sun's azimuth and altitude, Z factor, cast shadows
+and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
+terrain type, flat-area detail, generalisation and rock. A setting a preset leaves out goes to its
+default. The colour ramp, band, stretch and resampling stay: they belong to the data and the map,
+the light to the terrain. **Apply…** offers the built-in presets and those you saved:
+
+| Preset | For |
+| --- | --- |
+| Classic (`classic`) | Today's defaults: sun 315° / 45°, Z factor 1 |
+| Alpine (`alpine`) | High ranges: a low sun, strong cast shadows, sky visibility, rock on steep slopes |
+| Plain (`plain`) | Flat ground: Z factor 4, balanced light, terrain type 0.5, flat-area detail |
+| Soft for print (`softPrint`) | Light, soft shadows and a high ambient |
+| Rolling hills (humid tropics) (`rollingHills`) | Seas of convex hills between narrow valleys, as in south-eastern Brazil: a low sun (309° / 22°) with balanced light, Z factor 2, generalised over 60 m, sky, aerial perspective, flat-area detail |
+| Coastal plain and escarpment (`coastalEscarpment`) | A flat coastal plain under a steep range, as the Serra do Mar: the same low sun, Z factor 1.3, a strong flat-area detail for the plain, fill light for the faces turned to the sea, rock on the walls |
+
+The built-in values are first choices from tests on 30 m terrain models; your own may suit your
+DEMs better. Type a name and click **Save Preset** to keep the layer's light under it
+(`raster.saveReliefPreset` `{"save": "My relief"}`); **Remove Preset** removes one (`{"remove": …}`).
+Saved presets are kept with the app's preferences, not the project, so they serve every map; a
+project keeps only the values applied. A preset saved by a newer RustGIS, with a setting this one
+doesn't know, is applied without it and that is said. In a script,
+`raster.reliefPreset` `{"preset": "alpine"}` applies one.
+
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its
 values are, so a cell drawn over many pixels shades smoothly instead of in squares; nearest keeps

@@ -8664,6 +8664,76 @@ fn shaded_relief_keeps_its_shadow_softness() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-effects", "shaded-relief-shadow-softness"]));
 }
 
+/// Shaded Relief presets (#3150): a built-in one lights the layer with its settings and the
+/// defaults for the rest, keeping its band and colour ramp, as one Undo step; the layer's light is
+/// saved by name with the preferences (no Undo step, not in the project), applied back, replaced
+/// and removed; built-in names can't be taken or removed; a newer RustGIS's unknown setting is said.
+#[test]
+fn relief_presets_apply_save_and_remove() {
+    let mut s = with_raster();
+    let renderer = |s: &Session| s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| r.style.renderer.clone()).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "ramp": "Terrain", "fill": 0.9, "azimuth": 100})).unwrap();
+    s.run("raster.reliefPreset", &json!({"preset": "Alpine"})).unwrap();
+    match renderer(&s) {
+        rustgis_map::RasterRenderer::ShadedRelief { azimuth, altitude, shadow, fill, rock, ramp, .. } => {
+            assert_eq!((azimuth, altitude, shadow, fill), (315.0, 30.0, 0.8, 0.15), "the preset's, and the defaults for the rest");
+            assert!(rock.is_some());
+            assert_eq!(ramp.map(|r| r.name().to_string()), Some("Terrain".into()), "the ramp is kept");
+        }
+        other => panic!("{other:?}"),
+    }
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(matches!(renderer(&s), rustgis_map::RasterRenderer::ShadedRelief { azimuth: 100.0, .. }), "one Undo step");
+    // Every built-in preset applies, by id or by label.
+    for (id, label, _) in crate::cmd::relief_presets::BUILT_IN {
+        s.run("raster.reliefPreset", &json!({"preset": id})).unwrap_or_else(|e| panic!("{id}: {e}"));
+        s.run("raster.reliefPreset", &json!({"preset": label})).unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
+    s.run("raster.reliefPreset", &json!({"preset": "rollingHills"})).unwrap();
+    let hills = renderer(&s);
+    let undo = s.undo.len();
+    s.run("raster.saveReliefPreset", &json!({"save": "Meu relevo"})).unwrap();
+    assert_eq!(s.undo.len(), undo, "a preset saved is a preference: no Undo step");
+    assert!(!s.project.saved_text(None).unwrap().0.contains("Meu relevo"), "not in the project");
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_ne!(renderer(&s), hills);
+    s.run("raster.reliefPreset", &json!({"preset": "meu RELEVO"})).unwrap();
+    assert_eq!(renderer(&s), hills, "a saved preset gives back the light it was saved from");
+    let out = s.run("raster.saveReliefPreset", &json!({"save": "MEU RELEVO"})).unwrap();
+    assert!(out["warnings"][0].as_str().unwrap().contains("replaced"));
+    assert_eq!(s.relief_presets.len(), 1);
+    for (refused, says) in [
+        (json!({"save": "Alpine"}), "built-in"),
+        (json!({"remove": "classic"}), "built-in"),
+        (json!({"remove": "Nothing"}), "no relief preset"),
+        (json!({"save": " "}), "1 to 40"),
+        (json!({}), "required"),
+    ] {
+        let e = s.run("raster.saveReliefPreset", &refused).unwrap_err();
+        assert!(e.contains(says), "{refused}: {e}");
+    }
+    let e = s.run("raster.reliefPreset", &json!({"preset": "Nowhere"})).unwrap_err();
+    assert!(e.contains("no relief preset") && e.contains("alpine"), "{e}");
+    s.run("raster.saveReliefPreset", &json!({"remove": "Meu Relevo"})).unwrap();
+    assert!(s.relief_presets.is_empty());
+    // A preset a newer RustGIS saved, with a setting this one doesn't know: applied without it, said.
+    s.relief_presets.insert("Newer".into(), json!({"altitude": 25, "glow": 0.5}));
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "Newer"})).unwrap();
+    assert!(matches!(renderer(&s), rustgis_map::RasterRenderer::ShadedRelief { altitude: 25.0, .. }));
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("glow")), "{:?}", &s.notices[mark..]);
+    // A layer not drawn as a Shaded Relief has no light to save; applying makes it one.
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    assert!(s.run("raster.saveReliefPreset", &json!({"save": "Flat"})).unwrap_err().contains("Shaded Relief"));
+    s.run("raster.reliefPreset", &json!({"preset": "plain"})).unwrap();
+    assert!(matches!(renderer(&s), rustgis_map::RasterRenderer::ShadedRelief { z_factor: 4.0, balanced: true, .. }));
+    // Preferences that are a list of presets read back; others are passed over, as they were.
+    let (kept, passed) =
+        crate::cmd::relief_presets::read_saved(r#"{"Mine": {"altitude": 30}, "MINE": {}, "Alpine": {}, "Bad": 3}"#).unwrap();
+    assert_eq!((kept.len(), passed.len()), (1, 3), "one of the two names, case aside; not a built-in name or an object");
+    assert!(crate::cmd::relief_presets::read_saved("[1]").is_none());
+}
+
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0
 /// to 1 (never brought into it), saved only when set, and back when the project is opened again;
 /// null or 0 is none again, which saves nothing new.

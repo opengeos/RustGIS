@@ -385,6 +385,8 @@ const RASTER_DEFAULTS_PREF: &str = "raster_default_style";
 const LAYOUT_FAVOURITE_PREF: &str = "layout_favourite_arrangement";
 /// The preference holding the arrangements of publication layouts saved by name.
 const LAYOUT_ARRANGEMENTS_PREF: &str = "layout_saved_arrangements";
+/// The Shaded Relief presets saved by name (`raster.saveReliefPreset`, #3150).
+const RELIEF_PRESETS_PREF: &str = "relief_saved_presets";
 
 /// A result an asynchronous service fills in when it's done (the app polls it each frame).
 pub type Slot<T> = std::sync::Arc<std::sync::Mutex<Option<T>>>;
@@ -1386,6 +1388,12 @@ pub struct UiState {
     pub layout_arrangements_unread: serde_json::Map<String, Value>,
     /// That preference couldn't be read at all: it is left as it is, never saved over.
     pub layout_arrangements_unreadable: bool,
+    /// The relief presets as last kept with the preferences (#3150).
+    pub relief_presets_saved: serde_json::Map<String, Value>,
+    /// Saved relief presets this version can't use, kept as they were.
+    pub relief_presets_unread: serde_json::Map<String, Value>,
+    /// The saved relief presets couldn't be read: never saved over this session.
+    pub relief_presets_unreadable: bool,
     /// Home › Add › Add Data › Zarr…: its store, choices and fetches.
     pub zarr: zarrui::State,
     /// Independent Zarr reads for imported GeoLibre layers; does not share the picker state.
@@ -1568,6 +1576,9 @@ impl Default for UiState {
             layout_arrangements_saved: Default::default(),
             layout_arrangements_unread: Default::default(),
             layout_arrangements_unreadable: false,
+            relief_presets_saved: Default::default(),
+            relief_presets_unread: Default::default(),
+            relief_presets_unreadable: false,
             zarr: Default::default(),
             geolibre_zarr: Vec::new(),
             hidden_tabs: Vec::new(),
@@ -2083,6 +2094,7 @@ impl RustGisApp {
             keymap: keymap::Keymap::new(&s.registry),
             layout_favourite_saved: s.layout_favourite.clone(),
             layout_arrangements_saved: s.layout_arrangements.clone(),
+            relief_presets_saved: s.relief_presets.clone(),
             // The project open now: reads registered before the first frame are for it.
             reads_opened: s.opened,
             ..UiState::default()
@@ -2302,6 +2314,32 @@ impl RustGisApp {
             }
         }
         self.ui.layout_arrangements_saved = self.session.layout_arrangements.clone();
+        // The relief presets saved by name (#3150): those this version can't use are said, and kept
+        // as they are with the preference; text that isn't a list of them is never saved over.
+        if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(RELIEF_PRESETS_PREF)) {
+            match rustgis_engine::cmd::relief_presets::read_saved(&text) {
+                Some((kept, unread)) => {
+                    if !unread.is_empty() {
+                        self.session.notify(
+                            crate::i18n::fmt(
+                                "Saved relief presets left out: {count} (not usable by this version, a second name for one kept, or past the limit of 50). They are kept with the preferences.",
+                                &[("count", &unread.len().to_string())],
+                            ),
+                            false,
+                        );
+                    }
+                    (self.session.relief_presets, self.ui.relief_presets_unread) = (kept, unread);
+                }
+                None => {
+                    self.ui.relief_presets_unreadable = true;
+                    self.session.notify(
+                        tl!("The saved relief presets can't be read: they are left as they are, and presets saved now last only until the app closes.").to_string(),
+                        false,
+                    );
+                }
+            }
+        }
+        self.ui.relief_presets_saved = self.session.relief_presets.clone();
         // The favourite arrangement of publication layouts; one no longer valid is passed over,
         // said, and classic used.
         if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(LAYOUT_FAVOURITE_PREF)) {
@@ -4275,6 +4313,7 @@ impl RustGisApp {
         sourcespane::save_connections(self);
         self.save_raster_defaults();
         self.save_layout_favourite();
+        self.save_relief_presets();
         r
     }
 
@@ -4592,6 +4631,38 @@ impl RustGisApp {
         self.ui.layout_favourite_saved = self.session.layout_favourite.clone();
         if let Some(save) = &self.services.save_pref {
             save(LAYOUT_FAVOURITE_PREF, &self.session.layout_favourite.to_string());
+        }
+    }
+
+    /// Keeps the relief presets saved by name with the preferences when `raster.saveReliefPreset`
+    /// changed them (#3150). Entries this version couldn't use go back as they were, but where one
+    /// saved or removed here took their name (case aside).
+    fn save_relief_presets(&mut self) {
+        if self.session.relief_presets == self.ui.relief_presets_saved || self.ui.relief_presets_unreadable {
+            return;
+        }
+        let (kept, before) = (&self.session.relief_presets, &self.ui.relief_presets_saved);
+        let changed: Vec<String> =
+            before.keys().chain(kept.keys()).filter(|k| before.get(*k) != kept.get(*k)).map(|k| k.to_lowercase()).collect();
+        let passed = self.ui.relief_presets_unread.len();
+        self.ui.relief_presets_unread.retain(|name, settings| {
+            !changed.contains(&name.to_lowercase()) || !rustgis_engine::cmd::relief_presets::usable_saved(name, settings)
+        });
+        let dropped = passed - self.ui.relief_presets_unread.len();
+        if dropped > 0 {
+            self.session.notify(
+                crate::i18n::fmt(
+                    "Saved relief presets passed over under a name saved or removed now are dropped: {count}.",
+                    &[("count", &dropped.to_string())],
+                ),
+                false,
+            );
+        }
+        self.ui.relief_presets_saved = self.session.relief_presets.clone();
+        let mut all = self.ui.relief_presets_unread.clone();
+        all.extend(self.session.relief_presets.clone());
+        if let Some(save) = &self.services.save_pref {
+            save(RELIEF_PRESETS_PREF, &Value::Object(all).to_string());
         }
     }
 
@@ -8003,6 +8074,7 @@ impl RustGisApp {
         sourcespane::save_connections(self);
         self.save_raster_defaults();
         self.save_layout_favourite();
+        self.save_relief_presets();
         cswui::poll(self);
         stacui::poll(self, ctx);
         s3ui::poll(self, ctx);

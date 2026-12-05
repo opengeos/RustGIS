@@ -881,6 +881,9 @@ pub struct Session {
     /// The arrangements of publication layouts saved by name (`layout.arrangement {"save": …}`),
     /// each its corners, kept with the app's preferences too.
     pub layout_arrangements: serde_json::Map<String, serde_json::Value>,
+    /// The Shaded Relief presets saved by name (`raster.saveReliefPreset`, #3150), each a relief's
+    /// light as `raster.symbology` takes it, kept with the app's preferences, not the project.
+    pub relief_presets: serde_json::Map<String, serde_json::Value>,
     pub registry: Registry,
     /// Bumped on every change so views can cache.
     pub revision: u64,
@@ -1525,6 +1528,7 @@ impl Session {
             raster_defaults: rustgis_map::RasterDefaults::default(),
             layout_favourite: serde_json::Value::String("classic".into()),
             layout_arrangements: serde_json::Map::new(),
+            relief_presets: serde_json::Map::new(),
             registry: Registry { commands: cmd::all() },
             revision: 1,
             selection_intent: 0,
