@@ -83,10 +83,8 @@ fn adding_refuses_a_rotation_exactly_where_the_kind_takes_none() {
         ("line", json!({})),
         ("arrow", json!({})),
     ] {
-        let (s, id) = added(kind, params.clone());
+        let (mut s, id) = added(kind, params.clone());
         let takes = element(&s, id).kind.takes_rotation();
-        let mut s = world();
-        s.run("layout.new", &json!({"template": "map"})).unwrap();
         let mut turned = params;
         turned["kind"] = json!(kind);
         turned["rotation"] = json!(30);
