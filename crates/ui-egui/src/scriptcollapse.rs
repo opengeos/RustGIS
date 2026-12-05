@@ -71,8 +71,9 @@ pub(crate) fn measure(ui: &egui::Ui, script: &str, wrap: f32, open: &[RangeInclu
     })
 }
 
-/// `job` with the bytes of `hidden` (in order) taking no room: its sections are split at their
-/// ends, and its text is left as it is.
+/// `job` with the bytes of `hidden` (in order) taking no room. A hidden range is one section, which
+/// may stand for several of the job's: those it covers are dropped, and one it ends inside starts
+/// where it ends. The text is left as it is.
 pub(crate) fn hide(job: &mut LayoutJob, hidden: &[Range<usize>]) {
     if hidden.is_empty() {
         return;

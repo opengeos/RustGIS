@@ -360,8 +360,7 @@ impl Chord {
     }
 }
 
-/// The keyboard is in the Script box or on a widget of its bar: where the shortcuts work.
-/// Whether the keyboard is on the box or on a widget of its bar.
+/// Whether the keyboard is in the Script box or on a widget of its bar: where the shortcuts work.
 pub(crate) fn here(ctx: &egui::Context, box_id: egui::Id, bar: &Bar) -> bool {
     ctx.memory(|m| m.focused()).is_some_and(|f| f == box_id || bar.focus.is_some_and(|(w, _)| w == f))
 }
