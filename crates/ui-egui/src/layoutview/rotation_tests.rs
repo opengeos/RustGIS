@@ -4,10 +4,12 @@ use crate::RustGisApp;
 use egui::accesskit::{Action, ActionData, ActionRequest, Role};
 use egui::vec2;
 use egui_kittest::kittest::{NodeT, Queryable};
-use rustgis_engine::map::layout::ElementKind;
+use rustgis_engine::map::layout::{ElementKind, Profile, ProfileSide};
 use serde_json::{Value, json};
 
 type Harness = egui_kittest::Harness<'static, RustGisApp>;
+
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
 /// The Format pane of a new element added with `params` to a new layout: the harness, the
 /// layout's place and the element's id. `after` is set on it first.
@@ -29,6 +31,11 @@ fn pane(params: Value, after: Value) -> (Harness, usize, u32) {
         p["element"] = json!(id);
         app.run("layout.update", p).unwrap();
     }
+    (open(app, li, id), li, id)
+}
+
+/// The Format pane of element `id` of layout `li`, selected.
+fn open(mut app: RustGisApp, li: usize, id: u32) -> Harness {
     app.layout.selected = Some(id);
     let mut fonts = false;
     let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 2400.0)).build_ui_state(
@@ -45,7 +52,7 @@ fn pane(params: Value, after: Value) -> (Harness, usize, u32) {
         app,
     );
     h.run_steps(3);
-    (h, li, id)
+    h
 }
 
 fn turn(h: &Harness, li: usize, id: u32) -> f64 {
@@ -68,6 +75,7 @@ fn turning() -> Vec<Value> {
     vec![
         json!({"kind": "text", "text": "A"}),
         json!({"kind": "northArrow"}),
+        json!({"kind": "picture", "image": PNG}),
         json!({"kind": "scaleBar"}),
         json!({"kind": "legend"}),
         json!({"kind": "colorbar"}),
@@ -90,6 +98,22 @@ fn every_element_that_turns_has_a_rotation_field() {
         h.state_mut().run("edit.undo", json!({})).unwrap();
         assert_eq!(turn(&h, li, id), 0.0, "{kind}: undone");
     }
+}
+
+#[test]
+fn a_profile_has_a_rotation_field() {
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Turned"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let l = &mut app.session.project.layouts[li];
+    let frame = l.first_frame().unwrap();
+    let e = l.element(frame).unwrap();
+    let at = (e.x, e.y, e.w, e.h);
+    let profile = Profile::new(frame, "A".into(), "DEM".into(), ProfileSide::Bottom);
+    let id = l.add("Profile", profile.rect(at), ElementKind::Profile(profile));
+    let mut h = open(app, li, id);
+    set(&mut h, 30.0);
+    assert_eq!(turn(&h, li, id), 30.0);
 }
 
 #[test]
