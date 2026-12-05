@@ -513,7 +513,16 @@ fn add_layer(
         let features = this && feature_layer(s, s.active_layer);
         layer.style.left_flat(&layer.name, features, report);
     }
+    // A heat map's notes likewise stand only for a layer drawn as one.
+    if !(this && heated(s, s.active_layer)) {
+        layer.style.not_heated(&layer.name, report);
+    }
     added
+}
+
+/// Whether `id` is drawn as a heat map.
+fn heated(s: &Session, id: Option<u32>) -> bool {
+    id.and_then(|id| s.map().layer(id)).is_some_and(|l| l.aggregation.as_ref().is_some_and(|a| a.heat.is_some()))
 }
 
 /// Whether `id` is a feature layer (not a raster).
@@ -885,6 +894,7 @@ fn add_styled_layer(
         layer.style.check_diagram_fields(l, name, report);
     }
     layer.style.check_extrusion(l, name, report);
+    layer.style.check_heat(l, name, report);
     bind_time(l, name, layer.style.time.as_deref(), report);
     Ok(Some(added_name))
 }
@@ -3324,6 +3334,9 @@ fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report
     if !raised(s, Some(id)) {
         style.left_flat(name, feature_layer(s, Some(id)), report);
     }
+    if !heated(s, Some(id)) {
+        style.not_heated(name, report);
+    }
     applied
 }
 
@@ -3365,6 +3378,7 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
             style.check_diagram_fields(l, name, report);
         }
         style.check_extrusion(l, name, report);
+        style.check_heat(l, name, report);
         // Bound: the layer shows the slider's window at once (nothing changes while it is off).
         if bind_time(l, name, style.time.as_deref(), report) {
             s.map_mut().apply_time();

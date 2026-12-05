@@ -539,11 +539,17 @@ fn gradient(burst: bool, l: Node, p: &Props, reference: Option<f64>, layer: &str
     (first, FillLayer { color: None, pattern }.clamped().pattern)
 }
 
-/// A QGIS gradient ramp's `stops`: `position;colour` pairs split by colons (a colour may carry
-/// its own colon, in `…,rgb:0.2,0.4,…`, and a stop its colour spec and direction after it).
+/// A QGIS gradient ramp's `stops` as a fill keeps them ([`gradient_stops`]).
 fn ramp_stops(stops: &str) -> Stops {
-    // Each stop read as it ends, so only valid ones count towards what a fill keeps (and one
-    // more, to tell it has more), however many entries before them aren't.
+    Stops::new(gradient_stops(stops, crate::fills::MAX_STOPS))
+}
+
+/// A QGIS gradient ramp's `stops`: `position;colour` pairs split by colons (a colour may carry
+/// its own colon, in `…,rgb:0.2,0.4,…`, and a stop its colour spec and direction after it). The
+/// valid ones, up to one more than `most` (so a caller can tell there were more).
+pub(super) fn gradient_stops(stops: &str, most: usize) -> Vec<Stop> {
+    // Each stop read as it ends, so only valid ones count towards what is kept (and one more,
+    // to tell it has more), however many entries before them aren't.
     let parse = |s: &str| {
         let mut f = s.split(';');
         let at = f.next()?.trim().parse::<f32>().ok().filter(|a| a.is_finite())?;
@@ -561,7 +567,7 @@ fn ramp_stops(stops: &str) -> Stops {
             }
             _ => {
                 valid.extend(current.take().as_deref().and_then(parse));
-                if valid.len() > crate::fills::MAX_STOPS {
+                if valid.len() > most {
                     break;
                 }
                 current = Some(part.to_string());
@@ -569,7 +575,7 @@ fn ramp_stops(stops: &str) -> Stops {
         }
     }
     valid.extend(current.as_deref().and_then(parse));
-    Stops::new(valid)
+    valid
 }
 
 fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &mut Report) -> Converted {

@@ -286,6 +286,14 @@ pub struct Style {
     /// What a 2.5D layer left flat draws otherwise than QGIS (its farthest-first order), said
     /// only where it lies flat ([`Style::left_flat`]). Import metadata only.
     pub extrusion_flat_notes: Vec<String>,
+    /// Its points drawn as a heat map (QGIS's heat map renderer), applied to a point layer.
+    pub heat: Option<crate::effects::HeatMap>,
+    /// The heat map's radius is in the layer's units, made metres by [`Style::check_heat`] where
+    /// the layer is added. Import metadata only.
+    pub heat_in_map_units: bool,
+    /// What the heat map draws otherwise than QGIS, noted where it was read and taken back where
+    /// the layer it goes on draws none ([`Style::not_heated`]). Import metadata only.
+    pub heat_notes: Vec<(NoteKind, String)>,
     /// Its diagram: a pie or bar chart on each feature.
     pub diagram: Option<crate::DiagramSettings>,
     /// The scaled diagram's original classification, for checking once the destination fields
@@ -598,6 +606,72 @@ impl Style {
         if let Some(x) = self.extrusion.as_ref().filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Polygon) {
             layer.extrusion.clone_from(x);
         }
+        // Only a point layer draws a heat map; bins it had are kept for the way back.
+        if let Some(h) = self.heat.as_ref().filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Point) {
+            let mut a = layer.aggregation.take().unwrap_or_else(|| crate::effects::Aggregation::bins(true, 24.0));
+            a.heat = Some(h.clone());
+            layer.aggregation = Some(a);
+        }
+    }
+
+    /// Checks an applied heat map against the layer it went on: a layer other than points draws
+    /// none; a radius in map units becomes metres by the layer's units (a degree taken as
+    /// 111,320 m, a meridian's); a radius out of RustGIS's range is held to it; and a weight that
+    /// doesn't read on the layer's fields is left out (each point then counts 1, as QGIS counts a
+    /// point whose weight fails), one that reads is kept with a point whose weight is empty
+    /// counting 1, as in QGIS. Each change noted.
+    pub fn check_heat(&self, layer: &mut crate::Layer, name: &str, report: &mut Report) {
+        if self.heat.is_none() {
+            return;
+        }
+        if layer.geometry_type() != rustgis_data::GeometryType::Point {
+            report.skipped(name, "its heat map renderer, which draws only points");
+            return;
+        }
+        // The system its rows are held in, as for an extrusion's height.
+        let crs = match &layer.source {
+            Some(src) if !src.is_open() => None,
+            Some(src) => Some(src.coord_crs()),
+            None => Some(layer.dataset.coord_crs()),
+        };
+        let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut()) else { return };
+        if self.heat_in_map_units {
+            match crs {
+                None => report.approximated(
+                    name,
+                    "its heat map radius in map units, taken as metres (the layer's source isn't open to say its units)",
+                ),
+                Some(c) if c.is_geographic() => {
+                    h.radius *= 111_320.0;
+                    report.approximated(name, "its heat map radius in degrees, taken as 111,320 m a degree (a meridian's)");
+                }
+                Some(c) => h.radius *= c.metres_per_unit(),
+            }
+        }
+        let drawn = h.drawn_radius();
+        if drawn.to_bits() != h.radius.to_bits() {
+            let (unit, (lo, hi)) =
+                if h.metres { ("m", crate::effects::HEAT_RADIUS_METRES) } else { ("points", crate::effects::HEAT_RADIUS_POINTS) };
+            report.approximated(
+                name,
+                format!("its heat map radius of {} {unit}, held to RustGIS's {lo} to {hi} {unit}", two_places(h.radius)),
+            );
+            h.radius = drawn;
+        }
+        if let Some(w) = h.weight.take() {
+            match rustgis_data::query::parse_fields(&w, &layer.dataset) {
+                // QGIS counts a point whose weight is no number 1; RustGIS's heat map counts it
+                // nothing, so an empty one is made 1 here.
+                Ok(_) => h.weight = Some(format!("coalesce({w}, 1)")),
+                Err(e) => report.skipped(
+                    name,
+                    format!(
+                        "its heat map weight `{}`, which doesn't read on the layer's fields ({e}): each point counts 1",
+                        quoted_expression(&w)
+                    ),
+                ),
+            }
+        }
     }
 
     /// Checks an applied 2.5D extrusion against the layer it went on: its height field must be
@@ -671,6 +745,14 @@ impl Style {
             for t in &self.extrusion_flat_notes {
                 report.approximated(name, t.clone());
             }
+        }
+    }
+
+    /// For a layer this style's heat map didn't go on (a raster, tiles, a layer that isn't of
+    /// points, one left out): takes back the notes on how it is drawn.
+    pub fn not_heated(&self, name: &str, report: &mut Report) {
+        for (kind, t) in &self.heat_notes {
+            report.forget(name, *kind, t);
         }
     }
 
@@ -1608,6 +1690,12 @@ fn parse<'a>(text: &'a str, what: &str) -> Result<Document<'a>, String> {
     }
     let rest = text.get(end..).unwrap_or_default();
     rustgis_data::xml::parse(rest, opts).map_err(|e| format!("not {what}: {e}"))
+}
+
+/// `v` to two decimals, without trailing zeros: `12.5`, `70`.
+fn two_places(v: f64) -> String {
+    let r = (v * 100.0).round() / 100.0;
+    if r.fract() == 0.0 { format!("{r:.0}") } else { format!("{r}") }
 }
 
 /// The first child element named `tag`.

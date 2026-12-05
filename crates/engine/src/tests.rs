@@ -70488,6 +70488,41 @@ fn a_qgis_style_beside_a_raster_it_doesnt_fit_is_noted_not_applied() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A QGIS heat map style draws a point layer as a heat map, its radius in map units made metres
+/// and an empty weight counting 1 as in QGIS; a layer that isn't of points takes none, and its
+/// notes on how a heat map is drawn are taken back (#882 piece 8b).
+#[test]
+fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
+    let style = |file: &str| {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../map/testdata/qgis/generated/qml/{file}")))
+            .unwrap()
+    };
+    let mut s = world();
+    let geojson = r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::2056"}},"features":[
+        {"type":"Feature","properties":{"value":12},"geometry":{"type":"Point","coordinates":[2600000,1200000]}},
+        {"type":"Feature","properties":{"value":null},"geometry":{"type":"Point","coordinates":[2600100,1200000]}}]}"#;
+    s.run("layer.addDataText", &json!({"fileName": "shops.geojson", "text": geojson})).unwrap();
+    let r =
+        s.run("style.importQgis", &json!({"layer": "shops", "text": style("renderer-heatmapRenderer-map-units-fixed-max.qml")})).unwrap();
+    let heat = |s: &Session| s.map().layer_by_name("shops").unwrap().aggregation.as_ref().and_then(|a| a.heat.clone());
+    let h = heat(&s).expect("a heat map");
+    assert_eq!((h.radius, h.metres, h.max), (200.0, true, Some(2.5)), "{r}");
+    assert!(r["notes"].to_string().contains("lowest density"), "{r}");
+    let r =
+        s.run("style.importQgis", &json!({"layer": "shops", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")})).unwrap();
+    assert_eq!(heat(&s).unwrap().weight.as_deref(), Some("coalesce(value, 1)"), "{r}");
+    // Saved, it needs the heat map capability.
+    let saved = serde_json::to_value(&s.project).unwrap();
+    assert!(saved["requires"].as_array().is_some_and(|r| r.iter().any(|c| c == "heat-map")), "{}", saved["requires"]);
+    // Polygons take none, and aren't said to be drawn otherwise than QGIS draws a heat map.
+    let r = s
+        .run("style.importQgis", &json!({"layer": "Countries", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")}))
+        .unwrap();
+    assert!(s.map().layer_by_name("Countries").unwrap().aggregation.is_none());
+    assert!(r["notes"].to_string().contains("draws only points"), "{r}");
+    assert!(!r["notes"].to_string().contains("colour bar"), "{r}");
+}
+
 /// QGIS's 2.5D renderer comes in as an extrusion where the layer is in metres or feet, and lies
 /// flat, noted, where its coordinates are degrees.
 #[test]

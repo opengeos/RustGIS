@@ -355,7 +355,17 @@ Each layer keeps its look:
   layer read in place said without a count; another expression, a layer in degrees or a missing
   field lies flat, and an extrusion the layer had is taken off), walls shaded when its wall
   shading is on and a cast shadow when its shadow is. The roofs rise straight up RustGIS's
-  oblique view, not at QGIS's angle, and the walls take the roofs' colour shaded: both noted.
+  oblique view, not at QGIS's angle, and the walls take the roofs' colour shaded: both noted. The
+  heat map renderer becomes a [heat map](cartography.md#layer-effects) on a point layer: its
+  radius in millimetres, points, pixels or inches as points, in map units converted to metres (a
+  degree taken as 111,320 m, noted) and held to the heat map's range (noted); its weight
+  expression, a point whose weight is empty counting 1 as in QGIS (a weight that doesn't read on
+  the layer, or measures geometry, is left out, each point counting 1, noted); its fixed maximum,
+  or none for the densest place in the view; and its colour ramp, a gradient with its stops or a
+  preset ramp's colours (blended, where QGIS steps between them). RustGIS fades the lowest
+  densities to transparent where QGIS paints its ramp's first colour over the whole view, and the
+  legend shows the layer's point symbol, not a colour bar: both noted. A layer that isn't of
+  points takes no heat map, noted.
 - **Symbols**: simple fills, lines and markers with their colours, widths in any unit, offsets,
   caps, joins, dashes and the symbol's opacity; a line's simple lines as stacked strokes, its
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed
