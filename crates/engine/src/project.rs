@@ -184,6 +184,7 @@ pub const CAPABILITIES: &[&str] = &[
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
     LINE_WIDTH_BY_CAPABILITY,
+    "shaded-relief-adapt",
     "raster-relief-preset",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
