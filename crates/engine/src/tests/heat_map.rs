@@ -260,3 +260,18 @@ fn keys_a_shape_doesnt_take_are_refused() {
     assert!(err.contains("size is for another shape: a heat map doesn't take it"), "{err}");
     assert_eq!(heat(&s, "Cities").unwrap().radius, 30.0, "unchanged");
 }
+
+/// Keys given with aggregation off, or with no shape, are refused; null keys are taken as absent
+/// (#882 piece 8b).
+#[test]
+fn keys_without_a_shape_are_refused() {
+    let mut s = world();
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "radius": 30})).unwrap();
+    for p in [json!({"layer": "Cities", "shape": "none", "radius": 30}), json!({"layer": "Cities", "radius": 30})] {
+        let err = s.run("layer.aggregation", &p).unwrap_err().to_string();
+        assert!(err.contains("no aggregation doesn't take it"), "{p}: {err}");
+        assert_eq!(heat(&s, "Cities").unwrap().radius, 30.0, "{p}");
+    }
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "square", "max": null})).unwrap();
+    assert!(heat(&s, "Cities").is_none());
+}

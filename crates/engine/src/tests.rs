@@ -46866,6 +46866,14 @@ fn ogc_refresh_clears_a_heat_map_weight_whose_field_goes() {
     s.run("service.refresh", &json!({"group":group})).unwrap();
     assert_eq!(weight(&s), None);
     assert_eq!(said(&s), 2);
+    // Nor one whose values have all gone empty.
+    server.set(ITEMS, &features(json!({"name":"Place", "value":12})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    s.run("layer.aggregation", &json!({"layer":layer, "shape":"heatmap", "weight":"value"})).unwrap();
+    server.set(ITEMS, &features(json!({"name":"Place", "value":null})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s), None);
+    assert_eq!(said(&s), 3);
 }
 
 #[test]

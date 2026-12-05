@@ -1005,7 +1005,7 @@ fn add_heat(
         Some(Ok(e)) => {
             // The chunk's own environment: `@row_number` counts from the layer's first row however
             // it is read, and `@map_scale` is the drawing's.
-            grid.add(ctx, geoms, rows, |row| rustgis_data::query::value(&e, ds, row, env).as_f64().map(|v| v as f32));
+            grid.add(ctx, geoms, rows, |row| rustgis_data::query::value(&e, ds, row, env).as_f64().map(|v| v.min(f32::MAX as f64) as f32));
         }
         Some(Err(_)) => {}
     }
