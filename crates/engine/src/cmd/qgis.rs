@@ -1300,10 +1300,15 @@ fn add_annotations(
     Ok((l.name.clone(), drawn))
 }
 
-/// How many scale bars of `layout` keep a division length (#3741) that needs a wider box than
-/// theirs, on this session's maps: drawn whole, past their box's right edge.
+/// How many shown scale bars of `layout` keep a division length (#3741) that needs a wider box
+/// than theirs, on this session's maps: drawn whole, past their box's right edge. A hidden bar
+/// isn't drawn, so isn't counted.
 fn bars_past_box(s: &Session, layout: &rustgis_map::layout::Layout) -> usize {
-    layout.elements.iter().filter(|e| rustgis_render::layout::scale_bar_needed_width_mm(layout, &s.project.maps, e).is_some()).count()
+    layout
+        .elements
+        .iter()
+        .filter(|e| e.visible && rustgis_render::layout::scale_bar_needed_width_mm(layout, &s.project.maps, e).is_some())
+        .count()
 }
 
 /// The note on `n` imported scale bars drawn past their boxes ([`bars_past_box`]).

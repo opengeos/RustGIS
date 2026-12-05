@@ -260,15 +260,16 @@ fn a_layouts_surrounds_show_the_imported_frames() {
 /// is not.
 #[test]
 fn a_kept_scale_division_past_its_box_is_said() {
-    let qgs = |per_segment: &str| {
+    let qgs_shown = |per_segment: &str, shown: &str| {
         format!(
             r#"<qgis><title>T</title><projectCrs><spatialrefsys><authid>EPSG:2056</authid></spatialrefsys></projectCrs>
       <Layouts><Layout name="Bars"><PageCollection><LayoutItem type="65638" position="0,0,mm" size="297,210,mm"/></PageCollection>
       <LayoutItem type="65639" uuid="{{main}}" zValue="1" position="10,10,mm" size="150,100,mm"><Extent xmin="2696300" ymin="1261200" xmax="2698000" ymax="1262475"/></LayoutItem>
-      <LayoutItem type="65646" mapUuid="{{main}}" style="Single Box" segmentSizeMode="0" numUnitsPerSegment="{per_segment}" unitType="km" numSegments="2" numSegmentsLeft="0" zValue="2" position="10,115,mm" size="60,12,mm"/>
+      <LayoutItem type="65646" mapUuid="{{main}}" style="Single Box" segmentSizeMode="0" numUnitsPerSegment="{per_segment}" unitType="km" numSegments="2" numSegmentsLeft="0" visibility="{shown}" zValue="2" position="10,115,mm" size="60,12,mm"/>
       </Layout></Layouts></qgis>"#
         )
     };
+    let qgs = |per_segment: &str| qgs_shown(per_segment, "1");
     // Said once, counting the one bar.
     let said = |notes: &[serde_json::Value]| {
         let said: Vec<&str> = notes
@@ -292,6 +293,16 @@ fn a_kept_scale_division_past_its_box_is_said() {
         let notes = answer["notes"].as_array().cloned().unwrap_or_default();
         assert_eq!(said(&notes), past, "{per_segment}, from a copy: {notes:?}");
     }
+    // A hidden bar isn't drawn, so isn't said, inline or from a copy.
+    let hidden = qgs_shown("1", "0");
+    let mut s = Session::new(Project::default());
+    let answer = s.run("project.importQgis", &json!({"text": hidden})).unwrap();
+    assert!(!said(&answer["notes"].as_array().cloned().unwrap_or_default()), "hidden");
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "project.importQgis", &json!({"text": hidden})).unwrap();
+    let done = read.run(&Control::new()).unwrap();
+    let answer = crate::cmd::reads::read_land(&mut s, done).unwrap();
+    assert!(!said(&answer["notes"].as_array().cloned().unwrap_or_default()), "hidden, from a copy");
     // A copy's layout left out at landing (the project full by then) says nothing of its bars.
     let mut s = Session::new(Project::default());
     let read = crate::cmd::reads::read_ahead(&mut s, "project.importQgis", &json!({"text": qgs("1")})).unwrap();
