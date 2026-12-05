@@ -220,3 +220,18 @@ fn a_publication_bar_past_its_box_says_so() {
     s.run("layout.publication", &json!({"scaleBar": {"divisionValue": 1}})).unwrap();
     assert!(!warned(&s, "its divisions need a box"));
 }
+
+/// A bar of asked divisions that fits its box, its frame zoomed in past it: the frame's change
+/// says the width the bar now needs; zoomed out again, nothing more is said.
+#[test]
+fn a_frame_zoomed_past_a_fixed_bar_says_the_width_it_needs() {
+    let (mut s, _) = barred(80.0, json!({"divisions": 2, "divisionValue": 200}));
+    let frame = s.project.layouts[0].first_frame().unwrap();
+    let before = s.notice_mark();
+    assert!(!warned(&s, "its divisions need a box"));
+    s.run("layout.update", &json!({"element": frame, "scale": 3000})).unwrap();
+    assert!(s.notices_since(before).iter().any(|n| n.text.contains("its divisions need a box")));
+    let after = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "scale": 9000})).unwrap();
+    assert!(!s.notices_since(after).iter().any(|n| n.text.contains("its divisions need a box")));
+}

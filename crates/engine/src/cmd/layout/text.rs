@@ -159,6 +159,19 @@ pub(in crate::cmd::layout) fn say_fit_unread(s: &mut Session, li: usize, id: u32
     }
 }
 
+/// Says that the scale bar `id` of the layout `li`, of asked divisions (#3741), is longer than
+/// its box: it is drawn whole, past the box's right edge. Said wherever the bar or its frame's
+/// view changes, since either changes the length the divisions need.
+pub(in crate::cmd::layout) fn say_bar_needed_width(s: &mut Session, li: usize, id: u32) {
+    let needed = s.project.layouts.get(li).and_then(|l| {
+        let e = l.element(id)?;
+        rustgis_render::layout::scale_bar_needed_width_mm(l, &s.project.maps, e).map(|w| (w, e.w, e.name.clone()))
+    });
+    if let Some((needed, w, name)) = needed {
+        s.warn(format!("{name}: its divisions need a box {needed:.1} mm wide; drawn past its {w:.1} mm box's right edge"));
+    }
+}
+
 /// Says how many lines of the text `id` of the layout `li` don't fit its box (#2346), as the
 /// layout view and an export count them: on the series' current page, measured at 300 dpi as a
 /// wrapped text is broken, and, a notice of its own, that its ink runs off the page (#2703). A
@@ -171,15 +184,8 @@ pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, 
         Some(ElementKind::ScaleBar { .. }) => true,
         _ => return,
     };
-    // A scale bar of asked divisions longer than its box (#3741): drawn whole, past its edge.
-    if bar
-        && let Some(needed) = s.project.layouts.get(li).and_then(|l| {
-            let e = l.element(id)?;
-            rustgis_render::layout::scale_bar_needed_width_mm(l, &s.project.maps, e).map(|w| (w, e.w, e.name.clone()))
-        })
-    {
-        let (needed, w, name) = needed;
-        s.warn(format!("{name}: its divisions need a box {needed:.1} mm wide; drawn past its {w:.1} mm box's right edge"));
+    if bar {
+        say_bar_needed_width(s, li, id);
     }
     let Some(loss) = text_fit_loss(s, li, id) else { return };
     // A scale bar's labels (#2581): its box too small for them, or one off the page.
