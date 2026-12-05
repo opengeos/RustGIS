@@ -66,7 +66,7 @@ pub fn commands() -> Vec<C> {
     vec![
         C::new("raster.reliefPreset", "Relief Preset", "Style › Rendering", apply).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(super::raster::need_raster)
-            .params(r##"{"layer"?, "preset": "a preset's name: one built in (\"classic\", today's defaults; \"alpine\", low sun, strong shadows, rock; \"plain\", high Z factor, balanced, flat-area detail; \"softPrint\", light shadows, high ambient; \"rollingHills\", for seas of convex hills in the humid tropics; \"coastalEscarpment\", for a coastal plain under a steep range) or one saved with raster.saveReliefPreset (the layer becomes a Shaded Relief lit by the preset's sun, Z factor, cast shadows, sky, fill light, ambient, balanced light, aerial perspective, terrain type, flat-area detail, generalisation and rock, each one the preset leaves out at its default; its band and colour ramp, stretch and resampling are kept)"}"##),
+            .params(r##"{"layer"?, "preset": "a preset's name: one built in (\"classic\", today's defaults; \"alpine\", low sun, strong shadows, rock; \"plain\", high Z factor, balanced, flat-area detail; \"softPrint\", light shadows, high ambient; \"rollingHills\", for seas of convex hills in the humid tropics; \"coastalEscarpment\", for a coastal plain under a steep range) or one saved with raster.saveReliefPreset (the layer becomes a Shaded Relief lit by the preset's sun, Z factor, cast shadows, sky, fill light, ambient, balanced light, aerial perspective, terrain type, flat-area detail, generalisation and rock, each one the preset leaves out at its default; its band and colour ramp, stretch and resampling are kept)", "settings"?: "the preset's settings as an object, used in place of the named preset's (a recorded step holds them, so a replay doesn't depend on the presets saved where it runs)"}"##),
         C::new("raster.saveReliefPreset", "Save Relief Preset", "Style › Rendering", save).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r##"{"layer"?, "save"?: "a name (1 to 40 characters, not a built-in preset's) to save the Shaded Relief layer's light under, with the app's preferences (at most 50; one saved under it already, case aside, is replaced)", "remove"?: "a saved preset's name, to remove it"}"##),
@@ -76,6 +76,15 @@ pub fn commands() -> Vec<C> {
 /// Whether two preset names are the same, case aside.
 fn same(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// The settings of the preset `name` names, built in or saved, as `raster.reliefPreset` applies
+/// them; none for a name that names no preset.
+pub fn settings_of(s: &Session, name: &str) -> Option<Map<String, Value>> {
+    match built_in(name) {
+        Some((_, m)) => Some(m),
+        None => s.relief_presets.iter().find(|(k, _)| same(k, name)).and_then(|(_, v)| v.as_object().cloned()),
+    }
 }
 
 /// The built-in preset `name` names (its id or its label), with its settings.
@@ -131,9 +140,15 @@ fn check_name(name: &str) -> Result<(), String> {
 /// out, and said.
 fn apply(s: &mut Session, p: &Value) -> CmdResult {
     let name = ps(p, "preset").ok_or("preset is required: a built-in preset's name, or one saved")?;
-    let (label, settings) = match built_in(name) {
-        Some((id, m)) => (id.to_string(), m),
-        None => {
+    let given = match p.get("settings") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m.clone()),
+        Some(_) => return Err("settings must be an object of a preset's settings".into()),
+    };
+    let (label, settings) = match (given, built_in(name)) {
+        (Some(m), _) => (name.to_string(), m),
+        (None, Some((id, m))) => (id.to_string(), m),
+        (None, None) => {
             let (key, v) = s
                 .relief_presets
                 .iter()
@@ -248,7 +263,7 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
     let text = |key: &str| match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(v)) => Ok(Some(v.trim().to_string())),
-        Some(_) => Err(format!("{key} is a relief preset's name")),
+        Some(_) => Err(format!("{key} must be a relief preset's name, as text")),
     };
     let (remove, name) = (text("remove")?, text("save")?);
     if remove.is_none() && name.is_none() {

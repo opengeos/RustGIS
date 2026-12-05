@@ -4439,6 +4439,18 @@ impl RustGisApp {
             }
             finished = again;
             (id, &finished)
+        } else if id == "raster.reliefPreset" && params.get("settings").is_none_or(Value::is_null) {
+            // A preset is named: a saved one lives in this app's preferences, and a built-in one
+            // may change between versions. The step holds the settings it applied, so a replay
+            // elsewhere lights the layer the same.
+            let mut again = params.clone();
+            let name = params.get("preset").and_then(Value::as_str).unwrap_or_default();
+            let settings = rustgis_engine::cmd::relief_presets::settings_of(&self.session, name);
+            if let (Some(o), Some(settings)) = (again.as_object_mut(), settings) {
+                o.insert("settings".into(), Value::Object(settings));
+            }
+            finished = again;
+            (id, &finished)
         } else if id == "layer.addDownload" && params.get("window").is_some_and(Value::is_object) {
             // A window read on a thread: the step is the command that reads it, which a replay
             // runs again from its address.
@@ -9783,6 +9795,22 @@ mod record_tests {
                 [(id, json!({"layer": "Cities"}))]
             );
         }
+    }
+
+    /// A relief preset is recorded with the settings it applied (#3150), so a replay doesn't
+    /// depend on the presets saved where it runs; a step that holds them already is kept.
+    #[test]
+    fn a_relief_preset_is_recorded_with_its_settings() {
+        let mut app = RustGisApp::with_sample();
+        app.session.relief_presets.insert("Mine".into(), json!({"altitude": 30}));
+        app.ws.recording = Some(Vec::new());
+        app.record_step("raster.reliefPreset", &json!({"preset": "mine"}), None);
+        app.record_step("raster.reliefPreset", &json!({"preset": "x", "settings": {"zFactor": 2}}), None);
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(
+            steps.iter().map(|s| s.params.clone()).collect::<Vec<_>>(),
+            [json!({"preset": "mine", "settings": {"altitude": 30}}), json!({"preset": "x", "settings": {"zFactor": 2}})]
+        );
     }
 
     /// A background run's `gp.finish` is recorded as the `gp.run` it finished.

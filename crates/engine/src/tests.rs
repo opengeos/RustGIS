@@ -8745,6 +8745,23 @@ fn relief_presets_apply_save_and_remove() {
     }
     let e = s.run("raster.reliefPreset", &json!({"preset": "Nowhere"})).unwrap_err();
     assert!(e.contains("no relief preset") && e.contains("alpine"), "{e}");
+    for (key, junk) in [("save", json!(3)), ("remove", json!(["a"]))] {
+        let e = s.run("raster.saveReliefPreset", &json!({ key: junk })).unwrap_err();
+        assert!(e.contains(key) && e.contains("as text"), "{key}: {e}");
+    }
+    // A clean preset is applied without a notice.
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "alpine"})).unwrap();
+    assert!(s.notices[mark..].is_empty(), "{:?}", &s.notices[mark..]);
+    // Settings given with the step (what a recording holds) are applied in place of the named
+    // preset's, saved or not where it runs.
+    s.run("raster.reliefPreset", &json!({"preset": "Gone", "settings": {"altitude": 33, "zFactor": 2.5}})).unwrap();
+    assert!(matches!(renderer(&s), rustgis_map::RasterRenderer::ShadedRelief { altitude: 33.0, z_factor: 2.5, .. }));
+    let e = s.run("raster.reliefPreset", &json!({"preset": "alpine", "settings": 7})).unwrap_err();
+    assert!(e.contains("settings"), "{e}");
+    assert!(crate::cmd::relief_presets::settings_of(&s, "meu relevo").is_some_and(|m| m.contains_key("altitude")));
+    assert!(crate::cmd::relief_presets::settings_of(&s, "alpine").is_some());
+    assert!(crate::cmd::relief_presets::settings_of(&s, "Nowhere").is_none());
     s.run("raster.saveReliefPreset", &json!({"remove": "Meu Relevo"})).unwrap();
     assert!(s.relief_presets.is_empty());
     // A preset a newer RustGIS saved, with a setting this one doesn't know: applied without it, said.
