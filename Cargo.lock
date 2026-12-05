@@ -1535,9 +1535,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "earcut"
-version = "0.4.5"
+version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88459a2a8e3a514b6e6de38cf3aaa9250a894cb098f74a932db77fcc8341b6d0"
+checksum = "beecb4bee051769371e9fd229b2168782e484bd50fc5f48e9ccce4172a0037d7"
 dependencies = [
  "num-traits",
 ]
@@ -2205,7 +2205,6 @@ version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "30eb1fdc57c1e5cfd11826fe0caec4b9dc7901f3758263bb506228d88c8d9e9a"
 dependencies = [
- "earcut",
  "float_next_after 2.0.0",
  "geo-types",
  "geographiclib-rs",
@@ -2215,9 +2214,30 @@ dependencies = [
  "rand 0.10.3",
  "rand_pcg",
  "robust",
- "rstar",
+ "rstar 0.12.2",
+ "sif-itree",
+]
+
+[[package]]
+name = "geo"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43cad1d88f3185936357649ac8f332585d859b2cda6725ba362afb1ccfc25452"
+dependencies = [
+ "earcut",
+ "float_next_after 2.0.0",
+ "geo-types",
+ "geographiclib-rs",
+ "i_overlay 9.2.1",
+ "log",
+ "num-traits",
+ "rand 0.10.3",
+ "rand_pcg",
+ "robust",
+ "rstar 0.14.0",
  "sif-itree",
  "spade",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2231,14 +2251,15 @@ dependencies = [
 
 [[package]]
 name = "geo-types"
-version = "0.7.20"
+version = "0.7.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "777d18aa0f12f8b285331cd867133ee14422b3f023f6d388034c47d43e28786a"
+checksum = "c180387602f8ab649c98dd5e9540e42cdb40a62455fc4790f4d80e15d31daac5"
 dependencies = [
  "approx",
  "num-traits",
  "rayon",
- "rstar",
+ "rstar 0.12.2",
+ "rstar 0.14.0",
  "serde",
  "spade",
  "thiserror 2.0.21",
@@ -2497,7 +2518,7 @@ dependencies = [
  "ahash",
  "either",
  "float_eq",
- "geo",
+ "geo 0.33.1",
  "geo-traits",
  "h3o-bit",
  "libm",
@@ -2699,6 +2720,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "heapless"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2782,15 +2813,15 @@ name = "i_key_sort"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d73d122b937fca067feb0ad74f62388920272b27c356d4df2d0cfdd59e044cf0"
-dependencies = [
- "rayon",
-]
 
 [[package]]
 name = "i_key_sort"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "14269ee362009550495e20650ff3c2bca14a8147fe251e216760381ffed90b6f"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "i_overlay"
@@ -2802,7 +2833,6 @@ dependencies = [
  "i_key_sort 0.10.3",
  "i_shape 1.18.0",
  "i_tree 0.18.0",
- "rayon",
 ]
 
 [[package]]
@@ -2815,6 +2845,7 @@ dependencies = [
  "i_key_sort 0.12.0",
  "i_shape 5.0.0",
  "i_tree 0.20.0",
+ "rayon",
 ]
 
 [[package]]
@@ -5161,8 +5192,20 @@ version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "421400d13ccfd26dfa5858199c30a5d76f9c54e0dba7575273025b43c5175dbb"
 dependencies = [
- "heapless",
+ "heapless 0.8.0",
  "num-traits",
+ "smallvec",
+]
+
+[[package]]
+name = "rstar"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d95c33d01e9acee7be3363f99e9ef88b1a587186e81e03843fbe39d77d9a0c1f"
+dependencies = [
+ "heapless 0.9.4",
+ "num-traits",
+ "ordered-float",
  "smallvec",
 ]
 
@@ -5242,7 +5285,7 @@ name = "rustgis-analysis"
 version = "0.9.0"
 dependencies = [
  "a5",
- "geo",
+ "geo 0.34.0",
  "h3o",
  "log",
  "proptest",
@@ -5297,7 +5340,7 @@ dependencies = [
  "flatbuffers 24.12.23",
  "flate2",
  "flatgeobuf",
- "geo",
+ "geo 0.34.0",
  "geozero",
  "hayro",
  "i_overlay 9.2.1",
@@ -5520,7 +5563,7 @@ dependencies = [
  "base64 0.23.1",
  "brotli 9.0.0",
  "brotli-decompressor 6.0.1",
- "geo",
+ "geo 0.34.0",
  "getrandom 0.4.3",
  "image",
  "log",
