@@ -1600,8 +1600,6 @@ pub struct ZonalPiece {
     count: usize,
     rounded: u64,
     cells: usize,
-    #[cfg(test)]
-    preflights: usize,
 }
 impl ZonalPiece {
     /// The raster, prepared setup and rings must remain the same through every step of this piece.
@@ -1611,8 +1609,6 @@ impl ZonalPiece {
         }
         let bands: Vec<_> = (0..r.band_count()).collect();
         Ok(Self {
-            #[cfg(test)]
-            preflights: 0,
             parts: setup.boxes.len(),
             earlier: false,
             slice,
@@ -1637,6 +1633,18 @@ impl ZonalPiece {
         grid: (&GeoTransform, (u32, u32)),
         rounded: &(impl Fn(usize, usize) -> bool + Sync),
     ) -> Result<bool, String> {
+        self.step_with(r, setup, parts, grid, rounded, || {})
+    }
+
+    fn step_with(
+        &mut self,
+        r: &Raster,
+        setup: &ZonalSetup,
+        parts: &[Vec<Vec<Coord>>],
+        grid: (&GeoTransform, (u32, u32)),
+        rounded: &(impl Fn(usize, usize) -> bool + Sync),
+        mut preflight: impl FnMut(),
+    ) -> Result<bool, String> {
         crate::control::check().map_err(String::from)?;
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let Some(extent) = setup.boxes.get(self.part) else { return Ok(true) };
@@ -1653,10 +1661,7 @@ impl ZonalPiece {
             // Part zero cannot overlap an earlier part. Later parts keep this preflight
             // across cell batches; only their per-cell containment query repeats.
             self.earlier = self.part > 0 && !cols.is_empty() && !rows.is_empty() && {
-                #[cfg(test)]
-                {
-                    self.preflights += 1;
-                }
+                preflight();
                 setup.index.as_ref().is_some_and(|ix| {
                     ix.any_candidate(extent, |j| j < self.part && setup.boxes.get(j).is_some_and(|b| b.intersects(extent)))
                 })
@@ -3267,8 +3272,9 @@ mod tests {
         }
         while !setup.prepare_step() {}
         let mut piece = ZonalPiece::new(&r, &setup, 0..16).unwrap();
-        while !piece.step(&r, &setup, &parts, (&r.transform, (0, 0)), &|_, _| false).unwrap() {}
-        assert_eq!(piece.preflights, 2, "part zero needs no preflight; later parts reuse theirs across batches");
+        let mut preflights = 0;
+        while !piece.step_with(&r, &setup, &parts, (&r.transform, (0, 0)), &|_, _| false, || preflights += 1).unwrap() {}
+        assert_eq!(preflights, 2, "part zero needs no preflight; later parts reuse theirs across batches");
         let made = piece.finish().unwrap();
         let borrowed: Vec<_> = parts.iter().map(Vec::as_slice).collect();
         let zone = ZoneIn::new(&r, Crs::LonLat).unwrap();
