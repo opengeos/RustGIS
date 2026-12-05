@@ -319,6 +319,9 @@ fn the_desktop_page_is_drawn_before_its_tiles_and_again_as_they_land() {
     assert!(wait.frames, "a frame was drawn short");
     assert!(h.state().layout.texture.is_some(), "what there is of the page is shown");
     assert_eq!(spinners(&h), 1, "the page says something is still on its way");
+    h.run_steps(3);
+    let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(delay >= std::time::Duration::from_millis(200), "the busy mark waits for the page's timer, not each frame: {delay:?}");
     let png = a_tile();
     answer_until_settled(&mut h, &rx, || Ok(png.clone()));
     assert_eq!(spinners(&h), 0, "a whole page says nothing");

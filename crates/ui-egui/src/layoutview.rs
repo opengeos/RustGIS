@@ -100,6 +100,18 @@ pub(crate) fn preview_waits(kept: &str) -> bool {
     kept.contains("#shadows@")
 }
 
+/// A busy indicator centred at `at`: an arc turned an eighth on each repaint the page's wait asks
+/// for. Not [`egui::Spinner`], which repaints the window every frame for as long as a slow server
+/// takes.
+fn busy_mark(ui: &mut Ui, at: Pos2) {
+    let rect = Rect::from_center_size(at, vec2(18.0, 18.0));
+    let response = ui.allocate_rect(rect, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::new(egui::accesskit::Role::ProgressIndicator));
+    let turn = (ui.input(|i| i.time) / FRAMES_REDRAW_S).floor() as f32 * std::f32::consts::FRAC_PI_4;
+    let points = (0..=24).map(|i| at + 7.0 * egui::Vec2::angled(turn + i as f32 * (4.2 / 24.0))).collect();
+    ui.painter().add(egui::Shape::line(points, Stroke::new(3.0, ui.visuals().strong_text_color())));
+}
+
 /// What has landed so far: the tile cache's generation (tiles, styles, legend pictures, a raster's
 /// parts read in place) and the background reads' (a streamed layer's features, a source or
 /// raster opened by its address). Each goes up as something lands.
@@ -692,11 +704,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         RULER
     };
     // The page is short of something still on its way (`page_wait`): a busy mark in the view's
-    // corner, so it doesn't pass for the whole page. Its animation repaints the window, not the
-    // page's drawing.
+    // corner, so it doesn't pass for the whole page.
     if app.layout.page_wait.is_some() {
-        let at = area.right_top() + vec2(-20.0, inset + 20.0);
-        ui.put(Rect::from_center_size(at, vec2(18.0, 18.0)), egui::Spinner::new().size(18.0));
+        busy_mark(ui, area.right_top() + vec2(-20.0, inset + 20.0));
     }
     // Status: page size, zoom and hint.
     let hint = match app.layout.tool {
