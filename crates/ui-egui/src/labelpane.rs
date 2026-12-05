@@ -1666,22 +1666,28 @@ mod tests {
     }
 
     /// A point layer's labels can go on two lines where they don't fit on one (#3779): one undo
-    /// step, kept while the class shows all labels, and no such box for lines or polygons.
+    /// step, for the class chosen, kept and said while it shows all labels, and no such box for
+    /// lines or polygons.
     #[test]
     fn stack_is_set_in_the_pane_for_points() {
-        use egui::accesskit::Role;
+        use egui::accesskit::{Role, Toggled};
         const BOX: &str = "Stack the text on two lines when it doesn't fit";
-        let mut h = harness(with_cities());
+        let mut app = with_cities();
+        app.run("labels.class.add", json!({"name": "Named"})).unwrap();
+        let mut h = harness(app);
         h.run();
         open_tab(&mut h, "Position");
         let on = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Cities").unwrap().labels.default.stack;
-        assert!(!on(&h));
+        let ticked = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.get_by_role_and_label(Role::CheckBox, BOX).accesskit_node().toggled() == Some(Toggled::True)
+        };
+        assert!(!on(&h) && !ticked(&h));
         h.get_by_role_and_label(Role::CheckBox, BOX).click();
         h.run();
-        assert!(on(&h));
+        assert!(on(&h) && ticked(&h));
         h.state_mut().session.run("edit.undo", &json!({})).unwrap();
         h.run();
-        assert!(!on(&h));
+        assert!(!on(&h) && !ticked(&h));
         h.get_by_role_and_label(Role::CheckBox, BOX).click();
         h.run();
         h.get_by_role_and_label(Role::CheckBox, BOX).click();
@@ -1694,6 +1700,16 @@ mod tests {
         h.get_by_role_and_label(Role::CheckBox, BOX).click();
         h.run();
         assert!(on(&h));
+        assert!(h.state().session.notices.iter().any(|n| n.text.contains("stack kept, but it does nothing")));
+        // The class chosen, not the Default.
+        pick_class(&mut h, "Default", "Named");
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(labels(h.state()).class("Named").unwrap().stack);
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(!labels(h.state()).class("Named").unwrap().stack);
+        assert!(on(&h), "the Default's is its own");
         for name in ["Rivers", "Countries"] {
             let id = layer_id(h.state(), name);
             h.state_mut().session.run("layer.select", &json!({"layer": id})).unwrap();
