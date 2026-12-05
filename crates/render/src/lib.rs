@@ -343,7 +343,7 @@ pub mod sample_data {
         if built_in.is_empty() || names(&ds) != *built_in {
             return Err("its fields aren't the built-in countries'".into());
         }
-        if !ds.features.iter().all(|f| matches!(f.geometry, Some(Geometry::Polygon(_)))) {
+        if !ds.features.rows().all(|f| matches!(f.geometry(), Some(Geometry::Polygon(_)))) {
             return Err("not every country is a polygon".into());
         }
         Ok(ds)
@@ -606,17 +606,21 @@ pub(crate) struct LabelLayers {
     /// `u32::MAX` marks graphics text and graticule labels, which have no label layer.
     placed: Vec<u32>,
     unplaced: Vec<u32>,
+    /// How many of the first placed labels are graphics text, which is always drawn (kept even
+    /// when the layers are not).
+    fixed: usize,
 }
 
 impl LabelLayers {
     fn of(placement: &Placement, keep: bool) -> Self {
-        if !keep {
-            return Self::default();
-        }
         let fixed = placement.labels.len().saturating_sub(placement.keys.len());
+        if !keep {
+            return Self { fixed, ..Self::default() };
+        }
         Self {
             placed: std::iter::repeat_n(u32::MAX, fixed).chain(placement.keys.iter().map(|(key, _)| key.0)).collect(),
             unplaced: placement.unplaced_layers.clone(),
+            fixed,
         }
     }
 }
@@ -755,7 +759,7 @@ fn world_of(wv: sample_data::View) -> &'static Vec<Geometry> {
         log::warn!("the world outline of a worldview not at hand was asked for");
         return &NONE;
     };
-    cell.get_or_init(|| ds.features.iter().filter_map(|f| f.geometry.as_ref()).map(|g| g.map_coords(&lonlat_to_merc)).collect())
+    cell.get_or_init(|| ds.features.rows().filter_map(|f| f.geometry()).map(|g| g.map_coords(&lonlat_to_merc)).collect())
 }
 
 /// Reads a view's countries and builds its world outline for the flat map and the globe ahead of
@@ -2271,6 +2275,10 @@ fn lonlat_box(flat: &rustgis_map::projection::Flat, e: &Extent) -> Option<Extent
     (!out.is_empty()).then_some(out)
 }
 
+/// Why an output is refused when a tile archive it draws from was reloaded while it was drawn:
+/// it can be drawn again once the reload is over.
+pub const ARCHIVE_CHANGED: &str = "a tile archive changed during rendering; export again after the reload finishes";
+
 /// A source-specific render revision, independent of ordinary tile arrivals.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ArchiveRevision(u64);
@@ -2296,7 +2304,7 @@ impl ArchiveRevision {
     /// Checks a composed output against a newly captured revision of the same source set.
     pub fn finish_revision<T>(self, current: Self, result: Option<T>, failure: &str) -> Result<T, String> {
         if self.0 != current.0 {
-            return Err("a tile archive changed during rendering; export again after the reload finishes".to_string());
+            return Err(ARCHIVE_CHANGED.to_string());
         }
         // A frame cut short by Cancel (see `drape_terrain`) says it was cancelled.
         result.ok_or_else(|| rustgis_data::progress::check().err().map_or_else(|| failure.to_string(), |e| e.to_string()))
@@ -2517,7 +2525,7 @@ fn render_pass(
             }
             let Some(source) = layer.source.as_ref().and_then(|s| s.chunk_source()) else { continue };
             let ids: std::collections::HashSet<u64> =
-                layer.selection.iter().filter_map(|r| layer.dataset.features.get(*r).map(|f| f.id)).collect();
+                layer.selection.iter().filter_map(|r| layer.dataset.features.row(*r).map(|f| f.id())).collect();
             let mut features = Vec::new();
             let result = visit_complete(source.as_ref(), &mut |chunk| snapshot_budget.append(&mut features, chunk));
             if let Err(e) = result {
@@ -2530,9 +2538,9 @@ fn render_pass(
             if let Some(source) = map.layer_mut(layer.id).and_then(|l| l.source.as_mut()) {
                 source.clear_whole_draw_error();
             }
-            layer.selection = features.iter().enumerate().filter_map(|(r, f)| ids.contains(&f.id).then_some(r)).collect();
-            layer.source = None;
             layer.dataset.features = features.into();
+            layer.selection = layer.dataset.features.rows().enumerate().filter_map(|(r, f)| ids.contains(&f.id()).then_some(r)).collect();
+            layer.source = None;
             // Held as the source gives them, in its own system.
             layer.dataset.held_in = source.coord_crs();
             layer.clear_cache();
@@ -2793,6 +2801,11 @@ struct Candidate {
     // Ready slots and deferred curve positions are mutually exclusive. Slot 0 is the
     // own place; alternatives keep slots 1.. even when invalid (locks name these slots).
     alternatives: Vec<LabelPlace>,
+    /// A point's label that may go on two lines where no place on one fits (#3779): which way its
+    /// own place lies from the point. Its places on two lines are made when it is placed.
+    stack: Option<LabelPlacement>,
+    /// Replaying a lock that took a place on two lines: its own place is that one.
+    lock_stacked: bool,
     curves: Option<label_places::Curves>,
     line: Option<LinePlaces>,
     /// Offered row hint (a streamed chunk's row), verified against the feature id before use;
@@ -2885,24 +2898,27 @@ struct LabelPlace {
     y: f32,
     angle: Option<f32>,
     glyphs: Vec<LabelGlyph>,
+    /// Which way a point's place lies from it, for a label that may stack there
+    /// ([`Candidate::stack`]).
+    way: Option<LabelPlacement>,
 }
 
 /// Point places only: these labels stay upright and never carry an angle or curved glyphs.
 impl From<(f32, f32)> for LabelPlace {
     fn from((x, y): (f32, f32)) -> Self {
-        Self { x, y, angle: None, glyphs: Vec::new() }
+        Self { x, y, angle: None, glyphs: Vec::new(), way: None }
     }
 }
 
 impl LabelPlace {
     #[cfg(test)]
     fn of(l: &PlacedLabel) -> Self {
-        Self { x: l.x, y: l.y, angle: l.angle, glyphs: l.glyphs.clone() }
+        Self { x: l.x, y: l.y, angle: l.angle, glyphs: l.glyphs.clone(), way: None }
     }
 
     /// Move glyph ownership out; the label has no glyphs until a place is swapped back in.
     fn take(l: &mut PlacedLabel) -> Self {
-        Self { x: l.x, y: l.y, angle: l.angle, glyphs: std::mem::take(&mut l.glyphs) }
+        Self { x: l.x, y: l.y, angle: l.angle, glyphs: std::mem::take(&mut l.glyphs), way: None }
     }
 
     fn swap(&mut self, l: &mut PlacedLabel) {
@@ -2947,6 +2963,8 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             priority,
             key,
             alternatives: Vec::new(),
+            stack: None,
+            lock_stacked: false,
             curves: None,
             line: None,
             row: usize::MAX,
@@ -2960,9 +2978,12 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
 /// others keep off it.
 const PLACED_FIRST: u8 = u8::MAX;
 
+/// The key of a graphic's text among a tilted view's candidates.
+const GRAPHIC_TEXT_KEY: rustgis_map::LabelKey = (u32::MAX, u64::MAX, 0, 0);
+
 /// A fixed label (a graphic's text) as a tilted view places it: before every other.
 fn fixed_candidate(label: PlacedLabel) -> Candidate {
-    Candidate { weight: PLACED_FIRST, ..(label, f64::MAX, (u32::MAX, u64::MAX, 0, 0)).into() }
+    Candidate { weight: PLACED_FIRST, ..(label, f64::MAX, GRAPHIC_TEXT_KEY).into() }
 }
 
 /// A tile style's label, placed after every layer's own: the lightest weight, and a priority
@@ -3829,7 +3850,11 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
         groups.push(candidate);
     }
     let (w, h) = (view.width as f32, view.height as f32);
-    place_labels_with_previews(groups, Vec::new(), obstacles, w, h, false, map.label_display.show_unplaced)
+    // Graphics text is always drawn: fixed, as in a flat frame, so it stays first among the placed
+    // labels (`LabelLayers::fixed`) for what filters them after (#3359).
+    let (fixed, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|c| c.key == GRAPHIC_TEXT_KEY);
+    let fixed = fixed.into_iter().map(|c| c.label).collect();
+    place_labels_with_previews(groups, fixed, obstacles, w, h, false, map.label_display.show_unplaced)
 }
 
 /// Whether a turned or tilted `view` of `map` may be drawn on the GPU ([`gpu_turned`]): only
@@ -3909,9 +3934,9 @@ fn raise_labels(map: &Map, view: &View, candidates: &mut [Candidate]) {
         // The row it was offered from while its feature is there, else looked up by id; one not
         // among them, as a streamed layer's, rises by the height no field gives.
         let row = Some(offered)
-            .filter(|&r| features.get(r).is_some_and(|f| f.id == fid))
+            .filter(|&r| features.row(r).is_some_and(|f| f.id() == fid))
             .or_else(|| {
-                let by_id = rows.entry(id).or_insert_with(|| features.iter().enumerate().map(|(r, f)| (f.id, r)).collect());
+                let by_id = rows.entry(id).or_insert_with(|| features.rows().enumerate().map(|(r, f)| (f.id(), r)).collect());
                 by_id.get(&fid).copied()
             })
             .unwrap_or(usize::MAX);
@@ -4391,7 +4416,7 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
                 _ => continue,
             };
             let lonlat = clip.and_then(|_| {
-                let own = layer.dataset.features.get(row).and_then(|f| f.geometry.as_ref())?.extent();
+                let own = layer.dataset.features.geometry(row)?.extent();
                 Some(to_lonlat.as_ref().map_or(rustgis_geom::Extent::EMPTY, |t| t.feature_extent(&own)))
             });
             #[expect(
@@ -5153,12 +5178,7 @@ pub(crate) fn within_view_distance(rows: &mut [bool], dataset: &rustgis_data::Da
     let to = dataset.lonlat_conversion().ok();
     for (r, keep) in rows.iter_mut().enumerate() {
         if *keep {
-            let e = dataset
-                .features
-                .get(r)
-                .and_then(|f| f.geometry.as_ref())
-                .and_then(|g| to.as_ref().map(|t| t.feature_extent(&g.extent())))
-                .filter(|e| !e.is_empty());
+            let e = dataset.features.geometry(r).and_then(|g| to.as_ref().map(|t| t.feature_extent(&g.extent()))).filter(|e| !e.is_empty());
             *keep = e.is_some_and(|e| {
                 let near = Coord::new(centre.x.clamp(e.min_x, e.max_x), centre.y.clamp(e.min_y, e.max_y));
                 rustgis_geom::haversine_m(centre, near) <= d
@@ -5890,7 +5910,7 @@ fn render_frame(
                 };
                 let stats = rl.masked_stats();
                 let stats = stats.as_ref().map(|s| s.as_slice());
-                // Its cast shadows and sky, never waited for here (an export waits before it draws,
+                // Its cast shadows, sky and texture, never waited for here (an export waits before it draws,
                 // see `complete`): drawn without them meanwhile, and again once they land. A map's
                 // frame says so as tiles to come; a page's, as shadows to come.
                 let owner = (map_instance, layer.instance_id());
@@ -5921,9 +5941,11 @@ fn render_frame(
                     rustgis_map::raster::CastShadows::None => None,
                 };
                 let (shadow, sky) = (lit(rl.cast_shadows(false, owner, shadows_landed)), lit(rl.sky_view(false, owner, shadows_landed)));
+                let texture = lit(rl.texture_light(false, owner, shadows_landed));
                 let light = raster::Lights {
                     shadow: shadow.as_deref().map(Vec::as_slice),
                     sky: sky.as_deref().map(Vec::as_slice),
+                    texture: texture.as_deref().map(Vec::as_slice),
                     water: lake_light.as_deref(),
                 };
                 // Read in place: the part in view, at the level the view needs.
@@ -6016,7 +6038,8 @@ fn render_frame(
                 let held = (crs != rustgis_data::raster::Crs::LonLat).then(|| flat.held(crs).ok()).flatten();
                 visit_complete(source.as_ref(), &mut |features| {
                     for feature in features {
-                        if let Some(g) = feature.geometry {
+                        let (_, geometry, _) = feature.into_parts();
+                        if let Some(g) = geometry {
                             let tolerance = rustgis_map::lod::tolerance(level);
                             let (counted, thinned) = if crs != rustgis_data::raster::Crs::LonLat {
                                 let Some(held) = &held else { continue };
@@ -6065,7 +6088,7 @@ fn render_frame(
         // Only selected geometry is retained; paint directly after the whole layer to avoid
         // a second full-size canvas and transparent-intermediate rounding differences.
         let selected_order: std::collections::HashMap<u64, usize> = if complete_source {
-            layer.selection.iter().enumerate().filter_map(|(rank, row)| layer.dataset.features.get(*row).map(|f| (f.id, rank))).collect()
+            layer.selection.iter().enumerate().filter_map(|(rank, row)| layer.dataset.features.row(*row).map(|f| (f.id(), rank))).collect()
         } else {
             Default::default()
         };
@@ -6178,14 +6201,14 @@ fn render_frame(
             let styler = layer.styler_with(chunk_style_env);
             // A label is named by its feature's id, not its row: a lock holds through edits that
             // move rows (#1046).
-            let label_id = |row: usize| layer.dataset.features.get(row).map_or(row as u64, |f| f.id);
+            let label_id = |row: usize| layer.dataset.features.row(row).map_or(row as u64, |f| f.id());
             let (labels, selection, ds_ptr) = (&layer.labels, &layer.selection, &layer.dataset);
             // The globe draws the lon/lat geometry itself (a layer held in another system, its
             // copy in longitude/latitude); the flat map its Web Mercator copy.
             let geoms: Vec<Option<&Geometry>> = if globe.is_some() && ds_ptr.coord_crs() != rustgis_data::raster::Crs::LonLat {
                 layer.lonlat_cache().iter().map(Option::as_ref).collect()
             } else if globe.is_some() {
-                ds_ptr.features.iter().map(|f| f.geometry.as_ref()).collect()
+                ds_ptr.features.rows().map(|f| f.geometry()).collect()
             } else if display_only {
                 layer.display_cache().map_or(&[][..], |(g, _)| g).iter().map(Option::as_ref).collect()
             } else {
@@ -6199,11 +6222,7 @@ fn render_frame(
                 // Projected and thinned at once from longitude/latitude rows; from any other
                 // system, the projected geometry is thinned.
                 if matches!(flat, rustgis_map::projection::Flat::Mercator) && ds_ptr.coord_crs() == rustgis_data::raster::Crs::LonLat {
-                    ds_ptr
-                        .features
-                        .iter()
-                        .map(|f| f.geometry.as_ref().map(|g| rustgis_map::lod::project_thinned(g, &flat, tolerance)))
-                        .collect()
+                    ds_ptr.features.rows().map(|f| f.geometry().map(|g| rustgis_map::lod::project_thinned(g, &flat, tolerance))).collect()
                 } else {
                     geoms.iter().map(|g| g.map(|g| rustgis_map::lod::thin(g, tolerance))).collect()
                 }
@@ -6613,7 +6632,7 @@ fn render_frame(
                     // highlight must too — tessellated here, the layer's later-flushed Image would
                     // draw over it (the CPU path draws highlights over the layer).
                     if complete_source {
-                        let rank = ds_ptr.features.get(*row).and_then(|f| selected_order.get(&f.id)).copied().unwrap_or(usize::MAX);
+                        let rank = ds_ptr.features.row(*row).and_then(|f| selected_order.get(&f.id())).copied().unwrap_or(usize::MAX);
                         let (symbol, strokes) = styler.style(*row);
                         highlights.push((rank, (**g).clone(), symbol, styler.marks(*row, strokes).to_vec(), styler.marker_turn(*row)));
                     } else if gpu_done && mesh::collect_highlight(&mut cmds, g, &styler.symbol(*row), ctx.ppp, map_per_px).is_ok() {
@@ -7142,7 +7161,7 @@ fn render_frame(
                             None => ctx.cull.intersects(&e),
                         }
                     };
-                    let fid = layer.dataset.features.get(row).map(|f| f.id);
+                    let fid = layer.dataset.features.row(row).map(|f| f.id());
                     // (Its class's clause read only for a feature with a label moved.)
                     let moved_here = || {
                         any_moved
@@ -7261,6 +7280,8 @@ fn render_frame(
                             None => nudged(at, p),
                         };
                         let place = |p: LabelPlacement| place_at((x as f32, y as f32), p);
+                        // A point's label may go on two lines where it fits nowhere on one (#3779).
+                        let may_stack = class.stack && is_point && moved.is_none() && !class.show_all;
                         // Where it goes, each with its repeat's index: by its feature (0), or along
                         // a line at its middle and, repeated, every so far either side.
                         let mut places: Vec<(usize, f32, f32, Option<f32>, Vec<LabelGlyph>)> = Vec::new();
@@ -7510,13 +7531,19 @@ fn render_frame(
                                         line_labels::parallel_off(p, if try_others { line_labels::side_off(off, i) } else { off })
                                     }) {
                                         if try_others && i > 0 {
-                                            line_alternatives.push(LabelPlace { x, y, angle: Some(angle), glyphs: Vec::new() });
+                                            line_alternatives.push(LabelPlace { x, y, angle: Some(angle), glyphs: Vec::new(), way: None });
                                         } else {
                                             places.push((i, x, y, Some(angle), Vec::new()));
                                         }
                                     } else if try_others && i > 0 {
                                         // Keep position/anchor indices aligned even when this slot cannot fit.
-                                        line_alternatives.push(LabelPlace { x: f32::NAN, y: f32::NAN, angle: None, glyphs: Vec::new() });
+                                        line_alternatives.push(LabelPlace {
+                                            x: f32::NAN,
+                                            y: f32::NAN,
+                                            angle: None,
+                                            glyphs: Vec::new(),
+                                            way: None,
+                                        });
                                     }
                                 }
                             }
@@ -7768,7 +7795,7 @@ fn render_frame(
                             // there finds it; without it, its slot stays before the later ones.
                             if tries && (own || !later.is_empty()) {
                                 let (x, y) = if own { (lx, ly) } else { (f32::NAN, f32::NAN) };
-                                line_alternatives.push(LabelPlace { x, y, angle: turned, glyphs: Vec::new() });
+                                line_alternatives.push(LabelPlace { x, y, angle: turned, glyphs: Vec::new(), way: None });
                                 line_alternatives.append(&mut later);
                             }
                             let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
@@ -7791,29 +7818,52 @@ fn render_frame(
                             }
                             // A point's label may go round it when its own place is taken (#1011);
                             // locked, it goes where it went then, and nowhere else.
+                            // (Along its guide or square to a line, a point's label has `squared`;
+                            // nothing else gives a point characters one by one or curves.)
+                            let stacks = may_stack && !squared;
                             let others = || {
                                 if is_point {
                                     class
                                         .placement
                                         .alternatives()
                                         .filter(|_| class.other_positions && moved.is_none() && !squared)
-                                        .map(place)
-                                        .map(LabelPlace::from)
+                                        .map(|p| LabelPlace { way: stacks.then_some(p), ..LabelPlace::from(place(p)) })
                                         .collect::<Vec<_>>()
                                 } else {
                                     line_alternatives.clone()
                                 }
                             };
+                            let mut stack = stacks.then_some(class.placement);
+                            let mut lock_stacked = false;
                             let alternatives = match lock.as_ref().and_then(|k| k.get(&key)) {
                                 Some(&won) => {
-                                    if let Some(at) = usize::from(won.place).checked_sub(1).and_then(|i| others().into_iter().nth(i)) {
-                                        (lx, ly, angle, glyphs) = (at.x, at.y, at.angle, at.glyphs);
-                                    } else if won.place > 0 && !is_point && curves.is_none() {
-                                        // Do not slide a locked line to its middle when its saved place
-                                        // cannot be represented. Without a valid saved place there is also
-                                        // no truthful View Unplaced preview; never invent one at the middle.
-                                        // Point alternatives have a fixed shape.
-                                        continue;
+                                    let mut slots = others();
+                                    let mut won_place = usize::from(won.place);
+                                    // A place past those on one line is one of them again, in the
+                                    // same order, on two.
+                                    if stacks && won_place > slots.len() {
+                                        won_place -= slots.len() + 1;
+                                        lock_stacked = true;
+                                    }
+                                    if let Some(i) = won_place.checked_sub(1) {
+                                        if i < slots.len() {
+                                            let at = slots.swap_remove(i);
+                                            stack = at.way;
+                                            (lx, ly, angle, glyphs) = (at.x, at.y, at.angle, at.glyphs);
+                                        } else if !is_point && curves.is_none() {
+                                            // Do not slide a locked line to its middle when its saved
+                                            // place cannot be represented. Without a valid saved place
+                                            // there is also no truthful View Unplaced preview; never
+                                            // invent one at the middle. Point alternatives have a fixed
+                                            // shape.
+                                            continue;
+                                        } else {
+                                            lock_stacked = false;
+                                        }
+                                    }
+                                    // Replayed, it is the place it took and no other: not that one on two lines.
+                                    if !lock_stacked {
+                                        stack = None;
                                     }
                                     Vec::new()
                                 }
@@ -7870,6 +7920,8 @@ fn render_frame(
                                 priority: pri - i as f64,
                                 key,
                                 alternatives,
+                                stack,
+                                lock_stacked,
                                 curves: curves.take(),
                                 line: line_places.take(),
                                 row,
@@ -8599,7 +8651,8 @@ fn layer_masks(
                         });
                         let result = visit_within(source.as_ref(), whole.as_ref(), &mut |features| {
                             for feature in features {
-                                if let Some(g) = feature.geometry {
+                                let (_, geometry, _) = feature.into_parts();
+                                if let Some(g) = geometry {
                                     let g = match (ctx.globe.is_some(), crs == rustgis_data::raster::Crs::LonLat) {
                                         (true, true) => g,
                                         (true, false) => match &to_lonlat {
@@ -8631,7 +8684,7 @@ fn layer_masks(
                         if ctx.globe.is_some() {
                             // In longitude/latitude: its copy there when it is held in another system.
                             if ml.lonlat_in().is_empty() {
-                                ml.dataset.features.iter().filter_map(|f| f.geometry.as_ref()).for_each(&mut add);
+                                ml.dataset.features.rows().filter_map(|f| f.geometry()).for_each(&mut add);
                             } else {
                                 ml.lonlat_cache().iter().flatten().for_each(&mut add);
                             }
@@ -9351,7 +9404,7 @@ fn square_lines(
         // Else read in longitude/latitude; a feature that can't be given there squares nothing
         // (nor any, in a system that can't be converted), as the map draws none of it.
         let Ok(to) = layer.dataset.shown_conversion() else { continue };
-        for g in layer.dataset.features.iter().filter_map(|f| rustgis_data::Dataset::converted_to_lonlat(&to, f.geometry.as_ref()?)) {
+        for g in layer.dataset.features.rows().filter_map(|f| rustgis_data::Dataset::converted_to_lonlat(&to, f.geometry()?)) {
             let (parts, rings): (Vec<&Vec<Coord>>, bool) = match &*g {
                 Geometry::Line(parts) => (parts.iter().collect(), false),
                 Geometry::Polygon(polys) => (polys.iter().flatten().collect(), true),
@@ -9447,7 +9500,8 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
     } else {
         let mut first = None;
         let mut alternatives = Vec::new();
-        for mut p in std::iter::once(LabelPlace::take(&mut c.label)).chain(std::mem::take(&mut c.alternatives)) {
+        let own = LabelPlace { way: c.stack, ..LabelPlace::take(&mut c.label) };
+        for mut p in std::iter::once(own).chain(std::mem::take(&mut c.alternatives)) {
             if p.transform(&mut c.label, at) {
                 if first.is_none() {
                     first = Some(p);
@@ -9456,7 +9510,9 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
                 }
             }
         }
-        first?.swap(&mut c.label);
+        let mut first: LabelPlace = first?;
+        c.stack = first.way;
+        first.swap(&mut c.label);
         c.alternatives = alternatives;
     }
     if let Some(i) = &mut c.label.icon {
@@ -9698,6 +9754,41 @@ fn callout_spot(
     None
 }
 
+/// A point label's text on two lines (#3779) and the boxes it takes on one and on two.
+struct Stacked {
+    text: String,
+    one: (f32, f32),
+    two: (f32, f32),
+}
+
+impl Stacked {
+    /// None for text that doesn't stack.
+    fn of(l: &mut PlacedLabel) -> Option<Stacked> {
+        let mut text = rustgis_map::symbology::stacked(&l.text)?;
+        #[cfg(test)]
+        STACKS.with(|n| n.set(n.get() + 1));
+        let size = |l: &PlacedLabel| (text::label_width(l), text::block_height(&l.text, l.size));
+        let one = size(l);
+        std::mem::swap(&mut l.text, &mut text);
+        let two = size(l);
+        std::mem::swap(&mut l.text, &mut text);
+        Some(Stacked { text, one, two })
+    }
+
+    /// How far the centre of a label at the place `way` moves for the box it takes on two lines:
+    /// the marker's gap and the class's offset, in both, cancel.
+    fn moved(&self, way: LabelPlacement) -> (f32, f32) {
+        let at = |(w, h): (f32, f32)| way.offset(w, h, 0.0, true);
+        let (two, one) = (at(self.two), at(self.one));
+        (two.0 - one.0, two.1 - one.1)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static STACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Greedy collision-free placement, highest priority first. Locked labels are all placed (they
 /// were placed without collisions when the lock was taken).
 ///
@@ -9747,8 +9838,9 @@ fn place_labels_with_previews(
         let fallbacks = head.line.as_mut().map(|line| std::mem::take(&mut line.fallbacks)).unwrap_or_default();
         // Siblings are contiguous: hold just one temporary preview until the group finishes.
         let mut pending = None;
-        for Candidate { label: mut l, key, weight, alternatives, curves, line, remove_duplicates, marks_point, .. } in
-            std::iter::once(head).chain(fallbacks)
+        for Candidate {
+            label: mut l, key, weight, alternatives, stack, lock_stacked, curves, line, remove_duplicates, marks_point, ..
+        } in std::iter::once(head).chain(fallbacks)
         {
             let c = l.collide;
             let feature = c.callout_anchor.map(|[ax, ay]| [l.x + ax, l.y + ay]);
@@ -9766,6 +9858,22 @@ fn place_labels_with_previews(
             // an icon stays).
             let mut at = None;
             let count = curves.as_ref().map_or(1 + alternatives.len(), |curves| curves.positions.len());
+            // The text on one line, once `l` holds it on two.
+            let mut one_line = None;
+            if lock_stacked
+                && let Some(way) = stack
+                && let Some(two) = Stacked::of(&mut l)
+            {
+                let (dx, dy) = two.moved(way);
+                (l.x, l.y) = (l.x + dx, l.y + dy);
+                one_line = Some(std::mem::replace(&mut l.text, two.text));
+            }
+            // A label that may stack tries each of its places again on two lines after them all on
+            // one: where each of those is, and which way it lies.
+            let bases: Option<Vec<_>> = stack.filter(|_| !lock_stacked).map(|way| {
+                std::iter::once((l.x, l.y, l.angle, Some(way))).chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way))).collect()
+            });
+            let mut stacked = None;
             let original = LabelPlace::take(&mut l);
             // A failed curve at the middle still appears there once in View Unplaced.
             if curves.is_some() {
@@ -9775,7 +9883,15 @@ fn place_labels_with_previews(
                 }
             }
             let mut ready = std::iter::once(original).chain(alternatives);
-            for i in 0..count {
+            let total = count + bases.as_ref().map_or(0, Vec::len);
+            for i in 0..total {
+                if i == count {
+                    // None fits on one line: on two, if its text stacks. (Its box is measured
+                    // only now, once.)
+                    let Some(two) = Stacked::of(&mut l) else { break };
+                    one_line = Some(std::mem::replace(&mut l.text, two.text.clone()));
+                    stacked = Some(two);
+                }
                 let place = match &curves {
                     Some(curves) => {
                         if curves.locked.is_some_and(|won| won != i) {
@@ -9789,7 +9905,13 @@ fn place_labels_with_previews(
                         layouts_left = layouts_left.saturating_sub(1);
                         curves.place(i, &mut l)
                     }
-                    None => ready.next(),
+                    None if i < count => ready.next(),
+                    None => bases.as_ref().and_then(|bases| bases.get(i - count)).zip(stacked.as_ref()).and_then(
+                        |(&(x, y, angle, way), two)| {
+                            let (dx, dy) = two.moved(way?);
+                            Some(LabelPlace { angle, ..LabelPlace::from((x + dx, y + dy)) })
+                        },
+                    ),
                 };
                 let Some(mut place) = place else { continue };
                 if !place.x.is_finite() || !place.y.is_finite() {
@@ -9823,6 +9945,14 @@ fn place_labels_with_previews(
             }
             let Some((i, mut place, mut text, icon, mut show_text, show_icon)) = at else { continue };
             place.swap(&mut l);
+            // A place on one line shows the text on one line.
+            if i < count
+                && stacked.is_some()
+                && let Some(text) = one_line.take()
+            {
+                l.text = text;
+            }
+            // (Duplicates are told by the text on one line, however each is shown.)
             l.collide.callout = None;
             let relative = |l: &PlacedLabel, line: [f32; 4]| [line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y];
             let mut moved_by = None;
@@ -9832,7 +9962,7 @@ fn place_labels_with_previews(
             let duplicate = |l: &PlacedLabel| {
                 remove_duplicates
                     .filter(|_| has_text && !collide.pinned && !locked)
-                    .is_some_and(|within| placed_texts.near(key, &l.text, [l.center_x(), l.y], within))
+                    .is_some_and(|within| placed_texts.near(key, one_line.as_deref().unwrap_or(&l.text), [l.center_x(), l.y], within))
             };
             if let (true, Some([dx, dy])) = (locked && !collide.pinned, collide.callout_offset) {
                 // Locked after a callout moved it: there again, with its line.
@@ -9897,7 +10027,7 @@ fn place_labels_with_previews(
                 text.iter().for_each(|b| grid.insert(*b));
             }
             if let Some(within) = remove_duplicates.filter(|_| show_text && has_text) {
-                placed_texts.insert(key, &l.text, [l.center_x(), l.y], within);
+                placed_texts.insert(key, one_line.as_deref().unwrap_or(&l.text), [l.center_x(), l.y], within);
             }
             if show_icon && !collide.icon_ignore_placement {
                 icon.iter().for_each(|b| grid.insert(*b));
@@ -10604,7 +10734,7 @@ thread_local! {
     /// Set on the interface's thread ([`on_the_interface_thread`]), and while the Layout view's
     /// page is drawn: frames don't wait for cast shadows (see [`without_shadow_wait`]).
     static NO_SHADOW_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Set while a publication preview's page is drawn (see [`without_tile_wait`]).
+    /// Set while the Layout view's page or a publication preview is drawn (see [`without_tile_wait`]).
     static NO_TILE_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A frame drawn at full resolution had cast shadows still to come (see [`shadows_said`]).
     static SHADOWS_TO_COME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -10700,8 +10830,8 @@ pub(crate) fn without_shadow_wait<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Runs `f` (a publication preview's page) with its frames drawn with the tiles that have come,
-/// rather than waiting for the others.
+/// Runs `f` (the Layout view's page or a publication preview's) with its frames drawn with the
+/// tiles that have come, rather than waiting for the others.
 pub(crate) fn without_tile_wait<T>(f: impl FnOnce() -> T) -> T {
     /// Puts the flag back however `f` ends: a panic caught above it leaves the wait on.
     struct Before(bool);
@@ -10726,7 +10856,7 @@ pub(crate) fn frame_with_shadows_to_come<T>(f: impl FnOnce() -> T) -> (T, bool) 
     (out, to_come)
 }
 
-/// Waits for the cast shadows and sky of the map's Shaded Relief layers drawn in `view` (visible, in
+/// Waits for the cast shadows, sky and texture of the map's Shaded Relief layers drawn in `view` (visible, in
 /// their and their groups' scale range at the view's centre or, tilted, at one of its bands, as
 /// `render_pass` draws them), as an export does (it runs off the interface's thread); the wait
 /// gives up when the run is cancelled.
@@ -10740,6 +10870,7 @@ fn wait_for_cast_shadows(map: &Map, view: &View) {
             let owner = (map.instance_id(), layer.instance_id());
             rl.cast_shadows(true, owner, shadows_landed);
             rl.sky_view(true, owner, shadows_landed);
+            rl.texture_light(true, owner, shadows_landed);
         }
     }
 }
@@ -10874,6 +11005,51 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
     pm.into_drawing().ok_or_else(|| "could not complete the drawing".to_string())
 }
 
+/// Leaves out the placed `labels`, and the red `unplaced` previews, whose text would fall under any
+/// of the `over` boxes (points: left, top, right, bottom), such as a layout frame's grid labels
+/// (#3359), `layers` kept in step. A label left out for want of room is thinning, as on any map,
+/// not a loss. Only the label's text is tested, with its padding and halo ([`label_boxes`]). Two
+/// kinds of placed label stay: graphics text, which is always drawn (the first `layers.fixed`), and
+/// a label whose icon, already drawn into the map, shows only with its text; a label whose text is
+/// optional loses just the text. The labels the filter leaves out free no room for others: the
+/// placement is done.
+pub(crate) fn leave_out_labels_over(
+    labels: &mut Vec<PlacedLabel>,
+    unplaced: &mut Vec<PlacedLabel>,
+    layers: &mut LabelLayers,
+    over: &[[f32; 4]],
+) {
+    leave_out_over(labels, &mut layers.placed, over, layers.fixed, true);
+    leave_out_over(unplaced, &mut layers.unplaced, over, 0, false);
+}
+
+/// [`leave_out_labels_over`] for one list of labels and its layer ids, which run alongside the
+/// labels when they are kept at all: the first `fixed` labels stay, and so do those with an icon
+/// that needs their text when `icons_drawn`.
+fn leave_out_over(labels: &mut Vec<PlacedLabel>, ids: &mut Vec<u32>, over: &[[f32; 4]], fixed: usize, icons_drawn: bool) {
+    if over.is_empty() {
+        return;
+    }
+    let keep: Vec<bool> = labels
+        .iter()
+        .enumerate()
+        .map(|(at, l)| {
+            let under = |b: &[f32; 4]| over.iter().any(|o| b[0] < o[2] && o[0] < b[2] && b[1] < o[3] && o[1] < b[3]);
+            let whole = at < fixed || (icons_drawn && l.icon.is_some() && !l.collide.text_optional);
+            whole || !label_boxes(l).0.iter().any(under)
+        })
+        .collect();
+    if keep.iter().all(|k| *k) {
+        return;
+    }
+    if ids.len() == labels.len() {
+        let mut at = keep.iter();
+        ids.retain(|_| at.next().copied().unwrap_or(true));
+    }
+    let mut at = keep.iter();
+    labels.retain(|_| at.next().copied().unwrap_or(true));
+}
+
 /// A map layer's name as a recording's layer is named (#1815): a layer with none is named after
 /// its id, as a layout element with none is after its kind.
 fn layer_name(layer: &rustgis_map::Layer) -> String {
@@ -10994,7 +11170,7 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     gaps.extend(approximated);
     if to_come {
         gaps.push(
-            "made without the cast shadows or sky visibility still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
+            "made without the cast shadows, sky visibility or texture still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
                 .into(),
         );
     }
@@ -11177,6 +11353,36 @@ mod tests {
             glyphs: Vec::new(),
             background: None,
         }
+    }
+
+    /// Labels under a layout grid's labels are left out (#3359), each layer id kept with its label;
+    /// a label at no place, or none to leave out, changes nothing.
+    #[test]
+    fn labels_under_boxes_are_left_out_with_their_layers() {
+        let over = [[0.0, 0.0, 30.0, 30.0]];
+        let mut labels = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
+        let mut unplaced = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
+        let mut layers = LabelLayers { placed: vec![1, 2], unplaced: vec![3, 4], ..Default::default() };
+        leave_out_labels_over(&mut labels, &mut unplaced, &mut layers, &over);
+        assert_eq!(labels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Clear"]);
+        assert_eq!(unplaced.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Clear"]);
+        assert_eq!((layers.placed, layers.unplaced), (vec![2], vec![4]));
+        // Graphics text (the first `fixed`) stays, whatever is over it.
+        let mut labels = vec![label("Under", 10.0, None, 0.0), label("Under", 12.0, None, 0.0)];
+        let mut layers = LabelLayers { placed: vec![u32::MAX, 2], fixed: 1, ..Default::default() };
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut layers, &over);
+        assert_eq!((labels.len(), layers.placed), (1, vec![u32::MAX]));
+        // Layers not kept (an empty list) stay empty; no boxes leave every label.
+        let mut labels = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
+        let mut layers = LabelLayers::default();
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut layers, &[]);
+        assert_eq!(labels.len(), 2);
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut layers, &over);
+        assert!(layers.placed.is_empty() && labels.len() == 1);
+        // Hostile places and boxes: kept, no panic.
+        let mut labels = vec![label("Lost", f32::NAN, None, 0.0), label("Far", f32::INFINITY, None, f32::NAN)];
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut LabelLayers::default(), &[[f32::NAN, 0.0, f32::INFINITY, 1e30]]);
+        assert_eq!(labels.len(), 2);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -11687,6 +11893,8 @@ mod tests {
             priority: 1.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
+            stack: None,
+            lock_stacked: false,
             curves: None,
             line: None,
             row: 0,
@@ -11725,12 +11933,15 @@ mod tests {
                 LabelGlyph { text: "a".into(), dx: -5.0, dy: 1.0, angle: 0.2 },
                 LabelGlyph { text: "b".into(), dx: 5.0, dy: -1.0, angle: 0.4 },
             ],
+            way: None,
         };
         let candidate = Candidate {
             label: base.clone(),
             weight: 5,
             priority: 1.0,
             key: (1, 0, 0, 0),
+            stack: None,
+            lock_stacked: false,
             curves: None,
             line: None,
             row: 0,
@@ -11765,12 +11976,15 @@ mod tests {
                 LabelGlyph { text: "a".into(), dx: -5.0, dy: 1.0, angle: 0.2 },
                 LabelGlyph { text: "b".into(), dx: 5.0, dy: -1.0, angle: 0.4 },
             ],
+            way: None,
         };
         let c = Candidate {
             label: base,
             weight: 5,
             priority: 1.0,
             key: (1, 0, 0, 0),
+            stack: None,
+            lock_stacked: false,
             curves: None,
             line: None,
             row: 0,
@@ -11800,6 +12014,8 @@ mod tests {
             priority: 1.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
+            stack: None,
+            lock_stacked: false,
             curves: None,
             line: None,
             row: 0,
@@ -11858,6 +12074,8 @@ mod tests {
                         priority: -f64::from(i),
                         key: (u32::MAX, i as u64, 0, 0),
                         alternatives,
+                        stack: None,
+                        lock_stacked: false,
                         curves: None,
                         line: None,
                         row: usize::MAX,
@@ -14662,6 +14880,7 @@ mod tests {
                 z_factor: 1.0,
                 shadow,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.0,
                 rock: None,
                 ambient: None,
@@ -14704,6 +14923,7 @@ mod tests {
             z_factor: 1.0,
             shadow: 1.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -14757,6 +14977,7 @@ mod tests {
                 z_factor: 1.0,
                 shadow: 1.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.0,
                 rock: None,
                 ambient: None,
@@ -19643,3 +19864,6 @@ mod polygon_labels_tests;
 
 #[cfg(test)]
 mod obstacle_labels_tests;
+
+#[cfg(test)]
+mod stack_labels_tests;

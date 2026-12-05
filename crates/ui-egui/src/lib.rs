@@ -125,6 +125,7 @@ mod saveprompt;
 mod scriptcolor;
 mod scriptcomplete;
 mod scriptfind;
+mod scriptwindow;
 pub use scriptfind::FindChords;
 mod searchbox;
 mod serviceui;
@@ -685,6 +686,9 @@ pub struct Services {
     pub load_pref: Option<Box<dyn Fn(&str) -> Option<String>>>,
     /// Saves a preference.
     pub save_pref: Option<Box<dyn Fn(&str, &str)>>,
+    /// Reads an assistant access preference. Returns `None` only for a known absent key.
+    /// If omitted, assistant access uses `load_pref`.
+    pub load_access_pref: Option<Box<dyn Fn(&str) -> Option<String>>>,
     /// The system's secret store (see `docs/architecture.md` › Secrets): the desktop's keychain.
     /// `None` in the browser and on the command line, where secrets last for the session only.
     pub secrets: Option<std::sync::Arc<dyn rustgis_engine::data::secrets::SecretStore>>,
@@ -1778,6 +1782,8 @@ pub struct RustGisApp {
     /// When this frame's `logic` began, for the double-click delay `ui` sets when it ends.
     frame_start: Option<web_time::Instant>,
     applied_theme: Option<(String, bool)>,
+    /// A fresh startup project created before the window reported the system theme.
+    startup_theme_project: Option<(u64, u64)>,
     /// The themes the app can offer: built in, then the ones in the user's themes folder.
     pub themes: Vec<theme::Theme>,
     /// The theme files that did not load, with the reason.
@@ -2138,6 +2144,7 @@ impl RustGisApp {
             fonts_frames: 0,
             frame_start: None,
             applied_theme: None,
+            startup_theme_project: None,
             themes: theme::Theme::builtin(),
             theme_errors: Vec::new(),
             theme_notes: Vec::new(),
@@ -3569,6 +3576,11 @@ impl RustGisApp {
         Ok(())
     }
 
+    fn theme_basemap(&self) -> rustgis_engine::map::Basemap {
+        use rustgis_engine::map::Basemap;
+        if self.ui.dark { Basemap::Midnight } else { Basemap::Paper }
+    }
+
     /// Sets up the project the app opens with, from the Settings › Start-up preferences; a shell
     /// passes its own overrides (the web app's `?blank`, `?projection=` and `?extent=`). Call it
     /// once, after [`Self::with_services`] and before opening files. The start is not an edit to
@@ -3581,6 +3593,9 @@ impl RustGisApp {
         let opened = match (overrides.blank, self.ui.start_with.clone()) {
             (Some(true), _) | (None, StartWith::Blank) => {
                 self.run("project.new", Value::Null)?;
+                if self.ui.dark_follows_system && self.applied_theme.is_none() {
+                    self.startup_theme_project = Some((self.session.opened, self.session.basemap_choices()));
+                }
                 false
             }
             (Some(false), _) | (None, StartWith::Sample) => false,
@@ -3841,6 +3856,7 @@ impl RustGisApp {
         pluginpanel::cancel_pick(self);
         // Nor are a spectral profile's points read on a namesake raster of the new one.
         self.workflow.spectral.clear();
+        self.workflow.spectral.clear_zone();
         crate::analysispane::forget_similar(&mut self.workflow);
         (self.workflow.result, self.workflow.error) = (None, None);
         self.ws.task_edit = None;
@@ -3911,7 +3927,7 @@ impl RustGisApp {
         // Names and values made from interface text are data from here on.
         i18n::unmark_params(&mut params);
         #[cfg(target_arch = "wasm32")]
-        if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_points_in_place(&self.session, &params) {
+        if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
             return spectralui::start(self, params, None);
         }
         #[cfg(target_arch = "wasm32")]
@@ -3926,7 +3942,7 @@ impl RustGisApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.reads_off_frame {
-            if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_points_in_place(&self.session, &params) {
+            if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
                 return spectralui::start(self, params, None);
             }
             if id == "service.layers" {
@@ -4125,6 +4141,7 @@ impl RustGisApp {
         if id == "gpkg.discardEdits" {
             diskwatch::reading(self, id, &params);
         }
+        self.session.new_map_basemap = Some(self.theme_basemap());
         let mut r = match dispatch {
             AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
             AppDispatch::InPlace(id) => self.session.add_in_place_for(id, &params),
@@ -4134,7 +4151,12 @@ impl RustGisApp {
             AppDispatch::ResolvedTiles { template, crossed_origin } => {
                 rustgis_engine::cmd::service::add_resolved_tiles(&mut self.session, &params, &template, crossed_origin)
             }
-            AppDispatch::Direct if id.starts_with("ui.") => self.run_ui(id, &params),
+            AppDispatch::Direct if id.starts_with("ui.") => {
+                let result = self.run_ui(id, &params);
+                // A relay can create a map directly in the session before the next frame.
+                self.session.new_map_basemap = Some(self.theme_basemap());
+                result
+            }
             AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
             AppDispatch::Direct => self.session.run(id, &params),
         };
@@ -4654,7 +4676,11 @@ impl RustGisApp {
             "ui.annotationClassColours" => annotation_classes::colours(self)?,
             "ui.pane.editing" => toggle_right(&mut self.ui, RightPane::Editing),
             "ui.pane.design" => toggle_right(&mut self.ui, RightPane::Design),
-            "ui.pane.script" => toggle_right(&mut self.ui, RightPane::Script),
+            "ui.pane.script" => {
+                toggle_right(&mut self.ui, RightPane::Script);
+                self.workflow.script_window.forward = self.ui.right == Some(RightPane::Script);
+            }
+            "ui.script.window" => scriptwindow::command(self, p)?,
             // The Directions pane; with "from"/"to" (and "via", "mode"), opened on that route.
             "ui.pane.directions" if p.get("from").is_some() || p.get("to").is_some() => navui::open_with(self, p),
             "ui.pane.directions" => toggle_right(&mut self.ui, RightPane::Directions),
@@ -4739,6 +4765,7 @@ impl RustGisApp {
                 }
                 None => toggle_right(&mut self.ui, RightPane::Sql),
             },
+            "ui.spectral.clearZone" => self.workflow.spectral.clear_zone(),
             // Opens the Workflows pane at a section (staying open when switching sections).
             "ui.pane.workflows" => {
                 let section = p.get("section").and_then(Value::as_str);
@@ -5966,6 +5993,7 @@ impl RustGisApp {
                         self.assistant.ask(text)?;
                         #[cfg(not(target_arch = "wasm32"))]
                         {
+                            agentthreads::use_builtin_from_command(self);
                             self.connect.view = false;
                         }
                         self.ui.open_right(RightPane::Assistant);
@@ -5976,6 +6004,7 @@ impl RustGisApp {
                         return Err(tl!("Connecting your own agent needs the desktop app: a web page can't be reached by it.").to_string());
                         #[cfg(not(target_arch = "wasm32"))]
                         {
+                            agentthreads::use_builtin_from_command(self);
                             connectui::open_view(self);
                             self.ui.open_right(RightPane::Assistant);
                         }
@@ -7820,6 +7849,25 @@ impl RustGisApp {
         // An extension turned off while the last frame was drawn stops its work first: the AI
         // Assistant's agent threads lose their relay access before the relay runs anything.
         extensionsui::persist(self);
+        // Apply the frame's theme before relay and bridge commands can create maps.
+        self.refresh_themes(ctx);
+        let system_theme = ctx.system_theme();
+        if self.ui.dark_follows_system
+            && let Some(system) = system_theme
+        {
+            self.ui.dark = system == egui::Theme::Dark;
+        }
+        let basemap = self.theme_basemap();
+        self.session.new_map_basemap = Some(basemap);
+        if (!self.ui.dark_follows_system || system_theme.is_some())
+            && self.startup_theme_project.take() == Some((self.session.opened, self.session.basemap_choices()))
+            && let Some(map) = self.session.project.maps.first_mut()
+            && matches!(map.basemap, rustgis_engine::map::Basemap::Paper | rustgis_engine::map::Basemap::Midnight)
+            && map.basemap != basemap
+        {
+            map.basemap = basemap;
+            self.session.revision = self.session.revision.wrapping_add(1);
+        }
         // The MCP relay: what attached agents sent runs here, on this session, before the frame
         // draws (Session lives on this thread; the listener only queues messages).
         #[cfg(not(target_arch = "wasm32"))]
@@ -7832,6 +7880,7 @@ impl RustGisApp {
             // frame; after the first call it returns at once.
             earthaccessui::restore(self, ctx);
             let opened = self.session.opened;
+            agentthreads::stop_unavailable_pane(self);
             if let Some(relay) = self.relay.clone() {
                 // A relay started before the first frame has no wake yet; now there is a context
                 // to ask for repaints with.
@@ -8292,12 +8341,6 @@ impl RustGisApp {
             }
         }
         self.flush_cjk_scan_notice();
-        self.refresh_themes(ctx);
-        if self.ui.dark_follows_system
-            && let Some(system) = ctx.system_theme()
-        {
-            self.ui.dark = system == egui::Theme::Dark;
-        }
         widgets::let_go_on_panel_press(ctx);
         widgets::note_escape(ctx);
         if self.applied_theme.as_ref() != Some(&(self.ui.theme_name.clone(), self.ui.dark)) {
@@ -8397,7 +8440,10 @@ impl RustGisApp {
         graphicformat::save_draft(self);
         dialogs::show(self, &ctx);
         layerchooser::show(self, &ctx);
-        analysispane::script_details(self, &ctx);
+        if !scriptwindow::owns_details(self, &ctx) {
+            analysispane::script_details(self, &ctx);
+        }
+        scriptwindow::show(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);
         saveprompt::show(self, &ctx);
@@ -10658,6 +10704,9 @@ mod record_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let mut app = RustGisApp::with_sample();
         app.ui.backstage = true;
+        // The search for the system's CJK fonts runs on a thread of its own and asks for a frame
+        // every 50 ms until it ends, which can be after the frames below: held as over (#3755).
+        app.test_cjk_roots_state = Some((false, false));
         let ctx = egui::Context::default();
         let asked = std::sync::Arc::new(AtomicBool::new(false));
         let soon = asked.clone();
@@ -12652,6 +12701,82 @@ mod look_tests {
     }
 
     #[test]
+    fn theme_basemap_for_new_projects_and_maps() {
+        use rustgis_engine::map::Basemap;
+        let mut app = app_with(&[]);
+        for (dark, expected) in [(true, Basemap::Midnight), (false, Basemap::Paper)] {
+            app.run("ui.theme", serde_json::json!({"dark": dark})).unwrap();
+            app.session.run("map.new", &serde_json::Value::Null).unwrap();
+            assert_eq!(app.session.map().basemap, expected, "direct session commands see the theme immediately");
+            app.run("project.new", serde_json::Value::Null).unwrap();
+            assert_eq!(app.session.map().basemap, expected);
+            app.run("map.basemap", serde_json::json!({"name": "blank", "color": "#ffffff"})).unwrap();
+            app.run("map.new", serde_json::Value::Null).unwrap();
+            assert_eq!(app.session.map().basemap, expected);
+            assert!(app.session.map().paper.is_none());
+            assert_eq!(app.session.project.maps[0].basemap, Basemap::Blank);
+            let saved = serde_json::to_string(&app.session.project).unwrap();
+            app.run("ui.theme", serde_json::json!({"dark": !dark})).unwrap();
+            app.run("project.openText", serde_json::json!({"text": saved})).unwrap();
+            assert_eq!(app.session.map().basemap, expected);
+        }
+    }
+
+    #[test]
+    fn theme_basemap_at_start_uses_the_first_system_theme() {
+        use rustgis_engine::map::Basemap;
+        let ctx = egui::Context::default();
+        let mut app = app_with(&[]);
+        app.start(&super::Start { blank: Some(true), ..Default::default() }).unwrap();
+        for (system_theme, expected) in
+            [(None, Basemap::Paper), (Some(egui::Theme::Dark), Basemap::Midnight), (Some(egui::Theme::Light), Basemap::Midnight)]
+        {
+            let input = egui::RawInput { system_theme, ..Default::default() };
+            let basemap_changed = app.session.map().basemap != expected;
+            let revision = app.session.revision;
+            let mut output = ctx.run_ui(input, |ui| app.logic(ui.ctx()));
+            output.textures_delta.clear();
+            assert_eq!(app.session.map().basemap, expected);
+            assert_eq!(app.session.revision, revision.wrapping_add(u64::from(basemap_changed)));
+        }
+    }
+
+    #[test]
+    fn first_system_theme_preserves_an_explicit_basemap() {
+        let ctx = egui::Context::default();
+        let mut app = app_with(&[]);
+        app.start(&super::Start { blank: Some(true), ..Default::default() }).unwrap();
+        app.session.run("map.basemap", &serde_json::json!({"name": "paper"})).unwrap();
+        let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
+        ctx.run_ui(input, |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert_eq!(app.session.map().basemap, rustgis_engine::map::Basemap::Paper);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn theme_basemap_for_a_bridge_map_uses_this_frames_system_theme() {
+        use rustgis_engine::map::Basemap;
+        let mut app = app_with(&[]);
+        app.start(&super::Start { blank: Some(true), ..Default::default() }).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = rustgis_assistant::filebridge::FileBridge::start_in(folder.path().into()).unwrap();
+        bridge.set_access(rustgis_assistant::AssistantAccess::Full);
+        let (wake, changed) = std::sync::mpsc::channel();
+        bridge.set_wake(Box::new(move || {
+            let _ = wake.send(());
+        }));
+        std::fs::write(bridge.command_path(), "map.new {}").unwrap();
+        changed.recv_timeout(std::time::Duration::from_secs(5)).expect("the bridge queued map.new");
+        app.file_bridge = Some(bridge);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| app.logic(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(app.session.project.maps.len(), 2);
+        assert_eq!(app.session.map().basemap, Basemap::Midnight);
+    }
+
+    #[test]
     fn the_saved_theme_is_taken_at_start() {
         let mut app = app_with(&[("theme", "Mine"), ("ui_scale", "9")]);
         app.take_saved_look();
@@ -13018,7 +13143,11 @@ mod look_tests {
             let clean = cache::split_download_limit(&url).0.split("#rustgis-range=").next().unwrap_or(&url).to_string();
             log.lock().unwrap().push((clean.clone(), ceiling));
             let origin = address::Origin::named(&clean);
-            done(Ok(cache::Fetched { bytes: br#"{"type":"FeatureCollection","features":[]}"#.to_vec(), origin }));
+            done(Ok(cache::Fetched {
+                validators: Default::default(),
+                bytes: br#"{"type":"FeatureCollection","features":[]}"#.to_vec(),
+                origin,
+            }));
         });
         cache::set_header(|_url, _ceiling, done| done(Ok(cache::Head::default())));
 

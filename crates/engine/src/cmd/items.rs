@@ -618,7 +618,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             Ok((mut project, named)) => {
                 let parts = [crate::project::ReadPart::Labels, crate::project::ReadPart::Diagrams, crate::project::ReadPart::Maps];
                 for notice in project.take_read_notices(&parts) {
-                    s.notify_text(notice, false);
+                    s.say_read(notice);
                 }
                 // Hidden diagrams of the maps imported only.
                 let imported = project.maps.iter().take(MAX_IMPORTED_MAPS).flat_map(|m| &m.layers);
@@ -683,7 +683,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // the saved connection that is to read them.
     let when = if s.project.maps.len().saturating_sub(first_map) == 1 { "while importing the map" } else { "while importing the maps" };
     for notice in s.project.normalize_after(when) {
-        s.notify_text(notice, false);
+        s.say_read(notice);
     }
     super::connections::restore_active(s);
     super::connections::resolve_project(s);
@@ -693,7 +693,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // What the imported maps' block diagrams can't draw their walls, top band or water bed
     // from, as when a project opens.
     super::project::say_block_layers(s, first_map..s.project.maps.len());
-    super::raster::say_generalize_out_of_range(s, first_map..s.project.maps.len(), |_| true);
+    super::raster::say_relief_out_of_range(s, first_map..s.project.maps.len(), |_| true);
     super::connections::note_waiting(s);
     if let Some(n) = names.last()
         && let Some(i) = s.project.maps.iter().position(|m| &m.name == n)
@@ -790,7 +790,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         named.say(s, "the style file");
         // Styles take the layers' renderers and labels, not their diagrams or the layouts.
         for notice in project.take_read_notices(&[crate::project::ReadPart::Labels]) {
-            s.notify_text(notice, false);
+            s.say_read(notice);
         }
         for notice in crate::project::picture_notices(project.maps.iter().flat_map(|m| &m.layers), []) {
             s.notify_text(notice, false);
@@ -885,7 +885,7 @@ fn template(p: &Project) -> (Project, TemplateLosses) {
     for m in &mut t.maps {
         m.offline_area_id = None;
         for l in &mut m.layers {
-            l.dataset.features.clear();
+            l.dataset.features.truncate_rows(0);
             l.selection.clear();
             l.dataset.source = None;
             l.source = None;
@@ -906,7 +906,7 @@ fn template(p: &Project) -> (Project, TemplateLosses) {
         m.layers.retain(|l| !dropped.contains(&l.id));
     }
     for t in &mut t.tables {
-        t.features.clear();
+        t.features.truncate_rows(0);
         t.source = None;
     }
     (t, TemplateLosses { label_moves: moves, offline_areas, archived_edits, source_references })
@@ -1000,11 +1000,11 @@ fn package_map(
                 unplaced.0 += lost;
                 unplaced.1.push(l.name.clone());
             }
-            for f in &mut l.dataset.features {
-                if let Some(g) = &f.geometry {
+            for row in 0..l.dataset.features.len() {
+                if let Some(g) = l.dataset.features.geometry(row) {
                     let (simple, said) = rustgis_analysis::simplify_geometry(g, tol * 111_320.0);
                     notes.add(&said);
-                    f.geometry = Some(simple);
+                    l.dataset.features.set_geometry(row, Some(simple));
                 }
             }
             l.touch_geometry();
@@ -1513,12 +1513,12 @@ fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Resu
     };
     let mut mesh = Mesh { keep_lines, most, layer: l.name.clone(), ..Mesh::default() };
     let rows = l.visible_rows();
-    for (row, ft) in l.dataset.features.iter().enumerate() {
+    for (row, ft) in l.dataset.features.rows().enumerate() {
         if row.is_multiple_of(256) {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
         // A feature with no geometry draws nothing, so its height is neither used nor reported.
-        let Some(g) = ft.geometry.as_ref().filter(|_| rows.get(row) == Some(&true)) else { continue };
+        let Some(g) = ft.geometry().filter(|_| rows.get(row) == Some(&true)) else { continue };
         // Placed from longitude/latitude, whatever system the layer holds its coordinates in.
         // One with a place that can't be given there is left out, and counted.
         let Ok(g) = rustgis_data::Dataset::geometry_to_lonlat_by(&to, g) else {

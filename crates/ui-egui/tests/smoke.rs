@@ -4890,7 +4890,7 @@ fn agents_on_this_computer_switches_tick_and_stick() {
     let s = saved.lock().unwrap().clone();
     assert!(s.iter().any(|(k, v)| k == "assistant_local_agents" && v == "on"), "{s:?}");
     assert!(!s.iter().any(|(k, _)| k == "assistant_agent_windows_access"), "full access lasts until RustGIS closes: {s:?}");
-    assert!(h.query_by_label("Agent windows also automatically allow requests from the agent that offer a one-time approval.").is_some());
+    assert!(h.query_by_label("The agent's requests that offer a one-time approval are allowed automatically.").is_some());
 }
 
 #[path = "../../../tests/support/ogc_server.rs"]
@@ -5898,7 +5898,7 @@ fn line_strokes_editor_edits_one_class() {
         h.state().session.map().layer_by_name("Rivers").unwrap().renderer.class_strokes(c).unwrap().len()
     };
     // The layer's strokes first; class 1 is marked as having its own.
-    h.query_all_by_role(egui::accesskit::Role::ComboBox).find(|n| n.value().as_deref() == Some("All classes")).unwrap().click();
+    h.query_all_by_role(egui::accesskit::Role::ComboBox).find(|n| n.value().as_deref() == Some("All classes")).unwrap().click_accesskit();
     h.step();
     // What it opened shows on the next frame.
     h.step();

@@ -291,11 +291,15 @@ pub fn access(app: &RustGisApp) -> AssistantAccess {
 /// The preference that remembers Ask or Project folder ("project"). Full access is not one.
 const ACCESS_PREF: &str = "assistant_access";
 
-/// The level a launch starts at: Project folder where that was the choice, else Ask. A value
-/// this version doesn't know asks, and is kept until another choice is made.
-fn remembered_access(app: &RustGisApp) -> AssistantAccess {
-    match pref(app, ACCESS_PREF).as_deref() {
+/// The level a launch starts at. A missing preference gets the platform default; an
+/// unrecognized value asks and is kept until another choice is made.
+fn remembered_access(app: &RustGisApp, key: &str) -> AssistantAccess {
+    let saved = app.services.load_access_pref.as_ref().or(app.services.load_pref.as_ref()).and_then(|load| load(key));
+    match saved.as_deref() {
         Some("project") if !cfg!(target_arch = "wasm32") => AssistantAccess::ProjectFolder,
+        None if app.chrome.is_none() && !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios")) => {
+            AssistantAccess::ProjectFolder
+        }
         _ => AssistantAccess::Ask,
     }
 }
@@ -337,13 +341,20 @@ pub(crate) const AGENT_WINDOWS_ACCESS: &str = "assistant_agent_windows_access";
 #[cfg(not(target_arch = "wasm32"))]
 const LEGACY_AGENTS_AUTO: &str = "assistant_agents_auto";
 
-/// The remembered level: Ask or Project folder. Unknown or missing levels act as Ask, and Full
-/// access is never restored, as for the built-in assistant.
+/// Restores an outside agent's own preference using the same defaults as the built-in assistant.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn outside_access(app: &RustGisApp, key: &str) -> AssistantAccess {
-    match pref(app, key).as_deref() {
-        Some("project") => AssistantAccess::ProjectFolder,
-        _ => AssistantAccess::Ask,
+    remembered_access(app, key)
+}
+
+/// Both places that run ACP agents use the same live and remembered access.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_agent_window_access(app: &mut RustGisApp, access: AssistantAccess) {
+    app.assistant.agents_access = access;
+    app.assistant.threads.set_access(access);
+    save_outside_access(app, AGENT_WINDOWS_ACCESS, access);
+    if let Some(agent) = app.assistant.agent.as_mut() {
+        agent.set_agents_auto(access == AssistantAccess::Full);
     }
 }
 
@@ -372,7 +383,7 @@ pub(crate) fn notice_agent_access_upgrade(app: &mut RustGisApp) {
         return;
     }
     app.session.notify(
-        tl!("Agent windows now start at Ask. To use automatic approval, choose Full access under Agent window access in the Assistant settings."),
+        tl!("The old automatic approval setting for agent windows has been retired, and agent windows now start at Project folder. To use automatic approval, choose Full access under Agent access in the Assistant settings."),
         false,
     );
     save_pref(app, LEGACY_AGENTS_AUTO, "off");
@@ -402,8 +413,8 @@ pub(crate) fn outside_access_picker(ui: &mut egui::Ui, label: &str, level: Assis
     .inner
 }
 
-/// Why the chosen level acts as Ask just now, if it does: Project folder without a folder.
-pub fn access_note(app: &mut RustGisApp) -> Option<&'static str> {
+/// The explanation and colour when Project folder access falls back to Ask.
+pub fn access_note(app: &mut RustGisApp, theme: &crate::theme::Tokens) -> Option<(&'static str, egui::Color32)> {
     if app.assistant.access != AssistantAccess::ProjectFolder {
         return None;
     }
@@ -413,9 +424,9 @@ pub fn access_note(app: &mut RustGisApp) -> Option<&'static str> {
     }
     match app.assistant.folder.as_ref()?.1 {
         Ok(()) => None,
-        Err(NoProjectFolder::Unsaved) => Some(tl!("This project isn't saved, so it has no folder: the assistant asks, as at Ask.")),
+        Err(NoProjectFolder::Unsaved) => Some((tl!("Asks before opening or writing files until the project is saved."), theme.text_dim)),
         Err(NoProjectFolder::TooBroad) => {
-            Some(tl!("The project is saved in your home folder or above it, so the assistant asks, as at Ask."))
+            Some((tl!("The project is saved in your home folder or above it, so the assistant asks, as at Ask."), theme.amber))
         }
     }
 }
@@ -582,14 +593,15 @@ pub(crate) fn ensure_loaded(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     // The skills switched on (the plugins' too), and the local agents the user allows (desktop).
     agent.set_skills(rustgis_assistant::skills::installed());
-    app.assistant.access = remembered_access(app);
+    app.assistant.access = remembered_access(app, ACCESS_PREF);
     agent.set_access(app.assistant.access);
     #[cfg(not(target_arch = "wasm32"))]
     agent.set_agents_auto(app.assistant.agents_access == AssistantAccess::Full);
     app.assistant.skills_rev = rustgis_engine::plugins::revision();
     #[cfg(not(target_arch = "wasm32"))]
     if app.assistant.local_agents {
-        agent.set_harnesses(rustgis_assistant::acp::installed().0.into_iter().map(|(spec, _)| spec).collect());
+        let (found, _) = app.assistant.agents_found.get_or_insert_with(rustgis_assistant::acp::installed);
+        agent.set_harnesses(found.iter().map(|(spec, _)| *spec).collect());
     }
     app.assistant.agent = Some(agent);
 }
@@ -608,7 +620,8 @@ pub(crate) fn toggle_settings(app: &mut RustGisApp) {
         app.assistant.settings_pending = None;
         // Asked for from the connect view: the settings show, whether or not they were open
         // under it.
-        if std::mem::take(&mut app.connect.view) {
+        if std::mem::take(&mut app.connect.view) || !app.assistant.settings {
+            app.assistant.agents_found = None;
             app.assistant.settings = true;
             return;
         }
@@ -1280,7 +1293,7 @@ pub(crate) fn turned_off(app: &mut RustGisApp) {
     // Full access ends with the assistant: turned on again, it is back at the remembered level.
     let had_full = app.assistant.access == AssistantAccess::Full;
     if had_full {
-        apply_access(app, remembered_access(app));
+        apply_access(app, remembered_access(app, ACCESS_PREF));
     }
     if let Some(agent) = app.assistant.agent.as_mut() {
         agent.suspend();
@@ -2198,5 +2211,17 @@ mod point_read_tests {
             delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         }
         assert!(delay >= std::time::Duration::from_millis(50) && delay <= std::time::Duration::from_millis(100), "{delay:?}");
+    }
+}
+
+#[cfg(test)]
+mod access_key_tests {
+    /// Recovery from malformed preferences starts these at Ask, so it must know every one.
+    #[test]
+    fn recovered_preferences_name_every_access_level() {
+        let keys = rustgis_engine::prefs::ACCESS_KEYS;
+        for key in [super::ACCESS_PREF, crate::connectui::ACCESS_PREF, super::AGENT_WINDOWS_ACCESS] {
+            assert!(keys.contains(&key), "{key}");
+        }
     }
 }

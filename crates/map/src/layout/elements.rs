@@ -65,7 +65,7 @@ pub enum ElementKind {
         #[serde(default, skip_serializing_if = "is_sans")]
         font: FontFamily,
         /// An installed family for the `N`, as a text's `font_name`.
-        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "de_element_font", skip_serializing_if = "Option::is_none")]
         font_name: Option<String>,
         /// The halo behind the `N` (#3645); left out until one is set, so layouts saved before
         /// keep their bytes.
@@ -126,7 +126,7 @@ pub enum ElementKind {
         #[serde(default, skip_serializing_if = "is_sans")]
         font: FontFamily,
         /// An installed family for them, as a text's `font_name`.
-        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "de_element_font", skip_serializing_if = "Option::is_none")]
         font_name: Option<String>,
         /// The halo behind the numbers and unit (#3633); left out until one is set, so layouts
         /// saved before keep their bytes.
@@ -229,7 +229,7 @@ pub enum ElementKind {
         #[serde(default, skip_serializing_if = "is_sans")]
         font: FontFamily,
         /// An installed family for them, as a text's `font_name`.
-        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "de_element_font", skip_serializing_if = "Option::is_none")]
         font_name: Option<String>,
         /// The weight and colour of each level of its texts (#3676); left out until one is set, so
         /// layouts saved before keep their bytes.
@@ -301,7 +301,7 @@ pub enum ElementKind {
         /// An installed font family, by the name the font gives it ("Garamond", #762): drawn in
         /// it where it is installed, else in `font`. Left out when none; kept as a label's font is
         /// (trimmed, bounded, none when not a name).
-        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "de_element_font", skip_serializing_if = "Option::is_none")]
         font_name: Option<String>,
         /// Turned about the centre of its box, in degrees clockwise as a frame's `bearing` is
         /// (90 reads top to bottom, -90 bottom to top), -180 to 180 ([`rotation()`]); the element's
@@ -895,6 +895,12 @@ impl ElementKind {
         !matches!(self, ElementKind::MapFrame { .. })
     }
 
+    /// Whether an element of this kind turns about its centre: all but a map frame, which has its
+    /// map's bearing, and a line, which has its angle.
+    pub fn takes_rotation(&self) -> bool {
+        !matches!(self, ElementKind::MapFrame { .. } | ElementKind::Line { .. })
+    }
+
     /// Whether an element of this kind takes an ink (#2257): a legend, colorbar, table, chart or
     /// profile, whose text and lines are otherwise dark grey. The other kinds' colours are their own
     /// options.
@@ -1053,8 +1059,15 @@ impl ElementKind {
             | ElementKind::ScaleBar { halo, .. }
             | ElementKind::NorthArrow { halo, .. }
             | ElementKind::Legend { halo, .. } => Some(halo),
+            ElementKind::MapFrame { grid: Some(g), .. } => Some(&mut g.halo),
             _ => None,
         }
+    }
+
+    /// Whether this is a frame whose grid's halo isn't [`GRID_HALO`]: an older reader would
+    /// draw its usual white border and save it again without.
+    pub fn grid_uses_halo(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.has_own_halo())
     }
 
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it

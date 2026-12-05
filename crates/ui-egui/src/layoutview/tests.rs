@@ -1,6 +1,6 @@
 use super::{
-    FRAMES_REDRAW_S, PageWait, RULER, first_ink, handle_at, landing, page_rect, redraw_due, resized, rotate_handle, snap_to, to_screen,
-    turned,
+    FRAMES_REDRAW_S, PageWait, RULER, first_ink, handle_at, landing, page_rect, redraw_due, redraw_pause, resized, rotate_handle, snap_to,
+    to_screen, turned,
 };
 use crate::RustGisApp;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
@@ -219,11 +219,11 @@ fn ink_reads_no_map_or_picture() {
     assert_eq!(inked(PAGE, None, over_map, nothing), PAGE, "a box over a map counts");
 }
 
-/// In the browser, a page drawn while its frames' tiles were on their way is drawn again as
+/// A page drawn while its frames' tiles were on their way is drawn again as
 /// they land, at most every `FRAMES_REDRAW_S`, without asking about legends.
 #[test]
 fn a_page_missing_tiles_is_drawn_again_as_they_land() {
-    let w = PageWait { landed: (7, 3), frames: true, drawn: 10.0 };
+    let w = PageWait { landed: (7, 3), frames: true, drawn: Some(10.0), pause: FRAMES_REDRAW_S };
     let legends = || panic!("the frames' wait doesn't ask about legends");
     assert!(redraw_due(w, (8, 3), 10.0 + FRAMES_REDRAW_S, legends), "a tile landed, long enough since the last drawing");
     assert!(!redraw_due(w, (8, 3), 10.0 + FRAMES_REDRAW_S / 2.0, legends), "a tile landed, but too soon after the last drawing");
@@ -234,7 +234,7 @@ fn a_page_missing_tiles_is_drawn_again_as_they_land() {
 /// a frame drawn short of it is drawn again too (#1534).
 #[test]
 fn a_page_missing_a_streamed_read_is_drawn_again_as_it_lands() {
-    let w = PageWait { landed: (7, 3), frames: true, drawn: 10.0 };
+    let w = PageWait { landed: (7, 3), frames: true, drawn: Some(10.0), pause: FRAMES_REDRAW_S };
     assert!(redraw_due(w, (7, 4), 10.0 + FRAMES_REDRAW_S, || false), "a read landed");
     assert!(!redraw_due(w, (7, 4), 10.0 + FRAMES_REDRAW_S / 2.0, || false), "a read landed, but too soon");
 }
@@ -243,10 +243,139 @@ fn a_page_missing_a_streamed_read_is_drawn_again_as_it_lands() {
 /// every fetch: the map's own tiles land too (#1177).
 #[test]
 fn a_page_missing_legend_pictures_is_drawn_again_once_they_land() {
-    let w = PageWait { landed: (7, 3), frames: false, drawn: 10.0 };
+    let w = PageWait { landed: (7, 3), frames: false, drawn: Some(10.0), pause: FRAMES_REDRAW_S };
     assert!(redraw_due(w, (8, 3), 10.0, || false), "the pictures landed");
     assert!(!redraw_due(w, (8, 3), 60.0, || true), "a fetch landed, but a picture is still on its way");
     assert!(!redraw_due(w, (7, 3), 60.0, || false), "nothing landed");
+}
+
+/// A web tile layer's fetch, as the test's fetcher gets it: the address and where its answer goes.
+type Asked = (String, rustgis_engine::render::rustgis_tiles::cache::Done);
+
+/// The layout view on a new layout whose frame draws the web tile layer "Walls" from `host`, with
+/// the fetches it makes held until the test answers them.
+fn showing_tiles(host: &str) -> (egui_kittest::Harness<'static, RustGisApp>, std::sync::mpsc::Receiver<Asked>) {
+    use rustgis_engine::map::{TileKind, TileLayer};
+    let (tx, rx) = std::sync::mpsc::channel();
+    rustgis_engine::render::rustgis_tiles::cache::set_fetcher(move |url, done| {
+        let _ = tx.send((url, done));
+    });
+    let mut app = RustGisApp::with_sample();
+    app.session.map_mut().tiles.push(TileLayer::new("Walls", TileKind::Raster, format!("https://{host}/{{z}}/{{x}}/{{y}}.png")));
+    app.run("layout.new", json!({"name": "Tiles"})).unwrap();
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 760.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            super::show(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    (h, rx)
+}
+
+/// Answers each fetch with `answer` until the page is drawn with nothing left on its way.
+fn answer_until_settled(
+    h: &mut egui_kittest::Harness<'static, RustGisApp>,
+    rx: &std::sync::mpsc::Receiver<Asked>,
+    answer: impl Fn() -> Result<Vec<u8>, String>,
+) {
+    for _ in 0..200 {
+        for (_, done) in rx.try_iter() {
+            done(answer());
+        }
+        h.run_steps(3);
+        if h.state().layout.page_wait.is_none() {
+            return;
+        }
+    }
+    panic!("the page never settled");
+}
+
+/// The busy marks shown, by their role and name.
+pub(super) fn busy_marks(h: &egui_kittest::Harness<'static, RustGisApp>) -> usize {
+    use egui_kittest::kittest::Queryable;
+    h.query_all_by_role_and_label(egui::accesskit::Role::ProgressIndicator, "Page still loading").count()
+}
+
+fn a_tile() -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(256, 256, image::Rgba([220, 20, 20, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}
+
+/// The desktop's page doesn't hold the window for tiles still on their way: it is drawn with what
+/// has come, and again as the others land (#3253).
+#[test]
+fn the_desktop_page_is_drawn_before_its_tiles_and_again_as_they_land() {
+    let _turn = crate::fetching::turn();
+    let (mut h, rx) = showing_tiles("layout-tiles.test");
+    let wait = h.state().layout.page_wait.expect("drawn without waiting for the tiles");
+    assert!(wait.frames, "a frame was drawn short");
+    assert!(h.state().layout.texture.is_some(), "what there is of the page is shown");
+    assert_eq!(busy_marks(&h), 1, "the page says something is still on its way");
+    h.run_steps(3);
+    let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(delay >= std::time::Duration::from_millis(200), "the busy mark waits for the page's timer, not each frame: {delay:?}");
+    let png = a_tile();
+    answer_until_settled(&mut h, &rx, || Ok(png.clone()));
+    assert_eq!(busy_marks(&h), 0, "a whole page says nothing");
+}
+
+/// A page whose tiles fail settles, and says so once however often it was drawn (#3253).
+#[test]
+fn a_page_whose_tiles_fail_settles_and_says_so_once() {
+    let _turn = crate::fetching::turn();
+    let (mut h, rx) = showing_tiles("layout-tiles-fail.test");
+    assert!(h.state().layout.page_wait.is_some_and(|w| w.frames));
+    answer_until_settled(&mut h, &rx, || Err("refused".to_string()));
+    h.state_mut().layout.redraw();
+    h.run_steps(3);
+    let said: Vec<_> = h.state().session.notices.iter().filter(|n| n.text.contains("Walls")).map(|n| n.text.clone()).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+}
+
+/// A page that takes long to draw waits longer before what lands draws it again, so the window
+/// stays free most of the time while tiles stream in (#3253).
+#[test]
+fn a_slow_page_waits_longer_before_it_is_drawn_again() {
+    let ms = std::time::Duration::from_millis;
+    assert_eq!(redraw_pause(ms(10)), FRAMES_REDRAW_S, "a quick page keeps the shortest pause");
+    assert_eq!(redraw_pause(ms(1000)), 4.0);
+    let w = PageWait { landed: (7, 3), frames: true, drawn: Some(10.0), pause: 4.0 };
+    assert!(!redraw_due(w, (8, 3), 13.0, || false), "a tile landed, but too soon after a slow drawing");
+    assert!(redraw_due(w, (8, 3), 14.0, || false), "its pause is over");
+    let just = PageWait { drawn: None, ..w };
+    assert!(!redraw_due(just, (8, 3), 60.0, || false), "the pause hasn't started before a frame after the drawing");
+}
+
+/// What lands while the pointer drags on the page doesn't redraw it under the drag; it is drawn
+/// once the drag is over (#3253).
+#[test]
+fn tiles_landing_during_a_drag_redraw_the_page_after_it() {
+    let _turn = crate::fetching::turn();
+    let (mut h, rx) = showing_tiles("layout-tiles-drag.test");
+    let at = Pos2::new(400.0, 400.0);
+    h.drag_at(at);
+    h.step();
+    h.hover_at(at + vec2(40.0, 0.0));
+    h.step();
+    assert!(h.state().layout.drag.is_some(), "a drag is under way");
+    let drawn = h.state().layout.page_wait.expect("tiles are still on their way").drawn;
+    let png = a_tile();
+    for (_, done) in rx.try_iter() {
+        done(Ok(png.clone()));
+    }
+    h.run_steps(8);
+    assert_eq!(h.state().layout.page_wait.map(|w| w.drawn), Some(drawn), "not redrawn under the drag");
+    h.drop_at(at + vec2(40.0, 0.0));
+    h.step();
+    answer_until_settled(&mut h, &rx, || Ok(png.clone()));
 }
 
 #[test]
@@ -4553,8 +4682,9 @@ fn the_layout_view_says_a_picture_drawn_as_a_grey_box_once() {
     let said = |app: &mut RustGisApp| -> Vec<String> {
         let mark = app.session.notice_mark();
         let layout = app.session.project.layouts[li].clone();
-        super::say_pictures_not_drawn(app, &layout);
-        super::say_pictures_not_drawn(app, &layout);
+        use rustgis_engine::render::layout::{pictures_not_drawn, pictures_notices};
+        super::say_pictures(app, pictures_notices(&pictures_not_drawn(&layout)));
+        super::say_pictures(app, pictures_notices(&pictures_not_drawn(&layout)));
         let notices = app.session.notices_since(mark);
         notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("layout picture(s)")).collect()
     };
@@ -5210,4 +5340,42 @@ fn a_legends_missing_font_does_not_widen_the_format_pane() {
     ] {
         assert!(rect.right() <= column + 0.5, "{rect:?} past {column}");
     }
+}
+
+/// A grid's halo is on to start with in the Format pane, and set through layout.update.
+#[test]
+fn a_grids_halo_is_set_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, GRID_HALO, TextHalo};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Grid", "template": "map"})).unwrap();
+    app.run("layout.addElement", json!({"kind": "grid"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::MapFrame { .. })).unwrap().id;
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1600.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let halo = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(frame).unwrap().kind {
+        ElementKind::MapFrame { grid: Some(g), .. } => g.halo,
+        _ => panic!("a frame with a grid"),
+    };
+    assert_eq!(halo(&h), GRID_HALO);
+    assert!(h.query_by_label("Halo width").is_some());
+    h.get_by_label("Halo").click();
+    h.run_steps(3);
+    assert_eq!(halo(&h), TextHalo { on: false, ..GRID_HALO });
+    assert!(h.query_by_label("Halo width").is_none());
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(halo(&h), GRID_HALO);
 }

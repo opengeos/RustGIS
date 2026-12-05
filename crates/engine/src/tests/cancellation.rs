@@ -262,6 +262,7 @@ pub(super) fn long_commands(boundaries: bool) {
         let at = r.crs.transformer().unwrap().to_lonlat(r.transform.to_world(0.5, 0.5)).unwrap();
         read(&point, "identify", &json!({"lon": at.x, "lat": at.y, "mode": "visible"}));
         read(&point, "raster.spectral", &json!({"layer":id,"points":[[at.x,at.y],[at.x,at.y]]}));
+        read(&point, "raster.spectral", &json!({"layer":id,"zone":"Squares"}));
     }
     // A PDF's page is read on the same queue: the file, then its drawing, Cancel looked at between
     // (#2336).
@@ -365,6 +366,7 @@ pub(super) fn long_commands(boundaries: bool) {
         ("edit.deleteField", json!({"table": "calc", "field": "day"})),
         ("edit.convertField", json!({"table": "calc", "field": "day", "type": "date", "format": "%m/%d/%Y"})),
         ("edit.calculateField", json!({"table": "calc", "field": "n", "expression": "n * 2"})),
+        ("edit.delete", json!({"table": "calc", "rows": [0]})),
     ];
     assert_eq!(listed(&edits), crate::cmd::edit::TABLE_EDITS.iter().map(|(id, ..)| *id).collect(), "add a new table worker here");
     for (command, p) in edits {

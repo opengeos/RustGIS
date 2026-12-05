@@ -1009,8 +1009,37 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     // once the panes are drawn ([`late_keys`]).
     let mut run: Vec<(String, Value, Pane)> = Vec::new();
     let mut late: Vec<Late> = Vec::new();
+    // A sketch on the map in view, not a layout, Model Designer or first-person movement, with no
+    // text taking the keys.
+    let sketching = sketch_takes_keys(app, typing || text_field);
+    // Backspace, held or pressed, belongs to the pane it went down in: in the layer list it
+    // removes the layers picked there (below).
+    let backspace_pane = crate::inuse::press(app, Key::Backspace, None)
+        .map(|press| press.pane)
+        .or_else(|| crate::inuse::held_in(app, Key::Backspace))
+        .unwrap_or(pane);
     let keymap = &app.ui.keymap;
     ctx.input_mut(|i| {
+        // While a line or polygon is being drawn, Backspace and Undo take its last vertex off, in
+        // the order they came: Undo undoes the project once no vertex is left ([`run_keys`]).
+        if sketching {
+            let order = keymap.match_order();
+            let undo = |modifiers: Modifiers, key: Key| {
+                order.iter().find(|b| b.chord.key == key && modifiers.matches_logically(b.chord.modifiers())).is_some_and(|b| plain_undo(b))
+            };
+            let back = backspace_pane != Pane::Layers;
+            i.events.retain(|e| {
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
+                if back && *key == Key::Backspace && modifiers.is_none() {
+                    run.push((SKETCH_BACK.into(), Value::Null, pane));
+                } else if undo(*modifiers, *key) {
+                    run.push((SKETCH_UNDO.into(), Value::Null, pane));
+                } else {
+                    return true;
+                }
+                false
+            });
+        }
         for b in keymap.match_order() {
             // While a text field has focus, it keeps the keys it acts on: those without Ctrl (⌘),
             // which type text, and undo and redo, whatever they're bound to (#685), as Model Designer
@@ -1120,9 +1149,54 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     run_keys(app, ctx, &run);
 }
 
+/// Whether Undo takes off the last vertex of what is being drawn: a sketch on the map in view,
+/// not a layout, Model Designer or first-person movement, with no text taking the keys.
+fn sketch_takes_keys(app: &RustGisApp, in_text: bool) -> bool {
+    app.map.sketching() && app.session.active_layout.is_none() && !app.mb.shown() && !app.session.map().view.first_person && !in_text
+}
+
+/// Whether `b` is Undo's one step.
+fn plain_undo(b: &crate::keymap::Binding) -> bool {
+    b.command == "edit.undo" && (b.params.is_null() || b.params.as_object().is_some_and(serde_json::Map::is_empty))
+}
+
+/// The shortcuts of a window that holds only a part of the app, the Script editor's: those with
+/// Ctrl (⌘), as [`shortcuts`] takes them. A key without it, and the clipboard's, are the
+/// window's own, never the map's or the layers'.
+pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
+    if behind_a_dialog(app, ctx) {
+        return;
+    }
+    let (typing, text_field) = (typing(app, ctx), ctx.text_edit_focused());
+    // The window is a pane of its own, as the Script pane is: not the one last used in the main
+    // window, whose rows or layers a key here would take.
+    let pane = Pane::Other;
+    let element = app.session.active_layout.is_some() && app.layout.selected.is_some();
+    let sketching = sketch_takes_keys(app, typing || text_field);
+    let mut run: Vec<(String, Value, Pane)> = Vec::new();
+    let keymap = &app.ui.keymap;
+    ctx.input_mut(|i| {
+        for b in keymap.match_order() {
+            if !b.chord.command
+                || crate::keymap::is_clipboard(b.chord)
+                || text_takes(Some(b.chord), typing, text_field)
+                || (b.command == "select.all" && select_all_left_alone(app, pane, typing || text_field))
+                || (b.command == "layout.duplicateElement" && (!element || typing))
+            {
+                continue;
+            }
+            if i.consume_shortcut(&KeyboardShortcut::new(b.chord.modifiers(), b.chord.key)) {
+                let id = if sketching && plain_undo(b) { SKETCH_UNDO } else { b.command.as_str() };
+                run.push((id.to_string(), b.params.clone(), pane));
+            }
+        }
+    });
+    run_keys(app, ctx, &run);
+}
+
 /// Whether the keys are a dialog's (Save changes?, Recover unsaved work?, Command Search…):
 /// Escape answers it rather than switching tools, and Ctrl+N can't start what it asks about.
-fn behind_a_dialog(app: &RustGisApp, ctx: &egui::Context) -> bool {
+pub(crate) fn behind_a_dialog(app: &RustGisApp, ctx: &egui::Context) -> bool {
     app.ui.command_search.is_some()
         || crate::saveprompt::waiting(app)
         || ctx.memory(|m| m.top_modal_layer()).is_some()
@@ -1162,7 +1236,9 @@ fn typing(app: &RustGisApp, ctx: &egui::Context) -> bool {
         || crate::crspicker::list_is_open(ctx)
         || crate::searchbox::had_focus(&app.ui.search, pass)
         || crate::table::had_focus(&app.table, pass)
-        || app.workflow.script_find.had_focus(pass)
+        // Not the pass count of the script's own window, once it holds the find bar.
+        || ((!app.workflow.script_window.out || ctx.embed_viewports() || ctx.viewport_id() != egui::ViewportId::ROOT)
+            && app.workflow.script_find.had_focus(pass))
 }
 
 /// Whether a text field keeps a key for itself (`chord`: the shortcut, or `None` for a key that
@@ -1177,9 +1253,15 @@ fn text_takes(chord: Option<crate::keymap::Chord>, typing: bool, text_field: boo
 
 /// Whether Select All's key is left alone, with `pane` in use: while text is typed or a text field
 /// has the focus (`in_text`: the key selects its text), and where there are no features to select
-/// (a layout, Model Designer, a standalone table's view).
+/// (a layout, Model Designer, an attribute table showing neither a layer nor a standalone table).
+/// A standalone table's rows are selected with it while its table is the pane in use, a layout
+/// open or not.
 fn select_all_left_alone(app: &RustGisApp, pane: Pane, in_text: bool) -> bool {
-    in_text || app.session.active_layout.is_some() || app.mb.shown() || (pane == Pane::Table && app.session.table_layer.is_none())
+    let standalone_in_use = pane == Pane::Table && app.session.table_layer.is_none() && app.session.table_standalone.is_some();
+    in_text
+        || (app.session.active_layout.is_some() && !standalone_in_use)
+        || app.mb.shown()
+        || (pane == Pane::Table && app.session.table_layer.is_none() && app.session.table_standalone.is_none())
 }
 
 /// Whether command `id` acts on what a click picks (the layer, the tab, the features). A frame
@@ -1214,11 +1296,25 @@ pub fn late_keys(app: &mut RustGisApp, ctx: &egui::Context) {
     run_keys(app, ctx, &run);
 }
 
+/// What [`run_keys`] runs for Backspace while a line or polygon is being drawn: it takes the last
+/// vertex off. Not a command id.
+const SKETCH_BACK: &str = "sketch vertex back";
+
+/// What [`run_keys`] runs for Undo while a line or polygon is being drawn: it takes the last
+/// vertex off, or undoes the project's last change once none is left. Not a command id.
+const SKETCH_UNDO: &str = "sketch vertex undo";
+
 /// Runs the commands of the keys pressed, each with the pane that was in use as its key went
 /// down: what a key does depends on the tool, the view and the pane.
 fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pane)]) {
     for (id, p, pane) in run {
         let (id, p, pane) = (id.as_str(), p.clone(), *pane);
+        // Undo taken while drawing: the last vertex, else the project's last change, as ever.
+        let id = match id {
+            SKETCH_UNDO if app.map.remove_last_sketch_vertex() => continue,
+            SKETCH_UNDO => "edit.undo",
+            id => id,
+        };
         if id == "tool.set" {
             app.map.cancel_sketch();
             app.layout.cancel_tool();
@@ -1263,9 +1359,17 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             crate::circleedit::cancel(app);
             continue;
         }
+        // While a line or polygon is being drawn on the map, Backspace takes its last vertex off.
+        if id == SKETCH_BACK {
+            app.map.remove_last_sketch_vertex();
+            continue;
+        }
+        // A Delete bound with its own target (a standalone table's "table" and "rows") deletes
+        // that wherever it is pressed: the contextual deletes below are the plain key's.
+        let targeted_delete = id == "edit.delete" && ["table", "rows"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
         // In the layer list, Delete removes the layers picked there, never the features selected
         // on the map, a layout's element or a vertex (#2945).
-        if id == "edit.delete" && pane == Pane::Layers {
+        if id == "edit.delete" && !targeted_delete && pane == Pane::Layers {
             remove_picked_layers(app);
             continue;
         }
@@ -1284,6 +1388,30 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             let _ = app.run("select.all", json!({"layer": layer}));
             continue;
         }
+        // In a standalone table's view, Select All selects its rows and Delete deletes them, never
+        // the features selected on the map. Its selection is the view's own.
+        if pane == Pane::Table && id == "select.all" && p.get("layer").is_none() && crate::table::select_all_shown_table(app) {
+            continue;
+        }
+        if pane == Pane::Table
+            && id == "edit.delete"
+            && !targeted_delete
+            && let Some((table, rows)) = crate::table::shown_table_selection(app)
+        {
+            let params = json!({"table": table});
+            let why = if rows.is_empty() {
+                Some("nothing is selected")
+            } else {
+                crate::table::rows_moving(app, table).or_else(|| app.session.why_blocked("edit.delete", &params))
+            };
+            match why {
+                Some(why) => cannot_run(app, tl_raw!("Delete"), tl_raw!(why)),
+                None => {
+                    crate::table::delete_picked_rows(app, table);
+                }
+            }
+            continue;
+        }
         // On the tabs, and in a layout, Rename (F2) is for the map or layout in view, as a
         // double-click on its tab is; elsewhere it renames the active layer (below).
         if id == "layer.rename"
@@ -1296,6 +1424,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         }
         // With Edit Vertices, Delete removes the chosen vertex rather than the feature.
         if id == "edit.delete"
+            && !targeted_delete
             && app.session.active_layout.is_none()
             && app.session.tool == rustgis_engine::Tool::EditVertices
             && crate::vertexedit::delete_chosen(app)
@@ -1304,6 +1433,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         }
         // In a layout, Delete removes the selected element (and never the map's hidden features).
         if id == "edit.delete"
+            && !targeted_delete
             && let Some(li) = app.session.active_layout
         {
             // A locked element (or a frame with a locked surround) stays, and says why (#536).
@@ -1335,8 +1465,10 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         }
         // A command that can't run now says why, as its greyed ribbon button does (#456).
         // Running out of undo or redo needs no word.
+        // A targeted Delete is judged with the rows it names, not by the map's selection.
+        let why = if targeted_delete { crate::table::targeted_delete_refusal(app, &p) } else { why_disabled(app, id) };
         if !matches!(id, "edit.undo" | "edit.redo")
-            && let Some(why) = why_disabled(app, id)
+            && let Some(why) = why
         {
             let label = app.session.registry.get(id).map_or(id, |s| s.label);
             cannot_run(app, tl_raw!(label), tl_raw!(why));
@@ -1445,6 +1577,7 @@ pub(crate) fn command_available(id: &str, web: bool) -> bool {
 
 /// The `ui.*` commands Command Search lists: (id, label, ribbon location).
 pub(crate) const UI_COMMANDS: &[(&str, &str, &str)] = &[
+    ("ui.spectral.clearZone", "Clear Spectral Zone Result", "Imagery › Image Analysis"),
     ("ui.shortcuts.import", "Import Keyboard Shortcuts…", "Settings › Customize › Keyboard Shortcuts"),
     ("ui.shortcuts.export", "Export Keyboard Shortcuts…", "Settings › Customize › Keyboard Shortcuts"),
     ("ui.customizeShortcuts", "Keyboard Shortcuts", "Settings › Customize"),
@@ -1473,6 +1606,7 @@ pub(crate) const UI_COMMANDS: &[(&str, &str, &str)] = &[
     ("ui.pane.assistant", "AI Assistant", "Analyze › AI"),
     ("ui.pane.sql", "SQL Pane", "Analyze › Workflows"),
     ("ui.pane.script", "Script", "Analyze › Geoprocessing"),
+    ("ui.script.window", "Script in Its Own Window", "Analyze › Geoprocessing"),
     ("ui.pane.directions", "Directions", "Home › Navigate"),
     ("ui.pane.bookmarks", "Bookmarks Pane", "Home › Navigate › Bookmarks"),
     ("ui.theme", "Toggle Dark Mode", "Settings › Theme"),
@@ -2063,7 +2197,15 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
                 let keys = if id.contains(':') && !id.starts_with("plugin:") {
                     String::new()
                 } else {
-                    crate::keymap::shortcut_text(ui.ctx(), app, id, &Value::Null)
+                    // A command Command Search runs through a `ui.*` command (Save Project, Export
+                    // Features) shows that command's key.
+                    let own = crate::keymap::shortcut_text(ui.ctx(), app, id, &Value::Null);
+                    match search_action(id) {
+                        Some(SearchAction::Command(ui_id)) if own.is_empty() => {
+                            crate::keymap::shortcut_text(ui.ctx(), app, ui_id, &Value::Null)
+                        }
+                        _ => own,
+                    }
                 };
                 let right = match (show_loc, keys.is_empty()) {
                     (true, false) => format!("{loc}   {keys}"),
@@ -2367,6 +2509,21 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    /// Ctrl+A is a standalone table's while its table is the pane in use, a layout open or not;
+    /// elsewhere a layout still leaves the key alone, and so does typing.
+    #[test]
+    fn select_all_reaches_a_standalone_table_while_a_layout_is_open() {
+        use crate::inuse::Pane;
+        let mut app = crate::RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let added = app.run("layer.addDataText", serde_json::json!({"fileName": "sites.csv", "text": "Name\nEcho\n"})).unwrap();
+        app.session.table_standalone = added["id"].as_u64().and_then(|t| u32::try_from(t).ok());
+        app.run("layout.new", serde_json::json!({"name": "Sheet"})).unwrap();
+        assert!(app.session.active_layout.is_some());
+        assert!(!super::select_all_left_alone(&app, Pane::Table, false), "the table's rows");
+        assert!(super::select_all_left_alone(&app, Pane::Table, true), "text being typed keeps the key");
+        assert!(super::select_all_left_alone(&app, Pane::View, false), "the layout's, elsewhere");
+    }
+
     use super::*;
 
     /// A command and the Workflows section it opens are one extension's or no extension's, so
@@ -2938,6 +3095,97 @@ mod tests {
             h.run();
             assert_ne!(h.state().ui.dark, before);
         }
+    }
+
+    /// While a line is being drawn (here a measurement), Backspace and Undo take its last vertex off, not the
+    /// project's last change; with no vertex left, Undo undoes as ever (#3738).
+    #[test]
+    fn backspace_and_undo_take_off_the_last_sketch_vertex() {
+        let (mut h, before) = sketch_harness(3);
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(h.state().map.sketch_len(), 2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(h.state().map.sketch_len(), 1);
+        assert_eq!(h.state().session.map().layers[0].name, "Renamed", "Undo took a vertex, not the rename");
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(h.state().map.sketch_len(), 0);
+        // Nothing drawn: Backspace does nothing, and Undo undoes the rename.
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(h.state().session.map().layers[0].name, "Renamed");
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(h.state().session.map().layers[0].name, before);
+    }
+
+    /// A sampled app measuring a line of `points` vertices after renaming its first layer, with a
+    /// harness running the shortcuts; and the layer's name before the rename.
+    fn sketch_harness(points: u32) -> (egui_kittest::Harness<'static, RustGisApp>, String) {
+        let mut app = RustGisApp::with_sample();
+        let (id, before) = app.session.map().layers.first().map(|l| (l.id, l.name.clone())).unwrap();
+        app.run("layer.rename", json!({"layer": id, "name": "Renamed"})).unwrap();
+        app.run("tool.set", json!({"tool": "measure"})).unwrap();
+        for x in 0..points {
+            app.map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(f64::from(x), 0.0));
+        }
+        let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, app: &mut RustGisApp| shortcuts(app, ui.ctx()), app);
+        h.run();
+        (h, before)
+    }
+
+    /// A key press with its modifiers, as an event, so several arrive in one frame in order.
+    fn key_event(modifiers: Modifiers, key: Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// Backspace and Undo in one frame act in the order they came: Undo then Backspace takes the
+    /// one vertex off and leaves the project; Backspace then Undo takes it off and undoes.
+    #[test]
+    fn sketch_keys_in_one_frame_keep_their_order() {
+        let (mut h, _) = sketch_harness(1);
+        h.event(key_event(Modifiers::COMMAND, Key::Z));
+        h.event(key_event(Modifiers::NONE, Key::Backspace));
+        h.run();
+        assert_eq!(h.state().map.sketch_len(), 0);
+        assert_eq!(h.state().session.map().layers[0].name, "Renamed");
+        let (mut h, before) = sketch_harness(1);
+        h.event(key_event(Modifiers::NONE, Key::Backspace));
+        h.event(key_event(Modifiers::COMMAND, Key::Z));
+        h.run();
+        assert_eq!(h.state().map.sketch_len(), 0);
+        assert_eq!(h.state().session.map().layers[0].name, before);
+    }
+
+    /// A finished measurement has no vertex to take off: Backspace leaves it, and Undo undoes the
+    /// project.
+    #[test]
+    fn a_finished_measurement_keeps_its_vertices() {
+        let (mut h, before) = sketch_harness(3);
+        h.state_mut().map.finish_sketch_for_tests();
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(h.state().map.sketch_len(), 3);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(h.state().map.sketch_len(), 3);
+        assert_eq!(h.state().session.map().layers[0].name, before);
+    }
+
+    /// Ctrl+E (⌘E) opens Export Features, and Command Search shows the key on the command (#3738).
+    #[test]
+    fn mod_e_opens_export_features() {
+        let app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        assert_eq!(crate::keymap::shortcut_text(&ctx, &app, "ui.exportLayer", &Value::Null), "Ctrl+E");
+        let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, app: &mut RustGisApp| shortcuts(app, ui.ctx()), app);
+        h.run();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+        h.run();
+        assert_eq!(h.state().dialogs.open, Some("exportLayer"));
     }
 
     #[test]
