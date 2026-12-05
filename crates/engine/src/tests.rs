@@ -8749,7 +8749,7 @@ fn shaded_relief_keeps_its_coloured_light() {
     // A file's colour the command would refuse is made usable as it opens, as a loss: black is
     // white (as it was drawn), a see-through colour opaque. The clean fixture says nothing.
     let repaired =
-        |s: &Session| s.notices.iter().filter(|n| n.text.contains("light colours")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>();
+        |s: &Session| s.notices.iter().filter(|n| n.text.contains("light colour")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>();
     let mut quiet = Session::new(Project::default());
     crate::cmd::project::reset_to(&mut quiet, fixture.clone());
     assert!(repaired(&quiet).is_empty(), "{:?}", repaired(&quiet));
@@ -8759,6 +8759,21 @@ fn shaded_relief_keeps_its_coloured_light() {
     let mut t = Session::new(Project::default());
     crate::cmd::project::reset_to(&mut t, Project::from_json(&text).unwrap());
     assert_eq!(colours(&t), (None, Some("#95A7BB".into())));
+    // One colour alone is said in the singular, with its code.
+    let one = include_str!("../../../schema/fixtures/shaded_relief_light_color.rgis").replacen(
+        "\"sun_color\":[255,251,243,255]",
+        "\"sun_color\":[0,0,0,255]",
+        1,
+    );
+    let mut single = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut single, Project::from_json(&one).unwrap());
+    let said_one = repaired(&single);
+    assert!(
+        said_one.len() == 1
+            && said_one[0].0.starts_with("1 Shaded Relief light colour from a file")
+            && said_one[0].0.contains("was changed"),
+        "{said_one:?}"
+    );
     // Opened as a custom template, the same, once: `reset_to` runs the repairs on every route.
     let mut templated = Session::new(Project::default());
     templated.run("project.fromTemplate", &json!({"text": text})).unwrap();
@@ -8787,6 +8802,10 @@ fn shaded_relief_keeps_its_coloured_light() {
     );
     let mark = s.notices.len();
     s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only a Shaded Relief's light")));
+    // null clears a colour: nothing is ignored, nothing said.
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch", "sunColor": null})).unwrap();
     assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only a Shaded Relief's light")));
 }
 

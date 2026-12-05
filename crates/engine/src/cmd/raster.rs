@@ -1303,7 +1303,8 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     let kind = symbology_kind(p);
     // The light colours (#3772) light only a Shaded Relief: given to another renderer, they are
     // passed over, and that is said.
-    let unused: Vec<&str> = ["sunColor", "shadowColor"].into_iter().filter(|k| p.get(*k).is_some()).collect();
+    // `null` clears a colour, which asks nothing of another renderer: not said.
+    let unused: Vec<&str> = ["sunColor", "shadowColor"].into_iter().filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).collect();
     if !unused.is_empty() && !symbology_is_relief(p) {
         use crate::notice_text::NoticeText;
         let key = match unused.as_slice() {
