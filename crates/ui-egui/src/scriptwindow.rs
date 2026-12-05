@@ -88,7 +88,7 @@ pub(crate) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
 
 fn window(app: &mut RustGisApp, ctx: &egui::Context) {
     crate::analysispane::start_over_in_another_project(app);
-    // A dialog or a question up in the main window: the editor waits for its answer.
+    // A modal dialog or a question up in the main window: the editor waits for its answer.
     let waits = crate::chrome::behind_a_dialog(app, ctx);
     let forward = app.workflow.script_window.forward || app.workflow.script_focus_requested;
     // As large as the editor likes. A system window is asked for it once: a size that followed
