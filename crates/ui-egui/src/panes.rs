@@ -8397,8 +8397,18 @@ fn relief_presets(app: &mut RustGisApp, ui: &mut Ui, layer: u32) {
             .selected_text(tl!("Apply…"))
             .width(150.0)
             .show_ui(ui, |ui| {
-                for (id, label, _) in BUILT_IN {
-                    if ui.selectable_label(false, tl!(*label)).clicked() {
+                for (id, _, _) in BUILT_IN {
+                    // The labels as literals the catalogues can find.
+                    let label = match *id {
+                        "classic" => tl!("Classic"),
+                        "alpine" => tl!("Alpine"),
+                        "plain" => tl!("Plain"),
+                        "softPrint" => tl!("Soft for print"),
+                        "rollingHills" => tl!("Rolling hills (humid tropics)"),
+                        "coastalEscarpment" => tl!("Coastal plain and escarpment"),
+                        other => tl_raw!(other),
+                    };
+                    if ui.selectable_label(false, label).clicked() {
                         let _ = app.run("raster.reliefPreset", json!({"layer": layer, "preset": id}));
                     }
                 }

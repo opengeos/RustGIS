@@ -8791,6 +8791,108 @@ fn relief_presets_apply_save_and_remove() {
     assert!(crate::cmd::relief_presets::read_saved("[1]").is_none());
 }
 
+/// A relief preset keeps the layer's own ramp, by value (a custom one the catalogue no longer
+/// holds too), and gives a grey relief for a qualitative one; a light left out or null is its
+/// default, an object's keys too; a setting this version doesn't know, nested or not, is said;
+/// an existing relief keeps a stretch of none on more than bytes; and every light is saved (#3150).
+#[test]
+fn relief_presets_keep_the_layer_and_say_what_they_leave_out() {
+    use rustgis_map::RasterRenderer;
+    let mut s = with_raster();
+    let renderer = |s: &Session| s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| r.style.renderer.clone()).unwrap();
+    let set_renderer = |s: &mut Session, r: RasterRenderer| {
+        if let Some(rl) = s.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()) {
+            rl.style.renderer = r;
+        }
+    };
+    // A Unique Values layer's qualitative ramp can't colour heights: a grey relief.
+    s.run("raster.symbology", &json!({"type": "unique"})).unwrap();
+    assert!(renderer(&s).ramp().is_some_and(|r| r.is_qualitative()), "{:?}", renderer(&s));
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert!(matches!(renderer(&s), RasterRenderer::ShadedRelief { ramp: None, .. }), "{:?}", renderer(&s));
+    // A custom ramp is kept as the layer holds it, not looked up again by name.
+    let custom = rustgis_map::color::CustomRamp::new(
+        "DEM",
+        rustgis_map::color::RampKind::Sequential,
+        vec![(None, rustgis_map::Rgba::rgb(1, 2, 3)), (None, rustgis_map::Rgba::rgb(200, 210, 220))],
+    )
+    .unwrap();
+    let ramp = rustgis_map::Ramp::Custom(Box::new(custom));
+    if let RasterRenderer::ShadedRelief { band, .. } = renderer(&s) {
+        set_renderer(&mut s, RasterRenderer::Stretch { band, ramp: ramp.clone(), invert: false });
+    }
+    s.run("raster.reliefPreset", &json!({"preset": "alpine"})).unwrap();
+    assert!(matches!(renderer(&s), RasterRenderer::ShadedRelief { ramp: Some(ref r), .. } if *r == ramp), "{:?}", renderer(&s));
+    // Nulls, at the top and in an object, are the defaults, whatever the layer had.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.7, "fill": 0.6, "flats": {"amount": 0.2, "size": 20}})).unwrap();
+    let mark = s.notices.len();
+    let settings = json!({"shadow": null, "fill": null, "balanced": null, "flats": {"amount": 0.4, "size": null}});
+    s.run("raster.reliefPreset", &json!({"preset": "Mine", "settings": settings})).unwrap();
+    match renderer(&s) {
+        RasterRenderer::ShadedRelief { shadow, fill, balanced, flats, .. } => {
+            assert_eq!((shadow, fill, balanced), (0.0, 0.0, false));
+            assert_eq!(flats.map(|f| f.size), Some(rustgis_map::raster::Flats::DEFAULT.size), "not the layer's 20");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(s.notices[mark..].is_empty(), "nothing unknown, nothing said: {:?}", &s.notices[mark..]);
+    // Unknown keys, nested too, are said; the saved preset keeps them.
+    s.relief_presets.insert("Newer".into(), json!({"glow": 1, "flats": {"amount": 0.4, "mode": "x"}, "rock": {"from": 20, "hue": 3}}));
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "newer"})).unwrap();
+    let said: Vec<_> = s.notices[mark..].iter().map(|n| n.text.clone()).collect();
+    assert!(said.len() == 1 && ["glow", "flats.mode", "rock.hue"].iter().all(|k| said[0].contains(k)), "{said:?}");
+    assert_eq!(s.relief_presets["Newer"]["flats"]["mode"], json!("x"), "the preset keeps them");
+    // An existing relief keeps a stretch of none on more than bytes.
+    {
+        use base64::Engine;
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let gt = GeoTransform { origin_x: 497_000.0, origin_y: 4_651_000.0, pixel_width: 500.0, pixel_height: -500.0 };
+        let heights = (0..48).map(|i| 100.0 + i as f32 * 7.5).collect();
+        let r = Raster::new("dem", 8, 6, vec![heights], gt, Crs::from_epsg(32617).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(geotiff::write(&r, 0).unwrap());
+        let mut t = world();
+        t.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": data})).unwrap();
+        t.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+        if let Some(rl) = t.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()) {
+            rl.style.stretch = rustgis_map::raster::Stretch::None;
+        }
+        t.run("raster.reliefPreset", &json!({"preset": "plain"})).unwrap();
+        let stretch = t.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| r.style.stretch);
+        assert_eq!(stretch, Some(rustgis_map::raster::Stretch::None));
+    }
+    // A preset is every light a relief has: what `preset_of` saves is what LIGHT_DEFAULTS applies.
+    let saved = crate::cmd::relief_presets::preset_of(&renderer(&s)).unwrap();
+    let mut keys: Vec<&str> = saved.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut light: Vec<&str> = crate::cmd::relief_presets::light_keys().collect();
+    light.sort_unstable();
+    assert_eq!(keys, light);
+}
+
+/// Saving a relief preset never replaces or drops an entry this version passed over: a name one
+/// holds is refused, and so is a save past the limit counting them; a removal drops nothing else.
+#[test]
+fn relief_presets_never_overwrite_what_this_version_passed_over() {
+    let mut s = with_raster();
+    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+    s.relief_presets_unread.insert("Newer One".into(), json!({"glow": 1}));
+    let e = s.run("raster.saveReliefPreset", &json!({"save": "newer one"})).unwrap_err();
+    assert!(e.contains("Newer One") && e.contains("pick another"), "{e}");
+    for i in 0..49 {
+        s.relief_presets.insert(format!("p{i}"), json!({}));
+    }
+    let e = s.run("raster.saveReliefPreset", &json!({"save": "Fiftieth"})).unwrap_err();
+    assert!(e.contains("at most 50"), "49 saved and one passed over: {e}");
+    s.run("raster.saveReliefPreset", &json!({"save": "p3"})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"remove": "p0"})).unwrap();
+    assert_eq!(s.relief_presets_unread.len(), 1, "a removal drops nothing passed over");
+    let text = crate::cmd::relief_presets::to_saved(&s);
+    assert!(text.contains("Newer One") && text.contains("glow"), "{text}");
+    // Names are the same, case aside, beyond ASCII too.
+    assert!(crate::cmd::relief_presets::same("Ação", "AÇÃO"));
+}
+
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0
 /// to 1 (never brought into it), saved only when set, and back when the project is opened again;
 /// null or 0 is none again, which saves nothing new.

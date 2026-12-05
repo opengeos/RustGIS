@@ -884,6 +884,10 @@ pub struct Session {
     /// The Shaded Relief presets saved by name (`raster.saveReliefPreset`, #3150), each a relief's
     /// light as `raster.symbology` takes it, kept with the app's preferences, not the project.
     pub relief_presets: serde_json::Map<String, serde_json::Value>,
+    /// Entries of the saved relief presets this version passes over (not usable by it, a second
+    /// name for one kept, or past [`cmd::relief_presets::MAX_SAVED`]), kept as they were and saved
+    /// back with the others: `raster.saveReliefPreset` never replaces or drops one.
+    pub relief_presets_unread: serde_json::Map<String, serde_json::Value>,
     pub registry: Registry,
     /// Bumped on every change so views can cache.
     pub revision: u64,
@@ -1529,6 +1533,7 @@ impl Session {
             layout_favourite: serde_json::Value::String("classic".into()),
             layout_arrangements: serde_json::Map::new(),
             relief_presets: serde_json::Map::new(),
+            relief_presets_unread: serde_json::Map::new(),
             registry: Registry { commands: cmd::all() },
             revision: 1,
             selection_intent: 0,

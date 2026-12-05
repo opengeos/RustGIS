@@ -66,7 +66,7 @@ pub fn commands() -> Vec<C> {
     vec![
         C::new("raster.reliefPreset", "Relief Preset", "Style › Rendering", apply).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(super::raster::need_raster)
-            .params(r##"{"layer"?, "preset": "a preset's name: one built in (\"classic\", today's defaults; \"alpine\", low sun, strong shadows, rock; \"plain\", high Z factor, balanced, flat-area detail; \"softPrint\", light shadows, high ambient; \"rollingHills\", for seas of convex hills in the humid tropics; \"coastalEscarpment\", for a coastal plain under a steep range) or one saved with raster.saveReliefPreset (the layer becomes a Shaded Relief lit by the preset's sun, Z factor, cast shadows, sky, fill light, ambient, balanced light, aerial perspective, terrain type, flat-area detail, generalisation and rock, each one the preset leaves out at its default; its band and colour ramp, stretch and resampling are kept)", "settings"?: "the preset's settings as an object, used in place of the named preset's (a recorded step holds them, so a replay doesn't depend on the presets saved where it runs)"}"##),
+            .params(r##"{"layer"?, "preset": "a preset's name: one built in (\"classic\", today's defaults; \"alpine\", low sun, strong shadows, rock; \"plain\", high Z factor, balanced, flat-area detail; \"softPrint\", light shadows, high ambient; \"rollingHills\", for seas of convex hills in the humid tropics; \"coastalEscarpment\", for a coastal plain under a steep range) or one saved with raster.saveReliefPreset (the layer becomes a Shaded Relief lit by the preset's sun, Z factor, cast shadows, sky, fill light, ambient, balanced light, aerial perspective, terrain type, flat-area detail, generalisation and rock, each one the preset leaves out at its default; its band, colour ramp (a qualitative one gives a grey relief) and resampling are kept, and an existing Shaded Relief's stretch; a layer drawn otherwise takes raster.symbology's stretch for a new relief)", "settings"?: "the preset's settings as an object, used in place of the named preset's (a recorded step holds them, so a replay doesn't depend on the presets saved where it runs)"}"##),
         C::new("raster.saveReliefPreset", "Save Relief Preset", "Style › Rendering", save).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r##"{"layer"?, "save"?: "a name (1 to 40 characters, not a built-in preset's) to save the Shaded Relief layer's light under, with the app's preferences (at most 50; one saved under it already, case aside, is replaced)", "remove"?: "a saved preset's name, to remove it"}"##),
@@ -74,8 +74,8 @@ pub fn commands() -> Vec<C> {
 }
 
 /// Whether two preset names are the same, case aside.
-fn same(a: &str, b: &str) -> bool {
-    a.trim().eq_ignore_ascii_case(b.trim())
+pub fn same(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
 /// The settings of the preset `name` names, built in or saved, as `raster.reliefPreset` applies
@@ -123,6 +123,19 @@ pub fn read_saved(text: &str) -> Option<(Map<String, Value>, Map<String, Value>)
     Some((kept, passed))
 }
 
+/// The entries passed over that this version could use: past [`MAX_SAVED`], or a second name.
+fn usable_unread(s: &Session) -> usize {
+    s.relief_presets_unread.iter().filter(|(name, settings)| usable_saved(name, settings)).count()
+}
+
+/// What the preferences keep of the presets: those passed over as they were, then those saved,
+/// as a JSON object.
+pub fn to_saved(s: &Session) -> String {
+    let mut all = s.relief_presets_unread.clone();
+    all.extend(s.relief_presets.clone());
+    Value::Object(all).to_string()
+}
+
 /// A name a preset can be saved under: 1 to [`MAX_NAME`] characters without control characters or
 /// spaces at its ends, and not a built-in preset's id or label.
 fn check_name(name: &str) -> Result<(), String> {
@@ -135,9 +148,26 @@ fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The keys an object setting of a preset holds: `flats` and `rock`, with their defaults.
+fn object_defaults(key: &str) -> Option<Vec<(&'static str, Value)>> {
+    match key {
+        "flats" => {
+            let d = rustgis_map::raster::Flats::DEFAULT;
+            Some(vec![("amount", json!(d.amount)), ("size", json!(d.size))])
+        }
+        "rock" => {
+            let d = rustgis_map::raster::Rock::DEFAULT;
+            Some(vec![("from", json!(d.from)), ("to", json!(d.to)), ("color", json!(d.color.hex()))])
+        }
+        _ => None,
+    }
+}
+
 /// `raster.reliefPreset`: draws the layer as a Shaded Relief lit by a preset, its band and colour
-/// ramp kept (and a relief's stretch). A saved preset's setting this version doesn't know is left
-/// out, and said.
+/// ramp kept (a qualitative ramp, which can't colour heights, gives a grey relief), and an existing
+/// relief's stretch; a layer drawn otherwise takes `raster.symbology`'s stretch for a new relief.
+/// Every light the preset leaves out or sets to null is at its default, an object's keys too. A
+/// setting this version doesn't know is left out, and said; the preset itself is unchanged.
 fn apply(s: &mut Session, p: &Value) -> CmdResult {
     let name = ps(p, "preset").ok_or("preset is required: a built-in preset's name, or one saved")?;
     let given = match p.get("settings") {
@@ -145,64 +175,68 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::Object(m)) => Some(m.clone()),
         Some(_) => return Err("settings must be an object of a preset's settings".into()),
     };
-    let (label, settings) = match (given, built_in(name)) {
-        (Some(m), _) => (name.to_string(), m),
-        (None, Some((id, m))) => (id.to_string(), m),
-        (None, None) => {
-            let (key, v) = s
-                .relief_presets
-                .iter()
-                .find(|(k, _)| same(k, name))
-                .ok_or_else(|| format!("no relief preset \"{name}\": the built-in ones are {}", builtin_ids()))?;
-            let m = v.as_object().cloned().ok_or_else(|| format!("the relief preset \"{key}\" holds no settings"))?;
-            (key.clone(), m)
-        }
+    let label = built_in(name)
+        .map(|(id, _)| id.to_string())
+        .or_else(|| s.relief_presets.keys().find(|k| same(k, name)).cloned())
+        .unwrap_or_else(|| name.to_string());
+    let settings = match given {
+        Some(m) => m,
+        None => settings_of(s, name).ok_or_else(|| match s.relief_presets.keys().find(|k| same(k, name)) {
+            Some(key) => format!("the relief preset \"{key}\" holds no settings"),
+            None => format!("no relief preset \"{name}\": the built-in ones are {}", builtin_ids()),
+        })?,
     };
     let id = s.layer_id(p)?;
-    let renderer = s.map().layer(id).and_then(|l| l.raster.as_ref()).map(|r| r.style.renderer.clone());
+    let (renderer, stretch) = match s.map().layer(id).and_then(|l| l.raster.as_ref()) {
+        Some(r) => (Some(r.style.renderer.clone()), Some(r.style.stretch)),
+        None => (None, None),
+    };
     let mut params = Map::new();
     params.insert("layer".into(), json!(id));
     params.insert("type".into(), json!("shadedRelief"));
-    // The band and colour ramp stay, whatever the layer is drawn as: a preset is the light alone.
-    // A renderer without a ramp (RGB, a colour table) gives a grey relief. A relief's stretch stays
-    // too (`symbology` sets the default one in place of none on more than bytes).
+    // The band and the layer's own colour ramp stay: a preset is the light alone. The ramp is set
+    // back as the layer holds it after `symbology` (which would look a custom ramp up by name, and
+    // find another or none if the catalogue changed). A qualitative ramp (a Unique Values layer's)
+    // or none (RGB, a colour table) gives a grey relief.
     let was_relief = matches!(renderer, Some(RasterRenderer::ShadedRelief { .. }));
-    if let Some(r) = &renderer {
-        if let Some(b) = r.bands().first() {
-            params.insert("band".into(), json!(b + 1));
-        }
-        match r.ramp() {
-            Some(ramp) => params.insert("ramp".into(), json!(ramp.name())),
-            None => params.insert("grey".into(), json!(true)),
-        };
+    let ramp = renderer.as_ref().and_then(RasterRenderer::ramp).filter(|r| !r.is_qualitative());
+    if let Some(b) = renderer.as_ref().and_then(|r| r.bands().first().copied()) {
+        params.insert("band".into(), json!(b + 1));
     }
-    let stretch = s.map().layer(id).and_then(|l| l.raster.as_ref()).map(|r| r.style.stretch);
+    params.insert("grey".into(), json!(true));
+    let mut unknown: Vec<String> = Vec::new();
     for (key, default) in LIGHT_DEFAULTS {
-        params.insert((*key).to_string(), settings.get(*key).cloned().unwrap_or_else(default));
+        let value = settings.get(*key).filter(|v| !v.is_null()).cloned().unwrap_or_else(default);
+        // An object's keys left out or null go to their defaults too, not to the layer's.
+        let value = match (value, object_defaults(key)) {
+            (Value::Object(mut given), Some(defaults)) => {
+                unknown.extend(given.keys().filter(|k| !defaults.iter().any(|(d, _)| d == k)).map(|k| format!("{key}.{k}")));
+                given.retain(|k, _| defaults.iter().any(|(d, _)| d == k));
+                for (k, d) in defaults {
+                    if given.get(k).is_none_or(Value::is_null) {
+                        given.insert(k.to_string(), d);
+                    }
+                }
+                Value::Object(given)
+            }
+            (value, _) => value,
+        };
+        params.insert((*key).to_string(), value);
     }
-    // An object's keys left out go to their defaults too, not to the layer's.
-    if let Some(Value::Object(rock)) = params.get_mut("rock") {
-        let d = rustgis_map::raster::Rock::DEFAULT;
-        rock.entry("from").or_insert(json!(d.from));
-        rock.entry("to").or_insert(json!(d.to));
-        rock.entry("color").or_insert(json!(d.color.hex()));
-    }
-    if let Some(Value::Object(flats)) = params.get_mut("flats") {
-        let d = rustgis_map::raster::Flats::DEFAULT;
-        flats.entry("amount").or_insert(json!(d.amount));
-        flats.entry("size").or_insert(json!(d.size));
-    }
-    let unknown: Vec<&str> = settings.keys().map(String::as_str).filter(|k| !LIGHT_DEFAULTS.iter().any(|(d, _)| d == k)).collect();
+    unknown.splice(0..0, settings.keys().filter(|k| !LIGHT_DEFAULTS.iter().any(|(d, _)| d == k)).cloned());
     super::raster::symbology(s, &Value::Object(params))?;
-    if let Some(stretch) = stretch.filter(|_| was_relief)
-        && let Some(rl) = s.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut())
-    {
-        rl.style.stretch = stretch;
+    if let Some(rl) = s.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()) {
+        if let RasterRenderer::ShadedRelief { ramp: kept, .. } = &mut rl.style.renderer {
+            *kept = ramp;
+        }
+        if let Some(stretch) = stretch.filter(|_| was_relief) {
+            rl.style.stretch = stretch;
+        }
     }
     if !unknown.is_empty() {
         s.notify(
             format!(
-                "relief preset \"{label}\": settings this version doesn't know were left out: {} (a newer RustGIS saved them)",
+                "relief preset \"{label}\": settings this version doesn't know were left out: {} (a newer RustGIS saved them; the preset keeps them)",
                 unknown.join(", ")
             ),
             false,
@@ -211,12 +245,18 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"preset": label}))
 }
 
+/// The keys a preset holds ([`LIGHT_DEFAULTS`]).
+pub fn light_keys() -> impl Iterator<Item = &'static str> {
+    LIGHT_DEFAULTS.iter().map(|(k, _)| *k)
+}
+
 /// The built-in presets' ids, for a message.
 fn builtin_ids() -> String {
     BUILT_IN.iter().map(|(id, _, _)| *id).collect::<Vec<_>>().join(", ")
 }
 
-/// The light of a Shaded Relief as a preset: every key of [`LIGHT_DEFAULTS`].
+/// The light of a Shaded Relief as a preset: every key of [`LIGHT_DEFAULTS`] (the test
+/// `every_light_key_is_saved_in_a_preset` holds the two lists together).
 pub fn preset_of(renderer: &RasterRenderer) -> Option<Map<String, Value>> {
     let RasterRenderer::ShadedRelief {
         azimuth,
@@ -233,7 +273,12 @@ pub fn preset_of(renderer: &RasterRenderer) -> Option<Map<String, Value>> {
         terrain_type,
         flats,
         generalize,
-        ..
+        // Every field named, so one a later change adds isn't left out of presets unnoticed. The
+        // band and ramp belong to the data, not the light; texture shading has no
+        // `raster.symbology` key yet to apply it with.
+        band: _,
+        ramp: _,
+        texture: _,
     } = renderer
     else {
         return None;
@@ -287,12 +332,25 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
             .as_ref()
             .and_then(|r| preset_of(&r.style.renderer))
             .ok_or_else(|| format!("{} isn't drawn as a Shaded Relief: a preset is a relief's light", l.name))?;
+        // An entry this version passes over keeps its name: replacing it would lose what a newer
+        // RustGIS saved there.
+        if let Some(held) = s.relief_presets_unread.keys().find(|k| same(k, &name)) {
+            return Err(format!(
+                "\"{held}\" is the name of a saved relief preset this version can't use (a newer RustGIS may have saved it): it is kept as it is, so pick another name"
+            ));
+        }
         match saved.keys().find(|k| same(k, &name)).cloned() {
             Some(old) => {
                 saved.remove(&old);
                 warnings.push(format!("the relief preset saved as \"{old}\" is replaced"));
             }
-            None if saved.len() >= MAX_SAVED => return Err(format!("at most {MAX_SAVED} relief presets are saved: remove one first")),
+            // Presets passed over at the limit count too: the preferences never hold more usable
+            // ones than are read back, and none is dropped to make room.
+            None if saved.len() + usable_unread(s) >= MAX_SAVED => {
+                return Err(format!(
+                    "at most {MAX_SAVED} relief presets are saved (with those this version passed over): remove one first"
+                ));
+            }
             None => {}
         }
         saved.insert(name, Value::Object(light));

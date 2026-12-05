@@ -1929,9 +1929,11 @@ in a file written by hand is set to the nearest and said as it opens. In a scrip
 in one click with a saved set of its light: the sun's azimuth and altitude, Z factor, cast shadows
 and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
 terrain type, flat-area detail, generalisation and rock. A setting a preset leaves out goes to its
-default. The colour ramp, band, stretch and resampling stay: they belong to the data and the map,
-the light to the terrain. A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or
-grey when it has none (an RGB image, a colour table). **Apply…** offers the built-in presets and those you saved:
+default, as does one set to `null` (an object's keys too). The colour ramp, band, stretch and
+resampling of a Shaded Relief stay: they belong to the data and the map, the light to the terrain.
+A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or grey when it has none (an
+RGB image, a colour table) or a qualitative one (Unique Values), and takes the stretch a new Shaded
+Relief has (a stretch of none on more than bytes becomes the default one). **Apply…** offers the built-in presets and those you saved:
 
 | Preset | For |
 | --- | --- |
@@ -1947,8 +1949,11 @@ of south-eastern Brazil, discussed on the proposal (#3150); the others are first
 tuned on real DEMs. Your own may suit your DEMs better. Type a name and click **Save Preset** to keep the layer's light under it
 (`raster.saveReliefPreset` `{"save": "My relief"}`); **Remove Preset** removes one (`{"remove": …}`).
 Saved presets are kept with the app's preferences, not the project, so they serve every map; a
-project keeps only the values applied. A preset saved by a newer RustGIS, with a setting this one
-doesn't know, is applied without it and that is said. In a script,
+project keeps only the values applied, and a recorded task step keeps the preset's settings and
+the layer's name, so it replays the same on another computer. A preset saved by a newer RustGIS,
+with a setting this one doesn't know (nested in `flats` or `rock` too), is applied without it and
+that is said; the preset keeps it. Its name is kept too: saving another under it is refused, and so
+is a save past the 50 kept with those this version passes over, so none is lost. In a script,
 `raster.reliefPreset` `{"preset": "alpine"}` applies one.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
