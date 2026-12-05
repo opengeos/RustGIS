@@ -64,8 +64,13 @@ fn judge_weight(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Da
     use rustgis_data::query::Expr;
     let rows = ds.features.len();
     // A layer read in place holds only the rows in view: a row out of it might give a number.
-    if rows == 0 || ds.windowed {
+    if ds.windowed {
         return None;
+    }
+    // A refreshed layer with no rows weighs nothing by a field it still has; when a layer is
+    // given no rows, nothing is judged yet.
+    if rows == 0 {
+        return empty_weighs_nothing.then(|| format!("'{}'", text.trim()));
     }
     if let Expr::Field(i) = *e {
         let f = ds.fields.get(i).filter(|f| empty_weighs_nothing || !f.ty.is_numeric())?;
@@ -127,7 +132,8 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMa
             let e = rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
             if let Some(named) = weighs_nothing(t, &e, ds) {
                 return Err(format!(
-                    "weight: {named} gives no number for any point (of the first {WEIGHT_ROWS_READ} at most), so every point would weigh nothing; weigh by a numeric field or an expression of one, or by to_real() of a field whose numbers come later"
+                    "weight: {named} gives no number for any of the layer's {} points, so every point would weigh nothing; weigh by a numeric field or an expression of one",
+                    ds.features.len()
                 ));
             }
             heat.weight = Some(t.trim().to_string());

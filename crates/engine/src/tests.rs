@@ -33136,6 +33136,41 @@ fn repair_source_checks_the_extrusion_base_field() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// A replacement source must keep the field a heat map weighs by, as a number (#882 piece 8b).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn repair_source_checks_the_heat_map_weight() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+    let point = || Some(Geometry::Point(Coord::new(8.5, 47.4)));
+    let mut data = Dataset::new("Visits", GeometryType::Point, vec![Field::new("visits", FieldType::Double)]);
+    data.push(point(), vec![Value::Float(3.0)]);
+    let mut session = Session::new(Project::default());
+    let id = session.map_mut().add_dataset(data);
+    session.run("layer.aggregation", &json!({"layer":id, "shape":"heatmap", "weight":"visits"})).unwrap();
+    let layer = session.map_mut().layer_mut(id).unwrap();
+    layer.labels.default.field.clear();
+    let dir = std::env::temp_dir().join(format!("rustgis-heat-repair-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("old.fgb");
+    std::fs::write(&old, rustgis_data::source::fgb::write(&layer.dataset).unwrap()).unwrap();
+    let handle = rustgis_data::source::open_path(&old, None).unwrap();
+    layer.source = Some(rustgis_map::source::SourceLayer::from_path(old.display().to_string(), None, handle));
+    let mut without = Dataset::new("Visits", GeometryType::Point, vec![]);
+    without.push(point(), vec![]);
+    let mut text = Dataset::new("Visits", GeometryType::Point, vec![Field::new("visits", FieldType::Text)]);
+    text.push(point(), vec![Value::Text("many".into())]);
+    for (name, replacement, expected) in [
+        ("without", without, "configured expression `visits`"),
+        ("text", text, "field visits must remain numeric for Visits's heat map weight"),
+    ] {
+        let new = dir.join(format!("{name}.fgb"));
+        std::fs::write(&new, rustgis_data::source::fgb::write(&replacement).unwrap()).unwrap();
+        let error = session.run("layer.repairSource", &json!({"layer":id,"path":new})).unwrap_err();
+        assert!(error.contains(expected), "{name}: {error}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// A layer on a linked file whose fields `KEEP` and `keep` differ only by case (#3560).
 #[cfg(not(target_arch = "wasm32"))]
 fn case_folded_fixture(dir: &std::path::Path, keep_upper: rustgis_data::FieldType) -> (Session, u32, rustgis_data::Dataset) {
@@ -46874,6 +46909,14 @@ fn ogc_refresh_clears_a_heat_map_weight_whose_field_goes() {
     s.run("service.refresh", &json!({"group":group})).unwrap();
     assert_eq!(weight(&s), None);
     assert_eq!(said(&s), 3);
+    // Nor one the service now gives no rows.
+    server.set(ITEMS, &features(json!({"name":"Place", "value":12})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    s.run("layer.aggregation", &json!({"layer":layer, "shape":"heatmap", "weight":"value"})).unwrap();
+    server.set(ITEMS, &json!({"type":"FeatureCollection","features":[]}).to_string());
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s), None);
+    assert_eq!(said(&s), 4);
 }
 
 #[test]

@@ -559,7 +559,21 @@ fn compatible(
         Ok(())
     };
     let by = &l.symbol_by;
+    // A heat map's weight (a field or an expression) must still read; a numeric field it reads
+    // must stay numeric (#882 piece 8b).
+    let weight = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref());
+    if let Some(w) = weight
+        && let Ok(query::Expr::Field(i)) = query::parse_fields(w, &l.dataset)
+        && let Some(f) = l.dataset.fields.get(i).filter(|f| f.ty.is_numeric())
+        && candidate.field_index(&f.name).and_then(|j| candidate.fields.get(j)).is_some_and(|g| !g.ty.is_numeric())
+    {
+        return Err(format!(
+            "{path}: field {} must remain numeric for {}'s heat map weight; choose a source with numeric declarations",
+            f.name, l.name
+        ));
+    }
     for e in [
+        weight,
         l.renderer.expression(),
         l.definition_query.as_deref(),
         by.size.as_deref(),

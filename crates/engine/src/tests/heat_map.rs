@@ -179,7 +179,7 @@ fn a_heat_maps_weight_reads_numbers() {
     let set = |s: &mut Session, w: &str| s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "weight": w}));
     set(&mut s, "").unwrap();
     let err = set(&mut s, "label").unwrap_err().to_string();
-    assert!(err.contains("'label' gives no number for any point"), "{err}");
+    assert!(err.contains("'label' gives no number for any of the layer's"), "{err}");
     // An expression of it too, but not one that gives numbers.
     let err = set(&mut s, "upper(label)").unwrap_err().to_string();
     assert!(err.contains("'upper(label)' gives no number"), "{err}");

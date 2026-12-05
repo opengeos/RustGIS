@@ -1112,7 +1112,8 @@ points or 1000 metres), and a heat map saved with a radius or maximum out of ran
 by hand) saves what it draws with at its next change: a radius out of range held to its range, a
 maximum not above 0 replaced by the densest place (a valid maximum stays). `shape` left out turns
 aggregation off, a bin shape without `size` takes 24 points, and a key of another shape (a heat
-map key with `"shape": "none"` or no `shape`) is refused unless it is `null`. A
+map key with `"shape": "none"` or no `shape`) is refused unless it is `null`; `size` given with
+`"none"` is ignored, as before heat maps. A
 project, map or layer file with a heat map lists the `heat-map` capability, so a RustGIS from
 before it refuses the file instead of drawing bins.
 
