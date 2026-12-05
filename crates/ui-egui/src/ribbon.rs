@@ -4776,7 +4776,7 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
                             };
                             if ui.radio(on, tl!(label)).clicked() {
                                 let p = match shape {
-                                    "heatmap" => json!({"shape": shape}),
+                                    "heatmap" | "none" => json!({"shape": shape}),
                                     _ => json!({"shape": shape, "size": cur.as_ref().map_or(24.0, |a| a.size)}),
                                 };
                                 let _ = app.run("layer.aggregation", p);

@@ -220,8 +220,10 @@ pub fn commands() -> Vec<C> {
             let (wrong, shape) = match ps(p, "shape") {
                 Some("heatmap") => (given(&["size"]), "a heat map doesn't"),
                 Some("hexagon" | "square") => (given(&["radius", "radiusUnit", "weight", "max", "ramp"]), "bins don't"),
-                // Aggregation off (or "shape" left out, which turns it off) takes none of them.
-                Some("none") | None => (given(&["size", "radius", "radiusUnit", "weight", "max", "ramp"]), "no aggregation doesn't"),
+                // Aggregation off (or "shape" left out, which turns it off) takes no heat map key.
+                // `size` stays ignored there: the menu sent it with "none" before heat maps, so
+                // saved steps and scripts carry it.
+                Some("none") | None => (given(&["radius", "radiusUnit", "weight", "max", "ramp"]), "no aggregation doesn't"),
                 _ => (Vec::new(), ""),
             };
             if !wrong.is_empty() {
@@ -247,7 +249,7 @@ pub fn commands() -> Vec<C> {
         .effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
         .params(
-            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"none", "size"?: points (bins: 4 to 400, default 24), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: expression|null (heatmap: each point's weight, in the language of queries: a numeric field's name, quoted when it holds a space ("\"Pop total\""), or an expression of fields; a field none of whose values reads as a number is refused; a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap: a key left out keeps the layer's current heat map setting, except that "radiusUnit" given without "radius" takes that unit's default radius (20 points or 1000 metres), and a stored radius or maximum out of range (a file edited by hand) is saved as drawn: the radius held to its range, a maximum not above 0 as null; "shape" left out removes the aggregation; a key of another shape (bins' "size", a heat map's keys; any of them with "none" or no "shape"), given other than null, is refused)"#,
+            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"none", "size"?: points (bins: 4 to 400, default 24), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: expression|null (heatmap: each point's weight, in the language of queries: a numeric field's name, quoted when it holds a space ("\"Pop total\""), or an expression of fields; a field none of whose values reads as a number is refused; a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap: a key left out keeps the layer's current heat map setting, except that "radiusUnit" given without "radius" takes that unit's default radius (20 points or 1000 metres), and a stored radius or maximum out of range (a file edited by hand) is saved as drawn: the radius held to its range, a maximum not above 0 as null; "shape" left out removes the aggregation; a key of another shape (bins' "size", a heat map's keys, which "none" or no "shape" doesn't take either), given other than null, is refused)"#,
         ),
         C::new("layer.extrusion", "Layer Extrusion", "Style › Extrusion", extrusion)
             .roles(&[])

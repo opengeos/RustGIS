@@ -274,4 +274,7 @@ fn keys_without_a_shape_are_refused() {
     }
     s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "square", "max": null})).unwrap();
     assert!(heat(&s, "Cities").is_none());
+    // The Aggregation menu's None, as it was saved in steps before heat maps, still turns it off.
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "none", "size": 24})).unwrap();
+    assert!(s.map().layer_by_name("Cities").unwrap().aggregation.is_none());
 }
