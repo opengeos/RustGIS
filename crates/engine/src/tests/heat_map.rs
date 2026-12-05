@@ -157,3 +157,42 @@ fn heat_map_keys_of_the_wrong_type_are_refused() {
         assert_eq!(heat(&s, "Cities").unwrap().radius, 30.0, "{bad}");
     }
 }
+
+/// A weight on a text field is refused (every point would weigh nothing), naming the way out; a
+/// numeric field whose name has a space in it reads when quoted, as the Weight menu sends it.
+#[test]
+fn a_heat_maps_weight_reads_numbers() {
+    let mut s = world();
+    s.run("edit.addField", &json!({"layer": "Cities", "name": "label", "type": "text"})).unwrap();
+    // A name a file can bring (a GeoPackage or CSV column), which addField doesn't make.
+    s.run("edit.addField", &json!({"layer": "Cities", "name": "pop_total", "type": "double"})).unwrap();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let ds = &mut s.map_mut().layer_mut(id).unwrap().dataset;
+    let i = ds.field_index("pop_total").unwrap();
+    ds.fields[i].name = "Pop total".into();
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap"})).unwrap();
+    let err = s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "weight": "label"})).unwrap_err().to_string();
+    assert!(err.contains("'label' isn't a numeric field") && err.contains("to_real(\"label\")"), "{err}");
+    assert_eq!(heat(&s, "Cities").unwrap().weight, None, "unchanged");
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "weight": "to_real(label)"})).unwrap();
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "weight": "\"Pop total\""})).unwrap();
+    assert_eq!(heat(&s, "Cities").unwrap().weight.as_deref(), Some("\"Pop total\""));
+}
+
+/// A heat map edited by hand out of range opens drawing (the radius held to its range, the
+/// densest place as its maximum) and says so; one whose weight doesn't read says nothing is drawn
+/// (#882 piece 8b).
+#[test]
+fn a_hand_edited_heat_map_is_said_on_open() {
+    let mut text: serde_json::Value = serde_json::from_str(include_str!("../../../../schema/fixtures/heat_map.rgis")).unwrap();
+    let heat = &mut text["maps"][0]["layers"][0]["aggregation"]["heat"];
+    heat["radius"] = json!(0.0);
+    heat["max"] = json!(-3.0);
+    heat["weight"] = json!("nope * 2");
+    let mut p = Project::from_json(&text.to_string()).unwrap();
+    let said: Vec<String> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+    assert!(said.iter().any(|t| t.contains("radius or maximum is out of range")), "{said:?}");
+    assert!(said.iter().any(|t| t.contains("weight doesn't read") && t.contains("nothing is drawn")), "{said:?}");
+    let h = p.maps[0].layers[0].aggregation.as_ref().and_then(|a| a.heat.clone()).unwrap();
+    assert_eq!((h.drawn_radius(), h.drawn_max()), (rustgis_map::effects::HEAT_RADIUS_POINTS.0, None));
+}

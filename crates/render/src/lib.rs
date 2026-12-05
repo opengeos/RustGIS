@@ -6443,9 +6443,9 @@ fn render_frame(
                 if let Some(a) = aggregate {
                     if let Some(heat) = &a.heat {
                         let radius_px = if heat.metres {
-                            heat.radius * view.pixels_per_point / (map_ground_res(view, &flat) * body)
+                            heat.drawn_radius() * view.pixels_per_point / (map_ground_res(view, &flat) * body)
                         } else {
-                            heat.radius * ctx.ppp as f64
+                            heat.drawn_radius() * ctx.ppp as f64
                         };
                         if heat_grid.is_none() {
                             heat_grid = effects::HeatGrid::new((w, h), radius_px as f32);

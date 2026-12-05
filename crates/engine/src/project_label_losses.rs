@@ -396,8 +396,9 @@ fn count<'a>(
 /// names, for the layers read whose diagram won't show (#1596), as `layer.diagram` says when it
 /// is set.
 pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -> Vec<(ReadPart, String)> {
+    let all: Vec<&rustgis_map::Layer> = layers.collect();
     let (mut binned, mut extruded) = (Vec::new(), Vec::new());
-    for l in layers.filter(|l| crate::cmd::diagram::hidden_text(l).is_some()) {
+    for l in all.iter().copied().filter(|l| crate::cmd::diagram::hidden_text(l).is_some()) {
         if l.geometry_type() == rustgis_data::GeometryType::Point { binned.push(&l.name) } else { extruded.push(&l.name) }
     }
     let mut notices = Vec::new();
@@ -408,6 +409,33 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
             names(&binned)
         ));
     }
+    // A heat map edited by hand out of range is drawn with its radius held to the range and the
+    // densest place as its maximum; a weight that doesn't read weighs nothing (#882 piece 8b).
+    let (mut adjusted, mut unweighed) = (Vec::new(), Vec::new());
+    for l in &all {
+        let Some(h) = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()) else { continue };
+        if h.check().is_err() {
+            adjusted.push(&l.name);
+        }
+        if h.weight.as_deref().is_some_and(|w| rustgis_data::query::parse_fields(w, &l.dataset).is_err()) {
+            unweighed.push(&l.name);
+        }
+    }
+    let mut heat_notes = Vec::new();
+    if !adjusted.is_empty() {
+        heat_notes.push(format!(
+            "{} layer(s) ({}): the heat map's radius or maximum is out of range, so it is drawn with the radius held to its range and the densest place as its maximum",
+            adjusted.len(),
+            names(&adjusted)
+        ));
+    }
+    if !unweighed.is_empty() {
+        heat_notes.push(format!(
+            "{} layer(s) ({}): the heat map's weight doesn't read against the layer's fields, so nothing is drawn; set the weight again under Style › Aggregation › Heat Map",
+            unweighed.len(),
+            names(&unweighed)
+        ));
+    }
     if !extruded.is_empty() {
         notices.push(format!(
             "{} layer(s) ({}): while the polygons are extruded, the diagram doesn't show when a flat map is tilted (it shows untilted, and on the globe)",
@@ -415,7 +443,7 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
             names(&extruded)
         ));
     }
-    notices.into_iter().map(|m| (ReadPart::HiddenDiagrams, m)).collect()
+    notices.into_iter().map(|m| (ReadPart::HiddenDiagrams, m)).chain(heat_notes.into_iter().map(|m| (ReadPart::Maps, m))).collect()
 }
 
 /// The layers a notice names; the rest are counted.

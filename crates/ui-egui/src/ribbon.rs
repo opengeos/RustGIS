@@ -4921,8 +4921,11 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
             set(app, json!({"weight": null}));
         }
         for f in fields {
-            if ui.selectable_label(heat.weight.as_deref() == Some(f.as_str()), f).clicked() {
-                set(app, json!({"weight": f}));
+            // Quoted, so a name with a space or a sign in it ("Pop total") reads as the field.
+            let quoted = format!("\"{}\"", f.replace('"', "\"\""));
+            let chosen = heat.weight.as_deref().is_some_and(|w| w == f || w == quoted);
+            if ui.selectable_label(chosen, f).clicked() {
+                set(app, json!({"weight": quoted}));
             }
         }
     });
@@ -4952,7 +4955,11 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
     }
     let custom: Vec<rustgis_engine::map::Ramp> =
         app.session.project.ramps.iter().map(|r| rustgis_engine::map::Ramp::Custom(Box::new(r.clone()))).collect();
-    let current = heat.ramp.label().to_string();
+    let current = if matches!(heat.ramp, rustgis_engine::map::Ramp::Custom(_)) {
+        heat.ramp.label().to_string()
+    } else {
+        tl!(heat.ramp.label()).to_string()
+    };
     egui::ComboBox::from_label(tl!("Colours")).selected_text(current).show_ui(ui, |ui| {
         for r in rustgis_engine::map::Ramp::ALL.into_iter().chain(custom) {
             let label = if matches!(r, rustgis_engine::map::Ramp::Custom(_)) { r.label().to_string() } else { tl!(r.label()).to_string() };

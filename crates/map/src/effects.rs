@@ -190,6 +190,24 @@ impl HeatMap {
         Ok(())
     }
 
+    /// The radius drawn: the saved one held to its range (a file edited by hand may hold any
+    /// number; not a number: the default), as [`HeatMap::check`] would have it.
+    pub fn drawn_radius(&self) -> f64 {
+        let (lo, hi) = if self.metres { HEAT_RADIUS_METRES } else { HEAT_RADIUS_POINTS };
+        if self.radius.is_finite() {
+            self.radius.clamp(lo, hi)
+        } else if self.metres {
+            1000.0
+        } else {
+            HeatMap::default().radius
+        }
+    }
+
+    /// The maximum drawn: the saved one when it is a number above 0, else the densest place.
+    pub fn drawn_max(&self) -> Option<f64> {
+        self.max.filter(|m| m.is_finite() && *m > 0.0)
+    }
+
     /// The kernel's value at `d2`, the squared distance over the squared radius: 1 at the
     /// centre, 0 from the radius on.
     pub fn kernel(d2: f32) -> f32 {

@@ -51,7 +51,16 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMa
         Some(Value::String(t)) if t.trim().is_empty() => heat.weight = None,
         Some(Value::String(t)) => {
             let ds = &s.map().layer(id).ok_or("no such layer")?.dataset;
-            rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
+            let e = rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
+            // A text or date field weighs nothing: every point would add 0 and the map stay blank.
+            if let rustgis_data::query::Expr::Field(i) = e
+                && let Some(f) = ds.fields.get(i).filter(|f| !f.ty.is_numeric())
+            {
+                return Err(format!(
+                    "weight: '{0}' isn't a numeric field; weigh by a numeric one, or by to_real(\"{0}\") if it holds numbers as text",
+                    f.name
+                ));
+            }
             heat.weight = Some(t.trim().to_string());
         }
         Some(_) => return Err("weight is a numeric field's name or an expression, or null".into()),

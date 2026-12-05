@@ -101,7 +101,8 @@ const HEAT_CELLS: usize = 4 << 20;
 const HEAT_CELLS_PER_RADIUS: f32 = 10.0;
 
 /// A heat map over a picture, on a grid of cells `step` pixels apart: each point's weight is added
-/// to the cell it falls in (a point moves at most half a cell, a twentieth of the radius), and
+/// to the cell it falls in (a point moves at most half a cell: a twentieth of the radius, or more
+/// on a picture so large that its cells are coarser than a tenth of the radius), and
 /// [`HeatGrid::densities`] spreads each cell that has weight with the kernel once, so drawing costs
 /// as many cells as hold points, not as many points. A layer read in place adds each batch first.
 pub(crate) struct HeatGrid {
@@ -128,15 +129,13 @@ impl HeatGrid {
         let (w, h) = (size.0 as f32, size.1 as f32);
         let mut step = (radius_px / HEAT_CELLS_PER_RADIUS).max(1.0);
         step = step.max(((w as f64 * h as f64 / HEAT_CELLS as f64).sqrt() as f32).ceil());
-        let reach = (radius_px / step).ceil() as usize;
-        let cells = |step: f32| ((w / step).ceil() as usize + 1, (h / step).ceil() as usize + 1);
-        let (mut cols, mut rows) = cells(step);
-        // The edges can tip a fitted grid over: a step coarser.
+        let cells = |step: f32| ((w / step).ceil() as usize + 1, (h / step).ceil() as usize + 1, (radius_px / step).ceil() as usize);
+        let (mut cols, mut rows, mut reach) = cells(step);
+        // The margins can tip a fitted grid over: a step coarser.
         while (cols + 2 * reach).saturating_mul(rows + 2 * reach) > HEAT_CELLS {
             step *= 1.25;
-            (cols, rows) = cells(step);
+            (cols, rows, reach) = cells(step);
         }
-        let reach = (radius_px / step).ceil() as usize;
         let n = (cols + 2 * reach) * (rows + 2 * reach);
         Some(HeatGrid { step, cols, rows, radius: radius_px / step, reach, weights: vec![0.0; n] })
     }
@@ -167,7 +166,9 @@ impl HeatGrid {
                 if !(i.is_finite() && j.is_finite()) || i < 0.0 || j < 0.0 || i >= across as f32 || j >= down as f32 {
                     continue;
                 }
-                self.weights[j as usize * across + i as usize] += wt;
+                // Held below infinity, so a sum of huge weights still draws (at the ramp's end).
+                let cell = &mut self.weights[j as usize * across + i as usize];
+                *cell = (*cell + wt).min(f32::MAX);
             }
         }
     }
@@ -186,25 +187,53 @@ impl HeatGrid {
                 HeatMap::kernel((dx * dx + dy * dy) / r2)
             })
             .collect();
+        // Bands of rows on threads ([`rustgis_data::threads`]): each adds the weight rows that reach
+        // it, in the same order as one thread would, so the sums are the same bit for bit.
+        let spread = |y0: usize, out: &mut [f32]| {
+            let y1 = y0 + out.len() / cols.max(1);
+            let down = self.rows + 2 * self.reach;
+            for wy in y0..(y1 + 2 * self.reach).min(down) {
+                let cy = wy as i64 - reach;
+                for (wx, &w) in self.weights[wy * across..][..across].iter().enumerate() {
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let cx = wx as i64 - reach;
+                    let (x0, x1) = ((cx - reach).max(0), (cx + reach).min(cols as i64 - 1));
+                    for y in (cy - reach).max(y0 as i64)..=(cy + reach).min(y1 as i64 - 1) {
+                        let line = &stamp[((y - cy + reach) * side) as usize..][..side as usize];
+                        let row = &mut out[(y as usize - y0) * cols..][..cols];
+                        for x in x0..=x1 {
+                            row[x as usize] = (row[x as usize] + w * line[(x - cx + reach) as usize]).min(f32::MAX);
+                        }
+                    }
+                }
+            }
+        };
         let mut sums = vec![0.0f32; cols * rows];
-        for (k, &w) in self.weights.iter().enumerate() {
-            if w == 0.0 {
-                continue;
-            }
-            // The cell's place on the picture's grid.
-            let (cx, cy) = ((k % across) as i64 - reach, (k / across) as i64 - reach);
-            for dy in -reach..=reach {
-                let y = cy + dy;
-                if y < 0 || y >= rows as i64 {
-                    continue;
+        let bands = rustgis_data::threads::for_items(rows / 64);
+        if bands <= 1 {
+            spread(0, &mut sums);
+        } else {
+            // Each thread takes the next band; the calling thread works too, so a thread that can't
+            // be made only slows the frame.
+            let per = rows.div_ceil(bands);
+            let parts: Vec<std::sync::Mutex<&mut [f32]>> = sums.chunks_mut(per * cols).map(std::sync::Mutex::new).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let work = || {
+                loop {
+                    let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(part) = parts.get(b) else { break };
+                    let mut out = part.lock().unwrap_or_else(|e| e.into_inner());
+                    spread(b * per, &mut out);
                 }
-                let line = &stamp[((dy + reach) * side) as usize..][..side as usize];
-                let (x0, x1) = ((cx - reach).max(0), (cx + reach).min(cols as i64 - 1));
-                let out = &mut sums[y as usize * cols..][..cols];
-                for x in x0..=x1 {
-                    out[x as usize] += w * line[(x - cx + reach) as usize];
+            };
+            std::thread::scope(|scope| {
+                for _ in 1..parts.len() {
+                    let _ = std::thread::Builder::new().name("rustgis-heat".into()).spawn_scoped(scope, work);
                 }
-            }
+                work();
+            });
         }
         sums
     }
@@ -213,7 +242,7 @@ impl HeatGrid {
     /// fifth fading in from transparent; a cell with no heat stays clear.
     pub fn draw(&self, pm: &mut Canvas, heat: &HeatMap) {
         let sums = self.densities();
-        let top = heat.max.map_or_else(|| sums.iter().copied().fold(0.0, f32::max), |m| m as f32);
+        let top = heat.drawn_max().map_or_else(|| sums.iter().copied().fold(0.0, f32::max), |m| m as f32);
         if !(top.is_finite() && top > 0.0) {
             return;
         }
@@ -940,6 +969,26 @@ mod spool_tests {
         // A large radius works on coarser cells, the radius in cells capped.
         let coarse = HeatGrid::new((200, 200), 100.0).unwrap();
         assert_eq!((coarse.step, coarse.radius), (10.0, 10.0));
+        // A tall picture is spread in bands on threads: the same sums as one cell at a time.
+        let mut tall = HeatGrid::new((300, 3000), 30.0).unwrap();
+        for k in 0..tall.weights.len() {
+            if k % 37 == 0 {
+                tall.weights[k] = (k % 11) as f32 + 0.5;
+            }
+        }
+        let got = tall.densities();
+        let mut want = vec![0.0f32; tall.cols * tall.rows];
+        let (across, reach) = (tall.cols + 2 * tall.reach, tall.reach as i64);
+        for (k, &w) in tall.weights.iter().enumerate().filter(|(_, w)| **w != 0.0) {
+            let (cx, cy) = ((k % across) as i64 - reach, (k / across) as i64 - reach);
+            for y in (cy - reach).max(0)..=(cy + reach).min(tall.rows as i64 - 1) {
+                for x in (cx - reach).max(0)..=(cx + reach).min(tall.cols as i64 - 1) {
+                    let (dx, dy) = ((x - cx) as f32, (y - cy) as f32);
+                    want[y as usize * tall.cols + x as usize] += w * HeatMap::kernel((dx * dx + dy * dy) / (tall.radius * tall.radius));
+                }
+            }
+        }
+        assert!(got == want, "banded sums differ");
         // A huge picture stays within the cell budget, margin and all.
         let big = HeatGrid::new((40_000, 40_000), 2.0).unwrap();
         assert!(big.weights.len() <= HEAT_CELLS && big.cols * big.rows <= HEAT_CELLS, "{} cells", big.weights.len());
