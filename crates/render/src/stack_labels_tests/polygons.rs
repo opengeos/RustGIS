@@ -312,3 +312,27 @@ fn further_inside_a_label_stacks_only_where_both_lines_stay_inside() {
     assert!(further > 0, "tried further along on one line");
     assert!(stacked.iter().all(|&(x, _)| (x - 400.0).abs() <= 40.0), "{stacked:?}");
 }
+
+/// The two-line containment test costs a copy of the rings: it is built only for a label with a
+/// place further inside to stack at.
+#[test]
+fn the_two_line_containment_test_is_built_only_where_a_place_can_stack() {
+    let v = view();
+    // A square its name fits, with no room for it a text box away.
+    let built = |half: f64, stack: bool| {
+        let (mut m, id) = area(NAME, half);
+        class(&mut m, id).other_positions = true;
+        class(&mut m, id).stack = stack;
+        area_labels::HELD.with(|n| n.set(0));
+        placed(&mut m, &v, NAME).unwrap();
+        area_labels::HELD.with(std::cell::Cell::get)
+    };
+    assert_eq!((built(0.036, false), built(0.036, true)), (1, 1));
+    assert_eq!(built(WIDE_AREA, true), 2, "and once where there is one");
+}
+
+/// A lock's numbers on two lines count on these.
+#[test]
+fn a_stacking_polygons_slots_match_the_places_round_a_box() {
+    assert_eq!(LabelPlacement::Center.alternatives().count(), ROUND_PLACES);
+}

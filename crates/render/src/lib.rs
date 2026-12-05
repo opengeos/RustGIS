@@ -2891,9 +2891,11 @@ struct LinePlaces {
     fallbacks: Vec<Candidate>,
 }
 
-/// The places further inside its polygon a label may try (#3500), and those round it (#3484).
-const INSIDE_PLACES: usize = 16;
+/// The places round a polygon a label may try (#3484): those [`LabelPlacement::alternatives`]
+/// gives from the centre.
 const ROUND_PLACES: usize = 8;
+/// The places further inside it (#3500): those ways a text box away, then two.
+const INSIDE_PLACES: usize = 2 * ROUND_PLACES;
 /// The places on one line of a polygon's label that may stack and tries others: its first, its
 /// label point and those. A lock numbers each on two lines from here.
 const STACKING_PLACES: u8 = (2 + INSIDE_PLACES + ROUND_PLACES) as u8;
@@ -7804,32 +7806,29 @@ fn render_frame(
                                             .into_iter()
                                             .all(|(x, y)| on_shown((f64::from(x), f64::from(y))))
                                     };
-                                    // The box its text takes on two lines, how far its centre moves
-                                    // for it there, and where all of that is inside: a place stacks
-                                    // only there.
+                                    // The box its text takes on two lines and how far its centre moves
+                                    // for it there; whether all of that is inside is asked only of a
+                                    // place taken on one line and in view on two (the test copies the
+                                    // rings).
                                     let two = may_stack.then(|| rustgis_map::symbology::stacked(&text)).flatten().map(|t| {
                                         let (tw, th) =
                                             (text::spaced_block_width(&t, csize, face, class.spacing), text::block_height(&t, csize));
                                         let at = |w, h| class.placement.offset(w, h, marker, is_point);
                                         let ((x2, y2), (x1, y1)) = (at(tw, th), at(bw, bh));
                                         let size = (tw * label_factor, th * label_factor);
-                                        (
-                                            size,
-                                            ((x2 - x1) * label_factor, (y2 - y1) * label_factor),
-                                            area_labels::holds(rings.clone(), size),
-                                        )
+                                        (size, ((x2 - x1) * label_factor, (y2 - y1) * label_factor))
                                     });
+                                    let holds_two = std::cell::OnceCell::new();
                                     for boxes in [1.0, 2.0] {
                                         later.extend(ways.iter().map(|&(_, x, y)| {
                                             let there = nudged((x0 + x * boxes * across, y0 + y * boxes * down), class.placement);
-                                            let stacks = two.as_ref().is_some_and(|(size, (dx, dy), holds)| {
+                                            let one = slot(Some(there).filter(|&at| seen(at, (w, h)) && holds(at)));
+                                            let stacks = two.filter(|_| one.x.is_finite()).is_some_and(|(size, (dx, dy))| {
                                                 let there = (there.0 + dx, there.1 + dy);
-                                                seen(there, *size) && holds(there)
+                                                seen(there, size)
+                                                    && holds_two.get_or_init(|| area_labels::holds(rings.clone(), size))(there)
                                             });
-                                            LabelPlace {
-                                                way: stacks.then_some(class.placement),
-                                                ..slot(Some(there).filter(|&at| seen(at, (w, h)) && holds(at)))
-                                            }
+                                            LabelPlace { way: stacks.then_some(class.placement), ..one }
                                         }));
                                     }
                                 }
