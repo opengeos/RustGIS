@@ -300,14 +300,19 @@ pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
     // of the channels whose curves follow (composite first): a header that doesn't read as a count
     // is read so, the curves then going to the channels its bits name.
     let by_count = if second > 0 && usize::from(second) <= ACV_MAX_CURVES {
-        curves_from(bytes, (0..usize::from(second)).collect())
+        curves_from(bytes, (0..usize::from(second)).collect()).map(|(read, _)| read)
     } else {
         Err(format!("{}: it says it holds {second} curves", not()))
     };
     match by_count {
         Err(e) if version == 1 && second != 0 => {
+            // Only a bitmap reading that uses the whole file: a count read that failed on a bad
+            // curve isn't re-read with its curves going to the wrong channels.
             let slots: Vec<usize> = (0..16).filter(|b| second & (1 << b) != 0).collect();
-            curves_from(bytes, slots).map_err(|_| e)
+            match curves_from(bytes, slots) {
+                Ok((read, end)) if end == bytes.len() => Ok(read),
+                _ => Err(e),
+            }
         }
         read => read,
     }
@@ -316,7 +321,8 @@ pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
 /// The curves of a curves file from its fifth byte, the `i`-th going to the channel of slot
 /// `slots[i]` (composite, red, green, blue; a slot past them is counted as dropped when it changes
 /// tones). Bytes after the curves are left: a version 4 file goes on with the same curves again.
-fn curves_from(bytes: &[u8], slots: Vec<usize>) -> Result<AcvRead, String> {
+/// With the curves, where they end.
+fn curves_from(bytes: &[u8], slots: Vec<usize>) -> Result<(AcvRead, usize), String> {
     let not = || "not a Photoshop curves file (.acv)".to_string();
     let mut at = 4usize;
     let mut word = || -> Result<u16, String> {
@@ -342,7 +348,7 @@ fn curves_from(bytes: &[u8], slots: Vec<usize>) -> Result<AcvRead, String> {
             None => {}
         }
     }
-    Ok(read)
+    Ok((read, at))
 }
 
 /// Writes a Photoshop curves file of the composite, red, green and blue; a channel left as it is is
@@ -446,6 +452,16 @@ mod tests {
         assert_eq!(&bytes[..4], &[0, 4, 0, 4]);
         let back = read_acv(&bytes).unwrap();
         assert_eq!((back.curve, back.dropped), (c.clone(), 0));
+        // Version 1 whose count is good but whose fourth curve is bad: refused, not re-read as a
+        // bitmap that would send the first curve to green and drop the rest unsaid.
+        let mut bad = vec![0, 1, 0, 4];
+        for _ in 0..3 {
+            bad.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 255, 0, 255]);
+        }
+        bad.extend_from_slice(&[0, 25]);
+        bad.extend((0..25u16).flat_map(|i| [0, i as u8, 0, i as u8]));
+        let e = read_acv(&bad).unwrap_err();
+        assert!(e.contains("curve 4") && e.contains("25 points"), "{e}");
         // A fifth curve that changes tones is dropped and counted; one that doesn't isn't.
         let mut five = bytes.clone();
         five[3] = 5;
