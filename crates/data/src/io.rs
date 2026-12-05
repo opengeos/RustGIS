@@ -4677,7 +4677,7 @@ const SHAPEFILE_SIDECARS: [&str; 4] = ["dbf", "shx", "prj", "cpg"];
 /// reader's limit) are left out, with an explanation in the messages returned with the files.
 pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
     let ext_of = |n: &str| Path::new(n).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
-    let stem = |n: &str| Path::new(n).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let stem = |name: &str| name.rsplit_once('.').map_or(name, |(base, _)| base).to_ascii_lowercase();
     let sidecar = |files: &[Option<(String, Vec<u8>)>], base: &str, ext: &str| {
         files.iter().position(|f| f.as_ref().is_some_and(|(n, _)| ext_of(n) == ext && stem(n) == base))
     };
@@ -4690,7 +4690,6 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         (name, bytes)
     };
     let mut zips: Vec<Option<Vec<(String, Vec<u8>)>>> = files.iter().map(|_| None).collect();
-    let archive_stem = |name: &str| name.rsplit_once('.').map_or(name, |(base, _)| base).to_ascii_lowercase();
     let mut shapefile_zips = std::collections::BTreeMap::new();
     for i in 0..files.len() {
         let Some(base) = files.get(i).and_then(Option::as_ref).filter(|(n, _)| ext_of(n) == "shp").map(|(n, _)| stem(n)) else {
@@ -4706,9 +4705,7 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
             }
         }
         if let Some(slot) = zips.get_mut(i) {
-            if let Some((name, _)) = parts.first() {
-                shapefile_zips.entry(archive_stem(name)).or_insert(i);
-            }
+            shapefile_zips.entry(base).or_insert(i);
             *slot = Some(parts);
         }
     }
@@ -4719,7 +4716,7 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         if !SHAPEFILE_SIDECARS.contains(&ext_of(name).as_str()) {
             continue;
         }
-        let Some(&i) = shapefile_zips.get(&archive_stem(name)) else { continue };
+        let Some(&i) = shapefile_zips.get(&stem(name)) else { continue };
         if let Some(parts) = zips.get_mut(i).and_then(Option::as_mut) {
             parts.extend(file.take().map(|(name, _)| (name, Vec::new())));
         }
@@ -4754,24 +4751,30 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         let shp = parts.first().map(|(n, _)| n.clone()).unwrap_or_else(|| "layer.shp".into());
         let zip_name = format!("{}.zip", Path::new(&shp).file_stem().and_then(|s| s.to_str()).unwrap_or("layer"));
         let total = parts.iter().fold(0usize, |sum, (_, b)| sum.saturating_add(b.len()));
+        let refused = |why: String| {
+            let shown = parts.iter().skip(1).take(10).map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+            let others = parts.len().saturating_sub(11);
+            let others = if others > 0 { format!(" and {others} more") } else { String::new() };
+            format!("{shp}: {why}; left out with its companions: {shown}{others}")
+        };
         // Said by the limit it passed: the size read into memory (which follows the computer's
         // memory), or the most a zip expands to.
         if total as u64 > max {
-            problems.push(format!("{shp}: its data files together: {}", too_large_said(total as u64, max)));
+            problems.push(refused(format!("its data files together: {}", too_large_said(total as u64, max))));
             continue;
         }
         if total > limit {
-            problems.push(format!(
-                "{shp}: its data files hold {} MiB in all; at most {} MiB is expanded from a zip",
+            problems.push(refused(format!(
+                "its data files hold {} MiB in all; at most {} MiB is expanded from a zip",
                 total.div_ceil(1 << 20),
                 limit >> 20
-            ));
+            )));
             continue;
         }
         match crate::zip::write(&parts) {
             Ok(zip) if zip.len() as u64 <= max => out.push((zip_name, zip)),
-            Ok(zip) => problems.push(format!("{shp}: zipped together: {}", too_large_said(zip.len() as u64, max))),
-            Err(e) => problems.push(format!("{shp}: its data files couldn't be zipped together: {e}")),
+            Ok(zip) => problems.push(refused(format!("zipped together: {}", too_large_said(zip.len() as u64, max)))),
+            Err(e) => problems.push(refused(format!("its data files couldn't be zipped together: {e}"))),
         }
     }
     (out, problems)
@@ -11526,15 +11529,19 @@ mod tests {
 
     #[test]
     fn a_gathered_dbf_in_another_directory_stays_separate() {
-        let files = vec![
-            ("places.shp".to_string(), Vec::new()),
-            ("places.dbf".to_string(), Vec::new()),
-            ("tables/places.dbf".to_string(), vec![1]),
-        ];
+        let mut ds = Dataset::new("places", GeometryType::Point, vec![]);
+        ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![]);
+        let (parts, _) = shapefile_parts(&ds).unwrap();
+        let mut files = vec![("tables/places.dbf".to_string(), vec![1])];
+        files.extend(parts.into_iter().map(|(ext, bytes)| (format!("places.{ext}"), bytes)));
         let (gathered, problems) = gather_shapefiles(files);
         assert!(problems.is_empty());
         assert_eq!(gathered.len(), 2);
-        assert_eq!(gathered[1], ("tables/places.dbf".to_string(), vec![1]));
+        assert_eq!(gathered[0], ("tables/places.dbf".to_string(), vec![1]));
+        let (name, bytes) = &gathered[1];
+        let layers = read_zip(name, bytes).unwrap();
+        assert_eq!(layers[0].0.features.len(), 1);
+        assert!(layers[0].1.messages.is_empty());
     }
 
     /// A DBF in another folder is a table, even with the Shapefile's base name. Both read;
@@ -11901,11 +11908,13 @@ mod tests {
         let mut big = rivers.clone();
         big.push(("huge.shp".to_string(), vec![0; 1 << 20]));
         big.push(("huge.dbf".to_string(), vec![0; BYTES_FLOOR as usize]));
+        big.push(("huge.DBF".to_string(), vec![1]));
         let (out, problems) = with_max_bytes(BYTES_FLOOR, || gather_shapefiles(big));
         assert_eq!(names(&out), ["rivers.zip"]);
         assert_eq!(problems.len(), 1);
         // Its size and the limit it passed, the size read into memory.
         assert!(problems[0].starts_with("huge.shp: its data files together: file is too large (257 MiB;"), "{problems:?}");
+        assert!(problems[0].contains("huge.DBF"), "{problems:?}");
         assert!(problems[0].contains("the most read into memory is 256 MiB"), "{problems:?}");
     }
 
