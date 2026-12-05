@@ -611,15 +611,14 @@ impl Style {
             layer.extrusion.clone_from(x);
         }
         // Only a point layer draws a heat map; bins it had are kept for the way back. Another
-        // renderer takes a heat map's place, as in QGIS.
+        // renderer takes a heat map's place, as in QGIS: the points drawn with its symbols, not
+        // binned (a layer binned without a heat map stays binned).
         if let Some(h) = self.heat.as_ref().filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Point) {
             let mut a = layer.aggregation.take().unwrap_or_else(|| crate::effects::Aggregation::bins(true, 24.0));
             a.heat = Some(h.clone());
             layer.aggregation = Some(a);
-        } else if self.renderer.is_some()
-            && let Some(a) = layer.aggregation.as_mut()
-        {
-            a.heat = None;
+        } else if self.renderer.is_some() && layer.aggregation.as_ref().is_some_and(|a| a.heat.is_some()) {
+            layer.aggregation = None;
         }
     }
 
@@ -644,7 +643,8 @@ impl Style {
             Some(src) => Some(src.coord_crs()),
             None => Some(layer.dataset.coord_crs()),
         };
-        let middle = layer.extent();
+        // Where its points are, for a radius in Web Mercator metres.
+        let middle = self.heat_in_map_units.then(|| layer.extent());
         let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut()) else { return };
         if self.heat_in_map_units {
             use rustgis_data::raster::crs::Crs;
@@ -679,12 +679,17 @@ impl Style {
                 // Web Mercator stretches the ground by 1 / cos(latitude): ground metres where the
                 // layer's points are.
                 Some(Crs::WebMercator) => {
-                    let lat = (middle.min_y + middle.max_y) / 2.0;
+                    let lat = middle.map_or(f64::NAN, |m| (m.min_y + m.max_y) / 2.0);
                     if lat.is_finite() && lat.abs() < 85.06 {
                         h.radius *= lat.to_radians().cos();
                         report.approximated(
                             name,
                             format!("its heat map radius in Web Mercator metres, as ground metres at {}° latitude", two_places(lat)),
+                        );
+                    } else {
+                        report.approximated(
+                            name,
+                            "its heat map radius in Web Mercator metres, taken as ground metres (the layer has no place inside Web Mercator's latitudes to scale it at)",
                         );
                     }
                 }

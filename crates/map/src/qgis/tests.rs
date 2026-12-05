@@ -4275,10 +4275,15 @@ fn a_heat_map_renderer_is_a_heat_map() {
     };
     assert_eq!(fields(&weighed("kind")), [Some(1.0), Some(0.5), None]);
     assert_eq!(fields(&weighed("\"value\" * 2")), [Some(1.0), Some(1.0), Some(1.0)]);
-    // Another renderer takes the heat map's place, as in QGIS; the bins stay for the way back.
+    // Another renderer takes the heat map's place, as in QGIS: points drawn with its symbols, not
+    // binned. A layer binned without a heat map stays binned.
     let (other, _) = read("renderer-categorizedSymbol.qml");
     other.apply(&mut l);
-    assert!(l.aggregation.as_ref().is_some_and(|a| a.heat.is_none()), "{:?}", l.aggregation);
+    assert!(l.aggregation.is_none(), "{:?}", l.aggregation);
+    let mut binned = points_in(Crs::Epsg(2056));
+    binned.aggregation = Some(crate::effects::Aggregation::bins(false, 30.0));
+    other.apply(&mut binned);
+    assert!(binned.aggregation.is_some());
 
     // 200 map units with a fixed maximum and QGIS's default ramp (opaque white to black).
     let (s, report) = read("renderer-heatmapRenderer-map-units-fixed-max.qml");
@@ -4326,6 +4331,13 @@ fn a_heat_map_renderer_is_a_heat_map() {
     in_project.check_heat(&mut l, "points", &mut report);
     assert!((heat(&l).radius - 100.0).abs() < 1e-9, "{}", heat(&l).radius);
     assert!(texts(&report).iter().any(|t| t.contains("Web Mercator metres, as ground metres at 60° latitude")), "{:?}", report.notes);
+    // With no place to scale at (no points), taken as ground metres, noted.
+    let mut l = points_in(Crs::LonLat);
+    in_project.apply(&mut l);
+    let mut report = Report::default();
+    in_project.check_heat(&mut l, "points", &mut report);
+    assert_eq!(heat(&l).radius, 200.0);
+    assert!(texts(&report).iter().any(|t| t.contains("taken as ground metres (the layer has no place")), "{:?}", report.notes);
 
     // 20 points, an expression weight, a preset ramp of three colours, each over a third of the
     // densities, as QGIS 4.4.0 steps them.

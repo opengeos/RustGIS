@@ -873,6 +873,9 @@ fn add_styled_layer(
         if let Some(why) = l.raster.as_ref().and_then(|r| layer.style.raster_misfit(r)) {
             report.skipped(name, why);
         }
+        if layer.style.heat.is_some() {
+            report.skipped(name, "its heat map renderer, which draws only points");
+        }
         layer.style.apply(l);
         return Ok(Some(added_name));
     }
