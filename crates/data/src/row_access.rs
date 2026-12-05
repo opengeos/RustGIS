@@ -147,7 +147,8 @@ impl Features {
     }
 
     /// Makes room for `n` more rows, or says there isn't the memory, before a tool pushes them:
-    /// running out partway would be a crash. Nothing else changes.
+    /// running out partway would be a crash. Rows another owner shares (an Undo step) are copied
+    /// first, as for any change, so call it on a tool's fresh output.
     pub fn try_reserve_rows(&mut self, n: usize) -> Result<(), std::collections::TryReserveError> {
         self.rows_mut().try_reserve(n)
     }
@@ -241,8 +242,13 @@ impl Features {
         if self.rows.iter().all(|f| f.attrs.len() <= field) {
             return Ok(());
         }
-        for f in self.rows_mut() {
-            step()?;
+        // The first check comes before the copy of shared rows, which calls the hook that frees
+        // older Undo steps: a Cancel there leaves them and the rows as they were.
+        step()?;
+        for (i, f) in self.rows_mut().iter_mut().enumerate() {
+            if i > 0 {
+                step()?;
+            }
             if field < f.attrs.len() {
                 f.attrs.remove(field);
             }
@@ -550,6 +556,25 @@ mod tests {
             assert_eq!(done, Err("cancelled"));
             assert_eq!(fired, fires, "cancelled at check {cancel_at}");
             assert!(copy.shares(&ds.features));
+        }
+    }
+
+    #[test]
+    fn a_column_removal_cancelled_at_once_keeps_older_undo_steps() {
+        let ds = layer();
+        for (cancel_at, fires) in [(1, false), (2, true)] {
+            let mut copy = ds.features.clone();
+            let mut asked = 0;
+            let step = || {
+                asked += 1;
+                if asked == cancel_at { Err("cancelled") } else { Ok(()) }
+            };
+            let (done, fired) = crate::before_rows_copy(Box::new(|| {}), || copy.try_remove_column(0, step));
+            assert_eq!(done, Err("cancelled"));
+            assert_eq!(fired, fires, "cancelled at check {cancel_at}");
+            if !fires {
+                assert!(copy.shares(&ds.features));
+            }
         }
     }
 
