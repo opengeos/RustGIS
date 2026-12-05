@@ -2004,9 +2004,10 @@ the editor back in the pane with the same script and results, and `ui.script.win
 Script pane says where the editor is and brings its window forward. In the desktop window the
 shortcuts with Ctrl (⌘) work as in the app, keys without it stay in the window, **Details…** and
 the right-click menu open there, and a dialog or the command search comes up in the main window,
-which comes forward; the editor waits while one asks, and says so. On Wayland a window can't raise
-itself: the system draws attention to it instead. The help of a command's parameters shows by the
-cursor, short, with **More**. The window isn't remembered the next time the app starts.
+which comes forward; the editor waits while one asks, and says so. The system is asked to draw
+attention to that window too, which is all it can do on Wayland, where a window can't raise itself.
+The help of a command's parameters shows by the cursor, short, with **More**. The window isn't
+remembered the next time the app starts.
 
 Ctrl+F (⌘+F on macOS) in the Script box opens a find bar over the box's top right, as a code editor
 does, with the selected text, if it is one line of up to 200 characters (the most each field takes:

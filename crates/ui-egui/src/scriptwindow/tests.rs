@@ -420,3 +420,27 @@ fn what_the_main_window_asks_by_itself_is_told_too() {
     steps(&mut h);
     assert!(!asked_attention(ViewportId::ROOT));
 }
+
+#[test]
+fn a_shortcut_change_waiting_in_the_main_window_is_named() {
+    let mut h = harness("", true);
+    detach(&mut h);
+    WINDOW.with_borrow_mut(|w| w.asked.clear());
+    h.state_mut().ui.shortcut_editor.import =
+        Some(crate::shortcutfile::Preview { text: String::new(), summary: Value::Null, skipped: Vec::new() });
+    steps(&mut h);
+    assert!(asked_attention(ViewportId::ROOT));
+    assert!(shown().iter().any(|t| t == "The shortcut editor in the main window waits for an answer."), "{:?}", shown());
+}
+
+#[test]
+fn what_is_still_up_when_the_editor_goes_out_again_is_told_again() {
+    let mut h = harness("", true);
+    detach(&mut h);
+    h.state_mut().ui.command_search = Some(String::new());
+    steps(&mut h);
+    run(&mut h, "ui.script.window", json!({"detached": false}));
+    WINDOW.with_borrow_mut(|w| w.asked.clear());
+    detach(&mut h);
+    assert!(asked_attention(ViewportId::ROOT));
+}

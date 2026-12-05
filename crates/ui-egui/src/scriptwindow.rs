@@ -74,6 +74,7 @@ pub(crate) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         app.ui.close_right(RightPane::Script);
     } else {
         app.ui.field_menu.forget(viewport());
+        app.workflow.script_window.seen = Asked::default();
         app.ui.open_right(RightPane::Script);
         if let (Some(was), Some(now)) =
             (app.workflow.script_window.tab.take(), app.ui.right_open.iter().position(|p| *p == RightPane::Script))
@@ -122,6 +123,8 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
                 // What greys the editor out, where the main window can't come forward to show it.
                 let what = if app.ui.command_search.is_some() {
                     tl!("Command Search is open in the main window.")
+                } else if app.ui.shortcut_editor.capturing() {
+                    tl!("The shortcut editor in the main window waits for an answer.")
                 } else {
                     tl!("A question waits for its answer in the main window.")
                 };
@@ -143,8 +146,8 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
     });
 }
 
-/// Brings window `to` forward; where a window can't raise itself (Wayland), the system is asked to
-/// draw the user's attention to it.
+/// Brings window `to` forward, and asks the system to draw the user's attention to it too, which
+/// is what a window that can't raise itself (Wayland) gets.
 fn come_forward(ctx: &egui::Context, to: ViewportId) {
     ctx.send_viewport_cmd_to(to, ViewportCommand::Focus);
     ctx.send_viewport_cmd_to(to, ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
@@ -175,12 +178,18 @@ fn inside_the_app(app: &mut RustGisApp, ctx: &egui::Context, size: egui::Vec2, f
 }
 
 /// The dialog up in the main window, and what else it may have up to be answered or used.
-type Asked = (Option<&'static str>, [bool; 5]);
+type Asked = (Option<&'static str>, [bool; 6]);
 
 /// What the main window shows to be answered or used: it comes forward when this changes.
 fn asked_of_the_main_window(app: &RustGisApp) -> Asked {
-    let up =
-        [app.ui.command_search.is_some(), app.ui.backstage, crate::saveprompt::waiting(app), app.map.deleting.is_some(), app.mb.asking()];
+    let up = [
+        app.ui.command_search.is_some(),
+        app.ui.backstage,
+        crate::saveprompt::waiting(app),
+        app.map.deleting.is_some(),
+        app.mb.asking(),
+        app.ui.shortcut_editor.capturing(),
+    ];
     (app.dialogs.open, up)
 }
 
