@@ -691,6 +691,13 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         rulers(&painter, area, page, s, &layout, pointer, &t);
         RULER
     };
+    // The page is short of something still on its way (`page_wait`): a busy mark in the view's
+    // corner, so it doesn't pass for the whole page. Its animation repaints the window, not the
+    // page's drawing.
+    if app.layout.page_wait.is_some() {
+        let at = area.right_top() + vec2(-20.0, inset + 20.0);
+        ui.put(Rect::from_center_size(at, vec2(18.0, 18.0)), egui::Spinner::new().size(18.0));
+    }
     // Status: page size, zoom and hint.
     let hint = match app.layout.tool {
         Some("polygon") => tl!("Click the frame's corners · double-click to finish · Esc to stop").to_string(),

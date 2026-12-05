@@ -297,6 +297,12 @@ fn answer_until_settled(
     panic!("the page never settled");
 }
 
+/// The busy indicators shown.
+fn spinners(h: &egui_kittest::Harness<'static, RustGisApp>) -> usize {
+    use egui_kittest::kittest::Queryable;
+    h.query_all_by_role(egui::accesskit::Role::ProgressIndicator).count()
+}
+
 fn a_tile() -> Vec<u8> {
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbaImage::from_pixel(256, 256, image::Rgba([220, 20, 20, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -312,8 +318,10 @@ fn the_desktop_page_is_drawn_before_its_tiles_and_again_as_they_land() {
     let wait = h.state().layout.page_wait.expect("drawn without waiting for the tiles");
     assert!(wait.frames, "a frame was drawn short");
     assert!(h.state().layout.texture.is_some(), "what there is of the page is shown");
+    assert_eq!(spinners(&h), 1, "the page says something is still on its way");
     let png = a_tile();
     answer_until_settled(&mut h, &rx, || Ok(png.clone()));
+    assert_eq!(spinners(&h), 0, "a whole page says nothing");
 }
 
 /// A page whose tiles fail settles, and says so once however often it was drawn (#3253).
