@@ -194,3 +194,52 @@ fn a_turn_set_past_a_full_circle_shows_within_it() {
     let (h, _, _) = pane(json!({"kind": "rectangle", "x": 10, "y": 10, "w": 30, "h": 20, "rotation": 450}), Value::Null);
     assert_eq!(h.get_by_role_and_label(Role::SpinButton, "Rotation").accesskit_node().numeric_value(), Some(90.0));
 }
+
+/// The Format pane of an element of `kind` turned to `turn`, the pane `width` points wide with its margins, as
+/// the right pane draws it.
+fn pane_of_width(kind: &str, width: f32, turn: f64) -> Harness {
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Narrow"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let added = app.run("layout.addElement", json!({"layout": li, "kind": kind, "rotation": turn})).unwrap();
+    app.layout.selected = added["element"].as_u64().map(|v| v as u32);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(width, 2400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            super::follow_project(app);
+            let t = crate::theme::Tokens::get(ui.ctx());
+            let room = ui.max_rect();
+            let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(*ui.layout()));
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut body, |ui| {
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| super::format::format(app, ui, &t));
+            });
+        },
+        app,
+    );
+    h.run_steps(8);
+    h
+}
+
+/// At the narrowest the Format pane can be dragged to (260 points) the row wraps and none of it is
+/// cut off, with a long value in the field; with room to spare it stays on one line.
+#[test]
+fn the_rotation_row_fits_the_pane() {
+    for kind in ["legend", "northArrow"] {
+        let h = pane_of_width(kind, 260.0, -135.5);
+        let field = h.get_by_role_and_label(Role::SpinButton, "Rotation").rect();
+        assert!(field.max.x <= 260.0, "{kind}: field {field:?}");
+        for quick in ["0°", "90°", "-90°"] {
+            let r = h.get_by_label(quick).rect();
+            assert!(r.max.x <= 260.0 && r.min.x >= 0.0, "{kind}: {quick} {r:?}");
+        }
+    }
+    let h = pane_of_width("northArrow", 360.0, 30.0);
+    let field = h.get_by_role_and_label(Role::SpinButton, "Rotation").rect();
+    let last = h.get_by_label("-90°").rect();
+    assert!(last.max.x <= 360.0 && last.center().y == field.center().y, "{field:?} {last:?}");
+}

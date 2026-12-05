@@ -302,7 +302,7 @@ pub(super) fn number_key(li: usize, element: u32, field: &str) -> egui::Id {
 fn rotation_row(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Element, update: &dyn Fn(&mut RustGisApp, Value)) {
     let rotation = e.rotation();
     let input_label = ui.label(tl!("Rotation"));
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut a = rotation;
         let drag = Dragged::lend(ui, number_key(li, e.id, "rotation"), &mut a);
         let r = ui
