@@ -4131,7 +4131,9 @@ pub(crate) mod tests {
         assert!(!saved.lock().unwrap().contains_key("assistant_access"));
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
         h.run_steps(4);
-        h.get_by_label("Project folder").click();
+        let menu = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").rect();
+        let near = |n: &egui_kittest::Node<'_>| (n.rect().center().y - menu.center().y).abs();
+        h.get_all_by_label("Project folder").min_by(|a, b| near(a).total_cmp(&near(b))).unwrap().click();
         h.run_steps(4);
         assert_eq!(assistant::access(h.state()), AssistantAccess::ProjectFolder);
         assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("project"));
