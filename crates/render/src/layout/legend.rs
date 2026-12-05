@@ -397,18 +397,19 @@ impl LegendRow<'_> {
     /// by the measure the legend lays its columns out in ([`text::measure_in`]), in points, so no
     /// line is wider than the width but for the slack a title has, and every resolution breaks the
     /// same ones. No line for a legend without a width, for a row without a name or label of its
-    /// own (a block of nested sizes places its values by their markers, and isn't broken), or for a
-    /// name that would take more lines than a text draws, which stays on one, as without a width.
+    /// own (a block of nested sizes places its values by their markers, and isn't broken), for a
+    /// name that fits on one, or for one that would take more lines than a text draws: those are
+    /// drawn as without a width.
     fn broken_lines(&self, size: f32, look: Look) -> (Vec<String>, f32) {
         let (Some(width), Some((shown, pt, face))) = (look.wrap, self.label(size, look)) else { return Default::default() };
         // The slack a title has, so a name exactly as wide as the width stays on one line.
         let width = (width + COLORBAR_TITLE_SLACK_MM) * PT_PER_MM;
         let measure = |t: &str| f64::from(text::measure_in(t, pt, face));
-        let lines = if !shown.contains('\n') && measure(shown) <= width {
-            vec![shown.to_string()]
-        } else {
-            crate::report::wrap_lines(shown, width, measure, MAX_TEXT_LINES)
-        };
+        // One that fits is drawn as it is: no copy of it is kept.
+        if !shown.contains('\n') && measure(shown) <= width {
+            return Default::default();
+        }
+        let lines = crate::report::wrap_lines(shown, width, measure, MAX_TEXT_LINES);
         if lines.len() > MAX_TEXT_LINES {
             return Default::default();
         }

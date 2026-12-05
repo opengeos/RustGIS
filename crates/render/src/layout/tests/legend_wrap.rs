@@ -107,6 +107,7 @@ fn a_long_name_is_broken_within_the_width_and_its_row_grows_by_its_lines() {
 fn a_name_that_fits_keeps_its_row() {
     let map = one("Parks");
     let (before, after) = (rows_of(&map, plain()), rows_of(&map, wrapping(WRAP)));
+    assert_eq!(after[0].0, Vec::<String>::new(), "no copy of a name that isn't broken");
     assert!(close(before[0].1, after[0].1));
     assert!(close(width_of(&map, plain()), width_of(&map, wrapping(WRAP))));
     assert!(drawn(&map, plain(), 600.0).data() == drawn(&map, wrapping(WRAP), 600.0).data());
@@ -200,7 +201,9 @@ fn in_one_row_the_tallest_sets_the_height_and_first_lines_align() {
     map.layers.extend(one("Parks").layers);
     let o = || LegendOptions { one_row: true, ..wrapping(WRAP) };
     let rows = rows_of(&map, o());
-    let entries: Vec<&(Vec<String>, f32)> = rows.iter().filter(|(lines, _)| lines.concat() != "").collect();
+    // The entries, of the rows the legend lays: those with a swatch.
+    let entry: Vec<bool> = legend_rows(&map, None, &o()).iter().map(|row| matches!(row, LegendRow::Plain(..))).collect();
+    let entries: Vec<&(Vec<String>, f32)> = rows.iter().zip(entry).filter(|(_, entry)| *entry).map(|(row, _)| row).collect();
     assert_eq!(entries.len(), 2);
     assert!(close(entries[0].1, entries[1].1), "{entries:?}");
     // Both patches are at the same height, beside their first lines.
