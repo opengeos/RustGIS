@@ -636,6 +636,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     outline (each such mark of a stack of markers) gets a thin one in the legend's ink. The markers
     keep the size the map draws them at, and the block is never split between columns. Class rows
     stay as rows.
+  - **Area patch shape** (`"patchShape"`: `"rectangle"`, `"rounded"` or `"circle"`; a rectangle
+    unless set): the shape of the patch of a polygon row, a classified raster's class or a layer
+    without geometry. `"rounded"` rounds its corners by a quarter of its shorter side; `"circle"`
+    is a circle as wide as that side, in the patch's middle. Fills, hatches and outlines follow
+    the shape, and rows and columns keep the patch's size. Line patches and point symbols don't
+    change.
   - **Patch size** (`"patchWidth"` 4 to 100 and `"patchHeight"` 3 to 100, in points at the default
     text size; 16 and 9 unless set; **Patch width** and **Patch height** in the Format pane):
     how wide and how tall the patch of a line or polygon row, or of a classified raster's class, is.
@@ -681,6 +687,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
     beside its swatch, since that is what labels it; classes that carry no label of their own
     (some raster classes) are then drawn as bare swatches.
+    With the names off, a layer's classes start at their column's left edge, in line with those
+    layers: each class row takes one indent (about 1.6 mm at the default text size) less room across, so
+    the legend can be narrower, by that much when the class rows decide its width.
   - **Feature counts** (`"showCounts"`, off by default): on, each class row, and the row of a
     layer drawn in one symbol, ends in the number of features it stands for, such as
     `Highway (12)`: those the layer's definition query, display filters and time window keep (the

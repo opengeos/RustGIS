@@ -2241,6 +2241,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     sizes: Default::default(),
                     patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
                     patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+                    patch_shape: Default::default(),
                     font: Default::default(),
                     font_name: None,
                     styles: Default::default(),
