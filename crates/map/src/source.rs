@@ -2154,10 +2154,10 @@ impl SourceLayer {
     /// unchanged since) noted, for this one to say under its own marks of what is already said:
     /// dates and text its reads couldn't give, their other notes, a failure and what its open gave.
     /// Nothing is taken from a copy of another opening. A read that worked on the copy clears the
-    /// failure the two shared. Whether the copy holds a window whose features are still to be looked
-    /// at for their areas, which `areas` says the layer shows: one read well that neither this layer
-    /// holds nor the last one a copy gave. As with the map view's own reads, a window come back to
-    /// after another is looked at again.
+    /// failure the two shared. Whether the copy holds a window whose ambiguous areas are still to
+    /// be said, `areas` saying the layer shows areas: one whose read counted some, that neither
+    /// this layer holds nor the last one a copy gave. As with the map view's own reads, a window
+    /// come back to after another is said again.
     pub fn take_noted(&mut self, copy: &mut SourceLayer, areas: bool) -> bool {
         self.take_open(copy);
         if !self.same_opening(copy) {
@@ -2204,9 +2204,9 @@ impl SourceLayer {
             _ => {}
         }
         let Some(read) = copy.window.as_ref().map(WindowKey::from) else { return false };
-        // A failed read shows no features; one whose row numbering alone was refused keeps them.
-        // The refusal is the failure then: it stays marked through later reads that fail.
-        if !areas || copy.error.as_deref().is_some_and(|e| e != window::ROW_ORDER_REFUSAL) {
+        // Only a read that counted ambiguous areas shows any: asked of the read itself, as the
+        // failure kept doesn't tell what it gave (a refused row numbering outlives later reads).
+        if !areas || copy.area_counts.rings == 0 {
             return false;
         }
         let noted = Some((read, copy.query.clone()));
@@ -2737,6 +2737,7 @@ mod tests {
     fn a_window_given_as_news_isnt_news_after_a_copy_held_none() {
         let mut live = super::SourceLayer::default();
         let mut copy = live.clone();
+        copy.area_counts = ambiguous();
         let extent = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
         let window = super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own: None };
         (copy.window, copy.reads) = (Some(window), 1);
@@ -2757,6 +2758,11 @@ mod tests {
         live.set_query(Some("1 = 1"), &[], &Default::default());
         (live.window, live.reads) = (Some(window), 2);
         assert!(live.take_display_news());
+    }
+
+    /// What a read that found a ring whose area is ambiguous counted.
+    fn ambiguous() -> super::AmbiguousAreas {
+        super::AmbiguousAreas { rings: 1, features: 1 }
     }
 
     fn a_window(west: f64) -> super::Window {
@@ -2781,15 +2787,27 @@ mod tests {
             let mut live = super::SourceLayer::default();
             let mut copy = live.clone();
             (copy.window, copy.reads, copy.error, copy.row_order_refused) = (Some(a_window(0.0)), 1, error.clone(), refused);
+            if !areas {
+                copy.area_counts = ambiguous();
+            }
             assert!(!live.take_noted(&mut copy, areas), "areas: {areas}, error: {error:?}");
             live.clear_error();
             assert!(looks(&mut live, a_window(0.0), 1), "areas: {areas}, error: {error:?}");
         }
+        // A whole-source draw after that failed read puts the refusal back as the failure, over a
+        // window that counted nothing.
+        let mut live = super::SourceLayer::default();
+        let mut copy = live.clone();
+        (copy.window, copy.reads, copy.row_order_refused) = (Some(a_window(0.0)), 1, true);
+        copy.error = Some("gone".into());
+        copy.clear_whole_draw_error();
+        assert!(!live.take_noted(&mut copy, true));
         // The refusal itself keeps the rows the read gave.
         let mut live = super::SourceLayer::default();
         let mut copy = live.clone();
         (copy.window, copy.reads, copy.row_order_refused) = (Some(a_window(0.0)), 1, true);
         copy.error = Some(super::window::ROW_ORDER_REFUSAL.into());
+        copy.area_counts = ambiguous();
         assert!(live.take_noted(&mut copy, true));
     }
 
@@ -2802,7 +2820,7 @@ mod tests {
         other.set_query(Some("1 = 1"), &[], &Default::default());
         other.window = Some(a_window(0.0));
         for mut live in [failed, other] {
-            let mut copy = super::SourceLayer { window: Some(a_window(0.0)), reads: 1, ..Default::default() };
+            let mut copy = super::SourceLayer { window: Some(a_window(0.0)), reads: 1, area_counts: ambiguous(), ..Default::default() };
             assert!(live.take_noted(&mut copy, true));
         }
     }
