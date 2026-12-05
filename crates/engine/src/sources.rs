@@ -511,15 +511,7 @@ impl Sources {
                 next.recent.retain(|r| !ours.iter().any(|o| same(o, r)));
                 let older = std::mem::replace(&mut next.recent, ours.clone());
                 next.recent.extend(older);
-                let displaced = next.recent.split_off(next.recent.len().min(MAX_RECENT));
-                for source in displaced {
-                    let key = key_of(list, &source);
-                    if next.kept.fields.contains_key(&key) || next.kept.extra.contains_key(&key) {
-                        let row = next.row(list, &source);
-                        next.kept.rows.entry(list).or_default().push(row);
-                        next.kept.over += 1;
-                    }
-                }
+                next.keep_recent_overflow();
                 let recent = &next.recent;
                 next.kept.fields.retain(|(l, k, a), _| still_listed(recent, l, k, a));
                 next.kept.extra.retain(|(l, k, a), _| still_listed(recent, l, k, a));
@@ -720,6 +712,19 @@ impl Sources {
         row
     }
 
+    /// Keeps any newer-version details from rows displaced by the Recent list's size limit.
+    fn keep_recent_overflow(&mut self) {
+        let displaced = self.recent.split_off(self.recent.len().min(MAX_RECENT));
+        for source in displaced {
+            let key = key_of("recent", &source);
+            if self.kept.fields.contains_key(&key) || self.kept.extra.contains_key(&key) {
+                let row = self.row("recent", &source);
+                self.kept.rows.entry("recent").or_default().push(row);
+                self.kept.over += 1;
+            }
+        }
+    }
+
     /// Notes a source just added (the most recent first, each once).
     pub fn note(&mut self, s: Source) {
         let Ok(s) = clean(s) else { return };
@@ -731,7 +736,7 @@ impl Sources {
 
         self.recent.retain(|r| !same(r, &s));
         self.recent.insert(0, s);
-        self.recent.truncate(MAX_RECENT);
+        self.keep_recent_overflow();
         let id = identity(&self.recent[0].kind, &self.recent[0].address);
         // Noted with other details, as in [`Sources::keep`].
         if changed {
@@ -2108,6 +2113,31 @@ MIIE
         other.keep("favourites", Source { kind: "file".into(), address: "/b.csv".into(), ..Source::default() }).unwrap();
         other.rebase(Some(&stored), None).unwrap();
         assert!(rustgis_data::s3_address::parse(&other.recent[0].address).unwrap().unwrap().binding.is_empty());
+    }
+
+    #[test]
+    fn noting_a_recent_source_preserves_unknown_details_on_the_displaced_row() {
+        let recent: Vec<Value> = (0..MAX_RECENT).map(|i| json!({"kind": "file", "name": "", "address": format!("/{i}.csv")})).collect();
+        for with_details in [false, true] {
+            let mut recent = recent.clone();
+            if with_details {
+                recent[MAX_RECENT - 1]["future"] = json!({"a": 1});
+                recent[MAX_RECENT - 1]["extra"] = json!({"future": 2});
+            }
+            let oldest = recent[MAX_RECENT - 1].clone();
+            let stored = json!({"recent": recent}).to_string();
+            let mut sources = Sources::from_json(&stored);
+            sources.note(Source { kind: "file".into(), address: "/new.csv".into(), ..Source::default() });
+            for rebased in [false, true] {
+                if rebased {
+                    sources.rebase(Some(&stored), Some("{}")).unwrap();
+                }
+                let saved: Value = serde_json::from_str(&sources.to_json()).unwrap();
+                assert_eq!(sources.recent.len(), MAX_RECENT);
+                assert_eq!(sources.kept.over, usize::from(with_details));
+                assert_eq!(saved["recent"].as_array().unwrap().iter().filter(|row| **row == oldest).count(), usize::from(with_details));
+            }
+        }
     }
 
     #[test]
