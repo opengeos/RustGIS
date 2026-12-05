@@ -82,6 +82,13 @@ fn a_grids_labels_go_outside_and_back_each_one_undo_step() {
     assert!(!requires_outside(&s));
 }
 
+/// On a map frame, `layout.update` takes it among the grid's options, and says so.
+#[test]
+fn a_label_position_outside_the_grids_options_says_where_it_goes() {
+    let (mut s, id) = gridded(json!({}));
+    refused(&mut s, "layout.update", json!({"element": id, "labelPosition": "outside"}), "in its \"grid\" options");
+}
+
 #[test]
 fn a_bad_label_position_is_refused() {
     let (mut s, id) = gridded(json!({}));

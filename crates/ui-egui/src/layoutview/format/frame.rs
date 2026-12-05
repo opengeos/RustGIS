@@ -343,8 +343,8 @@ fn grid_properties(app: &mut RustGisApp, ui: &mut Ui, grid: Option<&Grid>, li: u
         ui.label(tl!("Labels at"));
         ui.horizontal(|ui| {
             let outside = g.label_position == LabelPosition::Outside;
-            for (label, v) in [("Inside", false), ("Outside", true)] {
-                if ui.selectable_label(outside == v, tl!(label)).clicked() && outside != v {
+            for (label, v) in [(tl!("Inside"), false), (tl!("Outside"), true)] {
+                if ui.selectable_label(outside == v, label).clicked() && outside != v {
                     set(app, json!({"labelPosition": if v { "outside" } else { "inside" }}));
                 }
             }
