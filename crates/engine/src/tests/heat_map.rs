@@ -183,6 +183,13 @@ fn a_heat_maps_weight_reads_numbers() {
     // An expression of it too, but not one that gives numbers.
     let err = set(&mut s, "upper(label)").unwrap_err().to_string();
     assert!(err.contains("'upper(label)' gives no number"), "{err}");
+    // Null on every row is no number either; quoted text with an @ in it is judged as any text;
+    // a value only drawing gives isn't judged.
+    for none in ["nullif(1, 1)", "'@'"] {
+        assert!(set(&mut s, none).unwrap_err().to_string().contains("gives no number"), "{none}");
+    }
+    set(&mut s, "coalesce($scale, 'missing')").unwrap();
+    set(&mut s, "").unwrap();
     assert_eq!(heat(&s, "Cities").unwrap().weight, None, "unchanged");
     set(&mut s, "length(label)").unwrap();
     set(&mut s, "digits").unwrap();
@@ -239,19 +246,17 @@ fn only_the_value_out_of_range_is_said() {
     assert_eq!(p.maps[0].layers[0].aggregation.as_ref().and_then(|a| a.heat.as_ref()?.drawn_max()), Some(4.0));
 }
 
-/// A key the chosen shape doesn't take is said, and changes nothing (#882 piece 8b).
+/// A key the chosen shape doesn't take is refused, changing nothing (#882 piece 8b).
 #[test]
-fn keys_a_shape_doesnt_take_are_said() {
+fn keys_a_shape_doesnt_take_are_refused() {
     let mut s = world();
-    let said =
-        |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.text.contains("ignored")).map(|n| n.text.clone()).collect::<Vec<_>>();
-    let mark = s.notice_mark();
-    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "square", "radius": 30, "ramp": "Viridis"})).unwrap();
-    assert_eq!(said(&s, mark), ["layer.aggregation: bins don't take radius, ramp, so they were ignored"]);
-    let mark = s.notice_mark();
-    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "size": 30})).unwrap();
-    assert_eq!(said(&s, mark), ["layer.aggregation: heat maps don't take size, so it was ignored"]);
-    let mark = s.notice_mark();
     s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "radius": 30})).unwrap();
-    assert!(said(&s, mark).is_empty());
+    let err = s
+        .run("layer.aggregation", &json!({"layer": "Cities", "shape": "square", "radius": 30, "ramp": "Viridis"}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("radius, ramp are for another shape: bins don't take them"), "{err}");
+    let err = s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "size": 30})).unwrap_err().to_string();
+    assert!(err.contains("size is for another shape: a heat map doesn't take it"), "{err}");
+    assert_eq!(heat(&s, "Cities").unwrap().radius, 30.0, "unchanged");
 }
