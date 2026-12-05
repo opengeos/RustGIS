@@ -442,9 +442,17 @@ impl Session {
                 let update = msg.pointer("/params/update").unwrap_or(&Value::Null);
                 if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
                     if self.session_id.as_deref().is_some_and(|sid| msg.pointer("/params/sessionId").and_then(Value::as_str) == Some(sid)) {
-                        // An update RustGIS can't read keeps the known list, as a reply does.
-                        if let Some(models) = Models::parse(update) {
-                            self.models = Some(models);
+                        // A snapshot lists every option, so one without a model option removes it. One
+                        // whose model option RustGIS can't read keeps the known list, as a reply does.
+                        let options = update.get("configOptions").and_then(Value::as_array);
+                        match Models::parse(update) {
+                            Some(models) => self.models = Some(models),
+                            None if options.is_some_and(|o| !o.iter().any(|o| o["category"] == "model"))
+                                && self.models.as_ref().is_some_and(|models| models.config_id.is_some()) =>
+                            {
+                                self.models = None;
+                            }
+                            None => {}
                         }
                     }
                 } else {
@@ -1125,13 +1133,14 @@ mod mode_tests {
         let models = s.models().unwrap();
         assert_eq!((models.current.as_str(), models.choices.len()), ("a", 2));
 
-        // An update without a usable model option keeps them too.
-        s.line(
-            &json!({"method":"session/update","params":{"sessionId":"s","update":{
-                "sessionUpdate":"config_option_update","configOptions":[]
+        // An update whose model option can't be read keeps them too.
+        let update = |options: Value| {
+            json!({"method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"config_option_update","configOptions":options
             }}})
-            .to_string(),
-        );
+            .to_string()
+        };
+        s.line(&update(json!([{"category":"model","type":"select","id":"agent-model","currentValue":"a"}])));
         assert_eq!(s.models().unwrap().current, "a");
 
         // A change that is never answered keeps the confirmed model and the menu.
@@ -1143,6 +1152,10 @@ mod mode_tests {
         assert!(!s.changing_model());
         let models = s.models().unwrap();
         assert_eq!((models.current.as_str(), models.choices.len()), ("a", 2));
+
+        // A snapshot without a model option means the agent no longer offers one.
+        s.line(&update(json!([])));
+        assert!(s.models().is_none());
     }
 
     #[test]
