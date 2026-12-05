@@ -9580,8 +9580,9 @@ fn line_near_anchor(ctx: &Ctx<'_>, parts: &[Vec<Coord>], anchor: (f32, f32), ove
 }
 
 /// A label in a tilted view, at its place there (`at`: a place's in the view, if in sight). Its
-/// own place, or else the first of its alternatives in sight, is where it goes; the rest in sight
-/// are left to try. Left out with none in sight, or its icon out of sight.
+/// own place, or else the first of its alternatives in sight, is where it goes (on two lines, when
+/// only places for two are); the rest in sight are left to try. Left out with none in sight, or its
+/// icon out of sight.
 fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)> + Clone + Send + Sync + 'static)) -> Option<Candidate> {
     let feature = c.label.collide.callout_anchor.and_then(|[ax, ay]| at(c.label.x + ax, c.label.y + ay));
     if let Some(curves) = &mut c.curves {
@@ -9602,7 +9603,15 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
                 }
             }
         }
-        let mut first: LabelPlace = first?;
+        // With none in sight for one line, the first only two lines fit, set on two.
+        let mut first: LabelPlace = match first {
+            Some(first) => first,
+            None => {
+                let i = alternatives.iter().position(|p| p.two_only)?;
+                c.lock_stacked = true;
+                alternatives.remove(i)
+            }
+        };
         c.stack = first.way;
         first.swap(&mut c.label);
         c.alternatives = alternatives;
