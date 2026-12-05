@@ -141,32 +141,68 @@ fn a_map_label_under_a_grids_own_halo_is_left_out() {
     let map = Map::new("m");
     let view =
         View { width: fw, height: fh, pixels_per_point: ppp, camera: frame_camera(&map, Coord::new(0.0, 0.0), 2e8, 0.0, 0.0), sky: false };
-    let finished = |labels: Vec<crate::PlacedLabel>, g: &Grid| {
-        let mut pixmap = Pixmap::new((fw * ppp) as u32, (fh * ppp) as u32).unwrap();
-        pixmap.fill(tiny_skia::Color::WHITE);
-        let img = crate::Rendered {
-            pixmap,
-            labels,
-            unplaced: Vec::new(),
-            attribution: Vec::new(),
-            tiles_pending: false,
-            data_pending: false,
-            tile_errors: Vec::new(),
-            absent: Vec::new(),
-            partial: Vec::new(),
-            pending_in_place: Vec::new(),
-            recorded: None,
-            label_layers: Default::default(),
-        };
-        finish_frame(img, &map, ppp, Some((&map, &view, g, false)), &[], None).0.into_pixmap()
-    };
     let wide = clear_lines(halo(true, Some(MAGENTA), 10.0));
     let (_, boxes) = drawn(&wide);
     let (_, [x0, y0, x1, y1]) = *boxes.iter().find(|(e, _)| *e == Edge::Bottom).unwrap();
+    let label = map_label("i", 0.0, (y0 + y1) / 2.0);
+    let half = crate::text::label_width(&label) / 2.0;
+    // Past the label's end, and above it: 5 points clear of its box, within 10 points of halo.
+    let beside = crate::PlacedLabel { x: x1 + 5.0 + half, ..label.clone() };
+    let above = crate::PlacedLabel { x: (x0 + x1) / 2.0, y: y0 - 12.0, ..label };
+    for at in [beside, above] {
+        for (g, left_out) in
+            [(wide.clone(), true), (clear_lines(Grid::default().halo), false), (clear_lines(halo(false, None, 10.0)), false)]
+        {
+            let kept = finished(&map, &view, vec![at.clone()], &g).data() != finished(&map, &view, Vec::new(), &g).data();
+            assert_eq!(kept, !left_out, "{:?} at {} {}", g.halo, at.x, at.y);
+        }
+    }
+}
+
+/// An MGRS square name's halo of the grid's own leaves out a map label it would paint over, as an
+/// edge label's does; the usual border covers no more than it did.
+#[test]
+fn a_map_label_under_an_mgrs_names_own_halo_is_left_out() {
+    let (fw, fh, ppp) = (80.0 * PT_PER_MM, 80.0 * PT_PER_MM, 2.0);
+    let map = Map::new("m");
+    let at = Coord::new(8.73, 47.5);
+    let view = View { width: fw, height: fh, pixels_per_point: ppp, camera: frame_camera(&map, at, 250_000.0, 0.0, 0.0), sky: false };
+    let g = |h| Grid {
+        kind: GridKind::Measured,
+        mgrs: true,
+        step: 0.0,
+        edges: GridEdges { top: false, bottom: false, left: false, right: false },
+        label_size: rustgis_map::layout::GRID_LABEL_PT,
+        ..clear_lines(h)
+    };
+    // The name's letters, in points.
+    let (plain, _) = drawn_at(&g(halo(false, None, 1.0)), at, 250_000.0);
+    let ink: Vec<(u32, u32)> = plain
+        .pixels()
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| is_ink(p))
+        .map(|(i, _)| (i as u32 % plain.width(), i as u32 / plain.width()))
+        .collect();
+    let right = ink.iter().map(|p| p.0).max().unwrap() as f32 / 2.0;
+    let middle = (ink.iter().map(|p| p.1).min().unwrap() + ink.iter().map(|p| p.1).max().unwrap()) as f32 / 4.0;
+    // Longer than the halo reaches, so one painted over still shows apart from one left out.
+    let mut label = map_label("Trinidad", 0.0, middle);
+    label.x = right + 6.0 + crate::text::label_width(&label) / 2.0;
+    for (h, left_out) in [(halo(true, Some(MAGENTA), 10.0), true), (Grid::default().halo, false), (halo(false, None, 10.0), false)] {
+        let grid = g(h);
+        let with = finished(&map, &view, vec![label.clone()], &grid);
+        let kept = with.data() != finished(&map, &view, Vec::new(), &grid).data();
+        assert_eq!(kept, !left_out, "{h:?}");
+    }
+}
+
+/// A map label with no clearance of its own, at (`x`, `y`) points.
+fn map_label(text: &str, x: f32, y: f32) -> crate::PlacedLabel {
     let mut label = crate::PlacedLabel {
-        text: "i".into(),
-        x: 0.0,
-        y: (y0 + y1) / 2.0,
+        text: text.into(),
+        x,
+        y,
         size: 10.0,
         color: Rgba::rgb(0, 0, 0),
         halo: None,
@@ -185,16 +221,27 @@ fn a_map_label_under_a_grids_own_halo_is_left_out() {
         background: None,
     };
     label.collide.text_padding = 0.0;
-    let half = crate::text::label_width(&label) / 2.0;
-    // Past the label's end, and above it: 5 points clear of its box, within 10 points of halo.
-    let beside = crate::PlacedLabel { x: x1 + 5.0 + half, ..label.clone() };
-    let above = crate::PlacedLabel { x: (x0 + x1) / 2.0, y: y0 - 12.0, ..label };
-    for at in [beside, above] {
-        for (g, left_out) in
-            [(wide.clone(), true), (clear_lines(Grid::default().halo), false), (clear_lines(halo(false, None, 10.0)), false)]
-        {
-            let kept = finished(vec![at.clone()], &g).data() != finished(Vec::new(), &g).data();
-            assert_eq!(kept, !left_out, "{:?} at {} {}", g.halo, at.x, at.y);
-        }
-    }
+    label
+}
+
+/// A white frame of `view` finished with `labels` and grid `g`.
+fn finished(map: &Map, view: &View, labels: Vec<crate::PlacedLabel>, g: &Grid) -> Pixmap {
+    let ppp = view.pixels_per_point;
+    let mut pixmap = Pixmap::new((view.width * ppp) as u32, (view.height * ppp) as u32).unwrap();
+    pixmap.fill(tiny_skia::Color::WHITE);
+    let img = crate::Rendered {
+        pixmap,
+        labels,
+        unplaced: Vec::new(),
+        attribution: Vec::new(),
+        tiles_pending: false,
+        data_pending: false,
+        tile_errors: Vec::new(),
+        absent: Vec::new(),
+        partial: Vec::new(),
+        pending_in_place: Vec::new(),
+        recorded: None,
+        label_layers: Default::default(),
+    };
+    finish_frame(img, map, ppp, Some((map, view, g, false)), &[], None).0.into_pixmap()
 }

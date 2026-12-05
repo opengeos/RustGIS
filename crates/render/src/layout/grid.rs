@@ -222,11 +222,19 @@ impl GridPlan {
         boxes.collect()
     }
 
-    /// The area in points the labels kept and their halo cover, for what is drawn under them: their
-    /// [`GridPlan::boxes`], which already hold the usual border, grown by a halo of the grid's own.
-    pub(super) fn covered(&self) -> Vec<[f32; 4]> {
-        let reach = self.own_halo.flatten().map_or(0.0, |(_, width)| text::halo_reach_px(width as f32, self.ppp) / self.ppp);
-        self.boxes().into_iter().map(|(_, [l, t, r, b])| [l - reach, t - reach, r + reach, b + reach]).collect()
+    /// The area in points the grid's text covers, for what is drawn under it: the labels'
+    /// `boxes` ([`GridPlan::boxes`]), which already hold the usual border. A halo of the grid's own
+    /// grows them by its reach, and adds the MGRS square names', which it is drawn round too.
+    pub(super) fn covered(&self, boxes: &[(Edge, [f32; 4])]) -> Vec<[f32; 4]> {
+        let mut covered: Vec<[f32; 4]> = boxes.iter().map(|&(_, b)| b).collect();
+        let Some((_, width)) = self.own_halo.flatten() else { return covered };
+        let ppp = self.ppp;
+        covered.extend(self.squares.iter().map(|(s, x, y)| {
+            let (hw, hh) = (text::measure(s, self.mgrs_px / 1.33, true) / 2.0 / ppp, self.mgrs_px * 0.6 / ppp);
+            [x - hw, y - hh, x + hw, y + hh]
+        }));
+        let reach = text::halo_reach_px(width as f32, ppp) / ppp;
+        covered.into_iter().map(|[l, t, r, b]| [l - reach, t - reach, r + reach, b + reach]).collect()
     }
 
     /// Draws the lines, the MGRS square names and the labels on `pm`, in that order.
