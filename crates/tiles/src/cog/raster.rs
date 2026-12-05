@@ -256,7 +256,13 @@ const MAX_FAILED: usize = 4096;
 /// pushed it out draw the map as they land.
 fn tile_landed(key: (String, usize, u32), r: &Result<Bands, String>) {
     match r {
-        Err(e) if e == super::REACH_CHANGED || !crate::cache::keep_failure(e, &crate::cache::current_still()) => return,
+        Err(e)
+            if e == super::REACH_CHANGED
+                || super::revision_changed(e)
+                || !crate::cache::keep_failure(e, &crate::cache::current_still()) =>
+        {
+            return;
+        }
         Err(e) => {
             let until = Instant::now() + crate::cache::retry_wait(e, RETRY);
             remember_failed(&mut failed().lock().unwrap_or_else(|e| e.into_inner()), key, until);
@@ -715,6 +721,15 @@ mod tests {
         assert!(failed().lock().unwrap().contains_key(&key(4)), "a live server failure still waits before retrying");
         tile_landed(key(5), &Err(super::super::REACH_CHANGED.into()));
         assert!(!failed().lock().unwrap().contains_key(&key(5)), "a policy change retries without a resource cooldown");
+    }
+
+    #[test]
+    fn review_replacement_is_not_a_tile_failure() {
+        let _turn = crate::cache::turn();
+        let _alarm = crate::cache::alarm_turn();
+        let key = ("https://retired-window.example/a.tif".into(), 0, 0);
+        tile_landed(key.clone(), &Err(super::super::REMOTE_CHANGED.into()));
+        assert!(!failed().lock().unwrap().contains_key(&key), "a replacement's tile must retry immediately");
     }
 
     /// Failed tiles are forgotten with their file (a login or a connection changed: asked for at

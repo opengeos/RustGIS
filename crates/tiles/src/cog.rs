@@ -175,8 +175,29 @@ pub(super) const REACH_CHANGED: &str = "the file's network reach changed while i
 struct RemoteRevision {
     first: OnceLock<crate::cache::Validators>,
     changed: std::sync::atomic::AtomicBool,
+    validation: Mutex<Validation>,
 }
-const REMOTE_CHANGED: &str = "the remote GeoTIFF changed while it was read; reload it and run the query again";
+const REMOTE_CHANGED: &str =
+    "the remote GeoTIFF changed while it was read; add its web address again with Add Data and run the query again";
+/// A draw burst, Identify and export bands share a recent check. Every actual data response
+/// still compares its validator, even inside this window.
+const VALID_FOR: Duration = Duration::from_secs(5);
+#[derive(Default)]
+struct Validation {
+    checked: Option<Instant>,
+    waiting: Option<Vec<ValidatedThen>>,
+}
+#[derive(Clone)]
+enum Validated {
+    Done(Result<(), String>),
+    Retry,
+}
+type ValidatedThen = Box<dyn FnOnce(Result<Validated, String>) + Send>;
+type InfoThen = Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>;
+fn revision_changed(error: &str) -> bool {
+    error.ends_with(REMOTE_CHANGED)
+}
+
 impl RemoteRevision {
     fn check(&self) -> Result<(), String> {
         if self.changed.load(Ordering::Acquire) { Err(REMOTE_CHANGED.into()) } else { Ok(()) }
@@ -193,7 +214,9 @@ impl RemoteRevision {
         if !same {
             self.changed.store(true, Ordering::Release);
         }
-        self.check()
+        self.check()?;
+        self.validation.lock().unwrap_or_else(|e| e.into_inner()).checked = Some(Instant::now());
+        Ok(())
     }
     fn available(&self) -> bool {
         self.first.get().is_some_and(|v| v.etag.is_some() || v.last_modified.is_some())
@@ -544,18 +567,17 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
     }
     #[cfg(not(target_arch = "wasm32"))]
     forget_if_rewritten(url);
-    {
+    enum Next {
+        Ready(Arc<Info>, InfoThen),
+        Failed(String, Instant, InfoThen),
+        Waiting,
+        Load,
+    }
+    let next = crate::cache::change_cog_header(url, || {
         let mut i = infos().lock().unwrap_or_else(|e| e.into_inner());
-        match i.get_mut(url) {
+        let next = match i.get_mut(url) {
             Some(State::Ready(info, reach)) if *reach <= started_reach.min(crate::cache::ceiling_for(url)) => {
-                let info = info.clone();
-                drop(i);
-                if info.remote.available() && !is_local_file(url) {
-                    read(url, 0, 1, started_reach.min(info.reach), info.remote.clone(), Box::new(move |r| then(r.map(|_| info))));
-                } else {
-                    then(Ok(info));
-                }
-                return;
+                return (Next::Ready(info.clone(), then), false);
             }
             Some(State::Loading(waiting, reach)) => {
                 if *reach == started_reach {
@@ -564,19 +586,31 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                     let url = url.to_string();
                     waiting.push(crate::cache::caller_retry(Box::new(move |_| with_info_at(&url, started_reach, then))));
                 }
-                return;
+                return (Next::Waiting, false);
             }
             Some(State::Failed(e, at, reach)) if *reach == started_reach && at.elapsed() < crate::cache::retry_wait(e, RETRY) => {
-                crate::cache::notify_at(*at + crate::cache::retry_wait(e, RETRY));
-                let e = e.clone();
-                drop(i);
-                then(Err(e));
-                return;
+                Next::Failed(e.clone(), *at + crate::cache::retry_wait(e, RETRY), then)
             }
             _ => {
+                let replaces = matches!(i.get(url), Some(State::Ready(..)));
                 i.insert(url.to_string(), State::Loading(vec![then], started_reach));
+                return (Next::Load, replaces);
             }
+        };
+        (next, false)
+    });
+    match next {
+        Next::Ready(info, then) => {
+            revalidate(url, started_reach.min(info.reach), info, then);
+            return;
         }
+        Next::Failed(error, at, then) => {
+            crate::cache::notify_at(at);
+            then(Err(error));
+            return;
+        }
+        Next::Waiting => return,
+        Next::Load => {}
     }
     let key = url.to_string();
     load(
@@ -589,7 +623,8 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                 .and(r)
                 .map_err(|e| if rustgis_data::login_address::is_wrapper(&key) { crate::logins::scrub_error(&e) } else { e });
             let mut r = r;
-            let mut transient = r.as_ref().err().is_some_and(|e| !crate::cache::keep_failure(e, &crate::cache::current_still()));
+            let mut transient =
+                r.as_ref().err().is_some_and(|e| revision_changed(e) || !crate::cache::keep_failure(e, &crate::cache::current_still()));
             let waiting = {
                 let mut i = infos().lock().unwrap_or_else(|e| e.into_inner());
                 if started_reach > crate::cache::ceiling_for(&key) {
@@ -618,6 +653,67 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                 w(r.clone());
             }
             crate::cache::notify();
+        }),
+    );
+}
+
+/// Revalidation is shared per header, bounded by a short freshness window. A failed probe
+/// cannot invalidate an otherwise usable cached snapshot; actual range reads still fail on
+/// transport errors or version mismatch. Login, reach and cancellation failures never fall back.
+fn revalidate(url: &str, ceiling: crate::address::Reach, info: Arc<Info>, then: InfoThen) {
+    if let Err(error) = info.remote.check() {
+        then(Err(error));
+        return;
+    }
+    if !info.remote.available() || is_local_file(url) {
+        then(Ok(info));
+        return;
+    }
+    let mut validation = info.remote.validation.lock().unwrap_or_else(|e| e.into_inner());
+    if validation.checked.is_some_and(|at| at.elapsed() < VALID_FOR) {
+        drop(validation);
+        then(Ok(info));
+        return;
+    }
+    let key = url.to_string();
+    let header = info.clone();
+    let waiter = crate::cache::caller_retry(Box::new(move |result| match result {
+        Ok(Validated::Retry) => with_info_at(&key, ceiling, then),
+        Ok(Validated::Done(result)) => then(result.map(|()| header)),
+        Err(error) => then(Err(error)),
+    }));
+    if let Some(waiting) = &mut validation.waiting {
+        waiting.push(waiter);
+        return;
+    }
+    validation.waiting = Some(vec![waiter]);
+    drop(validation);
+    let key = url.to_string();
+    read(
+        url,
+        0,
+        1,
+        ceiling,
+        info.remote.clone(),
+        Box::new(move |_result| {
+            let answer = if crate::cache::check_still(&crate::cache::current_still()).is_err() {
+                Validated::Retry
+            } else if let Err(error) = crate::logins::check(&key) {
+                Validated::Done(Err(error.to_string()))
+            } else if ceiling > crate::cache::ceiling_for(&key) {
+                Validated::Done(Err(REACH_CHANGED.into()))
+            } else if info.remote.check().is_err() {
+                Validated::Done(info.remote.check())
+            } else {
+                // Only the probe failed: retain the existing snapshot and bound retries. No data
+                // bytes from a failed request are used. Each later data response is still checked.
+                info.remote.validation.lock().unwrap_or_else(|e| e.into_inner()).checked = Some(Instant::now());
+                Validated::Done(Ok(()))
+            };
+            let waiting = info.remote.validation.lock().unwrap_or_else(|e| e.into_inner()).waiting.take().unwrap_or_default();
+            for waiter in waiting {
+                waiter(Ok(answer.clone()));
+            }
         }),
     );
 }
@@ -1068,7 +1164,7 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
                 keep_stretch(&i, key, s.clone());
                 Ok(s)
             }
-            Err(e) if e == REMOTE_CHANGED || !crate::cache::keep_failure(&e, &crate::cache::current_still()) => Err(e),
+            Err(e) if revision_changed(&e) || !crate::cache::keep_failure(&e, &crate::cache::current_still()) => Err(e),
             Err(_) => {
                 let mut failed = i.stretch_failed.lock().unwrap_or_else(|e| e.into_inner());
                 if failed.len() >= MAX_LOOKS {
@@ -2425,6 +2521,87 @@ fn read_strips(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn review_replacement_during_header_is_retried() {
+        let _turn = crate::cache::turn();
+        let file = cog::example(64, 16);
+        let calls = Arc::new(AtomicU64::new(0));
+        let requests = calls.clone();
+        crate::cache::set_fetcher_with_origin(move |address, ceiling, done, _| {
+            let n = requests.fetch_add(1, Ordering::Relaxed);
+            let (a, b) = crate::cache::split_range(&address).1.unwrap();
+            done(Ok(crate::cache::Fetched {
+                bytes: if n == 0 { file[..8].to_vec() } else { file[a as usize..((b + 1) as usize).min(file.len())].to_vec() },
+                validators: crate::cache::Validators::from_headers(Some(if n == 0 { "\"one\"" } else { "\"two\"" }), None),
+                origin: crate::address::Origin::named(&address).narrow_reach(ceiling),
+            }));
+        });
+        let url = "https://header-replacement.example/image.tif";
+        assert!(info_blocking(url).is_err_and(|e| e.contains("changed")));
+        assert!(info_blocking(url).is_ok(), "replacement header must be read immediately, without a resource cooldown");
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        forget_file(url);
+    }
+
+    #[test]
+    fn review_cached_header_validation_is_shared_and_fresh() {
+        let _turn = crate::cache::turn();
+        let file = cog::example(32, 16);
+        crate::cache::set_fetcher_with_origin(move |address, ceiling, done, _| {
+            let (a, b) = crate::cache::split_range(&address).1.unwrap();
+            done(Ok(crate::cache::Fetched {
+                bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(),
+                validators: crate::cache::Validators::from_headers(Some("\"one\""), None),
+                origin: crate::address::Origin::named(&address).narrow_reach(ceiling),
+            }));
+        });
+        let url = "https://shared-validation.example/image.tif";
+        let info = info_blocking(url).unwrap();
+        let held = Arc::new(Mutex::new(Vec::<crate::cache::FetchedDone>::new()));
+        let hold = held.clone();
+        crate::cache::set_fetcher_with_origin(move |_, _, done, _| hold.lock().unwrap().push(done));
+        let (tx, rx) = std::sync::mpsc::channel();
+        info.remote.validation.lock().unwrap().checked = Some(Instant::now() - VALID_FOR);
+        for _ in 0..4 {
+            let tx = tx.clone();
+            with_info(url, Box::new(move |r| tx.send(r).unwrap()));
+        }
+        assert_eq!(held.lock().unwrap().len(), 1, "concurrent opens share a probe");
+        let done = held.lock().unwrap().pop().unwrap();
+        done(Ok(crate::cache::Fetched {
+            bytes: vec![0],
+            validators: crate::cache::Validators::from_headers(Some("\"one\""), None),
+            origin: crate::address::Origin::named(url),
+        }));
+        for _ in 0..4 {
+            assert!(Arc::ptr_eq(&rx.recv().unwrap().unwrap(), &info));
+        }
+        for _ in 0..20 {
+            assert!(Arc::ptr_eq(&info_blocking(url).unwrap(), &info));
+        }
+        assert!(held.lock().unwrap().is_empty(), "fresh cached opens send no probe");
+        info.remote.validation.lock().unwrap().checked = Some(Instant::now() - VALID_FOR);
+        with_info(url, Box::new(move |r| tx.send(r).unwrap()));
+        let done = held.lock().unwrap().pop().unwrap();
+        done(Err("HTTP 503".into()));
+        assert!(Arc::ptr_eq(&rx.recv().unwrap().unwrap(), &info), "a failed probe preserves a usable cached snapshot");
+        assert!(info_blocking(url).is_ok());
+        assert!(held.lock().unwrap().is_empty());
+        info.remote.validation.lock().unwrap().checked = Some(Instant::now() - VALID_FOR);
+        let (tx, rx) = std::sync::mpsc::channel();
+        with_info(url, Box::new(move |r| tx.send(r).unwrap()));
+        let done = held.lock().unwrap().pop().unwrap();
+        done(Ok(crate::cache::Fetched {
+            bytes: vec![0],
+            validators: crate::cache::Validators::from_headers(Some("\"two\""), None),
+            origin: crate::address::Origin::named(url),
+        }));
+        assert!(rx.recv().unwrap().is_err_and(|error| revision_changed(&error)));
+        assert!(info_landed(url).is_none(), "a failed version check retires the header");
+        forget_file(url);
+    }
+
     #[test]
     fn remote_ranges_prefer_strong_etags_and_do_not_invent_a_validator() {
         use crate::cache::Validators;
@@ -3726,6 +3903,7 @@ mod tests {
         let info = rx.recv().unwrap().unwrap();
         assert_eq!(info.reach, Reach::Public);
         assert!(info_landed(url).is_some());
+        info.remote.validation.lock().unwrap().checked = Some(Instant::now() - VALID_FOR);
         crate::cache::allow_named(url);
         let (tx, rx) = std::sync::mpsc::channel();
         with_info(url, Box::new(move |r| tx.send(r).unwrap()));

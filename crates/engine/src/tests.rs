@@ -36180,9 +36180,9 @@ fn remote_raster_ranges_check_the_header_version() {
             let fresh = cog::info_blocking(&url).unwrap();
             let fresh_reader = cog::area::Reader::new(fresh, url.clone()).unwrap();
             assert_eq!(fresh_reader.tile_blocking(0).unwrap().raster.bands[0].data[1], 99.0, "new header cannot reuse old decoded tiles");
-            // Replacement even when every requested tile is cached is found at the next open.
+            // Every later range still requires the validator, inside the freshness window too.
             revision.lock().unwrap().1.clear();
-            assert!(cog::info_blocking(&url).is_err_and(|e| e.contains("changed")), "a missing validator also fails");
+            assert!(fresh_reader.tile_blocking(1).is_err_and(|e| e.contains("changed")), "a missing validator also fails");
         }
     }
 }
