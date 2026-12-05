@@ -8451,14 +8451,14 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
     });
 }
 
-/// The Curve section of a raster's symbology (#3148): the layer's tone curve for the channel picked,
-/// over the histogram of the tones the layer draws before it. Drag a point to move it (the curve
-/// follows in the section; letting go runs `raster.curve` once, one Undo step, and a drag that ends
-/// any other way changes nothing), double-click to add one, right-click a point to remove it.
 /// A curve point being dragged: the channel, the point, the points as dragged, the points it
 /// started from.
 type CurveDrag = (usize, usize, Vec<[u8; 2]>, Vec<[u8; 2]>);
 
+/// The Curve section of a raster's symbology (#3148): the layer's tone curve for the channel picked,
+/// over the histogram of the tones the layer draws before it. Drag a point to move it (the curve
+/// follows in the section; letting go runs `raster.curve` once, one Undo step, and a drag that ends
+/// any other way changes nothing), double-click to add one, right-click a point to remove it.
 fn raster_curve(
     app: &mut RustGisApp,
     ui: &mut Ui,
@@ -11962,6 +11962,57 @@ pub(crate) mod tests {
         h.run_steps(2);
         assert_eq!(h.state().dialogs.open, Some("renameLayer"));
         assert_eq!(h.state().dialogs.text, "Rivers");
+    }
+
+    /// A curve drag whose channel a command changes before the release is dropped: letting go
+    /// keeps the command's points, not the drag's stale ones (#3148).
+    #[test]
+    fn a_curve_drag_never_overwrites_a_change_made_meanwhile() {
+        use egui::{Event, Modifiers, PointerButton};
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new("grey", 2, 2, vec![vec![0.0, 80.0, 160.0, 255.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        let id = app.session.map_mut().add_raster("grey", rustgis_engine::map::RasterLayer::from_path(r, "grey.tif"));
+        app.session.active_layer = Some(id);
+        // A curve set, so the Curve section opens, with a point in the middle to drag.
+        app.run("raster.curve", json!({"layer": id, "points": [[0, 0], [128, 64], [255, 255]]})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 2400.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                egui::ScrollArea::vertical().show(ui, |ui| raster_symbology(app, ui, &layer, &Tokens::light()));
+            },
+            app,
+        );
+        h.run_steps(4);
+        let rect = h.get_by_label("Tone curve").rect();
+        let at = |p: [f32; 2]| egui::pos2(rect.left() + p[0] / 255.0 * rect.width(), rect.bottom() - p[1] / 255.0 * rect.height());
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let (from, to) = (at([128.0, 64.0]), at([128.0, 160.0]));
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(button(from, true));
+        h.step();
+        for i in 1..=3 {
+            h.event(Event::PointerMoved(from + (to - from) * i as f32 / 3.0));
+            h.step();
+        }
+        // A script (or Undo) changes the channel while the drag is held.
+        h.state_mut().run("raster.curve", json!({"layer": id, "points": [[0, 0], [255, 200]]})).unwrap();
+        h.step();
+        h.event(Event::PointerMoved(to));
+        h.step();
+        h.event(button(to, false));
+        h.step();
+        let points = h.state().session.map().layer(id).and_then(|l| l.raster.as_ref()).map(|r| r.style.curve.all.clone());
+        assert_eq!(points, Some(vec![[0, 0], [255, 200]]), "the command's points survive the release");
     }
 
     /// A Shaded Relief's style pane sets its generalisation (#3145), in metres: a size smooths the
