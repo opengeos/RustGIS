@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 
-use egui::text::{ByteIndex, CharIndex, LayoutJob, LayoutSection, TextFormat};
+use egui::text::{ByteIndex, CCursor, CCursorRange, CharIndex, LayoutJob, LayoutSection, TextFormat};
 use egui::text_edit::TextEditOutput;
 use egui::{Color32, FontId};
 
@@ -45,9 +45,13 @@ pub(crate) fn collapse(script: &str, wrap: f32, open: &[RangeInclusive<usize>], 
             if wide + more <= wrap {
                 shown = (byte + c.len_utf8(), count + 1);
             }
-            if wide > wrap {
-                out.ranges.push(start + shown.0..start + text.len());
-                out.lines.push((n, shown.1));
+            // egui itself wraps half a point past `wrap` (`effective_wrap_width`).
+            if wide > wrap + 0.5 {
+                // With nothing to show beside the `…`, the line is left to wrap.
+                if shown.1 > 0 {
+                    out.ranges.push(start + shown.0..start + text.len());
+                    out.lines.push((n, shown.1));
+                }
                 break;
             }
         }
@@ -58,15 +62,24 @@ pub(crate) fn collapse(script: &str, wrap: f32, open: &[RangeInclusive<usize>], 
 /// [`collapse`] by the widths of the box's font.
 pub(crate) fn measure(ui: &egui::Ui, script: &str, wrap: f32, open: &[RangeInclusive<usize>]) -> Collapsed {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
-    // Past ASCII a character is measured laid out: `glyph_width` is 0 for one the fonts lack,
-    // which is still drawn (a stand-in, or the browser's own glyph).
+    // Each character is asked of the fonts once a call: this runs every frame, over every line.
+    let mut ascii = [None; 128];
     let mut others = HashMap::new();
     ui.fonts_mut(|f| {
         collapse(script, wrap, open, |c| {
-            if c.is_ascii() {
-                return f.glyph_width(&font, c);
+            // Past ASCII, and for a control character, measured laid out: `glyph_width` is 0 for
+            // one the fonts lack, which is still drawn (a stand-in, or the browser's own glyph).
+            let of = || {
+                if c == '\t' || (c.is_ascii() && !c.is_ascii_control()) {
+                    f.glyph_width(&font, c)
+                } else {
+                    f.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE).size().x
+                }
+            };
+            match ascii.get_mut(c as usize) {
+                Some(kept) => *kept.get_or_insert_with(of),
+                None => *others.entry(c).or_insert_with(of),
             }
-            *others.entry(c).or_insert_with(|| f.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE).size().x)
         })
     })
 }
@@ -139,26 +152,58 @@ pub(crate) fn open_lines(
 
 /// The lines (from 0) the characters `chars` of `script` start and end on.
 fn lines_of(script: &str, chars: Range<usize>) -> RangeInclusive<usize> {
-    let breaks = |n: usize| script.chars().take(n).filter(|&c| c == '\n').count();
-    breaks(chars.start)..=breaks(chars.end)
+    let (mut first, mut last) = (0, 0);
+    for (n, c) in script.chars().take(chars.end).enumerate() {
+        if c == '\n' {
+            first += usize::from(n < chars.start);
+            last += 1;
+        }
+    }
+    first..=last
 }
 
 /// After the box and its bar: another frame when this frame's keys and clicks changed the lines
-/// `laid` out open. An edit (`edited`) that did, such as a paste ending on a long line, put the
-/// cursor in a line then drawn collapsed: [`follow`] brings it into view once it is open.
+/// `laid` out open. A line that opens or closes moves the cursor's place (a paste ending on a long
+/// line, the down arrow out of an open one), so with the box typed in [`follow`] then brings the
+/// cursor into view.
 pub(crate) fn settle(
     ctx: &egui::Context,
     box_id: egui::Id,
     script: &str,
     find: &mut crate::scriptfind::Bar,
     laid: &[RangeInclusive<usize>],
-    edited: bool,
 ) {
     if open_lines(ctx, box_id, script, find) != laid {
-        if edited {
+        if ctx.memory(|m| m.has_focus(box_id)) {
             ctx.data_mut(|d| d.insert_temp(follow_key(box_id), true));
         }
         ctx.request_repaint();
+    }
+}
+
+/// After the box: a press on a collapsed line's `…`, or past it, leaves the cursor beside the `…`,
+/// where the press was, not at the far end of what is hidden (all of it takes no width, so egui
+/// reads such a press as the line's end).
+pub(crate) fn beside(ui: &egui::Ui, box_id: egui::Id, out: &TextEditOutput, collapsed: &Collapsed) {
+    // Not with Shift, which stretches the selection to what was pressed.
+    if !ui.input(|i| i.pointer.primary_pressed() && !i.modifiers.shift) || !out.response.contains_pointer() {
+        return;
+    }
+    // The box's state: the output has no cursor yet in the frame of the press that focuses it.
+    let Some(range) = crate::widgets::cursor_range(ui.ctx(), box_id).filter(|r| r.is_empty()) else { return };
+    let at = range.primary.index.0;
+    let (mut line, mut start) = (0, 0);
+    for row in &out.galley.rows {
+        let end = start + row.char_count_excluding_newline().0;
+        if let Ok(i) = collapsed.lines.binary_search_by_key(&line, |l| l.0) {
+            let shown = start + collapsed.lines[i].1;
+            if at > shown && at <= end {
+                crate::widgets::set_cursor_range(ui.ctx(), box_id, CCursorRange::one(CCursor::new(shown)));
+                return;
+            }
+        }
+        start += row.char_count_including_newline().0;
+        line += usize::from(row.ends_with_newline);
     }
 }
 

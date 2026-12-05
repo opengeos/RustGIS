@@ -2574,6 +2574,7 @@ fn script(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, fit: bool) {
             .show(ui);
         crate::scriptcollapse::paint(ui, &out, &collapsed.borrow());
         crate::scriptcollapse::follow(ui, box_id, &out);
+        crate::scriptcollapse::beside(ui, box_id, &out, &collapsed.borrow());
         crate::scriptfind::paint(ui, &out, &app.workflow.script, &mut app.workflow.script_find);
         if numbers > 0 {
             crate::scriptwindow::paint_numbers(ui, &out, f32::from(numbers));
@@ -2615,8 +2616,7 @@ fn script(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, fit: bool) {
     }
     // The box was laid out with the lines open before its own keys and clicks.
     if collapse {
-        let edited = out.inner.response.changed();
-        crate::scriptcollapse::settle(ui.ctx(), box_id, &app.workflow.script, &mut app.workflow.script_find, &open, edited);
+        crate::scriptcollapse::settle(ui.ctx(), box_id, &app.workflow.script, &mut app.workflow.script_find, &open);
     }
     // Where the box's cursor is (#2831), focused or not, on the right of a row of its own: the
     // row of buttons has no room for it in a narrow pane. The row is there before the box has a

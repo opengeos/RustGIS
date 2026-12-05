@@ -56,6 +56,19 @@ fn the_open_lines_are_left_whole() {
     assert_eq!(lines(&[0..=0, 2..=2]), [1]);
 }
 
+#[test]
+fn a_line_within_the_half_point_egui_allows_is_left_whole() {
+    assert_eq!(collapse("xxxxxxxxxx", 10.0, &[], |_| 1.04), Collapsed::default());
+    assert_eq!(collapse("xxxxxxxxxx", 10.0, &[], |_| 1.06).lines.len(), 1);
+}
+
+/// A box too narrow for one character beside the `…` wraps as it did: a line hidden whole would
+/// take no height.
+#[test]
+fn a_line_with_nothing_left_to_show_is_not_collapsed() {
+    assert_eq!(cut("abcdef", 1.5, &[]), Collapsed::default());
+}
+
 /// Laid out by egui, in the box's font: a line is collapsed exactly when it would wrap, and then
 /// takes one row, with its text and the next line's place kept.
 #[test]
@@ -73,6 +86,8 @@ fn a_collapsed_line_takes_one_row_of_the_laid_out_text() {
                 lines.push(format!("{head}{}", "z".repeat(n)));
                 lines.push(format!("{head}{}", "ab cd, ".repeat(n / 7)));
             }
+            // Control characters, drawn as a stand-in one cell wide.
+            lines.extend((10..60).map(|n| format!("{}{}", "\u{1b}\u{c}".repeat(n / 2), "x".repeat(200))));
             // Characters the fonts here lack, and tabs.
             lines.extend((10..60).map(|n| "地".repeat(n)));
             lines.extend((5..30).map(|n| "a\t".repeat(n)));
@@ -236,8 +251,82 @@ fn the_checkbox_stays_for_another_project_and_after_clear() {
     h.get_by_label("Clear").click();
     h.run();
     assert!(h.state().workflow.script_collapse);
-    crate::analysispane::start_over_in_another_project(h.state_mut());
+    h.state_mut().workflow.script = "# kept?".into();
+    h.state_mut().session.opened += 1;
+    h.run();
+    assert_eq!(h.state().workflow.script, "", "the pane started over");
     assert!(h.state().workflow.script_collapse);
+}
+
+/// Whether the box's cursor shows above the buttons under it, and where both are.
+fn cursor_in_view(h: &Harness<'static, RustGisApp>) -> (bool, String) {
+    let cursor = h.output().platform_output.ime.as_ref().map(|i| i.cursor_rect);
+    let buttons = h.get_by_label("Run").rect().top();
+    (cursor.is_some_and(|c| c.top() > 0.0 && c.bottom() < buttons), format!("{cursor:?}, the buttons at {buttons}"))
+}
+
+/// What is below a line that closes moves up: the box follows the cursor there.
+#[test]
+fn the_cursor_stays_in_view_when_it_leaves_an_open_long_line() {
+    let line = format!("map.zoomFull {{\"x\":\"{}\"}}", "y".repeat(3000));
+    let mut h = pane(&format!("# a\n{line}\n{}", "# b\n".repeat(60)));
+    turn_on(&mut h);
+    let end = 4 + line.chars().count();
+    select(&mut h, end, end);
+    h.key_press(egui::Key::ArrowLeft);
+    h.run();
+    h.key_press(egui::Key::ArrowDown);
+    h.run();
+    h.run();
+    let (seen, what) = cursor_in_view(&h);
+    assert!(seen, "{what}");
+}
+
+/// A click on the `…`, or past it, opens the line with the cursor where the click was, not at the
+/// far end of what was hidden.
+#[test]
+fn a_click_on_the_ellipsis_puts_the_cursor_beside_it() {
+    let mut h = pane(&long());
+    turn_on(&mut h);
+    let mark = h.output().shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "…" => Some(t.galley.rect.translate(t.pos.to_vec2())),
+        _ => None,
+    });
+    assert!(mark.is_some(), "a collapsed line");
+    let mark = mark.unwrap_or(egui::Rect::NOTHING);
+    h.event(egui::Event::PointerMoved(mark.center()));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: mark.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        h.step();
+    }
+    h.run();
+    let at = crate::widgets::cursor_range(&h.ctx, box_id()).map(|r| (r.primary.index.0, r.secondary.index.0));
+    assert!(at.is_some_and(|(a, b)| a == b && (20..90).contains(&a)), "{at:?}");
+    assert!(box_height(&h) > TALL, "the line opened");
+}
+
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn measure_cost() {
+    let ctx = egui::Context::default();
+    ctx.run_ui(Default::default(), |ui| {
+        for script in ["map.zoomFull {\"a\": 1} # aaaaaaaaaa\n".repeat(28_000), "# abc\n".repeat(170_000)] {
+            super::measure(ui, &script, 400.0, &[]);
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                super::measure(ui, &script, 400.0, &[]);
+            }
+            println!("{} bytes: {:?} a frame", script.len(), t.elapsed() / 20);
+        }
+    })
+    .textures_delta
+    .clear();
 }
 
 /// A paste that moves the cursor to the end of another long line: it opens, and the box follows
@@ -250,10 +339,8 @@ fn the_cursor_stays_in_view_when_a_paste_ends_on_a_long_line() {
     h.event(egui::Event::Paste(format!("\nmap.zoomFull\nmap.add {{\"x\":\"{}\"}}", "y".repeat(3000))));
     h.run();
     h.run();
-    let ime = h.output().platform_output.ime.as_ref().map(|i| (i.cursor_rect, i.rect));
-    let Some((cursor, _)) = ime else { panic!("the box has the focus") };
-    let results = h.get_by_label("Run").rect().top();
-    assert!(cursor.top() > 0.0 && cursor.bottom() < results, "{cursor:?}, the buttons at {results}");
+    let (seen, what) = cursor_in_view(&h);
+    assert!(seen, "{what}");
 }
 
 /// The `…` is drawn whole: egui clips the box's text to its widest row, and with every line short
