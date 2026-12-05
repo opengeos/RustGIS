@@ -58048,8 +58048,19 @@ fn the_rows_of_a_box_keep_their_address_range_and_box() {
     let dir = std::env::temp_dir().join(format!("rustgis-grib-rows-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("rows.rgis");
+    // Copy Path gives it without the key too.
+    let copied = k.run("layer.copyPath", &json!({})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(copied.contains("PREC.grb") && !copied.contains("RGSYNTH_rows"), "{copied}");
     k.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
     let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.contains("PREC.grb") && file.contains("grib-rows-source") && !file.contains("RGSYNTH_rows"), "{file}");
+    // Opened from that file and saved again: the source is kept, still without the key.
+    let mut o = Session::new(Project::default());
+    o.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    assert_eq!(rows(&o).map(|g| (g.bytes, g.bbox)), Some(([88, 4971], bbox)));
+    let again = dir.join("again.rgis");
+    o.run("project.saveAs", &json!({"path": again.display().to_string()})).unwrap();
+    let file = std::fs::read_to_string(&again).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(file.contains("PREC.grb") && file.contains("grib-rows-source") && !file.contains("RGSYNTH_rows"), "{file}");
 }
