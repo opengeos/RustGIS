@@ -208,12 +208,90 @@ fn nothing_is_taken_from_a_copy_read_before_the_file_was_written() {
     let mut copy = s.page_maps();
     read(copy.maps_mut());
     // As a write to the file leaves a source it keeps open (`gpkg::reset_sources`).
-    let source = s.project.maps[0].layers[0].source.as_mut().unwrap();
-    source.forget_read_notes();
-    source.reset();
+    command(&mut s, |s| {
+        let source = s.project.maps[0].layers[0].source.as_mut().unwrap();
+        source.forget_read_notes();
+        source.reset();
+    });
     let mark = s.notice_mark();
     s.land_noted(&mut copy);
     assert_eq!(said(&s, mark, "aren't dates"), 0);
+}
+
+/// A change a command makes, as far as a copy of the maps can tell.
+fn command(s: &mut Session, change: impl FnOnce(&mut Session)) {
+    s.guarded("change", true, |s| {
+        change(s);
+        Ok(Value::Null)
+    })
+    .unwrap();
+}
+
+/// Draws a new copy of the maps and lands it.
+fn page(s: &mut Session) {
+    let mut copy = s.page_maps();
+    read(copy.maps_mut());
+    s.land_noted(&mut copy);
+}
+
+#[test]
+fn nothing_noted_is_taken_from_a_copy_made_before_a_write_that_was_undone() {
+    let dir = Dir::new("undone");
+    let mut s = streamed(&shapefile(&dir, true));
+    let mut copy = s.page_maps();
+    read(copy.maps_mut());
+    command(&mut s, |s| {
+        let source = s.project.maps[0].layers[0].source.as_mut().unwrap();
+        source.forget_read_notes();
+        source.reset();
+    });
+    assert!(s.undo());
+    let mark = s.notice_mark();
+    s.land_noted(&mut copy);
+    assert_eq!(said(&s, mark, "aren't dates"), 0);
+    page(&mut s);
+    assert_eq!(said(&s, mark, "aren't dates"), 1);
+}
+
+#[test]
+fn a_copy_made_before_a_command_gives_back_only_the_source_it_opened() {
+    let dir = Dir::new("stale-open");
+    let saved = streamed(&shapefile(&dir, true));
+    let project: Project = serde_json::from_value(serde_json::to_value(&saved.project).unwrap()).unwrap();
+    let mut s = Session::new(project);
+    let mut copy = s.page_maps();
+    read(copy.maps_mut());
+    command(&mut s, |_| {});
+    let mark = s.notice_mark();
+    s.land_noted(&mut copy);
+    assert!(s.project.maps[0].layers[0].source.as_ref().unwrap().is_open());
+    assert_eq!(said(&s, mark, "aren't dates"), 0);
+    page(&mut s);
+    assert_eq!(said(&s, mark, "aren't dates"), 1);
+}
+
+#[test]
+fn a_copys_working_read_leaves_a_failure_that_came_back_since_it_was_made() {
+    let dir = Dir::new("came-back");
+    let shp = shapefile(&dir, false);
+    let mut s = streamed(&shp);
+    let remove = || {
+        std::fs::remove_file(&shp).unwrap();
+        std::fs::remove_file(shp.with_extension("dbf")).unwrap();
+    };
+    remove();
+    read_at(&mut s.project.maps, 0.4);
+    s.notice_landed_rasters();
+    let mut copy = s.page_maps();
+    shapefile(&dir, false);
+    read_at(&mut s.project.maps, 100.0);
+    remove();
+    read_at(&mut s.project.maps, 1.4);
+    s.notice_landed_rasters();
+    shapefile(&dir, false);
+    read_at(copy.maps_mut(), -100.0);
+    s.land_noted(&mut copy);
+    assert!(s.project.maps[0].layers[0].source.as_ref().unwrap().error.is_some());
 }
 
 #[test]

@@ -13,6 +13,9 @@ use crate::undo_memory::ReadRows;
 /// layers goes back to the session with [`Session::land_noted`].
 pub struct PageMaps {
     maps: Vec<Map>,
+    /// The project and revision copied ([`Session::opened`] and [`Session::revision`]): every
+    /// command, undo and redo moves them, and a copy made before gives back only what it opened.
+    made: (u64, u64),
     /// Rows the copy shares stay counted while it holds them, should the session let them go.
     _retained: ReadRows,
 }
@@ -36,24 +39,30 @@ impl Session {
                 source.leave_unsaid();
             }
         }
-        PageMaps { maps, _retained: retained }
+        PageMaps { maps, made: (self.opened, self.revision), _retained: retained }
     }
 
     /// Takes what drawing `copy` noted in its layers' sources to the live layers, and says it.
     /// What was noted leaves the copy, so landing it again after another drawing says nothing
-    /// twice; a layer removed or opened anew since keeps its own.
+    /// twice; a layer removed or opened anew since keeps its own. From a copy made before the
+    /// project changed, only the sources it opened are taken: a new copy reads again.
     pub fn land_noted(&mut self, copy: &mut PageMaps) {
         // What the layers still had to say comes first: what the copy noted may replace it.
         self.notice_landed_pixels();
+        let current = copy.made == (self.opened, self.revision);
         let mut shown = Vec::new();
         for layer in copy.maps.iter_mut().flat_map(|m| &mut m.layers) {
             let instance = layer.instance_id();
+            let areas = crate::cmd::design::has_area_display(layer);
             let live = self.project.maps.iter_mut().flat_map(|m| &mut m.layers).find(|l| l.instance_id() == instance);
             if let Some(live) = live.and_then(|l| l.source.as_mut())
                 && let Some(source) = &mut layer.source
-                && live.take_noted(source)
             {
-                shown.push(&*layer);
+                if !current {
+                    live.take_opened(source);
+                } else if live.take_noted(source, areas) {
+                    shown.push(&*layer);
+                }
             }
         }
         if let Some(message) = crate::cmd::design::display_area_messages(shown.into_iter()) {
