@@ -463,9 +463,20 @@ impl Session {
         if let Some(asked) = self.asked_model.take_if(|asked| Some(asked.id) == id) {
             if let Some(result) = msg.get("result").filter(|r| r.is_object() && msg.get("error").is_none()) {
                 if asked.uses_config {
-                    self.models = Models::parse(result);
-                    if self.models.as_ref().is_none_or(|models| models.current != asked.model) {
-                        events.push(Event::ModelChangeFailed);
+                    // The reply should list the options again; one that doesn't still accepted the
+                    // change, so the known list stays with the new choice.
+                    match Models::parse(result) {
+                        Some(models) => {
+                            if models.current != asked.model {
+                                events.push(Event::ModelChangeFailed);
+                            }
+                            self.models = Some(models);
+                        }
+                        None => {
+                            if let Some(models) = &mut self.models {
+                                models.current = asked.model;
+                            }
+                        }
                     }
                 } else if let Some(models) = &mut self.models
                     && models.config_id.is_none()
@@ -781,8 +792,8 @@ impl Session {
             return self.finish_with(report, true);
         }
         if !self.asked_mode.as_ref().is_some_and(|a| a.started.elapsed() >= web_time::Duration::from_secs(60)) {
+            // An unanswered change keeps the last confirmed model, so the menu stays to try again.
             if self.asked_model.take_if(|a| a.started.elapsed() >= web_time::Duration::from_secs(60)).is_some() {
-                self.models = None;
                 return vec![Event::ModelChangeFailed];
             }
             return Vec::new();
@@ -1111,6 +1122,22 @@ mod mode_tests {
             .to_string(),
         );
         assert_eq!(s.models().unwrap().current, "a");
+
+        // A reply without the options still accepts the change, and the list stays.
+        s.set_model("b").unwrap();
+        assert!(s.line(r#"{"id":5,"result":{}}"#).1.is_empty());
+        let models = s.models().unwrap();
+        assert_eq!((models.current.as_str(), models.choices.len()), ("b", 2));
+
+        // A change that is never answered keeps the confirmed model and the menu.
+        s.set_model("a").unwrap();
+        if let Some(asked) = &mut s.asked_model {
+            asked.started = web_time::Instant::now() - web_time::Duration::from_secs(61);
+        }
+        assert_eq!(s.poll(), [Event::ModelChangeFailed]);
+        assert!(!s.changing_model());
+        let models = s.models().unwrap();
+        assert_eq!((models.current.as_str(), models.choices.len()), ("b", 2));
     }
 
     #[test]
