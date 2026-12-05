@@ -110,6 +110,34 @@ fn a_chart_says_the_features_with_no_number_it_leaves_out() {
 }
 
 #[test]
+fn a_chart_says_the_bars_whose_statistic_is_past_a_numbers_range() {
+    let mut s = shops();
+    let id = s.map().layer_by_name("Shops").unwrap().id;
+    for _ in 0..2 {
+        s.run(
+            "edit.addFeature",
+            &json!({"layer": id, "geometry": {"type": "Point", "coordinates": [0.3, 0]}, "attributes": {"region": "W", "n": 1.7e308}}),
+        )
+        .unwrap();
+    }
+    let sum = json!({"layer": "Shops", "group": "region", "statistic": "sum", "field": "n"});
+    let said = said(&mut s, sum.clone());
+    assert!(
+        said.contains(&(
+            "Shops: 1 bar(s) left out of the chart: the sum of 'n' is past a number's range (about 1.8e308)".to_string(),
+            Some(LossCode::DroppedCalculationResult)
+        )),
+        "{said:?}"
+    );
+    let answer = s.run("info.chart", &sum).unwrap();
+    assert_eq!(answer["outOfRange"], 1);
+    assert!(bars(&answer).iter().all(|(label, _)| label != "W"));
+    // Each of them is within range: the greatest has a bar, and nothing is left out.
+    let max = json!({"layer": "Shops", "group": "region", "statistic": "max", "field": "n"});
+    assert_eq!(s.run("info.chart", &max).unwrap()["outOfRange"], 0);
+}
+
+#[test]
 fn a_chart_refuses_a_request_it_cannot_read() {
     let mut s = shops();
     for (p, why) in [

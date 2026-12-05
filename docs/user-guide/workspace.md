@@ -778,6 +778,12 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 - **Profile**: elevation profiles along clicked points or selected lines, auto-completed to the
   raster's edge, or across a line (a cross section), with gain, loss and a chart.
 - **Infographics** (Home tab) summarise what's in view: counts, totals and top categories.
+  **Chart this layer…** on a layer's card makes a bar chart of that layer: a bar per value of a
+  field, counting its features or taking the sum, mean, minimum or maximum of a numeric field,
+  over the **Whole layer** or only the features **In view**. Charts stay in the pane's Charts
+  section while the map moves, until their own close button removes them; **Edit chart** changes
+  one. They last for the session and aren't saved with the project (`info.chart` reads one chart's
+  bars).
 - **Offline**: Download Map takes the data in view into an offline area; open it to edit, then
   Sync sends changed, new and deleted features back and refreshes it. A feature changed in the
   map since the last sync and also edited or deleted offline takes the offline version, with a
