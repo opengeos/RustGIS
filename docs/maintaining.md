@@ -140,6 +140,7 @@ inline),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),
+`shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -225,6 +226,10 @@ or run the step without it.
 A label class removing duplicates (`labels.placement` with a `removeDuplicates` distance) requires
 `label-duplicates`, in a layer, a saved style or a saved `labels.placement` step: an older reader
 would place and save every label, or run the step without it.
+
+A label class stacking (`labels.placement` with `"stack": true`) requires `label-stack`, in a layer,
+a saved style or a saved `labels.placement` step: an older reader would keep its labels on one line
+and save the layer again without the setting, or run the step without it.
 
 Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"resampling":
 "nearest"`) require `tile-resampling`, so an older reader refuses them instead of drawing the layer
@@ -389,6 +394,11 @@ for the reason given for a north arrow's font.
 Projects with a layout legend whose halo is on (`halo.on` on a legend) require
 `layout-legend-halo`, so an older reader refuses them instead of drawing its texts bare and
 saving it again without (#3722). Saved commands require it as for a scale bar's halo, and a saved
+`layout.update` doesn't, for the reason given for a north arrow's font.
+
+Projects with a layout element other than a text turned (`rotation` on the element) require
+`layout-element-rotation`, so an older reader refuses them instead of drawing it upright and
+saving it again without. Saved commands require it as for a scale bar's halo, and a saved
 `layout.update` doesn't, for the reason given for a north arrow's font.
 
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a

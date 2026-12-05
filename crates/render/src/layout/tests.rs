@@ -1,6 +1,7 @@
 use super::*;
 
 mod colorbar_labels;
+mod element_rotation;
 mod legend_breaks;
 mod legend_font;
 mod legend_halo;
@@ -3424,6 +3425,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         z_factor: 1.0,
         shadow,
         sky: 0.0,
+        texture: 0.0,
         fill: 0.0,
         rock: None,
         ambient: None,
@@ -3555,6 +3557,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             z_factor: 1.0,
             shadow: 1.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -3633,6 +3636,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             z_factor: 12.0,
             shadow: 1.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -3693,6 +3697,7 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -3732,6 +3737,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -10693,7 +10699,9 @@ fn a_treemaps_key_settles_in_a_few_passes() {
     super::chart::KEY_PASSES_HELD.set(None);
     assert_eq!((held, super::chart::KEY_PASSES_TAKEN.get()), (None, 1));
     let mut c = Canvas::new(454, 756).unwrap();
-    super::chart::KEY_PASSES_HELD.set(Some(1));
+    // At this larger size some fonts fit every box on the first pass. Skip the passes to
+    // exercise the fallback regardless of the font's metrics.
+    super::chart::KEY_PASSES_HELD.set(Some(0));
     chart(&mut c, Rect::from_xywh(0.0, 0.0, 454.0, 756.0).unwrap(), &data, &look, INK, 1.0, false);
     super::chart::KEY_PASSES_HELD.set(None);
     // The largest box, at the top left, has no text of its own: its name is in the key.
