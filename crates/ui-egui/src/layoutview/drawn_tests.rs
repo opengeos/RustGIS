@@ -76,7 +76,8 @@ fn a_page_that_cannot_be_drawn_says_so_once_and_keeps_the_picture_before() {
     assert_eq!(super::tests::busy_marks(&h), 0, "a page that failed isn't still loading");
     h.run_steps(30);
     let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-    assert!(delay > std::time::Duration::from_secs(1), "no timer while nothing lands: {delay:?}");
+    // Nothing may wake the interface when something lands: it looks again by itself.
+    assert!(delay <= std::time::Duration::from_millis(250), "a timer while it waits: {delay:?}");
 
     h.state_mut().layout.redraw();
     h.run_steps(3);
@@ -128,4 +129,26 @@ fn a_page_drawn_under_an_archive_reload_says_nothing_and_is_tried_again() {
     let wait = super::PageWait { drawn: Some(10.0), ..wait };
     assert!(!super::redraw_due(wait, landed, 11.0, || false), "its pause is four times what the drawing took");
     assert!(super::redraw_due(wait, landed, 14.0, || false), "and then it is drawn again, whether or not anything landed");
+}
+
+/// The picture kept for a page that can't be drawn goes with its layout, not with its name.
+#[test]
+fn the_picture_kept_goes_with_its_layout_not_its_name() {
+    let (_dir, shp, app) = framing_a_streamed_layer();
+    let mut h = view(app);
+    break_the_page(&mut h, &shp);
+    assert!(h.state().layout.texture.is_some());
+    h.state_mut().run("layout.rename", json!({"name": "Fails", "newName": "Renamed"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().layout.texture.is_some(), "a renamed layout keeps its picture");
+
+    h.state_mut().run("layout.new", json!({"name": "Other", "template": "blank"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().layout.texture.is_some());
+    // The name of the layout shown passes to the one that can't be drawn, between two frames.
+    h.state_mut().run("layout.rename", json!({"name": "Other", "newName": "Gone"})).unwrap();
+    h.state_mut().run("layout.rename", json!({"name": "Renamed", "newName": "Other"})).unwrap();
+    h.state_mut().run("layout.activate", json!({"name": "Other"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().layout.texture.is_none(), "not the picture of the layout that had its name");
 }

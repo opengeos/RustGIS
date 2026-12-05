@@ -160,6 +160,8 @@ fn redraw_due(w: PageWait, landed: (u64, u64), now: f64, legends_pending: impl F
 #[derive(Default)]
 pub struct LayoutView {
     texture: Option<egui::TextureHandle>,
+    /// The layout ([`Layout::instance_id`]) `texture` and `key` are of.
+    pictured: u64,
     key: Option<PageKey>,
     /// What the page was drawn without: drawn again once it lands.
     page_wait: Option<PageWait>,
@@ -274,8 +276,6 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.typing.clear();
         app.layout.sent.clear();
         app.layout.viewed = None;
-        app.layout.texture = None;
-        app.layout.key = None;
         app.layout.text_warning = None;
         app.layout.section_warning = None;
         app.layout.picture_warning = None;
@@ -367,9 +367,6 @@ impl LayoutView {
         self.pictures_checked = None;
         self.profile_warning.clear();
         self.text_losses = None;
-        // Never another layout's picture, which stays when this one's page can't be drawn.
-        self.texture = None;
-        self.key = None;
         if let Some(old) = self.viewed.replace(name.to_string()) {
             self.views.insert(old, (self.zoom, self.pan));
         }
@@ -562,6 +559,13 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // now, or the texture would be keyed to the new revision but show the old layout (#325).
     let Some(layout) = shown_layout(app, li) else { return };
     let (page, s) = page_rect(&app.layout, area, &layout);
+    // The picture stays when a page can't be drawn, so it goes with its layout, whatever its name:
+    // never another's, nor another project's.
+    if app.layout.pictured != layout.instance_id() {
+        app.layout.pictured = layout.instance_id();
+        app.layout.texture = None;
+        app.layout.key = None;
+    }
 
     // Render the page at screen resolution when it changes.
     let ppp = ui.ctx().pixels_per_point();
@@ -603,8 +607,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             Err(failed) => page_failed(app, ui.ctx(), &layout.name, key, landed, started.elapsed(), *failed),
         }
     }
-    // A page that failed waits for something to land, with no timer until something has.
-    if app.layout.page_wait.is_some_and(|w| app.layout.page_error.is_none() || w.landed != landings()) {
+    // A page that failed waits too: nothing else may wake the interface when something lands.
+    if app.layout.page_wait.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     // A pan's preview is drawn as the pan starts, and let go when it ends.
