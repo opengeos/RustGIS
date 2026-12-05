@@ -8900,6 +8900,17 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     assert!(text.contains("Newer One") && text.contains("glow"), "{text}");
     // Names are the same, case aside, beyond ASCII too.
     assert!(crate::cmd::relief_presets::same("Ação", "AÇÃO"));
+    // A name held by an entry passed over is said as saved but unusable, not as no preset.
+    s.relief_presets_unread.insert("Elsewhere".into(), json!({"glow": 3}));
+    let e = s.run("raster.reliefPreset", &json!({"preset": "ELSEWHERE"})).unwrap_err();
+    assert!(e.contains("is saved, but this version can't use it"), "{e}");
+    // A kept preset with a setting a newer RustGIS saved isn't saved over, so it isn't lost.
+    s.relief_presets.remove("p6");
+    s.relief_presets.insert("Glowing".into(), json!({"altitude": 30, "glow": 1, "flats": {"amount": 0.5, "mode": "x"}}));
+    let before = (s.relief_presets.clone(), s.relief_presets_unread.clone());
+    let e = s.run("raster.saveReliefPreset", &json!({"save": "glowing"})).unwrap_err();
+    assert!(e.contains("\"Glowing\"") && e.contains("glow") && e.contains("flats.mode") && e.contains("another name"), "{e}");
+    assert_eq!((s.relief_presets.clone(), s.relief_presets_unread.clone()), before);
     // Saving over one's own kept preset works though an entry passed over has its name too; that
     // entry stays as it was, and the replacement is said, not only answered.
     s.relief_presets.insert("Mine".into(), json!({"altitude": 1}));

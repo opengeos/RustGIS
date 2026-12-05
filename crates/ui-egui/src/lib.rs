@@ -9879,12 +9879,34 @@ mod record_tests {
         assert_eq!(steps.first().map(|s| s.params["layer"].clone()), Some(json!(second)));
         assert!(app.session.notices.iter().any(|n| n.text.contains("by its number")), "the id kept is said");
         // Replayed on another map, the id names whatever layer holds it there: none on a new map,
-        // so the step is refused by name rather than applied elsewhere or passed over silently.
+        // so the step is refused rather than applied elsewhere or passed over silently.
         let recorded = steps.first().map(|s| s.params.clone()).unwrap_or_default();
         app.session.run("map.new", &json!({"name": "Other"})).unwrap();
         assert!(app.session.map().layer(second).is_none());
         let e = app.session.run("raster.reliefPreset", &recorded).unwrap_err();
-        assert!(e.contains(&second.to_string()) || e.to_lowercase().contains("layer"), "{e}");
+        assert_eq!(e, "Relief Preset: select a raster layer in the Layers pane first", "refused, not applied elsewhere");
+        // Where another raster holds that id on the other map, the step applies to it: what the
+        // notice at recording warns of.
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new("other", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let first = app.session.map_mut().add_raster("other", rustgis_engine::map::RasterLayer::from_path(r.clone(), "other.tif"));
+        app.session.active_layer = Some(first);
+        if first != second {
+            // A raster there, but none with that id: refused by the id.
+            let e = app.session.run("raster.reliefPreset", &recorded).unwrap_err();
+            assert_eq!(e, format!("no layer with id {second}"));
+        }
+        let mut held = first;
+        while held != second {
+            held = app.session.map_mut().add_raster("other", rustgis_engine::map::RasterLayer::from_path(r.clone(), "other.tif"));
+            assert!(held <= second, "ids run past {second}");
+        }
+        app.session.run("raster.reliefPreset", &recorded).unwrap();
+        assert!(matches!(
+            app.session.map().layer(second).and_then(|l| l.raster.as_ref()).map(|r| &r.style.renderer),
+            Some(rustgis_engine::map::RasterRenderer::ShadedRelief { altitude: 30.0, .. })
+        ));
     }
 
     /// A background run's `gp.finish` is recorded as the `gp.run` it finished.

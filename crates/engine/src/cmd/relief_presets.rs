@@ -187,7 +187,13 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
         Some(m) => m,
         None => settings_of(s, name).ok_or_else(|| match s.relief_presets.keys().find(|k| same(k, name)) {
             Some(key) => format!("the relief preset \"{key}\" holds no settings"),
-            None => format!("no relief preset \"{name}\": the built-in ones are {}", builtin_ids()),
+            None => match s.relief_presets_unread.keys().find(|k| same(k, name)) {
+                // Saved, but by a newer RustGIS or past what this version reads: said as such.
+                Some(held) => format!(
+                    "the relief preset \"{held}\" is saved, but this version can't use it (a newer RustGIS may have saved it, or it is past the limit of {MAX_SAVED})"
+                ),
+                None => format!("no relief preset \"{name}\": the built-in ones are {}", builtin_ids()),
+            },
         })?,
     };
     let id = s.layer_id(p)?;
@@ -373,6 +379,29 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
         let mut name = name;
         match saved.keys().find(|k| same(k, &name)).cloned() {
             Some(old) => {
+                // A preset holding settings this version doesn't apply (a newer RustGIS saved
+                // them) isn't saved over: they would be lost from the preferences.
+                let foreign: Vec<String> = saved
+                    .get(&old)
+                    .and_then(Value::as_object)
+                    .map(|m| {
+                        m.iter()
+                            .flat_map(|(k, v)| match (object_defaults(k), v) {
+                                (Some(d), Value::Object(inner)) => {
+                                    inner.keys().filter(|ik| !d.iter().any(|(dk, _)| dk == ik)).map(|ik| format!("{k}.{ik}")).collect()
+                                }
+                                _ if !LIGHT_DEFAULTS.iter().any(|(d, _)| d == k) => vec![k.clone()],
+                                _ => Vec::new(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !foreign.is_empty() {
+                    return Err(format!(
+                        "the relief preset \"{old}\" holds settings this version can't keep ({}; a newer RustGIS saved them): it is kept as it is, so save under another name",
+                        foreign.join(", ")
+                    ));
+                }
                 saved.remove(&old);
                 let said = if old == name {
                     format!("the relief preset saved as \"{old}\" is replaced")
