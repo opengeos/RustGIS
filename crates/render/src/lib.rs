@@ -2801,8 +2801,8 @@ struct Candidate {
     // Ready slots and deferred curve positions are mutually exclusive. Slot 0 is the
     // own place; alternatives keep slots 1.. even when invalid (locks name these slots).
     alternatives: Vec<LabelPlace>,
-    /// A point's label that may go on two lines where no place on one fits (#3779): which way its
-    /// own place lies from the point. Its places on two lines are made when it is placed.
+    /// A point's or a polygon's label that may go on two lines where no place on one fits (#3779,
+    /// #3849): which way its own place lies from its feature. Its places on two lines are made when it is placed.
     stack: Option<LabelPlacement>,
     /// Replaying a lock that took a place on two lines: its own place is that one.
     lock_stacked: bool,
@@ -7724,7 +7724,7 @@ fn render_frame(
                                 Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
                                 None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
                             };
-                            // After the first two places, those a point's label tries, in that order.
+                            // After the first two places, the others it tries, in the order round a point.
                             // A name wider or taller than the box of its part goes round that box
                             // (#3484), each as far off the box's side or corner. One that fits stays
                             // on its own polygon, off whose box it would read as another's: it goes
@@ -7843,7 +7843,8 @@ fn render_frame(
                                     anchors.push(own.then(|| on_map(label_point)).flatten());
                                 }
                                 anchors.extend(later.iter().map(|p: &LabelPlace| on_map((p.x, p.y))));
-                                // On two lines, each is locked by its place on one.
+                                // On two lines, each is locked by its place on one: with every slot
+                                // kept, there are `STACKING_PLACES` of them.
                                 if fixed {
                                     anchors.extend_from_within(..);
                                 }

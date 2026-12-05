@@ -387,7 +387,7 @@ pub fn commands() -> Vec<C> {
                 if others == Some(true) && !tries_other_places(held, c) {
                     return Err("otherPositions is for points, for polygons whose labels aren't curved or along a guide, and for lines placed parallel or curved without a repeat".into());
                 }
-                if stack == Some(true) && !(points || held.2) {
+                if stack == Some(true) && !(points || polygons) {
                     return Err("stack is for points and polygons".into());
                 }
                 shows_all = c.stack && c.show_all && (stack == Some(true) || show_all == Some(true));
