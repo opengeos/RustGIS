@@ -2685,7 +2685,7 @@ fn script(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, fit: bool) {
             let _ = app.run("ui.script.window", serde_json::json!({"detached": !detached}));
         }
         ui.checkbox(&mut app.workflow.script_collapse, tl!("Collapse long lines"))
-            .on_hover_text(tl!("Show each line that doesn't fit one row as its beginning and …, except the line being edited"));
+            .on_hover_text(tl!("Show each line that doesn't fit one row as its beginning and …, except the one with the cursor"));
     });
     // How tall the buttons' row was: it wraps in a narrow pane, and the box leaves it room.
     ui.data_mut(|d| d.insert_temp(script_actions_key(), actions.response.rect.height()));

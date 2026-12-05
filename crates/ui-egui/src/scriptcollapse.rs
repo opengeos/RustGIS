@@ -186,7 +186,10 @@ pub(crate) fn settle(
 /// reads such a press as the line's end).
 pub(crate) fn beside(ui: &egui::Ui, box_id: egui::Id, out: &TextEditOutput, collapsed: &Collapsed) {
     // Not with Shift, which stretches the selection to what was pressed.
-    if !ui.input(|i| i.pointer.primary_pressed() && !i.modifiers.shift) || !out.response.contains_pointer() {
+    if !ui.input(|i| i.pointer.primary_pressed() && !i.modifiers.shift)
+        || !out.response.contains_pointer()
+        || !ui.memory(|m| m.has_focus(box_id))
+    {
         return;
     }
     // The box's state: the output has no cursor yet in the frame of the press that focuses it.
