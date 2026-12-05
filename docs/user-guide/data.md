@@ -1929,8 +1929,8 @@ in a file written by hand is set to the nearest and said as it opens. In a scrip
 with its texture as one more light: the drainage network and the ridges between the valleys, at
 every scale at once and with no light direction, as [Texture Shading](analysis.md#texture-shading) draws
 them. The layer's texture is the tool's with its defaults (an exponent of 0.5, stretched between
-the 0.5 and 99.5 percentiles of its cells), `t`, 0 in the deepest valleys and 1 on the highest
-ridges, and the sun's direct light is multiplied by `1 − texture × (1 − t)`, as it is by the light
+the 0.5 and 99.5 percentiles of its cells). Its value `t` at each cell is 0 in the deepest valleys
+and 1 on the highest ridges, and the sun's direct light is multiplied by `1 − texture × (1 − t)`, as it is by the light
 its cast shadows leave: the ridges keep the sun, the valleys lose up to the strength of it, and the
 ambient light is left as it is. It is of the cells' own heights, so the mask, the Z factor and
 Generalise don't change it, and neither does the sun: moving the sun or changing the strength draws

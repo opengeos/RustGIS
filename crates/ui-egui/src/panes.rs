@@ -8210,7 +8210,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                             "Lights the relief from its heights smoothed over this many metres, so gullies fade and valleys and ranges stay; the colours keep each cell's height. 0 (none) to 10 000"
                         )),
                         13 => r.on_hover_text(tl!(
-                            "Valleys darkened and ridges kept in the sun by the terrain's texture, its drainage and ridges at every scale with no light direction, from 0 (none) to 1"
+                            "Darkens valleys and keeps ridges in the sun by the terrain's texture (its drainage and ridges, at every scale, with no light direction), from 0 (none) to 1"
                         )),
                         _ => r,
                     };
