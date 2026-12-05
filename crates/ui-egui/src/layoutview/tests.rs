@@ -223,7 +223,7 @@ fn ink_reads_no_map_or_picture() {
 /// they land, at most every `FRAMES_REDRAW_S`, without asking about legends.
 #[test]
 fn a_page_missing_tiles_is_drawn_again_as_they_land() {
-    let w = PageWait { landed: (7, 3), frames: true, drawn: 10.0, pause: FRAMES_REDRAW_S };
+    let w = PageWait { landed: (7, 3), frames: true, drawn: Some(10.0), pause: FRAMES_REDRAW_S };
     let legends = || panic!("the frames' wait doesn't ask about legends");
     assert!(redraw_due(w, (8, 3), 10.0 + FRAMES_REDRAW_S, legends), "a tile landed, long enough since the last drawing");
     assert!(!redraw_due(w, (8, 3), 10.0 + FRAMES_REDRAW_S / 2.0, legends), "a tile landed, but too soon after the last drawing");
@@ -234,7 +234,7 @@ fn a_page_missing_tiles_is_drawn_again_as_they_land() {
 /// a frame drawn short of it is drawn again too (#1534).
 #[test]
 fn a_page_missing_a_streamed_read_is_drawn_again_as_it_lands() {
-    let w = PageWait { landed: (7, 3), frames: true, drawn: 10.0, pause: FRAMES_REDRAW_S };
+    let w = PageWait { landed: (7, 3), frames: true, drawn: Some(10.0), pause: FRAMES_REDRAW_S };
     assert!(redraw_due(w, (7, 4), 10.0 + FRAMES_REDRAW_S, || false), "a read landed");
     assert!(!redraw_due(w, (7, 4), 10.0 + FRAMES_REDRAW_S / 2.0, || false), "a read landed, but too soon");
 }
@@ -243,7 +243,7 @@ fn a_page_missing_a_streamed_read_is_drawn_again_as_it_lands() {
 /// every fetch: the map's own tiles land too (#1177).
 #[test]
 fn a_page_missing_legend_pictures_is_drawn_again_once_they_land() {
-    let w = PageWait { landed: (7, 3), frames: false, drawn: 10.0, pause: FRAMES_REDRAW_S };
+    let w = PageWait { landed: (7, 3), frames: false, drawn: Some(10.0), pause: FRAMES_REDRAW_S };
     assert!(redraw_due(w, (8, 3), 10.0, || false), "the pictures landed");
     assert!(!redraw_due(w, (8, 3), 60.0, || true), "a fetch landed, but a picture is still on its way");
     assert!(!redraw_due(w, (7, 3), 60.0, || false), "nothing landed");
@@ -346,10 +346,12 @@ fn a_page_whose_tiles_fail_settles_and_says_so_once() {
 fn a_slow_page_waits_longer_before_it_is_drawn_again() {
     let ms = std::time::Duration::from_millis;
     assert_eq!(redraw_pause(ms(10)), FRAMES_REDRAW_S, "a quick page keeps the shortest pause");
-    assert_eq!(redraw_pause(ms(1000)), 5.0);
-    let w = PageWait { landed: (7, 3), frames: true, drawn: 10.0, pause: 5.0 };
-    assert!(!redraw_due(w, (8, 3), 14.0, || false), "a tile landed, but too soon after a slow drawing");
-    assert!(redraw_due(w, (8, 3), 15.0, || false), "its pause is over");
+    assert_eq!(redraw_pause(ms(1000)), 4.0);
+    let w = PageWait { landed: (7, 3), frames: true, drawn: Some(10.0), pause: 4.0 };
+    assert!(!redraw_due(w, (8, 3), 13.0, || false), "a tile landed, but too soon after a slow drawing");
+    assert!(redraw_due(w, (8, 3), 14.0, || false), "its pause is over");
+    let just = PageWait { drawn: None, ..w };
+    assert!(!redraw_due(just, (8, 3), 60.0, || false), "the pause hasn't started before a frame after the drawing");
 }
 
 /// What lands while the pointer drags on the page doesn't redraw it under the drag; it is drawn

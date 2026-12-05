@@ -129,17 +129,18 @@ struct PageWait {
     /// they land, once its `pause` is over. Legend pictures alone draw it again only once they
     /// all have, not on every fetch (the map's own tiles land too).
     frames: bool,
-    /// When it was drawn (egui's time at the start of that frame, seconds).
-    drawn: f64,
+    /// egui's time at the start of the first frame after the one that drew it, so the drawing is
+    /// over by then, whatever its frame did before it; `None` until that frame.
+    drawn: Option<f64>,
     /// Seconds from `drawn` before what lands for a frame draws it again ([`redraw_pause`]).
     pause: f64,
 }
 
-/// How long after a drawing started that took `cost` the next one for what lands may start: at
-/// least [`FRAMES_REDRAW_S`], and, as it is drawn on the interface's thread (#3253), far enough
-/// that the window is free four times as long as the drawing held it.
+/// How long after a drawing that took `cost` is over the next one for what lands may start: at
+/// least [`FRAMES_REDRAW_S`], and, as it is drawn on the interface's thread (#3253), four times as
+/// long as the drawing held the window.
 fn redraw_pause(cost: std::time::Duration) -> f64 {
-    FRAMES_REDRAW_S.max(5.0 * cost.as_secs_f64())
+    FRAMES_REDRAW_S.max(4.0 * cost.as_secs_f64())
 }
 
 /// Whether a page drawn while `w` was missing is due to be drawn again: something has landed since
@@ -147,7 +148,7 @@ fn redraw_pause(cost: std::time::Duration) -> f64 {
 /// its pause old at `now`, or only legend pictures were missing and none is still on its
 /// way (`legends_pending`, asked only then).
 fn redraw_due(w: PageWait, landed: (u64, u64), now: f64, legends_pending: impl FnOnce() -> bool) -> bool {
-    w.landed != landed && if w.frames { now - w.drawn >= w.pause } else { !legends_pending() }
+    w.landed != landed && if w.frames { w.drawn.is_some_and(|drawn| now - drawn >= w.pause) } else { !legends_pending() }
 }
 
 #[derive(Default)]
@@ -454,6 +455,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // Read before drawing: something landing while it draws is a reason to draw again.
     let landed = landings();
     let now = ui.input(|i| i.time);
+    if let Some(w) = &mut app.layout.page_wait {
+        w.drawn.get_or_insert(now);
+    }
     // Not under a drag or a frame's zoom still to be applied, which it would only make stutter.
     let busy = app.layout.drag.is_some() || app.layout.frame_zoom.is_some();
     let due = !busy
@@ -534,7 +538,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             // they are whole.
             let legends = !frames && pending.legends;
             let pause = redraw_pause(started.elapsed());
-            app.layout.page_wait = (legends || frames).then_some(PageWait { landed, frames, drawn: now, pause });
+            app.layout.page_wait = (legends || frames).then_some(PageWait { landed, frames, drawn: None, pause });
         }
     }
     if app.layout.page_wait.is_some() {
