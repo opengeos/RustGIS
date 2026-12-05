@@ -1731,6 +1731,17 @@ so reading it takes as long as decoding the whole file once. A cloud-optimised G
 web address is read in place instead, a tile at a time (see [Files on the
 web](data-formats.md#files-on-the-web)).
 
+For a remote GeoTIFF read in place (HTTP or S3), RustGIS keeps the strong ETag from the GET
+response that reads the TIFF header, or Last-Modified when there is no strong ETag, and compares
+it with later range responses.
+If that validator changes or disappears, the read fails: reload the raster and run it again.
+Decoded tiles belong to the header that read them, so a new header cannot reuse an old version's
+tiles. Last-Modified can detect changes only at the server's timestamp resolution.
+When neither validator is supplied, reading continues without a version consistency check.
+In the browser, ETag is visible only if the server exposes it with
+`Access-Control-Expose-Headers`; a hidden header is treated as absent. Use a versioned or
+immutable object address when the server cannot expose a validator.
+
 On the desktop, a tiled GeoTIFF on this computer too large to hold, with overviews, is read in
 place too: the map draws the part in view at the level it needs. Commands that make a raster from
 it read the file again as they run. **Clip** by an extent reads only the part under the extent,

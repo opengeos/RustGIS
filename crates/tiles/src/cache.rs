@@ -58,8 +58,34 @@ pub type Done = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
 #[derive(Debug)]
 pub struct Fetched {
     pub bytes: Vec<u8>,
+    pub validators: Validators,
     pub origin: crate::address::Origin,
 }
+/// Validators visible on one HTTP response. Browsers see ETag only when CORS exposes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Validators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+impl Validators {
+    /// Weak ETags cannot establish byte identity. Last-Modified is the fallback, with the
+    /// server's timestamp resolution; neither header is invented when it is absent or hidden.
+    pub fn from_headers(etag: Option<&str>, last_modified: Option<&str>) -> Self {
+        Self {
+            etag: etag
+                .map(str::trim)
+                .filter(|v| {
+                    v.strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .is_some_and(|v| v.bytes().all(|b| b == b'!' || b >= b'#' && b != 0x7f))
+                })
+                .map(str::to_string),
+            last_modified: last_modified.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string),
+        }
+    }
+}
+
 /// A policy-aware fetch completes once with bytes and their final provenance, or an error.
 pub type FetchedDone = Box<dyn FnOnce(Result<Fetched, String>) + Send>;
 /// Called once with a download's bytes or what is known of its failure (#509).
@@ -320,7 +346,7 @@ pub fn set_fetcher_omitting(f: impl Fn(String, Done, &'static [u16]) + Send + Sy
         let clean = split_range(split_tail(split_download_limit(&url).0).0).0;
         let dest = crate::s3::bound_destination(clean).ok().flatten().unwrap_or_else(|| clean.to_string());
         let origin = crate::address::Origin::named(&dest).narrow_reach(ceiling);
-        f(url, Box::new(move |r| done(r.map(|bytes| Fetched { bytes, origin }))), omit);
+        f(url, Box::new(move |r| done(r.map(|bytes| Fetched { validators: Default::default(), bytes, origin }))), omit);
     })));
 }
 
@@ -1220,8 +1246,7 @@ fn forget_resources(resources: &std::collections::HashSet<String>, bases: &std::
 /// derived styles. Call only after uncached validation succeeds. Older answers are discarded.
 pub fn reload_archive(url: &str) {
     let mut epochs = archive_epochs().lock().unwrap_or_else(|e| e.into_inner());
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    epochs.insert(url.to_string(), NEXT.fetch_add(1, Ordering::Relaxed));
+    epochs.insert(url.to_string(), next_archive_revision());
     lock().forget_archive(url);
     let abandoned = crate::pmtiles::reload_archive(url);
     crate::mbtiles::reload_archive(url);
@@ -1229,6 +1254,25 @@ pub fn reload_archive(url: &str) {
     drop(epochs);
     // Dropping callbacks can complete tile answers and start queued reads: never under locks.
     drop(abandoned);
+    notify();
+}
+
+fn next_archive_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Retire a COG header and its rendered tiles as one cache revision. The predicate only
+/// changes the header table: no I/O or callbacks under the archive revision lock. A late
+/// response from the retired header cannot remove a newer header or land old rendered tiles.
+pub(crate) fn retire_cog(url: &str, retire: impl FnOnce() -> bool) {
+    let mut epochs = archive_epochs().lock().unwrap_or_else(|e| e.into_inner());
+    if !retire() {
+        return;
+    }
+    epochs.insert(url.to_string(), next_archive_revision());
+    lock().forget_archive(url);
+    drop(epochs);
     notify();
 }
 
@@ -1519,7 +1563,7 @@ fn fetch_tile(url: String, host: String, want: Want, omit: &'static [u16], epoch
         return;
     }
     let origin = crate::address::Origin::named(&url);
-    let done: Done = Box::new(move |r| done(r.map(|bytes| Fetched { bytes, origin })));
+    let done: Done = Box::new(move |r| done(r.map(|bytes| Fetched { validators: Default::default(), bytes, origin })));
     // A tile from a PMTiles archive is read from the archive, by range.
     if crate::pmtiles::is_tile(&url) {
         crate::pmtiles::fetch(&url, done);
@@ -2091,7 +2135,7 @@ fn poster() -> &'static Mutex<Option<Arc<Poster>>> {
 pub fn set_poster(f: impl Fn(String, crate::address::Reach, String, Done) + Send + Sync + 'static) {
     set_poster_with_origin(move |url, ceiling, body, done| {
         let origin = crate::address::Origin::named(&url).narrow_reach(ceiling);
-        f(url, ceiling, body, Box::new(move |r| done(r.map(|bytes| Fetched { bytes, origin }))));
+        f(url, ceiling, body, Box::new(move |r| done(r.map(|bytes| Fetched { validators: Default::default(), bytes, origin }))));
     });
 }
 
@@ -2312,12 +2356,16 @@ pub(crate) fn fetch_counted(url: String, done: Done) {
 
 /// Counts a range read while retaining its reader's starting network ceiling.
 pub(crate) fn fetch_counted_with_ceiling(url: String, ceiling: crate::address::Reach, done: Done) {
+    fetch_counted_fetched(url, ceiling, Box::new(move |r| done(r.map(|f| f.bytes))));
+}
+
+pub(crate) fn fetch_counted_fetched(url: String, ceiling: crate::address::Reach, done: FetchedDone) {
     IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
     fetch_reached(
         url,
         ceiling,
         Box::new(move |r| {
-            done(r.map(|f| f.bytes));
+            done(r);
             finished();
         }),
         &[],
@@ -3352,7 +3400,7 @@ mod native {
             }
             crate::logins::check(url).map_err(str::to_string)?;
             let origin = Origin { url: bound, reach: reached.min(ceiling) };
-            Ok(Fetched { bytes: buf, origin })
+            Ok(Fetched { validators: Default::default(), bytes: buf, origin })
         })();
         diagnostics
             .record(answer)
@@ -3720,14 +3768,16 @@ mod native {
         let mut attempt = || -> Result<Fetched, Failure> {
             super::check_current()?;
             if crate::mbtiles::is_tile(url) {
-                return crate::mbtiles::read_local(url).map(|bytes| Fetched { bytes, origin: Origin::named(url) }).map_err(Failure::from);
+                return crate::mbtiles::read_local(url)
+                    .map(|bytes| Fetched { validators: Default::default(), bytes, origin: Origin::named(url) })
+                    .map_err(Failure::from);
             }
             if let Some(local) = url.strip_prefix(LOCAL) {
                 let (path, range) = super::split_range(local);
                 let (a, b) = range.ok_or("a local read without a range")?;
                 let len = super::range_len(a, b).ok_or("a local read with an overflowing range")?;
                 return crate::pmtiles::read_file(path, a, len)
-                    .map(|bytes| Fetched { bytes, origin: Origin::named(url) })
+                    .map(|bytes| Fetched { validators: Default::default(), bytes, origin: Origin::named(url) })
                     .map_err(Failure::from);
             }
             let (url, limit) = super::split_download_limit(url);
@@ -3890,8 +3940,12 @@ mod native {
             };
             let retained = if same_origin || crate::s3::split_anonymous(url).1 { crate::address::inherit(url, &at)? } else { at };
             let origin = Origin { url: retained, reach: ceiling };
+            let validators = super::Validators::from_headers(
+                resp.headers().get("etag").and_then(|v| v.to_str().ok()),
+                resp.headers().get("last-modified").and_then(|v| v.to_str().ok()),
+            );
             if resp.status().as_u16() == 204 {
-                return Ok(Fetched { bytes: Vec::new(), origin });
+                return Ok(Fetched { validators, bytes: Vec::new(), origin });
             }
             // A range asked for and the whole file answered (200): fine for a range from the start
             // that holds the whole file (a small archive's header read), cut to the range; otherwise
@@ -3930,7 +3984,7 @@ mod native {
                 if buf.len() > max {
                     return Err(format!("larger than {max} bytes").into());
                 }
-                return Ok(Fetched { bytes: buf, origin });
+                return Ok(Fetched { validators, bytes: buf, origin });
             }
             // ureq limits the wire bytes; `take` also caps the decoded bytes when gzip expands them.
             let total = body_length(&resp);
@@ -3948,7 +4002,7 @@ mod native {
                 }
                 buf.truncate(usize::try_from(len).unwrap_or(usize::MAX));
             }
-            Ok(Fetched { bytes: buf, origin })
+            Ok(Fetched { validators, bytes: buf, origin })
         };
         let (plain, tail) = super::split_tail(super::split_download_limit(url).0);
         let ranged = tail.is_some() || super::split_range(plain).1.is_some();
@@ -4908,7 +4962,11 @@ mod tests {
         let sent = ceilings.clone();
         set_fetcher_with_origin(move |_, ceiling, done, _| {
             sent.lock().unwrap().push(ceiling);
-            done(Ok(Fetched { bytes: vec![1], origin: Origin { url: "https://pictures.example/a.png".into(), reach: Reach::Local } }));
+            done(Ok(Fetched {
+                validators: Default::default(),
+                bytes: vec![1],
+                origin: Origin { url: "https://pictures.example/a.png".into(), reach: Reach::Local },
+            }));
         });
         let (tx, rx) = std::sync::mpsc::channel();
         let public = tx.clone();
@@ -6697,7 +6755,7 @@ Connection: close
             let check = crate::address::check_reach(normalized, ceiling);
             done(check.map(|_| {
                 observed.lock().unwrap().push((normalized.to_string(), ceiling));
-                Fetched { bytes: b"{}".to_vec(), origin: crate::address::Origin::named(normalized) }
+                Fetched { validators: Default::default(), bytes: b"{}".to_vec(), origin: crate::address::Origin::named(normalized) }
             }));
         });
         let root = "https://public.example\\@localhost/style.json";
@@ -6737,7 +6795,7 @@ Connection: close
             let origin = crate::address::Origin::named(plain);
             let origin = if retained { origin.retain_binding(&bound).unwrap() } else { origin };
             set_fetcher_with_origin(move |_, _, done, _| {
-                done(Ok(Fetched { bytes: Vec::new(), origin: origin.clone() }));
+                done(Ok(Fetched { validators: Default::default(), bytes: Vec::new(), origin: origin.clone() }));
             });
             let (tx, rx) = std::sync::mpsc::channel();
             fetch_reached(bound.clone(), crate::address::Reach::Local, Box::new(move |r| tx.send(r).unwrap()), &[]);
@@ -6797,7 +6855,7 @@ Connection: close
             sent.lock().unwrap().push((url.clone(), ceiling));
             done(if url.ends_with("/public") || ceiling == Reach::Local && url.ends_with("/ready") {
                 let bytes: &[u8] = if ceiling == Reach::Public { br#"{"reach":"public"}"# } else { br#"{"reach":"local"}"# };
-                Ok(Fetched { bytes: bytes.to_vec(), origin: Origin { url, reach: ceiling } })
+                Ok(Fetched { validators: Default::default(), bytes: bytes.to_vec(), origin: Origin { url, reach: ceiling } })
             } else if url.ends_with("/retry") {
                 let seconds = if ceiling == Reach::Local { "120" } else { "30" };
                 Err(crate::failure::with_retry_after("http status: 429".into(), 429, Some(seconds)))
@@ -6913,7 +6971,7 @@ Connection: close
             if ceiling == Reach::Public {
                 tx.send(done).unwrap();
             } else {
-                done(Ok(Fetched { bytes: b"{}".to_vec(), origin: Origin { url, reach: Reach::Local } }));
+                done(Ok(Fetched { validators: Default::default(), bytes: b"{}".to_vec(), origin: Origin { url, reach: Reach::Local } }));
             }
         });
         let from = Origin::named("https://public-style.example/style.json");
@@ -8059,7 +8117,7 @@ Connection: close
         set_fetcher_with_origin(move |url, ceiling, done, _| {
             log.lock().unwrap().push((resource_of(&url).to_string(), ceiling));
             let origin = crate::address::Origin { url: resource_of(&url).to_string(), reach: ceiling };
-            done(Ok(Fetched { bytes: b"{}".to_vec(), origin }));
+            done(Ok(Fetched { validators: Default::default(), bytes: b"{}".to_vec(), origin }));
         });
         let head_seen: Arc<Mutex<Vec<(String, crate::address::Reach)>>> = Arc::default();
         let head_log = head_seen.clone();

@@ -339,7 +339,7 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
         let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
         for &c in &chunks {
             let key = (file.to_string(), level, c);
-            match t.used(&key, info.reach) {
+            match t.used(&key, info.reach, info.id) {
                 Some(b) => {
                     kept.insert(c, b);
                 }
@@ -375,7 +375,7 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
         let key = (file.to_string(), level, c);
         get_tile(info.clone(), file.to_string(), level, c, Box::new(move |r| tile_landed(key, &r)));
         // A tile the file leaves out (a sparse file's) is kept at once: not waited for.
-        if let Some(b) = tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), level, c), info.reach) {
+        if let Some(b) = tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), level, c), info.reach, info.id) {
             kept.insert(c, b);
         }
     }
@@ -392,7 +392,8 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
     // Until they arrive, its missing tiles show the levels kept (the one zoomed from), not holes.
     if !gaps.is_empty() {
         // The tiles kept, looked up one at a time: the cache isn't held while the gaps fill.
-        let kept = |o: usize, c: u32| tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), o, c), info.reach);
+        let kept =
+            |o: usize, c: u32| tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), o, c), info.reach, info.id);
         stand_in(&info, level, (c0, c1), (r0, r1), bands, &mut data, &gaps, kept);
     }
     let t = info.layout.transform_of(l);
@@ -565,6 +566,8 @@ mod tests {
         let Ok(Parse::Done(layout)) = layout(&Sparse::default().with(0, file)) else { panic!("not a COG") };
         let transformer = layout.crs.transformer().unwrap();
         Info {
+            id: super::super::next_header(),
+            remote: Arc::default(),
             layout: *layout,
             header: Sparse::default(),
             reach: crate::address::Reach::Local,
@@ -661,7 +664,7 @@ mod tests {
         let file = "test://stand-in.tif";
         // Level 1 (32 a side) kept: its tile 0 is level 0's pixels 0 to 32, all 7.
         let mut t = Tiles::default();
-        let _ = t.keep((file.to_string(), 1, 0), Arc::new(vec![vec![7.0; 16 * 16]].into()), 256, crate::address::Reach::Local);
+        let _ = t.keep((file.to_string(), 1, 0), Arc::new(vec![vec![7.0; 16 * 16]].into()), 256, crate::address::Reach::Local, info.id);
         // Level 0's tile 0 here, one pixel of it no data; tile 1, right of it, not yet.
         let mut own = vec![3.0; 16 * 16];
         own[16 + 1] = f32::NAN;
@@ -669,7 +672,7 @@ mod tests {
         let (cols, rows) = ((0, 32), (0, 16));
         let (mut data, gaps) = assemble(&info, 0, cols, rows, &[0], |c| (c == 0).then(|| own.clone()));
         assert_eq!(gaps.len(), 1);
-        stand_in(&info, 0, cols, rows, &[0], &mut data, &gaps, |o, c| t.used(&(file.to_string(), o, c), info.reach));
+        stand_in(&info, 0, cols, rows, &[0], &mut data, &gaps, |o, c| t.used(&(file.to_string(), o, c), info.reach, info.id));
         let at = |x: usize, y: usize| data[0][y * 32 + x];
         assert_eq!((at(0, 0), at(20, 5), at(31, 15)), (3.0, 7.0, 7.0), "tile 1 from level 1");
         assert!(at(1, 1).is_nan(), "tile 0's no-data pixel stays empty");
@@ -804,7 +807,7 @@ mod tests {
         info.reach = crate::address::Reach::Public;
         let url = "https://cog-window-reload.example/a.tif";
         let key = (url.to_string(), 0, 0);
-        super::super::tiles().lock().unwrap().keep(key, Arc::new(vec![vec![99.0; 256]].into()), 256, crate::address::Reach::Local);
+        super::super::tiles().lock().unwrap().keep(key, Arc::new(vec![vec![99.0; 256]].into()), 256, crate::address::Reach::Local, info.id);
         crate::cache::restrict_to_public("https://cog-window-reload.example/{s}.tif");
         super::super::infos()
             .lock()

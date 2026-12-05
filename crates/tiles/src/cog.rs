@@ -169,8 +169,46 @@ pub fn is_tile(url: &str) -> bool {
 /// A policy change retires a read without classifying the resource as failed.
 pub(super) const REACH_CHANGED: &str = "the file's network reach changed while it was loading; retry the read";
 
+/// All ranges decoded with one header share this identity, including in-flight responses.
+/// An unavailable validator remains unchecked; a mismatch permanently retires this header.
+#[derive(Default)]
+struct RemoteRevision {
+    first: OnceLock<crate::cache::Validators>,
+    changed: std::sync::atomic::AtomicBool,
+}
+const REMOTE_CHANGED: &str = "the remote GeoTIFF changed while it was read; reload it and run the query again";
+impl RemoteRevision {
+    fn check(&self) -> Result<(), String> {
+        if self.changed.load(Ordering::Acquire) { Err(REMOTE_CHANGED.into()) } else { Ok(()) }
+    }
+    fn observe(&self, got: crate::cache::Validators) -> Result<(), String> {
+        let first = self.first.get_or_init(|| got.clone());
+        let same = if first.etag.is_some() {
+            first.etag == got.etag
+        } else if first.last_modified.is_some() {
+            first.last_modified == got.last_modified
+        } else {
+            true
+        };
+        if !same {
+            self.changed.store(true, Ordering::Release);
+        }
+        self.check()
+    }
+    fn available(&self) -> bool {
+        self.first.get().is_some_and(|v| v.etag.is_some() || v.last_modified.is_some())
+    }
+}
+
+fn next_header() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// What a COG holds, ready to draw from.
 pub struct Info {
+    id: u64,
+    remote: Arc<RemoteRevision>,
     /// A descendant read never exceeds the ceiling under which its header was requested.
     reach: crate::address::Reach,
     pub layout: Layout,
@@ -261,12 +299,10 @@ fn infos() -> &'static Mutex<HashMap<String, State>> {
 type Bands = Arc<cog::Tile>;
 
 enum TileState {
-    /// Decoded: its bands, how many samples they hold, and when it was last used (see
-    /// [`Tiles::clock`]).
-    Ready(Bands, usize, u64, crate::address::Reach),
-    /// Being read: who waits for it, the reach it is read under, and the header (`Info`, by its
-    /// address, alive while the read is) it is decoded with.
-    Loading(Vec<Box<dyn FnOnce(Result<Bands, String>) + Send>>, crate::address::Reach, usize),
+    /// Decoded: its bands, sample count, last use, reach and unique header identity.
+    Ready(Bands, usize, u64, crate::address::Reach, u64),
+    /// Being read: waiters, starting reach and unique identity of the header it decodes with.
+    Loading(Vec<Box<dyn FnOnce(Result<Bands, String>) + Send>>, crate::address::Reach, u64),
 }
 
 #[derive(Default)]
@@ -284,11 +320,13 @@ struct Tiles {
 
 impl Tiles {
     /// A tile ready, marked as just used.
-    fn used(&mut self, key: &(String, usize, u32), ceiling: crate::address::Reach) -> Option<Bands> {
+    fn used(&mut self, key: &(String, usize, u32), ceiling: crate::address::Reach, header: u64) -> Option<Bands> {
         self.clock += 1;
         let now = self.clock;
         match self.map.get_mut(key) {
-            Some(TileState::Ready(b, _, used, reach)) if *reach <= ceiling.min(crate::cache::ceiling_for(&key.0)) => {
+            Some(TileState::Ready(b, _, used, reach, from))
+                if *from == header && *reach <= ceiling.min(crate::cache::ceiling_for(&key.0)) =>
+            {
                 self.order.remove(used);
                 *used = now;
                 self.order.insert(now, key.clone());
@@ -300,23 +338,30 @@ impl Tiles {
 
     /// Keeps a tile ready, making room for it past [`BUDGET`] (the tiles used longest ago go);
     /// returns what was kept under its key before.
-    fn keep(&mut self, key: (String, usize, u32), bands: Bands, samples: usize, reach: crate::address::Reach) -> Option<TileState> {
+    fn keep(
+        &mut self,
+        key: (String, usize, u32),
+        bands: Bands,
+        samples: usize,
+        reach: crate::address::Reach,
+        header: u64,
+    ) -> Option<TileState> {
         // Kept under this key already: counted once.
         let before = self.map.remove(&key);
-        if let Some(TileState::Ready(_, n, used, _)) = &before {
+        if let Some(TileState::Ready(_, n, used, _, _)) = &before {
             self.samples = self.samples.saturating_sub(*n);
             self.order.remove(used);
         }
         while self.samples + samples > BUDGET {
             let Some((_, k)) = self.order.pop_first() else { break };
-            if let Some(TileState::Ready(_, n, _, _)) = self.map.remove(&k) {
+            if let Some(TileState::Ready(_, n, _, _, _)) = self.map.remove(&k) {
                 self.samples = self.samples.saturating_sub(n);
             }
         }
         self.clock += 1;
         self.samples += samples;
         self.order.insert(self.clock, key.clone());
-        self.map.insert(key, TileState::Ready(bands, samples, self.clock, reach));
+        self.map.insert(key, TileState::Ready(bands, samples, self.clock, reach, header));
         before
     }
 }
@@ -377,7 +422,7 @@ fn forget_file_in(t: &mut Tiles, url: &str) {
 fn forget_files_in(t: &mut Tiles, of: impl Fn(&str) -> bool) {
     let mut freed = 0;
     t.map.retain(|(u, _, _), s| match s {
-        TileState::Ready(_, n, _, _) if of(u) => {
+        TileState::Ready(_, n, _, _, _) if of(u) => {
             freed += *n;
             false
         }
@@ -505,7 +550,11 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
             Some(State::Ready(info, reach)) if *reach <= started_reach.min(crate::cache::ceiling_for(url)) => {
                 let info = info.clone();
                 drop(i);
-                then(Ok(info));
+                if info.remote.available() && !is_local_file(url) {
+                    read(url, 0, 1, started_reach.min(info.reach), info.remote.clone(), Box::new(move |r| then(r.map(|_| info))));
+                } else {
+                    then(Ok(info));
+                }
                 return;
             }
             Some(State::Loading(waiting, reach)) => {
@@ -575,7 +624,11 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
 
 /// Reads `len` bytes at `at` of the file at `url`: by range from its web address, or from the
 /// file on this computer that a local path names ([`is_local_file`]).
-fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, done: Done) {
+fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Arc<RemoteRevision>, done: Done) {
+    if let Err(e) = remote.check() {
+        done(Err(e));
+        return;
+    }
     if len == 0 {
         done(Ok(Vec::new()));
         return;
@@ -599,7 +652,27 @@ fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, done: Done
         crate::cache::fetch_local(format!("{url}{RANGE}{at}-{end}"), done);
         return;
     }
-    crate::cache::fetch_counted_with_ceiling(format!("{url}{RANGE}{at}-{end}"), ceiling, done);
+    let file = url.to_string();
+    crate::cache::fetch_counted_fetched(
+        format!("{url}{RANGE}{at}-{end}"),
+        ceiling,
+        Box::new(move |r| {
+            let r = r.and_then(|f| remote.observe(f.validators).map(|()| f.bytes));
+            if remote.changed.load(Ordering::Acquire) {
+                // Retire only this header. A late response from it cannot evict a new header.
+                crate::cache::retire_cog(&file, || {
+                    let mut all = infos().lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(all.get(&file), Some(State::Ready(i, _)) if Arc::ptr_eq(&i.remote, &remote)) {
+                        all.remove(&file);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            done(r);
+        }),
+    );
 }
 
 /// Whether `url` names a GeoTIFF on this computer, by its full path: the desktop reads a large
@@ -695,22 +768,32 @@ fn header_length(announced: Option<u64>) -> u64 {
 /// Reads a file's first `len` bytes, then whatever more the IFDs need.
 fn read_header(url: String, len: u64, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
     let u = url.clone();
+    let remote = Arc::new(RemoteRevision::default());
+    let revision = remote.clone();
     read(
         &url,
         0,
         len,
         ceiling,
+        revision,
         Box::new(move |r| match r {
-            Ok(b) if cog::is_tiff(&b) => step(u, Sparse::default().with(0, b), 0, ceiling, done),
+            Ok(b) if cog::is_tiff(&b) => step(u, Sparse::default().with(0, b), 0, ceiling, remote, done),
             Ok(_) => done(Err(message_with_address(&u, "not a GeoTIFF"))),
             Err(e) => done(Err(message_with_address(&u, &e))),
         }),
     );
 }
 
-fn step(url: String, have: Sparse, rounds: usize, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
+fn step(
+    url: String,
+    have: Sparse,
+    rounds: usize,
+    ceiling: crate::address::Reach,
+    remote: Arc<RemoteRevision>,
+    done: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>,
+) {
     match cog::layout(&have) {
-        Ok(Parse::Done(layout)) => stats(url, have, *layout, ceiling, done),
+        Ok(Parse::Done(layout)) => stats(url, have, *layout, ceiling, remote, done),
         Ok(Parse::NotTiled(why)) => done(Err(format!("{NOT_COG}: {why}"))),
         Ok(Parse::Need(a, b)) => {
             let Some(len) = header_read(&have, a, b, rounds) else {
@@ -723,14 +806,15 @@ fn step(url: String, have: Sparse, rounds: usize, ceiling: crate::address::Reach
                 a,
                 len,
                 ceiling,
+                remote.clone(),
                 Box::new(move |r| match r {
                     // Nothing more to read: the file ends at or before `a`. Read again knowing so, a
                     // tag that points past the end (an optional one, GDAL's metadata or a colour
                     // table) is left out and said, as the whole-file read does; one the image needs
                     // fails to decode. Once only: a file whose length is known isn't asked past it.
-                    Ok(more) if more.is_empty() && !have.len_known() => step(u, have.with_len(a), rounds + 1, ceiling, done),
+                    Ok(more) if more.is_empty() && !have.len_known() => step(u, have.with_len(a), rounds + 1, ceiling, remote, done),
                     Ok(more) if more.is_empty() => done(Err(message_with_address(&u, "the GeoTIFF is cut short"))),
-                    Ok(more) => step(u, have.with(a, more), rounds + 1, ceiling, done),
+                    Ok(more) => step(u, have.with(a, more), rounds + 1, ceiling, remote, done),
                     Err(e) => done(Err(message_with_address(&u, &e))),
                 }),
             );
@@ -773,6 +857,7 @@ fn stats(
     header: Sparse,
     layout: Layout,
     ceiling: crate::address::Reach,
+    remote: Arc<RemoteRevision>,
     done: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>,
 ) {
     let transformer = match layout.crs.transformer() {
@@ -826,6 +911,8 @@ fn stats(
     };
     let bytes = layout.data_type == "UInt8";
     let info = Arc::new(Info {
+        id: next_header(),
+        remote,
         reach: ceiling,
         layout,
         header,
@@ -981,7 +1068,7 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
                 keep_stretch(&i, key, s.clone());
                 Ok(s)
             }
-            Err(e) if !crate::cache::keep_failure(&e, &crate::cache::current_still()) => Err(e),
+            Err(e) if e == REMOTE_CHANGED || !crate::cache::keep_failure(&e, &crate::cache::current_still()) => Err(e),
             Err(_) => {
                 let mut failed = i.stretch_failed.lock().unwrap_or_else(|e| e.into_inner());
                 if failed.len() >= MAX_LOOKS {
@@ -1193,6 +1280,10 @@ fn fetch_bands(
     bands: Vec<usize>,
     then: Box<dyn FnOnce(Result<Vec<Picked>, String>) + Send>,
 ) {
+    if let Err(e) = info.remote.check() {
+        then(Err(e));
+        return;
+    }
     let Some(l) = info.layout.levels.get(level) else {
         then(Err("no such overview".into()));
         return;
@@ -1316,7 +1407,7 @@ fn fetch_all_with(get: GetTile, info: Arc<Info>, url: String, level: usize, want
                     if let Some(then) = s.then.take() {
                         let r = match s.failed.take() {
                             Some(e) => Err(e),
-                            None => Ok(s.got.iter_mut().filter_map(Option::take).collect()),
+                            None => s.info.remote.check().map(|()| s.got.iter_mut().filter_map(Option::take).collect()),
                         };
                         drop(s);
                         then(r);
@@ -1404,6 +1495,10 @@ fn get_tile_at(
         then(Err(e.to_string()));
         return;
     }
+    if let Err(e) = info.remote.check() {
+        then(Err(e));
+        return;
+    }
     let Some(l) = info.layout.levels.get(level) else {
         then(Err("no such overview".into()));
         return;
@@ -1416,11 +1511,10 @@ fn get_tile_at(
     let per_band = (l.tile_width as usize) * (l.tile_height as usize);
     let samples = per_band * nb;
     let started_reach = ceiling.min(info.reach).min(crate::cache::ceiling_for(&url));
-    // The header this read decodes with. A local file's read in flight is joined only by a
-    // reader with the same header: one holding the header of a file written again since waits for
-    // it to land, then reads the tile again (#2814), so no old tile reaches its overview.
-    let header = Arc::as_ptr(&info) as usize;
-    let joins = |reach: crate::address::Reach, from: usize| reach == started_reach && (from == header || !is_local_file(&url));
+    // Join only the same header, for remote replacements as for local ones (#2814).
+    // A new header waits for older I/O to finish, then requests its own tile.
+    let header = info.id;
+    let joins = |reach: crate::address::Reach, from: u64| reach == started_reach && from == header;
     // A tile the file leaves out (GDAL's sparse files: no bytes) holds 0, or no data where the file
     // has a no-data value: kept as any other, so a window over it is whole at once rather than
     // asking for it at every draw.
@@ -1435,7 +1529,7 @@ fn get_tile_at(
             }
             return;
         }
-        let empty = match t.used(&key, started_reach) {
+        let empty = match t.used(&key, started_reach, header) {
             Some(b) => b,
             None => {
                 let b: Bands = Arc::new(vec![vec![info.layout.absent_value(); per_band]; nb].into());
@@ -1444,7 +1538,7 @@ fn get_tile_at(
                 let current = !is_local_file(&url)
                     || matches!(infos().lock().unwrap_or_else(|e| e.into_inner()).get(&url), Some(State::Ready(i, _)) if Arc::ptr_eq(i, &info));
                 if current {
-                    t.keep(key, b.clone(), samples, started_reach);
+                    t.keep(key, b.clone(), samples, started_reach, header);
                 }
                 b
             }
@@ -1461,14 +1555,14 @@ fn get_tile_at(
     let key = (url.clone(), level, idx);
     {
         let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = t.used(&key, started_reach) {
+        if let Some(b) = t.used(&key, started_reach, header) {
             drop(t);
             then(Ok(b));
             return;
         }
         match t.map.get_mut(&key) {
             Some(TileState::Ready(..)) => {
-                if let Some(TileState::Ready(_, n, used, _)) = t.map.remove(&key) {
+                if let Some(TileState::Ready(_, n, used, _, _)) = t.map.remove(&key) {
                     t.samples = t.samples.saturating_sub(n);
                     t.order.remove(&used);
                 }
@@ -1492,6 +1586,7 @@ fn get_tile_at(
         at,
         len,
         started_reach,
+        info.remote.clone(),
         Box::new(move |r| {
             let r = r
                 .and_then(|b| cog::decode_tile_counted(&info.header, &info.layout, level, idx, b).map_err(|e| e.to_string()))
@@ -1505,15 +1600,16 @@ fn get_tile_at(
                 // again while it was read) is handed on, not kept: the next draw reads it with the
                 // new one. Looked at under the tiles' lock: a header is forgotten before its tiles
                 // are, under this lock, so a tile kept here goes with them.
-                let superseded = is_local_file(&key.0)
-                    && !matches!(infos().lock().unwrap_or_else(|e| e.into_inner()).get(&key.0), Some(State::Ready(i, _)) if Arc::ptr_eq(i, &info));
+                let superseded = info.remote.changed.load(Ordering::Acquire)
+                    || is_local_file(&key.0)
+                        && !matches!(infos().lock().unwrap_or_else(|e| e.into_inner()).get(&key.0), Some(State::Ready(i, _)) if Arc::ptr_eq(i, &info));
                 if started_reach > crate::cache::ceiling_for(&key.0) {
                     r = Err(REACH_CHANGED.into());
                 }
                 let old = match &r {
                     Ok(_) if superseded => t.map.remove(&key),
                     // Over the budget: the tiles used longest ago make room.
-                    Ok(b) => t.keep(key, b.clone(), samples, started_reach),
+                    Ok(b) => t.keep(key, b.clone(), samples, started_reach, header),
                     // A failed tile is read again by the next map tile that needs it.
                     Err(_) => t.map.remove(&key),
                 };
@@ -2281,7 +2377,7 @@ fn read_strips(
                 return Err(format!("strip {} of level {level} has bytes but no offset", run.first().copied().unwrap_or(0)));
             }
             let tx = tx.clone();
-            read(url, at, until - at, ceiling, Box::new(move |r| tx.send((k, r)).unwrap_or_default()));
+            read(url, at, until - at, ceiling, info.remote.clone(), Box::new(move |r| tx.send((k, r)).unwrap_or_default()));
             in_flight += 1;
         }
         if in_flight == 0 {
@@ -2329,6 +2425,29 @@ fn read_strips(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_ranges_prefer_strong_etags_and_do_not_invent_a_validator() {
+        use crate::cache::Validators;
+        let headers = |tag, date| Validators::from_headers(tag, date);
+        let strong = RemoteRevision::default();
+        strong.observe(headers(Some("\"one\""), Some("date one"))).unwrap();
+        strong.observe(headers(Some("\"one\""), Some("date two"))).unwrap();
+        assert!(strong.observe(headers(Some("\"two\""), Some("date one"))).is_err());
+        assert!(strong.observe(headers(Some("\"one\""), Some("date one"))).is_err(), "a retired header stays retired");
+
+        let modified = RemoteRevision::default();
+        modified.observe(headers(Some("W/\"one\""), Some("date one"))).unwrap();
+        // A strong ETag appearing later does not change which validator the header captured.
+        modified.observe(headers(Some("\"two\""), Some("date one"))).unwrap();
+        assert!(modified.observe(headers(None, None)).is_err(), "a captured validator cannot disappear");
+
+        let hidden = RemoteRevision::default();
+        hidden.observe(headers(None, None)).unwrap();
+        hidden.observe(headers(Some("\"one\""), None)).unwrap();
+        assert!(!hidden.available(), "no validator on the header means no consistency claim");
+        assert!(headers(Some("W/\"one\""), None).etag.is_none());
+        assert!(headers(Some("\"one\", \"two\""), None).etag.is_none(), "a list is not a strong entity tag");
+    }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn full_resolution_points_read_all_band_planes_and_mark_precision() {
@@ -2969,6 +3088,8 @@ mod tests {
         layout.palette = Some(vec![[1, 2, 3, 255]; 256]);
         let transformer = layout.crs.transformer().unwrap();
         let info = Arc::new(super::Info {
+            id: next_header(),
+            remote: Arc::default(),
             layout: *layout,
             header: Sparse::default(),
             reach: crate::address::Reach::Local,
@@ -3063,6 +3184,8 @@ mod tests {
         let Ok(Parse::Done(layout)) = layout(&Sparse::default().with(0, example(64, 16))) else { panic!("not a COG") };
         let transformer = layout.crs.transformer().unwrap();
         let info = Arc::new(super::Info {
+            id: next_header(),
+            remote: Arc::default(),
             layout: *layout,
             header: Sparse::default(),
             reach: crate::address::Reach::Local,
@@ -3418,17 +3541,17 @@ mod tests {
         let key = |i: u32| ("https://x.org/a.tif".to_string(), 0usize, i);
         let bands: Bands = Arc::new(cog::Tile::default());
         let half = BUDGET / 2;
-        t.keep(key(1), bands.clone(), half, crate::address::Reach::Local);
-        t.keep(key(2), bands.clone(), half, crate::address::Reach::Local);
+        t.keep(key(1), bands.clone(), half, crate::address::Reach::Local, 0);
+        t.keep(key(2), bands.clone(), half, crate::address::Reach::Local, 0);
         // Tile 1 is used again (the view still shows it): tile 2 makes room for tile 3.
-        assert!(t.used(&key(1), crate::address::Reach::Local).is_some());
-        t.keep(key(3), bands.clone(), half, crate::address::Reach::Local);
-        assert!(t.used(&key(1), crate::address::Reach::Local).is_some() && t.used(&key(3), crate::address::Reach::Local).is_some());
-        assert!(t.used(&key(2), crate::address::Reach::Local).is_none());
+        assert!(t.used(&key(1), crate::address::Reach::Local, 0).is_some());
+        t.keep(key(3), bands.clone(), half, crate::address::Reach::Local, 0);
+        assert!(t.used(&key(1), crate::address::Reach::Local, 0).is_some() && t.used(&key(3), crate::address::Reach::Local, 0).is_some());
+        assert!(t.used(&key(2), crate::address::Reach::Local, 0).is_none());
         assert_eq!(t.samples, 2 * half);
         // Kept again under its key: counted once, nothing else making room for it.
-        t.keep(key(3), bands.clone(), half, crate::address::Reach::Local);
-        assert!(t.used(&key(1), crate::address::Reach::Local).is_some() && t.used(&key(3), crate::address::Reach::Local).is_some());
+        t.keep(key(3), bands.clone(), half, crate::address::Reach::Local, 0);
+        assert!(t.used(&key(1), crate::address::Reach::Local, 0).is_some() && t.used(&key(3), crate::address::Reach::Local, 0).is_some());
         assert_eq!((t.samples, t.order.len()), (2 * half, 2));
         forget_file_in(&mut t, "https://x.org/a.tif");
         assert_eq!((t.samples, t.order.len(), t.map.len()), (0, 0, 0));
@@ -3578,7 +3701,11 @@ mod tests {
         assert_eq!(reach, Reach::Public);
         crate::cache::allow_named(url);
         // A short first answer forces a second range while the global setting allows Local.
-        done(Ok(Fetched { bytes: file[..8].to_vec(), origin: Origin::named(&first) }));
+        done(Ok(Fetched {
+            validators: crate::cache::Validators::from_headers(Some("\"one\""), None),
+            bytes: file[..8].to_vec(),
+            origin: Origin::named(&first),
+        }));
         assert!(!held.lock().unwrap().is_empty());
         crate::cache::restrict_to_public(url);
         for _ in 0..100 {
@@ -3589,12 +3716,27 @@ mod tests {
             for (address, reach, done) in pending {
                 assert_eq!(reach, Reach::Public, "{address}");
                 let (a, b) = crate::cache::split_range(&address).1.unwrap();
-                done(Ok(Fetched { bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(), origin: Origin::named(&address) }));
+                done(Ok(Fetched {
+                    validators: crate::cache::Validators::from_headers(Some("\"one\""), None),
+                    bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(),
+                    origin: Origin::named(&address),
+                }));
             }
         }
         let info = rx.recv().unwrap().unwrap();
         assert_eq!(info.reach, Reach::Public);
         assert!(info_landed(url).is_some());
+        crate::cache::allow_named(url);
+        let (tx, rx) = std::sync::mpsc::channel();
+        with_info(url, Box::new(move |r| tx.send(r).unwrap()));
+        let (address, reach, done) = held.lock().unwrap().pop().unwrap();
+        assert_eq!(reach, Reach::Public, "cached-header revalidation retains its original ceiling");
+        done(Ok(Fetched {
+            validators: crate::cache::Validators::from_headers(Some("\"one\""), None),
+            bytes: vec![file[0]],
+            origin: Origin::named(&address),
+        }));
+        assert!(rx.recv().unwrap().is_ok());
         forget_file(url);
     }
 
@@ -3605,11 +3747,11 @@ mod tests {
         crate::cache::restrict_to_public("https://cog-ready-ceiling.example/{s}.tif");
         let mut t = Tiles::default();
         let key = (url.to_string(), 0, 0);
-        t.keep(key.clone(), Arc::new(cog::Tile::default()), 0, crate::address::Reach::Local);
-        assert!(t.used(&key, crate::address::Reach::Local).is_none(), "a late Local completion cannot be relabelled Public");
+        t.keep(key.clone(), Arc::new(cog::Tile::default()), 0, crate::address::Reach::Local, 0);
+        assert!(t.used(&key, crate::address::Reach::Local, 0).is_none(), "a late Local completion cannot be relabelled Public");
         crate::cache::allow_named(url);
-        assert!(t.used(&key, crate::address::Reach::Public).is_none(), "a Public reader never reuses a Local tile");
-        assert!(t.used(&key, crate::address::Reach::Local).is_some(), "a Local reader can still reuse it");
+        assert!(t.used(&key, crate::address::Reach::Public, 0).is_none(), "a Public reader never reuses a Local tile");
+        assert!(t.used(&key, crate::address::Reach::Local, 0).is_some(), "a Local reader can still reuse it");
     }
     #[test]
     fn sparse_tiles_preserve_pending_callbacks_and_retry_under_their_own_reach() {
@@ -3622,6 +3764,8 @@ mod tests {
             layout.levels[0].counts[0] = 0;
             let transformer = layout.crs.transformer().unwrap();
             let info = Arc::new(Info {
+                id: next_header(),
+                remote: Arc::default(),
                 layout: *layout,
                 header: Sparse::default(),
                 reach: reader,
@@ -3644,7 +3788,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .map
-                .insert(key.clone(), TileState::Loading(vec![Box::new(move |r| old_tx.send(r).unwrap())], Reach::Local, 0));
+                .insert(key.clone(), TileState::Loading(vec![Box::new(move |r| old_tx.send(r).unwrap())], Reach::Local, info.id));
             let (new_tx, new_rx) = std::sync::mpsc::channel();
             get_tile(info, url.clone(), 0, 0, Box::new(move |r| new_tx.send(r).unwrap()));
             let Some(TileState::Loading(waiting, ..)) = tiles().lock().unwrap().map.remove(&key) else {
@@ -3695,7 +3839,11 @@ mod tests {
             live.store(!retire_first, Ordering::Relaxed);
             let (first, reach, done) = held.lock().unwrap().pop().unwrap();
             assert_eq!(reach, Reach::Local);
-            done(if fail_first { Err("HTTP 503".into()) } else { Ok(Fetched { bytes: file.clone(), origin: Origin::named(&first) }) });
+            done(if fail_first {
+                Err("HTTP 503".into())
+            } else {
+                Ok(Fetched { validators: Default::default(), bytes: file.clone(), origin: Origin::named(&first) })
+            });
             let drain = || {
                 for _ in 0..100 {
                     let pending = std::mem::take(&mut *held.lock().unwrap());
@@ -3705,6 +3853,7 @@ mod tests {
                     for (address, _, done) in pending {
                         let (a, b) = crate::cache::split_range(&address).1.unwrap();
                         done(Ok(Fetched {
+                            validators: Default::default(),
                             bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(),
                             origin: Origin::named(&address),
                         }));
@@ -3834,7 +3983,14 @@ mod tests {
         let _turn = crate::cache::turn();
         crate::cache::set_fetcher(|url, _done| panic!("unexpected fetch for overflowing range: {url}"));
         let (tx, rx) = std::sync::mpsc::channel();
-        read("https://example.invalid/a.tif", u64::MAX, 16, crate::address::Reach::Public, Box::new(move |r| tx.send(r).unwrap()));
+        read(
+            "https://example.invalid/a.tif",
+            u64::MAX,
+            16,
+            crate::address::Reach::Public,
+            Arc::default(),
+            Box::new(move |r| tx.send(r).unwrap()),
+        );
         let err = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err();
         assert!(err.contains("overflows"), "{err}");
     }
