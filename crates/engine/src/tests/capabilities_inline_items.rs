@@ -4,10 +4,17 @@
 use super::capabilities_inline_project::{PLACES, assert_all_need, assert_none_needs, encoded, fixtures, needs};
 use super::*;
 use crate::project::{ModelStep, StyleItem, layer_file_bytes, map_file_bytes, model_capabilities};
-use rustgis_map::Layer;
+use rustgis_map::{LabelGuide, Layer};
 
-/// The label keys of #3589: what a class is given and the capability it needs.
-const LABEL_KEYS: [(&str, &str); 3] = [("weight", "label-weight"), ("clearance", "label-clearance"), ("duplicates", "label-duplicates")];
+/// The label keys of #3589, the guide line of #3763 and stacking (#3779): what a class is given and
+/// the capability it needs.
+const LABEL_KEYS: [(&str, &str); 5] = [
+    ("weight", "label-weight"),
+    ("clearance", "label-clearance"),
+    ("duplicates", "label-duplicates"),
+    ("guide", "label-guide"),
+    ("stack", "label-stack"),
+];
 
 /// A point layer whose default label class has `key` set away from what an older reader keeps, or
 /// at it when `key` is `None`.
@@ -18,6 +25,8 @@ fn layer(key: Option<&str>) -> Layer {
         Some("weight") => class.weight = 9,
         Some("clearance") => class.clearance = 4.0,
         Some("duplicates") => class.remove_duplicates = Some(20.0),
+        Some("stack") => class.stack = true,
+        Some("guide") => class.guide = Some(LabelGuide { layer: "Rivers".into(), field: None }),
         _ => {}
     }
     layer
@@ -161,7 +170,7 @@ fn an_inline_file_requires_what_its_header_names() {
 /// A style file requires what a project holding its styles requires.
 #[test]
 fn an_inline_style_file_requires_what_a_project_holding_it_requires() {
-    for key in [Some("weight"), Some("clearance"), Some("duplicates"), None] {
+    for key in [Some("weight"), Some("clearance"), Some("duplicates"), Some("guide"), None] {
         let layer = layer(key);
         let mut project = Project::default();
         project.styles = vec![style_of(&layer)];
@@ -171,6 +180,19 @@ fn an_inline_style_file_requires_what_a_project_holding_it_requires() {
             found.sort();
             assert_eq!(found, wanted, "{key:?}");
         }
+    }
+}
+
+/// #3763: a saved style keeps its label guide line, in its default class or another one.
+#[test]
+fn a_saved_style_with_a_label_guide_requires_it() {
+    let guided = layer(Some("guide"));
+    let mut classed = layer(None);
+    classed.labels.classes.push(guided.labels.default.clone());
+    for layer in [guided, classed] {
+        let mut project = Project::default();
+        project.styles = vec![style_of(&layer)];
+        assert!(header(&project.saved_text(None).unwrap().0).contains(&"label-guide".to_string()));
     }
 }
 

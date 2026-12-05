@@ -114,6 +114,8 @@ fn place_is_flat(p: &Place) -> bool {
 pub(crate) struct Lights<'a> {
     pub shadow: Option<&'a [u8]>,
     pub sky: Option<&'a [u8]>,
+    /// Its texture shading, as a light grid ([`rustgis_map::raster::RasterLayer::texture_light`]).
+    pub texture: Option<&'a [u8]>,
     pub water: Option<&'a Water>,
 }
 
@@ -561,13 +563,13 @@ fn draw_in_place_region(
         _ => ColorHint::Gray,
     };
     // Each strip read from the tiles kept, the missing ones asked for.
-    let (mut parts, mut pending, mut failed) = (Vec::new(), false, false);
+    let (mut strips, mut pending, mut failed) = (Vec::new(), false, false);
     for cols in cols {
         match rustgis_tiles::cog::raster::window(address, level, cols, rows, &read, color.clone()) {
             Ok(w) => {
                 pending |= w.pending;
                 failed |= w.failed;
-                parts.extend(w.raster);
+                strips.push(w.raster);
             }
             Err(e) => {
                 if band.is_none() {
@@ -585,6 +587,17 @@ fn draw_in_place_region(
             return Err("some of its tiles couldn't be read".into());
         }
     }
+    // Across a whole turn's seam, the strip from its first column (east of the seam) and the one to
+    // its last (west of it) drawn as one part, so a cell at the seam sees the cells across it, as
+    // the image read whole does (#3345).
+    let mut strips = strips.into_iter();
+    let parts: Vec<Raster> = match (strips.next(), strips.next()) {
+        (Some(Some(east)), Some(Some(west))) => match joined_at_seam(&west, &east) {
+            Some(joined) => vec![joined],
+            None => vec![east, west],
+        },
+        (a, b) => a.into_iter().chain(b).flatten().collect(),
+    };
     if parts.is_empty() {
         if band.is_none() {
             whole(pm);
@@ -640,6 +653,66 @@ fn draw_in_place_region(
         (false, false) if cut => Err(GENERALISE_CUT.into()),
         (false, false) => Ok(false),
     }
+}
+
+/// The two strips a geographic grid of one whole turn is read in across its seam (#3345), as one
+/// part: `west`, which ends at the grid's last column, then `east`, which starts at its first, so
+/// the part runs on past 360° and each cell at the seam has the cells across it as neighbours
+/// ([`Raster::wrap_col`] places its columns past the turn). `None` when they don't meet at the
+/// seam, a turn apart (a grid not exactly one turn wide), or don't hold the same rows and bands
+/// (they are read from the same rows and bands, so only a grid that isn't one turn gets here), or
+/// the copy can't be allocated: the strips are then drawn apart, as before, which loses nothing
+/// but the neighbours across the seam, so nothing is said.
+///
+/// Holds a copy of both strips while it joins them, so twice the part read for the view (each strip
+/// is at most what [`rustgis_tiles::cog::raster::fits`] allows), until the strips are dropped; not
+/// a multiple of the layer.
+fn joined_at_seam(west: &Raster, east: &Raster) -> Option<Raster> {
+    let (gw, ge) = (&west.transform, &east.transform);
+    // How far the east strip's west edge, a turn on, lies from the west strip's east edge.
+    let gap = ge.origin_x + 360.0 - (gw.origin_x + f64::from(west.width) * gw.pixel_width);
+    let same = west.height == east.height
+        && west.bands.len() == east.bands.len()
+        && west.transformer().is_geographic()
+        && gw.pixel_width > 0.0
+        && gw.pixel_width == ge.pixel_width
+        && gw.pixel_height == ge.pixel_height
+        && gw.origin_y == ge.origin_y;
+    // They meet to within a hundredth of a pixel (not when the gap isn't a number).
+    let meet = gap.abs() <= gw.pixel_width / 100.0;
+    if !same || !meet {
+        return None;
+    }
+    let (ww, we, h) = (west.width as usize, east.width as usize, west.height as usize);
+    let mut bands = Vec::with_capacity(west.bands.len());
+    for (a, b) in west.bands.iter().zip(&east.bands) {
+        if ww == 0 || we == 0 || a.data.len() != ww.checked_mul(h)? || b.data.len() != we.checked_mul(h)? {
+            return None;
+        }
+        let mut joined: Vec<f32> = Vec::new();
+        joined.try_reserve_exact(a.data.len().checked_add(b.data.len())?).ok()?;
+        for (l, r) in a.data.chunks_exact(ww).zip(b.data.chunks_exact(we)) {
+            joined.extend_from_slice(l);
+            joined.extend_from_slice(r);
+        }
+        bands.push(joined);
+    }
+    // Built anew, as a window is read, so its extent is the joined part's.
+    let mut joined = Raster::unmeasured(
+        west.name.clone(),
+        west.width.checked_add(east.width)?,
+        west.height,
+        bands,
+        west.transform,
+        west.crs,
+        west.nodata,
+        west.color.clone(),
+        west.data_type.clone(),
+    )
+    .ok()?;
+    joined.white_is_zero = west.white_is_zero;
+    joined.sample_bits = west.sample_bits;
+    Some(joined)
 }
 
 /// A renderer drawing the same bands of a raster holding only those, in its order (see
@@ -875,6 +948,11 @@ fn draw_region(
         RasterRenderer::ShadedRelief { shadow, sky, .. } => (lit_by(light.shadow, shadow, cells), lit_by(light.sky, sky, cells)),
         _ => (None, None),
     };
+    // The texture darkens the direct light by its strength, as the cast shadows do (#3146).
+    let texture = match style.renderer {
+        RasterRenderer::ShadedRelief { texture, .. } => lit_by(light.texture, texture, cells),
+        _ => None,
+    };
     // The fill light's strength (0 to 1); 0 has none.
     let fill = match style.renderer {
         RasterRenderer::ShadedRelief { fill, .. } if fill > 0.0 => fill.min(1.0),
@@ -922,6 +1000,7 @@ fn draw_region(
         relief,
         shadow,
         sky,
+        texture,
         fill,
         rock,
         terrain_type,
@@ -1093,7 +1172,10 @@ impl<'a> WaterCells<'a> {
     fn new(water: &'a Water, r: &Raster, grid: &[Option<(f64, f64)>]) -> WaterCells<'a> {
         let (mut c0, mut r0, mut c1, mut r1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for (c, row) in grid.iter().flatten() {
-            (c0, r0, c1, r1) = (c0.min(*c), r0.min(*row), c1.max(*c), r1.max(*row));
+            // In the raster's columns, a part of a whole turn's a turn on (#3345), as each pixel is
+            // read.
+            let c = if r.full_turn_width().is_none() { r.wrap_col(*c) } else { *c };
+            (c0, r0, c1, r1) = (c0.min(c), r0.min(*row), c1.max(c), r1.max(*row));
         }
         let clamp = |v: f64, n: u32| if v.is_finite() { (v.floor() as i64).clamp(0, i64::from(n)) } else { 0 };
         let (c0, c1) = (clamp(c0 - 2.0, r.width), clamp(c1 + 3.0, r.width));
@@ -1211,7 +1293,10 @@ impl FlatMeans {
 fn cells_reached(r: &Raster, grid: &[Option<(f64, f64)>], wrap_width: Option<i64>, margin: (i64, i64)) -> ((i64, i64), (i64, i64)) {
     let (mut c0, mut r0, mut c1, mut r1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for (c, row) in grid.iter().flatten() {
-        (c0, r0, c1, r1) = (c0.min(*c), r0.min(*row), c1.max(*c), r1.max(*row));
+        // A part of a whole turn (#3345) has its columns a turn on ([`Raster::wrap_col`]), as each
+        // pixel is read; a whole turn reaches past its edges below.
+        let c = if wrap_width.is_none() { r.wrap_col(*c) } else { *c };
+        (c0, r0, c1, r1) = (c0.min(c), r0.min(*row), c1.max(c), r1.max(*row));
     }
     let (w, h) = (i64::from(r.width), i64::from(r.height));
     let edge = |v: f64, lo: i64, hi: i64| if v.is_finite() { (v.floor() as i64).clamp(lo, hi) } else { 0 };
@@ -1493,6 +1578,8 @@ struct Pass1<'a> {
     shadow: Option<(&'a [u8], f64)>,
     /// The share of the sky each cell sees, and how much it scales the ambient light (0 to 1).
     sky: Option<(&'a [u8], f64)>,
+    /// The texture's light on each cell (#3146), and how much it darkens the direct light (0 to 1).
+    texture: Option<(&'a [u8], f64)>,
     /// The fill light's strength (0 to 1; 0, none), see [`FILL_ALTITUDE`].
     fill: f64,
     /// Shaded Relief's rock on steep slopes, when it has one.
@@ -1750,6 +1837,10 @@ impl Pass1<'_> {
             }
         }
         if let Some(left) = left(self.shadow) {
+            direct *= left;
+        }
+        // The texture (#3146) darkens the valleys and leaves the ridges, as a shadow would.
+        if let Some(left) = left(self.texture) {
             direct *= left;
         }
         // The fill light lights only what turns to it more than flat ground does, so it opens the
@@ -2362,6 +2453,7 @@ mod tests {
             z_factor,
             shadow,
             sky,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -2463,6 +2555,7 @@ mod tests {
                 z_factor: 1.0,
                 shadow: 0.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.0,
                 rock: None,
                 ambient: None,
@@ -2497,6 +2590,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The strips a whole turn is read in across its seam (#3345) join into one part, west then
+    /// east, row by row, that runs on past 360° and covers the view across 0°; strips that don't
+    /// meet a turn apart, or differ in their rows or bands, stay apart.
+    #[test]
+    fn strips_across_a_whole_turns_seam_join_into_one_part() {
+        let strip = |x0: f64, w: u32, rows: u32, first: f32| {
+            let gt = GeoTransform { origin_x: x0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
+            let data = (0..w * rows).map(|i| first + i as f32).collect();
+            Raster::new("strip", w, rows, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap()
+        };
+        // Columns 357 to 360 and 0 to 2 of a grid of one-degree cells.
+        let (west, east) = (strip(357.0, 3, 2, 0.0), strip(0.0, 2, 2, 100.0));
+        let j = joined_at_seam(&west, &east).unwrap();
+        assert_eq!((j.width, j.height, j.transform.origin_x), (5, 2, 357.0));
+        assert_eq!(j.bands[0].data, [0.0, 1.0, 2.0, 100.0, 101.0, 3.0, 4.0, 5.0, 102.0, 103.0]);
+        // Its extent is the part's, across 0°, not the west strip's.
+        let e = j.extent();
+        assert!((e.min_x + 3.0).abs() < 1e-9 && (e.max_x - 2.0).abs() < 1e-9, "{e:?}");
+        // At 0.5° E it holds the east strip's first cell.
+        assert_eq!(j.wrap_col(j.transform.to_pixel(rustgis_geom::Coord::new(0.5, 9.5)).0).floor(), 3.0);
+        // A gap at the seam (a grid not one turn wide), other rows or other bands: apart.
+        assert!(joined_at_seam(&strip(356.0, 3, 2, 0.0), &east).is_none());
+        assert!(joined_at_seam(&west, &strip(0.0, 2, 3, 100.0)).is_none());
+        let mut two = east.clone();
+        two.bands.push(two.bands[0].clone());
+        assert!(joined_at_seam(&west, &two).is_none());
     }
 
     #[test]
@@ -2556,7 +2677,7 @@ mod tests {
                 1.0,
                 false,
                 Place::Flat(&Flat::Mercator, "mercator"),
-                Lights { shadow: light, sky: None, water: None },
+                Lights { shadow: light, sky: None, texture: None, water: None },
             );
             let p = pm.pixel(0, 0).unwrap();
             let want = |shade: u8| Colorizer::new(&style, &r, None).color(&[0.0], Some(shade)).unwrap();
@@ -2574,6 +2695,61 @@ mod tests {
         // A grid of another size isn't read.
         let (pixel, lit, _, _) = drawn(1.0, Some(&dark[..10]));
         assert_eq!(pixel, lit);
+    }
+
+    /// The texture (#3146) darkens the direct light by its strength, as cast shadows do: a texture
+    /// of 0 draws today's pixels, with a grid or without; at 0.65 a valley cell (0) keeps 0.35 of the
+    /// light, the prototype's `0.35 + 0.65 × texture`; a ridge (255) keeps it all; and it multiplies
+    /// with the cast shadows.
+    #[test]
+    fn the_texture_darkens_the_direct_light_by_its_strength() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 90.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let data = [0.0, 1_000_000.0, 2_000_000.0, 3_000_000.0].repeat(18);
+        let r = Raster::new("relief", 4, 18, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let view = View {
+            width: 1.0,
+            height: 1.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: lonlat_to_merc(Coord::new(5.0, 0.0)), res: 1000.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let z = [0.0, 0.0, 1_000_000.0, 0.0, 0.0, 1_000_000.0, 0.0, 0.0, 1_000_000.0];
+        let (cell_x, cell_y) = r.cell_size_m();
+        let lit = f64::from(hillshade(&z, cell_x, cell_y, 270.0, 45.0, 1.0));
+        let (valley, ridge, half) = (vec![0u8; 4 * 18], vec![255u8; 4 * 18], vec![128u8; 4 * 18]);
+        // The pixel drawn, and the colour of the direct light times `kept`.
+        let drawn = |strength: f64, shadow: Option<&[u8]>, texture: Option<&[u8]>, kept: f64| {
+            let mut style = RasterStyle::default_for(&r);
+            style.renderer = grey_relief(270.0, 45.0, 1.0, if shadow.is_some() { 1.0 } else { 0.0 }, 0.0);
+            if let RasterRenderer::ShadedRelief { texture: t, .. } = &mut style.renderer {
+                *t = strength;
+            }
+            style.resampling = Resampling::Nearest;
+            let mut pm = Pixmap::new(1, 1).unwrap();
+            let light = Lights { shadow, sky: None, texture, water: None };
+            draw(&mut pm, &r, &style, None, &view, 1.0, false, Place::Flat(&Flat::Mercator, "mercator"), light);
+            let p = pm.pixel(0, 0).unwrap();
+            let want = Colorizer::new(&style, &r, None).color(&[0.0], Some((lit * kept).round() as u8)).unwrap();
+            ([p.red(), p.green(), p.blue(), p.alpha()], want)
+        };
+        for (strength, grid, kept) in [
+            (0.0, None, 1.0),
+            (0.0, Some(valley.as_slice()), 1.0),
+            (0.65, None, 1.0),
+            (0.65, Some(valley.as_slice()), 0.35),
+            (0.65, Some(ridge.as_slice()), 1.0),
+            (1.0, Some(half.as_slice()), 128.0 / 255.0),
+        ] {
+            let (pixel, want) = drawn(strength, None, grid, kept);
+            assert_eq!(pixel, want, "texture {strength}, grid {:?}", grid.map(|g| g[0]));
+        }
+        // With half the light its shadows leave, a texture of 1 on half-lit ground keeps a quarter.
+        let shade = vec![128u8; 4 * 18];
+        let (pixel, want) = drawn(1.0, Some(&shade), Some(&half), (128.0 / 255.0) * (128.0 / 255.0));
+        assert_eq!(pixel, want);
+        // A grid of another size isn't read.
+        let (pixel, want) = drawn(1.0, None, Some(&valley[..10]), 1.0);
+        assert_eq!(pixel, want);
     }
 
     /// The sky a cell sees scales its ambient light by the sky's strength, the direct light left
@@ -2604,7 +2780,7 @@ mod tests {
             [p.red(), p.green(), p.blue(), p.alpha()]
         };
         let today = drawn(0.0, 0.0, Lights::default());
-        let hidden = Lights { shadow: None, sky: Some(&none), water: None };
+        let hidden = Lights { shadow: None, sky: Some(&none), texture: None, water: None };
         assert_eq!(drawn(0.0, 0.0, hidden), today, "a sky of 0");
         assert_eq!(drawn(0.0, 1.0, Lights::default()), today, "no grid");
         // No sky at all: the direct light alone.
@@ -2617,7 +2793,7 @@ mod tests {
         // sky by its strength.
         let half_seen = vec![128u8; 4 * 18];
         for (sky, grid, want) in [(1.0, &dark, 0), (0.5, &dark, 32), (1.0, &half_seen, 32), (0.0, &dark, 64)] {
-            let light = Lights { shadow: Some(&dark), sky: Some(grid.as_slice()), water: None };
+            let light = Lights { shadow: Some(&dark), sky: Some(grid.as_slice()), texture: None, water: None };
             assert_eq!(drawn(1.0, sky, light), [want, want, want, 255], "sky {sky}, seen {}", grid[0]);
         }
     }
@@ -2643,6 +2819,7 @@ mod tests {
                 z_factor: 1.0,
                 shadow: 0.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill,
                 rock: None,
                 ambient: None,
@@ -2704,6 +2881,7 @@ mod tests {
                 z_factor: 2.0,
                 shadow: 0.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.5,
                 rock: Some(rock),
                 ambient: None,
@@ -3074,6 +3252,7 @@ mod tests {
             z_factor,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill,
             rock,
             ambient: None,
@@ -3768,8 +3947,10 @@ mod tests {
     fn bilinear_relief_blends_the_cast_shadows_too() {
         // Cell 2 in full shadow in every row, the others lit.
         let light: Vec<u8> = [255, 255, 0, 255, 255, 255].repeat(3);
-        let nearest = relief_row(Resampling::Nearest, None, &[], Lights { shadow: Some(&light), sky: None, water: None }, false);
-        let bilinear = relief_row(Resampling::Bilinear, None, &[], Lights { shadow: Some(&light), sky: None, water: None }, false);
+        let nearest =
+            relief_row(Resampling::Nearest, None, &[], Lights { shadow: Some(&light), sky: None, texture: None, water: None }, false);
+        let bilinear =
+            relief_row(Resampling::Bilinear, None, &[], Lights { shadow: Some(&light), sky: None, texture: None, water: None }, false);
         let (lit, dark) = (nearest[149].unwrap(), nearest[249].unwrap());
         assert!(dark < lit && nearest[198] == Some(lit) && nearest[199] == Some(dark), "{lit} {dark}");
         assert_eq!((bilinear[149], bilinear[249]), (Some(lit), Some(dark)));
@@ -3783,7 +3964,7 @@ mod tests {
     fn bilinear_relief_blends_the_sky_too() {
         // Cell 2 sees no sky in every row, the others all of it.
         let sky: Vec<u8> = [255, 255, 0, 255, 255, 255].repeat(3);
-        let light = Lights { shadow: None, sky: Some(&sky), water: None };
+        let light = Lights { shadow: None, sky: Some(&sky), texture: None, water: None };
         let nearest = relief_row(Resampling::Nearest, None, &[], light, false);
         let bilinear = relief_row(Resampling::Bilinear, None, &[], light, false);
         let (open, hidden) = (nearest[149].unwrap(), nearest[249].unwrap());
@@ -3855,7 +4036,7 @@ mod tests {
                 1.0,
                 false,
                 Place::Flat(&Flat::Mercator, "mercator"),
-                Lights { shadow: Some(&light), sky: None, water: None },
+                Lights { shadow: Some(&light), sky: None, texture: None, water: None },
             );
             (0..80).map(|x| pm.pixel(x, 0).unwrap().red()).collect::<Vec<_>>()
         };

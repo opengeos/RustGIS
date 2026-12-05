@@ -1071,8 +1071,12 @@ fn merge_alike(entries: Vec<LegendEntry>) -> Vec<LegendEntry> {
     merged
 }
 
-/// Most unique-value classes created automatically.
+/// Most unique-value classes created automatically when no other number is asked for.
 pub const MAX_UNIQUE: usize = 64;
+
+/// The most Unique Values classes a command may ask for (`layer.symbology`'s `maxClasses`), as
+/// many as a layout legend lists (`MAX_LEGEND_LABELS`).
+pub const MAX_UNIQUE_CLASSES: usize = 1000;
 
 /// Validate a new class key shared by the attribute and its automatic colour rule.
 pub fn validate_class_name(name: &str) -> Result<(), &'static str> {
@@ -1255,8 +1259,22 @@ impl Renderer {
     /// first [`MAX_UNIQUE`] (by number when every value reads as one, else by text), drawn as
     /// `<all other values>`.
     pub fn unique_counted(ds: &Dataset, rows: &[bool], field: &str, ramp: Ramp, base: Symbol) -> Result<(Renderer, PastClasses), String> {
+        Self::unique_up_to(ds, rows, field, ramp, base, MAX_UNIQUE)
+    }
+
+    /// [`Renderer::unique_counted`] keeping up to `max` values (1 to [`MAX_UNIQUE_CLASSES`]; a
+    /// command refuses others), and how many features have a value past them.
+    pub fn unique_up_to(
+        ds: &Dataset,
+        rows: &[bool],
+        field: &str,
+        ramp: Ramp,
+        base: Symbol,
+        max: usize,
+    ) -> Result<(Renderer, PastClasses), String> {
+        let max = max.clamp(1, MAX_UNIQUE_CLASSES);
         let fi = ds.field_index(field).ok_or_else(|| format!("no field named '{field}'"))?;
-        let (vals, rest) = ds.unique_values_counted(fi, rows, MAX_UNIQUE);
+        let (vals, rest) = ds.unique_values_counted(fi, rows, max);
         let n = vals.len();
         let classes = vals.into_iter().enumerate().map(|(k, v)| (v, base.with_ramp_fill(ramp.pick(k, n), ds.geometry_type))).collect();
         let other = base.with_ramp_fill(OTHER_FILL, ds.geometry_type);
@@ -1299,8 +1317,8 @@ impl Renderer {
         Self::unique_by_up_to(ds, rows, expression, ramp, base, MAX_UNIQUE)
     }
 
-    /// [`Renderer::unique_by_counted`] keeping up to `max` values (at most
-    /// [`MAX_EXPRESSION_CLASSES`]), and how many features have a value past them.
+    /// [`Renderer::unique_by_counted`] keeping up to `max` values (1 to [`MAX_UNIQUE_CLASSES`]; a
+    /// command refuses others), and how many features have a value past them.
     pub fn unique_by_up_to(
         ds: &Dataset,
         rows: &[bool],
@@ -1309,7 +1327,7 @@ impl Renderer {
         base: Symbol,
         max: usize,
     ) -> Result<(Renderer, PastClasses), String> {
-        let max = max.clamp(1, MAX_EXPRESSION_CLASSES);
+        let max = max.clamp(1, MAX_UNIQUE_CLASSES);
         let text = expression.trim();
         if text.chars().count() > rustgis_data::query::MAX_LEN {
             return Err(format!("the expression is longer than {} characters", rustgis_data::query::MAX_LEN));
@@ -1566,7 +1584,17 @@ impl Renderer {
         if !ds.fields.get(fi).is_some_and(|f| f.ty.is_numeric()) {
             return Err(format!("'{field}' is not a numeric field"));
         }
-        let (min, max) = ds.numeric_range(fi, rows).ok_or_else(|| format!("'{field}' has no numeric values"))?;
+        let range = ds.numeric_range(fi, rows).ok_or_else(|| format!("'{field}' has no numeric values"))?;
+        Renderer::proportional_over(ds, field, base, range)
+    }
+
+    /// A proportional-symbols renderer on a numeric `field`, sized over the values `min` to `max`
+    /// as given, whatever the rows hold (#3387).
+    pub fn proportional_over(ds: &Dataset, field: &str, base: Symbol, (min, max): (f64, f64)) -> Result<Renderer, String> {
+        let fi = ds.field_index(field).ok_or_else(|| format!("no field named '{field}'"))?;
+        if !ds.fields.get(fi).is_some_and(|f| f.ty.is_numeric()) {
+            return Err(format!("'{field}' is not a numeric field"));
+        }
         let mut base = base;
         if base.size == 0.0 {
             base.size = 6.0;
@@ -2958,9 +2986,9 @@ pub struct Labeling {
     pub default: LabelClass,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<LabelClass>,
-    /// How much labels keep off this layer's points or lines (#3526, #3613): a label whose class's weight isn't
-    /// above it isn't placed over one. 0 to 10; 0: the layer is no obstacle. The layer's, not a
-    /// class's, and in force with its labels off too.
+    /// How much labels keep off this layer's points, lines or polygons (#3526, #3613,
+    /// #3675): a label whose class's weight isn't above it isn't placed over one. 0 to 10; 0: the
+    /// layer is no obstacle. The layer's, not a class's, and in force with its labels off too.
     #[serde(default, skip_serializing_if = "is_no_obstacle")]
     pub obstacle_weight: u8,
 }
@@ -3044,6 +3072,10 @@ pub struct LabelClass {
     /// elsewhere, a label may take the place another has today.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
     pub other_positions: bool,
+    /// A point's label that fits nowhere on one line tries the same places on two ([`stacked`],
+    /// #3779). Off by default: placed so, it may take the place another label has today.
+    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
+    pub stack: bool,
     /// Slanted (an italic face where the font has one).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub italic: bool,
@@ -3312,6 +3344,37 @@ fn is_zero_u32(v: &u32) -> bool {
 
 fn is_left(a: &crate::layout::TextAlign) -> bool {
     *a == crate::layout::TextAlign::Left
+}
+
+/// `text` on two lines, broken at the space that leaves the longer line shortest (the first of
+/// equals), the spaces there left out. None for text without a space between words, or already on
+/// several lines.
+pub fn stacked(text: &str) -> Option<String> {
+    let text = text.trim_matches(' ');
+    if text.contains('\n') {
+        return None;
+    }
+    let all = text.chars().count();
+    // (The first space of a run: both its lines are the same wherever in it the text breaks.)
+    let (mut at, mut longest, mut before, mut last) = (None, usize::MAX, 0, ' ');
+    let mut spaces = 0;
+    for (i, c) in text.char_indices() {
+        if c == ' ' {
+            spaces += 1;
+        } else {
+            if last == ' ' && spaces > 0 {
+                let long = (before - spaces).max(all - before);
+                if long < longest {
+                    (at, longest) = (Some(i), long);
+                }
+            }
+            spaces = 0;
+        }
+        last = c;
+        before += 1;
+    }
+    let (first, second) = text.split_at_checked(at?)?;
+    Some(format!("{}\n{second}", first.trim_end_matches(' ')))
 }
 
 /// `text` broken into lines as `wrap_char` and `wrap_length` say: at each wrap character (left
@@ -3924,6 +3987,7 @@ impl LabelClass {
             farthest: None,
             placement: LabelPlacement::Auto,
             other_positions: false,
+            stack: false,
             italic: false,
             font: None,
             halo_color: None,
@@ -4316,6 +4380,28 @@ mod tests {
         // Grown with its label.
         let g = want.scaled(2.0);
         assert_eq!((g.stroke_width, g.padding, g.radius, g.fill), (0.56, [2.44, 0.56], 1.42, want.fill));
+    }
+
+    #[test]
+    fn a_text_is_stacked_where_its_longer_line_is_shortest() {
+        for (text, lines) in [
+            ("San Marino", Some("San\nMarino")),
+            ("Bosnia and Herzegovina", Some("Bosnia and\nHerzegovina")),
+            // Equal either way: the first space.
+            ("aa b aa", Some("aa\nb aa")),
+            ("New   York", Some("New\nYork")),
+            (" Cape Town ", Some("Cape\nTown")),
+            // Characters, not bytes.
+            ("ÄÄÄÄ b cccc", Some("ÄÄÄÄ\nb cccc")),
+            ("Santiago", None),
+            (" Santiago ", None),
+            ("", None),
+            ("San\nMarino City", None),
+            // A space that doesn't break stays.
+            ("Km\u{a0}0", None),
+        ] {
+            assert_eq!(stacked(text).as_deref(), lines, "{text:?}");
+        }
     }
 
     /// Going round the point is off for a label saved before it, and written only when on; a
@@ -5506,6 +5592,22 @@ mod tests {
         assert_eq!(Renderer::unique_counted(&d, &rows, "n", Ramp::Harbour, base).unwrap().1.features, 100 - MAX_UNIQUE);
         let few: Vec<bool> = (0..d.features.len()).map(|r| r < MAX_UNIQUE).collect();
         assert_eq!(Renderer::unique_counted(&d, &few, "n", Ramp::Harbour, base).unwrap().1.features, 0);
+        // As many as asked (#3586), by a field or an expression: all 100, or the first 80.
+        let all: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+        for (max, past) in [(100, 0), (80, 2 * 20), (MAX_UNIQUE_CLASSES, 0)] {
+            let (r, rest) = Renderer::unique_up_to(&d, &[], "n", Ramp::Harbour, base, max).unwrap();
+            let Renderer::Unique { classes, .. } = &r else { panic!() };
+            assert_eq!(classes.iter().map(|c| c.0.clone()).collect::<Vec<_>>(), all[..max.min(100)], "{max}");
+            assert_eq!(rest, PastClasses { features: past, by_number: true }, "{max}");
+            // No two of the classes share a colour, though Harbour has ten.
+            let fills: Vec<Rgba> = classes.iter().map(|c| c.1.fill).collect();
+            for (i, f) in fills.iter().enumerate() {
+                assert!(fills.iter().skip(i + 1).all(|o| o != f), "{max}: class {i}");
+            }
+            let (by, rest_by) = Renderer::unique_by_up_to(&d, &[], "n", Ramp::Harbour, base, max).unwrap();
+            assert_eq!(rest_by, rest, "{max}");
+            assert!(matches!(&by, Renderer::Unique { classes: c, .. } if c.len() == classes.len()), "{max}");
+        }
     }
 
     /// The rest is in the legend when its stacked fills or strokes draw, though its own symbol

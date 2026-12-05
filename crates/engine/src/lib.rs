@@ -658,8 +658,6 @@ struct LossNotice {
 /// Further losses are counted in one overflow notice rather than silently discarded.
 const MAX_LOSS_NOTICE_KINDS: usize = 32;
 
-const UNDO_LIMIT: usize = 40;
-
 /// The file a project belongs to, which undo restores with it.
 #[derive(PartialEq, Eq)]
 struct ProjectFiles {
@@ -723,7 +721,7 @@ type Step = (
     Option<ProjectFiles>,
     (policy::Trust, policy::Trust, policy::Trust),
     construction::Cache,
-    undo_memory::Allocations,
+    undo_memory::SnapshotMemory,
 );
 
 /// What a project holds in the session beside itself: what [`Session::clear_history`] forgets
@@ -831,6 +829,9 @@ pub struct Session {
     /// A native transport answer scoped over one synchronous connection.browse dispatch.
     pub(crate) browse_response: Option<(String, String, crate::render::rustgis_tiles::address::Origin)>,
     pub project: Project,
+    pub(crate) basemap_choices: u64,
+    /// Basemap for new maps in a themed interface. Headless sessions inherit the active map's basemap.
+    pub new_map_basemap: Option<rustgis_map::Basemap>,
     pub path: Option<PathBuf>,
     /// What was run in this session (#797), whatever project was open: kept in memory only, so
     /// a saved or shared project carries none of it.
@@ -1237,6 +1238,9 @@ pub struct Session {
     /// ([`cmd::imagery::ZonesAhead`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) zones_ahead: Option<cmd::imagery::ZonesAhead>,
+    /// Full-resolution spectral points read by a script worker, consumed without live file I/O.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) points_ahead: Option<cmd::imagery::PointsAhead>,
     /// Where the requests a copy of the session makes for a model's run ahead go
     /// ([`cmd::workflows::ahead_on_copy`]): the session's own Diagnostics, as when they're made
     /// there. Its notices stay its own: the run there says them.
@@ -1501,6 +1505,8 @@ impl Session {
         let open_layout = project.saved_open_layout();
         let mut session = Session {
             project,
+            new_map_basemap: None,
+            basemap_choices: 0,
             path: None,
             log: project_log::SessionLog::default(),
             opened_package: None,
@@ -1672,6 +1678,8 @@ impl Session {
             grids_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             zones_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            points_ahead: None,
             requests_into: None,
             #[cfg(not(target_arch = "wasm32"))]
             import_opened: None,
@@ -1683,9 +1691,10 @@ impl Session {
             zones_taken: 0,
             stoppable: false,
         };
-        for text in label_notices {
-            session.notify_text(text, false);
+        for notice in label_notices {
+            session.say_read(notice);
         }
+        session.say_unread_styles();
         // A project opened: its layers keep new ids above those field packages hold.
         session.keep_field_floors();
         session
@@ -1995,6 +2004,12 @@ impl Session {
     pub fn map(&self) -> &Map {
         self.project.map()
     }
+
+    /// Counts explicit basemap commands, including those issued directly to the session.
+    pub fn basemap_choices(&self) -> u64 {
+        self.basemap_choices
+    }
+
     pub fn map_mut(&mut self) -> &mut Map {
         self.project.map_mut()
     }
@@ -2124,6 +2139,7 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             let files_before: Vec<String> = self.mbtiles_files().map(str::to_string).collect();
             let history_before = self.history_position();
+            let kept_before = self.undo.len() + self.redo.len();
             let res = self.with_unread_bools(source, run);
             self.beyond_said = None;
             // Whichever command took its last layer away (removed, undone, the project closed):
@@ -2141,11 +2157,14 @@ impl Session {
                 cmd::terrain_blocks::after_command(self, id);
             }
             self.notice_landed_pixels();
-            if res.is_ok() && !history_deferred && self.history_position() != history_before {
+            // Restored steps move neither state number, even when a view or a refused
+            // command reclaims them. Their larger stack still needs to fit the budget.
+            let history_grew = self.undo.len() + self.redo.len() > kept_before;
+            if !history_deferred && (history_grew || (res.is_ok() && self.history_position() != history_before)) {
                 self.trim_undo_memory();
             }
             // What the session holds now, for the limits that plan for what is left (#2431).
-            self.undo_memory.publish(&self.project, &self.undo, &self.redo);
+            self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
             // And the coordinate systems that needed a missing datum grid, after every command.
             self.say_grid_notes();
             self.say_unplaced();
@@ -2305,7 +2324,7 @@ impl Session {
         }
         for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             step.0.discard_import_reservation(token);
-            step.8 = undo_memory::allocations(&step.0);
+            step.8 = undo_memory::SnapshotMemory::of(&step.0);
         }
     }
 
@@ -2360,7 +2379,8 @@ impl Session {
     /// The standalone table `params` name for the conditions of command `spec`: their `"table"`,
     /// when the command takes one (its parameters list `"table"`) and they name no layer. Only
     /// the conditions of commands that edit a table read it (`need_editable_or_table`,
-    /// `need_layer_or_table`), so a `"table"` meaning something else (a GeoPackage's table)
+    /// `need_layer_or_table`, `need_editable_selection_or_table`), so a `"table"` meaning
+    /// something else (a GeoPackage's table)
     /// changes nothing.
     pub(crate) fn named_table(&self, spec: &CommandSpec, params: &Value) -> Option<u32> {
         if params.get("layer").is_some_and(|l| !l.is_null()) || !spec.param_keys().is_some_and(|k| k.contains(&"table")) {
@@ -2416,7 +2436,7 @@ impl Session {
         let Some((name, features)) = target else { return Ok(None) };
         let copy = self.undo_memory.rows_bytes(&features);
         drop(features);
-        match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, copy) {
+        match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, copy, self.state) {
             Ok(aside) => Ok(Some(RoomMade {
                 count: aside.as_ref().map_or(0, undo_memory::Aside::len),
                 slot: std::sync::Arc::new(std::sync::Mutex::new(aside)),
@@ -2449,9 +2469,14 @@ impl Session {
             return;
         }
         let aside = room.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let restored = in_place && aside.is_some();
         // Redo goes back unless the edit made a step of its own, which cleared it.
         let redo = in_place && (failed || room.stamp == self.history_stamp());
         self.return_steps(aside, in_place, redo, room.count, &room.name);
+        if restored && self.depth == 0 && !self.undo_memory.deferred {
+            self.trim_undo_memory();
+            self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
+        }
     }
 
     /// What tells whether the history moved on since steps were set aside: the count of states
@@ -2461,6 +2486,7 @@ impl Session {
         (self.states, self.undo.len() + self.redo.len())
     }
 
+    // Callers trim and publish after restoration; reclaim_rooms restores its whole batch first.
     fn return_steps(&mut self, aside: Option<undo_memory::Aside>, undo: bool, redo: bool, count: usize, name: &str) {
         match aside {
             // Redo not put back was cleared by the edit's own step, as it would have been anyway.
@@ -2469,9 +2495,6 @@ impl Session {
                 if redo {
                     self.redo.splice(0..0, aside.redo);
                 }
-                // The edit's own step went in while they were out.
-                let over = self.undo.len().saturating_sub(UNDO_LIMIT);
-                self.undo.drain(..over);
             }
             // Not taken by a copy, but the history changed while a background edit ran (another
             // edit, Undo, trimming): the steps can't follow on from it. Rare, and not about making
@@ -2528,10 +2551,18 @@ impl Session {
         let (ended, running): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.rooms).into_iter().partition(|(slot, ..)| std::sync::Arc::strong_count(slot) == 1);
         self.rooms = running;
+        let mut restored = false;
         for (slot, stamp, count, name) in ended.into_iter().rev() {
             let aside = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
             let in_place = stamp == self.history_stamp();
+            restored |= in_place && aside.is_some();
             self.return_steps(aside, in_place, in_place, count, &name);
+        }
+        if restored {
+            if !self.undo_memory.deferred {
+                self.trim_undo_memory();
+            }
+            self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
         }
     }
 
@@ -2679,7 +2710,7 @@ impl Session {
                 let key = merge;
                 let files = files.filter(|files| *files != self.project_files());
                 if key.is_none() || key != self.merged || self.undo.is_empty() {
-                    let allocations = undo_memory::allocations(&snap);
+                    let allocations = undo_memory::SnapshotMemory::of(&snap);
                     self.undo.push((
                         snap,
                         open_layout,
@@ -2691,9 +2722,6 @@ impl Session {
                         construction_snapshot,
                         allocations,
                     ));
-                    if self.undo.len() > UNDO_LIMIT {
-                        self.undo.remove(0);
-                    }
                 } else if files.is_some()
                     && let Some(step) = self.undo.last_mut()
                     && step.5.is_none()
@@ -2813,6 +2841,11 @@ impl Session {
         // withdrawn completion notices may these go to ordinary notice consumers.
         if self.depth == 0 {
             self.flush_loss_notices();
+        }
+        if mutates {
+            // A savepoint can cache temporary parameters without advancing the state,
+            // then restore or replace them before returning.
+            self.undo_memory.invalidate_live_parameters();
         }
         res
     }
@@ -3695,6 +3728,14 @@ impl Session {
         self.publish_text(text, rustgis_data::diagnostics::Severity::Warning, Some(code));
     }
 
+    /// Says a notice of what a read changed, as a loss when it has a code.
+    pub(crate) fn say_read(&mut self, notice: project::ReadNotice) {
+        match notice.loss {
+            Some(code) => self.notify_loss(code, notice.text),
+            None => self.notify_text(notice.text, false),
+        }
+    }
+
     /// Redacts deferred translations as well as the English notice before retaining them.
     fn publish_text(
         &mut self,
@@ -3752,6 +3793,38 @@ impl Session {
     pub fn notify_redacted(&mut self, text: rustgis_data::diagnostics::Redacted, error: bool) {
         use rustgis_data::diagnostics::Severity;
         self.notice_redacted(text, if error { Severity::Error } else { Severity::Info });
+    }
+
+    /// Says, once, the legends a read of the project or of a layout file left levels of unset.
+    pub(crate) fn say_styles_unread(&mut self, legends: usize) {
+        let count = u32::try_from(legends).unwrap_or(u32::MAX);
+        self.notify_counted(Some(rustgis_data::loss::LossCode::DroppedValue), crate::project::STYLES_UNREAD, count);
+    }
+
+    /// Says, once, the layout elements a read couldn't take a halo of in full, naming their
+    /// layouts.
+    pub(crate) fn say_halos_unread(&mut self, layouts: &[(String, usize)]) {
+        if let Some(text) = crate::project::halos_unread_notice(layouts) {
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedValue, text);
+        }
+    }
+
+    /// Says, once, the layout elements a read dropped a turn from, naming their layouts.
+    pub(crate) fn say_turns_dropped(&mut self, layouts: &[(String, usize)]) {
+        if let Some(text) = crate::project::turns_dropped_notice(layouts) {
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedValue, text);
+        }
+    }
+
+    /// [`Session::say_styles_unread`], [`Session::say_halos_unread`] and
+    /// [`Session::say_turns_dropped`] of the project just read.
+    pub(crate) fn say_unread_styles(&mut self) {
+        let legends = std::mem::take(&mut self.project.styles_unread);
+        self.say_styles_unread(legends);
+        let layouts = std::mem::take(&mut self.project.halos_unread);
+        self.say_halos_unread(&layouts);
+        let layouts = std::mem::take(&mut self.project.turns_dropped);
+        self.say_turns_dropped(&layouts);
     }
 
     /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter
@@ -3926,6 +3999,15 @@ impl Session {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+    /// Whether the retained Redo history reaches the given state.
+    pub fn can_redo_to(&self, state: u64) -> bool {
+        self.redo_steps_to(state).is_some()
+    }
+
+    /// How many Redo steps reach this state, starting at the current position.
+    pub fn redo_steps_to(&self, state: u64) -> Option<usize> {
+        self.redo.iter().rev().position(|step| step.4 == state).map(|index| index + 1)
+    }
     /// Who made the step undo would take back: `Some(None)` for the user, `Some(Some(name))`
     /// for an agent ([`Session::actor`]), `None` when there is nothing to undo.
     pub fn undo_actor(&self) -> Option<Option<&str>> {
@@ -3959,14 +4041,19 @@ impl Session {
     /// for it; and the step Undo lands on must be `before`, so a run whose step was merged into an
     /// earlier one, or that made no step, isn't taken back past that earlier command.
     pub fn undo_steps_back_past(&self, before: u64, after: u64) -> Option<usize> {
-        let steps = if self.state == after {
-            1
-        } else {
-            // The step after the change keeps the state the change left.
-            self.undo.len() - self.undo.iter().rposition(|step| step.4 == after)? + 1
+        let (steps, later) = self.undo_span(before, after)?;
+        (steps == 1).then_some(steps + later)
+    }
+
+    /// Counts the retained steps from the starting state to the ending state, and from the
+    /// ending state to the current one. Both endpoints must belong to the current Undo history.
+    pub fn undo_span(&self, before: u64, after: u64) -> Option<(usize, usize)> {
+        let index = |state| {
+            if self.state == state { Some(self.undo.len()) } else { self.undo.iter().rposition(|step| step.4 == state) }
         };
-        let landing = self.undo.len().checked_sub(steps)?;
-        (self.undo.get(landing)?.4 == before).then_some(steps)
+        let end = index(after)?;
+        let start = index(before)?;
+        (start < end).then(|| (end - start, self.undo.len() - end))
     }
 
     /// Identifies the current position and the history it belongs to. Editing and then undoing
@@ -4032,6 +4119,7 @@ impl Session {
     /// The project has changes that aren't saved, whatever undo does (work recovered after a
     /// crash: no state of it is in a file).
     pub fn mark_unsaved(&mut self) {
+        self.undo_memory.invalidate_live_parameters();
         self.saved = None;
         self.unsaved_marks = self.unsaved_marks.wrapping_add(1);
     }
@@ -4076,7 +4164,7 @@ impl Session {
         self.keep_headers_said(&cur);
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
-        let allocations = undo_memory::allocations(&cur);
+        let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.redo.push((
             cur,
             was,
@@ -4118,7 +4206,7 @@ impl Session {
         self.keep_headers_said(&cur);
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
-        let allocations = undo_memory::allocations(&cur);
+        let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.undo.push((
             cur,
             was,
@@ -4633,6 +4721,7 @@ impl Session {
             *message = durable::generated_text(message);
         }
         self.project.gp_history.push(record);
+        self.undo_memory.invalidate_live_parameters();
     }
 }
 

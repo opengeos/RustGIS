@@ -94,6 +94,8 @@ pub struct Popup {
     pub asks: Vec<Ask>,
     /// When it opened: it waits for the WMS layers' answers up to [`ASK_WAIT`] from then.
     since: web_time::Instant,
+    pixel_read: Option<crate::Slot<Result<rustgis_engine::cmd::reads::Read, String>>>,
+    pixel_control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
 }
 
 /// How long a pop-up waits for the WMS layers asked before it shows what was found: then their
@@ -156,7 +158,17 @@ impl Popup {
             let request = Some(url.to_string());
             asks.push(Ask { layer, also: Vec::new(), capabilities, request, slot });
         }
-        Popup { info, at, index: 0, map, opened, asks, since: web_time::Instant::now() }
+        Popup {
+            info,
+            at,
+            index: 0,
+            map,
+            opened,
+            asks,
+            since: web_time::Instant::now(),
+            pixel_read: None,
+            pixel_control: rustgis_engine::analysis::control::Control::stoppable(),
+        }
     }
 
     /// Whether it waits for the WMS layers asked, to show their answers and what was found
@@ -164,6 +176,98 @@ impl Popup {
     /// place.
     fn asking(&self) -> bool {
         !self.asks.is_empty() && self.since.elapsed() < ASK_WAIT
+    }
+}
+
+impl Drop for Popup {
+    fn drop(&mut self) {
+        self.pixel_control.cancel();
+    }
+}
+
+pub(crate) fn start_pixel_read(app: &mut RustGisApp, ahead: rustgis_engine::cmd::reads::ReadAhead) {
+    let Some(popup) = &mut app.map.popup else {
+        return;
+    };
+    if !results_of(&popup.info).iter().any(|v| v["pixelState"] == "pending") {
+        return;
+    }
+    let slot = crate::Slot::default();
+    let out = slot.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let control = popup.pixel_control.clone();
+        let diagnostics = app.session.diagnostics.capture();
+        crate::work_off_frame("identify-pixels", &slot, move || {
+            let _diagnostics = diagnostics.enter();
+            *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ahead.run(&control));
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    ahead.run_async(Box::new(move |answer| {
+        *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+    }));
+    popup.pixel_read = Some(slot);
+}
+
+fn fail_pixels(info: &mut Value, error: &str) {
+    if info["pixelState"] == "pending" {
+        info["pixelState"] = json!("failed");
+        info["pixelError"] = json!(error);
+    }
+    if let Some(results) = info.get_mut("results").and_then(Value::as_array_mut) {
+        for value in results {
+            fail_pixels(value, error);
+        }
+    }
+}
+
+pub(crate) fn follow_pixels(app: &mut RustGisApp, ctx: &egui::Context) {
+    let Some(popup) = &mut app.map.popup else {
+        return;
+    };
+    let Some(slot) = &popup.pixel_read else {
+        return;
+    };
+    let answer = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let Some(answer) = answer else {
+        ctx.request_repaint_after(web_time::Duration::from_millis(100));
+        return;
+    };
+    popup.pixel_read = None;
+    if popup.opened != app.session.opened || popup.map != app.session.project.active_map {
+        app.map.popup = None;
+        return;
+    }
+    let answer = answer.and_then(|read| rustgis_engine::cmd::reads::read_land(&mut app.session, read));
+    match answer {
+        Ok(info) => {
+            // WMS answers may have arrived while the pixels were read. Replace only the
+            // placeholders, preserving those answers and their ordering.
+            let values = info.get("results").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&info));
+            let replace = |value: &mut Value| {
+                if value["pixelState"] == "pending"
+                    && let Some(answer) = values.iter().find(|v| v["layerId"] == value["layerId"])
+                {
+                    let results = value.as_object_mut().and_then(|o| o.remove("results"));
+                    let asks = value.as_object_mut().and_then(|o| o.remove("featureInfo"));
+                    *value = answer.clone();
+                    if let Some(results) = results {
+                        value["results"] = results;
+                    }
+                    if let Some(asks) = asks {
+                        value["featureInfo"] = asks;
+                    }
+                }
+            };
+            replace(&mut popup.info);
+            if let Some(results) = popup.info.get_mut("results").and_then(Value::as_array_mut) {
+                for value in results {
+                    replace(value);
+                }
+            }
+        }
+        Err(error) => fail_pixels(&mut popup.info, &error),
     }
 }
 
@@ -259,6 +363,7 @@ struct SelectionGesture {
 pub struct MapView {
     /// The project whose frames and reported tile errors are kept here.
     project: Option<u64>,
+    theme_paper: Option<rustgis_engine::map::Rgba>,
     texture: Option<egui::TextureHandle>,
     key: Option<Key>,
     /// A preview is attempted once for each frame key, including when drawing fails.
@@ -374,7 +479,7 @@ pub struct MapView {
     snap: Option<([f64; 5], Option<Coord>)>,
     /// The side-by-side map's last render (texture and labels) and what it was drawn for, so it
     /// redraws only when that map, the project or the view changes.
-    split: Option<([f64; 10], egui::TextureHandle, Vec<PlacedLabel>)>,
+    split: Option<([f64; 11], egui::TextureHandle, Vec<PlacedLabel>)>,
     /// The picture an identified feature carries (a photo's thumbnail, a `data:image/…` value):
     /// a hash of the value, and its texture (or why it couldn't be read).
     picture: Option<(u64, Result<egui::TextureHandle, String>)>,
@@ -424,7 +529,7 @@ pub struct MapView {
     pub(crate) gpu_target: std::sync::Arc<std::sync::Mutex<Option<crate::mapgpu::SceneTarget>>>,
     /// The last side-by-side map's GPU scene (its key, buffers and labels), when the second
     /// map rendered on the GPU.
-    pub(crate) split_gpu: Option<([f64; 10], std::sync::Arc<crate::mapgpu::SceneBuffers>, Vec<PlacedLabel>)>,
+    pub(crate) split_gpu: Option<([f64; 11], std::sync::Arc<crate::mapgpu::SceneBuffers>, Vec<PlacedLabel>)>,
     /// The split map's offscreen MSAA target (its own slot — main and split differ in size).
     pub(crate) gpu_target_split: std::sync::Arc<std::sync::Mutex<Option<crate::mapgpu::SceneTarget>>>,
     pub(crate) render_state: Option<egui_wgpu::RenderState>,
@@ -444,6 +549,7 @@ impl Default for MapView {
     /// Starts with no chosen node, preview or retained gesture owner, alongside empty map caches.
     fn default() -> Self {
         MapView {
+            theme_paper: None,
             texture: None,
             key: None,
             preview_attempt: None,
@@ -590,9 +696,9 @@ impl MapView {
     }
 
     /// Whether an exact frame is being composed off the UI thread, or the frame shown waits for
-    /// tile pictures still to be drawn.
+    /// tile pictures or full-resolution popup values still to arrive.
     pub fn drawing(&self) -> bool {
-        self.tilt_settle.busy() || self.motion_frame.busy() || self.filling
+        self.tilt_settle.busy() || self.motion_frame.busy() || self.filling || self.popup.as_ref().is_some_and(|p| p.pixel_read.is_some())
     }
 
     /// egui's wgpu render state from the host (`frame.wgpu_render_state()`), for the GPU map
@@ -725,6 +831,12 @@ impl MapView {
         self.sketch.push(point);
     }
 
+    /// Marks the sketch finished, as a double-click ends a measurement.
+    #[cfg(test)]
+    pub(crate) fn finish_sketch_for_tests(&mut self) {
+        self.sketch_done = true;
+    }
+
     #[cfg(test)]
     pub(crate) fn label_dragging_for_tests(&self) -> bool {
         self.moving_label.is_some()
@@ -747,6 +859,28 @@ impl MapView {
             self.drag = None;
         }
     }
+
+    /// Takes the last vertex off an unfinished line or polygon sketch (Backspace, or Undo while
+    /// drawing). An edge followed with Trace comes off a point at a time. `false` when there is
+    /// none to take: no sketch, or a finished measurement.
+    pub fn remove_last_sketch_vertex(&mut self) -> bool {
+        if self.sketch_done || self.sketch.pop().is_none() {
+            return false;
+        }
+        // The sketch may take more points again; an emptied one has no annotation class.
+        self.sketch_full_said = false;
+        if self.sketch.is_empty() {
+            self.sketch_class = None;
+        }
+        true
+    }
+
+    /// Whether a line or polygon is being drawn: vertices placed and not yet finished. A shape
+    /// being dragged out (a rectangle, circle, freehand line) is not: its points follow the pointer.
+    pub fn sketching(&self) -> bool {
+        !self.sketch.is_empty() && !self.sketch_done && !matches!(self.drag, Some((_, DragKind::Sketch)))
+    }
+
     pub fn sketch_len(&self) -> usize {
         self.sketch.len()
     }
@@ -938,11 +1072,15 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
     let ppp = ui.ctx().pixels_per_point();
     let revision = app.session.revision;
     let Some(m) = app.session.project.maps.get_mut(other) else { return };
+    let saved_paper = m.paper;
+    m.paper = theme_paper(m, t).or(saved_paper);
     let view = View { width: w, height: h, pixels_per_point: ppp as f64, camera: m.camera, sky: true };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, c32(m.palette().0));
     let key = [
         other as f64,
+        // Pack the RGBA backdrop into the cache key so a theme switch redraws the split map.
+        f64::from(u32::from_be_bytes(m.palette().0.0)),
         revision as f64,
         m.camera.center.x,
         m.camera.center.y,
@@ -994,6 +1132,7 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
             }
         }
     }
+    m.paper = saved_paper;
     if let (Some((_, bufs, labels)), Some(gr)) = (&app.map.split_gpu, &app.map.gpu_renderer) {
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -1034,6 +1173,12 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
     }
 }
 
+/// The paper substituted only while drawing the interactive view. Explicit paper colours belong to the map.
+fn theme_paper(map: &rustgis_engine::map::Map, t: &Tokens) -> Option<rustgis_engine::map::Rgba> {
+    (map.basemap == rustgis_engine::map::Basemap::Blank && map.paper.is_none() && map.tiles.iter().all(|tile| tile.overlay))
+        .then(|| crate::theme::rgba(t.canvas))
+}
+
 /// Draws the interactive map and its active tool controls before dispatching pointer gestures.
 fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let t = *t;
@@ -1060,6 +1205,29 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
     }
     interact(app, ui, &resp, rect);
+
+    let paper = theme_paper(app.session.map(), &t);
+    if app.map.theme_paper != paper {
+        app.map.theme_paper = paper;
+        app.map.texture = None;
+        app.map.invalidate();
+        app.map.drape.clear();
+        app.map.tilt_drape.clear();
+    }
+    let saved_paper = app.session.map().paper;
+    app.session.map_mut().paper = paper.or(saved_paper);
+    paint_map(app, ui, rect, ppp, time);
+    app.session.map_mut().paper = saved_paper;
+
+    if !app.map.hide_overlays {
+        overlays(app, ui, &ui.painter_at(rect), rect, &t);
+        popup(app, ui, rect);
+    }
+}
+
+/// Draws the map and its labels while the view's paper colour is in effect.
+fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64) {
+    let (w, h) = (rect.width() as f64, rect.height() as f64);
 
     // Render when the map changed and we're not in the middle of a pan/zoom: meanwhile the flat
     // map's last frame is shifted and scaled. The globe can't be faked that way (turning and
@@ -1804,11 +1972,6 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             draw_label(&painter, &callout_from(l, at, feature), at);
         }
     }
-    if app.map.hide_overlays {
-        return;
-    }
-    overlays(app, ui, &painter, rect, &t);
-    popup(app, ui, rect);
 }
 
 /// What a drape of the map shows besides the view (see `DrapeKey`), and the tiles come so far (0
@@ -2484,7 +2647,7 @@ pub(crate) fn text_graphic_at(app: &RustGisApp, ctx: &egui::Context, rect: Rect,
         // layer's coordinates can't be converted, as none of it is drawn then.
         let to_lonlat = l.dataset.lonlat_conversion().ok()?;
         (0..l.dataset.features.len()).rev().filter(|r| drawn.get(*r) == Some(&true)).find_map(|row| {
-            let g = l.dataset.features.get(row)?.geometry.as_ref()?;
+            let g = l.dataset.features.geometry(row)?;
             #[expect(
                 clippy::disallowed_methods,
                 reason = "View Clipping's draw distance: picks only what the renderer draws, by its test (`within_view_distance`)"
@@ -2521,7 +2684,7 @@ fn text_shown(
     let ds = &l.dataset;
     let text = graphics::expand(graphics::label(ds, row)?, tokens);
     // Its place in longitude/latitude, from the layer's own coordinates, as the map shows them.
-    let place = ds.features.get(row)?.geometry.as_ref()?.label_point()?;
+    let place = ds.features.geometry(row)?.label_point()?;
     let to_lonlat = ds.shown_conversion().ok()?;
     let place = if to_lonlat.is_identity() { place } else { to_lonlat.point(place)? };
     let at = lonlat_to_screen(app, rect, place)?;
@@ -3601,7 +3764,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 }
             }
             Tool::Explore => {
-                let r = app.session.run("identify", &json!({"lon": c.x, "lat": c.y, "tolerancePx": 5}));
+                let params = json!({"lon": c.x, "lat": c.y, "tolerancePx": 5});
+                let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", &params);
+                let r = ahead.as_ref().map(|a| a.identify_candidates().cloned().unwrap_or(Value::Null));
                 app.map.popup = match r {
                     Ok(v) if !v.is_null() => {
                         select_first_found(app, &v);
@@ -3612,6 +3777,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                         None
                     }
                 };
+                match ahead {
+                    Ok(ahead) => start_pixel_read(app, ahead),
+                    Err(error) => app.session.notify(error, true),
+                }
             }
             Tool::Select => {
                 let mode = ui.input(|i| {
@@ -3909,7 +4078,7 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
         for l in app.session.map().layers.iter().filter(|l| !l.selection.is_empty() && !l.is_raster() && !l.graphics) {
             for r in &l.selection {
                 // In longitude/latitude, from the layer's own coordinates, as they are drawn.
-                if let Some(g) = l.dataset.features.get(*r).and_then(|f| f.geometry.as_ref())
+                if let Some(g) = l.dataset.features.geometry(*r)
                     && let Ok(g) = l.dataset.geometry_to_lonlat(g)
                 {
                     g.for_each_coord(|c| {
@@ -4371,8 +4540,9 @@ fn follow_popup(app: &mut RustGisApp) {
     }
     let mut found = std::collections::HashSet::new();
     for (id, fids) in &sought {
-        let features = map.layer(*id).map_or(&[][..], |l| l.dataset.features.as_slice());
-        found.extend(features.iter().filter(|f| fids.contains(&f.id)).map(|f| (*id, f.id)));
+        if let Some(layer) = map.layer(*id) {
+            found.extend(layer.dataset.features.rows().filter(|f| fids.contains(&f.id())).map(|f| (*id, f.id())));
+        }
     }
     let here: Vec<bool> = results
         .iter()
@@ -4543,6 +4713,8 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     }
     // Waiting for the WMS layers' answers, it shows none of the results yet.
     let asking = pp.asking();
+    #[cfg(not(target_arch = "wasm32"))]
+    let pixel_control = pp.pixel_read.is_some().then(|| pp.pixel_control.clone());
     let results = if asking { 0 } else { pp.info["results"].as_array().map_or(0, Vec::len) };
     let index = pp.index.min(results.saturating_sub(1));
     let info = if asking {
@@ -4567,6 +4739,21 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         info["layer"].as_str().unwrap_or("").to_string()
     };
     let mut attrs = info["attributes"].as_object().cloned().unwrap_or_default();
+    match info["pixelState"].as_str() {
+        Some("pending") => {
+            attrs.insert(tl!("Status").into(), json!(tl!("Reading full-resolution pixel…")));
+        }
+        Some("failed") => {
+            attrs.insert(tl!("Read failed").into(), json!(info["pixelError"].as_str().unwrap_or(tl!("The pixel could not be read"))));
+        }
+        Some("no-data") => {
+            attrs.insert(tl!("Status").into(), json!(tl!("NoData at full resolution")));
+        }
+        _ => {}
+    }
+    if info["rounded"].as_u64().unwrap_or(0) > 0 {
+        attrs.insert(tl!("Precision").into(), json!(tl!("Values rounded to f32")));
+    }
     // A picture value (a photo's thumbnail) shows as the picture, not as its text.
     let picture_key = attrs.iter().find(|(_, v)| v.as_str().is_some_and(is_picture)).map(|(k, _)| k.clone());
     let picture = picture_key.and_then(|k| attrs.remove(&k)).and_then(|v| v.as_str().map(|s| picture_texture(app, ui.ctx(), s)));
@@ -4636,6 +4823,12 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                             if ui.add(egui::Button::new(tl!("×")).frame(false)).clicked() {
                                 close = true;
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(control) = &pixel_control
+                                && ui.button(tl!("Cancel")).clicked()
+                            {
+                                control.cancel();
                             }
                             // A pixel of several bands: add it to the spectral profile.
                             if spectral.is_some() {
@@ -4821,7 +5014,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     // the undo history are left as they are.
     if let (true, Some((id, fid))) = (zoom, shown) {
         let extent =
-            app.session.map().layer(id).and_then(|l| l.dataset.features.iter().position(|f| f.id == fid).map(|row| l.rows_extent([row])));
+            app.session.map().layer(id).and_then(|l| l.dataset.features.rows().position(|f| f.id() == fid).map(|row| l.rows_extent([row])));
         if let Some(e) = extent.filter(|e| !e.is_empty()) {
             app.session.zoom_to(&e);
         }
@@ -4857,7 +5050,7 @@ fn select_shown(app: &mut RustGisApp) {
     let Some(pp) = &app.map.popup else { return };
     let shown = pp.info["results"].get(pp.index).and_then(|r| Some((u32::try_from(r["layerId"].as_u64()?).ok()?, r["fid"].as_u64()?)));
     let found = shown.and_then(|(id, fid)| {
-        let row = app.session.map().layer(id)?.dataset.features.iter().position(|f| f.id == fid)?;
+        let row = app.session.map().layer(id)?.dataset.features.rows().position(|f| f.id() == fid)?;
         Some((id, row))
     });
     if let Some((id, row)) = found {
@@ -5885,6 +6078,305 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn blank_paper_follows_the_theme_around_a_raster() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_engine::map::{Basemap, RasterLayer};
+
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let map = app.session.map_mut();
+        let gt = GeoTransform { origin_x: -20.0, origin_y: 20.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let image = Raster::new("image", 4, 4, vec![vec![100.0; 16]], gt, Crs::WebMercator, None, ColorHint::Gray, "Byte").unwrap();
+        map.add_raster("image", RasterLayer::from_path(image, "image.tif"));
+        map.camera = Camera::new(Coord::new(0.0, 0.0), 1.0);
+        map.basemap = Basemap::Blank;
+        map.graticule = false;
+        app.map.hide_overlays = true;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut RustGisApp, theme: Tokens| {
+            let input = egui::RawInput { time: Some(10.0), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_size(vec2(128.0, 128.0));
+                main_view(app, ui, &theme);
+            });
+            let id = app.map.texture.as_ref().unwrap().id();
+            let pixels = output.textures_delta.set.get(&id).map(|deltas| {
+                let egui::ImageData::Color(image) = &deltas.last().unwrap().image;
+                (image[(0, 0)], image[(image.size[0] / 2, image.size[1] / 2)])
+            });
+            output.textures_delta.clear();
+            pixels
+        };
+        let (paper, raster) = frame(&mut app, Tokens::dark()).unwrap();
+        assert_eq!(paper, Tokens::dark().canvas);
+        assert_ne!(raster, paper);
+        for theme in [Tokens::light(), Tokens::dark(), Tokens::light()] {
+            assert_eq!(frame(&mut app, theme), Some((theme.canvas, raster)));
+            assert!(app.session.map().paper.is_none(), "the map keeps its own paper for saving and export");
+        }
+        app.run("map.basemap", json!({"name": "blank", "color": "#663344"})).unwrap();
+        assert_eq!(frame(&mut app, Tokens::light()), Some((Color32::from_rgb(0x66, 0x33, 0x44), raster)));
+        assert_eq!(frame(&mut app, Tokens::dark()), None, "fixed paper needs no new frame");
+        app.run("map.basemap", json!({"name": "blank", "color": "#FFFFFF"})).unwrap();
+        assert_eq!(frame(&mut app, Tokens::dark()), Some((Color32::WHITE, raster)));
+        let saved = serde_json::to_string(&app.session.project).unwrap();
+        assert_eq!(rustgis_engine::Project::from_json(&saved).unwrap().map().paper, app.session.map().paper);
+        app.run("map.basemap", json!({"name": "blank", "color": null})).unwrap();
+        assert_eq!(frame(&mut app, Tokens::dark()), Some((Tokens::dark().canvas, raster)));
+    }
+
+    fn pixel_app() -> RustGisApp {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let raster = Raster::new(
+            "pixel",
+            1,
+            1,
+            vec![vec![7.]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, "/nonexistent-rustgis-point/pixel.tif");
+        layer.in_place = true;
+        app.session.map_mut().add_raster("pixel", layer);
+        app
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn successful_pixel_source(app: &mut RustGisApp) -> tempfile::NamedTempFile {
+        let raster = app.session.map().layers[0].raster.as_ref().unwrap().data.as_ref().unwrap().as_ref().clone();
+        let full = rustgis_engine::data::raster::Raster::new(
+            "full",
+            1,
+            1,
+            vec![vec![19.25]],
+            raster.transform,
+            raster.crs,
+            None,
+            rustgis_engine::data::raster::ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let bytes = rustgis_engine::data::raster::cogwrite::write(&full, 0).unwrap();
+        let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, file.path().to_str().unwrap());
+        layer.in_place = true;
+        app.session.map_mut().layers[0].raster = Some(layer);
+        file
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn generic_desktop_identify_opens_popup_and_lands_full_resolution() {
+        let mut app = pixel_app();
+        let _file = successful_pixel_source(&mut app);
+        app.reads_off_frame = true;
+        let answer = app.run("identify", json!({"lon":10.5,"lat":45.5})).unwrap();
+        assert_eq!(answer["pixelState"], "pending");
+        let slot = app.map.popup.as_ref().expect("generic Identify opens its popup").pixel_read.clone().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while slot.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "pixel read did not finish");
+            std::thread::yield_now();
+        }
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(2);
+        let popup = h.state().map.popup.as_ref().unwrap();
+        assert!(popup.pixel_read.is_none());
+        assert_eq!(popup.info["pixelState"], "value", "{}", popup.info);
+        assert_eq!(popup.info["attributes"]["Band 1"], "19.25");
+    }
+
+    #[test]
+    fn generic_browser_identify_starts_pixel_read_unless_deferred() {
+        let mut app = pixel_app();
+        let params = json!({"lon":10.5,"lat":45.5,"mode":"visible"});
+        assert!(app.browser_identify("select.point", &params).is_none());
+        for defer in [json!(true), json!("true"), json!(1)] {
+            let mut deferred = params.clone();
+            deferred["defer"] = defer;
+            assert!(app.browser_identify("identify", &deferred).is_none());
+        }
+        assert!(app.map.popup.is_none());
+        for defer in [Value::Null, json!(false), json!("false"), json!(0)] {
+            let mut params = params.clone();
+            if !defer.is_null() {
+                params["defer"] = defer;
+            }
+            let answer = app.browser_identify("identify", &params).unwrap().unwrap();
+            assert_eq!(answer["pixelState"], "pending");
+            assert!(answer.get("attributes").is_none(), "the overview must not answer the point read");
+            let popup = app.map.popup.as_ref().unwrap();
+            assert_eq!(popup.info, answer);
+            assert!(popup.pixel_read.is_some(), "the popup owns asynchronous completion");
+        }
+    }
+
+    #[test]
+    fn generic_identify_preparation_errors_are_reported_once() {
+        let mut app = pixel_app();
+        let mark = app.session.notice_mark();
+        let error = app.identify_in_popup(&json!({})).unwrap_err();
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+        app.command_failed("ui.identify", &error, mark);
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+    }
+
+    #[test]
+    fn generic_browser_identify_accepts_numeric_coordinate_strings() {
+        let mut app = pixel_app();
+        let answer = app.browser_identify("identify", &json!({"lon":" 10.5 ","lat":"45.5"})).unwrap().unwrap();
+        assert_eq!(answer["pixelState"], "pending");
+        let popup = app.map.popup.as_ref().expect("numeric coordinate strings still start the read");
+        assert_eq!(popup.at, Coord::new(10.5, 45.5));
+        assert!(popup.pixel_read.is_some());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn full_resolution_pixel_completion_keeps_later_wms_answers() {
+        let mut app = pixel_app();
+        app.session
+            .run("map.addTiles", &json!({"url":"https://pixel-completion.example/{z}/{x}/{y}.png","name":"remote","overlay":true}))
+            .unwrap();
+        let params = json!({"lon":10.5,"lat":45.5});
+        let pending = app.session.run("identify", &json!({"lon":10.5,"lat":45.5,"defer":true})).unwrap();
+        assert_eq!(pending["pixelState"], "pending");
+        assert!(pending.get("attributes").is_none());
+        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", &params).unwrap();
+        let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
+        let remote = json!({"tileLayer":"remote","attributes":{"name":"Later answer"}});
+        let mut info = pending.clone();
+        info["results"] = json!([pending, remote]);
+        let mut popup = Popup::new(info, Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened);
+        let slot = crate::Slot::default();
+        *slot.lock().unwrap() = Some(answer);
+        popup.pixel_read = Some(slot);
+        app.map.popup = Some(popup);
+        assert!(app.map.drawing(), "a ready pixel answer still needs to land before a screenshot");
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let rect = ui.max_rect();
+                app.logic(ui.ctx());
+                super::popup(app, ui, rect);
+            },
+            app,
+        );
+        h.run_steps(2);
+        assert!(!h.state().map.drawing(), "the popup frame lands its pixel answer before settling");
+        let info = &h.state().map.popup.as_ref().unwrap().info;
+        assert_eq!(info["pixelState"], "failed");
+        assert_eq!(info["results"][0]["pixelState"], "failed");
+        assert_eq!(info["results"][1], remote);
+        assert_eq!(info["results"].as_array().unwrap().len(), 2);
+        assert!(info.get("attributes").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn successful_pixel_completion_keeps_wms_answers_in_both_orders() {
+        for pixel_first in [true, false] {
+            let mut app = pixel_app();
+            let _file = successful_pixel_source(&mut app);
+            app.session
+                .run("map.addTiles", &json!({"url":"https://pixel-completion.example/{z}/{x}/{y}.png","name":"remote","overlay":true}))
+                .unwrap();
+            let params = json!({"lon":10.5,"lat":45.5});
+            let pending = app.session.run("identify", &json!({"lon":10.5,"lat":45.5,"defer":true})).unwrap();
+            let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", &params).unwrap();
+            let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
+            let remote = json!({"tileLayer":"remote","attributes":{"name":"Later answer"}});
+            let mut info = pending.clone();
+            info["results"] = if pixel_first { json!([pending, remote]) } else { json!([remote, pending]) };
+            let mut popup = Popup::new(info, Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened);
+            let slot = crate::Slot::default();
+            *slot.lock().unwrap() = Some(answer);
+            popup.pixel_read = Some(slot);
+            app.map.popup = Some(popup);
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                },
+                app,
+            );
+            h.run_steps(2);
+            let info = &h.state().map.popup.as_ref().unwrap().info;
+            let results = info["results"].as_array().unwrap();
+            assert_eq!(results.len(), 2);
+            let pixel = &results[usize::from(!pixel_first)];
+            assert_eq!(pixel["pixelState"], "value");
+            assert_eq!(pixel["attributes"]["Band 1"], "19.25");
+            assert!(results.iter().all(|r| r["pixelState"] != "pending"));
+            assert_eq!(results[usize::from(pixel_first)], remote);
+        }
+    }
+
+    #[test]
+    fn pixel_completion_lands_with_overlays_hidden_or_backstage_open() {
+        for backstage in [false, true] {
+            let mut app = pixel_app();
+            app.ui.backstage = backstage;
+            let mut popup =
+                Popup::new(json!({"pixelState":"pending"}), Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened);
+            let slot = crate::Slot::default();
+            popup.pixel_read = Some(slot.clone());
+            app.map.popup = Some(popup);
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                    app.map.hide_overlays = !backstage;
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(2);
+            assert!(h.state().map.drawing(), "an unfinished read keeps the frame unsettled");
+            *slot.lock().unwrap() = Some(Err("pixel read completed".into()));
+            h.run_steps(2);
+            assert!(!h.state().map.drawing(), "hidden popups must still consume completed reads");
+            let popup = h.state().map.popup.as_ref().unwrap();
+            assert!(popup.pixel_read.is_none());
+            assert_eq!(popup.info["pixelState"], "failed");
+            assert_eq!(popup.info["pixelError"], "pixel read completed");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn identify_stale_project_closes_pending_pixel_popup() {
+        let mut app = pixel_app();
+        let id = app.session.map().layers[0].id;
+        let mut popup = Popup::new(
+            json!({"pixelState":"pending","layerId":id}),
+            Coord::new(0., 0.),
+            app.session.project.active_map,
+            app.session.opened,
+        );
+        let slot = crate::Slot::default();
+        *slot.lock().unwrap() = Some(Err("late read".into()));
+        popup.pixel_read = Some(slot);
+        app.map.popup = Some(popup);
+        app.session.opened += 1;
+        follow_pixels(&mut app, &egui::Context::default());
+        assert!(app.map.popup.is_none());
+    }
+
     /// The graphics card running out of memory doesn't close the app (#1777): it's noted, and
     /// the map then leaves the GPU for the CPU with a notice, its GPU resources let go. Once:
     /// turned on again, running out again falls back again. With the map already on the CPU,
@@ -5985,6 +6477,7 @@ mod tests {
             z_factor: 1.0,
             shadow,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -6116,21 +6609,26 @@ mod tests {
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling).unwrap();
             done(Ok(cache::Fetched { bytes: CAPS.as_bytes().to_vec(), origin }));
         });
-        let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        let mut s = pixel_app().session;
         let template = "https://identify-refused.example/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=over&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image%2Fpng";
         s.run("map.addTiles", &json!({"url": template, "name": "Over", "overlay": true})).unwrap();
         // Listed by a document read from the internet.
         cache::restrict_to_public(template);
-        s.run("map.goToXY", &json!({"lon": 8.6, "lat": 46.65, "scale": 10000})).unwrap();
+        s.run("map.goToXY", &json!({"lon": 10.5, "lat": 45.5, "scale": 10000})).unwrap();
         let caps = rustgis_engine::data::ogc::wms_layer_of(template).unwrap().0;
         let (map, opened) = (s.project.active_map, s.opened);
         let mut app = RustGisApp::new(s);
         let info = json!({"featureInfo": [{"tileLayer": "Over", "capabilities": caps, "public": true}]});
-        app.map.popup = Some(Popup::new(info, Coord::new(8.6, 46.65), map, opened));
+        app.map.popup = Some(Popup::new(info, Coord::new(10.5, 45.5), map, opened));
         let mark = app.session.notice_mark();
         follow_asks(&mut app, &egui::Context::default());
         let told: Vec<_> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(told.iter().any(|t| t.contains("http://192.168.7.5/info") && t.contains("local network")), "{told:?}");
+        let mark = app.session.notice_mark();
+        app.run("ui.identify", json!({"lon":10.5,"lat":45.5})).unwrap();
+        let refused = app.session.notices_since(mark).iter().filter(|n| n.text.contains("wasn't asked what is here")).count();
+        assert_eq!(refused, 1, "popup preparation must hit-test and report its WMS refusal only once");
+        assert!(app.map.drawing(), "the pixel read has not landed yet");
     }
 
     /// Layers sharing capabilities have them asked once, within the narrowest of their reaches: one
@@ -7067,6 +7565,19 @@ mod tests {
         h.state_mut().1 = false;
         h.run();
         assert!(h.query_by_label("Radius").is_some(), "normal selection keeps its editor");
+    }
+
+    #[test]
+    fn explore_identify_preparation_failure_is_reported_once() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"explore"})).unwrap();
+        h.state_mut().session.registry.commands.retain(|c| c.id != "identify");
+        let mark = h.state().session.notice_mark();
+        selection_click(&mut h, [0.5, 0.5]);
+        let errors: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).collect();
+        assert_eq!(errors.len(), 1, "an Explore preparation failure must produce one error notice");
+        assert!(errors[0].text.contains("identify"), "the notice names the refused command");
+        assert!(h.state().map.popup.is_none());
     }
 
     /// A command refused after UI validation is reported once by the app dispatcher.

@@ -101,6 +101,12 @@ loss_codes! {
         "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
         "Correct the value in the source, or, on export, use a destination field that can hold it.",
     ),
+    DroppedCells => (
+        "dropped.cells",
+        Dropped,
+        "Cells of a raster inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example.",
+        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster."
+    ),
     DroppedCalculationResult => (
         "dropped.calculation-result",
         Dropped,
@@ -149,6 +155,12 @@ loss_codes! {
         "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
         "Copy or add the mask layer with the layer it masks."
     ),
+    DroppedPhotoPosition => (
+        "dropped.photo-position",
+        Dropped,
+        "A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.",
+        "To see where it was taken, add it without \"as\": \"scan\" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.",
+    ),
     DroppedOverLimit => (
         "dropped.over-limit",
         Dropped,
@@ -160,6 +172,30 @@ loss_codes! {
         Dropped,
         "Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.",
         "Make a font that covers those characters available to RustGIS and draw or export again. For Japanese, Chinese or Korean, try Noto Sans CJK.",
+    ),
+    DroppedOffPage => (
+        "dropped.off-page",
+        Dropped,
+        "Part of a layout element lies past the page's edge, so the export cut it there, or the whole element is off the page and the export left it out.",
+        "Move or resize the element so it lies inside the page, or make the page larger.",
+    ),
+    DroppedChartShape => (
+        "dropped.chart-shape",
+        Dropped,
+        "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room.",
+        "Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower \"bars\" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum."
+    ),
+    DroppedReference => (
+        "dropped.reference",
+        Dropped,
+        "Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.",
+        "Correct the file so it holds the item referred to, or add what was left out again.",
+    ),
+    ChangedRepaired => (
+        "changed.repaired",
+        Changed,
+        "A value a file held that RustGIS can't use, such as a size out of range, a repeated id or a reference to something that isn't there, was changed or cleared.",
+        "Check what the notice names, and correct it in the file or set it again.",
     ),
     ChangedCsvGuard => (
         "changed.csv-guard",
@@ -182,8 +218,8 @@ loss_codes! {
     ChangedCut => (
         "changed.cut",
         Changed,
-        "Text was cut short to fit a format or a limit.",
-        "Shorten the text or name in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage."
+        "Text, or a list a file gave, was cut short to fit a format or a limit.",
+        "Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage."
     ),
     ChangedBody => (
         "changed.body",
@@ -221,11 +257,23 @@ loss_codes! {
         "Curves, circles, rotated boxes or edges that follow the Earth's curve were read, drawn or written as straight segments.",
         "Keep the source file where exact curves matter: RustGIS draws curves as straight segments."
     ),
+    ApproximatedOverview => (
+        "approximated.overview",
+        Approximated,
+        "A raster's overview values were used instead of full-resolution samples.",
+        "Load the whole raster before reading spectral zones or assigning surface elevations when full-resolution values matter."
+    ),
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,
         "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
         "Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back."
+    ),
+    ApproximatedStyle => (
+        "approximated.style",
+        Approximated,
+        "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.",
+        "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again."
     ),
     AssumedNullMarker => (
         "assumed.null-marker",

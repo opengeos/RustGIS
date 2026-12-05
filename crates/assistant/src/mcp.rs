@@ -34,8 +34,12 @@ const INSTRUCTIONS: &str = "RustGIS is a desktop GIS. This server holds one Rust
 - list_layers shows the map. view_map shows it as an image: look after changing it. snapshot adds the view's extent and scale, and can save the image.\n\
 - Every action is a command: search_commands finds one, run_command runs it (navigation, layers, symbology, labels, selection, editing, layouts, export…). run runs several commands at once, as one undo step.\n\
 - Geoprocessing: search_tools, then describe_tool for its parameters, then run_tool; its output is a new layer, or a standalone table.\n\
-- read_features reads attribute rows of a layer or a standalone table, with a where clause.\n\
+- read_features reads rows of a layer or table, with a where clause and read-only computed values.\n\
 - search_docs and read_doc look things up in the RustGIS documentation.\n\
+- Before you use a command for the first time, read its params in search_commands, and pass only the keys it lists.\n\
+- A notice \"<command> ignores …\" in a result's notices means the command already ran without those keys: do not repeat the same change, and pass only the keys it lists in later calls. Read every result's notices.\n\
+- File paths: give them in full. ~ is not expanded, and a relative path is read from the working folder.\n\
+- Skills are step-by-step guides. Read one before a task it covers, with prompts/get or the resource rustgis://skills/<name>: thematic-map (style a layer by its data and export the map), explore-data (questions about a layer's data), print-layout (for a printable layout, read this first), geoprocessing (run and chain tools), add-data (open files, web addresses and databases), share-web-map (web maps, layers and images as files).\n\
 Open data with the layer.addData command ({\"path\": …}) and save with project.saveAs ({\"path\": \"*.rgis\"}); \
 the server checks access before running operations.";
 
@@ -121,7 +125,7 @@ impl ArchiveBatch {
     /// admission: the queue may run user work or other reads first.
     pub(crate) fn begin_landing(&mut self, s: &Session) {
         if let Some((_, completion)) = &mut self.pending {
-            *completion = tools::CommandCompletion::capture(s);
+            completion.resume(s);
         }
     }
     pub(crate) fn finish(mut self, s: &mut Session, result: Result<Value, String>) -> ArchiveStep {
@@ -164,7 +168,9 @@ impl ArchiveBatch {
                     || !matches!(
                         args.get("command").and_then(Value::as_str).map(str::trim),
                         Some(
-                            "map.reloadTiles"
+                            "identify"
+                                | "raster.spectral"
+                                | "map.reloadTiles"
                                 | "map.repairTiles"
                                 | "table.statistics"
                                 | "data.similar"
@@ -177,16 +183,22 @@ impl ArchiveBatch {
                 {
                     return None;
                 }
+                if args.get("command").and_then(Value::as_str).map(str::trim) == Some("raster.spectral")
+                    && !rustgis_engine::cmd::imagery::spectral_points_in_place(s, args.get("params").unwrap_or(&Value::Null))
+                {
+                    return None;
+                }
                 Some((id.clone(), ToolCall { id: request.clone(), name: name.into(), args }))
             })();
             if let Some((id, call)) = archive {
                 let permit = self.permits.iter().position(|(key, _)| key == &request).map(|i| self.permits.remove(i).1);
-                let completion = tools::CommandCompletion::capture(s);
+                let mut completion = tools::CommandCompletion::capture(s);
                 let admitted = tools::policy_call(&call)
                     .and_then(|call| call.ok_or_else(|| "missing archive adapter".to_string()))
                     .and_then(|call| s.start_scoped_archive_read(self.scope.clone(), &call, permit));
                 match admitted {
                     Ok(ahead) => {
+                        completion.prepared(s);
                         self.pending = Some((id, completion));
                         self.ahead = Some(ahead);
                         return ArchiveStep::Read(Box::new(self));
@@ -344,13 +356,17 @@ impl Server {
                 let permit = permits.iter().position(|(id, _)| id == request).map(|i| permits.remove(i).1);
                 Ok(self.call_tool(s, name, args, scope.clone(), permit, request))
             }
-            "resources/list" => Ok(json!({"resources": resource_list()})),
+            "resources/list" => Ok(json!({"resources": self.resource_list()})),
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).ok_or((INVALID_PARAMS, "uri is required".to_string()))?;
-                let page =
-                    uri.strip_prefix("rustgis://docs/").and_then(docs::page).ok_or((RESOURCE_NOT_FOUND, format!("no resource '{uri}'")))?;
-                Ok(json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": page.text}]}))
+                // A skill's body, or a documentation page.
+                let text = match uri.strip_prefix("rustgis://skills/") {
+                    Some(name) => self.skills.iter().find(|s| s.name == name).map(|s| s.body.clone()),
+                    None => uri.strip_prefix("rustgis://docs/").and_then(docs::page).map(|p| p.text.to_string()),
+                }
+                .ok_or((RESOURCE_NOT_FOUND, format!("no resource '{uri}'")))?;
+                Ok(json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}))
             }
             // Skills, as prompts: a client offers them to its user, or reads them for its model.
             "prompts/list" => Ok(
@@ -454,6 +470,29 @@ impl Server {
         };
         Scope::agent(access, self.users_project, "stdio", s.actor.clone(), Arc::new(FixedLive))
     }
+
+    /// The documentation pages and the skills, as resources a client can read for its model.
+    fn resource_list(&self) -> Vec<Value> {
+        let docs = docs::PAGES.iter().map(|p| {
+            json!({
+                "uri": format!("rustgis://docs/{}", p.path),
+                "name": p.path,
+                "title": p.title(),
+                "description": format!("RustGIS documentation: {} ({})", p.title(), p.url()),
+                "mimeType": "text/markdown",
+            })
+        });
+        let skills = self.skills.iter().map(|s| {
+            json!({
+                "uri": format!("rustgis://skills/{}", s.name),
+                "name": format!("skills/{}", s.name),
+                "title": s.name,
+                "description": format!("RustGIS skill: {}", s.description),
+                "mimeType": "text/markdown",
+            })
+        });
+        docs.chain(skills).collect()
+    }
 }
 
 /// Validates the same tool envelope for execution and reviewed batch extraction.
@@ -529,21 +568,6 @@ fn annotations(name: &str) -> Value {
     let ro = read_only(name);
     // Commands can delete features, overwrite files and replace the project.
     json!({"readOnlyHint": ro, "destructiveHint": !ro, "idempotentHint": ro, "openWorldHint": !ro})
-}
-
-fn resource_list() -> Vec<Value> {
-    docs::PAGES
-        .iter()
-        .map(|p| {
-            json!({
-                "uri": format!("rustgis://docs/{}", p.path),
-                "name": p.path,
-                "title": p.title(),
-                "description": format!("RustGIS documentation: {} ({})", p.title(), p.url()),
-                "mimeType": "text/markdown",
-            })
-        })
-        .collect()
 }
 
 /// How long a screen snapshot may wait for drawing to finish (`wait_s`, clamped).
@@ -667,5 +691,100 @@ struct FixedLive;
 impl rustgis_engine::policy::Revocation for FixedLive {
     fn allows(&self, _: Effects) -> bool {
         true
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod identify_tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mcp_spectral_points_wait_for_source_values() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, cogwrite};
+        let full = Raster::new(
+            "scene",
+            1,
+            1,
+            vec![vec![19.25], vec![42.5], vec![91.75]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Rgb { alpha: false },
+            "Float32",
+        )
+        .unwrap();
+        let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+        std::fs::write(file.path(), cogwrite::write(&full, 0).unwrap()).unwrap();
+        let mut held = full.clone();
+        for band in &mut held.bands {
+            band.data.fill(7.);
+        }
+        let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(held, file.path().display().to_string());
+        layer.in_place = true;
+        let mut s = Session::new(rustgis_engine::Project::default());
+        s.map_mut().add_raster("scene", layer);
+        let mut server = Server::new(true);
+        server.full_access = true;
+        let scope = server.scope(&s);
+        let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"run_command","arguments":{"command":"raster.spectral","params":{"layer":"scene","points":[[10.5,45.5]]}}
+        }})
+        .to_string();
+        let ArchiveStep::Read(mut batch) = server.start_archive_batch(&mut s, &message, scope, vec![], "spectral") else {
+            panic!("spectral source read must wait")
+        };
+        let read = batch.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new()).unwrap();
+        batch.begin_landing(&s);
+        let result = rustgis_engine::cmd::reads::read_land(&mut s, read);
+        let ArchiveStep::Done(Some(reply), _) = batch.finish(&mut s, result) else { panic!("missing spectral reply") };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("19.25") && text.contains("42.5") && text.contains("91.75"), "{text}");
+        assert!(!text.contains("pending"));
+    }
+
+    #[test]
+    fn mcp_identify_preserves_preparation_notices_and_excludes_wait_notices() {
+        let mut s = Session::new(rustgis_engine::Project::default());
+        let mut wms = rustgis_engine::map::tiles::TileLayer::new(
+            "refused WMS",
+            rustgis_engine::map::tiles::TileKind::Raster,
+            "https://point-reader.example/wms",
+        );
+        wms.feature_info = Some(rustgis_engine::data::ogc::FeatureInfo {
+            url: "http://127.0.0.1:9/wms".into(),
+            layer: "refused".into(),
+            formats: vec!["application/json".into()].into(),
+            ..Default::default()
+        });
+        wms.feature_info_public = true;
+        s.map_mut().tiles.push(wms);
+        let mut server = Server::new(true);
+        server.full_access = true;
+        let scope = server.scope(&s);
+        let mark = s.notice_mark();
+        let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"run_command","arguments":{"command":"identify","params":{"lon":10.5,"lat":45.5,"mode":"visible"}}
+        }})
+        .to_string();
+        let ArchiveStep::Read(mut batch) = server.start_archive_batch(&mut s, &message, scope, vec![], "test") else {
+            panic!("Identify must pause for its admitted read");
+        };
+        let notices = s.notices_since(mark);
+        assert_eq!(notices.len(), 1, "one WMS reach refusal");
+        let refusal = notices[0].text.clone();
+        assert!(refusal.contains("refused WMS"), "{refusal}");
+        s.notify("unrelated while reading", false);
+        let read = batch.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new()).unwrap();
+        batch.begin_landing(&s);
+        let result = rustgis_engine::cmd::reads::read_land(&mut s, read);
+        let ArchiveStep::Done(Some(reply), _) = batch.finish(&mut s, result) else { panic!("missing reply") };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&refusal), "{text}");
+        assert!(!text.contains("unrelated while reading"), "{text}");
+        assert_eq!(text.matches(&refusal).count(), 1);
     }
 }

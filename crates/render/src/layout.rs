@@ -8,10 +8,10 @@ use rustgis_data::GeometryType;
 use rustgis_data::query::{Env, SeriesPage};
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
-    ArrowStyle, COLORBAR_TEXT_PT, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_PT, Grid, GridKind, INK, LAYOUT_TEXT_SIZE,
-    LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle,
-    ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextHalo, TextVAlign, TickSide,
-    UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
+    ArrowStyle, COLORBAR_TEXT_PT, ChartForm, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_PT, Grid, GridKind, INK,
+    LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT,
+    ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextHalo, TextVAlign,
+    TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
 };
 use rustgis_map::symbology::LegendEntry;
 use rustgis_map::{Map, Rgba};
@@ -178,9 +178,17 @@ pub fn render_region(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInf
     render_page(&part, maps, dpi, info, true, Some(region)).map(|(pm, _)| pm)
 }
 
-/// Whether element `e`'s box, grown by `margin` millimetres, meets `region` (`[x, y, w, h]` mm).
+/// Whether element `e`'s box, as it is turned, grown by `margin` millimetres, meets `region`
+/// (`[x, y, w, h]` mm).
 pub fn meets(e: &rustgis_map::layout::Element, [x, y, w, h]: [f64; 4], margin: f64) -> bool {
-    e.x - margin < x + w && x < e.x + e.w + margin && e.y - margin < y + h && y < e.y + e.h + margin
+    let (ex, ey, ew, eh) = e.bounds();
+    ex - margin < x + w && x < ex + ew + margin && ey - margin < y + h && y < ey + eh + margin
+}
+
+/// How far element `e` is turned when it is drawn upright and placed turned: `None` for one that
+/// isn't turned, and for a text, whose own drawing turns it.
+pub(crate) fn turn_of(e: &rustgis_map::layout::Element) -> Option<f64> {
+    Some(e.rotation()).filter(|d| *d != 0.0 && !matches!(e.kind, ElementKind::Text { .. }))
 }
 
 /// What a page actually drew without, kept separately so legend-only waits redraw only on completion.
@@ -249,8 +257,7 @@ fn render_pending_inner(
         // In whole pixels, cut to the page, as an element's own bounds are, at the region's own
         // scale within the budget a page has.
         Some([x, y, rw, rh]) => {
-            let k = PT_PER_MM * (if dpi.is_finite() { dpi } else { 96.0 } / 96.0).clamp(0.25, 8.0);
-            let k = k.min((MAX_PIXELS / (rw * rh).max(1e-6)).sqrt()).min(MAX_SIDE / rw.max(rh).max(1e-6));
+            let k = region_scale(dpi, rw, rh);
             let (pw, ph) = (layout.width * k, layout.height * k);
             let (x0, y0) = ((x * k).floor().clamp(0.0, pw), (y * k).floor().clamp(0.0, ph));
             let (x1, y1) = (((x + rw) * k).ceil().clamp(0.0, pw), ((y + rh) * k).ceil().clamp(0.0, ph));
@@ -259,7 +266,8 @@ fn render_pending_inner(
     };
     let mut pending = PagePending::default();
     let env = drawing_series_env(layout, maps, source_error)?;
-    let pm = draw_page(layout, maps, (info, &env), k, bounds, None, None, (&mut pending, wait_legends), source_error)?.into_pixmap();
+    let pm =
+        draw_page(layout, maps, (info, &env), k, bounds, (None, None), None, (&mut pending, wait_legends), source_error)?.into_pixmap();
     Some((pm, pending))
 }
 
@@ -294,9 +302,18 @@ fn render_drawing_inner(
     let bounds = tiny_skia::IntRect::from_xywh(0, 0, w, h)?;
     let mut pictured = Vec::new();
     let env = drawing_series_env(layout, maps, source_error)?;
-    let drawing =
-        draw_page(layout, maps, (info, &env), k, bounds, None, Some(&mut pictured), (&mut PagePending::default(), true), source_error)?
-            .into_drawing()?;
+    let drawing = draw_page(
+        layout,
+        maps,
+        (info, &env),
+        k,
+        bounds,
+        (None, None),
+        Some(&mut pictured),
+        (&mut PagePending::default(), true),
+        source_error,
+    )?
+    .into_drawing()?;
     Some((drawing, pictured))
 }
 
@@ -306,6 +323,12 @@ pub(crate) fn page_geometry(layout: &Layout, dpi: f64) -> (u32, u32, f64) {
     let k = k.min((MAX_PIXELS / (layout.width * layout.height).max(1.0)).sqrt());
     let (w, h) = ((layout.width * k).clamp(1.0, MAX_SIDE), (layout.height * k).clamp(1.0, MAX_SIDE));
     (w as u32, h as u32, k.min(w / layout.width).min(h / layout.height))
+}
+
+/// The pixels a millimetre a region of `w` × `h` millimetres is drawn at: those `dpi` asks for,
+/// lowered when the region's picture would pass the page budget.
+fn region_scale(dpi: f64, w: f64, h: f64) -> f64 {
+    asked_scale(dpi).min((MAX_PIXELS / (w * h).max(1e-6)).sqrt()).min(MAX_SIDE / w.max(h).max(1e-6))
 }
 
 /// The pixels a millimetre `dpi` asks for, as a page is drawn at it before its budget cuts it.
@@ -321,22 +344,84 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
     let asked = asked_scale(dpi);
     let (w, h, k) = page_geometry(layout, dpi);
     // Not `k < asked`: the side limits give `k` back an ulp short on every ordinary page.
+    let turned = turned_scale_notice(layout, k, [0.0, 0.0, layout.width, layout.height], format);
     if !(k.is_finite() && k > 0.0 && k < asked * (1.0 - 1e-6)) {
-        return None;
+        return turned;
     }
     let dpi_of = |k: f64| k * 96.0 / PT_PER_MM;
     // The dpi drawn at is floored, as Capture To Clipboard says it; the one asked is rounded.
     let (drawn, wanted) = (dpi_of(k).floor(), dpi_of(asked).round());
     let limits = format!("a page holds at most {MAX_SIDE:.0} pixels a side and {:.0} million pixels in all", MAX_PIXELS / 1e6);
-    Some(if format == "PNG" {
+    let page = if format == "PNG" {
         format!("The PNG is drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}, so it is {w} × {h} pixels")
     } else {
         format!("The {format}'s pictures and the detail of its vectors are drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}")
+    };
+    // A turned element can be drawn lower still.
+    Some(match turned {
+        Some(turned) => format!("{page}. {turned}"),
+        None => page,
     })
 }
 
-/// One element on transparency, allocating only its on-page pixel bounds.
-/// Outer `None` means rendering failed; inner `None` means the element is off-page.
+/// Whether turned element `e` inks any of `layout`'s page: its turned box meets it, or what it
+/// draws past that box does (an outline, a background). A scale bar's labels reach past its box by
+/// what only drawing it tells, so one within its picture's first margin of the page counts.
+pub(crate) fn inks_page(layout: &Layout, e: &rustgis_map::layout::Element) -> bool {
+    let (w, h) = (layout.width, layout.height);
+    let reach = if matches!(e.kind, ElementKind::ScaleBar { .. }) { f64::from(picture_margin(e, 1.0)) } else { 0.0 };
+    meets(e, [0.0, 0.0, w, h], reach) || losses::drawn_box(e).is_some_and(|(x0, y0, x1, y1)| x0 < w && x1 > 0.0 && y0 < h && y1 > 0.0)
+}
+
+/// Whether turned element `e` may ink `area` of `layout`'s page, in millimetres: it inks the page,
+/// and the first drawing of its picture reaches the area. That reaches [`picture_margin`] past its
+/// box, which turned reaches at most √2 times as far past the turned one.
+fn near_area(layout: &Layout, e: &rustgis_map::layout::Element, area: [f64; 4]) -> bool {
+    let reach = f64::from(picture_margin(e, 1.0)) * std::f64::consts::SQRT_2;
+    inks_page(layout, e) && meets(e, area, reach)
+}
+
+/// What drawing `area` of a page, in millimetres, at `k` pixels a millimetre does to the turned
+/// elements it draws whose upright picture would pass the page's budget ([`upright_scale`]):
+/// `None` when none does. An SVG and a PDF write a rectangle and an ellipse as shapes, which have
+/// no picture.
+fn turned_scale_notice(layout: &Layout, k: f64, area: [f64; 4], format: &str) -> Option<String> {
+    let shape = |e: &rustgis_map::layout::Element| matches!(e.kind, ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. });
+    let lowered: Vec<String> = layout
+        .elements
+        .iter()
+        .filter(|e| e.visible && turn_of(e).is_some() && near_area(layout, e, area) && !(format != "PNG" && shape(e)))
+        .filter(|e| upright_scale(e, k) < 1.0 - 1e-6)
+        .map(|e| format!("\"{}\" ({})", e.name, e.id))
+        .collect();
+    (!lowered.is_empty()).then(|| {
+        format!(
+            "In the {format}, {} turned element(s) are drawn at a lower resolution than the page, as the upright picture each is turned from would pass what a page holds: {}",
+            lowered.len(),
+            lowered.join(", ")
+        )
+    })
+}
+
+/// [`page_scale_notice`] for the `region` of a page drawn at `dpi` ([`render_region`]), which has a
+/// budget of its own: only the turned elements in it that are drawn below its resolution.
+pub fn region_scale_notice(layout: &Layout, dpi: f64, region: [f64; 4], format: &str) -> Option<String> {
+    turned_scale_notice(layout, region_scale(dpi, region[2], region[3]), region, format)
+}
+
+/// How far beyond its box, in millimetres, an element is first drawn for a picture
+/// ([`render_element`]), besides half its longer side: past where labels and halos reach, so one
+/// drawing is enough for most.
+const PICTURE_MARGIN_MM: f64 = 50.0;
+
+/// One element on transparency, cut to the on-page pixel bounds of its box and of whatever it
+/// draws past it (a turned north arrow, a halo, labels wider than their box), so the picture can be
+/// larger than the box (#3673). It is drawn with a margin round its box, and again with more while
+/// it draws far into that margin ([`with_room`]). The first margin is [`PICTURE_MARGIN_MM`] plus
+/// half the box's longer side, which holds whatever is turned about the box's middle, joined to the
+/// rest or not (a compass's `N` over a tall box stands clear of its rose).
+/// Outer `None` means rendering failed; inner `None` means the element's box is off the page, or,
+/// turned, that it inks none of it ([`inks_page`]).
 /// A fatal source error is retained for the composed SVG's revision check and error report.
 pub(crate) fn render_element(
     layout: &Layout,
@@ -346,9 +431,193 @@ pub(crate) fn render_element(
     page: (&PageInfo, &Env),
     source_error: &mut Option<String>,
 ) -> Option<Option<(Pixmap, [f64; 4])>> {
-    let Some((bounds, k, mm)) = element_bounds(layout, id, dpi)? else { return Some(None) };
-    let pm = draw_page(layout, maps, page, k, bounds, Some(id), None, (&mut PagePending::default(), true), source_error)?.into_pixmap();
-    Some(Some((pm, mm)))
+    let Some((own, k, _)) = element_bounds(layout, id, dpi)? else { return Some(None) };
+    let e = layout.element(id)?;
+    // A turned element is drawn upright here (the SVG group that places it turns it): whole, even
+    // where its upright box is off the page.
+    let limits = turn_of(e).is_none().then(|| {
+        let (w, h, _) = page_geometry(layout, dpi);
+        (w as i32, h as i32)
+    });
+    let kept = (&mut PagePending::default(), true);
+    let (cut, ink, k) = element_picture(layout, e, maps, page, (k, MAX_PIXELS), (own, 0), limits, (kept, None), source_error)?;
+    let mm = [f64::from(ink.x()) / k, f64::from(ink.y()) / k, f64::from(ink.width()) / k, f64::from(ink.height()) / k];
+    Some(Some((cut, mm)))
+}
+
+/// The margin, in pixels at `k` a millimetre, element `e` is first drawn with round its box
+/// ([`PICTURE_MARGIN_MM`] plus half its longer side).
+fn picture_margin(e: &rustgis_map::layout::Element, k: f64) -> i32 {
+    ((PICTURE_MARGIN_MM + e.w.max(e.h) / 2.0) * k).ceil() as i32
+}
+
+/// Element `e` alone and upright, its box at `own` pixels (`k` a millimetre), cut to its box and
+/// whatever it draws past it, where that lies in the page's pixels, and the pixels a millimetre it
+/// was drawn at; within a page of `limits` pixels, when given. Without a page to stay in, no
+/// drawing passes `budget` pixels: it is drawn at a lower resolution instead.
+#[expect(clippy::too_many_arguments, reason = "the page's drawing state, as `draw_page` takes it")]
+fn element_picture(
+    layout: &Layout,
+    e: &rustgis_map::layout::Element,
+    maps: &mut [Map],
+    page: (&PageInfo, &Env),
+    (mut k, budget): (f64, f64),
+    (mut own, clear): (tiny_skia::IntRect, i32),
+    limits: Option<(i32, i32)>,
+    ((pending, wait_legends), within): ((&mut PagePending, bool), Option<&LegendReads>),
+    source_error: &mut Option<String>,
+) -> Option<(Pixmap, tiny_skia::IntRect, f64)> {
+    // Without a page to stay in, the page's pixels are counted from far up and left of it, so
+    // none is cut off.
+    const FAR: i32 = 1 << 24;
+    let (far, size) = limits.map_or((FAR, (2 * FAR, 2 * FAR)), |size| (0, size));
+    let moved = |r: tiny_skia::IntRect, by: i32| tiny_skia::IntRect::from_xywh(r.x() + by, r.y() + by, r.width(), r.height());
+    loop {
+        // How much lower the next try is drawn, when a drawing would pass the budget.
+        let mut over = None;
+        let drawn = with_room(moved(own, far)?, size, picture_margin(e, k), |area| {
+            let pixels = f64::from(area.width()) * f64::from(area.height());
+            if limits.is_none() && pixels > budget {
+                over = Some((budget / pixels).sqrt() * 0.98);
+                return None;
+            }
+            let at = moved(area, -far)?;
+            let pm = draw_page(layout, maps, page, k, at, (Some(e.id), within), None, (&mut *pending, wait_legends), source_error)?
+                .into_pixmap();
+            let box_on_area = tiny_skia::IntRect::from_xywh(own.x() - at.x(), own.y() - at.y(), own.width(), own.height())?;
+            let found = with_ink(&pm, box_on_area)?;
+            let on_page = tiny_skia::IntRect::from_xywh(found.x() + area.x(), found.y() + area.y(), found.width(), found.height())?;
+            Some((pm, on_page))
+        });
+        let Some((pm, area, ink)) = drawn else {
+            k *= over?;
+            own = pixel_box(e, k)?;
+            continue;
+        };
+        // With `clear` pixels round it, which the margin drawn round the ink holds.
+        let (x, y) = (ink.x() - clear, ink.y() - clear);
+        let ink = tiny_skia::IntRect::from_xywh(x, y, ink.width() + 2 * clear as u32, ink.height() + 2 * clear as u32)?;
+        let cut = pm.as_ref().clone_rect(tiny_skia::IntRect::from_xywh(x - area.x(), y - area.y(), ink.width(), ink.height())?)?;
+        return Some((cut, moved(ink, -far)?, k));
+    }
+}
+
+/// Element `e`'s box in whole pixels at `k` a millimetre, wherever it lies.
+fn pixel_box(e: &rustgis_map::layout::Element, k: f64) -> Option<tiny_skia::IntRect> {
+    let (x0, y0) = ((e.x * k).floor(), (e.y * k).floor());
+    let (x1, y1) = (((e.x + e.w) * k).ceil(), ((e.y + e.h) * k).ceil());
+    tiny_skia::IntRect::from_xywh(x0 as i32, y0 as i32, (x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32)
+}
+
+/// How much lower than `k` pixels a millimetre element `e` is drawn upright and alone, so that its
+/// box with the margin round it keeps within a page's budget: 1 for one that fits.
+fn upright_scale(e: &rustgis_map::layout::Element, k: f64) -> f64 {
+    // Its box in whole pixels, as the drawing is checked against the budget.
+    let margin = 2.0 * f64::from(picture_margin(e, k));
+    let side = |at: f64, mm: f64| (((at + mm) * k).ceil() - (at * k).floor()).max(1.0) + margin;
+    (MAX_PIXELS / (side(e.x, e.w) * side(e.y, e.h))).sqrt().min(1.0)
+}
+
+/// Draws element `e` turned `degrees` clockwise about the centre of its box on the page `pm`
+/// (its pixels from `bounds`, `k` a millimetre): drawn upright and alone, then placed turned, as
+/// vectors on a recording canvas. One whose upright drawing passes the page's budget is drawn at
+/// a lower resolution and scaled up. A quarter turn at full resolution is placed on whole pixels
+/// and not filtered.
+#[expect(clippy::too_many_arguments, reason = "the page's drawing state, as `draw_page` takes it")]
+fn draw_turned(
+    pm: &mut Canvas,
+    layout: &Layout,
+    e: &rustgis_map::layout::Element,
+    degrees: f64,
+    maps: &mut [Map],
+    page: (&PageInfo, &Env),
+    k: f64,
+    bounds: tiny_skia::IntRect,
+    record: Option<&mut Vec<(u32, String)>>,
+    ((pending, wait_legends), reads): ((&mut PagePending, bool), &LegendReads),
+    source_error: &mut Option<String>,
+) -> Option<()> {
+    let lower = upright_scale(e, k);
+    let own_k = k * lower;
+    let own = pixel_box(e, own_k)?;
+    let (cx, cy) = (((e.x + e.w / 2.0) * k) as f32 - bounds.x() as f32, ((e.y + e.h / 2.0) * k) as f32 - bounds.y() as f32);
+    // From the upright drawing's pixels, `lower` of the page's own, whose first is at `(x, y)`.
+    let place = |lower: f64, x: i32, y: i32| {
+        let up = (1.0 / lower) as f32;
+        tiny_skia::Transform::from_scale(up, up)
+            .post_translate(x as f32 * up - bounds.x() as f32, y as f32 * up - bounds.y() as f32)
+            .post_rotate_at(degrees as f32, cx, cy)
+    };
+    if pm.is_recording() {
+        let margin = picture_margin(e, own_k);
+        let area = tiny_skia::IntRect::from_xywh(
+            own.x() - margin,
+            own.y() - margin,
+            own.width() + 2 * margin as u32,
+            own.height() + 2 * margin as u32,
+        )?;
+        let child = draw_page(layout, maps, page, own_k, area, (Some(e.id), Some(reads)), record, (pending, wait_legends), source_error)?;
+        pm.place(child, place(lower, area.x(), area.y()), 1.0, rustgis_map::effects::Blend::Normal, None);
+        return Some(());
+    }
+    // A clear pixel round it, so the turned picture's own edges are smoothed as its content is.
+    let kept = ((pending, wait_legends), Some(reads));
+    let (picture, ink, drawn_k) = element_picture(layout, e, maps, page, (own_k, MAX_PIXELS), (own, 1), None, kept, source_error)?;
+    let lower = drawn_k / k;
+    let mut at = place(lower, ink.x(), ink.y());
+    let quarter = lower == 1.0 && degrees.rem_euclid(90.0) == 0.0;
+    if quarter {
+        let [sx, ky, kx, sy, tx, ty] = [at.sx, at.ky, at.kx, at.sy, at.tx, at.ty].map(f32::round);
+        at = tiny_skia::Transform::from_row(sx, ky, kx, sy, tx, ty);
+    }
+    let quality = if quarter { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
+    pm.draw_pixmap(0, 0, picture.as_ref(), &PixmapPaint { quality, ..PixmapPaint::default() }, at, None);
+    Some(())
+}
+
+/// Draws the box `own` of a `w` × `h` page with `margin` pixels round it, as far as the page goes:
+/// `draw` is given that area and gives back what it drew and where on the page the box and its ink
+/// are. While the ink reaches into the outer half of a side of the margin the page goes on past,
+/// where more of it could lie beyond, it is drawn again with twice the margin, one drawing held at
+/// a time. Gives the last drawing, its area and the ink's place.
+pub(crate) fn with_room<T>(
+    own: tiny_skia::IntRect,
+    (w, h): (i32, i32),
+    mut margin: i32,
+    mut draw: impl FnMut(tiny_skia::IntRect) -> Option<(T, tiny_skia::IntRect)>,
+) -> Option<(T, tiny_skia::IntRect, tiny_skia::IntRect)> {
+    loop {
+        let area = tiny_skia::IntRect::from_ltrb(
+            own.left().saturating_sub(margin).max(0),
+            own.top().saturating_sub(margin).max(0),
+            own.right().saturating_add(margin).min(w),
+            own.bottom().saturating_add(margin).min(h),
+        )?;
+        let (drawn, ink) = draw(area)?;
+        let outer_half = margin / 2;
+        let beyond = (area.left() > 0 && ink.left() < area.left() + outer_half)
+            || (area.top() > 0 && ink.top() < area.top() + outer_half)
+            || (area.right() < w && ink.right() > area.right() - outer_half)
+            || (area.bottom() < h && ink.bottom() > area.bottom() - outer_half);
+        if !beyond {
+            return Some((drawn, area, ink));
+        }
+        margin = margin.saturating_mul(2).max(2);
+    }
+}
+
+/// `own` widened to every pixel of `pm` that isn't clear.
+fn with_ink(pm: &Pixmap, own: tiny_skia::IntRect) -> Option<tiny_skia::IntRect> {
+    let (mut left, mut top, mut right, mut bottom) = (own.left(), own.top(), own.right(), own.bottom());
+    let inked = |p: &tiny_skia::PremultipliedColorU8| p.alpha() > 0;
+    for (y, row) in (0..).zip(pm.pixels().chunks_exact(pm.width() as usize)) {
+        if let Some(first) = row.iter().position(inked) {
+            let last = row.iter().rposition(inked).unwrap_or(first);
+            (left, right) = (left.min(first as i32), right.max(last as i32 + 1));
+            (top, bottom) = (top.min(y), bottom.max(y + 1));
+        }
+    }
+    tiny_skia::IntRect::from_ltrb(left, top, right, bottom)
 }
 
 /// [`render_element`] kept as vectors (see [`render_drawing`]): the element alone, recorded in
@@ -364,8 +633,9 @@ pub(crate) fn record_element(
     source_error: &mut Option<String>,
 ) -> Option<Option<(crate::vector::Drawing, [f64; 4], f64)>> {
     let Some((bounds, k, mm)) = element_bounds(layout, id, dpi)? else { return Some(None) };
-    let drawing = draw_page(layout, maps, page, k, bounds, Some(id), Some(pictured), (&mut PagePending::default(), true), source_error)?
-        .into_drawing()?;
+    let drawing =
+        draw_page(layout, maps, page, k, bounds, (Some(id), None), Some(pictured), (&mut PagePending::default(), true), source_error)?
+            .into_drawing()?;
     Some(Some((drawing, mm, k)))
 }
 
@@ -374,6 +644,17 @@ pub(crate) fn record_element(
 fn element_bounds(layout: &Layout, id: u32, dpi: f64) -> Option<Option<(tiny_skia::IntRect, f64, [f64; 4])>> {
     let e = layout.element(id)?;
     let (w, h, k) = page_geometry(layout, dpi);
+    if turn_of(e).is_some() {
+        // Its upright box, whole, when turned it inks the page.
+        if !inks_page(layout, e) {
+            return Some(None);
+        }
+        // Whole, so held to the page's budget, at a lower resolution when it would pass it.
+        let k = k * upright_scale(e, k);
+        let b = pixel_box(e, k)?;
+        let mm = [f64::from(b.x()) / k, f64::from(b.y()) / k, f64::from(b.width()) / k, f64::from(b.height()) / k];
+        return Some(Some((b, k, mm)));
+    }
     let x0 = (e.x * k).floor().clamp(0.0, f64::from(w));
     let y0 = (e.y * k).floor().clamp(0.0, f64::from(h));
     let x1 = ((e.x + e.w) * k).ceil().clamp(0.0, f64::from(w));
@@ -392,6 +673,21 @@ fn on_frame(mask: Option<&Mask>, (w, h): (u32, u32), (x, y): (f32, f32)) -> bool
 /// The size of an extent indicator's number, in points (#3394).
 const EXTENT_NUMBER_SIZE: f32 = 10.0;
 
+/// What the page's legends read of their frames' maps before any element is drawn: each frame's
+/// shown classes (with or without their no-data rows), and the features each counting legend
+/// counted.
+#[derive(Default)]
+struct LegendReads {
+    shown: Vec<(u32, bool, Vec<(u32, Vec<LegendEntry>)>)>,
+    counted: Vec<(u32, Vec<StreamedCount>)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a legend's map was synced and read before a page's elements were drawn.
+    static LEGEND_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Draws the selected region with the full layout's frame and dynamic-text context, recorded
 /// when `record` holds a list (see [`render_drawing`]), which gets the names of the frames
 /// drawn as pictures. `pending` records the frames and legends drawn without content still on
@@ -405,7 +701,7 @@ fn draw_page(
     (info, env): (&PageInfo, &Env),
     k: f64,
     bounds: tiny_skia::IntRect,
-    element: Option<u32>,
+    (element, within): (Option<u32>, Option<&LegendReads>),
     mut record: Option<&mut Vec<(u32, String)>>,
     (pending, wait_legends): (&mut PagePending, bool),
     source_error: &mut Option<String>,
@@ -437,20 +733,22 @@ fn draw_page(
     // to that frame's view first, so a streamed layer holds that frame's features whichever order
     // the frames and legends come in, and whichever other frame showed the map last.
     // A legend that counts features reads its streamed layers whole here too (#3238).
-    let mut shown = Vec::new();
-    let mut counted = Vec::new();
-    for e in layout.elements.iter().filter(visible) {
+    // An element drawn within the page's own drawing (`within`) has had its read.
+    let mut own = LegendReads::default();
+    for e in layout.elements.iter().filter(|e| within.is_none() && visible(e)) {
         if let ElementKind::Legend { frame: f, all_classes, show_no_data, show_counts, exclude, .. } = &e.kind
-            && let classes = (!*all_classes && !shown.iter().any(|(id, no_data, _)| id == f && no_data == show_no_data))
+            && let classes = (!*all_classes && !own.shown.iter().any(|(id, no_data, _)| id == f && no_data == show_no_data))
             && (classes || show_counts.shown())
             && let Some(&(_, mi, cam, fw, fh)) = frame(*f)
             && let Some(map) = maps.get_mut(mi)
         {
             let view = View { width: fw, height: fh, pixels_per_point: 1.0, camera: cam, sky: false };
             let lonlat = crate::view_lonlat(map, &view);
-            let own = crate::view_own(map, &view);
+            let view_own = crate::view_own(map, &view);
             let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
-            map.sync_sources_in(&lonlat, own.as_ref(), scale, true, env);
+            map.sync_sources_in(&lonlat, view_own.as_ref(), scale, true, env);
+            #[cfg(test)]
+            LEGEND_SYNCS.with(|n| n.set(n.get() + 1));
             let mut failed_source = None;
             if classes {
                 // Every layer, those a legend leaves out too: the frame draws them, and the legends
@@ -459,7 +757,7 @@ fn draw_page(
                     *source_error = failed_source_error(map, failed_source);
                     return None;
                 };
-                shown.push((*f, *show_no_data, entries));
+                own.shown.push((*f, *show_no_data, entries));
             }
             if show_counts.shown() {
                 let asked = (*all_classes, *show_no_data);
@@ -467,15 +765,20 @@ fn draw_page(
                     *source_error = failed_source_error(map, failed_source);
                     return None;
                 };
-                counted.push((e.id, counts));
+                own.counted.push((e.id, counts));
             }
         }
     }
+    let reads = within.unwrap_or(&own);
+    let (shown, counted) = (&reads.shown, &reads.counted);
     for e in layout.elements.iter().filter(visible) {
         let _glyph_element = crate::approximations::GlyphElement::new(layout, e);
         // Each element is a layer of the recording, named after it (#1815) and identified by its
         // id: the same layer on every page of a series, whatever other elements draw there.
-        pm.layer_with_id(if e.name.trim().is_empty() { e.kind.code() } else { &e.name }, u64::from(e.id));
+        // One drawn within the page's drawing is in its layer already.
+        if within.is_none() {
+            pm.layer_with_id(if e.name.trim().is_empty() { e.kind.code() } else { &e.name }, u64::from(e.id));
+        }
         // Its background under its content (#2257), on the whole page only: an element drawn
         // alone is an SVG's picture of it, whose background the SVG writes as a shape of its own.
         if element.is_none() {
@@ -484,6 +787,20 @@ fn draw_page(
         let (x, y, ew, eh) =
             ((e.x * k - f64::from(bounds.x())) as f32, (e.y * k - f64::from(bounds.y())) as f32, (e.w * k) as f32, (e.h * k) as f32);
         let Some(r) = Rect::from_xywh(x, y, ew.max(1.0), eh.max(1.0)) else { continue };
+        // Alone, it is drawn upright: whoever asked for it turns it.
+        if element.is_none()
+            && let Some(degrees) = turn_of(e)
+        {
+            // Wholly off the page as it is turned, it draws nothing, and no legend picture is
+            // waited for. In a region it is drawn wherever it is on the page, as an upright one:
+            // how far its labels reach is only known by drawing it.
+            if inks_page(layout, e) {
+                let page = (info, env);
+                let kept = (&mut *pending, wait_legends);
+                draw_turned(&mut pm, layout, e, degrees, maps, page, k, bounds, record.as_deref_mut(), (kept, reads), source_error)?;
+            }
+            continue;
+        }
         match &e.kind {
             ElementKind::MapFrame { shape, grid, sections, border_color, border_width, .. } => {
                 let Some(&(_, mi, cam, fw, fh)) = frame(e.id) else {
@@ -677,6 +994,8 @@ fn draw_page(
                 patch_height,
                 font,
                 font_name,
+                styles,
+                halo,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -690,8 +1009,10 @@ fn draw_page(
                     });
                     let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
                     // A legend wholly off the canvas (off the page, or outside the element asked
-                    // for) shows none of its pictures: nothing to wait for or to be missing.
-                    let on_canvas = element.is_some() || on_page(layout, e);
+                    // for) shows none of its pictures: nothing to wait for or to be missing. A turned
+                    // one drawn alone to be placed shows them only when its box is on the page,
+                    // whatever else of it reaches there.
+                    let on_canvas = (element.is_some() && turn_of(e).is_none()) || on_page(layout, e);
                     // The export's legend clock starts at the first picture actually on its way,
                     // not at the first legend drawn: a ready legend leaves the budget untouched.
                     if wait_legends && on_canvas && tile_legends_pending(map, scale, exclude) {
@@ -719,6 +1040,8 @@ fn draw_page(
                         sizes: *sizes,
                         patch: Patch::new(*patch_width, *patch_height),
                         face: legend_face(*font, font_name.as_deref()),
+                        styles: *styles,
+                        halo: *halo,
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -779,7 +1102,7 @@ fn draw_page(
                 valign,
                 line_spacing,
                 case,
-                ..
+                halo,
             } => {
                 let first = layout.first_frame().and_then(frame);
                 let style =
@@ -788,10 +1111,13 @@ fn draw_page(
                 let s = expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2))));
                 let s = drawn_text(s, *case, *wrap, e.w, *size, style);
                 if *rotation == 0.0 {
-                    text_block(&mut pm, r, &s, *size as f32, *color, style, ppp);
+                    text_block(&mut pm, r, &s, *size as f32, *color, *halo, style, ppp);
                 } else if let Some(area) = text_area(r, &s, *size as f32, style, ppp) {
+                    // Room for its halo, which may reach farther than the margin round its letters.
+                    let reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32) * 1.33 * ppp as f32);
+                    let area = area.outset(reach, reach).unwrap_or(area);
                     draw_turned_box(&mut pm, r, *rotation as f32, area, |c, r, k| {
-                        text_block(c, r, &s, *size as f32, *color, style, ppp * k)
+                        text_block(c, r, &s, *size as f32, *color, *halo, style, ppp * k)
                     });
                 }
             }
@@ -837,7 +1163,11 @@ fn draw_page(
                 match data {
                     Some(data) => {
                         drawn_chart(e.id, &data);
-                        let look = e.kind.chart_look().unwrap_or_default();
+                        // What the page shows under it: its paper, and its background over that.
+                        let paper = layout.paper.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF));
+                        let paper =
+                            e.background.as_ref().map_or(paper, |b| paper.lerp(b.fill.with_alpha(255), f64::from(b.fill.a()) / 255.0));
+                        let look = ChartLook { paper, ..e.kind.chart_look().unwrap_or_default() };
                         chart(&mut pm, r, &data, &look, color.unwrap_or(INK), ppp, layout.decimal_comma)
                     }
                     None => placeholder(&mut pm, r, "Chart", ppp),
@@ -936,7 +1266,7 @@ fn dashed(stroke: Stroke, dash: Option<&rustgis_map::symbology::Dash>, ppp: f64,
 
 /// An element's background (#2257): its box grown by the padding, at `k` pixels a millimetre from
 /// `origin` (pixels), filled, outlined when the outline has a width, its corners rounded, turned
-/// about the element's centre with a turned text.
+/// about the element's centre as the element is.
 fn draw_background(pm: &mut Canvas, e: &rustgis_map::layout::Element, k: f64, origin: (f64, f64)) {
     let Some(b) = e.background else { return };
     let (bx, by, bw, bh) = e.background_box();
@@ -1208,6 +1538,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             font: Default::default(),
             font_name: None,
+            styles: Default::default(),
+            halo: Default::default(),
         };
         f(&mut kind);
         l.add("Legend", at, kind);
@@ -1392,3 +1724,7 @@ mod extent_tests;
 #[cfg(test)]
 #[path = "layout/page_scale_tests.rs"]
 mod page_scale_tests;
+
+#[cfg(test)]
+#[path = "layout/off_page_tests.rs"]
+mod off_page_tests;

@@ -19,6 +19,8 @@ use wasm_bindgen::JsCast as _;
 
 const DATA_EXTS: &[&str] = &[
     "geojson",
+    // A QGIS style, picked together with its data file (#882 piece 15).
+    "qml",
     // Geotagged photos (points in the Photos layer).
     "jpg",
     "jpeg",
@@ -708,8 +710,8 @@ fn read_bitmap(bitmap: &web_sys::ImageBitmap, w: u32, h: u32) -> Result<Vec<u8>,
 /// How long a tile or document fetch may go without anything coming in: the answer's headers,
 /// or the next part of its body. A slow but steady answer is never cut off; one that stalls is
 /// given up, so it doesn't stay under way forever, holding its server's place in the queue.
-/// So is a picture the pop-up fetches. Downloads the user asked for have none
-/// (`cache::gives_up_when_stalled`).
+/// So are a picture the pop-up fetches and the parts of a file read in place. Whole downloads
+/// the user asked for have none (`cache::gives_up_when_stalled`).
 const STALL_MS: i32 = 30_000;
 
 /// What a step of a fetch waits for, or `None` once it has gone [`STALL_MS`] with nothing (the
@@ -1358,6 +1360,7 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
         })),
         load_pref: Some(load_pref),
         save_pref: Some(save_pref),
+        load_access_pref: None,
         // No keychain in the browser: script on the page could read anything stored (#754).
         secrets: None,
         // No autosave in the browser yet: localStorage is too small for a project (#873).

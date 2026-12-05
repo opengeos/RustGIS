@@ -36,6 +36,8 @@ pub(in crate::cmd::layout) fn add_frame(s: &mut Session, p: &Value) -> CmdResult
     let l = s.project.layouts.get_mut(i).ok_or("no layout")?;
     let first = l.first_frame();
     let id = l.add("Map Frame", rect, kind);
+    // Placed past the page's edge, it is said (#3389).
+    say_off_page(s, i, id);
     // The first frame decides the figures of the texts (#2853): a layout that had none reads them
     // from this one now, and what its map lacks is said.
     if first.is_none() {
@@ -348,7 +350,8 @@ pub(in crate::cmd::layout) fn refit_scale_box(s: &mut Session, li: usize, before
     let w = basis_width(l, m, &now);
     let x = if boxed.x + boxed.w / 2.0 > fr.x + fr.w / 2.0 { boxed.x + boxed.w - w } else { boxed.x };
     let covers = |(x, w): (f64, f64), e: &rustgis_map::layout::Element| {
-        x < e.x + e.w && e.x < x + w && boxed.y < e.y + e.h && e.y < boxed.y + boxed.h
+        let (ex, ey, ew, eh) = e.bounds();
+        x < ex + ew && ex < x + w && boxed.y < ey + eh && ey < boxed.y + boxed.h
     };
     let newly = l
         .elements

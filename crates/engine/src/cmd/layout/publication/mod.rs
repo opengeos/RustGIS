@@ -2171,6 +2171,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
                     font: Default::default(),
                     font_name: None,
+                    styles: Default::default(),
+                    halo: Default::default(),
                 },
             ));
         }
@@ -2262,6 +2264,11 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     s.active_layout = Some(i);
     for cut in [name_cut, locator_cut].into_iter().flatten() {
         s.notify(cut, false);
+    }
+    if mosaic {
+        for said in panel_ignored_keys(p) {
+            s.warn(said);
+        }
     }
     say_layout_text_statistics(s, i);
     // What a scale bar or a grid asked for in other than its default look loses or has to say.

@@ -11,8 +11,8 @@ use rustgis_engine::data::GeometryType;
 use rustgis_engine::map::fills::FillLayer;
 use rustgis_engine::map::raster::{Flats, GENERALIZE_MAX, Normalizer, RasterLegend, RasterStyle, Rock, relief_ambient};
 use rustgis_engine::map::symbology::{
-    ClassRef, ClassStyle, Dash, LegendEntry, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_EXPRESSION_CLASSES, MAX_LABEL,
-    MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MIN_MARKER_INTERVAL, OPEN_ABOVE,
+    ClassRef, ClassStyle, Dash, LegendEntry, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_LABEL, MAX_LINE_MARKER_SIZE,
+    MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MAX_UNIQUE, MAX_UNIQUE_CLASSES, MIN_MARKER_INTERVAL, OPEN_ABOVE,
     OPEN_BELOW, OTHER_VALUES, Placements, fmt_num, normalize_label, range_label,
 };
 use rustgis_engine::map::tiles::{TileKind, TileLayer};
@@ -605,6 +605,15 @@ pub fn patch(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, stack: Sta
 /// The one scale layer `l`'s size rows `sized` share, so the largest symbol, or its marks with
 /// their offsets, fills a patch's box (14 points) and the rows keep comparing.
 fn size_rows_scale(l: &Layer, sized: &[LegendEntry]) -> f32 {
+    // A line layer's rows are widths (#3684): the widest, or its stack with offsets and marks,
+    // fills the box's height.
+    if l.geometry_type() == GeometryType::Polyline {
+        let fits = |e: &LegendEntry| {
+            let strokes = Stack::of(l, &e.strokes, &e.fills).strokes;
+            if strokes.is_empty() { 14.0 / e.symbol.stroke_width } else { 7.0 / strokes_reach(strokes, &e.symbol) }
+        };
+        return sized.iter().map(fits).filter(|k| k.is_finite() && *k > 0.0).fold(1.0, f32::min);
+    }
     // The scale that fits each row in half the box: marks scale whole, outlines included, while
     // a plain symbol's outline keeps its width, so only its shape takes the scale.
     let fits = |e: &LegendEntry| {
@@ -635,7 +644,8 @@ fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Optio
             marks_preview(&p.with_clip_rect(r), r.center(), stack.strokes, s, k);
         }
         GeometryType::Polyline if !stack.strokes.is_empty() => {
-            let k = (half / strokes_reach(stack.strokes, s)).min(1.0);
+            // A width row's at the rows' one scale (#3684), smaller only to fit.
+            let k = k.unwrap_or(1.0).min(half / strokes_reach(stack.strokes, s));
             strokes_preview(&p.with_clip_rect(r), (r.min.x + 2.0, r.max.x - 2.0), r.center().y, stack.strokes, s, stack.levels, k);
         }
         GeometryType::Polygon if !stack.fills.is_empty() => crate::fill_editor::preview(p, r.shrink(2.0), stack.fills, s),
@@ -654,7 +664,13 @@ fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Optio
             let a = pos2(r.min.x + 2.0, r.center().y + 3.0);
             let b = pos2(r.center().x, r.center().y - 3.0);
             let c = pos2(r.max.x - 2.0, r.center().y + 1.0);
-            p.add(egui::Shape::line(vec![a, b, c], Stroke::new(s.stroke_width.clamp(1.0, 4.0), c32(s.stroke))));
+            // A width row (`k`) at its width, at the rows' one scale, so the rows compare (#3684);
+            // else between 1 and 4 points.
+            let width = match k {
+                Some(k) => (s.stroke_width * k).clamp(0.0, r.height()),
+                None => s.stroke_width.clamp(1.0, 4.0),
+            };
+            p.add(egui::Shape::line(vec![a, b, c], Stroke::new(width, c32(s.stroke))));
         }
         _ => {
             let rr = r.shrink(2.0);
@@ -2340,12 +2356,16 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
             Some(e) => e.to_string(),
             None => l.renderer.field().unwrap_or("").to_string(),
         };
-        ui.horizontal(|ui| {
-            ui.add_space(74.0);
-            ui.label(egui::RichText::new(field).size(11.0).color(t.text_dim));
-        });
         // At most 40 classes, then the size rows the legend ends with.
         let sizes = l.with_size_legend(Vec::new()).len().min(vector_legend.len());
+        // A single symbol's line widths by a field (#3684) have no classed field: their rows name
+        // it, so no empty heading. Any other layer keeps its heading line.
+        if !field.is_empty() || sizes == 0 {
+            ui.horizontal(|ui| {
+                ui.add_space(74.0);
+                ui.label(egui::RichText::new(field).size(11.0).color(t.text_dim));
+            });
+        }
         let (classes, sized) = vector_legend.split_at(vector_legend.len() - sizes);
         let k = size_rows_scale(l, sized);
         for (e, scale) in classes.iter().take(40).map(|e| (e, None)).chain(sized.iter().map(|e| (e, Some(k)))) {
@@ -4983,12 +5003,39 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         }
         Renderer::Unique { field, classes, ramp, expression, .. } => {
-            field_combo(app, ui, "Field", if expression.is_some() { tl!("(expression)") } else { field.as_str() }, &all, "unique");
+            // How many values become classes (#3586): the number chosen for this layer, with the
+            // classes it made, while the layer still has those same classes (Undo or a command
+            // can class it again), else the smallest choice that keeps the classes; a new field or
+            // expression keeps it too once past the default.
+            let chosen_key = egui::Id::unique(("max_classes", l.instance_id()));
+            let chosen: Option<(usize, u64)> = ui.data(|d| d.get_temp(chosen_key));
+            let now = classes_fingerprint_cached(ui, app.session.revision, &l);
+            let most =
+                chosen.filter(|(n, made)| *made == now && *n >= classes.len()).map_or_else(|| max_classes_shown(classes.len()), |(n, _)| n);
+            let keep = (most > MAX_UNIQUE).then_some(most);
+            let cur = if expression.is_some() { tl!("(expression)") } else { field.as_str() };
+            // The number classed with, kept with the classes it made: by the choice itself, or by
+            // a new field or expression classed with it.
+            let mut classed_with = None;
+            // (The default too, so a number chosen before isn't taken for it.)
+            if field_combo_with(app, ui, "Field", cur, &all, "unique", keep) {
+                classed_with = Some(keep.unwrap_or(MAX_UNIQUE));
+            }
             // Or by an expression's values: blank goes back to the field.
             let id = egui::Id::unique(("unique_expression", crate::labelpane::layer_key(app, &l)));
             if let Some(text) = expression_box(ui, id, tl!("Expression"), expression.as_deref(), &l.dataset, t) {
                 let e = if text.is_empty() { Value::Null } else { json!(text) };
-                let _ = app.run("layer.symbology", json!({"type": "unique", "expression": e, "ramp": ramp.name()}));
+                let p = json!({"type": "unique", "expression": e, "ramp": ramp.name(), "maxClasses": keep});
+                if app.run("layer.symbology", p).is_ok() {
+                    classed_with = Some(keep.unwrap_or(MAX_UNIQUE));
+                }
+            }
+            if let Some(n) = max_classes_choice(app, ui, most, field, expression.as_deref(), ramp) {
+                classed_with = Some(n);
+            }
+            if let Some(n) = classed_with {
+                let made = app.session.map().layer(l.id).map_or(0, |now| classes_fingerprint(&now.renderer));
+                ui.data_mut(|d| d.insert_temp(chosen_key, (n, made)));
             }
             ramp_picker_with(app, ui, ramp, t, !l.graphics);
             ui.add_space(6.0);
@@ -5036,8 +5083,9 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             ui.add_space(6.0);
             legend_list(app, ui, &l, t);
         }
-        Renderer::Proportional { field, base, .. } => {
+        Renderer::Proportional { field, base, min, max, min_size, max_size } => {
             field_combo(app, ui, "Field", field, &numeric, "proportional");
+            proportional_size_rows(app, ui, l.id, [*min, *max], [*min_size, *max_size]);
             if symbol_editor(app, ui, *base, hidden_fill_opacity(&l, None), Stack::of(&l, &[], &[]), g, t) {
                 crate::markerpick::pick(app, crate::MarkerImage::symbol(l.id));
             }
@@ -5054,6 +5102,13 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if matches!(g, GeometryType::Polyline | GeometryType::Point) && !l.graphics {
         ui.add_space(8.0);
         line_strokes_editor(app, ui, &l, t);
+    }
+    // A line layer's widths by a field (#3684), as a stream network by its order: after its
+    // strokes, whose widths that follow the symbol follow it.
+    if g == GeometryType::Polyline && rustgis_engine::map::symbol_by::SizeBy::applies_to(&l) {
+        ui.add_space(8.0);
+        size_by_rows(app, ui, &l);
+        width_samples(ui, &l, t);
     }
     if l.has_geometry(GeometryType::Polygon) && !l.graphics {
         ui.add_space(8.0);
@@ -5458,6 +5513,21 @@ fn methods_by_name() -> Vec<ClassMethod> {
 }
 
 fn field_combo(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, fields: &[String], kind: &str) {
+    field_combo_with(app, ui, label, cur, fields, kind, None);
+}
+
+/// [`field_combo`], classing by a new field into as many Unique Values classes as `max_classes`
+/// (none: the command's default). Whether a new field was applied.
+fn field_combo_with(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    label: &str,
+    cur: &str,
+    fields: &[String],
+    kind: &str,
+    max_classes: Option<usize>,
+) -> bool {
+    let mut applied = false;
     ui.horizontal(|ui| {
         let input_label = ui.label(tl!(label));
         egui::ComboBox::from_id_salt(("sym_field", kind))
@@ -5466,13 +5536,100 @@ fn field_combo(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, fields
             .show_ui(ui, |ui| {
                 for f in fields {
                     if ui.selectable_label(f == cur, f).clicked() {
-                        let _ = app.run("layer.symbology", json!({"type": kind, "field": f}));
+                        let mut p = json!({"type": kind, "field": f});
+                        if let (Some(n), Some(o)) = (max_classes, p.as_object_mut()) {
+                            o.insert("maxClasses".into(), json!(n));
+                        }
+                        applied = app.run("layer.symbology", p).is_ok();
                     }
                 }
             })
             .response
             .labelled_by(input_label.id);
     });
+    applied
+}
+
+/// The most rows of a class list drawn whether they're in sight or not: the list's limit before
+/// #3586, whose rows draw in a few milliseconds.
+const ROWS_ALWAYS_DRAWN: usize = 200;
+
+/// The numbers of Unique Values classes the Symbology pane offers (#3586): the default, then
+/// doubling, up to the most a command may ask for.
+const MAX_CLASSES_CHOICES: [usize; 5] = [MAX_UNIQUE, 128, 256, 512, MAX_UNIQUE_CLASSES];
+
+/// What a Unique Values renderer classes by and the values of its classes, in any order, as one
+/// number: the classes a number of them was chosen for are these classes while it is the same.
+/// (Only within the run: the pane keeps it, never a file.) Bounded by its classes, at most a
+/// thousand short values.
+fn classes_fingerprint(r: &Renderer) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Renderer::Unique { field, expression, classes, .. } = r {
+        field.hash(&mut h);
+        expression.hash(&mut h);
+        // Which classes there are, not their order: classes moved with ▲ and ▼ are the same.
+        let mut values: Vec<&String> = classes.iter().map(|(value, _)| value).collect();
+        values.sort_unstable();
+        values.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// [`classes_fingerprint`] of `l`'s renderer, worked out again only when the session changed
+/// (`revision`, bumped by every command, Undo and Redo among them), not on every frame. Kept by
+/// the live layer, as the choice is.
+fn classes_fingerprint_cached(ui: &Ui, revision: u64, l: &Layer) -> u64 {
+    let key = egui::Id::unique(("classes_fingerprint", l.instance_id()));
+    match ui.data(|d| d.get_temp::<(u64, u64)>(key)) {
+        Some((at, fingerprint)) if at == revision => fingerprint,
+        _ => {
+            let fingerprint = classes_fingerprint(&l.renderer);
+            ui.data_mut(|d| d.insert_temp(key, (revision, fingerprint)));
+            fingerprint
+        }
+    }
+}
+
+/// The choice a Unique Values layer of `classes` classes shows: the smallest that keeps them all
+/// (the most, past it, as an imported style can have).
+fn max_classes_shown(classes: usize) -> usize {
+    MAX_CLASSES_CHOICES.into_iter().find(|n| *n >= classes).unwrap_or(MAX_UNIQUE_CLASSES)
+}
+
+/// The Classes choice of Unique Values: how many values of the field or expression become
+/// classes, the rest drawn as `<all other values>`. Choosing one classes the layer again, and gives
+/// the number when that worked.
+fn max_classes_choice(app: &mut RustGisApp, ui: &mut Ui, cur: usize, field: &str, expression: Option<&str>, ramp: &Ramp) -> Option<usize> {
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        let input_label = ui.label(tl!("Classes"));
+        egui::ComboBox::from_id_salt("sym_max_classes")
+            .selected_text(cur.to_string())
+            .width(80.0)
+            .show_ui(ui, |ui| {
+                for n in MAX_CLASSES_CHOICES {
+                    if ui.selectable_label(n == cur, n.to_string()).clicked() && n != cur {
+                        let by = match expression {
+                            Some(e) => ("expression", json!(e)),
+                            None => ("field", json!(field)),
+                        };
+                        let mut p = json!({"type": "unique", "ramp": ramp.name(), "maxClasses": n});
+                        if let Some(o) = p.as_object_mut() {
+                            o.insert(by.0.into(), by.1);
+                        }
+                        match app.run("layer.symbology", p) {
+                            Ok(_) => chosen = Some(n),
+                            Err(e) => app.session.notify(e, true),
+                        }
+                    }
+                }
+            })
+            .response
+            .labelled_by(input_label.id)
+            .on_hover_text(tl!("How many values become classes; the rest are drawn as <all other values>"));
+    });
+    chosen
 }
 
 fn ramp_picker(app: &mut RustGisApp, ui: &mut Ui, cur: &Ramp, t: &Tokens) {
@@ -5718,30 +5875,37 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             // The values the rows drawn show, each once: a value listed twice takes two rows.
             let drawn_values = match &l.renderer {
                 Renderer::Unique { classes, .. } => {
-                    let shown = order.iter().take(MAX_EXPRESSION_CLASSES).filter_map(|&i| classes.get(i)).map(|(k, _)| k.as_str());
+                    let shown = order.iter().take(MAX_UNIQUE_CLASSES).filter_map(|&i| classes.get(i)).map(|(k, _)| k.as_str());
                     shown.collect::<std::collections::HashSet<_>>().len()
                 }
                 _ => 0,
             };
-            // As many classes as can be drawn from an expression or a QGIS rule style
-            // (MAX_EXPRESSION_CLASSES), then Unique Values' `<all other values>`, the legend's
-            // last row, whatever their number. A categorized style import can bring more: how
-            // many aren't listed is said below the list.
+            // As many classes as a command makes (MAX_UNIQUE_CLASSES, #3586), then Unique
+            // Values' `<all other values>`, the legend's last row, whatever their number. A
+            // categorized style import can bring more: how many aren't listed is said below the
+            // list.
             let (rows, unlisted): (Vec<usize>, usize) = match &l.renderer {
                 Renderer::Unique { .. } => {
                     let classes = legend.len().saturating_sub(1);
-                    let rows = (0..classes).take(MAX_EXPRESSION_CLASSES).chain(legend.len().checked_sub(1)).collect();
-                    (rows, classes.saturating_sub(MAX_EXPRESSION_CLASSES))
+                    let rows = (0..classes).take(MAX_UNIQUE_CLASSES).chain(legend.len().checked_sub(1)).collect();
+                    (rows, classes.saturating_sub(MAX_UNIQUE_CLASSES))
                 }
-                _ => ((0..legend.len()).take(MAX_EXPRESSION_CLASSES).collect(), legend.len().saturating_sub(MAX_EXPRESSION_CLASSES)),
+                _ => ((0..legend.len()).take(MAX_UNIQUE_CLASSES).collect(), legend.len().saturating_sub(MAX_UNIQUE_CLASSES)),
             };
             let mut seen = std::collections::HashSet::new();
             // The classes ticked to be grouped, by value (not by row, which another can take).
             // By the live layer: layer ids and map names repeat across maps and projects.
             let ticks_key = egui::Id::unique(("group_classes", l.instance_id(), l.renderer.field().unwrap_or_default()));
             let ticks: Vec<String> = ui.data(|d| d.get_temp(ticks_key)).unwrap_or_default();
+            // Looked up once a row, of up to a thousand rows.
+            let ticked_set: std::collections::HashSet<&str> = ticks.iter().map(String::as_str).collect();
             // Those still listed, in the list's order.
             let mut ticked = Vec::new();
+            // Past the list's former limit, a row out of sight only takes its place: a thousand
+            // rows drawn take most of a frame (#3586). Its height is the last drawn row's.
+            let skip_hidden = rows.len() > ROWS_ALWAYS_DRAWN;
+            let row_key = ticks_key.with("row_height");
+            let mut row_height: f32 = ui.data(|d| d.get_temp(row_key)).unwrap_or(22.0);
             for i in rows {
                 let Some(e) = legend.get(i) else { continue };
                 // A value listed twice is drawn with its first class (`symbol_for`): the repeat
@@ -5762,6 +5926,24 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
                     continue;
                 };
+                // The label field's id: the class it names, not the row, which another class
+                // can take meanwhile.
+                let label_id = || egui::Id::unique(("class_label", l.id, l.renderer.field().unwrap_or_default(), class.to_string()));
+                if skip_hidden {
+                    let place = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_height));
+                    // (A row being typed in stays drawn, so what's typed isn't lost; its id is
+                    // only made while a field has focus.)
+                    let typed_in = || ui.memory(|m| m.focused()).is_some_and(|f| f == label_id());
+                    if !ui.is_rect_visible(place) && !typed_in() {
+                        if let ClassRef::Value(v) = class_ref
+                            && ticked_set.contains(v.as_str())
+                        {
+                            ticked.push(v.clone());
+                        }
+                        ui.allocate_exact_size(place.size(), Sense::hover());
+                        continue;
+                    }
+                }
                 let with = |key: &str, v: Value| {
                     let mut p = class.clone();
                     if let Some(o) = p.as_object_mut() {
@@ -5770,9 +5952,10 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     }
                     p
                 };
-                ui.horizontal(|ui| {
+                let id = label_id();
+                let drawn = ui.horizontal(|ui| {
                     if let ClassRef::Value(v) = class_ref {
-                        let mut on = ticks.contains(v);
+                        let mut on = ticked_set.contains(v.as_str());
                         let tick = ui.checkbox(&mut on, "");
                         // Named for screen readers by the class it ticks.
                         tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &e.label));
@@ -5834,9 +6017,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         }
                     }
                     // The typing lives in the pane's state while the field has focus, under the
-                    // class it names (not the row, which another class can take meanwhile). Enter or
-                    // clicking away applies it; Escape drops it.
-                    let id = egui::Id::unique(("class_label", l.id, l.renderer.field().unwrap_or_default(), class.to_string()));
+                    // class it names. Enter or clicking away applies it; Escape drops it.
                     let typing = id.with("typing");
                     let focused = ui.memory(|m| m.has_focus(id));
                     let mut buf = match focused {
@@ -5870,6 +6051,13 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         ui.data_mut(|d| d.insert_temp(typing, buf));
                     }
                 });
+                let drawn_height = drawn.response.rect.height();
+                if drawn_height.is_finite() && drawn_height > 0.0 {
+                    row_height = drawn_height;
+                }
+            }
+            if skip_hidden {
+                ui.data_mut(|d| d.insert_temp(row_key, row_height));
             }
             if unlisted > 0 {
                 let note = if unlisted == 1 {
@@ -5884,7 +6072,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             }
             let label_key = ticks_key.with("label");
             // A label typed for other ticks doesn't name these; the same ones moved in the list do.
-            if ticked.len() != ticks.len() || ticked.iter().any(|v| !ticks.contains(v)) {
+            if ticked.len() != ticks.len() || ticked.iter().any(|v| !ticked_set.contains(v.as_str())) {
                 ui.data_mut(|d| d.remove::<String>(label_key));
             }
             if ticked.len() > 1 {
@@ -6677,11 +6865,83 @@ fn marker_rotation_row(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
     });
 }
 
+/// A line layer's width rows as its legend has them: drawn as its first class is, with that
+/// class's own stroke stack where it has one, without the colour classes (edited above them).
+fn width_sample_rows(l: &rustgis_engine::map::Layer) -> Vec<rustgis_engine::map::symbology::LegendEntry> {
+    let mut rows = l.with_size_legend(l.renderer.legend());
+    rows.retain(|e| e.sized);
+    rows
+}
+
+/// A line layer's width rows (#3684) under its Width by controls: the legend's smallest, middle
+/// and largest value at their widths, as the Layers pane and a layout's legend draw them, so the
+/// widths set show where they are set. Nothing while no mapping draws (none set, its field gone,
+/// or a Width expression over it).
+fn width_samples(ui: &mut Ui, l: &rustgis_engine::map::Layer, t: &Tokens) {
+    let rows = width_sample_rows(l);
+    if rows.is_empty() {
+        return;
+    }
+    let k = size_rows_scale(l, &rows);
+    ui.label(egui::RichText::new(tl!("In the legend")).size(11.0).color(t.text_dim));
+    for e in &rows {
+        let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &e.label));
+        let pr = Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(18.0, 14.0));
+        patch_sized(ui.painter(), pr, &e.symbol, l.geometry_type(), Some(k), Stack::of(l, &e.strokes, &e.fills));
+        ui.painter().text(pos2(r.min.x + 28.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
+    }
+}
+
+/// Proportional Symbols' values and the marker sizes they stand for (#3387), set by
+/// `layer.sizeBy`. A value or size dragged past the other end isn't sent: the row keeps its last.
+fn proportional_size_rows(app: &mut RustGisApp, ui: &mut Ui, id: u32, values: [f64; 2], sizes: [f32; 2]) {
+    let ([mut lo, mut hi], [mut small, mut large]) = (values, sizes);
+    let set = |app: &mut RustGisApp, resp: &egui::Response, ok: bool, p: Value| {
+        if ok && crate::widgets::changed(resp) {
+            crate::widgets::one_step_per_press(app, resp);
+            let mut params = json!({"layer": id});
+            if let (Some(params), Some(p)) = (params.as_object_mut(), p.as_object()) {
+                params.extend(p.clone());
+            }
+            let _ = app.run("layer.sizeBy", params);
+        }
+    };
+    // A drag across the pane's width moves a value by about the range.
+    let speed = ((hi - lo).abs() / 200.0).max(0.1);
+    ui.horizontal(|ui| {
+        let input_label = ui.label(tl!("Values"));
+        let resp = ui.add(egui::DragValue::new(&mut lo).update_while_editing(false).speed(speed)).labelled_by(input_label.id);
+        set(app, &resp, lo < hi, json!({"min": lo}));
+        ui.label(tl!("to"));
+        let resp = ui.add(egui::DragValue::new(&mut hi).update_while_editing(false).speed(speed)).labelled_by(input_label.id);
+        set(app, &resp, lo < hi, json!({"max": hi}));
+    })
+    .response
+    .on_hover_text(tl!("The values drawn smallest and largest: give two maps the same ones to share a scale"));
+    ui.horizontal(|ui| {
+        let most = rustgis_engine::map::symbol_by::MAX_SIZE;
+        let input_label = ui.label(tl!("Sizes"));
+        let resp = ui.add(pt_size(&mut small, most)).labelled_by(input_label.id);
+        set(app, &resp, small < large, json!({"minSize": small}));
+        ui.label(tl!("to"));
+        let resp = ui.add(pt_size(&mut large, most)).labelled_by(input_label.id);
+        set(app, &resp, small < large, json!({"maxSize": large}));
+    });
+}
+
+/// A marker size in points, from 0 to `most`.
+fn pt_size(v: &mut f32, most: f32) -> egui::DragValue<'_> {
+    egui::DragValue::new(v).update_while_editing(false).range(0.0..=most).speed(0.5).suffix(" pt")
+}
+
 /// The field a classified point layer's markers are sized by (`layer.sizeBy`), beside its classes'
-/// colours: none, or one of its number fields, with the values and sizes at the two ends and how
-/// the size grows between them.
+/// colours, or a line layer's lines are widened by: none, or one of its number fields, with the
+/// values and sizes (widths) at the two ends and how the size grows between them.
 fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Layer) {
     use rustgis_engine::map::symbol_by::{MAX_SIZE, SizeBy, SizeScaling};
+    let lines = SizeBy::sets_widths(l);
+    let (most, small, large) = if lines { (MAX_SIZE, 0.5, 6.0) } else { (MAX_SIZE, 4.0, 24.0) };
     let cur = l.size_by.as_ref();
     let pending_id = egui::Id::unique(("size_by_pending", l.instance_id()));
     let mut pending = ui.data_mut(|d| d.get_temp::<(Option<SizeBy>, SizeBy)>(pending_id));
@@ -6690,7 +6950,7 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
         pending = None;
     }
     ui.horizontal(|ui| {
-        let input_label = ui.label(tl!("Size by"));
+        let input_label = ui.label(if lines { tl!("Width by") } else { tl!("Size by") });
         let selected = pending.as_ref().map(|(_, by)| by.clone()).or_else(|| cur.cloned());
         let shown = selected.as_ref().map_or_else(|| tl!("None").to_string(), |s| s.field.clone());
         egui::ComboBox::from_id_salt(("size_by", l.id))
@@ -6714,9 +6974,9 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
                                     field: f.name.clone(),
                                     min: 0.0,
                                     max: 100.0,
-                                    min_size: cur.map_or(4.0, |by| by.min_size),
-                                    max_size: cur.map_or(24.0, |by| by.max_size),
-                                    scaling: cur.map_or(SizeScaling::Area, |by| by.scaling),
+                                    min_size: cur.map_or(small, |by| by.min_size),
+                                    max_size: cur.map_or(large, |by| by.max_size),
+                                    scaling: cur.map_or(if lines { SizeScaling::Radius } else { SizeScaling::Area }, |by| by.scaling),
                                 },
                             ))
                         };
@@ -6724,7 +6984,11 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
                 }
             })
             .response
-            .on_hover_text(tl!("Size each point by a number field, keeping its class's colours"))
+            .on_hover_text(if lines {
+                tl!("Widen each line by a number field, such as a stream's order, keeping its colours")
+            } else {
+                tl!("Size each point by a number field, keeping its class's colours")
+            })
             .labelled_by(input_label.id);
     });
     let is_pending = pending.is_some();
@@ -6752,14 +7016,26 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
         set(app, &resp, json!({"max": by.max}));
     });
     ui.horizontal(|ui| {
-        let input_label = ui.label(tl!("Sizes"));
+        let input_label = ui.label(if lines { tl!("Widths") } else { tl!("Sizes") });
         let resp = ui
-            .add(egui::DragValue::new(&mut by.min_size).update_while_editing(false).range(0.0..=MAX_SIZE).suffix(" pt"))
+            .add(
+                egui::DragValue::new(&mut by.min_size)
+                    .update_while_editing(false)
+                    .range(0.0..=most)
+                    .speed(if lines { 0.1 } else { 1.0 })
+                    .suffix(" pt"),
+            )
             .labelled_by(input_label.id);
         set(app, &resp, json!({"minSize": by.min_size}));
         ui.label(tl!("to"));
         let resp = ui
-            .add(egui::DragValue::new(&mut by.max_size).update_while_editing(false).range(0.0..=MAX_SIZE).suffix(" pt"))
+            .add(
+                egui::DragValue::new(&mut by.max_size)
+                    .update_while_editing(false)
+                    .range(0.0..=most)
+                    .speed(if lines { 0.1 } else { 1.0 })
+                    .suffix(" pt"),
+            )
             .labelled_by(input_label.id);
         set(app, &resp, json!({"maxSize": by.max_size}));
     });
@@ -6767,6 +7043,7 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
         let input_label = ui.label(tl!("Scaling"));
         let name = |k: SizeScaling| match k {
             SizeScaling::Area => tl!("By area"),
+            SizeScaling::Radius if lines => tl!("In a straight line"),
             SizeScaling::Radius => tl!("By radius"),
         };
         egui::ComboBox::from_id_salt(("size_by_scaling", l.id))
@@ -6783,7 +7060,11 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
                 }
             })
             .response
-            .on_hover_text(tl!("By area: a value twice another draws a marker of about twice the area. By radius: twice the size."))
+            .on_hover_text(if lines {
+                tl!("In a straight line: the width grows evenly from the smallest value to the largest. By area: the width grows with the square root of the value's place in the range.")
+            } else {
+                tl!("By area: a value twice another draws a marker of about twice the area. By radius: twice the size.")
+            })
             .labelled_by(input_label.id);
     });
     let mut keep_pending = is_pending;
@@ -7824,6 +8105,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             z_factor,
             shadow,
             sky,
+            texture: _,
             fill,
             rock,
             ambient,
@@ -10084,6 +10366,93 @@ pub(crate) mod tests {
         assert!(h.query_by_label("No Fill").is_some());
     }
 
+    /// The Symbology pane shows a line layer's width rows (#3684) under its Width by controls,
+    /// and none without a mapping.
+    #[test]
+    fn the_symbology_pane_shows_the_width_rows() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::map::symbol_by::{SizeBy, SizeScaling};
+        for mapped in [true, false] {
+            let mut app = RustGisApp::with_sample();
+            let id = layer(&app, "Rivers");
+            if mapped {
+                let by =
+                    SizeBy { field: "scalerank".into(), min: 1.0, max: 5.0, min_size: 0.5, max_size: 6.0, scaling: SizeScaling::Radius };
+                app.session.map_mut().layer_mut(id).unwrap().size_by = Some(by);
+            }
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 300.0)).with_max_steps(8).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    let l = app.session.map().layer(id).unwrap().clone();
+                    width_samples(ui, &l, &Tokens::get(ui.ctx()));
+                },
+                app,
+            );
+            h.run_steps(2);
+            let shown: Vec<_> =
+                ["scalerank 1", "scalerank 3", "scalerank 5"].into_iter().filter(|r| h.query_by_label(r).is_some()).collect();
+            if mapped {
+                assert_eq!(shown, ["scalerank 1", "scalerank 3", "scalerank 5"], "the widths where they are set");
+                assert!(h.query_by_label("In the legend").is_some());
+            } else {
+                assert!(shown.is_empty() && h.query_by_label("In the legend").is_none(), "nothing without a mapping");
+            }
+        }
+    }
+
+    /// The Symbology pane's width rows (#3684) are the legend's: drawn as the first class is, with
+    /// its own stroke stack, as the Layers pane draws them; no colour class rows among them.
+    #[test]
+    fn width_samples_take_the_first_class_strokes() {
+        use rustgis_engine::map::symbol_by::{SizeBy, SizeScaling};
+        use rustgis_engine::map::symbology::LineStroke;
+        let mut app = RustGisApp::with_sample();
+        let id = layer(&app, "Rivers");
+        app.session.run("layer.symbology", &serde_json::json!({"layer": "Rivers", "type": "graduated", "field": "scalerank"})).unwrap();
+        let l = app.session.map_mut().layer_mut(id).unwrap();
+        let stack = vec![LineStroke { width: Some(2.0), offset: 1.5, ..Default::default() }, LineStroke::default()];
+        let rustgis_engine::map::Renderer::Graduated { class_strokes, .. } = &mut l.renderer else { panic!("graduated") };
+        class_strokes.insert(0, stack.clone());
+        l.size_by =
+            Some(SizeBy { field: "scalerank".into(), min: 1.0, max: 5.0, min_size: 0.5, max_size: 6.0, scaling: SizeScaling::Radius });
+        let l = l.clone();
+        let rows = width_sample_rows(&l);
+        assert_eq!(rows.len(), 3, "the width rows alone");
+        assert!(rows.iter().all(|e| e.sized && e.strokes == stack), "the first class's own stack");
+        let mut unmapped = l;
+        unmapped.size_by = None;
+        assert!(width_sample_rows(&unmapped).is_empty(), "none without a mapping");
+    }
+
+    /// A line layer's width rows (#3684) are drawn at their widths, at one scale that fits the
+    /// widest in the patch, not clamped to 1 to 4 points as a single symbol's patch is.
+    #[test]
+    fn width_rows_draw_at_their_widths() {
+        use rustgis_engine::map::symbol_by::{SizeBy, SizeScaling};
+        let mut app = RustGisApp::with_sample();
+        let id = layer(&app, "Rivers");
+        let l = app.session.map_mut().layer_mut(id).unwrap();
+        let by = SizeBy { field: "scalerank".into(), min: 1.0, max: 5.0, min_size: 0.5, max_size: 6.0, scaling: SizeScaling::Radius };
+        l.size_by = Some(by.clone());
+        let l = l.clone();
+        let rows = l.with_size_legend(Vec::new());
+        assert_eq!(rows.iter().map(|e| e.symbol.stroke_width).collect::<Vec<_>>(), [0.5, 3.25, 6.0]);
+        assert_eq!(size_rows_scale(&l, &rows), 1.0, "up to 14 points: at their widths");
+        let mut wide = l.clone();
+        wide.size_by = Some(SizeBy { max_size: 28.0, ..by.clone() });
+        assert_eq!(size_rows_scale(&wide, &wide.with_size_legend(Vec::new())), 0.5, "the widest fills the patch's height");
+        // A stack of strokes, offset and following the width, fits whole: 7 + 6 / 2 reaches 10.
+        let mut stacked = l.clone();
+        stacked.line_strokes = vec![rustgis_engine::map::LineStroke { offset: 7.0, ..Default::default() }];
+        let rows = stacked.with_size_legend(Vec::new());
+        assert!((size_rows_scale(&stacked, &rows) - 0.7).abs() < 1e-6, "the stack's reach sets the one scale");
+        // A row drawn zero wide shows none of the layer's stack, as the map draws nothing there.
+        stacked.line_strokes = vec![rustgis_engine::map::LineStroke { width: Some(3.0), ..Default::default() }];
+        stacked.size_by = Some(SizeBy { min_size: 0.0, ..by });
+        let rows = stacked.with_size_legend(Vec::new());
+        let shown = rows.first().map(|e| Stack::of(&stacked, &e.strokes, &e.fills).strokes.to_vec()).unwrap_or_default();
+        assert!(!shown.is_empty() && shown.iter().all(|st| st.width == Some(0.0)), "{shown:?}");
+    }
+
     /// A size field with no usable automatic range still exposes bounds and can be applied,
     /// without changing the layer until Apply is clicked.
     #[test]
@@ -10146,6 +10515,178 @@ pub(crate) mod tests {
         );
         h.run_steps(6);
         h
+    }
+
+    /// The Symbology pane's Classes choice (#3586): how many values of a field become Unique
+    /// Values classes, kept when the field changes, and back to the default.
+    #[test]
+    fn the_classes_choice_sets_how_many_values_become_classes() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        // 300 values in two fields, each on its own point.
+        let features: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({"type": "Feature", "properties": {"n": i, "code": format!("c{i:03}"), "few": i % 50, "s64": i % 64},
+                    "geometry": {"type": "Point", "coordinates": [f64::from(i) * 0.01, 0.0]}})
+            })
+            .collect();
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let text = json!({"type": "FeatureCollection", "features": features}).to_string();
+        app.run("layer.addDataText", json!({"fileName": "many.geojson", "text": text})).unwrap();
+        app.run("layer.symbology", json!({"type": "unique", "field": "n"})).unwrap();
+        let id = app.session.active_layer.unwrap();
+        let classes = |app: &RustGisApp| match &app.session.map().layer(id).unwrap().renderer {
+            Renderer::Unique { classes, field, .. } => (field.clone(), classes.len()),
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(classes(&app), ("n".to_string(), MAX_UNIQUE));
+        app.ui.open_right(RightPane::Symbology);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(16).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| symbology(app, ui, &Tokens::light()));
+            },
+            app,
+        );
+        h.run_steps(3);
+        let choice =
+            |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_by_role_and_label(Role::ComboBox, "Classes").and_then(|n| n.value());
+        assert_eq!(choice(&h).as_deref(), Some("64"));
+        // 1000 chosen on a field of 50 values, then undone back to 64 classes of n, then that
+        // field again by default: the box says the default it was classed with, not the 1000
+        // that made 50 classes before.
+        let pick_field = |h: &mut egui_kittest::Harness<'_, RustGisApp>, from: &str, to: &str| {
+            h.query_all_by_role(Role::ComboBox).find(|n| n.value().as_deref() == Some(from)).unwrap().click();
+            h.run_steps(3);
+            h.get_by_label(to).click();
+            h.run_steps(3);
+        };
+        pick_field(&mut h, "n", "few");
+        h.get_by_role_and_label(Role::ComboBox, "Classes").click();
+        h.run_steps(3);
+        h.get_by_label("1000").click();
+        h.run_steps(3);
+        assert_eq!((classes(h.state()), choice(&h)), (("few".to_string(), 50), Some("1000".to_string())));
+        while classes(h.state()) != ("n".to_string(), MAX_UNIQUE) {
+            h.state_mut().run("edit.undo", json!({})).unwrap();
+        }
+        h.run_steps(3);
+        assert_eq!(choice(&h).as_deref(), Some("64"));
+        pick_field(&mut h, "n", "few");
+        assert_eq!(classes(h.state()), ("few".to_string(), 50));
+        assert_eq!(choice(&h).as_deref(), Some("64"), "classed by default, not with the 1000 undone");
+        pick_field(&mut h, "few", "n");
+        assert_eq!(classes(h.state()), ("n".to_string(), MAX_UNIQUE));
+        // 1000 chosen on n, then a field of 64 values classed with it, both undone: n has its 64
+        // default classes, as many as that field's but not the same ones, and the box says 64.
+        h.get_by_role_and_label(Role::ComboBox, "Classes").click();
+        h.run_steps(3);
+        h.get_by_label("1000").click();
+        h.run_steps(3);
+        pick_field(&mut h, "n", "s64");
+        assert_eq!((classes(h.state()), choice(&h)), (("s64".to_string(), 64), Some("1000".to_string())));
+        while classes(h.state()) != ("n".to_string(), MAX_UNIQUE) {
+            h.state_mut().run("edit.undo", json!({})).unwrap();
+        }
+        h.run_steps(3);
+        assert_eq!(choice(&h).as_deref(), Some("64"), "n's own classes, not s64's");
+        // 512 keeps all 300.
+        h.get_by_role_and_label(Role::ComboBox, "Classes").click();
+        h.run_steps(3);
+        h.get_by_label("512").click();
+        h.run_steps(3);
+        assert_eq!(classes(h.state()), ("n".to_string(), 300));
+        assert_eq!(choice(&h).as_deref(), Some("512"));
+        // The number chosen shows, not only the smallest that keeps the classes.
+        h.get_by_role_and_label(Role::ComboBox, "Classes").click();
+        h.run_steps(3);
+        h.get_by_label("1000").click();
+        h.run_steps(3);
+        assert_eq!(classes(h.state()), ("n".to_string(), 300));
+        assert_eq!(choice(&h).as_deref(), Some("1000"));
+        // The same classes in another order (moved with ▲ and ▼) keep it.
+        h.state_mut().run("layer.orderClasses", json!({"values": ["299", "0"]})).unwrap();
+        h.run_steps(3);
+        assert_eq!(classes(h.state()), ("n".to_string(), 300));
+        assert_eq!(choice(&h).as_deref(), Some("1000"), "moved classes are the same classes");
+        h.state_mut().run("layer.orderClasses", json!({"by": "name"})).unwrap();
+        h.run_steps(3);
+        // Undone to 64 classes, the box follows the layer, and a new field takes the default.
+        // (Choosing 1000 kept the same classes: it may leave no step of its own.)
+        while classes(h.state()).1 != MAX_UNIQUE {
+            h.state_mut().run("edit.undo", json!({})).unwrap();
+        }
+        h.run_steps(3);
+        assert_eq!(classes(h.state()), ("n".to_string(), MAX_UNIQUE));
+        assert_eq!(choice(&h).as_deref(), Some("64"));
+        while classes(h.state()).1 != 300 {
+            h.state_mut().run("edit.redo", json!({})).unwrap();
+        }
+        h.run_steps(3);
+        // Redone, the layer has the classes the 1000 made again.
+        assert_eq!(classes(h.state()), ("n".to_string(), 300));
+        assert_eq!(choice(&h).as_deref(), Some("1000"));
+        // Another field keeps as many as chosen, one with fewer values too, and the next after it.
+        h.query_all_by_role(Role::ComboBox).find(|n| n.value().as_deref() == Some("n")).unwrap().click();
+        h.run_steps(3);
+        h.get_by_label("few").click();
+        h.run_steps(3);
+        assert_eq!(classes(h.state()), ("few".to_string(), 50));
+        assert_eq!(choice(&h).as_deref(), Some("1000"));
+        h.query_all_by_role(Role::ComboBox).find(|n| n.value().as_deref() == Some("few")).unwrap().click();
+        h.run_steps(3);
+        h.get_by_label("code").click();
+        h.run_steps(3);
+        assert_eq!(classes(h.state()), ("code".to_string(), 300));
+        assert_eq!(choice(&h).as_deref(), Some("1000"));
+        // Back to the default: the first 64, and the rest said.
+        let mark = h.state().session.notice_mark();
+        h.get_by_role_and_label(Role::ComboBox, "Classes").click();
+        h.run_steps(3);
+        h.get_by_label("64").click();
+        h.run_steps(3);
+        assert_eq!(classes(h.state()), ("code".to_string(), MAX_UNIQUE));
+        let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.contains("past the first 64 values of code")), "{said:?}");
+        assert_eq!(choice(&h).as_deref(), Some("64"));
+    }
+
+    /// The classes' fingerprint is worked out again only when the session's revision moves on,
+    /// not on every frame (#3586 review).
+    #[test]
+    fn the_classes_fingerprint_is_worked_out_once_a_revision() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "name"})).unwrap();
+        let layer = app.session.map().layer_by_name("Countries").unwrap().clone();
+        let mut other = layer.clone();
+        if let Renderer::Unique { classes, .. } = &mut other.renderer {
+            classes.truncate(3);
+        }
+        assert_ne!(classes_fingerprint(&layer.renderer), classes_fingerprint(&other.renderer));
+        let mut seen = Vec::new();
+        egui::__run_test_ui(|ui| {
+            seen.push(classes_fingerprint_cached(ui, 7, &layer));
+            // Other classes at the same revision: the one worked out before.
+            seen.push(classes_fingerprint_cached(ui, 7, &other));
+            // A new revision: worked out again.
+            seen.push(classes_fingerprint_cached(ui, 8, &other));
+        });
+        assert_eq!(
+            seen,
+            [classes_fingerprint(&layer.renderer), classes_fingerprint(&layer.renderer), classes_fingerprint(&other.renderer)]
+        );
+    }
+
+    /// The choice shown is the smallest that keeps a layer's classes.
+    #[test]
+    fn the_classes_choice_shows_the_smallest_that_keeps_the_classes() {
+        let shown: Vec<usize> = [0, 3, 64, 65, 128, 129, 600, 1000, 4096].into_iter().map(max_classes_shown).collect();
+        assert_eq!(shown, [64, 64, 64, 128, 128, 256, 1000, 1000, 1000]);
     }
 
     /// Unique Values class by the expression typed under the field; clearing it goes back to a field.
@@ -10560,9 +11101,9 @@ pub(crate) mod tests {
         assert!(both.a() > 0 && both.a() < 255, "and the new opacity: {}", both.a());
     }
 
-    /// The Unique Values list shows as many classes as can be drawn from a QGIS rule style
-    /// (MAX_EXPRESSION_CLASSES), not only as many as a field's automatic classes (#1252); past
-    /// that, as a categorized style import can bring, it says how many it doesn't list.
+    /// The Unique Values list shows as many classes as a command makes (MAX_UNIQUE_CLASSES,
+    /// #3586), not only as many as a field's automatic classes (#1252); past that, as a
+    /// categorized style import can bring, it says how many it doesn't list.
     #[test]
     fn unique_values_list_every_class_drawn_and_says_how_many_it_leaves_out() {
         use egui::accesskit::Role;
@@ -10570,6 +11111,7 @@ pub(crate) mod tests {
         let mut app = RustGisApp::with_sample();
         app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "name"})).unwrap();
         let id = layer(&app, "Countries");
+        // (A window tall enough to show every row: rows out of sight aren't built.)
         // A style import's classes past the automatic ones: `n` in all.
         let grow_to = |app: &mut RustGisApp, n: usize| {
             if let Some(l) = app.session.map_mut().layers.iter_mut().find(|l| l.id == id)
@@ -10580,10 +11122,11 @@ pub(crate) mod tests {
                 classes.extend((had..n.max(had)).map(|i| (format!("imported {i}"), symbol)));
             }
         };
-        let n = 150;
-        assert!(n > rustgis_engine::map::symbology::MAX_UNIQUE && n <= MAX_EXPRESSION_CLASSES);
+        // Past the list's limit before #3586 (200).
+        let n = 300;
+        assert!(n > MAX_UNIQUE && n <= MAX_UNIQUE_CLASSES);
         grow_to(&mut app, n);
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 600.0)).with_max_steps(8).build_ui_state(
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 30000.0)).with_max_steps(8).build_ui_state(
             move |ui, app: &mut RustGisApp| {
                 let layer = app.session.map().layer(id).unwrap().clone();
                 egui::ScrollArea::vertical().show(ui, |ui| legend_list(app, ui, &layer, &Tokens::light()));
@@ -10597,9 +11140,9 @@ pub(crate) mod tests {
 
         // More than can be listed, as a categorized style import can bring: the first ones,
         // `<all other values>`, and how many are left out.
-        grow_to(h.state_mut(), MAX_EXPRESSION_CLASSES + 37);
+        grow_to(h.state_mut(), MAX_UNIQUE_CLASSES + 37);
         h.run_steps(2);
-        assert_eq!(h.query_all_by_role(Role::TextInput).count(), MAX_EXPRESSION_CLASSES + 1);
+        assert_eq!(h.query_all_by_role(Role::TextInput).count(), MAX_UNIQUE_CLASSES + 1);
         // `<all other values>` keeps the last row.
         let last = h.query_all_by_role(Role::TextInput).last().and_then(|n| n.value()).unwrap_or_default();
         assert_eq!(last, OTHER_VALUES);
@@ -10608,10 +11151,66 @@ pub(crate) mod tests {
         if let Some(l) = h.state_mut().session.map_mut().layers.iter_mut().find(|l| l.id == id)
             && let Renderer::Unique { classes, .. } = &mut l.renderer
         {
-            classes.truncate(MAX_EXPRESSION_CLASSES + 1);
+            classes.truncate(MAX_UNIQUE_CLASSES + 1);
         }
         h.run_steps(2);
         assert!(h.query_by_label_contains("1 more class isn't listed").is_some());
+    }
+
+    /// Past the list's former limit, rows out of sight aren't built (#3586): the list keeps its
+    /// height, `<all other values>` is still its last row, and a class ticked out of sight still
+    /// counts towards a group.
+    #[test]
+    fn a_long_class_list_builds_only_the_rows_in_sight() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "name"})).unwrap();
+        let id = layer(&app, "Countries");
+        let n = 500;
+        let key = {
+            let l = app.session.map_mut().layer_mut(id).unwrap();
+            if let Renderer::Unique { classes, .. } = &mut l.renderer {
+                let symbol = classes[0].1;
+                *classes = (0..n).map(|i| (format!("v{i:03}"), symbol)).collect();
+            }
+            egui::Id::unique(("group_classes", l.instance_id(), l.renderer.field().unwrap_or_default()))
+        };
+        // Set by the test to scroll to the end: the list's height past the view, as last drawn.
+        let to_end = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let end = to_end.clone();
+        let mut past_view = 0.0_f32;
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 600.0)).with_max_steps(16).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    // One class in sight and one far out of it are ticked.
+                    ui.data_mut(|d| d.insert_temp(key, vec!["v000".to_string(), "v450".to_string()]));
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                let area = egui::ScrollArea::vertical();
+                let area = if end.load(std::sync::atomic::Ordering::Relaxed) { area.vertical_scroll_offset(past_view) } else { area };
+                let out = area.show(ui, |ui| legend_list(app, ui, &layer, &Tokens::light()));
+                past_view = (out.content_size.y - out.inner_rect.height()).max(0.0);
+            },
+            app,
+        );
+        h.run_steps(2);
+        let built = h.query_all_by_role(Role::TextInput).count();
+        assert!(built > 5 && built < 100, "{built} label fields built of {}", n + 1);
+        // Both ticks count: the two can be grouped.
+        assert!(h.query_by_label("Group as").is_some());
+        // Scrolled to the end, the last rows are built, `<all other values>` last.
+        to_end.store(true, std::sync::atomic::Ordering::Relaxed);
+        h.run_steps(3);
+        // (The last label field is the group's, below the list.)
+        let values: Vec<String> = h.query_all_by_role(Role::TextInput).filter_map(|n| n.value()).collect();
+        let at = |v: &str| values.iter().position(|x| x == v);
+        assert!(at("v000").is_none(), "{values:?}");
+        assert!(at("v499").is_some_and(|i| at(OTHER_VALUES) == Some(i + 1)), "{values:?}");
     }
 
     /// Values a legend lists as one entry keep a row each in the class editor (#3298).
@@ -10761,14 +11360,14 @@ pub(crate) mod tests {
     fn the_last_class_drawn_does_not_move_out_of_the_list() {
         use egui_kittest::kittest::{NodeT, Queryable};
 
-        let distinct: Vec<String> = (0..MAX_EXPRESSION_CLASSES + 5).map(|i| format!("v{i:03}")).collect();
+        let distinct: Vec<String> = (0..MAX_UNIQUE_CLASSES + 5).map(|i| format!("v{i:04}")).collect();
         let mut repeated = distinct.clone();
         repeated.insert(1, distinct[0].clone());
         for values in [distinct, repeated] {
             let mut app = RustGisApp::with_sample();
             app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
             let id = layer(&app, "Countries");
-            let twice = values.len() - MAX_EXPRESSION_CLASSES - 5;
+            let twice = values.len() - MAX_UNIQUE_CLASSES - 5;
             if let Some(l) = app.session.map_mut().layer_mut(id)
                 && let Renderer::Unique { classes, keep_order, .. } = &mut l.renderer
             {
@@ -10777,7 +11376,7 @@ pub(crate) mod tests {
                 *keep_order = true;
             }
             let mut fonts = false;
-            let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 30000.0)).with_max_steps(8).build_ui_state(
                 move |ui, app: &mut RustGisApp| {
                     if !fonts {
                         crate::theme::install_fonts(ui.ctx(), &[], None);
@@ -10792,7 +11391,7 @@ pub(crate) mod tests {
             h.run_steps(2);
             // A value's repeat is shown but not editable: it has no ▼ of its own.
             let downs: Vec<bool> = h.query_all_by_label("▼").map(|n| n.accesskit_node().is_disabled()).collect();
-            let drawn = MAX_EXPRESSION_CLASSES - twice;
+            let drawn = MAX_UNIQUE_CLASSES - twice;
             assert_eq!(downs.len(), drawn, "one ▼ on each class drawn ({twice} repeated)");
             assert!(!downs[drawn - 2]);
             assert!(downs[drawn - 1], "the last class drawn can't go down ({twice} repeated)");

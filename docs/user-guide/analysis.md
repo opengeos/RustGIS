@@ -55,8 +55,9 @@ editing is off and on a layer read in place from its file). A right-click on a r
 on it does. One on a selected row keeps the selection, and Zoom To, Copy and Delete then act on the
 layer's whole selection, as their labels count it and as the table's toolbar does (selected rows a
 filter hides are among them); choosing one of them clears any selection in other layers.
-**Remove from Selection** takes out only the row clicked. In a standalone table only Copy Value
-can be chosen; the other rows are greyed.
+**Remove from Selection** takes out only the row clicked. In a standalone table, Zoom To and Copy
+are greyed (its rows have no shape and aren't features to paste); Remove from Selection, Copy
+Value and Delete act on its own selection.
 
 Right-click a column header for **Hide Column**, **Move Left**, **Move Right** and **Show All
 Columns**. A hidden column is only left out of the table: export, selection, expressions and the
@@ -165,21 +166,40 @@ by case cannot be changed there.
 
 The `edit.*` commands take the table as `"table"` (its name or id) instead of `"layer"`:
 `edit.setValue`, `edit.addField`, `edit.deleteField`, `edit.convertField`, `edit.calculateField`,
-and `edit.addFeature` with `"attributes"` and no geometry, which adds a row. As for a layer, a
-notice says when a field can't hold a value whole (a fraction in a whole-number field), and when
-an attribute names no field. A new row's attributes match exact field names first, then a unique
-match ignoring case; an ambiguous name is refused. When two keys reach the same field, a notice
-names the key left out.
+`edit.addFeature` with `"attributes"` and no geometry, which adds a row, and `edit.delete` with
+`"rows"`, which deletes them. As for a layer, a notice says when a field can't hold a value whole
+(a fraction in a whole-number field), and when an attribute names no field. A new row's
+attributes match exact field names first, then a unique match ignoring case; an ambiguous name is
+refused. When two keys reach the same field, a notice names the key left out.
 
 A table's rows live in the project, as they were copied in when it was added: edits change the
 project, not the CSV or other file the table came from. **Export Table** writes the edited table
 to a file: right-click the table in the Layers pane, or search for it in Command Search (scripts
-use `share.exportTable`). Tables have no selection yet, so rows can't be deleted.
+use `share.exportTable`).
+
+Select a standalone table's rows as a layer's: click a row, Ctrl-click (⌘-click) to add or take
+one away, or press Ctrl+A (⌘A) for them all; **Selected only** then shows just those. While
+editing is on, **Delete selected rows** in the toolbar, **Delete** in a row's menu or the Delete
+key deletes them, and Undo brings them back. A table's selection belongs to its view: it isn't
+saved with the project, selecting isn't an Undo step, and it is forgotten whenever the table's
+rows change (a row added or deleted, a value edited, an Undo, by the view, a script or the
+command line), so it never points at another row. While the table is the pane in use (you last
+clicked in it), the Delete key deletes its selected rows and never the features selected on the
+map; click the map first to delete those. Ctrl+A selects the table's rows there even while a
+layout is open. While an earlier edit of the table is still being made, its rows can't be
+deleted, and a value typed in one of its cells isn't written, until that edit has finished: the
+row numbers would name other records once it has. Scripts and the command line delete rows by
+number with `edit.delete`, giving `"table"` and `"rows"`: row numbers from 0, and `[first, last]`
+for a run of rows, both ends included (`[0, 3, [5, 9]]` deletes rows 0, 3 and 5 to 9). If the
+selection contains too many separate ranges, delete it in smaller groups. As with
+the other table writes above, the AI Assistant and MCP clients can't delete a table's rows on the
+desktop.
 
 ```text
 edit.setValue={"table":"sites","row":0,"field":"street","value":"Rue Cler"}
 edit.addFeature={"table":"sites","attributes":{"id":3,"street":"Quai Branly"}}
 edit.calculateField={"table":"sites","field":"visits","expression":"visits + 1"}
+edit.delete={"table":"sites","rows":[0,[2,4]]}
 ```
 
 <figure markdown="span">
@@ -1834,14 +1854,15 @@ too, so a file that opened earlier in the session can be refused later.
 | `densityCells`: cells of a Kernel Density raster | 16 million | 16 bytes a cell | 512 million |
 | `bufferBytes`: memory for Buffer's output and Select Layer By Location's buffered selectors | 512 MiB (128 MiB in the web app) | the bytes themselves | 8 GiB |
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
-| `undoBytes`: estimated feature rows, attributes and geometry kept only in Undo and Redo | 256 MiB | the bytes themselves | 4 GiB |
+| `undoBytes`: estimated Undo and Redo step records, allocation keys, copied payloads such as embedded pictures, and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
 | `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 5 bytes for each byte of the file (about 800 MiB for every 16 GB) | 4 GiB |
 | `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF, GeoJSON not read in place, and the like; KML, KMZ, LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
-Undo history keeps up to 40 steps. When the estimated memory for saved copies of features
-exceeds `undoBytes`, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
-It keeps the newest Undo step even if that step alone exceeds the limit. The first time this
-happens in a project, a message says so. Edits can still create a temporary full copy of a layer.
+RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
+To stay within these limits, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
+It keeps the newest Undo step even if that step alone exceeds the memory budget. A message appears the first
+time each limit causes steps to be dropped in a project. Edits can still create a
+temporary full copy of a layer.
 
 Before an edit of a layer's or table's features or fields, RustGIS checks that this copy fits
 beside what it already holds: the open layers, tables and rasters, what only Undo and Redo keep,
@@ -2154,6 +2175,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   (on the desktop, a script's zone is worked out in the background with the script, up to the
   first line that stops it, as said under **Script**; one after it holds the window);
   every answer has the band names and, when the file gives any, `"wavelengths"` in nanometres.
+  On a raster read in place, point profiles read every band at full resolution from the source.
+  The pane shows **Reading full-resolution spectral point…** and **Cancel** until the answer
+  arrives; a failed read adds no sample. Up to six point reads wait in pick order. A source
+  change discards an outstanding answer. Spectral zones still read the held overview and say so.
+  Synchronous browser scripts, and desktop script lines beyond the prepared prefix, cannot await
+  source pixels: their point reads use the held overview
+  and report `approximated.overview` (so strict mode refuses the loss). Run the command directly
+  in the app, or through the Assistant or MCP, for an asynchronous full-resolution answer.
   After GeoLibre's spectral profile.
 - **Change Detection** (difference, ratio, percent), **Indices** (NDVI, NDWI, SAVI, NBR, NDBI,
   EVI) and the **Pixel Editor** (set the pixels inside a polygon).

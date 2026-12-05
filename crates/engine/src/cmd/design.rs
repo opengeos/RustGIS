@@ -117,6 +117,15 @@ pub(crate) fn need_editable_selection(s: &Session) -> Option<&'static str> {
     super::need_selection(s)
 }
 
+/// Editing is on and features are selected, or a standalone table is named (`edit.delete` with
+/// `"table"` deletes the `"rows"` it is given: a table's selection is the attribute table's own).
+pub(crate) fn need_editable_selection_or_table(s: &Session) -> Option<&'static str> {
+    if s.condition_table.is_some() && s.map().editing.settings.enabled {
+        return None;
+    }
+    need_editable_selection(s)
+}
+
 /// Most edits an archive keeps.
 const MAX_ARCHIVE: usize = 100_000;
 
@@ -159,6 +168,12 @@ pub(crate) fn apply_with<B: Borrow<Feature>>(s: &mut Session, id: u32, changes: 
                 _ => None,
             }
         }
+        _ => None,
+    };
+    let overview_surface = match &elevation {
+        Elevation::Surface(name) if !new_rows.is_empty() => surface_layer(s, name)
+            .filter(|l| l.raster.as_ref().and_then(|r| r.data.as_ref()).is_some_and(|r| r.overview.is_some()))
+            .map(|l| l.name.clone()),
         _ => None,
     };
     let z_of = |s: &Session, g: &Geometry| -> Result<Option<f64>, String> {
@@ -309,6 +324,18 @@ pub(crate) fn apply_with<B: Borrow<Feature>>(s: &mut Session, id: u32, changes: 
             let drop = archive.len() - MAX_ARCHIVE;
             archive.drain(..drop);
         }
+    }
+    let approximated = zs.iter().filter(|(_, z)| z.is_some()).count();
+    if let Some(name) = overview_surface
+        && approximated > 0
+    {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::ApproximatedOverview,
+            crate::notice_text::NoticeText::format(
+                "{layer}: surface elevation for {count} added features uses the overview's values, not full-resolution samples",
+                [("layer", name.into()), ("count", approximated.to_string().into())],
+            ),
+        );
     }
     let e = s.edit_counts.entry(id).or_default();
     e.added += counts.added;

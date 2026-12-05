@@ -106,8 +106,9 @@ relay. Agents attached through the relay are told, when they connect, that this 
 have open and that you watch the map change as they work.
 
 **Connected agent access** applies to the relay and the file bridge. Choose **Ask**, **Project
-folder**, or **Full access**. RustGIS remembers Ask or Project folder; Full access lasts until
-RustGIS closes or you turn agents off. These are the same
+folder**, or **Full access**. RustGIS starts at Project folder when no choice is saved and
+remembers Ask or Project folder. Full access lasts until RustGIS closes or you turn agents off.
+These are the same
 [levels the built-in assistant uses](user-guide/assistant.md#access). At Full access, SQL,
 protected files, file operations with unresolved paths and app settings still need approval.
 When an operation needs approval, answer in the **Connected agent approval** window in RustGIS.
@@ -361,16 +362,18 @@ These behavioral tests in `crates/assistant/src/relay.rs` check the requirements
 | `search_tools` | Finds geoprocessing tools by words |
 | `describe_tool` | A geoprocessing tool's parameters |
 | `run_tool` | Runs a geoprocessing tool; its output is added to the map as a new layer (with `layersAdded`, `notices` and `losses` as for `run_command`), or to the project as a standalone table, which the result names (`table`) |
-| `read_features` | A vector layer's or a standalone table's attribute rows: `layer` (name or id) or `table` (a standalone table's name or id; a `layer` name that no layer has reads the table of that name), optional `where`, `fields`, `order_by`, `descending` and `selected` (layers only); `limit` defaults to 20, capped at 200. Returns the matching count and rows with `_row`, and a layer's `_lon` and `_lat` |
+| `read_features` | A vector layer's or a standalone table's attribute rows: `layer` (name or id) or `table` (a standalone table's name or id; a `layer` name that no layer has reads the table of that name), optional `where`, `fields`, `order_by`, `descending` and `selected` (layers only); `limit` defaults to 20, capped at 200. `expressions` (a list of `{name, expression}` in the [expression language](user-guide/expressions.md), such as `area('km2')`) computes values without changing the project; they come back under `_computed`, and `order_by` takes an expression's name as well as a field's (empty values sort last). Returns the matching count and rows with `_row`, and a layer's `_lon` and `_lat` |
 | `search_docs` | Searches this documentation and returns the best matching sections |
 | `read_doc` | Reads a documentation page or section as Markdown; `offset` (1-based line) and `limit` (default 2000 lines) page through long results using `next_offset` |
 
 MCP exposes these twelve tools: the eleven shared with the [AI Assistant](user-guide/assistant.md),
 plus `snapshot`. The assistant-only `delegate` and `load_skill` tools are
 not exposed through MCP. Instead, enabled [skills](user-guide/assistant.md#skills) are offered
-as MCP prompts (`prompts/list` and `prompts/get`). Every built-in documentation page is also a
+as MCP prompts (`prompts/list` and `prompts/get`), and also as resources (`rustgis://skills/<name>`) that a client
+can read for its model, since most clients show prompts only to the user. Every built-in documentation page is also a
 resource (`rustgis://docs/cli.md`, `rustgis://docs/user-guide/maps.md`…) that a client can attach
-to a conversation. Successful JSON tool results use the default
+to a conversation. The server's instructions tell the model to read a command's parameters in `search_commands`
+before its first use, to read an "ignores" notice as a command that already ran without those keys (so it isn't repeated), to give file paths in full, and name the skills. Successful JSON tool results use the default
 [tool-output budget](user-guide/assistant.md#tool-output-limits): an estimated 10,000 tokens
 per result. Read large documentation results in sections or continue with `next_offset`.
 

@@ -21,11 +21,11 @@ pub const MAX_LAYER_NAME: usize = 200;
 pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.addData", "Add Data", "Home › Add", add_data).inputs(add_data_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-            .params(r#"{"path": string, "name"?: "string; for a PDF opened as its layers, the group's (its layers keep the PDF's names)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank)", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT) for Shapefile coordinates (overrides .prj), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)"}"#),
+            .params(r#"{"path": string, "name"?: "string; for a PDF opened as its layers, the group's (its layers keep the PDF's names)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank)", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT) for Shapefile coordinates (overrides .prj), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText"}"#),
         C::new("layer.addPhotos", "Add Photos", "Home › Add", add_photos).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             r#"{"paths"?: [JPEG photo files], "folder"?: "a folder of photos (every JPEG in it)", "name"?: "the layer (default Photos; photos join it when it exists)"}"#,
         ),
-        C::new("info.fileLayers", "List Layers in File", "Home › Add › Add Data", file_layers).inputs(add_data_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("info.fileLayers", "List Layers in File", "Home › Add › Add Data", file_layers).inputs(file_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"path": string, "crs"?: "EPSG:… for a CityJSON model (.city.json, a .json, or in a zip) or a CityGML model (.gml, .xml, or in a zip): it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows (as layer.addData)", "link"?: "bool: for a file Add Data can link instead of copying (GeoPackage, GeoParquet, FlatGeobuf, Shapefile, .geojson; desktop), also say how it would take it, as link: linked (what it does without stream; for a .geojson, by its size alone, so Add Data sends the answer, as layer.addData unasked also looks at its count) and copy (whether it can be read whole); it opens the tables, up to the first read in place, so only when asked"}"#),
         C::new("info.fileColumns", "List Columns in File", "Home › Add › Add Data › Delimited Text", file_columns).inputs(file_columns_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view().params(
@@ -51,14 +51,14 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"layer"?: name|id, "crs": "EPSG:… or WKT; reinterpret native coordinates, without rewriting the source file"}"#),
         C::new("layer.loadAll", "Load All Features", "Layers", load_all).inputs(super::whole::read_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_streamed).params(r#"{"layer"?: name|id}"#),
         C::new("layer.addUrl", "Add Data From URL", "Home › Add › Add Data", add_url).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.grb|.grib|.grb2|.grib2 (GRIB)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the rows of the box are downloaded from a record of simple packing without a bitmap, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[west, south, east, north] in degrees | "view": a cloud-optimised GeoTIFF's window as a raster layer (desktop and command line), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches", "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)"}"#,
+            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.grb|.grib|.grb2|.grib2 (GRIB)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[west, south, east, north] in degrees | "view": a cloud-optimised GeoTIFF's window as a raster layer (desktop and command line), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)"}"#,
         ),
         C::new("layer.addDownload", "Add Downloaded Data", "Home › Add", add_download).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files))
             .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: text, "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330)}"#),
         C::new("layer.addEncodedPolyline", "Add Encoded Polyline", "Home › Add", add_encoded_polyline).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"polyline": "encoded polyline text" | [texts] (one line each), "precision"?: 5 (Google) | 6 (OSRM, Valhalla), "name"?: text}"#,
         ),
-        C::new("layer.addDataText", "Add Data (from text)", "Home › Add", add_data_text).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"fileName": "name.geojson|.csv|.tsv|.city.json|.gml|.topojson|.dxf|.kml|.gpx|.rss|.atom|.georss|.landxml|.xml (LandXML or GeoRSS); a file of several layers (a city model, KML, GPX and the like) gives all its layers", "text": string, "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "delimiter"? (as layer.addData, for delimited text; crs also for a CityJSON or CityGML model, and for a DXF), "layer"?, "paperSpace"?, "blocks"? (as layer.addData, for a DXF)}"#),
+        C::new("layer.addDataText", "Add Data (from text)", "Home › Add", |s, p| super::qgis::with_style_text(s, p, add_data_text)).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"fileName": "name.geojson|.csv|.tsv|.city.json|.gml|.topojson|.dxf|.kml|.gpx|.rss|.atom|.georss|.landxml|.xml (LandXML or GeoRSS); a file of several layers (a city model, KML, GPX and the like) gives all its layers", "text": string, "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "delimiter"? (as layer.addData, for delimited text; crs also for a CityJSON or CityGML model, and for a DXF), "layer"?, "paperSpace"?, "blocks"? (as layer.addData, for a DXF), "qgisStyleText"?, "qgisStyleFile"? (as layer.addDataBytes)}"#),
         C::new("layer.addSample", "Add Sample Data", "Home › Add › Add Data", add_sample).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": "countries"|"cities"|"rivers"|"lakes"}"#),
         C::new("layer.remove", "Remove", "Layers", remove).roles(&[]).effects(crate::policy::Effects::NONE)
             .key("Delete")
@@ -148,7 +148,7 @@ pub fn commands() -> Vec<C> {
         .when(need_layer),
         C::new("layer.symbology", "Symbology", "Style › Drawing", symbology).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)
-            .params(r#"{"layer"?, "type": "single"|"unique"|"graduated"|"proportional", "field"?, "expression"?: expression|null (unique: class by this expression's values instead of a field; blank or null: by a field; with neither key, Unique Values keep the layer's expression), "classes"?: 1..12, "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (manual: the classes' upper bounds, closed by the field's largest value; on a layer read in place, closed by the whole file's smallest and largest values when it states them (GeoParquet column statistics; a definition query doesn't narrow them), else the first class takes every value up to its bound and one more class every value past the last; other methods and unique values on a layer read in place class the features of the view read so far, and say so), "ramp"?: string}"#),
+            .params(r#"{"layer"?, "type": "single"|"unique"|"graduated"|"proportional", "field"?, "expression"?: expression|null (unique: class by this expression's values instead of a field; blank or null: by a field; with neither key, Unique Values keep the layer's expression), "classes"?: 1..12, "maxClasses"?: 1..1000 (unique: how many values become classes, the rest drawn as <all other values>; default 64, or when applied again by the layer's own expression as many as its classes, from 64 to 1000), "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (manual: the classes' upper bounds, closed by the field's largest value; on a layer read in place, closed by the whole file's smallest and largest values when it states them (GeoParquet column statistics; a definition query doesn't narrow them), else the first class takes every value up to its bound and one more class every value past the last; other methods and unique values on a layer read in place class the features of the view read so far, and say so), "ramp"?: string, "min"?: number (proportional: the value drawn smallest; default the layer's on the same field, else the field's smallest), "max"?: number (proportional: the value drawn largest, above min; default the layer's on the same field, else the field's largest), "minSize"?: points (proportional: the smallest marker; default the layer's on the same field, else 4), "maxSize"?: points (proportional: the largest marker, above minSize; default the layer's on the same field, else 28; at most 400)} (proportional: a marker's area grows with its value; values past min or max take the end's size; layer.sizeBy changes them later)"#),
         C::new("layer.ramp", "Color Scheme", "Style › Drawing", |s, p| {
             let r = s.ramp(s_req(p, "ramp")?)?;
             let mut dropped = None;
@@ -395,8 +395,8 @@ pub fn commands() -> Vec<C> {
         .when(need_points)
         .params(r#"{"layer"?, "field": numeric field name|null (each point's marker turned by the angle in it, in degrees; null: not turned), "counterclockwise"?: bool (the angles run counterclockwise, as in mathematics; default clockwise, as on a compass)}"#),
         C::new("layer.sizeBy", "Size by Field", "Style › Drawing", size_by).roles(&[]).effects(crate::policy::Effects::NONE)
-        .when(need_points)
-        .params(r#"{"layer"?, "field"?: numeric field name|null (each marker sized by its value, keeping its Unique Values or Graduated Colors class's colours; null: the classes' own sizes; left out: the mapping's field, to change its other settings), "min"?: number (the value drawn smallest; default the field's smallest, or the mapping's), "max"?: number (the value drawn largest, above min; default the field's largest, or the mapping's), "minSize"?: points (default 4, or the mapping's), "maxSize"?: points (default 24, or the mapping's), "scaling"?: "area"|"radius" (area: the marker's area grows with the value, as Proportional Symbols; radius: its size grows in a straight line, as MapLibre's; default area, or the mapping's)} (values past min or max take the end's size; a null or non-numeric value keeps its class's size)"#),
+        .when(need_lines_or_points)
+        .params(r#"{"layer"?, "field"?: numeric field name|null (point layers: each marker sized by its value, keeping its Unique Values or Graduated Colors class's colours; Proportional Symbols: their own field only, left out or as it is, to change their sizes and values; line layers: each line's width by its value, under a single symbol or those classes, as a stream network by its Strahler order; null: the classes' own sizes or widths; left out: the mapping's field, to change its other settings), "min"?: number (the value drawn smallest; default the field's smallest, or the mapping's), "max"?: number (the value drawn largest, above min; default the field's largest, or the mapping's), "minSize"?: points (the smallest marker size or line width; default 4 for points, 0.5 for lines, or the mapping's; Proportional Symbols: their own), "maxSize"?: points (the largest; default 24 for points, 6 for lines, or the mapping's; Proportional Symbols: their own; at most 400), "scaling"?: "area"|"radius" (area: the marker's area grows with the value, as Proportional Symbols; radius: its size or a line's width grows in a straight line, as MapLibre's; default area for points, radius for lines, or the mapping's)} (values past min or max take the end's size; a null or non-numeric value keeps its class's size or width)"#),
         C::new("layer.symbolBy", "Symbol by Expression", "Style › Drawing", symbol_by).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)
             .params(r#"{"layer"?, "size"?: expression|null (a point's marker size in points), "fill"?: expression|null (the fill colour: '#RRGGBB', a CSS colour name or 'r,g,b[,a]' as color_rgb gives it), "stroke"?: expression|null (the outline colour, a line's colour), "strokeWidth"?: expression|null (the outline's width in points, a line's width), "angle"?: expression|null (point layers: each marker turned by it, in degrees clockwise, in place of layer.markerRotation's field)} (each expression in the language of queries, per feature, @map_scale the map's scale, @page_feature_id, @page_name and @page_number the map series page (null off a series page); a key left out keeps its expression, null or "" removes it; where an expression gives null the symbol's own value is drawn)"#),
@@ -809,9 +809,10 @@ fn need_lines(s: &Session) -> Option<&'static str> {
     }
 }
 
-/// `layer.sizeBy`: sets (or removes) a classified point layer's marker size from a numeric
-/// field ([`rustgis_map::Layer::size_by`]). What isn't given keeps the mapping's, else the
-/// field's range, 4 to 24 points and area scaling. Desktop range scans use the background read
+/// `layer.sizeBy`: sets (or removes) a classified point layer's marker size, or a line layer's
+/// widths, from a numeric field ([`rustgis_map::Layer::size_by`]). What isn't given keeps the
+/// mapping's, else the field's range, 4 to 24 points and area scaling for points, 0.5 to 6 points
+/// growing in a straight line for lines. Desktop range scans use the background read
 /// queue with progress and Cancel; synchronous adapters must dispatch off their window thread.
 fn size_by(s: &mut Session, p: &Value) -> CmdResult {
     use rustgis_map::symbol_by::{MAX_SIZE, SizeBy, SizeScaling};
@@ -838,8 +839,44 @@ fn size_by(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     let on_window = s.statistics_window_thread == Some(std::thread::current().id());
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-    if l.geometry_type() != GeometryType::Point || l.graphics {
-        return Err("this works on point layers".into());
+    if !matches!(l.geometry_type(), GeometryType::Point | GeometryType::Polyline) || l.graphics {
+        return Err("this works on line and point layers".into());
+    }
+    // A line layer's mapping sets its lines' widths (#3684).
+    let lines = l.geometry_type() == GeometryType::Polyline;
+    // Proportional Symbols already size their markers by their field: the mapping sets their
+    // sizes and the values they stand for (#3387).
+    if let (false, rustgis_map::Renderer::Proportional { field: own, .. }) = (lines, &l.renderer) {
+        if !matches!(&field, Some(Some(f)) if l.dataset.field_index(f).is_some() && l.dataset.field_index(f) == l.dataset.field_index(own))
+        {
+            match field {
+                None => {}
+                Some(None) => {
+                    return Err(
+                        "Proportional Symbols are always sized by their field: layer.symbology with another type draws one size".into()
+                    );
+                }
+                Some(Some(f)) => {
+                    return Err(format!(
+                        "this layer's Proportional Symbols are sized by '{own}': layer.symbology with type proportional and field '{f}' sizes them by another"
+                    ));
+                }
+            }
+        }
+        if scaling.is_some_and(|sc| sc != SizeScaling::Area) {
+            return Err("Proportional Symbols' areas grow with their values: their scaling is \"area\"".into());
+        }
+        let sizes = ProportionalSizes { min, max, min_size, max_size };
+        let mut r = l.renderer.clone();
+        set_proportional(&mut r, &sizes, None)?;
+        let out = match &r {
+            rustgis_map::Renderer::Proportional { field, min, max, min_size, max_size, .. } => json!({
+                "field": field, "min": min, "max": max, "minSize": min_size, "maxSize": max_size, "scaling": SizeScaling::Area.code()
+            }),
+            _ => Value::Null,
+        };
+        l.renderer = r;
+        return Ok(out);
     }
     // A field given other than the mapping's own name, spelled as it is stored (which the
     // Symbology pane sends back); else the mapping's own, which keeps the field it reads. Another
@@ -853,7 +890,10 @@ fn size_by(s: &mut Session, p: &Value) -> CmdResult {
         l.size_by = None;
         return Ok(Value::Null);
     };
-    if !matches!(l.renderer, rustgis_map::Renderer::Unique { .. } | rustgis_map::Renderer::Graduated { .. }) {
+    if lines && !rustgis_map::symbol_by::SizeBy::applies_to(l) {
+        return Err("width by field goes with a single symbol, Unique Values or Graduated Colors".into());
+    }
+    if !lines && !matches!(l.renderer, rustgis_map::Renderer::Unique { .. } | rustgis_map::Renderer::Graduated { .. }) {
         return Err(
             "size by field goes with Unique Values or Graduated Colors; a single symbol sized by a field is Proportional Symbols".into()
         );
@@ -903,17 +943,21 @@ fn size_by(s: &mut Session, p: &Value) -> CmdResult {
     if !(max - min).is_finite() {
         return Err(format!("the range from {min} to {max} is too wide to scale sizes over"));
     }
+    // A line's width takes the ends a marker's size does, as the reader does: nothing it draws is cut.
+    let most = MAX_SIZE;
     let size = |v: Option<f64>, had: Option<f32>, default: f32, k: &str| -> Result<f32, String> {
         match v {
-            Some(v) if (0.0..=f64::from(MAX_SIZE)).contains(&v) => Ok(v as f32),
-            Some(_) => Err(format!("{k} is from 0 to {MAX_SIZE} points")),
-            None => Ok(had.unwrap_or(default)),
+            Some(v) if (0.0..=f64::from(most)).contains(&v) => Ok(v as f32),
+            Some(_) => Err(format!("{k} is from 0 to {most} points")),
+            None => Ok(had.unwrap_or(default).min(most)),
         }
     };
     let prev = l.size_by.as_ref();
-    let min_size = size(min_size, prev.map(|h| h.min_size), 4.0, "minSize")?;
-    let max_size = size(max_size, prev.map(|h| h.max_size), 24.0, "maxSize")?;
-    let scaling = scaling.or(prev.map(|h| h.scaling)).unwrap_or_default();
+    let (small, large) = if lines { (0.5, 6.0) } else { (4.0, 24.0) };
+    let min_size = size(min_size, prev.map(|h| h.min_size), small, "minSize")?;
+    let max_size = size(max_size, prev.map(|h| h.max_size), large, "maxSize")?;
+    // A line's width grows in a straight line with its value unless asked otherwise.
+    let scaling = scaling.or(prev.map(|h| h.scaling)).unwrap_or(if lines { SizeScaling::Radius } else { SizeScaling::Area });
     let by = SizeBy { field, min, max, min_size, max_size, scaling };
     let out = json!({"field": by.field, "min": by.min, "max": by.max, "minSize": by.min_size, "maxSize": by.max_size, "scaling": by.scaling.code()});
     l.size_by = Some(by);
@@ -921,18 +965,82 @@ fn size_by(s: &mut Session, p: &Value) -> CmdResult {
     Ok(out)
 }
 
+/// The keys that set Proportional Symbols' sizes, in `layer.symbology` and `layer.sizeBy` alike.
+const SIZE_KEYS: [&str; 4] = ["min", "max", "minSize", "maxSize"];
+
+/// The sizes of Proportional Symbols and the values they stand for, as given (#3387).
+struct ProportionalSizes {
+    min: Option<f64>,
+    max: Option<f64>,
+    min_size: Option<f64>,
+    max_size: Option<f64>,
+}
+
+impl ProportionalSizes {
+    /// The four keys of `p`, each a number or left out (null counts as left out).
+    fn read(p: &Value) -> Result<Self, String> {
+        let num = |k: &str| match p.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => f(p, k).map(Some).ok_or_else(|| format!("{k} is a number")),
+        };
+        Ok(Self { min: num("min")?, max: num("max")?, min_size: num("minSize")?, max_size: num("maxSize")? })
+    }
+}
+
+/// Sets the sizes and values of the Proportional Symbols `r` from `given`, as `layer.sizeBy` reads
+/// them: a size left out is `kept`'s, else `r`'s own; a value left out is `r`'s own (the field's
+/// range when `r` was just built). Refuses sizes outside 0 to [`MAX_SIZE`] points and, when a size
+/// (a value) is given, a largest size (value) not above the smallest, leaving `r` as it was: a pair
+/// out of order that a style file gave (the GeoLibre reader keeps it) doesn't stop other edits.
+/// Anything but Proportional Symbols is left as it is.
+///
+/// [`MAX_SIZE`]: rustgis_map::symbol_by::MAX_SIZE
+fn set_proportional(r: &mut Renderer, given: &ProportionalSizes, kept: Option<(f32, f32)>) -> Result<(), String> {
+    use rustgis_map::symbol_by::MAX_SIZE;
+    let Renderer::Proportional { min, max, min_size, max_size, .. } = r else { return Ok(()) };
+    let size = |v: Option<f64>, had: f32, k: &str| -> Result<f32, String> {
+        match v {
+            Some(v) if (0.0..=f64::from(MAX_SIZE)).contains(&v) => Ok(v as f32),
+            Some(_) => Err(format!("{k} is from 0 to {MAX_SIZE} points")),
+            None => Ok(had.clamp(0.0, MAX_SIZE)),
+        }
+    };
+    let small = size(given.min_size, kept.map_or(*min_size, |k| k.0), "minSize")?;
+    let large = size(given.max_size, kept.map_or(*max_size, |k| k.1), "maxSize")?;
+    if (given.min_size.is_some() || given.max_size.is_some()) && large <= small {
+        return Err(format!("maxSize ({large}) must be above minSize ({small})"));
+    }
+    let (lo, hi) = (given.min.unwrap_or(*min), given.max.unwrap_or(*max));
+    // A field with one value has no spread, which only values given can't leave.
+    if (given.min.is_some() || given.max.is_some()) && hi <= lo {
+        return Err(format!("max ({hi}) must be above min ({lo})"));
+    }
+    if !(hi - lo).is_finite() {
+        return Err(format!("the range from {lo} to {hi} is too wide to scale sizes over"));
+    }
+    (*min, *max, *min_size, *max_size) = (lo, hi, small, large);
+    Ok(())
+}
+
 /// Says when a layer's size mapping doesn't show because its points are aggregated into bins,
 /// which are drawn instead of them. Called by `layer.sizeBy` and `layer.aggregation`, whichever
 /// comes second, as for a diagram ([`super::diagram::hidden_notice`]).
 pub(crate) fn size_hidden_notice(s: &mut Session, id: u32) {
-    let text = s.map().layer(id).filter(|l| l.aggregation.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(l)).and_then(|l| {
-        let by = l.size_by.as_ref()?;
-        Some(format!(
-            "Layer '{}': its sizes by {} don't show while its points are aggregated into bins; turn Aggregation off to see them",
-            crate::project::short_name(&l.name),
-            by.field
-        ))
-    });
+    let text = s
+        .map()
+        .layer(id)
+        .filter(|l| {
+            // Only points are binned: a line layer kept under an aggregation setting draws its widths.
+            l.aggregation.is_some() && l.geometry_type() == GeometryType::Point && rustgis_map::symbol_by::SizeBy::applies_to(l)
+        })
+        .and_then(|l| {
+            let by = l.size_by.as_ref()?;
+            Some(format!(
+                "Layer '{}': its sizes by {} don't show while its points are aggregated into bins; turn Aggregation off to see them",
+                crate::project::short_name(&l.name),
+                by.field
+            ))
+        });
     if let Some(text) = text {
         s.notify(text, false);
     }
@@ -2068,9 +2176,10 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     Ok(out)
 }
 
+/// The files a local file's reader reads: List Layers in File's, and Add Data's before its style.
 /// Binds readers whose paths are fixed once the input file is known. Folder-based readers can
 /// discover additional files, even when the folder's name ends in a data file's extension.
-fn add_data_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::Inputs::layers(std::iter::empty());
     let path = Path::new(s_req(p, "path")?);
     if !cfg!(target_arch = "wasm32") && path.is_file() {
@@ -2079,6 +2188,22 @@ fn add_data_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
         } else {
             super::whole::direct_file_places(path)
         };
+    }
+    Ok(inputs)
+}
+
+/// Add Data's files: its reader's ([`file_inputs`]), unlisted when it may read a QGIS style beside
+/// the file ([`add_data`]).
+fn add_data_inputs(context: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    let mut inputs = file_inputs(context, p)?;
+    let path = Path::new(s_req(p, "path")?);
+    if !cfg!(target_arch = "wasm32") && path.is_file() {
+        // A QGIS style beside the file is read too (`add_data`), and the pictures it names may be
+        // anywhere: the files read can't all be listed. Whether a style is there now isn't asked,
+        // since one written after this answer and before the read would be read unlisted.
+        if b(p, "qgisStyle") != Some(false) && super::qgis::takes_style_beside(path) {
+            inputs.file_places = None;
+        }
     }
     Ok(inputs)
 }
@@ -2124,10 +2249,80 @@ pub(crate) fn takes_dbf_encoding(name: &str) -> bool {
     ["shp", "dbf", "zip"].iter().any(|format| ext.eq_ignore_ascii_case(format))
 }
 
+/// Adds a file ([`add_data_file`]) and applies the QGIS style beside it, a `.qml` of its base name
+/// (`roads.qml` beside `roads.shp`), to each layer it made, as QGIS applies it when it opens the
+/// file (#882 piece 15); `"qgisStyle": false` leaves it unapplied. Undo removes the layers and
+/// their style together. In the desktop app the style is read on a read thread, after the file's
+/// own read where it has one ([`with_style_beside_ahead`]); in the browser a picked file has no
+/// folder to look in, so nothing is applied there.
+fn add_data(s: &mut Session, p: &Value) -> CmdResult {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // A picked file has no folder, so there is no style beside it to read: said when asked.
+        if b(p, "qgisStyle") == Some(true) {
+            s.notify(
+                "A QGIS style beside the file isn't read in the browser (a picked file has no folder to look in); pick the .qml together with the file, or add it with Import QGIS Style",
+                false,
+            );
+        }
+        return add_data_file(s, p);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if b(p, "qgisStyle") == Some(false) {
+            return add_data_file(s, p);
+        }
+        // The style read placed with the file's, for the file it was read beside: one placed for
+        // another file (never expected) is read again for this one.
+        let ahead = super::reads::take_beside::<(String, Option<super::qgis::StyleBeside>)>(s)
+            .filter(|(read_for, _)| ps(p, "path") == Some(read_for.as_str()))
+            .map(|(_, beside)| beside);
+        let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
+        let mut result = add_data_file(s, p)?;
+        let added: Vec<u32> = s.map().layers.iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
+        if added.is_empty() {
+            return Ok(result);
+        }
+        let Some(beside) = ahead.unwrap_or_else(|| ps(p, "path").and_then(super::qgis::read_style_beside)) else { return Ok(result) };
+        let style = super::qgis::apply_style_beside(s, beside, &added);
+        if let Some(answer) = result.as_object_mut() {
+            answer.insert("qgisStyle".into(), style);
+        }
+        Ok(result)
+    }
+}
+
+/// Add Data's read ahead (`work`, [`add_data_ahead`]) with the QGIS style beside the file looked
+/// for and read after it on the same thread, when it is wanted ([`add_data`]). A file read ahead
+/// looks for its style there whether or not one is beside it now, so one written during the read
+/// isn't read on the window thread when the layer lands (one written after it looked is left
+/// unapplied, as one written after the add). A file opened in the command itself gets a read of
+/// its own only when a style is beside it now: one written between this and the command is read
+/// in the command, beside the file's own opening there, rather than making every such add a read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_style_beside_ahead(p: &Value, work: Option<super::reads::ReadWork>) -> Option<super::reads::ReadWork> {
+    let path = ps(p, "path").filter(|_| b(p, "qgisStyle") != Some(false)).map(str::to_string);
+    let Some(path) = path.filter(|path| super::qgis::takes_style_beside(Path::new(path)) && Path::new(path).is_file()) else { return work };
+    let work = match work {
+        Some(work) => work,
+        None if super::qgis::style_beside(&path).is_some() => super::reads::ahead("Add Data", format!("qgisStyle:{path}"), || ()),
+        None => return None,
+    };
+    Some(work.with_beside(move || {
+        let beside = super::qgis::read_style_beside(&path);
+        (path, beside)
+    }))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn with_style_beside_ahead(_: &Value, work: Option<super::reads::ReadWork>) -> Option<super::reads::ReadWork> {
+    work
+}
+
 /// Opens a file through its format's reader. A Shapefile CRS override is applied before any
 /// conversion in both whole-file and streamed paths; the source file is never rewritten.
 /// DBF picks with geometry follow the full Shapefile import path.
-fn add_data(s: &mut Session, p: &Value) -> CmdResult {
+fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let path = s_req(p, "path")?;
     let encoding = dbf_encoding(p)?;
     if !takes_dbf_encoding(path) {
@@ -2150,7 +2345,7 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
         {
             let mut q = p.clone();
             q["path"] = json!(shp.display().to_string());
-            return add_data(s, &q);
+            return add_data_file(s, &q);
         }
     }
     let path = &*gdb_path(path);
@@ -2647,6 +2842,34 @@ fn streams_by_count(count: Option<u64>) -> bool {
     count.is_none_or(|c| c > rustgis_map::source::STREAM_ABOVE)
 }
 
+/// A source opened, and its rows when [`add_source_read`] would read them whole.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type OpenedRead =
+    (Box<dyn rustgis_data::source::FeatureSource>, Option<rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>>);
+
+/// The Parquet file `name` holds in `bytes`, opened, and read as [`add_source_read`] reads it: a
+/// standalone table whole, with the columns `fields` names; a GeoParquet whole unless it is read
+/// in place (`stream`, or by its count). A GeoParquet with `fields` is left to the command's refusal.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_read(
+    name: &str,
+    bytes: std::sync::Arc<Vec<u8>>,
+    fields: Option<&[String]>,
+    stream: Option<bool>,
+) -> rustgis_data::Result<OpenedRead> {
+    use rustgis_data::source;
+    let mut src = source::open_shared(name, bytes, None)?;
+    let info = src.info();
+    let whole = if info.format == source::parquet::TABLE_FORMAT {
+        Some(keep_chosen(src.as_mut(), fields).and_then(|()| source::materialize(src.as_ref())))
+    } else if fields.is_none() && !stream.unwrap_or(streams_by_count(info.count)) {
+        Some(source::materialize(src.as_ref()))
+    } else {
+        None
+    };
+    Ok((src, whole))
+}
+
 /// Whether Add Data asks whether to copy the file at `path` into the project or link to it
 /// (#2350): a `.geojson` file, a Shapefile, and a source read in place
 /// ([`rustgis_data::source::EXTENSIONS`]) but LiDAR. The one list of those formats: the dialog
@@ -2753,7 +2976,7 @@ impl Opened {
 }
 
 /// Whether `path` names a Parquet file, which Add Data opens ahead ([`in_place_ahead`]).
-pub(super) fn is_parquet_name(path: &str) -> bool {
+pub(crate) fn is_parquet_name(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".parquet") || lower.ends_with(".geoparquet")
 }
@@ -3602,7 +3825,7 @@ fn add_source_with(
 
 /// [`add_source_with`], with the open source's features already read whole (`whole`, made ahead
 /// on the read thread, #2446) when it is loaded rather than kept in place.
-fn add_source_read(
+pub(crate) fn add_source_read(
     s: &mut Session,
     p: &Value,
     origin: Origin<'_>,
@@ -4368,8 +4591,7 @@ fn fallback(item: &rustgis_data::source::geodatabase::Item, table: &rustgis_data
 }
 
 /// The first few of `names`, and how many more there are.
-#[cfg(not(target_arch = "wasm32"))]
-fn first_names(names: &[String]) -> String {
+pub(crate) fn first_names(names: &[String]) -> String {
     const NAMED: usize = 5;
     let shown = names.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
     match names.len().saturating_sub(NAMED) {
@@ -5010,7 +5232,7 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
 pub(crate) fn settle_added(s: &mut Session, ids: &[u32]) {
     super::connections::clear_active();
     for notice in s.project.normalize_text() {
-        s.notify_text(notice, false);
+        s.say_read(notice);
     }
     super::connections::restore_active(s);
     s.wait_in_place_reads();
@@ -5341,22 +5563,35 @@ pub fn url_file_name(url: &str, bytes: &[u8]) -> Result<String, String> {
     }
 }
 
-/// An option Add Data From URL offers under Advanced for an address: a true or false parameter of
-/// `layer.addUrl`, with its checkbox's label and hint.
+/// An option Add Data From URL offers under Advanced for an address: a parameter of
+/// `layer.addUrl` and the value ticking it sends, with its checkbox's label and hint.
 pub struct UrlOption {
     pub key: &'static str,
+    pub value: Value,
     pub label: &'static str,
     pub help: &'static str,
 }
 
 /// The options `url` has. A new one is an entry here: the dialog draws what this lists.
 pub fn url_options(url: &str) -> Vec<UrlOption> {
+    let url = url.trim();
     let mut options = Vec::new();
-    if rustgis_data::ogc::pageable(url.trim()) {
+    if rustgis_data::ogc::pageable(url) {
         options.push(UrlOption {
             key: "allPages",
+            value: Value::Bool(true),
             label: "Read every page (up to the limit)",
             help: "A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.",
+        });
+    }
+    // A JPEG is read as a geotagged photo unless asked as a scan; other pictures without
+    // coordinates open as scans anyway. A dated address can't be opened as one.
+    if rustgis_data::photo::is_photo_name(&url_last_segment(url)) && !rustgis_data::time::is_template(url) {
+        options.push(UrlOption {
+            key: "as",
+            value: Value::from("scan"),
+            label: "Open as a scan (a picture with no coordinates)",
+            help: "A JPEG is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.",
         });
     }
     options
@@ -6057,11 +6292,18 @@ fn rows_settled(s: &Session, p: &Value, url: &str, seen: Option<[f64; 4]>, publi
     if !unread.is_empty() {
         return Err(format!("{url}: the rows of a box (\"bbox\" with \"bytes\") don't read {}: leave it out", unread.join(", ")));
     }
-    let side = |i: usize| p.get("bbox").and_then(|b| b.get(i)).and_then(Value::as_f64);
-    if side(0).zip(side(2)).is_some_and(|(west, east)| west > east) {
-        return Err("\"bbox\": a box across the antimeridian (west greater than east) isn't read from a GRIB record yet: give one box on each side of it".into());
-    }
-    let bbox = window_box(s, p, seen)?;
+    let bbox = match p.get("bbox").and_then(Value::as_array).map(|a| a.iter().map(Value::as_f64).collect::<Vec<_>>()).as_deref() {
+        // Across the antimeridian (west greater than east): rows hold every longitude, so the box
+        // is cut on each side of it and laid out as one (`grib::cut`).
+        Some(&[Some(w), Some(so), Some(e), Some(n)]) if w > e => {
+            // `[180, …, -180, …]` is no width at all.
+            if !in_degrees([w, so, e, n]) || e + 360.0 <= w {
+                return Err("bbox is [west, south, east, north] in degrees, or \"view\"".into());
+            }
+            [w, so, e, n]
+        }
+        _ => window_box(s, p, seen)?,
+    };
     let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(String::from);
     let public = public || cache::ceiling_for(url) == Reach::Public;
     let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
@@ -6070,15 +6312,19 @@ fn rows_settled(s: &Session, p: &Value, url: &str, seen: Option<[f64; 4]>, publi
 }
 
 /// Reads the rows of a box of a GRIB record ([`rows_settled`]): the record's first octets
-/// ([`grib::HEAD`]), then one range for the rows of the box, cut to its columns. A record that
-/// can't be read by rows ([`grib::Plan::Whole`]) is downloaded whole and cut to the same box, and a
-/// note says why. The layer keeps the box's cells as a GeoTIFF, as a window of a cloud-optimised
+/// ([`grib::HEAD`]), then the rest of its headers and its bitmap where they go on past those
+/// ([`grib::Plan::More`], at most [`grib::HEAD_READS`] reads in all), then one range for the rows
+/// of the box, cut to its columns. A record that can't be read by rows ([`grib::Plan::Whole`]) is
+/// downloaded whole (the octets the headers' reads don't hold) and cut to the same box, and a note
+/// says why. The layer keeps the box's cells as a GeoTIFF, as a window of a cloud-optimised
 /// one does. Each request waits at most [`cache::BLOCKING_TIMEOUT`]. `stop` (the app's Cancel, or
 /// its project closed) is looked at before each request; the app also stops a transfer under way
 /// at its next bytes (the request's `Still`). Needs no [`Session`].
 ///
 /// [`grib::HEAD`]: rustgis_data::raster::grib::HEAD
 /// [`grib::Plan::Whole`]: rustgis_data::raster::grib::Plan::Whole
+/// [`grib::Plan::More`]: rustgis_data::raster::grib::Plan::More
+/// [`grib::HEAD_READS`]: rustgis_data::raster::grib::HEAD_READS
 /// [`cache::BLOCKING_TIMEOUT`]: crate::render::rustgis_tiles::cache::BLOCKING_TIMEOUT
 #[cfg(not(target_arch = "wasm32"))]
 fn read_grib_rows_until(asked: &WindowAsked, rows: &RowsAsked, stop: &std::sync::atomic::AtomicBool) -> Result<CogWindow, String> {
@@ -6111,14 +6357,30 @@ fn read_grib_rows_until(asked: &WindowAsked, rows: &RowsAsked, stop: &std::sync:
     };
     let len = range.1 - range.0 + 1;
     let head_end = range.0 + len.min(grib::HEAD) - 1;
-    let head = fetch(range.0, head_end)?;
+    let mut head = fetch(range.0, head_end)?;
     check_range_answer(&ranged_address(url, (range.0, head_end)), &head).map_err(named)?;
     let file = url_file_name(&ranged_address(url, range), &head).map_err(named)?;
     let stem = Path::new(&file).file_stem().and_then(|n| n.to_str()).unwrap_or("raster");
     let octets = |n: u64| if n >= 1_000_000 { format!("{:.1} MB", n as f64 / 1e6) } else { format!("{} kB", n.div_ceil(1000)) };
     let data = |e: rustgis_data::DataError| named(e.to_string());
-    let (r, note) = match grib::plan(&head, len, bbox).map_err(data)? {
-        grib::Plan::Rows(rows) => {
+    // Headers longer than the first read, or a bitmap: read on where the section lengths say,
+    // each read appended, at most `HEAD_READS` in all.
+    let mut reads = 1;
+    let plan = loop {
+        match grib::plan(&head, len, bbox).map_err(data)? {
+            grib::Plan::More(n) if reads < grib::HEAD_READS => {
+                let more = fetch(range.0 + head.len() as u64, range.0 + n - 1)?;
+                head.try_reserve_exact(more.len()).map_err(|_| named("the record's headers are more than memory allows".into()))?;
+                head.extend_from_slice(&more);
+                reads += 1;
+            }
+            grib::Plan::More(_) => break Err(format!("headers in more than {} reads can't be read row by row", grib::HEAD_READS)),
+            grib::Plan::Whole(why) => break Err(why),
+            grib::Plan::Rows(rows) => break Ok(rows),
+        }
+    };
+    let (r, note) = match plan {
+        Ok(rows) => {
             // A record no longer than its first read is all here already.
             let here = usize::try_from(rows.run.0).ok().zip(usize::try_from(rows.run.1).ok()).and_then(|(a, b)| head.get(a..=b));
             let (run, read) = match here {
@@ -6132,8 +6394,14 @@ fn read_grib_rows_until(asked: &WindowAsked, rows: &RowsAsked, stop: &std::sync:
             let r = rows.read(&run, stem).map_err(data)?;
             (r, format!("read {} of {} rows ({} of {})", rows.rows.0, rows.rows.1, octets(read as u64), octets(len)))
         }
-        grib::Plan::Whole(why) => {
-            let whole = if head.len() as u64 == len { head } else { fetch(range.0, range.1)? };
+        Err(why) => {
+            // The octets not read yet, after those the headers' reads hold: never read twice.
+            if (head.len() as u64) < len {
+                let rest = fetch(range.0 + head.len() as u64, range.1)?;
+                head.try_reserve_exact(rest.len()).map_err(|_| named("the record is more than memory allows".into()))?;
+                head.extend_from_slice(&rest);
+            }
+            let whole = head;
             let r = grib::read_bytes(&whole, stem).and_then(|r| grib::cut(r, bbox)).map_err(data)?;
             (r, format!("{why}: the whole record was downloaded ({}) and cut to the box", octets(len)))
         }
@@ -7466,8 +7734,14 @@ fn window_box(s: &Session, p: &Value, seen: Option<[f64; 4]>) -> Result<[f64; 4]
         }
         _ => return Err(NEED.into()),
     };
+    if w < e && in_degrees([w, so, e, n]) { Ok([w, so, e, n]) } else { Err(NEED.into()) }
+}
+
+/// Whether a box's longitudes are within ±180° and its latitudes within ±90°, south below north.
+#[cfg(not(target_arch = "wasm32"))]
+fn in_degrees([w, so, e, n]: [f64; 4]) -> bool {
     let (lon, lat) = (|x: f64| (-180.0..=180.0).contains(&x), |y: f64| (-90.0..=90.0).contains(&y));
-    if w < e && so < n && lon(w) && lon(e) && lat(so) && lat(n) { Ok([w, so, e, n]) } else { Err(NEED.into()) }
+    so < n && lon(w) && lon(e) && lat(so) && lat(n)
 }
 
 /// A window's box as `layer.addUrl` settles it from `p`'s `"bbox"` (the view, or a box in degrees),
@@ -8572,6 +8846,9 @@ fn move_to_index(m: &mut rustgis_map::Map, id: u32, t: usize) -> Result<(), Stri
     Ok(())
 }
 
+/// `layer.symbology`. It runs on the UI thread: it reads the features already in memory once (the
+/// classes' values, or a graduated field's) and replaces the renderer, with no file read or
+/// download, so it has no background path yet (#1562). That one pass grows with the layer.
 fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let kind = ps(p, "type").unwrap_or("single").to_ascii_lowercase();
@@ -8601,6 +8878,13 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         None => ClassMethod::default(),
     };
     let classes = f(p, "classes").map(|c| c.clamp(1.0, 12.0) as usize).unwrap_or(5);
+    // The sizes and the values they stand for, which only Proportional Symbols read.
+    let sizes = ProportionalSizes::read(p)?;
+    // Said once the symbology is applied.
+    let unread: Vec<&str> = SIZE_KEYS
+        .into_iter()
+        .filter(|k| !matches!(kind.as_str(), "proportional" | "proportionalsymbols") && p.get(*k).is_some_and(|v| !v.is_null()))
+        .collect();
     let l = s.map().layer(id).ok_or("no such layer")?;
     let g = l.geometry_type();
     // A new symbology after No Fill draws fills again (#1301).
@@ -8661,13 +8945,18 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     if expression.is_some() && !matches!(kind.as_str(), "unique" | "uniquevalues") {
         return Err("only Unique Values class by an expression".into());
     }
-    // Applied again by the layer's own expression, as many classes as it has (an imported rule
-    // style's may pass the first MAX_UNIQUE values).
-    let mut keep = rustgis_map::symbology::MAX_UNIQUE;
+    let max_classes = max_classes(p)?;
+    if max_classes.is_some() && !matches!(kind.as_str(), "unique" | "uniquevalues") {
+        return Err("maxClasses goes with Unique Values (type unique)".into());
+    }
+    // As many classes as asked, else the first MAX_UNIQUE values; applied again by the layer's own
+    // expression, as many classes as it has (an imported rule style's, or those maxClasses
+    // asked for, may pass the first MAX_UNIQUE values), up to the most a command asks for.
+    let mut keep = max_classes.unwrap_or(rustgis_map::symbology::MAX_UNIQUE);
     let expression = match (p.get("expression"), p.get("field")) {
         (None, None) => {
-            if let Renderer::Unique { classes, expression: Some(_), .. } = &l.renderer {
-                keep = keep.max(classes.len()).min(rustgis_map::symbology::MAX_EXPRESSION_CLASSES);
+            if let (Renderer::Unique { classes, expression: Some(_), .. }, None) = (&l.renderer, max_classes) {
+                keep = keep.max(classes.len()).min(rustgis_map::symbology::MAX_UNIQUE_CLASSES);
             }
             l.renderer.expression().map(str::to_string)
         }
@@ -8695,7 +8984,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                     r
                 }
                 None => {
-                    let (r, n) = Renderer::unique_counted(&l.dataset, &rows()?, &field(false)?, ramp.unwrap_or(Ramp::Harbour), base)?;
+                    let (r, n) = Renderer::unique_up_to(&l.dataset, &rows()?, &field(false)?, ramp.unwrap_or(Ramp::Harbour), base, keep)?;
                     rest = n;
                     r
                 }
@@ -8769,8 +9058,27 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
             if g != GeometryType::Point {
                 return Err("Proportional Symbols needs a point layer".into());
             }
-            from_view = Some("the symbol sizes are scaled to their values");
-            Renderer::proportional(&l.dataset, &rows()?, &field(true)?, base)?
+            let (field, rows) = (field(true)?, rows()?);
+            // Applied again on the same field, the values and marker sizes stay as they were set,
+            // as Manual classes keep their bounds (#3387).
+            let kept = match &l.renderer {
+                Renderer::Proportional { field: was, min, max, min_size, max_size, .. }
+                    if l.dataset.field_index(was).is_some() && l.dataset.field_index(was) == l.dataset.field_index(&field) =>
+                {
+                    Some((*min, *max, *min_size, *max_size))
+                }
+                _ => None,
+            };
+            // With both values known, the rows needn't hold one: those of a layer read in place may not.
+            let mut r = match (sizes.min.or(kept.map(|k| k.0)), sizes.max.or(kept.map(|k| k.1))) {
+                (Some(lo), Some(hi)) => Renderer::proportional_over(&l.dataset, &field, base, (lo, hi))?,
+                _ => {
+                    from_view = Some("the symbol sizes are scaled to their values");
+                    Renderer::proportional(&l.dataset, &rows, &field, base)?
+                }
+            };
+            set_proportional(&mut r, &sizes, kept.map(|k| (k.2, k.3)))?;
+            r
         }
         other => return Err(format!("unknown symbology '{other}'")),
     };
@@ -8810,11 +9118,19 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         take_no_fill(l);
     })?;
     notify_dropped(s, dropped);
+    if !unread.is_empty() {
+        s.warn(format!(
+            "layer.symbology ignores {}: they set Proportional Symbols' sizes (layer.sizeBy sizes other symbologies' markers)",
+            rustgis_analysis::quoted_keys(unread)
+        ));
+    }
     if rest.features > 0 {
         let rest = rest.features;
+        let most = rustgis_map::symbology::MAX_UNIQUE_CLASSES;
+        let more = if keep < most { format!("; maxClasses up to {most} keeps more") } else { String::new() };
         s.notify(
             format!(
-                "{name}: {rest} features whose value is past the first {keep} values {values} ({order}) are drawn as <all other values>"
+                "{name}: {rest} features whose value is past the first {keep} values {values} ({order}) are drawn as <all other values>{more}"
             ),
             false,
         );
@@ -8837,6 +9153,21 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         );
     }
     Ok(out)
+}
+
+/// `layer.symbology`'s `maxClasses`: how many values Unique Values keep as classes, or `None`
+/// when it isn't given (or is null). A whole number as the other whole-number parameters read
+/// one ([`uint`]: `128`, `128.0` or `"128"`).
+fn max_classes(p: &Value) -> Result<Option<usize>, String> {
+    let most = rustgis_map::symbology::MAX_UNIQUE_CLASSES;
+    match p.get("maxClasses") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => uint(p, "maxClasses")
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=most).contains(n))
+            .map(Some)
+            .ok_or_else(|| format!("maxClasses is a whole number from 1 to {most}")),
+    }
 }
 
 /// A Unique Values class's key, as a command's parameter names it.
@@ -9127,6 +9458,30 @@ pub(crate) fn external_dataset_selector(command: &str) -> bool {
 mod tests {
     use crate::Session;
     use serde_json::json;
+
+    /// A style beside a file reads more than the file's own files (the style and the pictures it
+    /// names), and one may be written after the add is approved, so Add Data lists its files only
+    /// with the style turned off, whether or not a style is there.
+    #[test]
+    fn a_style_beside_a_file_leaves_add_datas_files_unlisted() {
+        use crate::cmd::InputSource;
+        let dir = std::env::temp_dir().join(format!("rustgis-style-beside-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sites.geojson");
+        std::fs::write(&file, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let s = Session::new(crate::Project::default());
+        let path = file.display().to_string();
+        let places = |p: serde_json::Value| super::add_data_inputs(&s.input_context(), &p).unwrap().file_places;
+        // No style yet: still unlisted, as one may be written before the read.
+        assert_eq!(places(json!({"path": path})), None);
+        std::fs::write(dir.join("sites.qml"), "<qgis/>").unwrap();
+        assert_eq!(places(json!({"path": path})), None);
+        assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
+        std::fs::remove_file(dir.join("sites.qml")).unwrap();
+        assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A GDAL conversion's parts say their Z or M values once for each kind: a part alone in a
     /// fresh conversion's words, several counted together; parts without any say nothing.
