@@ -426,8 +426,8 @@ pub(super) fn scale_bar_item(
     // Its division values: QGIS's fixed (`segmentSizeMode` 0, its default) kept as the bar's
     // division length (#3741), in its units, or in metres where RustGIS chooses the units; one
     // fitted between its bar's least and most widths (1), in units RustGIS can't measure in metres
-    // (degrees, map units) or out of the lengths a bar takes: RustGIS picks its own to fill the
-    // bar's box, said.
+    // (degrees, map units, inches and others it doesn't convert) or out of the lengths a bar
+    // takes: RustGIS picks its own to fill the bar's box, said.
     let division_value = fixed_division(item, units, &unit_type);
     counts.bar_values += usize::from(division_value.is_none());
     // Its labels over the middle of their division (1), its bar in the middle or right of its box,

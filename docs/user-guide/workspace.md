@@ -455,7 +455,8 @@ size and unit label, each change noted; its fixed division length kept in a leng
 reads (in metres where RustGIS chooses the units), and other division values (a bar QGIS fits to
 its width, one in degrees, map units, inches or another unit RustGIS doesn't convert, or a length
 missing, zero or out of range) chosen anew to fit its box, noted; a numeric scale bar as a text
-printing `{scale}`, the scale of the layout's first map (noted when it follows another); a north arrow (QGIS's is a picture) as RustGIS's arrow, noted; an overview as an
+printing `{scale}`, the scale of the layout's first map (noted when it follows another); a north
+arrow (QGIS's is a picture) as RustGIS's arrow, noted; an overview as an
 extent indicator in its outline's colour, its fill noted. A legend lists the project's layers with
 every class, or, filtered by its map, what the map draws, or its own list of layers in its order
 (the project's others left out) under its own names for them; it takes its rows' text size and
