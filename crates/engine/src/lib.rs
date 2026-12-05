@@ -2824,7 +2824,13 @@ impl Session {
                 let stays: std::collections::HashSet<_> = kept.iter().flat_map(|n| n.reliefs.iter().copied()).collect();
                 let withdrawn = gone.iter().flat_map(|n| n.reliefs.iter().copied());
                 let unsaid = landing.into_iter().flatten().filter(|e| !said_now.contains(e));
-                self.reliefs_landing.extend(withdrawn.chain(unsaid).filter(|e| !stays.contains(e)));
+                let back: Vec<_> = withdrawn.chain(unsaid).filter(|e| !stays.contains(e)).collect();
+                // Waiting again, they aren't said for the enclosing command either: its rollback
+                // gives them back too if it lets them go unsaid.
+                for e in &back {
+                    self.reliefs_said_now.remove(e);
+                }
+                self.reliefs_landing.extend(back);
                 self.notices.extend(kept);
                 let mut recorded_failure = false;
                 for record in failed_history.into_iter().skip(history_from).filter(|record| {

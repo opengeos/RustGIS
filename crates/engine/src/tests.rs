@@ -9662,6 +9662,27 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
     let after = said(&mut t);
     assert_eq!(after, landed[1..], "the relief removed and given back says its values as it lands");
     assert_eq!([during, after].concat(), landed, "each said once");
+
+    // A command whose inner command says the reliefs as they land and fails (they wait again), then
+    // removes one, looks again (its entry let go unsaid) and fails: the relief comes back, still
+    // waiting, and is said at the next look.
+    let mut t = open(&downloaded);
+    said(&mut t);
+    let outer = t.guarded("Outer", true, |s| {
+        let inner = s.guarded("Inner", true, |s| {
+            land(s);
+            Err("inner".into())
+        });
+        assert!(inner.is_err());
+        s.map_mut().layers.retain(|l| l.name != "odd");
+        land(s);
+        Err("outer".into())
+    });
+    assert!(outer.is_err());
+    assert!(t.map().layers.iter().any(|l| l.name == "odd"), "the removed relief is back");
+    said(&mut t);
+    land(&mut t);
+    assert_eq!(said(&mut t), landed, "both said at the next look, once");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

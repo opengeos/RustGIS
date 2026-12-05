@@ -1579,7 +1579,8 @@ fn outside_land_elevations(stats: &raster::BandStats) -> Option<NoticeText> {
 /// The values outside a land elevation a layer's Shaded Relief is drawn from (see
 /// [`outside_land_elevations`]), from its band's statistics, read with its pixels (no pass over the
 /// cells): none when it isn't drawn as a Shaded Relief, its pixels aren't held, or they all lie
-/// within.
+/// within. For a relief read in place they are its overview's unless the file stores its own, as
+/// `raster.symbology` reads them, so a lone cell of such a value may not show (the guide says so).
 fn relief_outside_land(l: &rustgis_map::Layer) -> Option<NoticeText> {
     let rl = l.raster.as_ref()?;
     let RasterRenderer::ShadedRelief { band, .. } = rl.style.renderer else { return None };
@@ -1804,29 +1805,32 @@ pub(crate) fn say_landed_reliefs(s: &mut Session) {
     if s.reliefs_landing.is_empty() {
         return;
     }
+    let mut pending = std::mem::take(&mut s.reliefs_landing);
     let (mut still, mut holes, mut odd) = (std::collections::HashSet::new(), Vec::new(), Vec::new());
     // The reliefs each notice says, given back if a command withdraws it (`Notice::reliefs`).
     let (mut holed, mut odd_ones) = (Vec::new(), Vec::new());
-    for (instance, id) in std::mem::take(&mut s.reliefs_landing) {
-        let Some(map) = s.project.maps.iter().find(|m| m.instance_id() == instance) else {
-            still.insert((instance, id));
-            continue;
-        };
-        let Some(l) = map.layers.iter().find(|l| l.id == id) else { continue };
-        if l.raster.as_ref().is_some_and(|rl| rl.is_reading()) {
-            still.insert((instance, id));
-            continue;
-        }
-        let n = texture_holes(l);
-        if n > 0 {
-            holes.push((l.name.clone(), n));
-            holed.push((instance, id));
-        }
-        if let Some(values) = relief_outside_land(l) {
-            odd.push((l.name.clone(), values));
-            odd_ones.push((instance, id));
+    // In the project's order, maps then layers top first, as they are said on opening.
+    for map in &s.project.maps {
+        let instance = map.instance_id();
+        for l in map.layers.iter().filter(|l| pending.remove(&(instance, l.id))) {
+            let id = l.id;
+            if l.raster.as_ref().is_some_and(|rl| rl.is_reading()) {
+                still.insert((instance, id));
+                continue;
+            }
+            let n = texture_holes(l);
+            if n > 0 {
+                holes.push((l.name.clone(), n));
+                holed.push((instance, id));
+            }
+            if let Some(values) = relief_outside_land(l) {
+                odd.push((l.name.clone(), values));
+                odd_ones.push((instance, id));
+            }
         }
     }
+    // Left: a layer gone from a map that is there, let go; a map not in the project, kept.
+    still.extend(pending.into_iter().filter(|(instance, _)| !s.project.maps.iter().any(|m| m.instance_id() == *instance)));
     s.reliefs_landing = still;
     if let Some(text) = holes_notice(&holes) {
         s.notify_landed(text, holed);
