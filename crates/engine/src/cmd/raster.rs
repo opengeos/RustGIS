@@ -1519,6 +1519,13 @@ fn holes_said_of_many(holes: &[(String, usize)]) -> crate::notice_text::NoticeTe
 /// The cells with no value a layer's Shaded Relief texture takes as level ground, from its band's
 /// statistics (`BandStats::no_value`, no pass over the cells): none when it has no texture, its
 /// pixels aren't held, it is read in place, or its band has no values (its texture isn't drawn).
+/// Whether a layer's Shaded Relief has a texture and its pixels are still being read whole (a
+/// download, not a read in place), so its holes can't be counted yet.
+fn texture_landing(l: &rustgis_map::Layer) -> bool {
+    let Some(rl) = l.raster.as_ref().filter(|rl| !rl.reads_in_place() && rl.is_reading()) else { return false };
+    matches!(rl.style.renderer, RasterRenderer::ShadedRelief { texture, .. } if texture > 0.0)
+}
+
 fn texture_holes(l: &rustgis_map::Layer) -> usize {
     let Some(rl) = l.raster.as_ref().filter(|rl| !rl.reads_in_place()) else { return 0 };
     let RasterRenderer::ShadedRelief { band, texture, .. } = rl.style.renderer else { return 0 };
@@ -1604,11 +1611,13 @@ fn relief_aerial(v: Option<f64>) -> Result<f64, String> {
 /// imported, layer files are added and an offline area's map opens. On those routes it also says
 /// the holes of the textures the layers arrive with (see [`texture_holes`]), in one notice naming
 /// the layers (the first few, with their counts) and how many, as `raster.symbology` says them when
-/// a texture is turned on.
+/// a texture is turned on; a texture whose pixels are still being downloaded is recorded, and its
+/// holes said as they land ([`say_landed_texture_holes`]).
 pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: impl Fn(&rustgis_map::Layer) -> bool) {
-    let (mut generalized, mut textured, mut holes) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut generalized, mut textured, mut holes, mut landing) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for m in s.project.maps.get_mut(range).unwrap_or_default() {
         let map = m.name.clone();
+        let instance = m.instance_id();
         for l in m.layers.iter_mut().filter(|l| which(l)) {
             let name = l.name.clone();
             if let Some(RasterRenderer::ShadedRelief { generalize, texture, .. }) = l.raster.as_mut().map(|r| &mut r.style.renderer) {
@@ -1626,6 +1635,8 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
             let n = texture_holes(l);
             if n > 0 {
                 holes.push((name.clone(), n));
+            } else if texture_landing(l) {
+                landing.push((instance, l.id));
             }
         }
     }
@@ -1646,11 +1657,43 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
         "its Shaded Relief's texture was outside 0 to 1, so it is set to the nearest it can be",
         "Shaded Reliefs had a texture outside 0 to 1, so each is set to the nearest it can be",
     );
-    // One notice for them all: how many, and the first few layers with their counts.
-    match holes.as_slice() {
+    s.textures_landing.extend(landing);
+    say_holes(s, &holes);
+}
+
+/// Says the holes of the textures recorded in `Session::textures_landing` whose pixels have
+/// landed since, as [`say_relief_out_of_range`] says them as they open: in one notice, from their
+/// band's statistics (read with the pixels, no pass over the cells). A layer still being read
+/// stays recorded; one removed, or whose read failed, is let go. Looked at as reads land
+/// (`Session::notice_landed_rasters`).
+pub(crate) fn say_landed_texture_holes(s: &mut Session) {
+    if s.textures_landing.is_empty() {
+        return;
+    }
+    let (mut still, mut holes) = (std::collections::HashSet::new(), Vec::new());
+    for (instance, id) in std::mem::take(&mut s.textures_landing) {
+        let layer = s.project.maps.iter().filter(|m| m.instance_id() == instance).find_map(|m| m.layers.iter().find(|l| l.id == id));
+        let Some(l) = layer else { continue };
+        if l.raster.as_ref().is_some_and(|rl| rl.is_reading()) {
+            still.insert((instance, id));
+            continue;
+        }
+        let n = texture_holes(l);
+        if n > 0 {
+            holes.push((l.name.clone(), n));
+        }
+    }
+    s.textures_landing = still;
+    say_holes(s, &holes);
+}
+
+/// One notice for the holes of the textures in `holes` (each layer's name and count): one layer's
+/// in its own words, several layers' with how many and the first few with their counts.
+fn say_holes(s: &mut Session, holes: &[(String, usize)]) {
+    match holes {
         [] => {}
         [(layer, n)] => s.notify(holes_said(layer, *n), false),
-        _ => s.notify_text(holes_said_of_many(&holes), false),
+        _ => s.notify_text(holes_said_of_many(holes), false),
     }
 }
 

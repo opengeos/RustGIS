@@ -8885,6 +8885,90 @@ fn a_project_opened_with_a_texture_says_its_holes() {
     assert!(reopened(&[&[]]).is_empty(), "no holes, nothing said");
 }
 
+/// A project whose textured model is downloaded whole after it opens (an S3 or login-wrapped
+/// address, not read in place) says its holes when the pixels land, once, in one notice; a layer
+/// read as the project opens is said then and not again; a layer removed, or a project replaced,
+/// before its pixels land says nothing.
+#[test]
+fn a_texture_downloaded_after_the_project_opens_says_its_holes_when_it_lands() {
+    if isolate_process_test("tests::a_texture_downloaded_after_the_project_opens_says_its_holes_when_it_lands") {
+        return;
+    }
+    use base64::Engine;
+    use rustgis_data::source::remote;
+    let bytes = |holes: &[usize]| base64::engine::general_purpose::STANDARD.decode(dem_tiff_b64(holes)).unwrap();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-landed-holes-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("dem.tif"), bytes(&[3, 4, 17])).unwrap();
+    std::fs::write(dir.join("dem2.tif"), bytes(&[0, 1, 2, 3, 4])).unwrap();
+    let mut s = Session::new(Project::default());
+    // Session construction installs the native fetcher; replace it only after that setup.
+    let served = bytes(&[0, 1, 2, 3, 4]);
+    remote::set_fetcher(move |url, want, done| {
+        if url.ends_with("holes-bucket/dem2.tif") && matches!(want, remote::Want::Whole) {
+            done(Ok(served.clone()));
+        } else {
+            done(Err(remote::Failed::Other("not served here".into())));
+        }
+    });
+    for name in ["dem.tif", "dem2.tif"] {
+        s.run("layer.addData", &json!({"path": dir.join(name).display().to_string()})).unwrap();
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "texture": 0.6})).unwrap();
+    }
+    let local = dir.join("local.rgis");
+    s.run("project.saveAs", &json!({"path": local.display().to_string()})).unwrap();
+    let mut project: Value = serde_json::from_str(&std::fs::read_to_string(&local).unwrap()).unwrap();
+    let layers = project["maps"][0]["layers"].as_array_mut().unwrap();
+    let remote_layer = layers.iter_mut().find(|l| l["name"] == "dem2").unwrap();
+    remote_layer["raster"]["path"] = json!("s3://holes-bucket/dem2.tif");
+    let downloaded = dir.join("downloaded.rgis");
+    std::fs::write(&downloaded, project.to_string()).unwrap();
+    let holes = |s: &mut Session| {
+        let said = s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("with no value")).collect::<Vec<_>>();
+        s.notices.clear();
+        said
+    };
+    let land = |s: &mut Session| {
+        s.map_mut().sync_sources(&rustgis_geom::Extent::new(-180.0, -90.0, 180.0, 90.0), 1000.0, true);
+        s.notice_landed_rasters();
+    };
+    let said_of = |layer: &str, n: usize| {
+        format!(
+            "'{layer}' has {n} cell(s) with no value: its texture takes them at the model's mean height, as level ground, so the texture beside them is of that ground, and they get none"
+        )
+    };
+    let open = |path: &std::path::Path| {
+        let mut t = Session::new(Project::default());
+        t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+        t
+    };
+
+    let mut t = open(&downloaded);
+    assert_eq!(holes(&mut t), [said_of("dem", 3)], "the layer read as it opens, said then");
+    land(&mut t);
+    let landed = t.map().layers.iter().find(|l| l.name == "dem2").and_then(|l| l.raster.as_ref()).is_some_and(|r| r.data.is_some());
+    assert!(landed, "the download landed");
+    assert_eq!(holes(&mut t), [said_of("dem2", 5)], "the downloaded layer, said as it lands");
+    land(&mut t);
+    assert!(holes(&mut t).is_empty(), "said once");
+
+    let mut t = open(&downloaded);
+    holes(&mut t);
+    let id = t.map().layers.iter().find(|l| l.name == "dem2").map(|l| l.id).unwrap();
+    t.run("layer.remove", &json!({"layer": id})).unwrap();
+    land(&mut t);
+    assert!(holes(&mut t).is_empty(), "a layer removed before it lands says nothing");
+
+    let mut t = open(&downloaded);
+    holes(&mut t);
+    t.run("project.open", &json!({"path": local.display().to_string()})).unwrap();
+    assert_eq!(holes(&mut t).len(), 1, "the project replacing it says its own layers' holes as it opens");
+    land(&mut t);
+    assert!(holes(&mut t).is_empty(), "a project replaced before its layer lands says nothing of it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A texture outside 0 to 1 in a project file (written by hand) is set to the nearest the command
 /// takes and said, naming the layer and its map; one within needs nothing said.
 #[test]
