@@ -606,13 +606,12 @@ impl Layout {
                 ..*e
             };
             // A text keeps its turn in its kind, and a map frame and a line don't turn.
-            e.rotation = match e.kind {
-                ElementKind::Text { .. } | ElementKind::MapFrame { .. } | ElementKind::Line { .. } => {
-                    // Counted by `turns_dropped` and said as a loss: not an adjusted element too.
-                    turns_dropped += usize::from(std::mem::take(&mut before.rotation) != 0.0);
-                    0.0
-                }
-                _ => rotation(e.rotation),
+            e.rotation = if matches!(e.kind, ElementKind::Text { .. }) || !e.kind.takes_rotation() {
+                // Counted by `turns_dropped` and said as a loss: not an adjusted element too.
+                turns_dropped += usize::from(std::mem::take(&mut before.rotation) != 0.0);
+                0.0
+            } else {
+                rotation(e.rotation)
             };
             // A bearing past half a turn names the same direction once normalized, and a pitch
             // too small to tilt is drawn flat: neither is a change.

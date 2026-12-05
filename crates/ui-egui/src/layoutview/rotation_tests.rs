@@ -31,11 +31,11 @@ fn pane(params: Value, after: Value) -> (Harness, usize, u32) {
         p["element"] = json!(id);
         app.run("layout.update", p).unwrap();
     }
-    (open(app, li, id), li, id)
+    (open(app, id), li, id)
 }
 
-/// The Format pane of element `id` of layout `li`, selected.
-fn open(mut app: RustGisApp, li: usize, id: u32) -> Harness {
+/// The Format pane of element `id` of the layout on screen, selected.
+fn open(mut app: RustGisApp, id: u32) -> Harness {
     app.layout.selected = Some(id);
     let mut fonts = false;
     let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 2400.0)).build_ui_state(
@@ -45,9 +45,9 @@ fn open(mut app: RustGisApp, li: usize, id: u32) -> Harness {
                 fonts = true;
                 return;
             }
-            let layout = app.session.project.layouts[li].clone();
-            let locked = layout.element(id).unwrap().locked;
-            egui::ScrollArea::vertical().show(ui, |ui| ui.add_enabled_ui(!locked, |ui| super::format::properties(app, ui, &layout, li)));
+            super::follow_project(app);
+            let t = crate::theme::Tokens::get(ui.ctx());
+            egui::ScrollArea::vertical().show(ui, |ui| super::format::format(app, ui, &t));
         },
         app,
     );
@@ -111,9 +111,38 @@ fn a_profile_has_a_rotation_field() {
     let at = (e.x, e.y, e.w, e.h);
     let profile = Profile::new(frame, "A".into(), "DEM".into(), ProfileSide::Bottom);
     let id = l.add("Profile", profile.rect(at), ElementKind::Profile(profile));
-    let mut h = open(app, li, id);
+    let mut h = open(app, id);
+    let undo = h.state().session.undo_depth();
     set(&mut h, 30.0);
     assert_eq!(turn(&h, li, id), 30.0);
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(turn(&h, li, id), 0.0, "undone");
+}
+
+#[test]
+fn dragging_the_field_is_one_step_for_that_element_only() {
+    let (mut h, li, id) = pane(json!({"kind": "legend"}), Value::Null);
+    let others = |h: &Harness| {
+        h.state().session.project.layouts[li].elements.iter().filter(|e| e.id != id).map(|e| e.rotation()).collect::<Vec<_>>()
+    };
+    let (before, undo) = (others(&h), h.state().session.undo_depth());
+    let from = h.get_by_role_and_label(Role::SpinButton, "Rotation").rect().center();
+    let press =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.event(egui::Event::PointerMoved(from));
+    h.event(press(from, true));
+    h.run_steps(2);
+    for step in 1..=5 {
+        h.event(egui::Event::PointerMoved(from + vec2(8.0 * step as f32, 0.0)));
+        h.run_steps(2);
+    }
+    assert_eq!(h.state().session.undo_depth(), undo, "nothing sent while it is held");
+    h.event(press(from + vec2(40.0, 0.0), false));
+    h.run_steps(3);
+    assert!(turn(&h, li, id) > 0.0, "{}", turn(&h, li, id));
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
+    assert_eq!(others(&h), before);
 }
 
 #[test]
