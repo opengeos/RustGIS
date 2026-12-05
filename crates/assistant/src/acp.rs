@@ -442,9 +442,9 @@ impl Session {
                 let update = msg.pointer("/params/update").unwrap_or(&Value::Null);
                 if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
                     if self.session_id.as_deref().is_some_and(|sid| msg.pointer("/params/sessionId").and_then(Value::as_str) == Some(sid)) {
-                        let models = Models::parse(update);
-                        if models.is_some() || self.models.as_ref().is_some_and(|models| models.config_id.is_some()) {
-                            self.models = models;
+                        // An update RustGIS can't read keeps the known list, as a reply does.
+                        if let Some(models) = Models::parse(update) {
+                            self.models = Some(models);
                         }
                     }
                 } else {
@@ -1128,6 +1128,15 @@ mod mode_tests {
         assert!(s.line(r#"{"id":5,"result":{}}"#).1.is_empty());
         let models = s.models().unwrap();
         assert_eq!((models.current.as_str(), models.choices.len()), ("b", 2));
+
+        // An update without a usable model option keeps the list too.
+        s.line(
+            &json!({"method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"config_option_update","configOptions":[]
+            }}})
+            .to_string(),
+        );
+        assert_eq!(s.models().unwrap().current, "b");
 
         // A change that is never answered keeps the confirmed model and the menu.
         s.set_model("a").unwrap();
