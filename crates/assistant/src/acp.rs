@@ -453,7 +453,11 @@ impl Session {
                         });
                         match Models::parse(update) {
                             Some(models) => self.models = Some(models),
-                            None if removed => self.models = None,
+                            None if removed => {
+                                // A change to an option that no longer exists can't be confirmed.
+                                self.models = None;
+                                self.asked_model = None;
+                            }
                             None => {}
                         }
                     }
@@ -1161,9 +1165,12 @@ mod mode_tests {
         s.line(&update(json!([{"type":"select","id":"agent-model","currentValue":"a","options":[]}])));
         assert_eq!(s.models().unwrap().current, "a");
 
-        // A snapshot without a model option means the agent no longer offers one.
+        // A snapshot without a model option means the agent no longer offers one, and a change
+        // still waiting for its reply ends with it.
+        s.set_model("b").unwrap();
         s.line(&update(json!([])));
         assert!(s.models().is_none());
+        assert!(!s.changing_model());
     }
 
     #[test]
