@@ -2,7 +2,7 @@
 //! and a window inside it where it can't (the browser), with the script's lines numbered.
 
 use egui::text_edit::TextEditOutput;
-use egui::{Ui, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId};
+use egui::{Ui, ViewportBuilder, ViewportCommand, ViewportId};
 use serde_json::Value;
 
 use crate::theme::Tokens;
@@ -79,21 +79,15 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
     let waits = crate::chrome::behind_a_dialog(app, ctx);
     let forward = app.workflow.script_window.forward || app.workflow.script_focus_requested;
     // As large as the editor likes, within an app window that holds it (the browser's).
-    let room = ctx.content_rect().size() - egui::vec2(48.0, 96.0);
-    let builder = ViewportBuilder::default()
-        .with_title(tl!("Script"))
-        .with_inner_size(egui::vec2(760.0, 680.0).min(room))
-        .with_min_inner_size([360.0, 320.0]);
-    ctx.show_viewport_immediate(viewport(), builder, |ui, class| {
+    let screen = ctx.content_rect();
+    let size = egui::vec2(760.0, 680.0).min(screen.size() - egui::vec2(48.0, 96.0));
+    if ctx.embed_viewports() {
+        inside_the_app(app, ctx, size, forward);
+        return;
+    }
+    let builder = ViewportBuilder::default().with_title(tl!("Script")).with_inner_size(size).with_min_inner_size([360.0, 320.0]);
+    ctx.show_viewport_immediate(viewport(), builder, |ui, _| {
         let t = Tokens::get(ui.ctx());
-        if class == ViewportClass::EmbeddedWindow {
-            // Inside the app: its keys, dialogs and menus are the app's own.
-            if forward {
-                ui.ctx().move_to_top(ui.layer_id());
-            }
-            crate::analysispane::script_editor(app, ui, &t);
-            return;
-        }
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) {
             app.workflow.script_window.asked = Some(false);
@@ -120,6 +114,30 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
     });
+}
+
+/// The window where the app can't open one of the system's (the browser): its keys, dialogs and
+/// menus are the app's own. Drawn here rather than by egui's stand-in for a viewport, which
+/// opens in the top corner and can't be closed.
+fn inside_the_app(app: &mut RustGisApp, ctx: &egui::Context, size: egui::Vec2, forward: bool) {
+    let mut open = true;
+    let shown = egui::Window::new(tl!("Script"))
+        .id(egui::Id::unique("script_window"))
+        .open(&mut open)
+        .collapsible(false)
+        .default_pos(ctx.content_rect().center() - size / 2.0)
+        .default_size(size)
+        .min_size([360.0, 320.0])
+        .show(ctx, |ui| {
+            let t = Tokens::get(ui.ctx());
+            crate::analysispane::script_editor(app, ui, &t);
+        });
+    if let Some(shown) = shown.filter(|_| forward) {
+        ctx.move_to_top(shown.response.layer_id);
+    }
+    if !open {
+        app.workflow.script_window.asked = Some(false);
+    }
 }
 
 /// What the main window shows to be answered or used: it comes forward when this changes.

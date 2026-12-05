@@ -277,6 +277,11 @@ fn inside_the_app_the_window_fits_a_small_screen() {
         assert!(screen.contains_rect(rect), "{label}: {rect:?}");
     }
     assert!(!owns_details(h.state(), &h.ctx));
+    // Its close button attaches, as closing the system window does.
+    h.get_by_label("Close window").click();
+    steps(&mut h);
+    assert!(!h.state().workflow.script_window.out);
+    assert_eq!(h.state().ui.right, Some(RightPane::Script));
 }
 
 #[test]
