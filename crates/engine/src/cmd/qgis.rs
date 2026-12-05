@@ -1330,7 +1330,7 @@ fn add_layouts(
     let map = s.map().name.clone();
     let (mut unplaced, mut over, mut too_many, mut unread, mut past_failed) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut repairs = rustgis_map::layout::LayoutRepairs::default();
-    let (mut scaled, mut cut_names) = (0usize, 0usize);
+    let (mut scaled, mut cut_names, mut past_box) = (0usize, 0usize, 0usize);
     let mut tables = Tables::default();
     let mut series = Series::default();
     // Whether the atlas of the last first page with a series landed, its next page's not yet.
@@ -1438,8 +1438,21 @@ fn add_layouts(
         repairs.elements_removed += r.elements_removed;
         repairs.page_adjusted += r.page_adjusted;
         repairs.series_removed += r.series_removed;
+        // A bar that keeps QGIS's fixed division length (#3741) is drawn whole: where this map's
+        // scale makes it longer than its box, it runs past the box's right edge, said.
+        past_box += layout
+            .elements
+            .iter()
+            .filter(|e| rustgis_render::layout::scale_bar_needed_width_mm(&layout, &s.project.maps, e).is_some())
+            .count();
         names.push(layout.name.clone());
         s.project.layouts.push(layout);
+    }
+    if past_box > 0 {
+        report.approximated(
+            "",
+            format!("its print layouts' scale bars whose kept divisions need a wider box, drawn past its right edge ({past_box})"),
+        );
     }
     if unplaced > 0 {
         report.approximated(

@@ -255,6 +255,38 @@ fn a_layouts_surrounds_show_the_imported_frames() {
     check(&s);
 }
 
+/// A scale bar keeping QGIS's fixed division length (#3741) that this map's scale makes longer
+/// than its box is drawn past the box's right edge, said, inline and from a copy; one that fits
+/// is not.
+#[test]
+fn a_kept_scale_division_past_its_box_is_said() {
+    let qgs = |per_segment: &str| {
+        format!(
+            r#"<qgis><title>T</title><projectCrs><spatialrefsys><authid>EPSG:2056</authid></spatialrefsys></projectCrs>
+      <Layouts><Layout name="Bars"><PageCollection><LayoutItem type="65638" position="0,0,mm" size="297,210,mm"/></PageCollection>
+      <LayoutItem type="65639" uuid="{{main}}" zValue="1" position="10,10,mm" size="150,100,mm"><Extent xmin="2696300" ymin="1261200" xmax="2698000" ymax="1262475"/></LayoutItem>
+      <LayoutItem type="65646" mapUuid="{{main}}" style="Single Box" segmentSizeMode="0" numUnitsPerSegment="{per_segment}" unitType="km" numSegments="2" numSegmentsLeft="0" zValue="2" position="10,115,mm" size="60,12,mm"/>
+      </Layout></Layouts></qgis>"#
+        )
+    };
+    let said = |notes: &[serde_json::Value]| {
+        notes.iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("scale bars whose kept divisions need a wider box")))
+    };
+    for (per_segment, past) in [("1", true), ("0.1", false)] {
+        let text = qgs(per_segment);
+        let mut s = Session::new(Project::default());
+        let answer = s.run("project.importQgis", &json!({"text": text})).unwrap();
+        let notes = answer["notes"].as_array().cloned().unwrap_or_default();
+        assert_eq!(said(&notes), past, "{per_segment}: {notes:?}");
+        let mut s = Session::new(Project::default());
+        let read = crate::cmd::reads::read_ahead(&mut s, "project.importQgis", &json!({"text": text})).unwrap();
+        let done = read.run(&Control::new()).unwrap();
+        let answer = crate::cmd::reads::read_land(&mut s, done).unwrap();
+        let notes = answer["notes"].as_array().cloned().unwrap_or_default();
+        assert_eq!(said(&notes), past, "{per_segment}, from a copy: {notes:?}");
+    }
+}
+
 /// The corpus's legends come in naming the imported map's layers, showing its frame, and the
 /// layout exports.
 #[test]
