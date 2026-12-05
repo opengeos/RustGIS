@@ -7922,13 +7922,14 @@ fn render_frame(
                                             let at = slots.swap_remove(i);
                                             stack = at.way;
                                             (lx, ly, angle, glyphs) = (at.x, at.y, at.angle, at.glyphs);
-                                        } else if !is_point && !matches!(g, Geometry::Polygon(_)) && curves.is_none() {
+                                        } else if !is_point && !(may_stack && matches!(g, Geometry::Polygon(_))) && curves.is_none() {
                                             // Do not slide a locked line to its middle when its saved
                                             // place cannot be represented. Without a valid saved place
                                             // there is also no truthful View Unplaced preview; never
                                             // invent one at the middle. Point alternatives have a fixed
-                                            // shape, and a polygon's label that now follows a course,
-                                            // with no places to try, is labelled on it.
+                                            // shape, and a polygon's label that may stack and now
+                                            // follows a course, with no places to try, is labelled on
+                                            // it.
                                             continue;
                                         } else {
                                             lock_stacked = false;

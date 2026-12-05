@@ -336,3 +336,20 @@ fn the_two_line_containment_test_is_built_only_where_a_place_can_stack() {
 fn a_stacking_polygons_slots_match_the_places_round_a_box() {
     assert_eq!(LabelPlacement::Center.alternatives().count(), ROUND_PLACES);
 }
+
+/// Only a class that may stack keeps its label when a lock's number has no place for it: another
+/// polygon's, as before, is left out rather than put somewhere it never was.
+#[test]
+fn a_polygon_that_does_not_stack_is_left_out_with_a_lock_it_has_no_place_for() {
+    let v = view();
+    for stack in [false, true] {
+        let (mut m, id) = area(NAME, WIDE_AREA);
+        class(&mut m, id).stack = stack;
+        m.label_display.locked = true;
+        placed(&mut m, &v, NAME).unwrap();
+        for (_, w) in m.label_lock.as_mut().unwrap() {
+            w.place = 1;
+        }
+        assert_eq!(placed(&mut m, &v, NAME).is_some(), stack, "stack {stack}");
+    }
+}
