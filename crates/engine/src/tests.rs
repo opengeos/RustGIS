@@ -8797,6 +8797,27 @@ fn a_texture_says_the_cells_it_takes_as_level_ground() {
     );
     assert!(said(&[], &on).is_empty(), "no holes, nothing said");
     assert!(said(&[3], &on[..1]).is_empty(), "no texture, nothing said");
+    // A grey band an alpha band makes see-through: its statistics leave out the see-through cells,
+    // which the texture takes as they are, so they aren't counted as holes.
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    let gt = GeoTransform { origin_x: 600_000.0, origin_y: 7_750_000.0, pixel_width: 30.0, pixel_height: -30.0 };
+    let grey = (0..30).map(|i| 100.0 + (i % 6) as f32 * 12.0).collect();
+    let alpha = (0..30).map(|i| if i < 5 { 0.0 } else { 255.0 }).collect();
+    let r = Raster::new("dem", 6, 5, vec![grey, alpha], gt, Crs::from_epsg(32723).unwrap(), None, ColorHint::GrayAlpha, "UInt8").unwrap();
+    assert_eq!(r.bands.first().map(|b| b.stats.count), Some(25), "the see-through cells left out of its statistics");
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("dem".to_string(), rustgis_map::raster::RasterLayer::from_path(r, "dem.tif"));
+    s.notices.clear();
+    for p in &on {
+        let mut p = p.clone();
+        p["layer"] = json!("dem");
+        s.run("raster.symbology", &p).unwrap();
+    }
+    assert!(
+        !s.notices.iter().any(|n| n.text.contains("cell(s) with no value")),
+        "{:?}",
+        s.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+    );
 }
 
 /// A texture outside 0 to 1 in a project file (written by hand) is set to the nearest the command

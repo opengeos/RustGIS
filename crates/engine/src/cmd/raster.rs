@@ -1469,11 +1469,15 @@ fn relief_texture(s: &Session, id: u32) -> f64 {
 /// beside them is of that level ground, and they get none themselves. Counted from the band's
 /// statistics (its cells less those with a value), not by a pass over the cells. A raster read in
 /// place, whose statistics may be its overview's, is left out: its texture isn't drawn, and the map
-/// says so.
+/// says so. So is a colour band an alpha band makes see-through in places: its statistics leave
+/// out the see-through cells, which the texture takes as it finds them, so they can't count holes.
 fn texture_holes_notice(s: &mut Session, id: u32, r: &Raster) {
     let Some(l) = s.map().layer(id) else { return };
     let Some(rl) = l.raster.as_ref().filter(|rl| !rl.reads_in_place()) else { return };
     let RasterRenderer::ShadedRelief { band, .. } = rl.style.renderer else { return };
+    if r.color.alpha(r.band_count()).is_some_and(|(_, colours)| colours.contains(&band)) {
+        return;
+    }
     let Some(stats) = r.bands.get(band).map(|b| &b.stats) else { return };
     let cells = (r.width as usize).saturating_mul(r.height as usize);
     let holes = cells.saturating_sub(stats.count);

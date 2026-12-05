@@ -130,8 +130,8 @@ pub fn grid(r: &Raster, band: usize, (alpha, low, high): (f64, f64, f64), thread
 }
 
 /// The threads a pass of `blocks` runs on: up to `threads`, no more than there are blocks, and,
-/// beyond one thread's, no more than `budget` bytes of scratch (`scratch_bytes` each, within
-/// [`rustgis_data::memory::thread_scratch`], as AGENTS.md asks); one in the browser.
+/// beyond one thread's, no more than `budget` bytes of scratch at `scratch_bytes` each (the budget
+/// is [`rustgis_data::memory::thread_scratch`]); one in the browser.
 fn threads_for(threads: usize, blocks: usize, scratch_bytes: usize, budget: usize) -> usize {
     if cfg!(target_arch = "wasm32") {
         return 1;
