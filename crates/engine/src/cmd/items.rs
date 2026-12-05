@@ -693,7 +693,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // What the imported maps' block diagrams can't draw their walls, top band or water bed
     // from, as when a project opens.
     super::project::say_block_layers(s, first_map..s.project.maps.len());
-    super::raster::say_generalize_out_of_range(s, first_map..s.project.maps.len(), |_| true);
+    super::raster::say_relief_out_of_range(s, first_map..s.project.maps.len(), |_| true);
     super::connections::note_waiting(s);
     if let Some(n) = names.last()
         && let Some(i) = s.project.maps.iter().position(|m| &m.name == n)
@@ -885,7 +885,7 @@ fn template(p: &Project) -> (Project, TemplateLosses) {
     for m in &mut t.maps {
         m.offline_area_id = None;
         for l in &mut m.layers {
-            l.dataset.features.clear();
+            l.dataset.features.truncate_rows(0);
             l.selection.clear();
             l.dataset.source = None;
             l.source = None;
@@ -906,7 +906,7 @@ fn template(p: &Project) -> (Project, TemplateLosses) {
         m.layers.retain(|l| !dropped.contains(&l.id));
     }
     for t in &mut t.tables {
-        t.features.clear();
+        t.features.truncate_rows(0);
         t.source = None;
     }
     (t, TemplateLosses { label_moves: moves, offline_areas, archived_edits, source_references })
@@ -1000,11 +1000,11 @@ fn package_map(
                 unplaced.0 += lost;
                 unplaced.1.push(l.name.clone());
             }
-            for f in &mut l.dataset.features {
-                if let Some(g) = &f.geometry {
+            for row in 0..l.dataset.features.len() {
+                if let Some(g) = l.dataset.features.geometry(row) {
                     let (simple, said) = rustgis_analysis::simplify_geometry(g, tol * 111_320.0);
                     notes.add(&said);
-                    f.geometry = Some(simple);
+                    l.dataset.features.set_geometry(row, Some(simple));
                 }
             }
             l.touch_geometry();

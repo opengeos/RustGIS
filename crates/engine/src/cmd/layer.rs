@@ -1058,11 +1058,11 @@ fn size_range(dataset: &Dataset, field: usize) -> Result<Option<(f64, f64)>, Str
     let count = dataset.features.len();
     rustgis_data::progress::begin(count);
     let mut range: Option<(f64, f64)> = None;
-    for (row, feature) in dataset.features.iter().enumerate() {
+    for (row, feature) in dataset.features.rows().enumerate() {
         if row % 1024 == 0 {
             rustgis_data::progress::step((count - row).min(1024)).map_err(|e| e.to_string())?;
         }
-        if let Some(value) = feature.attrs.get(field).and_then(rustgis_data::Value::as_f64).filter(|v| v.is_finite()) {
+        if let Some(value) = feature.value(field).as_f64().filter(|v| v.is_finite()) {
             range = Some(range.map_or((value, value), |(lo, hi)| (lo.min(value), hi.max(value))));
         }
     }
@@ -2011,8 +2011,7 @@ pub(crate) fn add_photos_to(s: &mut Session, name: &str, zoom: Option<bool>, fee
     }
     // The reader took no more than there is room for; `take` keeps that so if it ever changes.
     let added = ds.features.len().min(room);
-    let own =
-        ds.features.iter().take(added).filter_map(|f| f.geometry.as_ref()).fold(rustgis_geom::Extent::EMPTY, |e, g| e.union(&g.extent()));
+    let own = ds.features.rows().take(added).filter_map(|f| f.geometry()).fold(rustgis_geom::Extent::EMPTY, |e, g| e.union(&g.extent()));
     let extent = ds.extent_to_lonlat(&own);
     let id = match existing {
         Some(id) => {
@@ -5238,7 +5237,7 @@ pub(crate) fn settle_added(s: &mut Session, ids: &[u32]) {
     s.wait_in_place_reads();
     super::project::say_conversion_fallbacks(s);
     let active = s.project.active_map;
-    super::raster::say_generalize_out_of_range(s, active..active + 1, |l| ids.contains(&l.id));
+    super::raster::say_relief_out_of_range(s, active..active + 1, |l| ids.contains(&l.id));
     // Only the databases the added layers read can change here.
     let m = s.map();
     let keys: Vec<_> = ids.iter().filter_map(|id| m.layer(*id)?.source.as_ref()).flat_map(super::connections::layer_keys).collect();
@@ -6408,7 +6407,9 @@ fn read_grib_rows_until(asked: &WindowAsked, rows: &RowsAsked, stop: &std::sync:
     };
     let bytes = rustgis_data::raster::geotiff::write_all(&r).map_err(data)?;
     let name = asked.name.clone().unwrap_or_else(|| stem.to_string());
-    let layer = rustgis_map::RasterLayer::from_written(r, format!("{stem}.tif"), bytes);
+    let mut layer = rustgis_map::RasterLayer::from_written(r, format!("{stem}.tif"), bytes);
+    // Where the cells came from, saved with them: the address, the range and the box.
+    layer.rows = Some(rustgis_map::RowsOf { url: url.to_string(), bytes: [range.0, range.1], bbox });
     Ok(CogWindow { name, layer, notes: vec![note], answer: None })
 }
 

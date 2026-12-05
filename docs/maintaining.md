@@ -140,7 +140,8 @@ inline),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),
-`shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0),
+`shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0, or
+set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -199,6 +200,11 @@ Projects, map files and layer files with a window of a Zarr variable that follow
 (`layer.addZarr` with `"time": true` and `"cells"` or `"bbox"`) require `zarr-window`, so an older
 reader refuses them instead of reading the whole map at each step. A saved `layer.addZarr` command
 with both needs nothing: an older RustGIS refuses it when it runs.
+
+Projects, map files and layer files with the rows of a box of a GRIB record (`layer.addUrl` with
+`"bytes"` and `"bbox"`, #3055) require `grib-rows-source`: the layer keeps the record's address,
+range and box beside the box's cells, and an older reader refuses it instead of saving it again
+without them.
 
 Projects, map files, layer files and saved styles with a label class curved along a guide line
 layer (`labels.placement` with a `guide`) require `label-guide`, so an older reader refuses them

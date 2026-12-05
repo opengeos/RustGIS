@@ -384,7 +384,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   running along the edge, and their **Label size** (`"labelSize"`, 4 to 100 points, 8 by default;
   their room from the frame's edge and a measured grid's MGRS square names follow in proportion,
   labels that would then touch, or that reach further in than the frame is across, are left out,
-  and `null` gives the default back). From a command:
+  and `null` gives the default back). A map label that would fall under a grid label is left out
+  too, except text graphics and a label whose icon needs its text (MGRS square names and section names
+  aren't covered). From a command:
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
   (given again, it changes only the options it names), or `layout.update` with
   `"grid": {…}` (`false` removes the grid). On a map on the globe the lines are drawn on the
@@ -918,15 +920,6 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   and the commands say so. A family that is installed but whose file can't be read (too large,
   damaged) is drawn in the fallback too, and the command that names it says so. The fallback
   starts as the family's own class (a serif's is Serif).
-  A text turns with **Rotation**, in degrees clockwise about the centre of its box, as a map
-  frame's bearing turns: 90 reads top to bottom and -90 bottom to top, for a source line up the
-  margin, a vertical coordinate or a name along a river. The 0°, 90° and -90° buttons beside it set
-  those. The element keeps its unturned box (X, Y, Width, Height), so moving and aligning work as
-  before; its selection and handles follow the turned box. Every export draws it turned (PNG, PDF,
-  GeoPDF, SVG). Scripts set `"rotation": 90` on `layout.addElement` and `layout.update`; an angle
-  outside -180 to 180 is kept as the same turn within it (450 is 90). Scripts turn every other
-  element the same way, except map frames, lines, and the grids, extent indicators and section
-  lines drawn on a frame.
   **Wrap to the box** breaks a text into lines at spaces to fit the width of its box, for a note,
   a source line or a caption: the lines follow the box when it is resized and the text when it is
   edited or its size changes, so there are no line breaks to put in by hand. It is off by default,
@@ -1005,6 +998,18 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   series still turns its pages. **Duplicate** makes an unlocked copy, and a map frame isn't
   deleted while one of its surrounds is locked. Scripts lock and unlock with `layout.update`
   `{"locked": true}` or `{"locked": false}`.
+- **Rotation**: every element but a map frame, a line or an arrow turns with **Rotation**, under
+  **Visible** in the Format pane, in degrees clockwise about the centre of its box, as a map frame's
+  bearing turns: 90 reads a text top to bottom and -90 bottom to top, for a source line up the
+  margin, a vertical coordinate or a name along a river. The 0°, 90° and -90° buttons beside it set
+  those. The element keeps its unturned box (X, Y, Width, Height), so moving and aligning work as
+  before; its selection and handles follow the turned box. Every export draws it turned (PNG, PDF,
+  GeoPDF, SVG). A north arrow's Rotation is added to its frame's bearing, so leave it at 0 for the
+  arrow to point north. A profile turns about the middle of its own box: turned, it no longer lies
+  along its side of the frame, and it can cover the map or run off the page. Scripts set
+  `"rotation": 90` on `layout.addElement` and `layout.update`; an angle outside -180 to 180 is kept
+  as the same turn within it (450 is 90). Map frames turn with **Bearing**, lines and arrows with
+  **Angle**, and the grids, extent indicators and section lines drawn on a frame take no rotation.
 - **Background**: every element but a map frame can have a box drawn behind it, which moves,
   resizes, hides and turns with it, in the app and in PDF, PNG and SVG exports: a light box under
   a legend or a scale bar over a busy map, or under a text on a dark page. Turn on **Background**
@@ -1183,6 +1188,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Stack by** are hidden while it is one, and kept for its bars. From a command:
   `layout.addElement={"kind":"chart","layer":"solos","field":"km2","group":"grupo","form":"treemap","classes":true,"values":true,"percent":true}`,
   and `layout.update={"element":6,"form":"bars"}` for bars again.
+- **Pages still loading**: the Layout view does not wait for web tiles or cast shadows. It draws
+  the page with what has arrived, with a busy mark in the view's corner while something is still
+  on its way, then draws it again as the rest lands, less often the longer the page takes to
+  draw, and not during a drag. On the desktop it still waits for a streamed layer's reads.
+  Desktop exports wait for all of it.
 - **Rulers and guides**: rulers start on along the top and left and show millimetres from the page's corner.
   Drag out of a ruler to add a guide, drag a guide to move it, and drag it back onto a ruler to
   remove it. Guides are saved with the layout but never printed or exported. **Clear Guides**
