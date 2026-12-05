@@ -8452,7 +8452,9 @@ fn coloured_light(
     let mut on = sun.is_some() || shadow.is_some();
     if ui
         .checkbox(&mut on, tl!("Coloured light"))
-        .on_hover_text(tl!("A warm sun and a cool light in the shadows, which come from the sky: the hue changes, not the brightness"))
+        .on_hover_text(tl!(
+            "A warm sun and a cool light in the shadows, which come from the sky: on a grey relief the hue changes, not the brightness"
+        ))
         .changed()
     {
         if on { send(app, json!("#FFFBF3"), json!("#95A7BB")) } else { send(app, Value::Null, Value::Null) }
@@ -8468,8 +8470,12 @@ fn coloured_light(
             let now = if which == 0 { sun } else { shadow }.unwrap_or(white);
             let mut c = egui::Color32::from_rgb(now.r(), now.g(), now.b());
             if crate::widgets::color_button(ui, &mut c).labelled_by(input_label.id).changed() {
-                // Black has no hue to keep: the command refuses it, so the darkest sent is a grey.
-                let picked = rustgis_engine::map::Rgba::rgb(c.r().max(1), c.g().max(1), c.b().max(1));
+                // Only black, which has no hue to scale, is refused: it is sent as the darkest grey.
+                let picked = if (c.r(), c.g(), c.b()) == (0, 0, 0) {
+                    rustgis_engine::map::Rgba::rgb(1, 1, 1)
+                } else {
+                    rustgis_engine::map::Rgba::rgb(c.r(), c.g(), c.b())
+                };
                 if which == 0 { send(app, json!(picked.hex()), hex(shadow)) } else { send(app, hex(sun), json!(picked.hex())) }
             }
             ui.end_row();

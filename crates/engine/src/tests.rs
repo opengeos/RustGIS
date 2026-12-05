@@ -8715,11 +8715,16 @@ fn shaded_relief_keeps_its_coloured_light() {
         sun.is_some_and(|c| c.eq_ignore_ascii_case("#fffbf3")) && shade.is_some_and(|c| c.eq_ignore_ascii_case("#95a7bb")),
         "left out, kept"
     );
+    let before = colours(&s);
     for refused in [json!("#000000"), json!("blue"), json!(5), json!("#FFFFFF80")] {
         let e = s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": refused})).unwrap_err();
         assert!(e.contains("\"sunColor\""), "{refused}: {e}");
+        assert_eq!(colours(&s), before, "{refused}: refused, nothing changed");
     }
-    assert!(colours(&s).0.is_some(), "refused, nothing changed");
+    // Only pure black is refused: a saturated colour with a zero channel is taken as given.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": "#000001"})).unwrap();
+    assert!(colours(&s).0.is_some_and(|c| c.eq_ignore_ascii_case("#000001")));
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": "#FFFBF3"})).unwrap();
     let text = saved(&mut s);
     assert!(text.contains("sun_color") && text.contains("shaded-relief-light-color"), "saved, and required by name");
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -8741,6 +8746,27 @@ fn shaded_relief_keeps_its_coloured_light() {
     let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_light_color.rgis")).unwrap();
     assert!(colours(&Session::new(fixture.clone())).1.is_some());
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-light-color"]));
+    // A file's colour the command would refuse is made usable as it opens, as a loss: black is
+    // white (as it was drawn), a see-through colour opaque. The clean fixture says nothing.
+    let repaired =
+        |s: &Session| s.notices.iter().filter(|n| n.text.contains("light colours")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>();
+    let mut quiet = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut quiet, fixture.clone());
+    assert!(repaired(&quiet).is_empty(), "{:?}", repaired(&quiet));
+    let text = include_str!("../../../schema/fixtures/shaded_relief_light_color.rgis")
+        .replacen("\"sun_color\":[255,251,243,255]", "\"sun_color\":[0,0,0,255]", 1)
+        .replacen("\"shadow_color\":[149,167,187,255]", "\"shadow_color\":[149,167,187,128]", 1);
+    let mut t = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut t, Project::from_json(&text).unwrap());
+    assert_eq!(colours(&t), (None, Some("#95A7BB".into())));
+    let said = repaired(&t);
+    assert!(
+        said.len() == 1
+            && said[0].1 == Some(rustgis_data::loss::LossCode::ChangedRepaired)
+            && said[0].0.contains("sun colour black, now white")
+            && said[0].0.contains("shadow colour #95A7BB80, now opaque"),
+        "{said:?}"
+    );
 }
 
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0

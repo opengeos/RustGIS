@@ -1930,13 +1930,22 @@ colours `#RRGGBB`), tints the light as the sun and the sky do: the sun's direct 
 colour, and the ambient and fill light, which come from the sky, by the shadow colour. Swiss relief
 artists paint lit slopes yellowish and shaded ones bluish-grey; the difference of temperature makes
 the volume read more strongly than brightness alone. Each colour is scaled to unit luminance
-(Rec. 709 weights) before it is used, so it changes the light's hue, not its brightness: the
-other settings (ambient, balanced light, aerial perspective) keep setting how bright the relief is.
-Each channel is the ramp's colour times *ambient × shadow + direct × sun + fill × shadow*. The
+(Rec. 709 weights) before it is used, so on a grey relief (no ramp, or a grey ramp colour) it
+changes the light's hue, not its brightness: the other settings (ambient, balanced light, aerial
+perspective) keep setting how bright the relief is. A saturated colour's factor for its own channel
+is well above 1 (blue's for `#0000FF` is about 14): where a channel would be lit past white, the
+colour is brought back toward the grey of its own luminance, not clipped alone, so it keeps its
+brightness. On a coloured ramp each channel is lit by its own factor, so a light colour far from
+the ramp's (a blue sun on a red ramp) does change its brightness. Each channel is the ramp's colour
+times *ambient × shadow + direct × sun + fill × shadow*. The
 **Coloured light** check box in the Symbology pane turns it on with a sun of `#FFFBF3` and a shadow
 of `#95A7BB`, the tones of a hand-finished relief map, and shows a colour for each. The aerial haze
-and the rock colour are unchanged. Left out or `null`, a colour is white: today's pixels. Black,
-which has no hue to scale, is refused. A project that sets one needs a RustGIS that draws it.
+and the rock colour are unchanged. A colour left out of a `raster.symbology` call keeps its current
+value; `null` clears it to white, which is also what a relief that never set one draws: today's
+pixels. Black, which has no hue to scale, is refused (a colour with only some channels at 0, such
+as `#000001`, is taken as given). A black or see-through colour a project file holds is drawn and
+kept as white or opaque, said as it opens (`changed.repaired`). A project that sets one needs a
+RustGIS that draws it.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

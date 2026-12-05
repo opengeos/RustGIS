@@ -2204,7 +2204,8 @@ pub enum RasterRenderer {
         #[serde(default, skip_serializing_if = "is_no_light")]
         generalize: f64,
         /// The sun's colour (#3772): the direct light's hue, scaled to unit luminance so it changes
-        /// the hue, not the brightness (see [`light_tint`]); none, white.
+        /// the hue, not the brightness, of a grey relief (see [`light_tint`] and `within_white`); none,
+        /// white.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sun_color: Option<Rgba>,
         /// The shadow's colour (#3772): the hue of the light from the sky, the ambient light and the
@@ -2995,12 +2996,14 @@ impl<'a> Colorizer<'a> {
                     let lit = if k > 0.0 && pull { lit + (light(flat / 255.0) - lit) * AERIAL_LIGHT * k } else { lit };
                     let (ambient, direct) = (a, lit - a);
                     let haze = if k > 0.0 { AERIAL_MIX * k } else { 0.0 };
-                    let m = |c: u8, i: usize| {
+                    let lit = |i: usize| {
                         let (to_sun, to_sky) = (sun.get(i).copied().unwrap_or(1.0), sky.get(i).copied().unwrap_or(1.0));
-                        let v = (c as f64 * (ambient * to_sky + direct * to_sun + f * to_sky)).clamp(0.0, 255.0);
-                        (v + (AERIAL_HAZE - v) * haze).round().clamp(0.0, 255.0) as u8
+                        let c = f64::from(base.get(i).copied().unwrap_or(255));
+                        (c * (ambient * to_sky + direct * to_sun + f * to_sky)).max(0.0)
                     };
-                    return Some(self.enhance([m(base[0], 0), m(base[1], 1), m(base[2], 2), 255]));
+                    let v = within_white([lit(0), lit(1), lit(2)]);
+                    let m = |v: f64| (v + (AERIAL_HAZE - v) * haze).round().clamp(0.0, 255.0) as u8;
+                    return Some(self.enhance([m(v[0]), m(v[1]), m(v[2]), 255]));
                 }
                 if k > 0.0 {
                     let lit = if pull { lit + (light(flat / 255.0) - lit) * AERIAL_LIGHT * k } else { lit };
@@ -3018,6 +3021,23 @@ impl<'a> Colorizer<'a> {
         };
         (c[3] > 0).then(|| self.enhance(c))
     }
+}
+
+/// A colour lit past white on some channel (a saturated light's factor is well above 1: blue's for
+/// `#0000FF` is about 14) brought within 0 to 255 by pulling it toward the grey of its own Rec. 709
+/// luminance, as far as needed and no further, so it keeps its brightness where clipping each
+/// channel would lose it (#3772). A colour brighter than white is white, as white light clips it.
+fn within_white(v: [f64; 3]) -> [f64; 3] {
+    let most = v[0].max(v[1]).max(v[2]);
+    if most <= 255.0 {
+        return v;
+    }
+    let y = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    if y >= 255.0 {
+        return [255.0; 3];
+    }
+    let t = (255.0 - y) / (most - y);
+    v.map(|c| (y + (c - y) * t).clamp(0.0, 255.0))
 }
 
 /// The slope (degrees) of a 3×3 window of elevations (row by row), from the gradient
@@ -4416,6 +4436,24 @@ mod tests {
             let (w, t) = (white[h as usize], paint(&tinted, h));
             assert!((grey(w) - grey(t)).abs() <= 2.0, "{h}: {w:?} {t:?}: the brightness kept");
         }
+        // Saturated colours keep the brightness too: a channel past white is brought back toward
+        // the colour's grey, not clipped alone (#0000FF's blue factor is about 14).
+        for (sun_c, sky_c) in [(Rgba::rgb(0, 0, 255), None), (Rgba::rgb(255, 0, 0), Some(Rgba::rgb(0, 0, 255)))] {
+            let mut strong = style.clone();
+            if let RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } = &mut strong.renderer {
+                (*sun_color, *shadow_color) = (Some(sun_c), sky_c);
+            }
+            let strong = Colorizer::new(&strong, &r, None);
+            for h in [0u8, 40, 120, 200, 255] {
+                let (w, t) = (white[h as usize], paint(&strong, h));
+                assert!((grey(w) - grey(t)).abs() <= 2.0, "{sun_c:?} {h}: {w:?} {t:?}: the brightness kept");
+            }
+        }
+        let pulled = within_white([0.0, 0.0, 3000.0]);
+        assert!((luma(pulled) - 0.0722 * 3000.0).abs() < 1e-9 && (pulled[2] - 255.0).abs() < 1e-9, "{pulled:?}");
+        assert!(pulled[0] > 200.0 && pulled[0] == pulled[1], "toward its grey: {pulled:?}");
+        assert_eq!(within_white([10.0, 20.0, 255.0]), [10.0, 20.0, 255.0], "within white, as it is");
+        assert_eq!(within_white([400.0, 400.0, 400.0]), [255.0; 3], "brighter than white: white");
         // In shadow (only the sky's light), blue over red; in the sun, less so.
         let shade = paint(&tinted, 0);
         let sun = paint(&tinted, 255);
