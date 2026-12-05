@@ -120,9 +120,12 @@ fn a_page_drawn_under_an_archive_reload_says_nothing_and_is_tried_again() {
         text_losses: Vec::new(),
         text_note: None,
     };
-    let before = (0, 0, [1, 1], 0, 0, 0);
-    app.layout.key = Some(before);
-    super::page_failed(&mut app, &ctx, "Fails", key, (0, 0), std::time::Duration::ZERO, failed);
+    let landed = super::landings();
+    super::page_failed(&mut app, &ctx, "Fails", key, landed, std::time::Duration::from_secs(1), failed);
     assert!(app.session.notices.iter().all(|n| !n.text.contains("couldn't be drawn")));
-    assert_eq!(app.layout.key, Some(before), "not recorded as drawn, so drawn again at the next frame");
+    assert_eq!(app.layout.key, Some(key), "not drawn again on every frame");
+    let wait = app.layout.page_wait.expect("drawn again later");
+    let wait = super::PageWait { drawn: Some(10.0), ..wait };
+    assert!(!super::redraw_due(wait, landed, 11.0, || false), "its pause is four times what the drawing took");
+    assert!(super::redraw_due(wait, landed, 14.0, || false), "and then it is drawn again, whether or not anything landed");
 }

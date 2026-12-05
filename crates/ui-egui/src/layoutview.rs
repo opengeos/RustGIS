@@ -120,8 +120,9 @@ fn landings() -> (u64, u64) {
     (rustgis_engine::render::rustgis_tiles::cache::generation(), rustgis_engine::map::source::generation())
 }
 
-/// What a page's texture is drawn for: the project's revision, the layout, the page's size on
-/// screen, its resolution and its size in millimetres.
+/// What a page is drawn for: the project's revision, the layout, the page's size on screen, its
+/// resolution and its size in millimetres. The texture is of the last key drawn, or of an earlier
+/// one when the last couldn't be.
 type PageKey = (u64, usize, [usize; 2], i64, i64, i64);
 
 /// A page drawn while something it shows was still on its way: a map frame's tiles or streamed
@@ -442,8 +443,8 @@ fn say_texts(
 /// Handles the page of the layout named `name` not being drawn for `key`: the picture drawn
 /// before stays, Messages says why once, and the page is drawn again only once it changes or
 /// something lands, which may be what it was missing. One refused only because a tile archive was
-/// reloaded under it says nothing and is drawn again at the next frame. `landed` is [`landings`]
-/// when its drawing started, which took `cost`.
+/// reloaded under it says nothing and is drawn again once its pause is over. `landed` is
+/// [`landings`] when its drawing started, which took `cost`.
 fn page_failed(
     app: &mut RustGisApp,
     ctx: &egui::Context,
@@ -454,12 +455,14 @@ fn page_failed(
     failed: rustgis_engine::cmd::layout::ViewFailed,
 ) {
     say_texts(app, ctx, key.1, failed.text_losses, failed.text_note);
+    app.layout.key = Some(key);
+    let wait = PageWait { landed, frames: true, drawn: None, pause: redraw_pause(cost) };
     if failed.error == rustgis_engine::render::ARCHIVE_CHANGED {
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        // A reload lands nothing the view watches: landings that match none have it drawn again.
+        app.layout.page_wait = Some(PageWait { landed: (u64::MAX, u64::MAX), ..wait });
         return;
     }
-    app.layout.key = Some(key);
-    app.layout.page_wait = Some(PageWait { landed, frames: true, drawn: None, pause: redraw_pause(cost) });
+    app.layout.page_wait = Some(wait);
     if app.layout.page_error.as_ref() != Some(&failed.error) {
         let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", name), ("error", &failed.error)]);
         app.session.notify(said, true);
