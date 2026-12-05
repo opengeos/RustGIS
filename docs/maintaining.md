@@ -139,6 +139,9 @@ Relief, where 0 and `null` are none, or held by a style, layer, map or project a
 inline),
 `raster-tone-curve` (a raster layer's tone curve, stored when it changes a tone, or a saved
 `raster.curve` or `raster.saveCurve` step, which an older reader doesn't have),
+`raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
+older reader doesn't have; presets themselves are preferences, and a project holds only the values
+applied),
 `shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0, or
 set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
@@ -481,6 +484,13 @@ default and saving the legend again without the size (#3559). Saved `layout.addE
 require it too; `null` and the defaults need nothing. A saved `layout.import` or
 `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose area patches aren't rectangles (`patch_shape` on a legend element)
+require `layout-legend-patch-shape`, so an older reader refuses them instead of drawing rectangles
+and saving the legend again without the shape (#3835). Saved `layout.addElement` and
+`layout.update` commands whose `patchShape` is `rounded` or `circle` require it too; `rectangle`
+and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
+legend requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend whose title, layer names or class labels have a weight or a colour of their
 own (`styles` on a legend element) require `layout-legend-level-style`, so an older reader refuses

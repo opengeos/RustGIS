@@ -490,6 +490,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-patch-size", command_uses_legend_patch_size),
+    ("layout-legend-patch-shape", command_uses_legend_patch_shape),
     ("layout-legend-font", command_uses_legend_font),
     ("layout-legend-level-style", command_uses_legend_level_style),
     ("layout-legend-level-size", command_uses_legend_level_size),
@@ -521,6 +522,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-generalize", command_sets_generalize),
     ("shaded-relief-flats", command_sets_flats),
     ("raster-tone-curve", command_sets_tone_curve),
+    ("raster-relief-preset", command_uses_relief_preset),
     ("shaded-relief-texture", command_sets_texture),
     ("layout-publication-crs", command_gives_publication_crs),
 ];
@@ -531,6 +533,16 @@ fn command_sets_tone_curve(id: &str, params: &Value) -> bool {
     match id {
         "raster.curve" | "raster.saveCurve" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_tone_curve)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.reliefPreset` or `raster.saveReliefPreset` step (#3150), whatever it names: an
+/// older reader has no such command, so the step would fail where it runs.
+fn command_uses_relief_preset(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.reliefPreset" | "raster.saveReliefPreset" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_relief_preset)),
         _ => false,
     }
 }
@@ -1065,6 +1077,25 @@ fn command_uses_legend_patch_size(id: &str, params: &Value) -> bool {
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patch_size)),
         _ => false,
     }
+}
+
+/// A layout command that gives a legend area patches of another shape than a rectangle (#3835): an
+/// older reader ignores `patchShape` and saves the legend again without it, drawing rectangles. A
+/// rectangle and `null` ask for what it draws.
+fn command_uses_legend_patch_shape(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            crate::cmd::layout::legend_patch_shape_param(params).is_ok_and(|s| s.is_some_and(|s| !s.is_rectangle()))
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"patch_shape\""], legend_patch_shape_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patch_shape)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend whose area patches aren't rectangles.
+fn legend_patch_shape_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_patch_shape_features()
 }
 
 /// Whether a layout element is a legend whose patches aren't at the default size.
@@ -2548,6 +2579,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
+        (elements().any(legend_patch_shape_features), "layout-legend-patch-shape"),
         (elements().any(legends_with_font), "layout-legend-font"),
         (elements().any(legends_with_styles), "layout-legend-level-style"),
         (elements().any(legends_with_sized_levels), "layout-legend-level-size"),
@@ -3032,6 +3064,9 @@ mod tests {
                 let legend = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id;
                 s.run("layout.update", &json!({"element": legend, "patchWidth": 20})).unwrap();
             }
+            "layout-legend-patch-shape" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "legend", "patchShape": "circle"})).unwrap();
+            }
             "layout-legend-font" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "font": "serif"})).unwrap();
             }
@@ -3085,6 +3120,7 @@ mod tests {
             "shaded-relief-texture",
             "raster-tone-curve",
             "layout-legend-patch-size",
+            "layout-legend-patch-shape",
             "layout-legend-font",
             "layout-legend-level-style",
             "layout-legend-level-size",
@@ -3568,6 +3604,7 @@ mod tests {
             (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
+            (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
             (&["layout-legend-font"], "layout.addElement", json!({"kind": "legend", "font": "serif"})),
             (&["layout-legend-level-style"], "layout.update", json!({"element": 1, "labelBold": true})),
             (&["layout-legend-level-style", "layout-legend-level-size"], "layout.update", json!({"element": 1, "labelSizeFactor": 2})),
@@ -3615,6 +3652,9 @@ mod tests {
             // A command an older reader doesn't have, whatever it is given.
             (&["raster-tone-curve"], "raster.curve", json!({"reset": true})),
             (&["raster-tone-curve"], "raster.saveCurve", json!({"path": "c.acv"})),
+            // Commands an older reader doesn't have, whatever they are given.
+            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "classic"})),
+            (&["raster-relief-preset"], "raster.saveReliefPreset", json!({"remove": "Mine"})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {}})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "hillshade", "flats": {"amount": "0.5"}})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0}})),
