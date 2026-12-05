@@ -112,6 +112,9 @@ fn a_grids_mgrs_names_take_its_halo() {
         mgrs: true,
         step: 0.0,
         edges: GridEdges { top: false, bottom: false, left: false, right: false },
+        // At the default size a name has room whatever this computer's font measures; a larger
+        // one all but fills the room a square's name needs in this frame.
+        label_size: rustgis_map::layout::GRID_LABEL_PT,
         ..clear_lines(h)
     };
     let at = Coord::new(8.73, 47.5);
