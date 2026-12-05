@@ -130,6 +130,7 @@ pub const CAPABILITIES: &[&str] = &[
     "offline-map-area-id",
     "crs-wkt",
     "zarr-window",
+    "grib-rows-source",
     "blank-paper",
     "blank-paper-white",
     "layout-frame-border",

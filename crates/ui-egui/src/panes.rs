@@ -7878,6 +7878,25 @@ fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens
         None if rl.reads_in_place() => rows.insert(1, ("Read", tl!("In place").to_string())),
         None => {}
     }
+    // The rows of a box of a GRIB record (#3055): the address (without its keys), range and box.
+    if let Some(g) = &rl.rows {
+        let deg = |v: f64| format!("{}°", f(v));
+        rows.push(("Read from", rustgis_engine::sources::redact(&g.url)));
+        rows.push((
+            "Rows of",
+            crate::i18n::fmt(
+                "octets {first} to {last}, box {west}, {south}, {east}, {north}",
+                &[
+                    ("first", &g.bytes[0].to_string()),
+                    ("last", &g.bytes[1].to_string()),
+                    ("west", &deg(g.bbox[0])),
+                    ("south", &deg(g.bbox[1])),
+                    ("east", &deg(g.bbox[2])),
+                    ("north", &deg(g.bbox[3])),
+                ],
+            ),
+        ));
+    }
     let value_w = (ui.available_width() - 140.0).max(80.0);
     egui::Grid::new("raster_details").num_columns(2).striped(true).max_col_width(value_w).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
         for (k, v) in rows {
