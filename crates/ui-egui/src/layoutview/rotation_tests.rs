@@ -146,7 +146,7 @@ fn dragging_the_field_is_one_step_for_that_element_only() {
 }
 
 #[test]
-fn a_quick_turn_is_one_step_and_the_current_one_is_none() {
+fn a_quick_turn_is_one_step_and_re_clicking_the_current_turn_is_none() {
     let (mut h, li, id) = pane(json!({"kind": "legend"}), Value::Null);
     let undo = h.state().session.undo_depth();
     h.get_by_label("0°").click();
