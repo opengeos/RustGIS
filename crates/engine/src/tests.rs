@@ -8771,13 +8771,13 @@ fn shaded_relief_keeps_its_coloured_light() {
     let mark = s.notices.len();
     s.run("raster.symbology", &json!({"type": "stretch", "sunColor": "#FFEDCC"})).unwrap();
     assert!(
-        s.notices[mark..].iter().any(|n| n.text.contains("sunColor ignored: they colour only a Shaded Relief")),
+        s.notices[mark..].iter().any(|n| n.text.contains("sunColor ignored: it colours only a Shaded Relief")),
         "{:?}",
         &s.notices[mark..]
     );
     let mark = s.notices.len();
     s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
-    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("colour only a Shaded Relief")));
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only a Shaded Relief's light")));
 }
 
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0

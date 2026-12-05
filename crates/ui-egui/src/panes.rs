@@ -8457,8 +8457,8 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
 
 /// Shaded Relief's coloured light (#3772): a check box, on with a warm sun and a cool shadow (the
 /// tones of a hand-finished relief map), and when on a colour for each. On a grey relief the
-/// colours change the light's hue, not its brightness. `relief` is the layer's Shaded Relief as `raster.symbology`
-/// takes it.
+/// colours change the light's hue, not its brightness. `relief` is the layer's Shaded Relief as
+/// `raster.symbology` takes it.
 fn coloured_light(
     app: &mut RustGisApp,
     ui: &mut Ui,
@@ -8493,7 +8493,9 @@ fn coloured_light(
             let input_label = ui.label(if which == 0 { tl!("Sun colour") } else { tl!("Shadow colour") });
             let now = if which == 0 { sun } else { shadow }.unwrap_or(white);
             let mut c = egui::Color32::from_rgb(now.r(), now.g(), now.b());
-            let resp = crate::widgets::color_button(ui, &mut c).labelled_by(input_label.id);
+            let resp = crate::widgets::color_button(ui, &mut c)
+                .labelled_by(input_label.id)
+                .on_hover_text(tl!("Only the hue counts: the brightness is kept. A grey or black colour is white light."));
             if resp.changed() {
                 // A pick dragged across the picker is one Undo step.
                 crate::widgets::one_step_per_press(app, &resp);

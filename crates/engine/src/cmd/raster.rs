@@ -1305,7 +1305,12 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     // passed over, and that is said.
     let unused: Vec<&str> = ["sunColor", "shadowColor"].into_iter().filter(|k| p.get(*k).is_some()).collect();
     if !unused.is_empty() && !symbology_is_relief(p) {
-        s.notify(format!("{} ignored: they colour only a Shaded Relief's light", unused.join(" and ")), false);
+        use crate::notice_text::NoticeText;
+        let key = match unused.as_slice() {
+            [one] => NoticeText::format("{key} ignored: it colours only a Shaded Relief's light", [("key", one.to_string().into())]),
+            _ => NoticeText::term("sunColor and shadowColor ignored: they colour only a Shaded Relief's light"),
+        };
+        s.notify_text(key, false);
     }
     // A custom ramp deleted from the project is still found on the raster that uses it.
     let ramp = ps(p, "ramp")
@@ -1720,13 +1725,15 @@ fn repair_relief_light_colours(s: &mut Session, range: std::ops::Range<usize>, w
         }
     }
     if !fixed.is_empty() {
-        let count = fixed.len().to_string().into();
+        let n = fixed.len();
+        let key = if n == 1 {
+            "{count} Shaded Relief light colour from a file can't light a relief and was changed: {colours}"
+        } else {
+            "{count} Shaded Relief light colours from a file can't light a relief and were changed: {colours}"
+        };
         s.notify_loss(
             rustgis_data::loss::LossCode::ChangedRepaired,
-            NoticeText::format(
-                "{count} Shaded Relief light colours from a file can't light a relief and were changed: {colours}",
-                [("count", count), ("colours", NoticeText::list_capped(fixed))],
-            ),
+            NoticeText::format(key, [("count", n.to_string().into()), ("colours", NoticeText::list_capped(fixed))]),
         );
     }
 }
