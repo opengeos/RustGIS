@@ -1768,7 +1768,7 @@ pub(crate) fn relief_light_color(p: &Value, k: &str) -> Result<Option<rustgis_ma
     if p.get(k).is_none_or(Value::is_null) {
         return Ok(None);
     }
-    let bad = || format!("\"{k}\" must be a colour #RRGGBB with some brightness (not black), or null for white");
+    let bad = || format!("\"{k}\" must be an opaque colour #RRGGBB with some brightness (not black), or null for white");
     let c = super::layout::color(p, k, rustgis_map::Rgba::rgb(255, 255, 255)).map_err(|_| bad())?;
     if c.a() != 255 || (c.r(), c.g(), c.b()) == (0, 0, 0) {
         return Err(bad());
