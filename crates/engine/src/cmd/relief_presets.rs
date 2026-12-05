@@ -124,8 +124,8 @@ pub fn read_saved(text: &str) -> Option<(Map<String, Value>, Map<String, Value>)
 }
 
 /// The entries passed over that this version could use: past [`MAX_SAVED`], or a second name.
-fn usable_unread(s: &Session) -> usize {
-    s.relief_presets_unread.iter().filter(|(name, settings)| usable_saved(name, settings)).count()
+fn usable_unread(unread: &Map<String, Value>) -> usize {
+    unread.iter().filter(|(name, settings)| usable_saved(name, settings)).count()
 }
 
 /// What the preferences keep of the presets: those passed over as they were, then those saved,
@@ -236,7 +236,7 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
     if !unknown.is_empty() {
         s.notify(
             format!(
-                "relief preset \"{label}\": settings this version doesn't know were left out: {} (a newer RustGIS saved them; the preset keeps them)",
+                "relief preset \"{label}\": settings this version doesn't apply from a preset were left out: {} (the preset keeps them)",
                 unknown.join(", ")
             ),
             false,
@@ -256,7 +256,7 @@ fn builtin_ids() -> String {
 }
 
 /// The light of a Shaded Relief as a preset: every key of [`LIGHT_DEFAULTS`] (the test
-/// `every_light_key_is_saved_in_a_preset` holds the two lists together).
+/// `relief_presets_keep_the_layer_and_say_what_they_leave_out` checks that the two lists agree).
 pub fn preset_of(renderer: &RasterRenderer) -> Option<Map<String, Value>> {
     let RasterRenderer::ShadedRelief {
         azimuth,
@@ -314,7 +314,8 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
     if remove.is_none() && name.is_none() {
         return Err("save (a name) or remove (a saved preset's name) is required".into());
     }
-    let mut saved = s.relief_presets.clone();
+    // Both changed here and set together at the end, so a refusal leaves them as they were.
+    let (mut saved, mut unread) = (s.relief_presets.clone(), s.relief_presets_unread.clone());
     let mut warnings = Vec::new();
     if let Some(gone) = &remove {
         if built_in(gone).is_some() {
@@ -322,6 +323,15 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
         }
         let key = saved.keys().find(|k| same(k, gone)).cloned().ok_or_else(|| format!("no relief preset is saved as \"{gone}\""))?;
         saved.remove(&key);
+        // What a restart would read now, read now: a second entry under the name, or one passed
+        // over at the limit, takes the room, so it can be applied and removed in turn.
+        for (name, settings) in std::mem::take(&mut unread) {
+            if usable_saved(&name, &settings) && !saved.keys().any(|k| same(k, &name)) && saved.len() < MAX_SAVED {
+                saved.insert(name, settings);
+            } else {
+                unread.insert(name, settings);
+            }
+        }
     }
     if let Some(name) = name {
         check_name(&name)?;
@@ -334,7 +344,7 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
             .ok_or_else(|| format!("{} isn't drawn as a Shaded Relief: a preset is a relief's light", l.name))?;
         // An entry this version passes over keeps its name: replacing it would lose what a newer
         // RustGIS saved there.
-        if let Some(held) = s.relief_presets_unread.keys().find(|k| same(k, &name)) {
+        if let Some(held) = unread.keys().find(|k| same(k, &name)) {
             return Err(format!(
                 "\"{held}\" is the name of a saved relief preset this version can't use (a newer RustGIS may have saved it): it is kept as it is, so pick another name"
             ));
@@ -346,7 +356,7 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
             }
             // Presets passed over at the limit count too: the preferences never hold more usable
             // ones than are read back, and none is dropped to make room.
-            None if saved.len() + usable_unread(s) >= MAX_SAVED => {
+            None if saved.len() + usable_unread(&unread) >= MAX_SAVED => {
                 return Err(format!(
                     "at most {MAX_SAVED} relief presets are saved (with those this version passed over): remove one first"
                 ));
@@ -355,6 +365,6 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
         }
         saved.insert(name, Value::Object(light));
     }
-    s.relief_presets = saved;
+    (s.relief_presets, s.relief_presets_unread) = (saved, unread);
     Ok(json!({"presets": names(s), "warnings": warnings}))
 }

@@ -8885,8 +8885,17 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     let e = s.run("raster.saveReliefPreset", &json!({"save": "Fiftieth"})).unwrap_err();
     assert!(e.contains("at most 50"), "49 saved and one passed over: {e}");
     s.run("raster.saveReliefPreset", &json!({"save": "p3"})).unwrap();
+    // A refused save after a removal in the same call changes neither.
+    let before = (s.relief_presets.clone(), s.relief_presets_unread.clone());
+    assert!(s.run("raster.saveReliefPreset", &json!({"remove": "p0", "save": "Alpine"})).is_err(), "a built-in name");
+    assert_eq!((s.relief_presets.clone(), s.relief_presets_unread.clone()), before);
+    // A removal makes room: the entry passed over is read now, as a restart would, not dropped.
     s.run("raster.saveReliefPreset", &json!({"remove": "p0"})).unwrap();
-    assert_eq!(s.relief_presets_unread.len(), 1, "a removal drops nothing passed over");
+    assert!(s.relief_presets_unread.is_empty() && s.relief_presets.contains_key("Newer One"), "{:?}", s.relief_presets_unread);
+    // A second entry under a name kept is read once the first is removed.
+    s.relief_presets_unread.insert("P1".into(), json!({"altitude": 12}));
+    s.run("raster.saveReliefPreset", &json!({"remove": "p1"})).unwrap();
+    assert_eq!(s.relief_presets.get("P1"), Some(&json!({"altitude": 12})));
     let text = crate::cmd::relief_presets::to_saved(&s);
     assert!(text.contains("Newer One") && text.contains("glow"), "{text}");
     // Names are the same, case aside, beyond ASCII too.
