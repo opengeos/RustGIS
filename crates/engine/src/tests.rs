@@ -36126,7 +36126,7 @@ fn serve_with_revision(
                 let (status, part) = match range {
                     Some((a, b)) if a < body.len() => ("206 Partial Content", &body[a..=b.min(body.len() - 1)]),
                     Some(_) => ("416 Range Not Satisfiable", &body[..0]),
-                    None => ("200 OK", &body[..]),
+                    None => ("200 OK", body),
                 };
                 count.fetch_add(part.len(), std::sync::atomic::Ordering::Relaxed);
                 let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{validator}Connection: close\r\n\r\n", part.len());
