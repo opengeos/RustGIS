@@ -1814,7 +1814,7 @@ impl BufferStorage {
 /// one byte budget for row capacity, geometry allocations and copied attributes together. With
 /// the buffers, how many left an edge straying more than its tolerance.
 fn buffer_rows(
-    geoms: &[(&Feature, &Geometry)],
+    geoms: &[(rustgis_data::RowRef<'_>, &Geometry)],
     metres: f64,
     vertices: usize,
     bytes: usize,
@@ -1835,7 +1835,7 @@ fn buffer_rows(
                 let Some(geometry) = buffered.geometry else { return Ok(None) };
                 // Charge the requested attribute storage before copying potentially large text.
                 // Fallible allocation also makes an exhausted allocator an ordinary tool error.
-                let requested = f.attrs.iter().take(fields).fold(
+                let requested = f.values().take(fields).fold(
                     rustgis_data::source::chunk_memory::geometry_bytes(&geometry)
                         .saturating_add(fields.saturating_mul(std::mem::size_of::<Value>())),
                     |n, v| n.saturating_add(if let Value::Text(text) = v { text.len() } else { 0 }),
@@ -1843,7 +1843,7 @@ fn buffer_rows(
                 storage.charge(requested)?;
                 let mut attrs = Vec::new();
                 attrs.try_reserve_exact(fields).map_err(|_| BUFFER_STORAGE_ERROR)?;
-                for value in f.attrs.iter().take(fields) {
+                for value in f.values().take(fields) {
                     attrs.push(try_clone_value(value).map_err(|_| BUFFER_STORAGE_ERROR)?);
                 }
                 attrs.resize(fields, Value::Null);
@@ -1878,8 +1878,8 @@ fn buffer_with_limits(inp: &dyn Inputs, p: &Json, limit: usize, bytes: usize) ->
     }
     let mut out = copy_schema(ds, out_name(p, format!("{}_Buffer", ds.name)), GeometryType::Polygon);
     let mut all: Vec<MultiPolygon<f64>> = Vec::new();
-    let picked: Vec<&Feature> = rows(inp, p, "input", ds).into_iter().filter_map(|r| ds.features.get(r)).collect();
-    let geoms: Vec<(&Feature, &Geometry)> = picked.iter().filter_map(|f| Some((*f, f.geometry.as_ref()?))).collect();
+    let picked: Vec<rustgis_data::RowRef<'_>> = rows(inp, p, "input", ds).into_iter().filter_map(|r| ds.features.row(r)).collect();
+    let geoms: Vec<(rustgis_data::RowRef<'_>, &Geometry)> = picked.iter().filter_map(|f| Some((*f, f.geometry()?))).collect();
     let without = picked.len() - geoms.len();
     let (empty, coarse) = if s(p, "dissolve") != "All" {
         let (features, coarse) = buffer_rows(&geoms, metres, limit, bytes, out.fields.len())?;
@@ -2398,7 +2398,7 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     let nothing = |g: &Geometry| g.coord_count() == 0 || polygon_not_finite(g);
     // Input features without geometry, with an empty one, or a polygon with a coordinate that isn't
     // finite: nothing of them can be kept.
-    let without = input_rows.iter().filter(|&&r| ds.features.get(r).is_some_and(|f| f.geometry.as_ref().is_none_or(nothing))).count();
+    let without = input_rows.iter().filter(|&&r| ds.features.row(r).is_some_and(|f| f.geometry().is_none_or(nothing))).count();
     // The masks whose extents meet a feature's, and the poles' for a point at one.
     let near_of = |g: &Geometry| {
         let ext = projected_extent(g);
@@ -2517,9 +2517,9 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
             },
         )?;
         for (&r, c) in batch.iter().zip(clipped) {
-            let (Some(f), Some((c, sliver))) = (ds.features.get(r), c) else { continue };
+            let (Some(f), Some((c, sliver))) = (ds.features.row(r), c) else { continue };
             slivers += usize::from(sliver);
-            out.push(Some(c), f.attrs.clone());
+            out.push(Some(c), f.values().cloned().collect());
         }
     }
     let n = out.features.len();
@@ -2564,9 +2564,9 @@ fn erase_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let input_rows = rows(inp, p, "input", ds);
     let rests = outside_each(ds, &input_rows, &zones, (&index, &at_poles), threads)?;
     for (r, rest) in input_rows.into_iter().zip(rests) {
-        let Some(f) = ds.features.get(r) else { continue };
+        let Some(f) = ds.features.row(r) else { continue };
         if let Some(Some(rest)) = rest {
-            out.push_next(Some(rest), f.attrs.clone());
+            out.push_next(Some(rest), f.values().cloned().collect());
         }
     }
     let n = out.features.len();
@@ -2722,10 +2722,10 @@ fn overlay_schema(ds: &Dataset, ov: &Dataset, name: String, g: GeometryType) -> 
 
 /// A row of an overlay tool's output: the input feature's values, then the overlay feature's, each
 /// padded to its layer's fields (all empty for a side with no feature).
-fn overlay_row(ds: &Dataset, a: Option<&[Value]>, ov: &Dataset, b: Option<&[Value]>) -> Vec<Value> {
+fn overlay_row(ds: &Dataset, a: Option<rustgis_data::RowRef<'_>>, ov: &Dataset, b: Option<rustgis_data::RowRef<'_>>) -> Vec<Value> {
     let mut row = Vec::with_capacity(ds.fields.len() + ov.fields.len());
     for (values, n) in [(a, ds.fields.len()), (b, ov.fields.len())] {
-        row.extend((0..n).map(|i| values.and_then(|v| v.get(i)).cloned().unwrap_or(Value::Null)));
+        row.extend((0..n).map(|i| values.map(|v| v.value(i).clone()).unwrap_or(Value::Null)));
     }
     row
 }
@@ -2913,7 +2913,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
     let index = ExtentIndex::new(zones.iter().map(|z| z.ext));
     let at_poles = AtPoles::new(zones.iter().map(|z| poles(&z.ext)));
     let mut out = overlay_schema(ds, ov, out_name(p, format!("{}_{}", ds.name, op.suffix())), ds.geometry_type);
-    let zone_attrs = |z: &Zone| ov.features.get(z.row).map(|o| o.attrs.as_slice());
+    let zone_attrs = |z: &Zone| ov.features.row(z.row);
     // Each input feature is cut on its own: its parts in the zones it overlaps (the part only for
     // the tools that keep it, the zone's index for all) and its part outside them.
     let input_rows = rows(inp, p, "input", ds);
@@ -2935,17 +2935,17 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
     // For Union and Symmetrical Difference, the rows of the input polygons that overlap each zone.
     let mut covering: Vec<Vec<usize>> = vec![Vec::new(); zones.len()];
     for (&r, cut) in input_rows.iter().zip(cuts) {
-        let Some(f) = ds.features.get(r) else { continue };
+        let Some(f) = ds.features.row(r) else { continue };
         let Some((inside, rest)) = cut else {
             // All but Intersect keep every input feature: one without geometry, as it is.
             if op.keeps_outside() {
-                out.push_next(None, overlay_row(ds, Some(&f.attrs), ov, None));
+                out.push_next(None, overlay_row(ds, Some(f), ov, None));
             }
             continue;
         };
         for (zi, piece) in inside {
             if let Some(piece) = piece {
-                out.push_next(Some(piece), overlay_row(ds, Some(&f.attrs), ov, zones.get(zi).and_then(zone_attrs)));
+                out.push_next(Some(piece), overlay_row(ds, Some(f), ov, zones.get(zi).and_then(zone_attrs)));
             }
             if op.keeps_overlay_rest()
                 && let Some(c) = covering.get_mut(zi)
@@ -2954,7 +2954,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
             }
         }
         if let Some(rest) = rest {
-            out.push_next(Some(rest), overlay_row(ds, Some(&f.attrs), ov, None));
+            out.push_next(Some(rest), overlay_row(ds, Some(f), ov, None));
         }
     }
     if op.keeps_overlay_rest() {
@@ -3112,10 +3112,10 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
     let input_rows = rows(inp, p, "input", ds);
     let rests = outside_each(ds, &input_rows, &zones, (&index, &at_poles), threads)?;
     for (r, rest) in input_rows.into_iter().zip(rests) {
-        let Some(f) = ds.features.get(r) else { continue };
+        let Some(f) = ds.features.row(r) else { continue };
         match rest {
-            None => out.push_next(None, f.attrs.clone()),
-            Some(Some(rest)) => out.push_next(Some(rest), f.attrs.clone()),
+            None => out.push_next(None, f.values().cloned().collect()),
+            Some(Some(rest)) => out.push_next(Some(rest), f.values().cloned().collect()),
             Some(None) => {}
         }
     }
@@ -3127,20 +3127,20 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
     for (done, z) in zones.iter().enumerate() {
         crate::control::check()?;
         crate::control::reached(done);
-        let Some(u) = up.features.get(z.row) else { continue };
+        let Some(u) = up.features.row(z.row) else { continue };
         let attrs = ds
             .fields
             .iter()
             .zip(&from)
             .zip(&mut unfit)
             .map(|((f, i), unfit)| {
-                let Some(v) = i.and_then(|i| u.attrs.get(i)) else { return Value::Null };
+                let Some(v) = i.and_then(|i| u.values().nth(i)) else { return Value::Null };
                 let c = converted(v, f.ty);
                 unfit.add(v, &c, f.ty);
                 c
             })
             .collect();
-        out.push_next(u.geometry.clone(), attrs);
+        out.push_next(u.geometry().cloned(), attrs);
     }
     let added = out.features.len() - kept;
     let mut messages = vec![format!("Update: {kept} input features kept, {added} update features added")];
@@ -3304,14 +3304,14 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let mut by_key: HashMap<(bool, String), usize> = HashMap::new();
     for (zi, z) in zones.iter().enumerate() {
         crate::control::check()?;
-        let Some(f) = sp.features.get(z.row) else { continue };
-        let value = field.and_then(|i| f.attrs.get(i)).filter(|v| !v.is_null());
+        let Some(f) = sp.features.row(z.row) else { continue };
+        let value = field.and_then(|i| f.values().nth(i)).filter(|v| !v.is_null());
         // -0 is 0, in the key and the name alike.
         let value = value.map(|v| if let Value::Float(f) = v { Value::Float(f + 0.0) } else { v.clone() });
         let named = value.map(|v| (split_key(&v), split_name(&v.to_string()))).filter(|(_, name)| !name.is_empty());
         let (key, name) = match named {
             Some((key, name)) => ((true, key), name),
-            None => ((false, f.id.to_string()), f.id.to_string()),
+            None => ((false, f.id().to_string()), f.id().to_string()),
         };
         if let Some(g) = by_key.get(&key).and_then(|g| groups.get_mut(*g)) {
             g.1.push(zi);
@@ -3386,8 +3386,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             }
             let Some(li) = cand_buf.get(position).copied() else { continue };
             if located.get(li).is_some_and(|(r, e)| {
-                ds.features.get(*r).is_some_and(|f| f.geometry.is_some())
-                    && (e.intersects(ext) || (point(*r) && meet_at_a_pole(poles(e), reached)))
+                ds.features.geometry(*r).is_some() && (e.intersects(ext) || (point(*r) && meet_at_a_pole(poles(e), reached)))
             }) {
                 if let Some(slot) = cand_buf.get_mut(kept) {
                     *slot = li;
@@ -3420,8 +3419,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
         }
     }
     let needed: Vec<usize> = needed.iter().enumerate().filter_map(|(li, &n)| n.then_some(li)).collect();
-    let largest_feature =
-        needed.iter().filter_map(|&li| ds.features.get(located.get(li)?.0)?.geometry.as_ref()).map(coord_bytes).max().unwrap_or(0);
+    let largest_feature = needed.iter().filter_map(|&li| ds.features.geometry(located.get(li)?.0)).map(coord_bytes).max().unwrap_or(0);
     let area_bytes = |polys: &[&Zone]| polys.iter().map(|z| kept_union_bytes(&[], &z.poly)).fold(0usize, usize::saturating_add);
     let largest_area = areas.iter().map(|(_, polys, ..)| area_bytes(polys)).max().unwrap_or(0);
     // Only an area of several polygons has its mask made (a union); one polygon's is borrowed.
@@ -3491,10 +3489,10 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
                 },
             )?;
             for (&(ai, li), c) in work.iter().zip(parts) {
-                let (Some(out), Some(c), Some(f)) = (outs.get_mut(ai), c, located.get(li).and_then(|(r, _)| ds.features.get(*r))) else {
+                let (Some(out), Some(c), Some(f)) = (outs.get_mut(ai), c, located.get(li).and_then(|(r, _)| ds.features.row(*r))) else {
                     continue;
                 };
-                out.push_next(Some(c), f.attrs.clone());
+                out.push_next(Some(c), f.values().cloned().collect());
             }
             Ok(())
         };
@@ -3684,8 +3682,8 @@ fn convex_hull(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     // Each row once, however often a selection lists it, in the selection's order.
     let picked = each_once(rows(inp, p, "input", ds));
     // The features with a geometry, each with it; the rest are left out, and counted.
-    let features: Vec<(&Feature, &Geometry)> =
-        picked.iter().filter_map(|&r| ds.features.get(r).and_then(|f| Some((f, f.geometry.as_ref()?)))).collect();
+    let features: Vec<(rustgis_data::RowRef<'_>, &Geometry)> =
+        picked.iter().filter_map(|&r| ds.features.row(r).and_then(|f| Some((f, f.geometry()?)))).collect();
     // Features skipped: no geometry, or no point the hull can use.
     let mut skipped = picked.len().saturating_sub(features.len());
     // A hull with no area isn't a polygon (its ring would have fewer than the four positions one
@@ -3732,7 +3730,7 @@ fn convex_hull(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             gaps += passed;
             poles += past;
             match hull.and_then(|hull| shape(hull, &mut flat)) {
-                Some(g) => out.push(Some(g), f.attrs.clone()),
+                Some(g) => out.push(Some(g), f.values().cloned().collect()),
                 None => skipped += 1,
             }
         }
@@ -3777,7 +3775,7 @@ fn convex_hull(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     }
     // The layer's type follows its hulls: points or lines when every hull is one (so a tool
     // taking points takes them), polygons otherwise, holding any points and lines among them.
-    let kinds: Vec<GeometryType> = out.features.iter().filter_map(|f| f.geometry.as_ref().map(Geometry::kind)).collect();
+    let kinds: Vec<GeometryType> = out.features.rows().filter_map(|f| f.geometry().map(Geometry::kind)).collect();
     if let Some(&first) = kinds.first()
         && first != GeometryType::Polygon
         && kinds.iter().all(|k| *k == first)
@@ -3849,17 +3847,13 @@ fn interior_point(g: &Geometry) -> Option<Geometry> {
 fn feature_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     let mut out = copy_schema(ds, out_name(p, format!("{}_Points", ds.name)), GeometryType::Point);
-    let features: Vec<&Feature> = rows(inp, p, "input", ds).into_iter().filter_map(|r| ds.features.get(r)).collect();
+    let features: Vec<rustgis_data::RowRef<'_>> = rows(inp, p, "input", ds).into_iter().filter_map(|r| ds.features.row(r)).collect();
     // Each feature's point made on several cores for many (#1252), placed in their order.
     crate::control::begin(features.len());
-    let points = crate::parallel::try_map(
-        &features,
-        PARALLEL_FEATURES,
-        || (),
-        |_, _, f| Ok::<_, String>(f.geometry.as_ref().and_then(interior_point)),
-    )?;
+    let points =
+        crate::parallel::try_map(&features, PARALLEL_FEATURES, || (), |_, _, f| Ok::<_, String>(f.geometry().and_then(interior_point)))?;
     for (f, point) in features.iter().zip(points) {
-        out.push(point, f.attrs.clone());
+        out.push(point, f.values().cloned().collect());
     }
     let n = out.features.len();
     result(out, format!("Feature To Point: {n} points"))
@@ -3876,7 +3870,7 @@ const ALLOCATION_OVERHEAD: u64 = 16;
 /// The memory a point a tool writes takes once drawn, copying `own` into `width` attributes: the
 /// row, its values, its copy of `own`'s text, each allocation's overhead, and the map's cache of a
 /// drawn feature (its projected geometry and extent).
-fn point_bytes(own: &[Value], width: usize) -> u64 {
+fn point_bytes<'a>(own: impl IntoIterator<Item = &'a Value>, width: usize) -> u64 {
     let u = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
     let (mut text, mut allocations) = (0u64, 1u64);
     for v in own {
@@ -4713,7 +4707,7 @@ fn xy_table_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     // Rows with numbers in both fields, and those of them that land on the globe.
     let (mut read, mut placed, mut total) = (0usize, 0usize, 0usize);
     for r in rows(inp, p, "input", ds) {
-        let Some(f) = ds.features.get(r) else { continue };
+        let Some(f) = ds.features.row(r) else { continue };
         total += 1;
         let xy = coordinate(ds.value(r, xi)).zip(coordinate(ds.value(r, yi)));
         read += usize::from(xy.is_some());
@@ -4726,7 +4720,7 @@ fn xy_table_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             .filter(|&c| to.to_lonlat(c).is_some_and(|l| l.is_finite() && l.x.abs() <= 180.0 && l.y.abs() <= max_lat));
         placed += usize::from(pt.is_some());
         // A row without a usable position stays in the layer's table, without a point.
-        out.push_next(pt.map(Geometry::Point), f.attrs.clone());
+        out.push_next(pt.map(Geometry::Point), f.values().cloned().collect());
     }
     // Its points are held in their own system, which exports use by default (#2032 C2e-5).
     if crs != Crs::LonLat {
@@ -5179,7 +5173,7 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
         },
     )?;
     for (r, made) in input_rows.into_iter().zip(simplified) {
-        let Some(f) = ds.features.get(r) else { continue };
+        let Some(f) = ds.features.row(r) else { continue };
         // A feature without geometry has nothing to simplify: left out, and counted.
         let Some((count, (geometry, said))) = made else {
             without += 1;
@@ -5188,7 +5182,7 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
         before += count;
         notes.add(&said);
         after += geometry.coord_count();
-        out.push(Some(geometry), f.attrs.clone());
+        out.push(Some(geometry), f.values().cloned().collect());
     }
     let mut messages = vec![format!("Simplify: {before} → {after} vertices")];
     let mut losses: Vec<rustgis_data::loss::LossMessage> = Vec::new();
@@ -5302,10 +5296,10 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
     let mut remaining_checks = checks;
     let mut hits = Vec::new();
     crate::control::begin(ds.features.len());
-    for (r, feature) in ds.features.iter().enumerate() {
+    for (r, feature) in ds.features.rows().enumerate() {
         crate::control::check()?;
         crate::control::reached(r);
-        let Some(g) = feature.geometry.as_ref() else { continue };
+        let Some(g) = feature.geometry() else { continue };
         let gg = to_geo(g);
         let ext = merc_extent(&gg);
         let mut exhausted = false;
@@ -5330,7 +5324,7 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
     }
     let n = hits.len();
     let mut messages = vec![format!("Selected {n} features in {}", ds.name)];
-    let without = ds.features.iter().filter(|f| f.geometry.is_none()).count();
+    let without = ds.features.rows().filter(|f| f.geometry().is_none()).count();
     if without > 0 {
         messages.push(format!("{without} of {} features lack geometry, so they are not selected", ds.features.len()));
     }
@@ -7772,8 +7766,8 @@ fn export_features(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     // lost on reading.
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
     for r in rs {
-        if let Some(f) = ds.features.get(r) {
-            out.push(f.geometry.clone(), f.attrs.clone());
+        if let Some(f) = ds.features.row(r) {
+            out.push(f.geometry().cloned(), f.values().cloned().collect());
         }
     }
     let n = out.features.len();
@@ -8439,15 +8433,15 @@ fn near_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRes
                 } else {
                     at.map(|c| Coord::new((c.x + 180.0).rem_euclid(360.0) - 180.0, c.y))
                 };
-                Some((near_ds.features.get(j.row)?.id, d, at))
+                Some((near_ds.features.row(j.row)?.id(), d, at))
             });
             Ok::<_, String>(hit)
         },
     )?;
     for (&r, hit) in targets.iter().zip(hits) {
-        let Some(f) = ds.features.get(r) else { continue };
+        let Some(f) = ds.features.row(r) else { continue };
         total += 1;
-        let mut attrs: Vec<Value> = (0..ds.fields.len()).map(|i| f.attrs.get(i).cloned().unwrap_or(Value::Null)).collect();
+        let mut attrs: Vec<Value> = (0..ds.fields.len()).map(|i| f.value(i).clone()).collect();
         match hit {
             Some((fid, d, at)) => {
                 found += 1;
@@ -8461,7 +8455,7 @@ fn near_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRes
             }
             None => attrs.extend([Value::Null, Value::Null, Value::Null, Value::Null]),
         }
-        out.push_next(f.geometry.clone(), attrs);
+        out.push_next(f.geometry().cloned(), attrs);
     }
     result(out, format!("Near: {found} of {total} features have a near feature"))
 }
@@ -8650,9 +8644,9 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         // A memory-capped batch can have fewer than BATCH targets per worker. Take one at a
         // time so its first worker cannot claim the entire batch and leave the others idle.
         let found = crate::parallel::try_map_each_on(batch, target_threads, Vec::new, |cand_buf, _, &tr| {
-            let Some(tf) = target.features.get(tr) else { return Ok(Ok(None)) };
+            let Some(tf) = target.features.row(tr) else { return Ok(Ok(None)) };
             let mut matches: Vec<(usize, Option<f64>)> = Vec::new();
-            if let Some(tg) = tf.geometry.as_ref() {
+            if let Some(tg) = tf.geometry() {
                 let t_ext = tg.extent();
                 let t_geo = if mode == JoinMatch::LargestOverlap { oriented(tg) } else { to_geo(tg) };
                 let at = |idx: usize| join_geoms.get(idx);
@@ -8721,7 +8715,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         })?;
 
         for (&tr, matches) in batch.iter().zip(found) {
-            let Some(tf) = target.features.get(tr) else { continue };
+            let Some(tf) = target.features.row(tr) else { continue };
             let Some(matches) = matches? else { continue };
             let m_count = matches.len();
             total_matches += m_count;
@@ -8729,7 +8723,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
             let mut push_row = |count: i64, joined: Option<Vec<Value>>, metres: Option<f64>| {
                 let mut attrs = Vec::with_capacity(out.fields.len());
                 for i in 0..target_fields_len {
-                    attrs.push(tf.attrs.get(i).cloned().unwrap_or(Value::Null));
+                    attrs.push(tf.value(i).clone());
                 }
                 attrs.push(Value::Int(count));
                 match joined {
@@ -8739,12 +8733,12 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                 if !distance_field.is_empty() {
                     attrs.push(metres.map_or(Value::Null, |m| Value::Float(m / unit_m)));
                 }
-                out.push_next(tf.geometry.clone(), attrs);
+                out.push_next(tf.geometry().cloned(), attrs);
                 written_features += 1;
             };
             let values_of = |jr: usize| -> Vec<Value> {
-                let f = join.features.get(jr);
-                join_field_indices.iter().map(|&ji| f.and_then(|f| f.attrs.get(ji)).cloned().unwrap_or(Value::Null)).collect()
+                let f = join.features.row(jr);
+                join_field_indices.iter().map(|&ji| f.map(|f| f.value(ji).clone()).unwrap_or(Value::Null)).collect()
             };
 
             if m_count == 0 {
@@ -8765,10 +8759,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                 let Some(&(first, d)) = matches.first() else { continue };
                 let mut values = values_of(first);
                 for (k, m) in merges.iter().enumerate() {
-                    let column: Vec<&Value> = matches
-                        .iter()
-                        .map(|(jr, _)| join.features.get(*jr).and_then(|f| f.attrs.get(m.field)).unwrap_or(&Value::Null))
-                        .collect();
+                    let column: Vec<&Value> = matches.iter().map(|(jr, _)| join.features.value(*jr, m.field)).collect();
                     let ty = join.fields.get(m.field).map_or(FieldType::Text, |f| f.ty);
                     let (merged, lost) = m.apply(ty, &column);
                     if let Some(slot) = join_field_indices.iter().position(|&ji| ji == m.field).and_then(|k| values.get_mut(k)) {
@@ -9048,8 +9039,8 @@ fn zonal_stats_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<
         || (),
         |_, _, &r_idx| {
             let none = || vec![crate::rasterops::ZoneStats::default(); bands.len()];
-            let Some(f) = poly_ds.features.get(r_idx) else { return Ok((none(), false, 0, None)) };
-            Ok::<_, String>(match &f.geometry {
+            let Some(f) = poly_ds.features.row(r_idx) else { return Ok((none(), false, 0, None)) };
+            Ok::<_, String>(match f.geometry() {
                 Some(Geometry::Polygon(polys)) if !polys.is_empty() => {
                     // Checked and taken apart into rings, in the run's system as they are.
                     match crate::rasterops::validated_polygon_parts(polys) {
@@ -9057,13 +9048,13 @@ fn zonal_stats_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<
                             let mut failed_parts = Vec::new();
                             let st = crate::rasterops::zonal_statistics_from(r, to, &bands, &rings, &mut failed_parts)?;
                             let detail = (!failed_parts.is_empty())
-                                .then(|| format!("feature {}: raster projection failed for polygon part(s) {failed_parts:?}", f.id));
+                                .then(|| format!("feature {}: raster projection failed for polygon part(s) {failed_parts:?}", f.id()));
                             (st, true, failed_parts.len(), detail)
                         }
-                        Err(e) => (none(), false, 0, Some(format!("feature {}: {e}", f.id))),
+                        Err(e) => (none(), false, 0, Some(format!("feature {}: {e}", f.id()))),
                     }
                 }
-                _ => (none(), false, 0, Some(format!("feature {}: missing or empty geometry", f.id))),
+                _ => (none(), false, 0, Some(format!("feature {}: missing or empty geometry", f.id()))),
             })
         },
     )?;
@@ -9072,7 +9063,7 @@ fn zonal_stats_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<
     let mut skipped_parts = 0usize;
     let mut failure_details = Vec::new();
     for (&r_idx, (stats_by_band, feature_valid, failed_parts, detail)) in target_rows.iter().zip(worked) {
-        let Some(f) = poly_ds.features.get(r_idx) else { continue };
+        let Some(f) = poly_ds.features.row(r_idx) else { continue };
         skipped_parts += failed_parts;
         failure_details.extend(detail);
         // A polygon that couldn't be read has lost its statistics; a feature with no polygon, or
@@ -9085,7 +9076,7 @@ fn zonal_stats_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<
             }
         }
 
-        let mut attrs = f.attrs.clone();
+        let mut attrs: Vec<Value> = f.values().cloned().collect();
         attrs.resize(poly_ds.fields.len(), Value::Null);
         for (b_idx, _, stat, _, _) in &out_fields {
             let b_stats = stats_by_band.get(*b_idx);
@@ -9100,7 +9091,7 @@ fn zonal_stats_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<
             };
             attrs.push(val);
         }
-        out.features.push(rustgis_data::Feature { id: f.id, geometry: f.geometry.clone(), attrs });
+        out.features.push_parts(f.id(), f.geometry().cloned(), attrs);
     }
 
     let n_features = out.features.len();

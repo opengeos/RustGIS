@@ -12,10 +12,21 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
 - **Single Symbol**: one fill, outline and marker for every feature.
 - **Unique Values**: one colour per distinct value of a field. If no field is chosen, the current
   renderer's field is kept when available; otherwise the first available field is used, including
-  text fields. There are up to 64 classes: the first values in numeric order when every value is
+  text fields. There are up to 64 classes by default: the first values in numeric order when every value is
   a number (9, 10, 100, as on a numeric field or a text field of codes), otherwise in text order
   (by character, so `B` before `a`). Features with a value past them draw as
-  `<all other values>`, and a notice says how many and in which order the classes were taken. The
+  `<all other values>`, and a notice says how many and in which order the classes were taken.
+  **Classes**, under the Expression box, keeps more: 64, 128, 256, 512 or 1,000, and a new field or
+  expression keeps the number chosen. By command, `maxClasses` takes any number up to 1,000
+  (`layer.symbology={"type": "unique", "field": "UnidMapFin", "maxClasses": 1000}`); other
+  symbologies refuse it. The Symbology pane lists up to 1,000 classes, and says how many more an
+  imported style has. Past the colour scheme's own colours (Harbour has ten), a qualitative
+  scheme gives the next classes its colours again, lighter or darker (by 12 % and then 24 % in
+  OKLab lightness) and then with the hue turned, so a class and the one a round of colours later
+  never share a colour. A field with hundreds of values, such as a soil map's units, often reads
+  better grouped by an expression, such as the unit code with every digit removed (`PVAe38` and `PVAe1`
+  both give `PVAe`: `replace(replace(UnidMapFin, '1', ''), '2', '')` and so on for each digit),
+  with each group named with `layer.classStyle={"value": "…", "label": "…"}`. The
   legend lists the classes by number when every class is a number, a class renamed by hand in its
   value's place, and otherwise by label without regard to case. Classes that share their label,
   symbol, stacked strokes and stacked fills are one legend entry, in the place of the first of them
@@ -288,7 +299,7 @@ With Unique Values or Graduated Colors, each class in the Symbology pane's list 
 and a legend label. Pick a colour and opacity to give that class its own. Type a label to show in the Layers
 pane and in layout legends instead of the value or range (for example `High income` for
 `1. High income: OECD`); clear it to show the value again. `<all other values>` can be edited the
-same way. The list shows up to 200 classes. A style imported with more says below the list how many
+same way. The list shows up to 1,000 classes. A style imported with more says below the list how many
 it leaves out: the list's limit doesn't change how they're drawn, and `layer.classStyle` edits them,
 a Unique Values class by its `value` (a value listed twice is drawn, and edited, as its first class)
 and a Graduated Colors class by its `index`. Applying the symbology again on the same field keeps
@@ -877,6 +888,16 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   take the place a less important one had. The class's offset applies to every place, and Lock
   keeps the place each label took
   (`labels.placement={"layer": "Cities", "otherPositions": true}`).
+- **Stacked point labels**: a point's label that fits nowhere on one line tries the same places
+  with its text on two lines, broken at the space that leaves the longer line shortest, counted in
+  characters ("Bosnia and" over "Herzegovina"): its own place, then, with **Try other places round
+  the point**, the others. Its lines align as the class's **Line alignment** says. Only where
+  those fail too does a callout move it, on one line, and View Unplaced shows it on one line. Text
+  of one word, or already on several lines (wrapping, or a line break in the value), isn't
+  stacked, nor a label moved by hand, square to a line or along a guide, or of a class showing all
+  labels. Off by default: a label that now fits can take the place a less important one had. Lock
+  keeps it stacked where it was; removing duplicates compares the text on one line
+  (`labels.placement={"layer": "Cities", "stack": true}`).
 - **Other places inside polygons**: a polygon's label goes where its shape fits best inside the
   polygon, as seen on the screen (the point with the most room round it for something as wide and
   tall as the text), so a name sits in the body of a lake or bay rather than against a shore. Where

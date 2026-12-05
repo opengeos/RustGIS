@@ -831,6 +831,9 @@ pub struct Session {
     /// A native transport answer scoped over one synchronous connection.browse dispatch.
     pub(crate) browse_response: Option<(String, String, crate::render::rustgis_tiles::address::Origin)>,
     pub project: Project,
+    pub(crate) basemap_choices: u64,
+    /// Basemap for new maps in a themed interface. Headless sessions inherit the active map's basemap.
+    pub new_map_basemap: Option<rustgis_map::Basemap>,
     pub path: Option<PathBuf>,
     /// What was run in this session (#797), whatever project was open: kept in memory only, so
     /// a saved or shared project carries none of it.
@@ -1504,6 +1507,8 @@ impl Session {
         let open_layout = project.saved_open_layout();
         let mut session = Session {
             project,
+            new_map_basemap: None,
+            basemap_choices: 0,
             path: None,
             log: project_log::SessionLog::default(),
             opened_package: None,
@@ -1688,8 +1693,8 @@ impl Session {
             zones_taken: 0,
             stoppable: false,
         };
-        for text in label_notices {
-            session.notify_text(text, false);
+        for notice in label_notices {
+            session.say_read(notice);
         }
         session.say_unread_styles();
         // A project opened: its layers keep new ids above those field packages hold.
@@ -2001,6 +2006,12 @@ impl Session {
     pub fn map(&self) -> &Map {
         self.project.map()
     }
+
+    /// Counts explicit basemap commands, including those issued directly to the session.
+    pub fn basemap_choices(&self) -> u64 {
+        self.basemap_choices
+    }
+
     pub fn map_mut(&mut self) -> &mut Map {
         self.project.map_mut()
     }
@@ -3719,6 +3730,14 @@ impl Session {
         self.publish_text(text, rustgis_data::diagnostics::Severity::Warning, Some(code));
     }
 
+    /// Says a notice of what a read changed, as a loss when it has a code.
+    pub(crate) fn say_read(&mut self, notice: project::ReadNotice) {
+        match notice.loss {
+            Some(code) => self.notify_loss(code, notice.text),
+            None => self.notify_text(notice.text, false),
+        }
+    }
+
     /// Redacts deferred translations as well as the English notice before retaining them.
     fn publish_text(
         &mut self,
@@ -3792,12 +3811,22 @@ impl Session {
         }
     }
 
-    /// [`Session::say_styles_unread`] and [`Session::say_halos_unread`] of the project just read.
+    /// Says, once, the layout elements a read dropped a turn from, naming their layouts.
+    pub(crate) fn say_turns_dropped(&mut self, layouts: &[(String, usize)]) {
+        if let Some(text) = crate::project::turns_dropped_notice(layouts) {
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedValue, text);
+        }
+    }
+
+    /// [`Session::say_styles_unread`], [`Session::say_halos_unread`] and
+    /// [`Session::say_turns_dropped`] of the project just read.
     pub(crate) fn say_unread_styles(&mut self) {
         let legends = std::mem::take(&mut self.project.styles_unread);
         self.say_styles_unread(legends);
         let layouts = std::mem::take(&mut self.project.halos_unread);
         self.say_halos_unread(&layouts);
+        let layouts = std::mem::take(&mut self.project.turns_dropped);
+        self.say_turns_dropped(&layouts);
     }
 
     /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter

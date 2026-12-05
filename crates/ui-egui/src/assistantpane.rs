@@ -801,8 +801,8 @@ fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .labelled_by(label.id)
             .on_hover_text(explain(held));
     });
-    if let Some(note) = assistant::access_note(app) {
-        ui.add(egui::Label::new(RichText::new(note).small().color(t.amber)).wrap());
+    if let Some((note, color)) = assistant::access_note(app, t) {
+        ui.add(egui::Label::new(RichText::new(note).small().color(color)).wrap());
     }
     if held == AssistantAccess::Full {
         egui::Frame::NONE.fill(t.red.gamma_multiply(0.12)).corner_radius(6).inner_margin(6).stroke(egui::Stroke::new(1.0, t.red)).show(
@@ -1064,16 +1064,16 @@ pub fn approval_details(ui: &mut Ui, app: &RustGisApp, approval: &Approval) {
 }
 
 /// The Markdown of a reply, identified by its place in the conversation.
-pub fn reply(ui: &mut Ui, text: &str, t: &Tokens, i: usize) {
-    markdown(ui, text, t, ui.scope_id().with(("assistant_md", i)));
+pub fn reply(ui: &mut Ui, text: &str, t: &Tokens, i: usize, touch: bool) {
+    markdown(ui, text, t, ui.scope_id().with(("assistant_md", i)), touch);
 }
 
 /// A complete reply and its action row. Returns whether its history icon was clicked.
 pub fn complete_reply(app: &RustGisApp, ui: &mut Ui, text: &str, t: &Tokens, i: usize, touch: bool) -> bool {
-    reply(ui, text, t, i);
+    reply(ui, text, t, i, touch);
     ui.horizontal_wrapped(|ui| {
         let history = assistant::reply_history_icon(app, ui, i, touch);
-        copy_button(ui, tl!("Copy reply"), text);
+        copy_icon(ui, tl!("Copy reply"), text, t, touch);
         history
     })
     .inner
@@ -1214,7 +1214,7 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
     if app.assistant.waiting() {
         // The reply so far, as it streams in.
         if let Some(text) = app.assistant.preview() {
-            reply(ui, text, t, app.assistant.messages().len());
+            reply(ui, text, t, app.assistant.messages().len(), false);
             ui.spinner();
             return;
         }
@@ -1231,7 +1231,7 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
 // Model output is text, never markup to run.
 
 /// `id` stays the same while a reply streams in, so its scroll areas keep their positions.
-fn markdown(ui: &mut Ui, text: &str, t: &Tokens, id: egui::Id) {
+fn markdown(ui: &mut Ui, text: &str, t: &Tokens, id: egui::Id, touch: bool) {
     // A fence's length, language tag and the byte offset of its first line.
     let mut code = None;
     let mut blocks = 0;
@@ -1266,7 +1266,7 @@ fn markdown(ui: &mut Ui, text: &str, t: &Tokens, id: egui::Id) {
             if fence >= length && trimmed.get(fence..).is_some_and(|tail| tail.trim().is_empty()) {
                 let body = text.get(body..start).unwrap_or("");
                 let body = body.strip_suffix("\r\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body);
-                code_block(ui, body, language, t, id.with(("code", blocks)));
+                code_block(ui, body, language, t, id.with(("code", blocks)), touch);
                 code = None;
                 blocks += 1;
             }
@@ -1315,7 +1315,7 @@ fn markdown(ui: &mut Ui, text: &str, t: &Tokens, id: egui::Id) {
     if let Some((_, language, body)) = code {
         let body = text.get(body..).unwrap_or("");
         let body = body.strip_suffix("\r\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body);
-        code_block(ui, body, language, t, id.with(("code", blocks)));
+        code_block(ui, body, language, t, id.with(("code", blocks)), touch);
     }
 }
 
@@ -1528,23 +1528,36 @@ fn bullet(ui: &mut Ui, indent: f32, mark: &str, item: &str, t: &Tokens) {
     });
 }
 
-fn copy_button(ui: &mut Ui, label: &str, text: &str) -> egui::Response {
-    let response = ui.add(egui::Button::new(RichText::new(label).small()).small().wrap());
-    if response.clicked() {
-        ui.ctx().copy_text(text.to_string());
-    }
-    response
+fn copy_icon_size(touch: bool) -> f32 {
+    if touch { crate::chrome::FINGER } else { crate::widgets::FLAT_BUTTON }
 }
 
-fn code_block(ui: &mut Ui, code: &str, language: &str, t: &Tokens, id: egui::Id) {
+fn copy_icon(ui: &mut Ui, label: &str, text: &str, t: &Tokens, touch: bool) {
+    let size = copy_icon_size(touch);
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
+    if let Some(fill) = crate::widgets::row_fill(response.enabled(), &response, t).or_else(|| response.has_focus().then_some(t.hover)) {
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    let glyph_size = if touch { 22.0 } else { 16.0 };
+    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), vec2(glyph_size, glyph_size)), "copy", t.text_dim, t.accent);
+    if response.on_hover_text(label).clicked() {
+        ui.ctx().copy_text(text.to_string());
+    }
+}
+
+fn code_block(ui: &mut Ui, code: &str, language: &str, t: &Tokens, id: egui::Id, touch: bool) {
     egui::Frame::NONE.fill(t.input).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(4).inner_margin(6).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            copy_button(ui, tl!("Copy code"), code);
-            if !language.is_empty() {
-                ui.label(RichText::new(language).small().color(t.text_dim));
-            }
-        });
+        egui::Sides::new().height(copy_icon_size(touch)).shrink_left().wrap().show(
+            ui,
+            |ui| {
+                if !language.is_empty() {
+                    ui.label(RichText::new(language).small().color(t.text_dim));
+                }
+            },
+            |ui| copy_icon(ui, tl!("Copy code"), code, t, touch),
+        );
         egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
             ui.add(egui::Label::new(RichText::new(code).monospace().small()).extend());
         });
@@ -1557,23 +1570,22 @@ fn inline_label(ui: &mut Ui, text: &str, t: &Tokens, size: f32, heading: bool) {
         ui.label(job);
         return;
     }
-    // In a list or quote the text and its action share a column beside the marker.
-    ui.vertical(|ui| {
-        ui.label(job);
-        let copy = tl!("Copy link address");
-        if let [address] = addresses.as_slice() {
-            copy_button(ui, copy, address).on_hover_text(*address);
-        } else {
-            let button = egui::Button::new(RichText::new(copy).small()).small().wrap();
-            egui::Popup::menu(&ui.add(button)).show(|ui| {
-                for address in addresses {
-                    if copy_button(ui, address, address).clicked() {
-                        ui.close();
-                    }
-                }
-            });
+    let line = job.text.clone();
+    let response = ui.add(egui::Label::new(job).sense(egui::Sense::click()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), &line));
+    let copy = tl!("Copy link address");
+    let keyboard_or_accessibility = response.clicked() && !response.clicked_by(egui::PointerButton::Primary);
+    let open = (response.secondary_clicked() || keyboard_or_accessibility).then_some(egui::SetOpenCommand::Bool(true));
+    egui::Popup::menu(&response).open_memory(open).show(|ui| {
+        for address in &addresses {
+            let label = if addresses.len() == 1 { copy } else { address };
+            if crate::widgets::menu_row(ui, "copy", label, "", true).on_hover_text(*address).clicked() {
+                ui.ctx().copy_text((*address).to_string());
+                ui.close();
+            }
         }
     });
+    response.on_hover_text(tl!("Right-click to copy a link address"));
 }
 
 /// A line's layout and the addresses it offers to copy. All model text is displayed literally or
@@ -2254,11 +2266,17 @@ pub(crate) mod tests {
             write.lock().unwrap().insert(key.to_string(), value.to_string());
         }));
         let level = assistant::outside_access(&app, assistant::AGENT_WINDOWS_ACCESS);
-        assert_eq!(level, AssistantAccess::Ask);
+        assert_eq!(level, AssistantAccess::ProjectFolder);
         let mut h = local_agents_harness(app);
         h.state_mut().assistant.agents_access = level;
         h.run();
-        let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("Agent windows now start at Ask")).count();
+        let said = |app: &RustGisApp| {
+            app.session
+                .notices
+                .iter()
+                .filter(|n| n.text.contains("The old automatic approval setting for agent windows has been retired"))
+                .count()
+        };
         assert_eq!(said(h.state()), 1);
         assert_eq!(saved.lock().unwrap().get("assistant_agents_auto").map(String::as_str), Some("off"));
         h.run();
@@ -4093,13 +4111,19 @@ pub(crate) mod tests {
         app.services.save_pref = Some(Box::new(move |k, v| {
             write.lock().unwrap().insert(k.to_string(), v.to_string());
         }));
+        h.state_mut().assistant.loaded = false;
+        h.state_mut().assistant.agent = None;
+        h.run_steps(4);
+        assert_eq!(assistant::access(h.state()), AssistantAccess::ProjectFolder);
+        assert_eq!(h.state().assistant.agent.as_ref().unwrap().access(), AssistantAccess::ProjectFolder);
+        assert!(!saved.lock().unwrap().contains_key("assistant_access"));
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
         h.run_steps(4);
         h.get_by_label("Project folder").click();
         h.run_steps(4);
         assert_eq!(assistant::access(h.state()), AssistantAccess::ProjectFolder);
         assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("project"));
-        const UNSAVED: &str = "This project isn't saved, so it has no folder: the assistant asks, as at Ask.";
+        const UNSAVED: &str = "Asks before opening or writing files until the project is saved.";
         h.get_by_label(UNSAVED);
         let dir = tempfile::tempdir().unwrap();
         h.state_mut().session.run("project.saveAs", &serde_json::json!({"path": dir.path().join("atlas.rgis")})).unwrap();
@@ -4134,6 +4158,10 @@ pub(crate) mod tests {
         h.get_all_by_label("Ask").last().unwrap().click();
         h.run_steps(4);
         assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("ask"));
+        h.state_mut().assistant.loaded = false;
+        h.state_mut().assistant.agent = None;
+        h.run_steps(4);
+        assert_eq!(h.state().assistant.agent.as_ref().unwrap().access(), AssistantAccess::Ask);
     }
 
     /// #307: a reply wider than the pane pushed its edge off the window, so the map covered the
@@ -4428,21 +4456,19 @@ pub(crate) mod tests {
             "See [the guide \\*]({SITE}).\n![Map preview]({IMAGE})\nRead [the notes]({IMAGE} \"Notes\" ).\nOpen [the map](<{SITE}>)."
         );
         let mut h = chat(vec![Entry::Assistant(reply)], "m");
-        for (index, (label, value)) in [
+        for (label, value) in [
             (format!("See the guide * ({SITE})."), SITE),
             (format!("Image: Map preview ({IMAGE})"), IMAGE),
             (format!("Read the notes ({IMAGE})."), IMAGE),
             (format!("Open the map ({SITE})."), SITE),
-        ]
-        .iter()
-        .enumerate()
-        {
-            h.get_by_label(label);
+        ] {
             let no_navigation = |h: &egui_kittest::Harness<'_, RustGisApp>| {
                 assert!(!h.output().platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::OpenUrl(_))));
             };
             no_navigation(&h);
-            h.query_all_by_label("Copy link address").nth(index).unwrap().click();
+            h.get_by_label(&label).click_secondary();
+            h.run_steps(4);
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "Copy link address").click();
             h.step();
             assert!(
                 h.output()
@@ -4453,6 +4479,19 @@ pub(crate) mod tests {
             );
             no_navigation(&h);
         }
+        let mut h = chat(vec![Entry::Assistant(format!("Compare [the guide]({SITE}) and [the image]({IMAGE})."))], "m");
+        h.get_by_label(&format!("Compare the guide ({SITE}) and the image ({IMAGE}).")).click_secondary();
+        h.run_steps(4);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, SITE);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, IMAGE).click();
+        h.step();
+        assert!(
+            h.output()
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| { matches!(command, egui::OutputCommand::CopyText(text) if text == IMAGE) })
+        );
     }
 
     /// A `~~` inside a link's address neither opens nor closes a strike.
@@ -4475,8 +4514,9 @@ pub(crate) mod tests {
     #[test]
     fn reply_display_shows_an_empty_link_as_its_text() {
         use egui_kittest::kittest::Queryable;
-        let h = chat(vec![Entry::Assistant("See [Guide]() here.".into())], "m");
-        assert!(h.query_by_label("See Guide here.").is_some());
+        let mut h = chat(vec![Entry::Assistant("See [Guide]() here.".into())], "m");
+        h.get_by_label("See Guide here.").click_secondary();
+        h.run_steps(4);
         assert!(h.query_by_label("Copy link address").is_none());
     }
 
@@ -4484,7 +4524,9 @@ pub(crate) mod tests {
     #[test]
     fn reply_display_offers_no_cut_address_for_an_escaped_destination() {
         use egui_kittest::kittest::Queryable;
-        let h = chat(vec![Entry::Assistant("See [Guide](https://example.com/a\\)b).".into())], "m");
+        let mut h = chat(vec![Entry::Assistant("See [Guide](https://example.com/a\\)b).".into())], "m");
+        h.get_by_label_contains("See [Guide]").click_secondary();
+        h.run_steps(4);
         assert!(h.query_by_label("Copy link address").is_none());
     }
 
@@ -4494,9 +4536,12 @@ pub(crate) mod tests {
         let code = format!("  SELECT {} FROM Cities;\n\n  -- Keep indentation", "population, ".repeat(40));
         let reply = format!("```sql\n{code}\n```\nOrdinary text.");
         let mut h = chat(vec![Entry::Assistant(reply.clone())], "m");
-        h.get_by_label("sql");
+        let language = h.get_by_label("sql").rect();
         let pane = right_pane(&h);
+        let copy = h.get_by_label("Copy code").rect();
         let block = h.get_by_label(&code).rect();
+        assert!(copy.left() > language.right() && pane.right() - copy.right() < 32.0, "copy icon at the header's right edge");
+        assert!(block.top() - copy.bottom() < 12.0, "compact code header: {copy:?} above {block:?}");
         assert!(block.height() < 60.0, "three unwrapped lines: {block:?}");
         assert!(h.get_by_label("Ordinary text.").rect().right() < pane.right());
         for (button, value) in [("Copy code", code), ("Copy reply", reply)] {
@@ -4558,9 +4603,10 @@ pub(crate) mod tests {
         assert_eq!(right_pane(&h), pane);
         assert!((h.get_by_label("Copy code").rect().top() - code_top).abs() < 0.5);
         push(&mut h, "atlas)");
-        h.get_by_label("Guide (https://example.com/atlas)");
-        h.get_by_label("Copy link address");
         assert_eq!(right_pane(&h), pane);
         assert!((h.get_by_label("Copy code").rect().top() - code_top).abs() < 0.5);
+        h.get_by_label("Guide (https://example.com/atlas)").click_secondary();
+        h.run_steps(4);
+        h.get_by_label("Copy link address");
     }
 }

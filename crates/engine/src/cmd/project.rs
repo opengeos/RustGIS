@@ -407,8 +407,8 @@ fn reset(s: &mut Session, p: Project) {
     // Reads begun for the previous project aren't joined by the new one's layers.
     #[cfg(not(target_arch = "wasm32"))]
     s.zarr_reads.forget_shared(None);
-    for text in s.project.take_read_notices(&crate::project::ALL_PARTS) {
-        s.notify_text(text, false);
+    for notice in s.project.take_read_notices(&crate::project::ALL_PARTS) {
+        s.say_read(notice);
     }
     s.say_unread_styles();
     s.opened_package = None;
@@ -713,7 +713,11 @@ fn reset(s: &mut Session, p: Project) {
 }
 
 fn new(s: &mut Session, p: &Value) -> CmdResult {
-    reset(s, Project::new(super::ps(p, "name").unwrap_or("Untitled")));
+    let mut project = Project::new(super::ps(p, "name").unwrap_or("Untitled"));
+    if let Some(basemap) = s.new_map_basemap {
+        project.map_mut().basemap = basemap;
+    }
+    reset(s, project);
     s.path = None;
     Ok(Value::Null)
 }

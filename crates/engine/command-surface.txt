@@ -209,7 +209,7 @@ labels.fonts search?
 labels.lock on?
 labels.move layer? class? feature? row? to
 labels.pause on?
-labels.placement layer? class? position? to? side? offset? repeat? lineOffset? otherPositions? fit? abbreviations? showAll? weight? obstacleWeight? clearance? removeDuplicates? callout? guide?
+labels.placement layer? class? position? to? side? offset? repeat? lineOffset? otherPositions? stack? fit? abbreviations? showAll? weight? obstacleWeight? clearance? removeDuplicates? callout? guide?
 labels.resetMoved layer? class? all?
 labels.scaleRange layer? class? min? max? clear?
 labels.style layer? class? size? color? halo? haloColor? haloWidth? spacing? stretch? bold? italic? font? background? wrapChar? wrapLength? lineAlign?
@@ -280,7 +280,7 @@ layer.sizeBy layer? field? min? max? minSize? maxSize? scaling?
 layer.strokeLevels layer? on
 layer.swipe layer? position? off?
 layer.symbolBy layer? size? fill? stroke? strokeWidth? angle?
-layer.symbology layer? type field? expression? classes? method? breaks? ramp? min? max? minSize? maxSize?
+layer.symbology layer? type field? expression? classes? maxClasses? method? breaks? ramp? min? max? minSize? maxSize?
 layer.template template name?
 layer.transparency layer? value
 layer.visibility layer? visible?
