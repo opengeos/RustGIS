@@ -9429,7 +9429,6 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
             .iter()
             .map(|n| n.text.clone())
             .filter(|t| t.contains("with no value") || t.contains("values outside"))
-            .map(|t| t.split(':').next().unwrap_or_default().to_string())
             .collect::<Vec<_>>();
         s.notices.clear();
         said
@@ -9444,7 +9443,7 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
         t
     };
     let landed = [
-        "'holes' has 5 cell(s) with no value",
+        "'holes' has 5 cell(s) with no value: its texture takes them at the model's mean height, as level ground, so the texture beside them is of that ground, and they get none",
         "'odd' holds values outside -500 to 9000 (as low as -32768). Depths, as in a bathymetry, are real and drawn as they are; a no-data the file doesn't declare, such as -32768, is drawn as cliffs. Check DEM (checkDem) finds where the values are, and raster.mask hides those that aren't terrain",
     ];
 
@@ -9473,6 +9472,35 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
     said(&mut t);
     land(&mut t);
     assert_eq!(said(&mut t), landed, "a project given back says its reliefs as they land");
+
+    // Its pixels land before a script whose time export looks at them, and the script then fails.
+    let export_then_fail = |to: &std::path::Path, then: &str| {
+        let mut t = open(&downloaded);
+        said(&mut t);
+        t.map_mut().sync_sources(&rustgis_geom::Extent::new(-180.0, -90.0, 180.0, 90.0), 1000.0, true);
+        let script = [
+            format!("time.set {}", json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})),
+            format!("time.export {}", json!({"path": to.display().to_string(), "width": 64, "height": 48})),
+            then.to_string(),
+        ]
+        .join(
+            "
+",
+        );
+        assert!(t.run("script.run", &json!({"script": script})).is_err());
+        let during = said(&mut t);
+        t.notice_landed_rasters();
+        let after = said(&mut t);
+        t.notice_landed_rasters();
+        assert!(said(&mut t).is_empty(), "said once at most");
+        (during, after)
+    };
+    // The export's file written: what it said stays with it, and isn't said again.
+    let failing = format!("layer.remove {}", json!({"layer": "No such layer"}));
+    assert_eq!(export_then_fail(&dir.join("frames2.zip"), &failing), (landed.map(String::from).to_vec(), Vec::new()));
+    // The export's file not written: what it said goes with the script, and is said at the next look.
+    let unwritable = dir.join("no such folder").join("frames.zip");
+    assert_eq!(export_then_fail(&unwritable, "# nothing after"), (Vec::new(), landed.map(String::from).to_vec()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

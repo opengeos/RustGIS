@@ -14,6 +14,7 @@ use rustgis_map::{ClassMethod, Ramp, RasterDefaults};
 use serde_json::{Value, json};
 
 use super::{b, f, ps};
+use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// Largest file opened from its contents (a browser upload): 512 MiB, or 256 MiB in the browser.
@@ -1494,14 +1495,14 @@ fn holes_said(layer: &str, holes: usize) -> crate::notice_text::NoticeText {
     )
 }
 
-/// The layers to name in a notice of several textures' holes; the rest are counted.
+/// The layers to name in a notice of several Shaded Reliefs (their textures' holes, their values
+/// outside a land elevation); the rest are counted.
 const HOLES_NAMED: usize = 5;
 
 /// One notice for the holes of several layers' textures (`holes`, each layer's name and count):
 /// how many layers, then the first [`HOLES_NAMED`] with their counts, and how many more. Layer names
 /// stay literal; the phrases translate.
-fn holes_said_of_many(holes: &[(String, usize)]) -> crate::notice_text::NoticeText {
-    use crate::notice_text::NoticeText;
+fn holes_said_of_many(holes: &[(String, usize)]) -> NoticeText {
     let named = NoticeText::list(
         holes
             .iter()
@@ -1518,8 +1519,10 @@ fn holes_said_of_many(holes: &[(String, usize)]) -> crate::notice_text::NoticeTe
     )
 }
 
-/// Whether a layer is drawn as a Shaded Relief and its pixels are still being read, so neither its
-/// texture's holes nor its values outside a land elevation can be told yet.
+/// Whether a layer is drawn as a Shaded Relief and its pixels are still being read, so its values
+/// outside a land elevation can't be told yet, nor, when they are downloaded whole, its texture's
+/// holes. A relief read in place is recorded too, for its values (as `raster.symbology` says them
+/// from what it holds); its texture isn't drawn, so no holes are said of it ([`texture_holes`]).
 fn relief_landing(l: &rustgis_map::Layer) -> bool {
     let Some(rl) = l.raster.as_ref().filter(|rl| rl.is_reading()) else { return false };
     matches!(rl.style.renderer, RasterRenderer::ShadedRelief { .. })
@@ -1547,68 +1550,77 @@ fn relief_notice(s: &mut Session, id: u32, r: &Raster) {
     let Some(l) = s.map().layer(id) else { return };
     let Some(RasterRenderer::ShadedRelief { band, .. }) = l.raster.as_ref().map(|rl| &rl.style.renderer) else { return };
     let Some(odd) = r.bands.get(*band).and_then(|b| outside_land_elevations(&b.stats)) else { return };
-    let text = out_of_range_said(&l.name, &odd);
-    s.notify(text, false);
+    let text = out_of_range_said(&l.name, odd);
+    s.notify_text(text, false);
 }
 
 /// What of a band's statistics lies outside [`rustgis_analysis::PLAUSIBLE_ELEVATION`] ("as low
 /// as -32768", "as high as 65535", or both), or none when all of it lies within or the band has no
-/// values.
-fn outside_land_elevations(stats: &raster::BandStats) -> Option<String> {
+/// values. The phrases translate; the values stay literal.
+fn outside_land_elevations(stats: &raster::BandStats) -> Option<NoticeText> {
     let (lowest, highest) = rustgis_analysis::PLAUSIBLE_ELEVATION;
     if stats.count == 0 {
         return None;
     }
-    let mut odd = Vec::new();
-    if stats.min < lowest {
-        odd.push(format!("as low as {}", stats.min));
+    let low = (stats.min < lowest).then(|| NoticeText::format("as low as {value}", [("value", stats.min.to_string().into())]));
+    let high = (stats.max > highest).then(|| NoticeText::format("as high as {value}", [("value", stats.max.to_string().into())]));
+    match (low, high) {
+        (Some(low), Some(high)) => Some(NoticeText::format("{low} and {high}", [("low", low), ("high", high)])),
+        (low, high) => low.or(high),
     }
-    if stats.max > highest {
-        odd.push(format!("as high as {}", stats.max));
-    }
-    (!odd.is_empty()).then(|| odd.join(" and "))
 }
 
 /// The values outside a land elevation a layer's Shaded Relief is drawn from (see
 /// [`outside_land_elevations`]), from its band's statistics, read with its pixels (no pass over the
 /// cells): none when it isn't drawn as a Shaded Relief, its pixels aren't held, or they all lie
 /// within.
-fn relief_outside_land(l: &rustgis_map::Layer) -> Option<String> {
+fn relief_outside_land(l: &rustgis_map::Layer) -> Option<NoticeText> {
     let rl = l.raster.as_ref()?;
     let RasterRenderer::ShadedRelief { band, .. } = rl.style.renderer else { return None };
     outside_land_elevations(&rl.data.as_ref()?.bands.get(band)?.stats)
 }
 
-/// What to do about values outside a land elevation, said after the layers that hold them.
-const OUT_OF_RANGE_ADVICE: &str = "Depths, as in a bathymetry, are real and drawn as they are; a no-data the file doesn't declare, such as -32768, is drawn as cliffs. Check DEM (checkDem) finds where the values are, and raster.mask hides those that aren't terrain";
+/// The land elevation's lowest and highest, as a notice's literal arguments.
+fn land_elevation_args() -> [(&'static str, NoticeText); 2] {
+    let (lowest, highest) = rustgis_analysis::PLAUSIBLE_ELEVATION;
+    [("lowest", lowest.to_string().into()), ("highest", highest.to_string().into())]
+}
 
 /// The notice of one layer's Shaded Relief drawn from values outside a land elevation (`odd`, as
-/// [`outside_land_elevations`] gives it).
-fn out_of_range_said(layer: &str, odd: &str) -> String {
-    let (lowest, highest) = rustgis_analysis::PLAUSIBLE_ELEVATION;
-    format!("'{layer}' holds values outside {lowest} to {highest} ({odd}). {OUT_OF_RANGE_ADVICE}")
+/// [`outside_land_elevations`] gives it). The layer's name stays literal.
+fn out_of_range_said(layer: &str, odd: NoticeText) -> NoticeText {
+    NoticeText::format(
+        "'{layer}' holds values outside {lowest} to {highest} ({values}). Depths, as in a bathymetry, are real and drawn as they are; a no-data the file doesn't declare, such as -32768, is drawn as cliffs. Check DEM (checkDem) finds where the values are, and raster.mask hides those that aren't terrain",
+        [("layer", layer.to_string().into()), ("values", odd)].into_iter().chain(land_elevation_args()),
+    )
 }
 
 /// One notice for several layers' Shaded Reliefs drawn from values outside a land elevation
 /// (`odd`, each layer's name and values): how many layers, the first [`HOLES_NAMED`] with their
-/// values, and how many more.
-fn out_of_range_said_of_many(odd: &[(String, String)]) -> String {
-    let (lowest, highest) = rustgis_analysis::PLAUSIBLE_ELEVATION;
-    let mut named = odd.iter().take(HOLES_NAMED).map(|(layer, values)| format!("'{layer}' ({values})")).collect::<Vec<_>>().join(", ");
-    if let more @ 1.. = odd.len().saturating_sub(HOLES_NAMED) {
-        named = format!("{named} and {more} more");
-    }
-    format!("{} Shaded Reliefs hold values outside {lowest} to {highest}: {named}. {OUT_OF_RANGE_ADVICE}", odd.len())
+/// values, and how many more. Layer names stay literal; the phrases translate.
+fn out_of_range_said_of_many(odd: &[(String, NoticeText)]) -> NoticeText {
+    let named =
+        NoticeText::list(odd.iter().take(HOLES_NAMED).map(|(layer, values)| {
+            NoticeText::format("'{layer}' ({values})", [("layer", layer.clone().into()), ("values", values.clone())])
+        }));
+    let named = match odd.len().saturating_sub(HOLES_NAMED) {
+        0 => named,
+        more => NoticeText::format("{names} and {n} more", [("names", named), ("n", more.to_string().into())]),
+    };
+    NoticeText::format(
+        "{count} Shaded Reliefs hold values outside {lowest} to {highest}: {layers}. Depths, as in a bathymetry, are real and drawn as they are; a no-data the file doesn't declare, such as -32768, is drawn as cliffs. Check DEM (checkDem) finds where the values are, and raster.mask hides those that aren't terrain",
+        [("count", odd.len().to_string().into()), ("layers", named)].into_iter().chain(land_elevation_args()),
+    )
 }
 
 /// One notice for the Shaded Reliefs in `odd` drawn from values outside a land elevation (each
 /// layer's name and values): one layer's in its own words, as `raster.symbology` says it, several
 /// layers' with how many and the first few with their values.
-fn say_out_of_range(s: &mut Session, odd: &[(String, String)]) {
+fn say_out_of_range(s: &mut Session, odd: &[(String, NoticeText)]) {
     match odd {
         [] => {}
-        [(layer, values)] => s.notify(out_of_range_said(layer, values), false),
-        _ => s.notify(out_of_range_said_of_many(odd), false),
+        [(layer, values)] => s.notify_text(out_of_range_said(layer, values.clone()), false),
+        _ => s.notify_text(out_of_range_said_of_many(odd), false),
     }
 }
 
@@ -1730,7 +1742,7 @@ pub(crate) fn say_landed_reliefs(s: &mut Session) {
     if s.reliefs_landing.is_empty() {
         return;
     }
-    let (mut still, mut holes, mut odd) = (std::collections::HashSet::new(), Vec::new(), Vec::new());
+    let (mut still, mut holes, mut odd, mut said) = (std::collections::HashSet::new(), Vec::new(), Vec::new(), Vec::new());
     for (instance, id) in std::mem::take(&mut s.reliefs_landing) {
         let Some(map) = s.project.maps.iter().find(|m| m.instance_id() == instance) else {
             still.insert((instance, id));
@@ -1741,15 +1753,24 @@ pub(crate) fn say_landed_reliefs(s: &mut Session) {
             still.insert((instance, id));
             continue;
         }
-        let n = texture_holes(l);
+        let (n, values) = (texture_holes(l), relief_outside_land(l));
+        if n > 0 || values.is_some() {
+            said.push((instance, id));
+        }
         if n > 0 {
             holes.push((l.name.clone(), n));
         }
-        if let Some(values) = relief_outside_land(l) {
+        if let Some(values) = values {
             odd.push((l.name.clone(), values));
         }
     }
     s.reliefs_landing = still;
+    // Said in a command, by the index of its first notice: the command, failing, gives back those
+    // whose notice it withdraws (see `Session::reliefs_said`).
+    if s.depth > 0 && (!holes.is_empty() || !odd.is_empty()) {
+        let at = s.notices_given;
+        s.reliefs_said.extend(said.into_iter().map(|entry| (at, entry)));
+    }
     say_holes(s, &holes);
     say_out_of_range(s, &odd);
 }
