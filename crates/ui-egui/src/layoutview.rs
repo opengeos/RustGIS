@@ -301,7 +301,9 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
     if !app.layout.typing_order.iter().copied().eq(layouts.iter().map(Layout::instance_id)) {
         let was = std::mem::replace(&mut app.layout.typing_order, layouts.iter().map(Layout::instance_id).collect());
         let now = &app.layout.typing_order;
-        let follow = |(l, id, field): format::DraftKey| Some((now.iter().position(|m| Some(m) == was.get(l))?, id, field));
+        let place = |l: usize| now.iter().position(|m| Some(m) == was.get(l));
+        let follow = |(l, id, field): format::DraftKey| Some((place(l)?, id, field));
+        app.layout.drawn = app.layout.drawn.and_then(|(l, id)| Some((place(l)?, id)));
         let typing = std::mem::take(&mut app.layout.typing);
         app.layout.typing = typing.into_iter().filter_map(|(key, text)| Some((follow(key)?, text))).collect();
         // What a field sent goes with it, so a refused text isn't sent as new.

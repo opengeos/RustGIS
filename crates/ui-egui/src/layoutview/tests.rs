@@ -4262,6 +4262,25 @@ fn moving_the_open_layout_does_not_reopen_format() {
 }
 
 #[test]
+fn moving_a_layout_keeps_the_draft_in_the_open_format_field() {
+    let mut app = RustGisApp::with_sample();
+    for name in ["First", "Second"] {
+        app.run("layout.new", json!({"name": name})).unwrap();
+    }
+    let before = app.session.active_layout.unwrap();
+    let element = app.session.project.layouts[before].elements.iter().find(|e| e.name == "Title").unwrap();
+    let (id, original) = (element.id, element.kind.clone());
+    app.layout.drawn = Some((before, id));
+    app.layout.typing.insert((before, id, "text".into()), "Still typing".into());
+    app.run("layout.move", json!({"name": "Second", "to": 0})).unwrap();
+    let after = app.session.active_layout.unwrap();
+    assert_ne!(before, after);
+    super::save_drafts(&mut app);
+    assert_eq!(app.layout.typing.get(&(after, id, "text".into())).map(String::as_str), Some("Still typing"));
+    assert_eq!(app.session.project.layouts[after].element(id).unwrap().kind, original);
+}
+
+#[test]
 fn nudge_undo_keys_follow_the_layout_when_it_moves() {
     let mut app = RustGisApp::with_sample();
     for name in ["First", "Second"] {
