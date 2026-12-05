@@ -558,7 +558,6 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                 app.layout.key = Some(key);
                 let pause = redraw_pause(started.elapsed());
                 app.layout.page_wait = Some(PageWait { landed, frames: true, drawn: None, pause });
-                app.layout.text_losses = None;
                 if app.layout.page_error.as_ref() != Some(&error) {
                     let said =
                         crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", &layout.name), ("error", &error)]);

@@ -60,6 +60,7 @@ fn a_page_that_cannot_be_drawn_says_so_once_and_keeps_the_picture_before() {
     h.run_steps(5);
     assert_eq!(failures(&h).len(), 1, "{:?}", h.state().session.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
     assert!(h.state().layout.texture.is_some(), "the picture drawn before stays");
+    assert!(h.state().layout.text_losses.is_some(), "and what the Format pane says of its texts");
     assert!(h.state().layout.key.is_some_and(|k| k.0 == h.state().session.revision), "not tried again on every frame");
     assert_eq!(super::tests::busy_marks(&h), 0, "a page that failed isn't still loading");
 
