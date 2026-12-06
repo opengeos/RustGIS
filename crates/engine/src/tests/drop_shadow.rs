@@ -112,3 +112,19 @@ fn a_raster_layers_saved_shadow_is_said() {
     );
     assert_eq!(said, [(LossCode::ChangedRepaired, want)]);
 }
+
+/// A shadow out of range in an offline snapshot is said when the project opens, as its labels are.
+#[test]
+fn an_offline_snapshots_shadow_out_of_range_is_said_on_open() {
+    let text = include_str!("../../../../schema/fixtures/layer_shadow.rgis");
+    let mut file: serde_json::Value = serde_json::from_str(text).unwrap();
+    let mut data = file["maps"][0].clone();
+    data["layers"][0]["shadow"]["opacity"] = json!(3.0);
+    let extent = json!({"min_x": 0.0, "min_y": 0.0, "max_x": 1.0, "max_y": 1.0});
+    file["offline_areas"] = json!([{"name": "Field", "map": "Map", "extent": extent, "created": 0.0, "data": data}]);
+    let mut p = Project::from_json(&file.to_string()).unwrap();
+    let said: Vec<_> =
+        p.take_read_notices(&crate::project::ALL_PARTS).into_iter().filter(|n| n.text.english().contains("shadow")).collect();
+    assert_eq!(said.len(), 1, "{:?}", said.iter().map(|n| n.text.english()).collect::<Vec<_>>());
+    assert_eq!(said[0].loss, Some(LossCode::ChangedRepaired));
+}

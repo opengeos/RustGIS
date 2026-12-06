@@ -21,7 +21,8 @@ use crate::canvas::Canvas;
 /// a shadow that wouldn't show (nothing drawn, no opacity, all of it off the canvas) included.
 pub(crate) fn under(target: &mut Canvas, s: &DropShadow, ppp: f32) -> bool {
     let cast = if target.is_recording() {
-        target.with_replayed(|drawn| cast(drawn, s, ppp)).unwrap_or(Cast::Nothing)
+        // `None`: a picture the replay needs couldn't be allocated.
+        target.with_replayed(|drawn| cast(drawn, s, ppp)).unwrap_or(Cast::NoMemory)
     } else {
         cast(target.pixels(), s, ppp)
     };
@@ -85,7 +86,9 @@ pub(crate) fn cast(drawn: &Pixmap, s: &DropShadow, ppp: f32) -> Cast {
     }
     let (bw, bh) = ((gx1 - gx0 + 1) as usize, (gy1 - gy0 + 1) as usize);
     let mut alpha: Vec<f32> = Vec::new();
-    if bw.checked_mul(bh).is_none_or(|n| alpha.try_reserve_exact(n).is_err()) {
+    // Past what memory allows (a large picture with a wide blur), it isn't worked out: the layer
+    // is drawn without it, and that is said.
+    if bw.checked_mul(bh).is_none_or(|n| n > grid_limit() || alpha.try_reserve_exact(n).is_err()) {
         return Cast::NoMemory;
     }
     // Each cell takes the drawn alpha the offset brings there, between the four pixels nearest.
@@ -134,14 +137,43 @@ pub(crate) fn cast(drawn: &Pixmap, s: &DropShadow, ppp: f32) -> Cast {
     Cast::Shadow { pixmap: out, x: ox0 as i32, y: oy0 as i32 }
 }
 
+/// The cells of the grid a shadow is worked out on when the memory isn't known.
+const GRID_FLOOR: usize = 1 << 24;
+
+/// The cells a shadow's grid may hold, each an `f32` and a pixel of its picture (8 bytes), as the
+/// memory left allows ([`rustgis_data::memory::planned`]).
+fn grid_limit() -> usize {
+    #[cfg(test)]
+    if let Some(n) = GRID_LIMIT.with(std::cell::Cell::get) {
+        return n;
+    }
+    rustgis_data::memory::planned(GRID_FLOOR, usize::MAX, 8)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The cells a shadow's grid may hold, set for a test.
+    static GRID_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// A transparent `w` × `h` picture, reserved without aborting; `None` when it can't be.
-fn try_pixmap(w: u32, h: u32) -> Option<Pixmap> {
+pub(crate) fn try_pixmap(w: u32, h: u32) -> Option<Pixmap> {
     let size = IntSize::from_wh(w, h)?;
     let n = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let mut data = Vec::new();
     data.try_reserve_exact(n).ok()?;
     data.resize(n, 0);
     Pixmap::from_vec(data, size)
+}
+
+/// An empty `w` × `h` mask, reserved without aborting; `None` when it can't be.
+pub(crate) fn try_mask(w: u32, h: u32) -> Option<tiny_skia::Mask> {
+    let size = IntSize::from_wh(w, h)?;
+    let n = (w as usize).checked_mul(h as usize)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(n).ok()?;
+    data.resize(n, 0);
+    tiny_skia::Mask::from_vec(data, size)
 }
 
 /// The first and last column and row where `pm` isn't transparent; `None` if it is all clear.
@@ -234,6 +266,20 @@ mod tests {
         let between = across.iter().filter(|a| (1..127).contains(*a)).count();
         assert!(between >= 4, "a soft edge, {across:?}");
         assert!(across[0] > 100 && across[13] == 0, "{across:?}");
+    }
+
+    /// A grid past the memory planned for it isn't worked out: the layer is left as drawn, and
+    /// `under` says the shadow is left out.
+    #[test]
+    fn a_grid_past_the_memory_planned_casts_no_shadow() {
+        let mut c = square_on(Canvas::new(60, 60).unwrap());
+        let before = c.pixmap().clone();
+        GRID_LIMIT.with(|l| l.set(Some(100)));
+        let left_out = !under(&mut c, &hard(), 1.0);
+        GRID_LIMIT.with(|l| l.set(None));
+        assert!(left_out);
+        assert_eq!(c.pixmap().data(), before.data());
+        assert!(under(&mut c, &hard(), 1.0), "within it, it is cast");
     }
 
     #[test]

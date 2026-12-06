@@ -4975,14 +4975,14 @@ fn extrusions_tilted(
             continue;
         }
         let Some(x) = layer.extrusion.clone() else { continue };
-        // Stood up apart from the layer's flat drawing, they cast none of its drop shadow (#3734).
-        if layer.shadow.is_some() {
-            approximations::shadow_not_stood_up(&layer.name);
-        }
         // The layer's transparency and its groups' (#1669): the layer fades as a whole.
         let opacity = (layer.opacity() * group_opacity.get(&layer.id).copied().unwrap_or(1.0)).clamp(0.0, 1.0);
         if opacity <= 0.0 {
             continue;
+        }
+        // Stood up apart from the layer's flat drawing, they cast none of its drop shadow (#3734).
+        if layer.shadow.is_some_and(|s| s.drawn().shows()) {
+            approximations::shadow_not_stood_up(&layer.name);
         }
         let mut rows = layer.drawn_rows_with(scale, env);
         // A masked or swiped layer's features stand up where its ground shows them.

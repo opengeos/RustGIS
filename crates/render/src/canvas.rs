@@ -157,14 +157,14 @@ impl Canvas {
 
     /// What a recording canvas kept, drawn back onto its own pixels (empty once placed) for `f`
     /// to read, then cleared: a layer's drop shadow is cast from it ([`crate::shadow`]). `None`
-    /// on one that doesn't record.
+    /// on one that doesn't record, or when a group's own pixels couldn't be allocated.
     pub(crate) fn with_replayed<R>(&mut self, f: impl FnOnce(&Pixmap) -> R) -> Option<R> {
         self.flush();
         let Some(r) = &self.rec else { return None };
-        r.drawing.replay_onto(&mut self.pm);
-        let read = f(&self.pm);
+        let drawn = r.drawing.replay_onto(&mut self.pm);
+        let read = drawn.then(|| f(&self.pm));
         self.pm.fill(tiny_skia::Color::TRANSPARENT);
-        Some(read)
+        read
     }
 
     /// Keeps `pic`, its top left at (`x`, `y`) on the canvas's pixels, beneath everything a

@@ -506,22 +506,26 @@ pub(crate) fn shadow_notices<'a>(
             _ => {}
         }
     }
+    use crate::notice_text::NoticeText;
+    // The count and the names as arguments, so the sentence is translated.
+    let say = |key: &'static str, list: &[&String]| {
+        let text = NoticeText::format(key, [("n", list.len().to_string().into()), ("names", names(list).into())]);
+        (rustgis_data::loss::LossCode::ChangedRepaired, text)
+    };
     let mut notices = Vec::new();
     if !held.is_empty() {
-        notices.push(format!(
-            "{} layer(s) ({}): the drop shadow's offset, blur or opacity is out of range, so it is drawn held to its range (the next change to the shadow keeps that)",
-            held.len(),
-            names(&held)
+        notices.push(say(
+            "{n} layer(s) ({names}): the drop shadow's offset, blur or opacity is out of range, so it is drawn held to its range (the next change to the shadow keeps that)",
+            &held,
         ));
     }
     if !raster.is_empty() {
-        notices.push(format!(
-            "{} layer(s) ({}): a raster layer casts no drop shadow, so the one saved with it isn't drawn (layer.shadow with \"off\": true clears it)",
-            raster.len(),
-            names(&raster)
+        notices.push(say(
+            "{n} layer(s) ({names}): a raster layer casts no drop shadow, so the one saved with it isn't drawn (layer.shadow with \"off\": true clears it)",
+            &raster,
         ));
     }
-    notices.into_iter().map(|m| (rustgis_data::loss::LossCode::ChangedRepaired, m.into())).collect()
+    notices
 }
 
 /// The layers a notice names; the rest are counted.

@@ -163,6 +163,11 @@ impl DropShadow {
         Ok(())
     }
 
+    /// Whether it shows: its opacity and its colour's alpha above 0.
+    pub fn shows(&self) -> bool {
+        self.opacity > 0.0 && self.color.0[3] > 0
+    }
+
     /// The shadow drawn: each setting held to its range (a file edited by hand may hold any
     /// number; one that isn't a number takes the default), as [`DropShadow::check`] would have it.
     pub fn drawn(&self) -> DropShadow {

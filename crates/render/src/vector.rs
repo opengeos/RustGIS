@@ -387,12 +387,10 @@ impl Drawing {
     }
 
     /// Draws what is kept so far back onto `pm` ([`replay`]); the items of groups still open are
-    /// drawn as they are, without the group's opacity, blend or clip.
-    pub(crate) fn replay_onto(&self, pm: &mut Pixmap) {
-        replay(&self.items, pm, Transform::identity());
-        for g in &self.open {
-            replay(&g.items, pm, g.transform);
-        }
+    /// drawn as they are, without the group's opacity, blend or clip. False when a group's own
+    /// pixels couldn't be allocated.
+    pub(crate) fn replay_onto(&self, pm: &mut Pixmap) -> bool {
+        replay(&self.items, pm, Transform::identity()) && self.open.iter().all(|g| replay(&g.items, pm, g.transform))
     }
 
     /// The items, every group ended.
@@ -533,8 +531,9 @@ pub(crate) fn without_layers(items: Vec<Item>) -> Vec<Item> {
 
 /// Draws `items` (moved by `base`) back onto pixels with tiny-skia: for a layer's drop shadow
 /// cast from its recording ([`crate::shadow`]), and for tests comparing a recording with what the
-/// renderer draws.
-pub(crate) fn replay(items: &[Item], pm: &mut Pixmap, base: Transform) {
+/// renderer draws. False, and drawn only in part, when a group's own pixels or mask couldn't be
+/// allocated (reserved without aborting).
+pub(crate) fn replay(items: &[Item], pm: &mut Pixmap, base: Transform) -> bool {
     use tiny_skia::{GradientStop, Paint, PixmapPaint, Point, SpreadMode};
     let paint = |c: Color| {
         let mut p = Paint::default();
@@ -609,10 +608,12 @@ pub(crate) fn replay(items: &[Item], pm: &mut Pixmap, base: Transform) {
                     None => canvas,
                 };
                 let shift = Transform::from_translate(-(area.x() as f32), -(area.y() as f32));
-                let Some(mut own) = Pixmap::new(area.width(), area.height()) else { continue };
-                replay(&g.items, &mut own, shift.pre_concat(base.pre_concat(g.transform)));
+                let Some(mut own) = crate::shadow::try_pixmap(area.width(), area.height()) else { return false };
+                if !replay(&g.items, &mut own, shift.pre_concat(base.pre_concat(g.transform))) {
+                    return false;
+                }
                 if let Some(c) = &g.clip {
-                    let Some(mut m) = tiny_skia::Mask::new(area.width(), area.height()) else { continue };
+                    let Some(mut m) = crate::shadow::try_mask(area.width(), area.height()) else { return false };
                     m.fill_path(&c.path, c.rule, true, shift.pre_concat(base.pre_concat(c.transform)));
                     own.apply_mask(&m);
                 }
@@ -621,6 +622,7 @@ pub(crate) fn replay(items: &[Item], pm: &mut Pixmap, base: Transform) {
             }
         }
     }
+    true
 }
 
 #[cfg(test)]
