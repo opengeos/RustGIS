@@ -180,6 +180,29 @@ fn a_lock_whose_form_is_gone_keeps_its_place_as_built() {
     }
 }
 
+/// A lock names the place and the form a label took, a step down towards the minimum: an
+/// expression that gives the label another size afterwards gets that form at the new size.
+#[test]
+fn a_lock_keeps_the_form_it_took_whatever_size_an_expression_gives_later() {
+    let (mut m, id) = shrinking(NAME, false);
+    class(&mut m, id).other_positions = true;
+    class(&mut m, id).by.size = Some("12".into());
+    let v = view();
+    m.label_display.locked = true;
+    placed(&mut m, &v, NAME);
+    // 9 places a form (its own and 8 round the point): the first form below its size, at its own place.
+    for (_, w) in m.label_lock.as_mut().unwrap() {
+        w.place = 9;
+    }
+    // 12 down to 6 in three steps, 10 for the first; 15 down to 6 (0.8 of it), and 20 (0.767).
+    for (size, wanted) in [("12", 10.0), ("15", 12.0), ("20", 20.0 * (1.0 - (1.0 - 6.0 / 20.0) / 3.0))] {
+        class(&mut m, id).by.size = Some(size.into());
+        let l = placed(&mut m, &v, NAME).unwrap();
+        assert!((l.size - wanted).abs() < 0.01, "size {size}: {} instead of {wanted}", l.size);
+        assert_eq!(l.text, NAME);
+    }
+}
+
 #[test]
 fn a_label_that_fits_keeps_its_size() {
     let (mut m, id) = shrinking(NAME, false);
