@@ -581,8 +581,8 @@ pub(crate) fn results_folder(s: &Session) -> Result<PathBuf, String> {
 /// Writes a result called `out` to a new file in `folder` (made when it isn't there), under the
 /// first of its names with neither a TIFF nor a PAM companion (`out.tif`, `out 2.tif`, …):
 /// the TIFF name is reserved before `write` writes it, so two runs never take the same one.
-/// The file is staged beside its place,
-/// put there as the layer is added ([`file_layer`]). A run cancelled, failed or never added
+/// The file is staged beside its destination and installed as the layer is added ([`file_layer`]).
+/// A run cancelled, failed or never added
 /// leaves no file behind, nor the folder when this made it (not the folders around it, the
 /// project's own when it is saved) while nothing else is in it (one another run wrote into too can
 /// stay, empty, once both their results are gone).

@@ -120,7 +120,7 @@ impl super::Raster {
     pub fn read_original_image_grid(&self, file: &std::fs::File, path: &Path) -> std::result::Result<super::ImageGrid, String> {
         self.check_original_file(path)?;
         self.check_original_handle(file)?;
-        let pam = super::pam::read(path);
+        let pam = super::pam::read_for_grid(path)?;
         let grid = super::geotiff::read_image_grid_with_pam(file, pam.as_ref());
         if !matches!(grid, Err(crate::DataError::Cancelled)) {
             self.check_original_handle(file)?;
@@ -132,6 +132,32 @@ impl super::Raster {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn pam_grid_propagates_sidecar_io_failure_without_a_revision_mismatch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("image.tif");
+        let sidecar = path.with_extension("tif.aux.xml");
+        let bytes = super::super::geotiff::write(&super::super::tests::small(), 0).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(&sidecar, "<PAMDataset><GeoTransform>500,10,0,800,0,-10</GeoTransform></PAMDataset>").unwrap();
+        let mut raster = super::super::read_path(&path).unwrap();
+        let original = std::fs::File::open(&path).unwrap();
+        assert_eq!(raster.read_original_image_grid(&original, &path).unwrap().affine(), [500., 10., 0., 800., 0., -10.]);
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&sidecar).is_ok() {
+            return; // A privileged test user can read the file anyway.
+        }
+        // Isolate the I/O failure from the permission change's ctime change.
+        raster.set_pam_revision(super::super::pam::Revision::of(&path).unwrap());
+        raster.check_original_file(&path).unwrap();
+        let original = std::fs::File::open(&path).unwrap();
+        let error = raster.read_original_image_grid(&original, &path).unwrap_err();
+        assert!(error.contains(".aux.xml") && error.contains("Reload Data"), "{error}");
+    }
+
     #[test]
     fn pam_snapshot_is_required_for_a_live_path_check() {
         let folder = tempfile::tempdir().unwrap();

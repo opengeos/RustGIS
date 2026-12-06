@@ -116,10 +116,13 @@ pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&su
             if !pam_transform {
                 check_image_grid_transform(&mut dec)?;
             }
-            geo_tags_with_keys(&mut dec, &keys, pam_transform)?
+            geo_tags_with_keys(&mut dec, &keys, pam)?
         };
         // The display read already reported any metadata replaced by PAM.
         let _ = geo.apply_pam_grid(pam);
+        if !geo.referenced {
+            return Err(err("image grid requires a pixel transform from the GeoTIFF or its .aux.xml sidecar"));
+        }
         let crs = geo.crs.ok_or_else(|| match geo.unknown_epsg {
             Some(code) => err(super::crs::unusable_epsg(code)),
             None => err(geo.custom_error.as_deref().unwrap_or("image grid requires a recognised embedded coordinate system")),
@@ -172,7 +175,7 @@ fn image_grid_keys<R: Read + Seek>(dec: &mut Decoder<R>, required: bool) -> Resu
         if matches!(key, 2048 | 3072) && (location != 0 || count != 1) {
             return Err(err("image grid has an invalid coordinate system GeoKey"));
         }
-        if key == 1024 && (location != 0 || count != 1 || !matches!(value, 1 | 2)) {
+        if required && key == 1024 && !matches!(value, 1 | 2) {
             return Err(err("image grid requires a projected or geographic coordinate system (GTModelTypeGeoKey 1 or 2)"));
         }
         if key == 1025 && (location != 0 || count != 1 || !matches!(value, 1 | 2)) {
@@ -231,11 +234,13 @@ pub(super) fn multiband_color<R: Read + Seek>(dec: &mut Decoder<R>, n: u16) -> C
 
 fn geo_tags<R: Read + Seek>(dec: &mut Decoder<R>, pam: Option<&super::pam::Pam>) -> Result<Geo> {
     let keys: Vec<u16> = dec.find_tag(Tag::GeoKeyDirectoryTag).ok().flatten().and_then(|v| v.into_u16_vec().ok()).unwrap_or_default();
-    geo_tags_with_keys(dec, &keys, pam.is_some_and(|pam| pam.transform.is_some()))
+    geo_tags_with_keys(dec, &keys, pam)
 }
 
 /// Ordinary readers pass their legacy whole directory; exact grids pass validated declared keys.
-fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16], pam_transform: bool) -> Result<Geo> {
+fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16], pam: Option<&super::pam::Pam>) -> Result<Geo> {
+    let pam_crs = pam.is_some_and(|pam| pam.crs.is_some());
+    let pam_transform = pam.is_some_and(|pam| pam.transform.is_some());
     let doubles =
         |dec: &mut Decoder<R>, tag: u16| -> Option<Vec<f64>> { dec.find_tag(Tag::Unknown(tag)).ok().flatten()?.into_f64_vec().ok() };
     let key = |k: u16| -> Option<u16> {
@@ -256,24 +261,29 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16], pam_tr
     };
     // PCSCitation, else GTCitation.
     let system = || citation(3073).or_else(|| citation(1026)).unwrap_or_else(|| "the file's own projection".into());
-    // A projection of another body's planetographic longitude/latitude is refused when a citation
-    // says so, as GDAL names one. GeoTIFF has no key for axis directions, and PROJ gives such a
-    // projection westings.
+    // A projection of another body's planetographic longitude/latitude is refused unless PAM
+    // replaces it. GeoTIFF has no key for axis directions, and PROJ gives it westings.
+    let mut custom_error = None;
     if user_defined
         && planetary_axes(keys, &gdoubles, &gascii).is_some()
         // PCSCitation, GTCitation, GeogCitation.
         && [3073, 1026, 2049].into_iter().filter_map(citation).any(|t| super::planetary::ographic_name(&t))
     {
-        return Err(err(super::planetary::refused(&system(), super::planetary::OGRAPHIC_PROJECTED)));
+        let reason = super::planetary::refused(&system(), super::planetary::OGRAPHIC_PROJECTED);
+        if !pam_crs {
+            return Err(err(reason));
+        }
+        custom_error = Some(reason);
     }
     // A projection the keys don't describe well enough is left unknown (the open goes on, and fails
     // later only if the coordinates aren't degrees), its reason kept for the message.
-    let mut custom_error = None;
     let by_code = || {
         let code = key(3072).filter(usable).or(key(2048).filter(usable)).map(u32::from);
         (code, code.and_then(Crs::from_epsg))
     };
-    let (code, crs) = if user_defined {
+    let (code, crs) = if custom_error.is_some() {
+        (None, None)
+    } else if user_defined {
         match custom_crs(keys, &gdoubles, &gascii) {
             Ok(crs) => (None, Some(crs)),
             // A user-defined model type whose keys can't be read, but that names a code, is read
@@ -292,10 +302,18 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16], pam_tr
     // A projection of it that can't be read is refused, because its metres would be read as
     // degrees.
     let crs = match crs {
-        None if geographic_model && key(2048).is_none_or(|c| !usable(&c)) => planetary_geographic(keys, &gdoubles, &gascii)?.or(crs),
+        None if geographic_model && key(2048).is_none_or(|c| !usable(&c)) => match planetary_geographic(keys, &gdoubles, &gascii) {
+            Ok(crs) => crs,
+            Err(e) if pam_crs => {
+                custom_error = Some(e.to_string());
+                None
+            }
+            Err(e) => return Err(e),
+        },
         crs => crs,
     };
-    if let Some(e) = &custom_error
+    if !pam_crs
+        && let Some(e) = &custom_error
         && planetary_axes(keys, &gdoubles, &gascii).is_some()
     {
         return Err(err(super::planetary::refused(&system(), e.strip_prefix("GeoTIFF: ").unwrap_or(e))));
@@ -6712,6 +6730,138 @@ mod tests {
             describe_overview(&mut raster, "image", &layout, 0, Vec::new());
             assert_eq!(raster.lost.iter().collect::<Vec<_>>(), note.iter().collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn pam_srs_alone_cannot_georeference_an_untagged_tiff() {
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        let mut file = std::io::Cursor::new(Vec::new());
+        TiffEncoder::new(&mut file).unwrap().write_image::<colortype::Gray16>(2, 2, &[2, 4, 6, 8]).unwrap();
+        let bytes = file.into_inner();
+        let srs = super::super::pam::parse("<PAMDataset><SRS>EPSG:4326</SRS></PAMDataset>");
+        let raster = read_with_pam(std::io::Cursor::new(&bytes), "image", srs.as_ref()).unwrap();
+        assert!(!raster.georeferenced);
+        let error = read_image_grid_with_pam(std::io::Cursor::new(&bytes), srs.as_ref()).unwrap_err().to_string();
+        assert!(error.contains("requires embedded GeoTIFF georeferencing"), "{error}");
+
+        let referenced =
+            super::super::pam::parse("<PAMDataset><SRS>EPSG:4326</SRS><GeoTransform>10,0.5,0,50,0,-0.5</GeoTransform></PAMDataset>");
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&bytes), referenced.as_ref()).unwrap();
+        assert_eq!((grid.crs(), grid.affine()), (Crs::LonLat, [10., 0.5, 0., 50., 0., -0.5]));
+    }
+
+    #[test]
+    fn pam_srs_cannot_supply_a_transform_that_fails_to_read_again() {
+        use std::io::{Cursor, SeekFrom};
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        struct ReadOnce {
+            file: Cursor<Vec<u8>>,
+            matrix_offset: u64,
+            sought_matrix: bool,
+        }
+        impl Read for ReadOnce {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                self.file.read(bytes)
+            }
+        }
+        impl Seek for ReadOnce {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                if position == SeekFrom::Start(self.matrix_offset) && std::mem::replace(&mut self.sought_matrix, true) {
+                    return Err(std::io::Error::other("the transform became unreadable"));
+                }
+                self.file.seek(position)
+            }
+        }
+        let matrix = [1.125_f64, 0., 0., 10., 0., -0.5, 0., 50., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let mut file = Cursor::new(Vec::new());
+        {
+            let mut tiff = TiffEncoder::new(&mut file).unwrap();
+            let mut image = tiff.new_image::<colortype::Gray16>(2, 2).unwrap();
+            image.encoder().write_tag(Tag::Unknown(34264), &matrix[..]).unwrap();
+            image.write_data(&[2, 4, 6, 8]).unwrap();
+        }
+        let bytes = file.into_inner();
+        let srs = super::super::pam::parse("<PAMDataset><SRS>EPSG:4326</SRS></PAMDataset>");
+        let grid = read_image_grid_with_pam(Cursor::new(&bytes), srs.as_ref()).unwrap();
+        assert_eq!(grid.affine(), [10., 1.125, 0., 50., 0., -0.5]);
+        let offset = bytes.windows(8).position(|bytes| bytes == 1.125_f64.to_ne_bytes()).unwrap() as u64;
+        let input = ReadOnce { file: Cursor::new(bytes), matrix_offset: offset, sought_matrix: false };
+        let error = read_image_grid_with_pam(input, srs.as_ref()).unwrap_err().to_string();
+        assert!(error.contains("requires a pixel transform"), "{error}");
+    }
+
+    #[test]
+    fn pam_crs_can_replace_a_user_defined_model_for_the_original_grid() {
+        let keys = [1, 1, 0, 3, 1024, 0, 1, 32767, 1025, 0, 1, 2, 3072, 0, 1, 32633];
+        let file = placed_tiff((100., 200.), 2., Some(&keys));
+        let pam = super::super::pam::parse("<PAMDataset><SRS>EPSG:3857</SRS></PAMDataset>");
+        let raster = read_with_pam(std::io::Cursor::new(&file), "image", pam.as_ref()).unwrap();
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref()).unwrap();
+        assert_eq!((raster.crs, grid.crs(), grid.affine()), (Crs::WebMercator, Crs::WebMercator, [99., 2., 0., 201., 0., -2.]));
+        assert!(read_image_grid(std::io::Cursor::new(&file)).unwrap_err().to_string().contains("GTModelTypeGeoKey"));
+    }
+
+    #[test]
+    fn pam_crs_can_replace_an_unsupported_embedded_planetary_crs() {
+        use std::io::Cursor;
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        let mut file = Cursor::new(Vec::new());
+        {
+            let mut tiff = TiffEncoder::new(&mut file).unwrap();
+            let mut image = tiff.new_image::<colortype::Gray16>(2, 2).unwrap();
+            let citation = "Mars (2015) / Ographic|";
+            let keys = [
+                1u16,
+                1,
+                0,
+                5,
+                1024,
+                0,
+                1,
+                32767,
+                1025,
+                0,
+                1,
+                1,
+                2057,
+                34736,
+                1,
+                0,
+                2058,
+                34736,
+                1,
+                1,
+                3073,
+                34737,
+                u16::try_from(citation.len()).unwrap(),
+                0,
+            ];
+            let tags = image.encoder();
+            tags.write_tag(Tag::GeoKeyDirectoryTag, &keys[..]).unwrap();
+            tags.write_tag(Tag::Unknown(34736), &[3_396_190.0_f64, 3_376_200.0][..]).unwrap();
+            tags.write_tag(Tag::Unknown(34737), citation).unwrap();
+            tags.write_tag(Tag::ModelPixelScaleTag, &[2., 2., 0.][..]).unwrap();
+            tags.write_tag(Tag::ModelTiepointTag, &[0., 0., 0., 100., 200., 0.][..]).unwrap();
+            image.write_data(&[2, 4, 6, 8]).unwrap();
+        }
+        let bytes = file.into_inner();
+        let error = read(Cursor::new(&bytes), "image").unwrap_err().to_string();
+        assert!(error.contains("planetographic projection"), "{error}");
+
+        let pam = super::super::pam::parse("<PAMDataset><SRS>EPSG:3857</SRS></PAMDataset>");
+        let raster = read_with_pam(Cursor::new(&bytes), "image", pam.as_ref()).unwrap();
+        assert_eq!(raster.crs, Crs::WebMercator);
+        assert_eq!(raster.lost[0].loss, Some(LossCode::DroppedGeoreference));
+        let grid = read_image_grid_with_pam(Cursor::new(&bytes), pam.as_ref()).unwrap();
+        assert_eq!((grid.crs(), grid.affine()), (Crs::WebMercator, [100., 2., 0., 200., 0., -2.]));
+        let header = Sparse::default().with(0, bytes);
+        let super::super::cog::Parse::Done(layout) = super::super::cog::layout_with_pam(&header, pam.as_ref()).unwrap() else {
+            panic!("expected the PAM grid");
+        };
+        assert_eq!((layout.crs, layout.transform), (raster.crs, raster.transform));
     }
 
     #[test]

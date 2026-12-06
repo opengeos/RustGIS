@@ -408,27 +408,38 @@ impl Revision {
 /// each one's reason, named, when both are there; when the first doesn't and the other does, the
 /// other is read and says the first was left out.
 pub fn read(path: &Path) -> Option<Pam> {
+    read_adjacent(path, false).unwrap_or_else(|error| Some(Pam::losing(error)))
+}
+
+/// An exact grid must not switch to embedded metadata or another sidecar after an I/O failure.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn read_for_grid(path: &Path) -> Result<Option<Pam>, String> {
+    read_adjacent(path, true)
+}
+
+fn read_adjacent(path: &Path, fail_on_io: bool) -> Result<Option<Pam>, String> {
     let mut whys: Vec<(String, String)> = Vec::new();
     for p in sidecar_paths(path) {
         let read = match std::fs::metadata(&p) {
             // No sidecar by that name (or none can be, the name being too long).
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => continue,
-            Err(e) => Err(format!("it can't be looked at ({e})")),
+            Err(e) => Err(e),
             Ok(meta) if !meta.is_file() => continue,
-            Ok(meta) if meta.len() > MAX_BYTES => Err(format!("it is over {} MiB", MAX_BYTES >> 20)),
+            Ok(meta) if meta.len() > MAX_BYTES => Ok(Err(format!("it is over {} MiB", MAX_BYTES >> 20))),
             Ok(_) => {
-                let mut text = String::new();
-                crate::provenance::open(&p)
-                    .and_then(|file| file.take(MAX_BYTES + 1).read_to_string(&mut text))
-                    .map_err(|e| format!("it isn't UTF-8 text ({e})"))
-                    .and_then(|len| {
-                        if len as u64 > MAX_BYTES { Err(format!("it is over {} MiB", MAX_BYTES >> 20)) } else { parse_sidecar(&text) }
-                    })
+                let mut bytes = Vec::new();
+                crate::provenance::open(&p).and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes)).map(|len| {
+                    if len as u64 > MAX_BYTES {
+                        return Err(format!("it is over {} MiB", MAX_BYTES >> 20));
+                    }
+                    let text = std::str::from_utf8(&bytes).map_err(|e| format!("it isn't UTF-8 text ({e})"))?;
+                    parse_sidecar(text)
+                })
             }
         };
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match read {
-            Ok(mut pam) => {
+            Ok(Ok(mut pam)) => {
                 if let Some((skipped, e)) = whys.first() {
                     pam.lost.insert(
                         0,
@@ -438,17 +449,21 @@ pub fn read(path: &Path) -> Option<Pam> {
                         ),
                     );
                 }
-                return Some(pam);
+                return Ok(Some(pam));
             }
-            Err(e) => whys.push((name, e)),
+            Ok(Err(e)) => whys.push((name, e)),
+            Err(e) if fail_on_io => {
+                return Err(format!("Could not read {name} ({e}). Check sidecar access, then use Reload Data and retry."));
+            }
+            Err(e) => whys.push((name, format!("it can't be read ({e})"))),
         }
     }
     let reason = match whys.as_slice() {
-        [] => return None,
+        [] => return Ok(None),
         [(_, e)] => e.clone(),
         all => all.iter().map(|(name, e)| format!("{name}: {e}")).collect::<Vec<_>>().join("; "),
     };
-    Some(Pam::losing(format!("{reason}: its statistics, no-data, band names and wavelengths are left out")))
+    Ok(Some(Pam::losing(format!("{reason}: its statistics, no-data, band names and wavelengths are left out"))))
 }
 
 /// Parses a sidecar's text. One that doesn't read as XML, or isn't a PAM document, names nothing:
@@ -472,7 +487,8 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         return Err(format!("it is a <{name}> document, not GDAL's <PAMDataset>"));
     }
     let mut pam = Pam::default();
-    if let Some(srs) = root.children().find(|n| n.has_tag_name("SRS")) {
+    let mut systems = root.children().filter(|n| n.has_tag_name("SRS"));
+    if let Some(srs) = systems.next() {
         let text = srs.text().unwrap_or_default();
         let parsed = if text.contains('[') { super::wkt::read_wkt(text) } else { super::Crs::parse(text).map(|crs| (crs, None)) };
         match parsed.and_then(|(crs, note)| crs.transformer().map(|_| (crs, note))) {
@@ -489,7 +505,8 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
             Err(error) => pam.lost.push(Note::loss(LossCode::DroppedCrsName, format!("its coordinate system cannot be read ({error})"))),
         }
     }
-    if let Some(transform) = root.children().find(|n| n.has_tag_name("GeoTransform")) {
+    let mut transforms = root.children().filter(|n| n.has_tag_name("GeoTransform"));
+    if let Some(transform) = transforms.next() {
         let values =
             transform.text().unwrap_or_default().split(',').take(7).map(|v| v.trim().parse::<f64>()).collect::<Result<Vec<_>, _>>();
         if let Ok(values) = values
@@ -502,10 +519,12 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
             pam.lost.push(Note::loss(LossCode::DroppedValue, "its GeoTransform is invalid or is not north-up"));
         }
     }
-    let unsupported = root
-        .children()
-        .filter(|node| node.is_element() && !matches!(node.tag_name().name(), "SRS" | "GeoTransform" | "Metadata" | "PAMRasterBand"))
-        .count();
+    let unsupported = systems.count()
+        + transforms.count()
+        + root
+            .children()
+            .filter(|node| node.is_element() && !matches!(node.tag_name().name(), "SRS" | "GeoTransform" | "Metadata" | "PAMRasterBand"))
+            .count();
     if unsupported > 0 {
         pam.lost.push(Note::loss(LossCode::DroppedValue, format!("{unsupported} dataset record(s) could not be read")));
     }
@@ -1278,6 +1297,24 @@ mod tests {
         assert!(pam.lost[0].contains("conus"));
         let clean = parse("<PAMDataset><SRS>EPSG:4326</SRS></PAMDataset>").unwrap();
         assert!(clean.lost.is_empty());
+    }
+
+    #[test]
+    fn pam_reports_duplicate_georeferencing_records() {
+        use crate::loss::{LossCode, Note};
+
+        let first = "<SRS>EPSG:3857</SRS><GeoTransform>100,10,0,200,0,-10</GeoTransform>";
+        let extra = "<SRS>EPSG:4326</SRS><GeoTransform>10,0.5,0,50,0,-0.5</GeoTransform><SRS>EPSG:32631</SRS>";
+        let clean = parse(&format!("<PAMDataset>{first}</PAMDataset>")).unwrap();
+        let repeated = parse(&format!("<PAMDataset>{first}{extra}</PAMDataset>")).unwrap();
+        assert!(clean.lost.is_empty());
+        assert_eq!(repeated.crs, Some(crate::raster::Crs::WebMercator));
+        assert_eq!(repeated.transform, clean.transform);
+        assert_eq!(repeated.lost, [Note::loss(LossCode::DroppedValue, "3 dataset record(s) could not be read")]);
+        let header = super::super::cog::Sparse::default().with(0, super::super::cog::example(32, 16));
+        assert!(super::super::cog::layout_with_pam(&header, Some(&clean)).is_ok());
+        let error = super::super::cog::layout_with_pam(&header, Some(&repeated)).err().unwrap();
+        assert!(error.to_string().contains(".aux.xml sidecar: 3 dataset record(s)"), "{error}");
     }
 
     #[test]

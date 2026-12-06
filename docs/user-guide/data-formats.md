@@ -734,6 +734,8 @@ georeferencing, matching GDAL's default order.
 A [loss notice](loss-codes.md#dropped.georeference) names the fields that differ and are replaced.
 The original image grid used to construct shapes follows the same georeferencing as the loaded
 image. A usable embedded no-data value takes precedence over the sidecar's no-data value.
+If unsupported sidecar metadata prevents reading in place, Add Data reports the reason and
+uses the ordinary file reader.
 [GDAL GeoTIFF georeferencing](https://gdal.org/en/stable/drivers/raster/gtiff.html#georeferencing)
 
 For GDAL subdatasets, the notice counts the other variables, names at most the first 20, and
