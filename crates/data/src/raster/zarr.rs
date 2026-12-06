@@ -971,10 +971,17 @@ fn unscale(d: &[u8], max: usize, scale: f64, offset: f64, astype: DType, out: DT
             crate::progress::check()?;
         }
         let s = astype.value(b);
-        let v = match (astype.kind, astype.size) {
-            (Kind::Float, 4) => f64::from(s as f32 / scale as f32 + offset as f32),
-            (Kind::Float, 2) => half(f64::from(half(f64::from(s as f32 / scale_h)) as f32 + offset_h)),
-            _ => s / scale + offset,
+        // The quotient and the sum, in the store's precision.
+        let (q, v) = match (astype.kind, astype.size) {
+            (Kind::Float, 4) => {
+                let q = s as f32 / scale as f32;
+                (f64::from(q), f64::from(q + offset as f32))
+            }
+            (Kind::Float, 2) => {
+                let q = half(f64::from(s as f32 / scale_h));
+                (q, half(f64::from(q as f32 + offset_h)))
+            }
+            _ => (s / scale, s / scale + offset),
         };
         // The value written (`out` is a float type: `fixed_scale_offset` refuses others).
         let (w, le): (f64, [u8; 8]) = match out.size {
@@ -982,9 +989,9 @@ fn unscale(d: &[u8], max: usize, scale: f64, offset: f64, astype: DType, out: DT
             4 => (f64::from(v as f32), u64::from((v as f32).to_bits()).to_le_bytes()),
             _ => (f16(to_half(v)), u64::from(to_half(v)).to_le_bytes()),
         };
-        // What the value is, before the arithmetic and the type round it.
-        let exact = s / scale + offset;
-        if s.is_finite() && (w.is_infinite() || (w == 0.0 && exact != 0.0)) {
+        // Past the type's range: a finite value made infinite, a nonzero one made 0 by the type,
+        // or a nonzero quotient made 0 with no offset to add (a 0 the sum cancels to is a value).
+        if s.is_finite() && (w.is_infinite() || (w == 0.0 && v != 0.0) || (q == 0.0 && s != 0.0 && offset == 0.0)) {
             return Err(bad(format!("its fixedscaleoffset filter decodes the stored {s} past what {} holds", v2_name(out))));
         }
         let b = le.get(..out.size).unwrap_or_default();
@@ -3528,6 +3535,18 @@ mod tests {
         let e = read(1e10, &[1, 2, 0, 0]).unwrap_err();
         assert!(e.contains("decodes the stored 1 past what <f2 holds"), "{e}");
         assert_eq!(read(10.0, &[3, 5, 0, -3]), Ok(Vec::new()));
+        // A float32 sum that cancels to 0 in float32 is a 0, not a value lost.
+        let filters =
+            serde_json::json!([{"id": "fixedscaleoffset", "scale": 10, "offset": -0.10000000149011612, "dtype": "<f4", "astype": "<f4"}]);
+        let (store, chunks) = filtered_store("<f4", filters, 4, &f32s(&[1.0, 2.0, 0.0, 1.0]));
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        assert_eq!(a.decode(&chunks["v/0.0"]).unwrap()[0], 0.0);
+        // A float32 quotient that underflows with no offset is refused.
+        let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 1e30, "offset": 0, "dtype": "<f4", "astype": "<f4"}]);
+        let (store, chunks) = filtered_store("<f4", filters, 4, &f32s(&[1e-20, 0.0, 0.0, 0.0]));
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        let e = a.decode(&chunks["v/0.0"]).unwrap_err().to_string();
+        assert!(e.contains("past what <f4 holds"), "{e}");
     }
 
     /// A filter after a shuffle sees the shuffled bytes, so its `dtype` isn't held to the
