@@ -1300,6 +1300,22 @@ fn add_annotations(
     Ok((l.name.clone(), drawn))
 }
 
+/// How many shown scale bars of `layout` keep a division length (#3741) that needs a wider box
+/// than theirs, on this session's maps: drawn whole, past their box's right edge. A hidden bar
+/// isn't drawn, so isn't counted.
+fn bars_past_box(s: &Session, layout: &rustgis_map::layout::Layout) -> usize {
+    layout
+        .elements
+        .iter()
+        .filter(|e| e.visible && rustgis_render::layout::scale_bar_needed_width_mm(layout, &s.project.maps, e).is_some())
+        .count()
+}
+
+/// The note on `n` imported scale bars drawn past their boxes ([`bars_past_box`]).
+fn bars_past_box_note(n: usize) -> String {
+    format!("its print layouts' scale bars whose kept divisions need a wider box, drawn past their boxes' right edges ({n})")
+}
+
 /// Adds the project's print layouts ([`qgis::ProjectLayout`]), each named as QGIS names it (a
 /// name a layout has is numbered): its map frames showing the map the import made (`s`'s
 /// active one), each placed where its QGIS map item's extent is, in the item's coordinate system
@@ -1330,7 +1346,7 @@ fn add_layouts(
     let map = s.map().name.clone();
     let (mut unplaced, mut over, mut too_many, mut unread, mut past_failed) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut repairs = rustgis_map::layout::LayoutRepairs::default();
-    let (mut scaled, mut cut_names) = (0usize, 0usize);
+    let (mut scaled, mut cut_names, mut past_box) = (0usize, 0usize, 0usize);
     let mut tables = Tables::default();
     let mut series = Series::default();
     // Whether the atlas of the last first page with a series landed, its next page's not yet.
@@ -1438,8 +1454,17 @@ fn add_layouts(
         repairs.elements_removed += r.elements_removed;
         repairs.page_adjusted += r.page_adjusted;
         repairs.series_removed += r.series_removed;
+        // A bar that keeps QGIS's fixed division length (#3741) is drawn whole: where this map's
+        // scale makes it longer than its box, it runs past the box's right edge, said. On a copy,
+        // counted where the layout lands ([`land_import`]), since one may not.
+        if number {
+            past_box += bars_past_box(s, &layout);
+        }
         names.push(layout.name.clone());
         s.project.layouts.push(layout);
+    }
+    if past_box > 0 {
+        report.approximated("", bars_past_box_note(past_box));
     }
     if unplaced > 0 {
         report.approximated(
@@ -1562,14 +1587,14 @@ fn land_tables(
 ) -> Result<(), String> {
     use rustgis_map::layout::ElementKind;
     let ids: Vec<u32> = layout.elements.iter().filter(|e| matches!(e.kind, ElementKind::Table { .. })).map(|e| e.id).collect();
-    let page = layout.width;
+    let page = (layout.width, layout.height);
     for id in ids {
         // The feature layer its QGIS layer came in as: of those added for it, the one of its name,
         // else the topmost (a file of several layers adds them all). None when it didn't come in,
         // even with another layer of its name on the map.
         let from = read.iter().find(|t| t.element == id).and_then(|t| came_in.iter().find(|c| c.index == t.layer));
         let Some(e) = layout.element_mut(id) else { continue };
-        let (x, w) = (e.x, e.w);
+        let (w, h, across) = (e.w, e.h, e.width_within(page));
         let ElementKind::Table { layer, fields, sort, descending, text_size, .. } = &mut e.kind else { continue };
         let added = || from.into_iter().flat_map(|c| c.ids.iter()).filter_map(|i| map.layer(*i)).filter(|l| !l.is_raster());
         let came = added().find(|l| l.name == *layer).or_else(|| added().next());
@@ -1626,14 +1651,15 @@ fn land_tables(
         let count = kept.len();
         *fields = kept;
         if w + 1e-6 < need {
-            // Up to the page's right edge (no narrower than it is): the columns past it are listed
-            // but not drawn (the renderer draws those that fit, at least one).
-            let room = (page - x).max(w);
+            // Up to its page's edge along its top (its right one, upright), no narrower than it is:
+            // the columns past it are listed but not drawn (the renderer draws those that fit, at
+            // least one).
+            let room = across.max(w);
             tables.widened += usize::from(room > w + 1e-6);
             // As the renderer fits them: by a column's own width (the hair over is for `need`).
             let fit = ((room + 1e-6) / rustgis_map::layout::table_column_mm(*text_size)).floor().max(1.0) as usize;
             tables.unfitted += count.saturating_sub(fit);
-            e.w = need.min(room);
+            e.resize_from_corner(need.min(room), h);
         }
     }
     Ok(())
@@ -2168,7 +2194,7 @@ fn note_overlapping_rules(l: &rustgis_map::Layer, name: &str, rules: &[qgis::Rul
     // (Only the features its definition query keeps are drawn.)
     let shown = l.visible_rows();
     let n = (0..ds.features.len())
-        .filter(|row| shown.get(*row).copied().unwrap_or(false) && ds.features.get(*row).is_some_and(|f| f.geometry.is_some()))
+        .filter(|row| shown.get(*row).copied().unwrap_or(false) && ds.features.geometry(*row).is_some())
         .filter(|row| together(compiled.iter().filter(|(_, e)| rustgis_data::query::matches(e, ds, *row, &env)).map(|c| c.0)))
         .count();
     if n > 0 {
@@ -3231,7 +3257,7 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
     // Its layouts, named as the QGIS pages (numbered here, against this project's layouts), their
     // frames showing the map by its name here.
     let mut layouts = Vec::new();
-    let (mut too_many, mut cut_names) = (0usize, 0usize);
+    let (mut too_many, mut cut_names, mut past_box) = (0usize, 0usize, 0usize);
     for mut layout in imported.layouts {
         if s.project.layouts.len() >= crate::project::MAX_LAYOUTS {
             too_many += 1;
@@ -3247,8 +3273,23 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
                 m.clone_from(&name);
             }
         }
+        // Counted here, on the layouts that land, its frames now showing the map by its name here.
+        past_box += bars_past_box(s, &layout);
         layouts.push(layout.name.clone());
         s.project.layouts.push(layout);
+    }
+    if past_box > 0 {
+        s.notify(
+            format!(
+                "{past_box} of the QGIS project's scale bars drawn past their boxes' right edges: their kept divisions need wider boxes"
+            ),
+            false,
+        );
+        let mut past = Report::default();
+        past.approximated("", bars_past_box_note(past_box));
+        if let Some(notes) = answer.get_mut("notes").and_then(Value::as_array_mut) {
+            notes.extend(past.notes.iter().map(note_json));
+        }
     }
     if too_many > 0 {
         let said =
@@ -3474,7 +3515,7 @@ mod tests {
     #[test]
     fn a_pictures_notes_are_said_only_when_it_comes_in() {
         let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data/picture.png");
-        let turned = "turned pictures, drawn upright";
+        let turned = "pictures whose image is turned inside their box, drawn upright";
         for (source, comes_in) in [(png.display().to_string(), true), ("/home/someone/no/such/x.png".to_string(), false)] {
             let mut layout = rustgis_map::layout::Layout::new("P".to_string(), 210.0, 297.0);
             let element = layout.add(

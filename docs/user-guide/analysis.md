@@ -67,8 +67,9 @@ per table until another project is opened, and are not saved in the project.
 
 **Rename Column…** in the same menu opens the column's name for typing: press Enter to show the
 column by the new name, or click elsewhere (including Close Table) to keep it. Escape cancels the
-rename. Only the name shown changes (the field's alias): expressions, symbology, labels and exported files still use the field's own name, which
-the header's tooltip gives. Clear the name and press Enter to show the field's name again. A
+rename. The new name is the field's alias, which appears in table headers and layout tables.
+Expressions, symbology, labels and data exports use the field's own name, which the header's
+tooltip gives. Clear the alias and press Enter to show the field's name again. A
 renamed column is saved with the project and kept when Reload Data reads the layer again, and
 Undo takes the rename back. Scripts and the Assistant rename a column with `edit.fieldAlias`.
 
@@ -1996,6 +1997,26 @@ before the same one steps over it, as does a `"` typed before the quote that end
 Backspace in an empty `{}`, `[]` or `""` deletes both. The lists open in a quote that closed
 itself, and accepting keeps that quote. Pasting adds nothing.
 
+The **Script** pane's **Detach** moves its editor to a window of its own, with the script's lines
+numbered: a system window on the desktop, a window inside the app in the browser. The pane's Script
+tab closes, and with no other tab the map takes its room. **Attach**, or closing the window, puts
+the editor back in the pane with the same script and results, and `ui.script.window` does either
+(`{"detached": true}` or `{"detached": false}`; the other of the two without it). While it is out,
+opening the Script pane says where the editor is and brings its window forward. In the desktop
+window the shortcuts with Ctrl (⌘) work as in the app, keys without it stay in the window,
+**Details…** and the right-click menu open there, and a modal dialog, a question or the command
+search comes up in the main window, which comes forward; the editor waits while one asks, and says
+so. The system is asked to draw attention to that window too, which is all it can do on Wayland,
+where a window can't raise itself. In the system window there is no room beside it, so the help of
+a command's parameters shows by the cursor, short, with **More**. The window isn't remembered the
+next time the app starts.
+
+**Collapse long lines**, beside Detach, shows each script line that doesn't fit one row, such as one
+with pasted GeoJSON, as its beginning and `…`. The line with the cursor or the selection shows whole
+while the box or its find bar has the focus, and so does the find bar's current match. Only the view
+changes: the script runs and saves as written. It is off until checked, and isn't remembered the
+next time the app starts.
+
 Ctrl+F (⌘+F on macOS) in the Script box opens a find bar over the box's top right, as a code editor
 does, with the selected text, if it is one line of up to 200 characters (the most each field takes:
 a longer paste is cut, and the bar and Messages say how many characters were left out), in its
@@ -2609,6 +2630,9 @@ one value of a texture that isn't flat are refused too: widen them. At its peak 
 working grids of 16 bytes for each cell of the model and its margins, about 8 times a Float32 model
 and more by its margins; the stretch after them holds 8 bytes a cell. On the desktop it runs in the
 background with progress and Cancel.
+
+A Shaded Relief layer can draw the same texture as one more light, with no raster written: see
+**Texture** under [Rasters](data.md#rasters).
 
 ## Zonal statistics and polygon clipping
 

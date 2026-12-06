@@ -1560,8 +1560,8 @@ fn rows(inp: &dyn Inputs, p: &Json, k: &str, ds: &Dataset) -> Vec<usize> {
 
 /// The features [`rows`] lists, walked in place: nothing is allocated, so a tool can count what
 /// it will write before it allocates anything.
-fn selected_features<'a>(sel: &'a [usize], ds: &'a Dataset) -> impl Iterator<Item = &'a rustgis_data::Feature> + 'a {
-    selected_rows(sel, ds.features.len()).filter_map(|r| ds.features.get(r))
+fn selected_features<'a>(sel: &'a [usize], ds: &'a Dataset) -> impl Iterator<Item = rustgis_data::RowRef<'a>> + 'a {
+    selected_rows(sel, ds.features.len()).filter_map(|r| ds.features.row(r))
 }
 
 fn pmtiles_zooms(p: &Json) -> Result<(u8, u8), String> {
@@ -1847,16 +1847,17 @@ fn buffer_rows(
                     attrs.push(try_clone_value(value).map_err(|_| BUFFER_STORAGE_ERROR)?);
                 }
                 attrs.resize(fields, Value::Null);
-                let feature = Feature { id: 0, geometry: Some(geometry), attrs };
+                let feature = Feature::new(0, Some(geometry), attrs);
                 let actual = rustgis_data::source::chunk_memory::feature_bytes(&feature);
                 storage.charge(actual.saturating_sub(requested))?;
                 Ok(Some(feature))
             },
         )?;
-        for mut feature in made.into_iter().flatten() {
+        for feature in made.into_iter().flatten() {
             storage.reserve(&mut output, 1)?;
-            feature.id = (output.len() as u64).saturating_add(1);
-            output.push(feature);
+            let (_, geometry, attrs) = feature.into_parts();
+            let id = (output.len() as u64).saturating_add(1);
+            output.push(Feature::new(id, geometry, attrs));
         }
     }
     Ok((output, coarse.into_inner()))
@@ -3847,11 +3848,28 @@ fn interior_point(g: &Geometry) -> Option<Geometry> {
 fn feature_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     let mut out = copy_schema(ds, out_name(p, format!("{}_Points", ds.name)), GeometryType::Point);
-    let features: Vec<rustgis_data::RowRef<'_>> = rows(inp, p, "input", ds).into_iter().filter_map(|r| ds.features.row(r)).collect();
+    let picked = rows(inp, p, "input", ds);
+    let every_row = picked.len() == ds.features.len() && picked.iter().enumerate().all(|(i, r)| i == *r);
+    let features: Vec<rustgis_data::RowRef<'_>> = picked.into_iter().filter_map(|r| ds.features.row(r)).collect();
     // Each feature's point made on several cores for many (#1252), placed in their order.
     crate::control::begin(features.len());
     let points =
         crate::parallel::try_map(&features, PARALLEL_FEATURES, || (), |_, _, f| Ok::<_, String>(f.geometry().and_then(interior_point)))?;
+    let points = if every_row {
+        // Every row, in order: the points keep the input's columns of values, shared (#2431).
+        let mut values = ds.features.clone();
+        values.fit_values(out.fields.len());
+        match values.with_geometry(points) {
+            Ok(rows) => {
+                out.features = rows;
+                let n = out.features.len();
+                return result(out, format!("Feature To Point: {n} points"));
+            }
+            Err(points) => points,
+        }
+    } else {
+        points
+    };
     for (f, point) in features.iter().zip(points) {
         out.push(point, f.values().cloned().collect());
     }
@@ -3900,7 +3918,7 @@ fn vertex_count(g: &Geometry) -> usize {
 /// feature's attributes into `width`. The memory is `None` when it isn't estimated. Counting stops
 /// once the memory is over `limit`, which the counts then are too, however many more follow.
 fn size_output_points<'a>(
-    feats: impl IntoIterator<Item = &'a rustgis_data::Feature>,
+    feats: impl IntoIterator<Item = rustgis_data::RowRef<'a>>,
     kept: usize,
     width: usize,
     estimate: bool,
@@ -3909,14 +3927,14 @@ fn size_output_points<'a>(
 ) -> (usize, Option<u64>) {
     let (mut n, mut need) = (0usize, 0u64);
     for f in feats {
-        let Some(g) = &f.geometry else { continue };
+        let Some(g) = f.geometry() else { continue };
         let k = count(g);
         // Saturating, as sizes from input are. A row repeated in the selection (only a custom
         // `Inputs` can give one: a project's selection is normalized on load) is counted again,
         // and its points are written twice.
         n = n.saturating_add(k);
         if estimate {
-            let own = f.attrs.get(..kept).unwrap_or(&f.attrs);
+            let own = f.values().take(kept);
             let k = u64::try_from(k).unwrap_or(u64::MAX);
             need = need.saturating_add(k.saturating_mul(point_bytes(own, width)));
             if need > limit {
@@ -3975,10 +3993,14 @@ pub(crate) fn try_clone_value(v: &Value) -> Result<Value, TryReserveError> {
 
 /// A point's attributes: its feature's `own` (padded to `kept`), then `extra`, each allocation
 /// fallible.
-fn point_row<const N: usize>(own: &[Value], kept: usize, extra: [Value; N]) -> Result<Vec<Value>, TryReserveError> {
+fn point_row<'a, const N: usize>(
+    own: impl IntoIterator<Item = &'a Value>,
+    kept: usize,
+    extra: [Value; N],
+) -> Result<Vec<Value>, TryReserveError> {
     let mut attrs = Vec::new();
     attrs.try_reserve_exact(kept.saturating_add(extra.len()))?;
-    for v in own {
+    for v in own.into_iter().take(kept) {
         attrs.push(try_clone_value(v)?);
     }
     attrs.resize(kept, Value::Null);
@@ -4027,7 +4049,13 @@ impl PointList {
 
     /// Adds a point at `c` with its feature's `own` attributes (padded to `kept`), then `extra`,
     /// numbered from 1. Breaks, for good, once the memory has run out or a point comes past `cap`.
-    fn push<const N: usize>(&mut self, c: Coord, own: &[Value], kept: usize, extra: [Value; N]) -> ControlFlow<()> {
+    fn push<'a, const N: usize>(
+        &mut self,
+        c: Coord,
+        own: impl IntoIterator<Item = &'a Value>,
+        kept: usize,
+        extra: [Value; N],
+    ) -> ControlFlow<()> {
         if self.stopped() {
             return ControlFlow::Break(());
         }
@@ -4038,7 +4066,7 @@ impl PointList {
         match point_row(own, kept, extra) {
             Ok(attrs) => {
                 let id = u64::try_from(self.points.len()).map_or(u64::MAX, |i| i.saturating_add(1));
-                self.points.push(rustgis_data::Feature { id, geometry: Some(Geometry::Point(c)), attrs });
+                self.points.push(Feature::new(id, Some(Geometry::Point(c)), attrs));
                 ControlFlow::Continue(())
             }
             Err(e) => {
@@ -4111,15 +4139,14 @@ fn feature_vertices_to_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, 
         if list.stopped() {
             break;
         }
-        let Some(g) = &f.geometry else { continue };
-        let own = f.attrs.get(..kept).unwrap_or(&f.attrs);
+        let Some(g) = f.geometry() else { continue };
         // An id a reader wrapped from a negative key (a GeoPackage's) is that key again.
-        let fid = Value::Int(f.id.cast_signed());
+        let fid = Value::Int(f.id().cast_signed());
         // A multipoint's points are its parts, as QGIS numbers them.
         let multipoint = matches!(g, Geometry::MultiPoint(_));
         g.for_each_vertex(|v, c| {
             let (part, index) = if multipoint { (v.index, 0) } else { (v.part, v.index) };
-            let _ = list.push(c, own, kept, [fid.clone(), int(part), int(v.ring), int(index)]);
+            let _ = list.push(c, f.values(), kept, [fid.clone(), int(part), int(v.ring), int(index)]);
         });
     }
     out.features = list.finish().map_err(|e| e.message("Feature Vertices To Points", n))?.into();
@@ -4568,7 +4595,7 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         if list.stopped() {
             break;
         }
-        let Some(g) = &f.geometry else {
+        let Some(g) = f.geometry() else {
             without_geometry = without_geometry.saturating_add(1);
             continue;
         };
@@ -4576,9 +4603,8 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
             point_features = point_features.saturating_add(1);
             continue;
         }
-        let own = f.attrs.get(..kept).unwrap_or(&f.attrs);
         // An id a reader wrapped from a negative key (a GeoPackage's) is that key again.
-        let fid = Value::Int(f.id.cast_signed());
+        let fid = Value::Int(f.id().cast_signed());
         let mut has_segments = false;
         for_each_line(g, |line, ring| {
             if list.stopped() || crate::control::cancelled() {
@@ -4602,7 +4628,7 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                 // A vertex's latitude past a pole (bad data) is the pole, where the walk measured it.
                 // (In a projected system's own plane, as it is.)
                 let c = if own_plane { c } else { Coord::new(rustgis_geom::fold_lon(c.x), c.y.clamp(-90.0, 90.0)) };
-                list.push(c, own, kept, [fid.clone(), Value::Float(along / unit), Value::Float(angle)])
+                list.push(c, f.values(), kept, [fid.clone(), Value::Float(along / unit), Value::Float(angle)])
             });
         });
         if !has_segments {
@@ -6382,10 +6408,10 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     // no point.
     let zones: Vec<(usize, MultiPolygon<f64>, Extent, (bool, bool))> = out
         .features
-        .iter()
+        .rows()
         .enumerate()
         .filter_map(|(row, f)| {
-            let g = f.geometry.as_ref()?;
+            let g = f.geometry()?;
             let mp = to_multipolygon(g)?;
             let ext = merc_extent(&mp);
             Some((row, mp, ext, poles(&g.extent())))
@@ -6453,10 +6479,8 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         }
     }
     let total: i64 = counts.iter().sum();
-    for (f, n) in out.features.iter_mut().zip(counts) {
-        if let Some(v) = f.attrs.get_mut(fi) {
-            *v = Value::Int(n);
-        }
+    for (row, n) in counts.into_iter().enumerate() {
+        out.features.set_value(row, fi, Value::Int(n));
     }
     let mut rounded = Rounded::new(requests.len());
     let first = out.fields.len();
@@ -6466,16 +6490,12 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         // points, not the polygons' lists, each is counted once.
         rounded.count_texts(pts, &summarised, &requests, false)?;
         let width = out.fields.len();
-        for (f, mut records) in out.features.iter_mut().zip(members) {
-            if f.attrs.len() < width {
-                f.attrs.resize(width, Value::Null);
-            }
+        for (row, mut records) in members.into_iter().enumerate() {
+            out.features.pad_row_values(row, width);
             record_order(&mut records);
             let values = statistic_values(pts, &records, &requests, false, separator, &mut rounded)?;
             for (i, v) in values.into_iter().enumerate() {
-                if let Some(slot) = f.attrs.get_mut(first + i) {
-                    *slot = v;
-                }
+                out.features.set_value(row, first + i, v);
             }
         }
     }
@@ -6757,14 +6777,14 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
             let [fa, fp] = out.ensure_fields([("area_km2", FieldType::Double), ("perimeter_km", FieldType::Double)]);
             // Each feature's measures made on several cores for many (#1252), placed in their order.
             crate::control::begin(ds.features.len());
-            let measured = crate::parallel::try_map(
-                &ds.features,
+            let measured = crate::parallel::try_map_indices(
+                ds.features.len(),
                 PARALLEL_FEATURES,
                 || (),
-                |_, _, f| {
+                |_, row| {
                     // Validate every winding, including ones without a full-turn edge, in the
                     // cancellable worker pass. An unavailable area needs no further measurement.
-                    let Some(g) = f.geometry.as_ref() else { return Ok::<_, String>((Some((0.0, 0.0)), 0)) };
+                    let Some(g) = ds.features.geometry(row) else { return Ok::<_, String>((Some((0.0, 0.0)), 0)) };
                     let Some(g) = counted(&to, g, &unplaced) else { return Ok((None, 0)) };
                     let rings = g.ambiguous_area_rings();
                     let measures = if rings == 0 { ground_area_perimeter(&g) } else { (f64::NAN, 0.0) };
@@ -6781,46 +6801,36 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                 ));
             }
             // (A feature that can't be given in longitude/latitude has no measures: empty.)
-            for (f, (measures, _)) in out.features.iter_mut().zip(measured) {
-                if let Some(v) = f.attrs.get_mut(fa) {
-                    *v = measures.map_or(Value::Null, |(a, _)| Value::Float(a / 1e6));
-                }
-                if let Some(v) = f.attrs.get_mut(fp) {
-                    *v = measures.map_or(Value::Null, |(_, per)| Value::Float(per / 1e3));
-                }
+            for (row, (measures, _)) in measured.into_iter().enumerate() {
+                out.features.set_value(row, fa, measures.map_or(Value::Null, |(a, _)| Value::Float(a / 1e6)));
+                out.features.set_value(row, fp, measures.map_or(Value::Null, |(_, per)| Value::Float(per / 1e3)));
             }
         }
         GeometryType::Polyline => {
             let fl = out.ensure_field("length_km", FieldType::Double);
             crate::control::begin(ds.features.len());
-            let lengths = crate::parallel::try_map(
-                &ds.features,
+            let lengths = crate::parallel::try_map_indices(
+                ds.features.len(),
                 PARALLEL_FEATURES,
                 || (),
-                |_, _, f| {
-                    let Some(g) = f.geometry.as_ref() else { return Ok::<_, String>(Some(0.0)) };
+                |_, row| {
+                    let Some(g) = ds.features.geometry(row) else { return Ok::<_, String>(Some(0.0)) };
                     Ok(counted(&to, g, &unplaced).map(|g| match &*g {
                         Geometry::Line(parts) => parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum::<f64>(),
                         _ => 0.0,
                     }))
                 },
             )?;
-            for (f, len) in out.features.iter_mut().zip(lengths) {
-                if let Some(v) = f.attrs.get_mut(fl) {
-                    *v = len.map_or(Value::Null, |len| Value::Float(len / 1e3));
-                }
+            for (row, len) in lengths.into_iter().enumerate() {
+                out.features.set_value(row, fl, len.map_or(Value::Null, |len| Value::Float(len / 1e3)));
             }
         }
         _ => {
             let [fx, fy] = out.ensure_fields([("point_x", FieldType::Double), ("point_y", FieldType::Double)]);
-            for f in &mut out.features {
-                let c = f.geometry.as_ref().and_then(|g| g.label_point());
-                if let Some(v) = f.attrs.get_mut(fx) {
-                    *v = c.map(|c| Value::Float(c.x)).unwrap_or(Value::Null);
-                }
-                if let Some(v) = f.attrs.get_mut(fy) {
-                    *v = c.map(|c| Value::Float(c.y)).unwrap_or(Value::Null);
-                }
+            for row in 0..out.features.len() {
+                let c = out.features.geometry(row).and_then(|g| g.label_point());
+                out.features.set_value(row, fx, c.map(|c| Value::Float(c.x)).unwrap_or(Value::Null));
+                out.features.set_value(row, fy, c.map(|c| Value::Float(c.y)).unwrap_or(Value::Null));
             }
         }
     }
@@ -10241,7 +10251,7 @@ mod tests {
         // Minimum Bounding Geometry, each feature's own hull; the one with no geometry has none.
         let hulls = layer(crate::run("convexHull", &m, &serde_json::json!({"input": "polys", "group": "None"})).unwrap());
         assert_eq!(hulls.features.len(), n - 1);
-        for (f, h) in polys.features.iter().filter(|f| f.geometry.is_some()).zip(&hulls.features) {
+        for (f, h) in polys.features.iter().filter(|f| f.geometry.is_some()).zip(hulls.features.iter()) {
             let mut these = Vec::new();
             f.geometry.as_ref().unwrap().for_each_coord(|c| {
                 let m = rustgis_geom::lonlat_to_merc(c);
@@ -10253,12 +10263,12 @@ mod tests {
         }
         // Calculate Geometry, polygons and lines.
         let areas = layer(crate::run("calculateGeometry", &m, &serde_json::json!({"input": "polys"})).unwrap());
-        for (f, out) in polys.features.iter().zip(&areas.features) {
+        for (f, out) in polys.features.iter().zip(areas.features.iter()) {
             let (a, per) = f.geometry.as_ref().map_or((0.0, 0.0), ground_area_perimeter);
             assert_eq!(out.attrs[1..].iter().map(bits).collect::<Vec<_>>(), [bits(&Value::Float(a / 1e6)), bits(&Value::Float(per / 1e3))]);
         }
         let lengths = layer(crate::run("calculateGeometry", &m, &serde_json::json!({"input": "lines"})).unwrap());
-        for (f, out) in lines.features.iter().zip(&lengths.features) {
+        for (f, out) in lines.features.iter().zip(lengths.features.iter()) {
             let Some(Geometry::Line(parts)) = &f.geometry else { panic!("a line") };
             let len: f64 = parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum();
             assert_eq!(bits(&out.attrs[1]), bits(&Value::Float(len / 1e3)));
@@ -10916,10 +10926,10 @@ mod tests {
         attrs.push(Value::Text("not copied".into()));
         let a = Feature { id: 1, geometry: Some(line), attrs };
         let b = Feature { id: 2, geometry: None, attrs: vec![] };
-        assert_eq!(size_output_points([&a, &b], 2, 6, false, u64::MAX, vertex_count), (3, None));
-        assert_eq!(size_output_points([&a, &b], 2, 6, true, u64::MAX, vertex_count), (3, Some(3 * point_bytes(&own, 6))));
+        assert_eq!(size_output_points([a.as_row(), b.as_row()], 2, 6, false, u64::MAX, vertex_count), (3, None));
+        assert_eq!(size_output_points([a.as_row(), b.as_row()], 2, 6, true, u64::MAX, vertex_count), (3, Some(3 * point_bytes(&own, 6))));
         // Over the limit after the first feature, the second isn't counted.
-        assert_eq!(size_output_points([&a, &a], 2, 6, true, 1, vertex_count), (3, Some(3 * point_bytes(&own, 6))));
+        assert_eq!(size_output_points([a.as_row(), a.as_row()], 2, 6, true, 1, vertex_count), (3, Some(3 * point_bytes(&own, 6))));
         // Refused when the memory isn't there, saying what the points would need.
         assert!(check_room("Tool", 3, 1 << 20, "", |_| true).is_ok());
         let e = check_room("Tool", 3, (1 << 20) + 1, "use fewer", |need| need < 1 << 20).unwrap_err();
@@ -11146,7 +11156,7 @@ mod tests {
             ]
         );
         assert!(!layer(result).features.is_empty());
-        inputs.0.get_mut("lines").unwrap().features.truncate(1);
+        inputs.0.get_mut("lines").unwrap().features.truncate_rows(1);
         assert_eq!(crate::run("pointsAlongLines", &inputs, &params).unwrap().messages.len(), 1);
     }
 
@@ -11533,15 +11543,15 @@ mod tests {
     fn point_list_refuses_more_points_than_it_counted() {
         let mut list = PointList::new(1).unwrap();
         let c = Coord::new(0.0, 0.0);
-        assert!(list.push(c, &[], 0, [Value::Int(1)]).is_continue());
-        assert!(list.push(c, &[], 0, [Value::Int(2)]).is_break());
+        assert!(list.push(c, [], 0, [Value::Int(1)]).is_continue());
+        assert!(list.push(c, [], 0, [Value::Int(2)]).is_break());
         assert!(list.stopped());
         let e = list.finish().unwrap_err().message("Tool", 1);
         assert_eq!(e, "Tool: made more than the 1 points it counted, so stopped rather than leave some out (please report this)");
         // Counted 100, made 10: the layer gets a list of 10, not the room for 100.
         let mut list = PointList::new(100).unwrap();
         for k in 0..10 {
-            assert!(list.push(c, &[], 0, [Value::Int(k)]).is_continue());
+            assert!(list.push(c, [], 0, [Value::Int(k)]).is_continue());
         }
         let points = list.finish().unwrap();
         assert!(points.len() == 10 && points.capacity() < 16, "{}", points.capacity());
@@ -12252,14 +12262,14 @@ mod tests {
         assert!(union.features[0].geometry.as_ref().unwrap().coord_count() > outline_vertices);
         assert!(buffer_with_limits(&cross_inputs, &params, outline_vertices, MAX_BUFFER_BYTES).unwrap_err().contains("vertex budget"));
         // All discs overlap: the final union fits, but collecting the discs must still stop.
-        m.0.get_mut("p").unwrap().features.clear();
+        m.0.get_mut("p").unwrap().features.truncate_rows(0);
         m.0.get_mut("p").unwrap().push(Some(Geometry::MultiPoint(vec![point; 3])), vec![]);
         for dissolve in ["None", "All"] {
             let params = serde_json::json!({"input": "p", "distance": 1, "dissolve": dissolve});
             assert!(buffer_with_limits(&m, &params, 2 * vertices, MAX_BUFFER_BYTES).unwrap_err().contains("vertex budget"));
         }
         // Each feature's discs fit alone, but their combined pre-union charge does not.
-        m.0.get_mut("p").unwrap().features.clear();
+        m.0.get_mut("p").unwrap().features.truncate_rows(0);
         for _ in 0..2 {
             m.0.get_mut("p").unwrap().push(Some(Geometry::MultiPoint(vec![point; 2])), vec![]);
         }
@@ -14984,7 +14994,7 @@ mod tests {
         let out = layer(crate::run("clip", &m, &serde_json::json!({"input":"pts", "clip":"masks"})).unwrap());
         let kept: Vec<_> = out.features.iter().map(|f| f.attrs[0].as_f64().unwrap()).collect();
         assert_eq!(kept, [0.5, 0.6, 4.5, 8.5, 0.7, 4.7, 4.8]);
-        for f in &out.features {
+        for f in out.features.iter() {
             assert_eq!(f.geometry, Some(Geometry::Point(Coord::new(f.attrs[0].as_f64().unwrap(), 0.5))));
         }
     }
@@ -15095,11 +15105,11 @@ mod tests {
         // A zero-distance predicate does not allocate buffer outlines.
         let p = serde_json::json!({"input":"features", "select":"selectors", "distance":0});
         assert!(select_by_location_with_limits(&m, &p, 0, MAX_BUFFER_BYTES).is_ok());
-        m.0.get_mut("selectors").unwrap().features.clear();
+        m.0.get_mut("selectors").unwrap().features.truncate_rows(0);
         m.0.get_mut("selectors").unwrap().push(Some(Geometry::MultiPoint(vec![point; 3])), vec![]);
         let p = serde_json::json!({"input":"features", "select":"selectors", "distance":1});
         assert!(select_by_location_with_limits(&m, &p, 2 * vertices, MAX_BUFFER_BYTES).unwrap_err().contains("vertex budget"));
-        m.0.get_mut("selectors").unwrap().features.clear();
+        m.0.get_mut("selectors").unwrap().features.truncate_rows(0);
         for _ in 0..2 {
             m.0.get_mut("selectors").unwrap().push(Some(Geometry::MultiPoint(vec![point; 2])), vec![]);
         }
@@ -15181,7 +15191,7 @@ mod tests {
         assert!(select_by_location_with_work_limit(&m, &p, MAX_BUFFER_VERTICES, MAX_BUFFER_BYTES, 0).is_ok());
         // Seventeen circles fit the grid. Unique candidates on this path consume the same
         // allowance: one early match followed by seventeen misses needs eighteen checks.
-        m.0.get_mut("selectors").unwrap().features.truncate(17);
+        m.0.get_mut("selectors").unwrap().features.truncate_rows(17);
         for invert in ["No", "Yes"] {
             let p = serde_json::json!({"input":"points", "select":"selectors", "distance":1, "invert":invert});
             let result = select_by_location_with_work_limit(&m, &p, MAX_BUFFER_VERTICES, MAX_BUFFER_BYTES, 18).unwrap();
@@ -15848,9 +15858,11 @@ mod tests {
         let mut m = parcels_and_zones();
         let zones = m.0.get_mut("zones").unwrap();
         zones.fields.push(Field::new("ID", FieldType::Text));
-        for f in &mut zones.features {
-            f.attrs.push(Value::Null);
-        }
+        zones.features.edit_rows(|rows| {
+            for f in rows.iter_mut() {
+                f.attrs.push(Value::Null);
+            }
+        });
         // `use` matches nothing; the parcels' `id` matches the zones' `id` exactly, so that is fine.
         assert!(crate::run("update", &m, &serde_json::json!({"input": "parcels", "update": "zones"})).is_ok());
         // `Id` matches `id` and `ID` alike.
@@ -15892,7 +15904,7 @@ mod tests {
     fn split_names_a_value_of_control_characters_by_its_id() {
         let mut m = parcels_and_zones();
         // z1's zone is only a control character (trim leaves it), so its layer is named by its id.
-        m.0.get_mut("zones").unwrap().features[0].attrs[1] = Value::Text("\u{1}".into());
+        m.0.get_mut("zones").unwrap().features.set_value(0, 1, Value::Text("\u{1}".into()));
         let out = layers_of(crate::run("split", &m, &serde_json::json!({"input": "parcels", "split": "zones", "field": "zone"})).unwrap());
         let names: Vec<&str> = out.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["parcels_1"]);
@@ -16143,7 +16155,7 @@ mod tests {
             for threads in [None, Some(2), Some(7), Some(16)] {
                 let many = layer(overlay_on(&m, &p, op, threads).unwrap());
                 assert_eq!(many.features.len(), one.features.len(), "{op:?}, {threads:?} threads");
-                for (a, b) in one.features.iter().zip(&many.features) {
+                for (a, b) in one.features.iter().zip(many.features.iter()) {
                     assert_eq!(
                         format!("{:?}", (&a.geometry, &a.attrs)),
                         format!("{:?}", (&b.geometry, &b.attrs)),
@@ -16199,7 +16211,7 @@ mod tests {
             for threads in [2, 7, 16] {
                 let many = layer(run(&m, &p, Some(threads)).unwrap());
                 assert_eq!(many.features.len(), one.features.len(), "{name}, {threads} threads");
-                for (a, b) in one.features.iter().zip(&many.features) {
+                for (a, b) in one.features.iter().zip(many.features.iter()) {
                     assert_eq!(
                         format!("{:?}", (&a.geometry, &a.attrs)),
                         format!("{:?}", (&b.geometry, &b.attrs)),
@@ -16598,7 +16610,7 @@ mod tests {
                     assert_eq!(many.messages, one_messages, "{name}, {threads} threads, cache {cache:?}");
                     let many = layer(many);
                     assert_eq!(many.features.len(), one.features.len(), "{name}, {threads} threads, cache {cache:?}");
-                    for (a, b) in one.features.iter().zip(&many.features) {
+                    for (a, b) in one.features.iter().zip(many.features.iter()) {
                         assert_eq!(
                             format!("{:?}", (&a.geometry, &a.attrs)),
                             format!("{:?}", (&b.geometry, &b.attrs)),
@@ -16685,7 +16697,7 @@ mod tests {
                 assert_eq!(many.messages, one_messages, "{name}, {threads:?} threads");
                 let many = layer(many);
                 assert_eq!(many.features.len(), one.features.len(), "{name}, {threads:?} threads");
-                for (a, b) in one.features.iter().zip(&many.features) {
+                for (a, b) in one.features.iter().zip(many.features.iter()) {
                     assert_eq!(
                         format!("{:?}", (&a.geometry, &a.attrs)),
                         format!("{:?}", (&b.geometry, &b.attrs)),
@@ -16720,7 +16732,7 @@ mod tests {
             for threads in [2, 7, 16] {
                 let many = layer(near_on(&m, &p, Some(threads)).unwrap());
                 assert_eq!(many.features.len(), one.features.len());
-                for (a, b) in one.features.iter().zip(&many.features) {
+                for (a, b) in one.features.iter().zip(many.features.iter()) {
                     assert_eq!(format!("{:?}", a.attrs), format!("{:?}", b.attrs), "{threads} threads, {p}");
                 }
             }
@@ -17653,7 +17665,7 @@ mod tests {
     fn summarize_within_statistics_fill_short_rows() {
         let mut polys =
             Dataset::new("polys", GeometryType::Polygon, vec![Field::new("a", FieldType::Text), Field::new("b", FieldType::Text)]);
-        polys.features.push(Feature { id: 0, geometry: Some(sq(0.0, 0.0, 2.0)), attrs: vec![] });
+        polys.features.push_row(Feature { id: 0, geometry: Some(sq(0.0, 0.0, 2.0)), attrs: vec![] });
         let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Integer)]);
         pts.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Int(4)]);
         pts.push(Some(Geometry::Point(Coord::new(1.5, 1.0))), vec![Value::Int(6)]);
@@ -17934,8 +17946,8 @@ mod tests {
         // An integer field's sum takes a whole number held as a decimal, and skips one that isn't
         // whole.
         let mut mixed = m.0["permits"].clone();
-        mixed.features[1].attrs[0] = Value::Float(4.0);
-        mixed.features[2].attrs[0] = Value::Float(2.5);
+        mixed.features.set_value(1, 0, Value::Float(4.0));
+        mixed.features.set_value(2, 0, Value::Float(2.5));
         let m_mixed = Map(HashMap::from([("districts".to_string(), m.0["districts"].clone()), ("permits".to_string(), mixed)]));
         let summed = layer(
             crate::run(
@@ -17949,9 +17961,11 @@ mod tests {
 
         // An integer sum past 64 bits is null, not wrapped.
         let mut big = m.0["permits"].clone();
-        for f in &mut big.features {
-            f.attrs[0] = Value::Int(i64::MAX);
-        }
+        big.features.edit_rows(|rows| {
+            for f in rows.iter_mut() {
+                f.attrs[0] = Value::Int(i64::MAX);
+            }
+        });
         let m2 = Map(HashMap::from([("districts".to_string(), m.0["districts"].clone()), ("permits".to_string(), big)]));
         let r = layer(
             crate::run(
@@ -18573,15 +18587,15 @@ mod tests {
         let geom = Some(sq_geom(0.0, 3.0, 2.0, 4.0)); // 2 cells: 1.0, 2.0
 
         // Feature 1: shorter attribute array (only 1 attribute instead of 3)
-        ds.features.push(Feature { id: 1, geometry: geom.clone(), attrs: vec![Value::Text("FeatureA".into())] });
+        ds.features.push_row(Feature { id: 1, geometry: geom.clone(), attrs: vec![Value::Text("FeatureA".into())] });
         // Feature 2: full attribute array (3 attributes)
-        ds.features.push(Feature {
+        ds.features.push_row(Feature {
             id: 2,
             geometry: geom.clone(),
             attrs: vec![Value::Text("FeatureB".into()), Value::Text("Cat1".into()), Value::Float(88.5)],
         });
         // Feature 3: empty attribute array (0 attributes)
-        ds.features.push(Feature { id: 3, geometry: geom, attrs: vec![] });
+        ds.features.push_row(Feature { id: 3, geometry: geom, attrs: vec![] });
 
         let m =
             RasterMap { datasets: HashMap::from([("zones_pad".to_string(), ds)]), rasters: HashMap::from([("elev".to_string(), &raster)]) };
@@ -18685,18 +18699,18 @@ mod tests {
             sq_ring(0.0, 1.0, 3.0, 4.0), // outer 3x3 = 9 cells
             sq_ring(1.0, 2.0, 2.0, 3.0), // hole 1x1 = 1 cell
         ]]);
-        ds.features.push(Feature { id: 101, geometry: Some(f1_geom), attrs: vec![Value::Int(1)] });
+        ds.features.push_row(Feature { id: 101, geometry: Some(f1_geom), attrs: vec![Value::Int(1)] });
 
         // Feature 2: Defective polygon: hole has fewer than 3 vertices!
         let f2_geom = Geometry::Polygon(vec![vec![
             sq_ring(0.0, 1.0, 3.0, 4.0),
             vec![Coord::new(1.0, 2.0), Coord::new(2.0, 3.0)], // only 2 points!
         ]]);
-        ds.features.push(Feature { id: 102, geometry: Some(f2_geom), attrs: vec![Value::Int(2)] });
+        ds.features.push_row(Feature { id: 102, geometry: Some(f2_geom), attrs: vec![Value::Int(2)] });
 
         // Feature 3: Valid simple polygon
         let f3_geom = Geometry::Polygon(vec![vec![sq_ring(0.0, 3.0, 1.0, 4.0)]]); // 1 cell
-        ds.features.push(Feature { id: 103, geometry: Some(f3_geom), attrs: vec![Value::Int(3)] });
+        ds.features.push_row(Feature { id: 103, geometry: Some(f3_geom), attrs: vec![Value::Int(3)] });
 
         let m = RasterMap {
             datasets: HashMap::from([("mixed_zones".to_string(), ds)]),

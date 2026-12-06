@@ -190,7 +190,7 @@ fn segment_feature<'a>(
     parts.try_reserve_exact(1)?;
     parts.push(coords);
     let attrs = clone_attrs(own, width)?;
-    Ok(Feature { id, geometry: Some(Geometry::Line(parts)), attrs })
+    Ok(Feature::new(id, Some(Geometry::Line(parts)), attrs))
 }
 
 /// Copies schema-width attributes fallibly, including text, and pads missing values with null.
@@ -404,6 +404,7 @@ pub(super) fn unsplit(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         return Err("Unsplit Line needs a line layer".into());
     }
     let mut out = converted_dataset(ds, p, "Unsplit", GeometryType::Polyline);
+    out.features.add_columns(out.fields.len(), Value::Null);
     let mut edges = Vec::new();
     let mut nodes: HashMap<_, Vec<(usize, bool)>> = HashMap::new();
     let mut skipped = 0;
@@ -462,7 +463,7 @@ pub(super) fn unsplit(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
             }
             let attrs =
                 clone_attrs(attrs.values(), ds.fields.len()).map_err(|e| format!("Unsplit Line: not enough memory for attributes: {e}"))?;
-            out.features.try_reserve(1).map_err(|e| format!("Unsplit Line: not enough memory for output rows: {e}"))?;
+            out.features.try_reserve_rows(1).map_err(|e| format!("Unsplit Line: not enough memory for output rows: {e}"))?;
             out.push_next(Some(Geometry::Line(vec![line])), attrs);
         }
     }

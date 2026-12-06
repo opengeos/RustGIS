@@ -68,6 +68,10 @@ pub(super) fn declared(spec: &CommandSpec, params: &Value) -> Effects {
     if spec.id == "layout.arrangement" && ["save", "remove", "favourite"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null())) {
         effects = effects.with(Effect::Reserved);
     }
+    // Saving or removing a relief preset changes app-wide preferences, as layout.arrangement does.
+    if spec.id == "raster.saveReliefPreset" && ["save", "remove"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null())) {
+        effects = effects.with(Effect::Reserved);
+    }
     if spec.id == "map.addTiles" {
         effects = effects.union(crate::cmd::tiles::add_reach(params));
     }
@@ -161,6 +165,15 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
     }
     if spec.id == "raster.spectral"
         && let Ok(name) = crate::cmd::imagery::raster_name(s.map(), params)
+        && let Some(raster) = s.map().layer_by_name(name).and_then(|l| l.raster.as_ref())
+        && raster.reads_in_place()
+        && let Some(path) = raster.path.as_deref()
+    {
+        effects = effects.with(if crate::render::rustgis_tiles::cog::is_local_file(path) { Effect::Files } else { Effect::Network });
+    }
+    if crate::cmd::surface::COMMANDS.contains(&spec.id)
+        && !(spec.id == "edit.addFeature" && params.get("table").is_some_and(|t| !t.is_null()))
+        && let rustgis_map::design::Elevation::Surface(name) = &s.map().editing.settings.elevation
         && let Some(raster) = s.map().layer_by_name(name).and_then(|l| l.raster.as_ref())
         && raster.reads_in_place()
         && let Some(path) = raster.path.as_deref()

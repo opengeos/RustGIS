@@ -137,6 +137,7 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
         .any(|k| given(k))
         || given("patchWidth")
         || given("patchHeight")
+        || given("wrapWidth")
         // A weight changes how wide the rows are, a size how tall too; `null` too, which gives a level
         // its own.
         || LEGEND_LEVEL_KEYS.iter().any(|(bold, _, size)| p.get(*bold).is_some() || p.get(*size).is_some())
@@ -174,6 +175,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         sizes,
         patch_width,
         patch_height,
+        wrap_width,
         font,
         font_name,
         styles,
@@ -201,6 +203,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
     let patch = (*patch_width, *patch_height);
     let (font, font_name) = (*font, font_name.clone());
     let styles = *styles;
+    let wrap = *wrap_width;
     let one_row = *one_row;
     let found = shown
         .and_then(|(name, center, scale)| Some((s.project.maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name))?, center, scale)));
@@ -226,6 +229,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         patch,
         font: (font, font_name.as_deref()),
         styles,
+        wrap,
     };
     // Broken into columns or in one row, how many it draws is the drawing's to say.
     let measured = if fit == LegendFit::Manual && column_breaks.is_empty() && !one_row {
@@ -294,7 +298,7 @@ pub(in crate::cmd) fn say_unfitted_legends_in(
 /// gives the default back), its units and divisions, which change what they say, and its details,
 /// which change its rows, its labels and the room they have (`null` included: a unit label given
 /// back is its abbreviation again), and the font they are measured in.
-pub(in crate::cmd::layout) const BAR_FIT_KEYS: [&str; 12] = [
+pub(in crate::cmd::layout) const BAR_FIT_KEYS: [&str; 13] = [
     "textSize",
     "units",
     "divisions",
@@ -305,6 +309,7 @@ pub(in crate::cmd::layout) const BAR_FIT_KEYS: [&str; 12] = [
     "unitLabelPosition",
     "decimals",
     "fit",
+    "divisionValue",
     "font",
     "fallback",
 ];
@@ -394,6 +399,33 @@ fn patch_param(p: &Value, key: &str, range: &std::ops::RangeInclusive<f64>) -> R
             .filter(|v| range.contains(v))
             .map(Some)
             .ok_or_else(|| format!("{key} is a number of points, {} to {}", range.start(), range.end())),
+    }
+}
+
+/// The refusal for `patchShape` on an element other than a legend.
+pub(in crate::cmd::layout) const ONLY_LEGEND_PATCH_SHAPE: &str = "only legends take patchShape";
+
+/// The `"patchShape"` a legend is given (#3835), a name (`null` is not given): the one reader the
+/// commands and the `layout-legend-patch-shape` capability check share.
+pub(crate) fn legend_patch_shape_param(p: &Value) -> Result<Option<LegendPatchShape>, String> {
+    given_choice(p, "patchShape", LegendPatchShape::from_name, "rectangle, rounded or circle")
+}
+
+/// The refusal for `wrapWidth` on an element other than a legend.
+pub(in crate::cmd::layout) const ONLY_LEGEND_WRAP_WIDTH: &str = "only legends take wrapWidth";
+
+/// The `"wrapWidth"` a legend is given (#3854), in mm, `Some(None)` for 0, which turns it off
+/// (`null` is not given): the one reader the commands and the `layout-legend-wrap` capability
+/// check share.
+pub(crate) fn legend_wrap_width_param(p: &Value) -> Result<Option<Option<f64>>, String> {
+    let range = rustgis_map::layout::LEGEND_WRAP_RANGE;
+    match p.get("wrapWidth") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(0.0) => Ok(Some(None)),
+            Some(w) if range.contains(&w) => Ok(Some(Some(w))),
+            _ => Err(format!("wrapWidth is a number of mm, {} to {}, or 0 for none", range.start(), range.end())),
+        },
     }
 }
 

@@ -101,7 +101,7 @@ fn run_with_room(
         tally.work_limit += usize::from(limit(Limit::Work));
         tally.memory += usize::from(limit(Limit::Memory));
         tally.relate_failed += usize::from(limit(Limit::Relate));
-        tally.extra += usize::from(f.values().len() > width);
+        tally.extra += usize::from(f.values().skip(width).any(|v| !v.is_null()));
         let no_memory =
             |e: TryReserveError| format!("{TOOL}: not enough memory for the {} with problems found so far: {e}", features(tally.found));
         let names: Vec<&str> = codes.iter().map(|c| c.as_str()).collect();
@@ -150,7 +150,7 @@ fn run_with_room(
         let geometry =
             if item.non_finite { None } else { f.geometry().map(crate::merge::clone_geometry).transpose().map_err(no_memory)? };
         // The input's id, so a row leads back to its feature.
-        list.push(Feature { id: f.id(), geometry, attrs });
+        list.push(Feature::new(f.id(), geometry, attrs));
     }
     out.features = list.into();
 

@@ -29,6 +29,19 @@ pub const WINDOW_SAMPLES: usize = 16 << 20;
 /// in at most [`OVERVIEW_CHUNKS`] chunks, else the coarsest when it fits half the tiles kept in at
 /// most [`FALLBACK_CHUNKS`]; `None` when not even that does (a large image without overviews).
 pub fn overview_level(info: &Info) -> Option<usize> {
+    overview_choice(info).ok()
+}
+
+/// Why no image can be held within the overview limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverviewRefusal {
+    NoImage,
+    NoOverviews,
+    IncompleteScan,
+    CoarsestTooLarge { width: u32, height: u32, bands: usize },
+}
+
+pub fn overview_choice(info: &Info) -> Result<usize, OverviewRefusal> {
     let layout = &info.layout;
     let bands = layout.bands.max(1);
     let planes = if layout.planar { bands } else { 1 };
@@ -49,6 +62,12 @@ pub fn overview_level(info: &Info) -> Option<usize> {
             let last = layout.levels.len().checked_sub(1)?;
             let (samples, chunks) = size(layout.levels.get(last)?);
             (samples <= BUDGET / 2 && chunks <= FALLBACK_CHUNKS).then_some(last)
+        })
+        .ok_or_else(|| match layout.levels.last() {
+            None => OverviewRefusal::NoImage,
+            Some(_) if !layout.scan_complete => OverviewRefusal::IncompleteScan,
+            Some(_) if layout.levels.len() == 1 && !layout.discarded_overviews => OverviewRefusal::NoOverviews,
+            Some(l) => OverviewRefusal::CoarsestTooLarge { width: l.width, height: l.height, bands },
         })
 }
 
@@ -74,20 +93,49 @@ pub fn overview_blocking(url: &str) -> Result<Raster, String> {
     rx.recv_timeout(rustgis_data::raster::IN_PLACE_WAIT).map_err(|_| format!("{}: no answer in two minutes", split(url).0))?
 }
 
+/// Reads the overview from the exact local header that passed admission. Looking it up a
+/// second time could use a replacement file whose layout has not passed that check.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn local_overview_blocking(path: &str, info: Arc<Info>) -> Result<Raster, String> {
+    super::local_read_allowed(path, crate::cache::ceiling_for(path))?;
+    let before = info.revision.get();
+    let now = rustgis_data::raster::FileRevision::of(std::path::Path::new(path));
+    if before.is_none() || before != now.as_ref() {
+        return Err(format!("{path}: the file changed or couldn't be verified after reading its header"));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    read_overview(info, path.to_string(), Box::new(move |r| tx.send(r).unwrap_or_default()));
+    rx.recv_timeout(rustgis_data::raster::IN_PLACE_WAIT).map_err(|_| format!("{path}: no answer in two minutes"))?
+}
+
 /// Reads the level a layer holds ([`overview_level`]), every band, its tiles asked for together,
 /// as a raster with what the header says of it; `done` is given it, or why it can't be read. A
 /// file on this computer that changes meanwhile is an error, as its tiles would be of two files.
 fn read_overview(info: Arc<Info>, url: String, done: Box<dyn FnOnce(Result<Raster, String>) + Send>) {
-    let Some(coarsest) = info.layout.levels.last() else {
-        done(Err(format!("{url}: the GeoTIFF has no image")));
-        return;
+    let level = match overview_choice(&info) {
+        Ok(level) => level,
+        Err(reason) => {
+            let reason = match reason {
+                OverviewRefusal::NoImage => "the GeoTIFF has no image".to_string(),
+                OverviewRefusal::NoOverviews => {
+                    "the GeoTIFF has no overviews and the full image is too large to hold. Add smaller overviews to read it in place"
+                        .to_string()
+                }
+                OverviewRefusal::IncompleteScan => info
+                    .layout
+                    .scan_stop_reason()
+                    .unwrap_or("the TIFF image directory scan ended before a usable overview was found")
+                    .to_string(),
+                OverviewRefusal::CoarsestTooLarge { width, height, bands } => format!(
+                    "the smallest usable image ({width} × {height}, {bands} bands) exceeds the in-place overview limit. Use a smaller area or a coarser overview"
+                ),
+            };
+            done(Err(format!("{url}: {reason}")));
+            return;
+        }
     };
-    let Some((level, l)) = overview_level(&info).and_then(|i| Some((i, info.layout.levels.get(i)?))) else {
-        done(Err(format!(
-            "{url}: its smallest image, {} × {} with {} band(s), is too large to hold as the layer's overview: \
-             a GeoTIFF with overviews (as GDAL's COG driver or gdaladdo make) is read in place",
-            coarsest.width, coarsest.height, info.layout.bands
-        )));
+    let Some(l) = info.layout.levels.get(level) else {
+        done(Err(format!("{url}: no such overview")));
         return;
     };
     let bands: Vec<usize> = (0..info.layout.bands.max(1)).collect();
@@ -240,9 +288,11 @@ pub struct Window {
 
 /// Tiles whose read failed lately, and until when they aren't asked for again ([`RETRY`] after, or
 /// as long as their server asked to be left), so a map drawn again and again doesn't ask for them
-/// each time. The map is drawn again when that time comes.
-pub(super) fn failed() -> &'static Mutex<HashMap<(String, usize, u32), Instant>> {
-    static F: OnceLock<Mutex<HashMap<(String, usize, u32), Instant>>> = OnceLock::new();
+/// each time. A cooldown belongs to its header, so neither an earlier failure nor a late old
+/// completion suppresses tiles of a replacement. The map is drawn again when the wait ends.
+type FailedKey = (String, usize, u32, u64);
+pub(super) fn failed() -> &'static Mutex<HashMap<FailedKey, Instant>> {
+    static F: OnceLock<Mutex<HashMap<FailedKey, Instant>>> = OnceLock::new();
     F.get_or_init(Mutex::default)
 }
 
@@ -254,9 +304,15 @@ const MAX_FAILED: usize = 4096;
 /// then; a dropped or retired read is no resource failure (see [`crate::cache::keep_failure`]):
 /// not remembered, it is asked for again when it is drawn next, and the tiles that
 /// pushed it out draw the map as they land.
-fn tile_landed(key: (String, usize, u32), r: &Result<Bands, String>) {
+fn tile_landed(key: FailedKey, r: &Result<Bands, String>) {
     match r {
-        Err(e) if e == super::REACH_CHANGED || !crate::cache::keep_failure(e, &crate::cache::current_still()) => return,
+        Err(e)
+            if e == super::REACH_CHANGED
+                || super::revision_changed(e)
+                || !crate::cache::keep_failure(e, &crate::cache::current_still()) =>
+        {
+            return;
+        }
         Err(e) => {
             let until = Instant::now() + crate::cache::retry_wait(e, RETRY);
             remember_failed(&mut failed().lock().unwrap_or_else(|e| e.into_inner()), key, until);
@@ -283,13 +339,13 @@ pub(super) fn forget_failed(file: Option<&str>) {
 
 /// Forgets the failed tiles of every file `of` picks.
 pub(super) fn forget_failed_where(of: impl Fn(&str) -> bool) {
-    failed().lock().unwrap_or_else(|e| e.into_inner()).retain(|(u, _, _), _| !of(u));
+    failed().lock().unwrap_or_else(|e| e.into_inner()).retain(|(u, ..), _| !of(u));
 }
 
-fn forget_failed_in(f: &mut HashMap<(String, usize, u32), Instant>, file: Option<&str>) {
+fn forget_failed_in(f: &mut HashMap<FailedKey, Instant>, file: Option<&str>) {
     match file {
         None => f.clear(),
-        Some(file) => f.retain(|(u, _, _), _| u != file),
+        Some(file) => f.retain(|(u, ..), _| u != file),
     }
 }
 
@@ -297,7 +353,7 @@ fn forget_failed_in(f: &mut HashMap<(String, usize, u32), Instant>, file: Option
 /// first; failing that, the one whose wait ends soonest (asked for again a little early, once)
 /// makes room, rather than the new one, which would be asked for again at each draw, whatever its
 /// server asked for.
-fn remember_failed(f: &mut HashMap<(String, usize, u32), Instant>, key: (String, usize, u32), until: Instant) {
+fn remember_failed(f: &mut HashMap<FailedKey, Instant>, key: FailedKey, until: Instant) {
     if f.len() >= MAX_FAILED && !f.contains_key(&key) {
         let now = Instant::now();
         f.retain(|_, at| now < *at);
@@ -339,7 +395,7 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
         let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
         for &c in &chunks {
             let key = (file.to_string(), level, c);
-            match t.used(&key, info.reach) {
+            match t.used(&key, info.reach, info.id) {
                 Some(b) => {
                     kept.insert(c, b);
                 }
@@ -355,7 +411,7 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
         f.retain(|_, until| now < *until);
         // Those failed lately wait; the map draws again when the first may be asked for.
         let mut next: Option<Instant> = None;
-        ask.retain(|c| match f.get(&(file.to_string(), level, *c)) {
+        ask.retain(|c| match f.get(&(file.to_string(), level, *c, info.id)) {
             Some(until) => {
                 next = Some(next.map_or(*until, |n| n.min(*until)));
                 false
@@ -372,10 +428,10 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
     // again at the next draw. The rest are asked for as the map draws again (a tile landing draws
     // it), and are on their way till then.
     for c in ask.into_iter().take(AT_ONCE) {
-        let key = (file.to_string(), level, c);
+        let key = (file.to_string(), level, c, info.id);
         get_tile(info.clone(), file.to_string(), level, c, Box::new(move |r| tile_landed(key, &r)));
         // A tile the file leaves out (a sparse file's) is kept at once: not waited for.
-        if let Some(b) = tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), level, c), info.reach) {
+        if let Some(b) = tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), level, c), info.reach, info.id) {
             kept.insert(c, b);
         }
     }
@@ -385,14 +441,15 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
     let missing: Vec<u32> = chunks.iter().copied().filter(|c| !kept.contains_key(c)).collect();
     let (pending, waiting) = {
         let f = failed().lock().unwrap_or_else(|e| e.into_inner());
-        let failed_now = |c: &u32| f.contains_key(&(file.to_string(), level, *c));
+        let failed_now = |c: &u32| f.contains_key(&(file.to_string(), level, *c, info.id));
         (missing.iter().any(|c| !failed_now(c)), waiting || missing.iter().any(failed_now))
     };
     let (mut data, gaps) = assemble(&info, level, (c0, c1), (r0, r1), bands, |c| kept.get(&c).cloned());
     // Until they arrive, its missing tiles show the levels kept (the one zoomed from), not holes.
     if !gaps.is_empty() {
         // The tiles kept, looked up one at a time: the cache isn't held while the gaps fill.
-        let kept = |o: usize, c: u32| tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), o, c), info.reach);
+        let kept =
+            |o: usize, c: u32| tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), o, c), info.reach, info.id);
         stand_in(&info, level, (c0, c1), (r0, r1), bands, &mut data, &gaps, kept);
     }
     let t = info.layout.transform_of(l);
@@ -565,6 +622,8 @@ mod tests {
         let Ok(Parse::Done(layout)) = layout(&Sparse::default().with(0, file)) else { panic!("not a COG") };
         let transformer = layout.crs.transformer().unwrap();
         Info {
+            id: super::super::next_header(),
+            remote: Arc::default(),
             layout: *layout,
             header: Sparse::default(),
             reach: crate::address::Reach::Local,
@@ -579,6 +638,8 @@ mod tests {
             alpha: None,
             #[cfg(not(target_arch = "wasm32"))]
             revision: std::sync::OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            kept_for_local_layer: Default::default(),
         }
     }
 
@@ -596,7 +657,29 @@ mod tests {
         assert_eq!(overview_level(&info), Some(0));
         // One 20 000 a side (400 million values in 6241 tiles): none.
         info.layout.levels = vec![level(20_000)];
+        assert_eq!(overview_choice(&info), Err(OverviewRefusal::NoOverviews));
+        info.layout.lost.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::AssumedCrs, "assumed WGS 84"));
+        assert_eq!(overview_choice(&info), Err(OverviewRefusal::NoOverviews));
+        info.layout.discarded_overviews = true;
+        assert_eq!(overview_choice(&info), Err(OverviewRefusal::CoarsestTooLarge { width: 20_000, height: 20_000, bands: 1 }));
+        info.layout.discarded_overviews = false;
+        info.layout.levels = vec![level(40_000), level(20_000)];
+        assert_eq!(overview_choice(&info), Err(OverviewRefusal::CoarsestTooLarge { width: 20_000, height: 20_000, bands: 1 }));
+    }
+
+    #[test]
+    fn no_usable_overview_reports_where_the_scan_stopped() {
+        let mut info = info_of(example_with(&Example { size: 64, tile: 16, ..Example::default() }));
+        let first = info.layout.levels[0].clone();
+        info.layout.levels = (0..32).map(|i| Level { width: 20_064 - i, height: 20_064 - i, ..first.clone() }).collect();
+        info.layout.scan_complete = false;
         assert_eq!(overview_level(&info), None);
+        const STOPPED: &str = "the scan for overviews stopped at 32 levels: later images aren't read";
+        info.layout.lost.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedOverLimit, STOPPED));
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_overview(Arc::new(info), "scan-limited.tif".to_string(), Box::new(move |r| tx.send(r).unwrap()));
+        let error = rx.try_recv().unwrap().unwrap_err();
+        assert!(error.contains(STOPPED), "{error}");
     }
 
     /// A project file may ask a window for any band number (its layer's renderer): the one past
@@ -661,7 +744,7 @@ mod tests {
         let file = "test://stand-in.tif";
         // Level 1 (32 a side) kept: its tile 0 is level 0's pixels 0 to 32, all 7.
         let mut t = Tiles::default();
-        let _ = t.keep((file.to_string(), 1, 0), Arc::new(vec![vec![7.0; 16 * 16]].into()), 256, crate::address::Reach::Local);
+        let _ = t.keep((file.to_string(), 1, 0), Arc::new(vec![vec![7.0; 16 * 16]].into()), 256, crate::address::Reach::Local, info.id);
         // Level 0's tile 0 here, one pixel of it no data; tile 1, right of it, not yet.
         let mut own = vec![3.0; 16 * 16];
         own[16 + 1] = f32::NAN;
@@ -669,7 +752,7 @@ mod tests {
         let (cols, rows) = ((0, 32), (0, 16));
         let (mut data, gaps) = assemble(&info, 0, cols, rows, &[0], |c| (c == 0).then(|| own.clone()));
         assert_eq!(gaps.len(), 1);
-        stand_in(&info, 0, cols, rows, &[0], &mut data, &gaps, |o, c| t.used(&(file.to_string(), o, c), info.reach));
+        stand_in(&info, 0, cols, rows, &[0], &mut data, &gaps, |o, c| t.used(&(file.to_string(), o, c), info.reach, info.id));
         let at = |x: usize, y: usize| data[0][y * 32 + x];
         assert_eq!((at(0, 0), at(20, 5), at(31, 15)), (3.0, 7.0, 7.0), "tile 1 from level 1");
         assert!(at(1, 1).is_nan(), "tile 0's no-data pixel stays empty");
@@ -681,7 +764,7 @@ mod tests {
     fn failed_tiles_make_room_for_the_newest() {
         let mut f = HashMap::new();
         let now = Instant::now();
-        let key = |i: u32| ("https://x.org/a.tif".to_string(), 0usize, i);
+        let key = |i: u32| ("https://x.org/a.tif".to_string(), 0usize, i, 0);
         for i in 0..MAX_FAILED as u32 {
             remember_failed(&mut f, key(i), now + std::time::Duration::from_secs(60 + u64::from(i)));
         }
@@ -699,7 +782,7 @@ mod tests {
     fn a_dropped_tile_isnt_remembered_as_failed() {
         let _turn = crate::cache::turn();
         let _alarm = crate::cache::alarm_turn();
-        let key = |c: u32| ("test://dropped.tif".to_string(), 0usize, c);
+        let key = |c: u32| ("test://dropped.tif".to_string(), 0usize, c, 0);
         tile_landed(key(1), &Err(crate::cache::DROPPED.to_string()));
         assert!(!failed().lock().unwrap().contains_key(&key(1)));
         tile_landed(key(2), &Err("HTTP 503".to_string()));
@@ -714,13 +797,22 @@ mod tests {
         assert!(!failed().lock().unwrap().contains_key(&key(5)), "a policy change retries without a resource cooldown");
     }
 
+    #[test]
+    fn review_replacement_is_not_a_tile_failure() {
+        let _turn = crate::cache::turn();
+        let _alarm = crate::cache::alarm_turn();
+        let key = ("https://retired-window.example/a.tif".into(), 0, 0, 0);
+        tile_landed(key.clone(), &Err(super::super::REMOTE_CHANGED.into()));
+        assert!(!failed().lock().unwrap().contains_key(&key), "a replacement's tile must retry immediately");
+    }
+
     /// Failed tiles are forgotten with their file (a login or a connection changed: asked for at
     /// once), and all of them when the cache is cleared.
     #[test]
     fn failed_tiles_are_forgotten_with_their_file() {
         let until = Instant::now() + std::time::Duration::from_secs(60);
-        let a = ("test://forgotten-a.tif".to_string(), 0usize, 1u32);
-        let b = ("test://forgotten-b.tif".to_string(), 0usize, 1u32);
+        let a = ("test://forgotten-a.tif".to_string(), 0usize, 1u32, 0);
+        let b = ("test://forgotten-b.tif".to_string(), 0usize, 1u32, 0);
         let mut f = HashMap::new();
         remember_failed(&mut f, a.clone(), until);
         remember_failed(&mut f, b.clone(), until);
@@ -804,7 +896,7 @@ mod tests {
         info.reach = crate::address::Reach::Public;
         let url = "https://cog-window-reload.example/a.tif";
         let key = (url.to_string(), 0, 0);
-        super::super::tiles().lock().unwrap().keep(key, Arc::new(vec![vec![99.0; 256]].into()), 256, crate::address::Reach::Local);
+        super::super::tiles().lock().unwrap().keep(key, Arc::new(vec![vec![99.0; 256]].into()), 256, crate::address::Reach::Local, info.id);
         crate::cache::restrict_to_public("https://cog-window-reload.example/{s}.tif");
         super::super::infos()
             .lock()

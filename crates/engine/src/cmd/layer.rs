@@ -1022,9 +1022,10 @@ fn set_proportional(r: &mut Renderer, given: &ProportionalSizes, kept: Option<(f
     Ok(())
 }
 
-/// Says when a layer's size mapping doesn't show because its points are aggregated into bins,
-/// which are drawn instead of them. Called by `layer.sizeBy` and `layer.aggregation`, whichever
-/// comes second, as for a diagram ([`super::diagram::hidden_notice`]).
+/// Says when a layer's size mapping doesn't show because its points are aggregated into bins or
+/// drawn as a heat map, which is drawn instead of them. Called by `layer.sizeBy` and
+/// `layer.aggregation`, whichever comes second, as for a diagram
+/// ([`super::diagram::hidden_notice`]).
 pub(crate) fn size_hidden_notice(s: &mut Session, id: u32) {
     let text = s
         .map()
@@ -1036,9 +1037,10 @@ pub(crate) fn size_hidden_notice(s: &mut Session, id: u32) {
         .and_then(|l| {
             let by = l.size_by.as_ref()?;
             Some(format!(
-                "Layer '{}': its sizes by {} don't show while its points are aggregated into bins; turn Aggregation off to see them",
+                "Layer '{}': its sizes by {} don't show while its points are {}; turn Aggregation off to see them",
                 crate::project::short_name(&l.name),
-                by.field
+                by.field,
+                super::diagram::aggregated_as(l)
             ))
         });
     if let Some(text) = text {
@@ -2022,12 +2024,12 @@ pub(crate) fn add_photos_to(s: &mut Session, name: &str, zoom: Option<bool>, fee
             let to = rustgis_data::raster::Crs::LonLat.to(l.dataset.coord_crs()).map_err(|e| format!("{}: {e}", l.name))?;
             let none = rustgis_data::HeldPlaces::default();
             for f in ds.features.into_iter().take(added) {
-                let g = f
-                    .geometry
+                let (_, geometry, attrs) = f.into_parts();
+                let g = geometry
                     .map(|g| rustgis_data::Dataset::edit_from_lonlat_by(&to, g, &none))
                     .transpose()
                     .map_err(|e| format!("{}: {e}", l.name))?;
-                photos.push((g, f.attrs));
+                photos.push((g, attrs));
             }
             for (g, attrs) in photos {
                 l.dataset.push(g, attrs);

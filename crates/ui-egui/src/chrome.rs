@@ -675,6 +675,11 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         sep(ui, t);
         crate::exportjob::status(app, ui, t);
     }
+    #[cfg(target_arch = "wasm32")]
+    if crate::surfaceui::busy(app) {
+        sep(ui, t);
+        crate::surfaceui::status(app, ui);
+    }
     // A file read for Add Data, or a layer's features for Load All.
     #[cfg(not(target_arch = "wasm32"))]
     if crate::readjob::showing(app) {
@@ -805,6 +810,11 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// Whether work is running that the status bar shows with its progress and Cancel: an export, a
 /// file or a layer being read, a download, a plugin command's summary.
 pub(crate) fn background_busy(app: &RustGisApp) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    if crate::surfaceui::busy(app) {
+        return true;
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || !app.session.plugin_summaries().is_empty() {
         return true;
@@ -814,6 +824,9 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
 
 /// That work's progress and Cancel, as the status bar draws them, for a shell without one.
 pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
+    #[cfg(target_arch = "wasm32")]
+    crate::surfaceui::status(app, ui);
+
     let t = Tokens::get(ui.ctx());
     if history_jump_status(app, ui) {
         sep(ui, &t);
@@ -1011,12 +1024,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     let mut late: Vec<Late> = Vec::new();
     // A sketch on the map in view, not a layout, Model Designer or first-person movement, with no
     // text taking the keys.
-    let sketching = app.map.sketching()
-        && app.session.active_layout.is_none()
-        && !app.mb.shown()
-        && !app.session.map().view.first_person
-        && !typing
-        && !text_field;
+    let sketching = sketch_takes_keys(app, typing || text_field);
     // Backspace, held or pressed, belongs to the pane it went down in: in the layer list it
     // removes the layers picked there (below).
     let backspace_pane = crate::inuse::press(app, Key::Backspace, None)
@@ -1030,9 +1038,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
         if sketching {
             let order = keymap.match_order();
             let undo = |modifiers: Modifiers, key: Key| {
-                order.iter().find(|b| b.chord.key == key && modifiers.matches_logically(b.chord.modifiers())).is_some_and(|b| {
-                    b.command == "edit.undo" && (b.params.is_null() || b.params.as_object().is_some_and(serde_json::Map::is_empty))
-                })
+                order.iter().find(|b| b.chord.key == key && modifiers.matches_logically(b.chord.modifiers())).is_some_and(|b| plain_undo(b))
             };
             let back = backspace_pane != Pane::Layers;
             i.events.retain(|e| {
@@ -1156,9 +1162,54 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     run_keys(app, ctx, &run);
 }
 
+/// Whether Undo takes off the last vertex of what is being drawn: a sketch on the map in view,
+/// not a layout, Model Designer or first-person movement, with no text taking the keys.
+fn sketch_takes_keys(app: &RustGisApp, in_text: bool) -> bool {
+    app.map.sketching() && app.session.active_layout.is_none() && !app.mb.shown() && !app.session.map().view.first_person && !in_text
+}
+
+/// Whether `b` is Undo's one step.
+fn plain_undo(b: &crate::keymap::Binding) -> bool {
+    b.command == "edit.undo" && (b.params.is_null() || b.params.as_object().is_some_and(serde_json::Map::is_empty))
+}
+
+/// The shortcuts of a window that holds only a part of the app, the Script editor's: those with
+/// Ctrl (⌘), as [`shortcuts`] takes them. A key without it, and the clipboard's, are the
+/// window's own, never the map's or the layers'.
+pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
+    if behind_a_dialog(app, ctx) {
+        return;
+    }
+    let (typing, text_field) = (typing(app, ctx), ctx.text_edit_focused());
+    // The window is a pane of its own, as the Script pane is: not the one last used in the main
+    // window, whose rows or layers a key here would take.
+    let pane = Pane::Other;
+    let element = app.session.active_layout.is_some() && app.layout.selected.is_some();
+    let sketching = sketch_takes_keys(app, typing || text_field);
+    let mut run: Vec<(String, Value, Pane)> = Vec::new();
+    let keymap = &app.ui.keymap;
+    ctx.input_mut(|i| {
+        for b in keymap.match_order() {
+            if !b.chord.command
+                || crate::keymap::is_clipboard(b.chord)
+                || text_takes(Some(b.chord), typing, text_field)
+                || (b.command == "select.all" && select_all_left_alone(app, pane, typing || text_field))
+                || (b.command == "layout.duplicateElement" && (!element || typing))
+            {
+                continue;
+            }
+            if i.consume_shortcut(&KeyboardShortcut::new(b.chord.modifiers(), b.chord.key)) {
+                let id = if sketching && plain_undo(b) { SKETCH_UNDO } else { b.command.as_str() };
+                run.push((id.to_string(), b.params.clone(), pane));
+            }
+        }
+    });
+    run_keys(app, ctx, &run);
+}
+
 /// Whether the keys are a dialog's (Save changes?, Recover unsaved work?, Command Search…):
 /// Escape answers it rather than switching tools, and Ctrl+N can't start what it asks about.
-fn behind_a_dialog(app: &RustGisApp, ctx: &egui::Context) -> bool {
+pub(crate) fn behind_a_dialog(app: &RustGisApp, ctx: &egui::Context) -> bool {
     app.ui.command_search.is_some()
         || crate::saveprompt::waiting(app)
         || ctx.memory(|m| m.top_modal_layer()).is_some()
@@ -1198,7 +1249,9 @@ fn typing(app: &RustGisApp, ctx: &egui::Context) -> bool {
         || crate::crspicker::list_is_open(ctx)
         || crate::searchbox::had_focus(&app.ui.search, pass)
         || crate::table::had_focus(&app.table, pass)
-        || app.workflow.script_find.had_focus(pass)
+        // Not the pass count of the script's own window, once it holds the find bar.
+        || ((!app.workflow.script_window.out || ctx.embed_viewports() || ctx.viewport_id() != egui::ViewportId::ROOT)
+            && app.workflow.script_find.had_focus(pass))
 }
 
 /// Whether a text field keeps a key for itself (`chord`: the shortcut, or `None` for a key that
@@ -1284,10 +1337,11 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         if id == "ui.layoutNudge" {
             let (dx, dy) = (p["dx"].as_f64().unwrap_or(0.0), p["dy"].as_f64().unwrap_or(0.0));
             if let (Some(li), Some(el)) = (app.session.active_layout, app.layout.selected)
-                && let Some((x, y)) =
-                    app.session.project.layouts.get(li).and_then(|l| l.element(el)).filter(|e| !e.locked).map(|e| (e.x + dx, e.y + dy))
+                && let Some(layout) = app.session.project.layouts.get(li)
+                && let Some(element) = layout.element(el).filter(|e| !e.locked)
             {
-                let key = app.layout.nudge_key(li, el, ctx.input(|i| i.time));
+                let (x, y) = (element.x + dx, element.y + dy);
+                let key = app.layout.nudge_key(layout.instance_id(), el, ctx.input(|i| i.time));
                 app.session.merge_undo(key);
                 let _ = app.run("layout.update", json!({"layout": li, "element": el, "x": x, "y": y}));
             }
@@ -1566,6 +1620,7 @@ pub(crate) const UI_COMMANDS: &[(&str, &str, &str)] = &[
     ("ui.pane.assistant", "AI Assistant", "Analyze › AI"),
     ("ui.pane.sql", "SQL Pane", "Analyze › Workflows"),
     ("ui.pane.script", "Script", "Analyze › Geoprocessing"),
+    ("ui.script.window", "Script in Its Own Window", "Analyze › Geoprocessing"),
     ("ui.pane.directions", "Directions", "Home › Navigate"),
     ("ui.pane.bookmarks", "Bookmarks Pane", "Home › Navigate › Bookmarks"),
     ("ui.theme", "Toggle Dark Mode", "Settings › Theme"),
@@ -1673,6 +1728,8 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "project.importGeolibre" => OpenItem("geolibreProject"),
         "project.importQgis" => OpenItem("qgisProject"),
         "style.save" => SaveItem("styles"),
+        "raster.curve" => Pane(RightPane::Symbology),
+        "raster.saveCurve" => SaveItem("toneCurve"),
         "ramp.add" => OpenItem("ramps"),
         "ramp.save" => SaveItem("ramps"),
         "layout.import" => Command("ui.importLayout"),

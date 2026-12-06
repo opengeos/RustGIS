@@ -89,7 +89,7 @@ pub(crate) fn run_named(app: &mut RustGisApp, id: &str, params: Value, origin: O
         let name = params.get("name").or_else(|| params.get("layer")).and_then(Value::as_str).unwrap_or_default().to_string();
         return crate::readjob::run_service(app, params, &name, origin);
     }
-    let before = app.session.sources.generation;
+    let before = app.session.sources.changes();
     let r = app.run(id, params);
     if r.is_ok() {
         name_recent(app, before, origin);
@@ -97,13 +97,13 @@ pub(crate) fn run_named(app: &mut RustGisApp, id: &str, params: Value, origin: O
     r
 }
 
-/// Names the source the session noted since `before` (a [`Sources::generation`]) as Recent
+/// Names the source the session noted since `before` (a [`Sources::changes`]) as Recent
 /// shows it, after the connection it came from. The kind, address and `extra` are the ones noted
 /// (cleaned and redacted), so reopening it targets the same dataset; a name is a snapshot, taken
 /// when added. Nothing noted (a failed add, one still on its way) leaves Recent as it was.
 pub(crate) fn name_recent(app: &mut RustGisApp, before: u64, origin: Option<&str>) {
     let Some(origin) = origin else { return };
-    if app.session.sources.generation == before {
+    if app.session.sources.changes() == before {
         return;
     }
     let Some(mut added) = app.session.sources.recent.first().cloned() else { return };
@@ -348,6 +348,7 @@ pub(crate) fn add_from(
                     origin,
                     connection,
                     child["fromDocument"] == true,
+                    child["planetaryComputer"] == true,
                 )?;
             }
             _ => {
@@ -368,6 +369,7 @@ fn add_asset(
     origin: Option<&str>,
     connection: Option<&str>,
     public: bool,
+    from_planetary_computer: bool,
 ) -> Result<(), String> {
     let mut p = json!({"url": href, "name": name, "zoom": true});
     if public {
@@ -376,7 +378,7 @@ fn add_asset(
     if let Some(connection) = connection {
         p["connection"] = json!(connection);
     }
-    if !stac::needs_signing(href) {
+    if !stac::needs_signing(href, from_planetary_computer) {
         run_add_url(app, p, origin)?;
         return Ok(());
     }
@@ -758,6 +760,64 @@ mod tests {
     use std::io::{Read, Write};
 
     type Harness = egui_kittest::Harness<'static, RustGisApp>;
+
+    /// The first read of the stored data sources, while a connection's add runs, isn't a source
+    /// that add noted: the stored Recent entry keeps its name.
+    #[test]
+    fn a_first_read_meanwhile_does_not_rename_a_stored_recent_source() {
+        let stored = serde_json::json!({"recent": [{"kind": "file", "name": "Stored", "address": "/stored.csv"}]}).to_string();
+        let services = crate::Services { load_pref: Some(Box::new(move |_| Some(stored.clone()))), ..Default::default() };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        let before = app.session.sources.changes();
+        crate::sourcespane::load(&mut app);
+        assert_eq!(app.session.sources.recent.first().map(|s| s.name.as_str()), Some("Stored"));
+        name_recent(&mut app, before, Some("Conn"));
+        assert_eq!(app.session.sources.recent.first().map(|s| s.name.as_str()), Some("Stored"));
+    }
+
+    /// A data sources save left for later that succeeds while a connection's add runs isn't a
+    /// source that add noted: the older Recent entry keeps its name.
+    #[test]
+    fn a_save_meanwhile_does_not_rename_an_older_recent_source() {
+        use std::sync::{Arc, Mutex};
+        let store: Arc<Mutex<Option<String>>> = Arc::default();
+        let busy = Arc::new(Mutex::new(true));
+        let (stored, held) = (store.clone(), busy.clone());
+        let services = crate::Services {
+            update_pref: Some(Box::new(move |_, value| {
+                if *held.lock().unwrap() {
+                    return crate::PrefUpdate::Busy;
+                }
+                let mut stored = stored.lock().unwrap();
+                match value(stored.as_deref()) {
+                    Some(next) => {
+                        *stored = Some(next);
+                        crate::PrefUpdate::Saved
+                    }
+                    None => crate::PrefUpdate::Unchanged,
+                }
+            })),
+            ..Default::default()
+        };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        app.session.note_source(Source { kind: "file".into(), name: "old".into(), address: "/old.csv".into(), extra: Value::Null });
+        // Another copy saving: left to save.
+        crate::sourcespane::save(&mut app);
+        assert!(store.lock().unwrap().is_none());
+        *busy.lock().unwrap() = false;
+        std::thread::sleep(std::time::Duration::from_millis(300)); // test-wait: past the busy retry delay
+        let before = app.session.sources.changes();
+        // The retry succeeds while the add runs, which notes nothing.
+        crate::sourcespane::save(&mut app);
+        assert!(store.lock().unwrap().is_some(), "the retry saved");
+        name_recent(&mut app, before, Some("Conn"));
+        assert_eq!(app.session.sources.recent.first().map(|s| s.name.as_str()), Some("old"));
+        // An add that notes a source is named after its connection, as before.
+        let before = app.session.sources.changes();
+        app.session.note_source(Source { kind: "file".into(), name: "new".into(), address: "/new.csv".into(), extra: Value::Null });
+        name_recent(&mut app, before, Some("Conn"));
+        assert_eq!(app.session.sources.recent.first().map(|s| s.name.as_str()), Some("Conn"));
+    }
 
     /// A geodatabase's rows have icons: a feature class its kind of geometry's, a table and a
     /// feature dataset theirs. Other rows keep none.
@@ -1226,7 +1286,7 @@ mod tests {
                 log.lock().unwrap().push((clean.clone(), ceiling));
                 let body = if clean.contains("10.0.") { &collections } else { &landing };
                 let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
-                done(Ok(cache::Fetched { bytes: body.clone().into_bytes(), origin }));
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body.clone().into_bytes(), origin }));
             });
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             let address = format!("https://tree-{n}.corp-looks-public.example/ogc");
@@ -1379,7 +1439,7 @@ mod tests {
             });
             let mut app = RustGisApp::with_sample();
             let (text, _) = app.session.project.saved_text(None).unwrap();
-            add_asset(&mut app, &href, "Old asset", None, None, true).unwrap();
+            add_asset(&mut app, &href, "Old asset", None, None, true, true).unwrap();
             assert_eq!(app.ui.connection_tree.tokens.len(), 1);
             assert!(app.ui.connection_tree.tokens[0].public);
             assert_eq!(sent.lock().unwrap().as_slice(), std::slice::from_ref(&token_url));
@@ -1425,6 +1485,38 @@ mod tests {
                 assert!(stac::cached_token(&token_url).is_some());
             }
         }
+    }
+
+    /// An Azure asset of any other catalog is added as it is: no token is asked for (#3752).
+    #[test]
+    fn an_azure_asset_of_another_catalog_asks_for_no_token() {
+        use rustgis_engine::render::rustgis_tiles::cache;
+        use std::sync::Mutex;
+        let _turn = crate::fetching::turn();
+        let href = "https://review3752.blob.core.windows.net/release/points.csv".to_string();
+        let token_url = stac::sas_token_url(&href).unwrap();
+        let (asset, token) = (href.clone(), token_url.clone());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::new(Mutex::new(Vec::<cache::Done>::new()));
+        let (seen, callbacks) = (sent.clone(), held.clone());
+        cache::set_fetcher(move |url, done| {
+            let plain = cache::split_download_limit(&url).0;
+            // Earlier frames' workers can still reach the process-wide fetcher.
+            if plain != token && plain.split('?').next() != Some(asset.as_str()) {
+                done(Err("outside the fixture".into()));
+                return;
+            }
+            seen.lock().unwrap().push(plain.to_string());
+            callbacks.lock().unwrap().push(done);
+        });
+        let mut app = RustGisApp::with_sample();
+        add_asset(&mut app, &href, "Public asset", None, None, true, false).unwrap();
+        poll(&mut app, &egui::Context::default());
+        assert!(app.ui.connection_tree.tokens.is_empty(), "nothing waits for a token");
+        for done in std::mem::take(&mut *held.lock().unwrap()) {
+            done(Err("test download finished".into()));
+        }
+        assert!(!sent.lock().unwrap().contains(&token_url), "the token service was not asked: {:?}", sent.lock().unwrap());
     }
 
     /// The whole path on screen: open a connection in the Data Sources pane and double-click a

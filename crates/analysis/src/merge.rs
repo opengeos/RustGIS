@@ -55,7 +55,9 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
     let no_memory = |e: TryReserveError| format!("Merge: not enough memory for {n} features: {e}");
     crate::control::begin(n);
     crate::control::check()?;
-    out.features.try_reserve_exact(n).map_err(no_memory)?;
+    // No row has been written yet, so initialize the width from the mapped schema.
+    out.features.add_columns(out.fields.len(), Value::Null);
+    out.features.try_reserve_rows(n).map_err(no_memory)?;
     for (i, ds) in layers.iter().enumerate() {
         let mapping = mappings.get(i).ok_or("Merge field mapping is missing")?;
         let selection = selected(i);

@@ -4882,7 +4882,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                                     // As wide as the pop-up, up to half again its own size, and no taller
                                     // than a thumbnail shown that way; one from the web leaves room for
                                     // a few rows under it.
-                                    let size = tex.size_vec2();
+                                    let size = tex.resolution_vec2();
                                     // Within the limit too, past the header and the rows' minimum.
                                     let room = (limit.y - header.response.rect.height() - 40.0).max(40.0);
                                     let base: f32 = if picture_is_data { 240.0 } else { 180.0 };
@@ -6102,7 +6102,7 @@ mod tests {
             let id = app.map.texture.as_ref().unwrap().id();
             let pixels = output.textures_delta.set.get(&id).map(|deltas| {
                 let egui::ImageData::Color(image) = &deltas.last().unwrap().image;
-                (image[(0, 0)], image[(image.size[0] / 2, image.size[1] / 2)])
+                (image[(0, 0)], image[(image.resolution()[0] / 2, image.resolution()[1] / 2)])
             });
             output.textures_delta.clear();
             pixels
@@ -6487,6 +6487,9 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         };
         let set = |map: &mut Map, shadow: f64, visible: bool| {
             let l = map.layer_mut(id).unwrap();
@@ -6567,7 +6570,11 @@ mod tests {
                 let clean = cache::split_download_limit(&url).0.to_string();
                 log.lock().unwrap().push((clean.clone(), ceiling));
                 let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
-                done(Ok(cache::Fetched { bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
+                done(Ok(cache::Fetched {
+                    validators: Default::default(),
+                    bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(),
+                    origin,
+                }));
             });
             let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
             let template = format!(
@@ -6607,7 +6614,7 @@ mod tests {
 <Layer queryable="1"><Title>Root</Title><CRS>EPSG:3857</CRS><Layer><Name>over</Name><Title>Over</Title></Layer></Layer></Capability></WMS_Capabilities>"#;
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling).unwrap();
-            done(Ok(cache::Fetched { bytes: CAPS.as_bytes().to_vec(), origin }));
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: CAPS.as_bytes().to_vec(), origin }));
         });
         let mut s = pixel_app().session;
         let template = "https://identify-refused.example/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=over&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image%2Fpng";
@@ -6643,7 +6650,7 @@ mod tests {
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             log.lock().unwrap().push(ceiling);
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling).unwrap();
-            done(Ok(cache::Fetched { bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
         });
         let caps = "https://shared-caps.example/wms?SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0";
         let info = json!({"featureInfo": [
@@ -6664,7 +6671,7 @@ mod tests {
         let _turn = crate::fetching::turn();
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling).unwrap();
-            done(Ok(cache::Fetched { bytes: b"{}".to_vec(), origin }));
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: b"{}".to_vec(), origin }));
         });
         let host = "others-asked.example";
         let caps = format!(
@@ -6710,7 +6717,7 @@ mod tests {
         let _turn = crate::fetching::turn();
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling.min(Reach::Public)).unwrap();
-            done(Ok(cache::Fetched { bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
         });
         let template = |host: &str| {
             format!(

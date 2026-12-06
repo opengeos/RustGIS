@@ -1513,12 +1513,12 @@ fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Resu
     };
     let mut mesh = Mesh { keep_lines, most, layer: l.name.clone(), ..Mesh::default() };
     let rows = l.visible_rows();
-    for (row, ft) in l.dataset.features.iter().enumerate() {
+    for (row, ft) in l.dataset.features.rows().enumerate() {
         if row.is_multiple_of(256) {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
         // A feature with no geometry draws nothing, so its height is neither used nor reported.
-        let Some(g) = ft.geometry.as_ref().filter(|_| rows.get(row) == Some(&true)) else { continue };
+        let Some(g) = ft.geometry().filter(|_| rows.get(row) == Some(&true)) else { continue };
         // Placed from longitude/latitude, whatever system the layer holds its coordinates in.
         // One with a place that can't be given there is left out, and counted.
         let Ok(g) = rustgis_data::Dataset::geometry_to_lonlat_by(&to, g) else {
@@ -1960,6 +1960,7 @@ pub const ITEMS: &[(&str, &str, &str)] = &[
     ("webTool", "rgistool", "Web tool"),
     ("webScene", "gltf", "Web scene"),
     ("linkChart", "html", "Web link chart"),
+    ("toneCurve", "acv", "Photoshop curves"),
 ];
 
 /// An item as file bytes, with a suggested file name.
@@ -2029,6 +2030,7 @@ fn item_output_within(
             let name = layer.name.clone();
             (name, durable_bytes_with(s, layer, |layer| crate::project::layer_file_within(layer, out))?)
         }
+        "toneCurve" => super::raster::curve_file(s, p)?,
         "styles" => {
             if s.project.styles.is_empty() {
                 return Err("the project has no styles; make one with New Style".into());
