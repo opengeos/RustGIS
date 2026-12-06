@@ -670,8 +670,8 @@ impl Style {
         };
         // Where its points are, for a radius in a Mercator's units only (a layer held in another
         // system than lon/lat converts every point for it).
-        let mercator = units.and_then(mercator);
-        let middle = mercator.map(|_| layer.extent());
+        let mercator_name = units.and_then(mercator);
+        let middle = mercator_name.map(|_| layer.extent());
         let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut()) else { return };
         if self.heat_in_map_units {
             match units {
@@ -686,7 +686,7 @@ impl Style {
                 // A Mercator stretches the ground by about 1 / cos(latitude): ground metres where
                 // the layer's points are, measured on the projection there (its unit, scale and
                 // standard parallel all in it).
-                Some(c) if let Some(m) = mercator => {
+                Some(c) if let Some(m) = mercator_name => {
                     let at = middle.map(|e| ((e.min_x + e.max_x) / 2.0, (e.min_y + e.max_y) / 2.0));
                     match at.and_then(|(lon, lat)| mercator_ground(c, lon, lat).map(|f| (lat, f))) {
                         Some((lat, f)) => {

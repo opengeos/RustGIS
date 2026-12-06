@@ -483,7 +483,15 @@ fn gradient(burst: bool, l: Node, p: &Props, reference: Option<f64>, layer: &str
         if !gradient {
             report.approximated(layer, "gradient fills' colour ramps other than gradients, drawn from their first colour to their last");
         }
-        let stops = if gradient { ramp_stops(prop(r, "stops").unwrap_or_default()) } else { Stops::default() };
+        let stops = if gradient {
+            let read = read_gradient_stops(prop(r, "stops").unwrap_or_default(), crate::fills::MAX_STOPS);
+            if read.unread > 0 {
+                report.skipped(layer, "gradient fills' colour ramp stops that don't read");
+            }
+            Stops::new(read.stops)
+        } else {
+            Stops::default()
+        };
         match (prop(r, "color1").and_then(color), prop(r, "color2").and_then(color)) {
             (Some(a), Some(b)) => (a, b, stops, gradient && prop(r, "discrete") == Some("1")),
             _ => (two.0, two.1, Stops::default(), false),
@@ -539,18 +547,6 @@ fn gradient(burst: bool, l: Node, p: &Props, reference: Option<f64>, layer: &str
     (first, FillLayer { color: None, pattern }.clamped().pattern)
 }
 
-/// A QGIS gradient ramp's `stops` as a fill keeps them ([`gradient_stops`]).
-fn ramp_stops(stops: &str) -> Stops {
-    Stops::new(gradient_stops(stops, crate::fills::MAX_STOPS))
-}
-
-/// A QGIS gradient ramp's `stops`: `position;colour` pairs split by colons (a colour may carry
-/// its own colon, in `…,rgb:0.2,0.4,…`, and a stop its colour spec and direction after it). The
-/// valid ones, up to one more than `most` (so a caller can tell there were more).
-pub(super) fn gradient_stops(stops: &str, most: usize) -> Vec<Stop> {
-    read_gradient_stops(stops, most).stops
-}
-
 /// What [`read_gradient_stops`] read of a gradient's `stops`.
 pub(super) struct GradientStops {
     /// The valid stops, up to one more than asked for.
@@ -561,8 +557,10 @@ pub(super) struct GradientStops {
     pub other_model: usize,
 }
 
-/// [`gradient_stops`], counting the entries that don't read and the stops blended in another
-/// colour model than RGB.
+/// A QGIS gradient ramp's `stops`: `position;colour` pairs split by colons (a colour may carry
+/// its own colon, in `…,rgb:0.2,0.4,…`, and a stop its colour spec and direction after it). The
+/// valid ones, up to one more than `most` (so a caller can tell there were more), with the
+/// entries that don't read and the stops blended in another colour model than RGB counted.
 pub(super) fn read_gradient_stops(stops: &str, most: usize) -> GradientStops {
     // Each stop read as it ends, so only valid ones count towards what is kept (and one more,
     // to tell it has more), however many entries before them aren't.
