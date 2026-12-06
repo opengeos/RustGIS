@@ -2,6 +2,7 @@
 //! string values. The desktop reads and writes it; the command line and Python read it for
 //! `--use-saved-secrets` / `use_saved_secrets`.
 
+use crate::{READ_BUDGET_KEY, READ_BUDGET_VERSION};
 use rustgis_data::secrets::{Reporting, SecretStore};
 use serde_json::{Map, Value};
 use std::io::{Read, Write};
@@ -15,10 +16,6 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 #[path = "tests/released_files.rs"]
 mod released_files;
-
-/// The whole-read cap is versioned within its preference string.
-pub const READ_BUDGET_KEY: &str = "whole_read_budget";
-pub const READ_BUDGET_VERSION: &str = "v1:";
 
 /// Reads the desktop preferences. A missing file is normal; unreadable or malformed files
 /// return an error without including any preference values in the diagnostic.

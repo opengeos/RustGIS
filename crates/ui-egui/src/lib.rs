@@ -3623,7 +3623,7 @@ impl RustGisApp {
                     self.ui.download_grids = load(self, key).is_some_and(|v| v == "on");
                     self.datum_grids_changed();
                 }
-                rustgis_engine::prefs::READ_BUDGET_KEY => readbudgetui::load(self, true),
+                rustgis_engine::READ_BUDGET_KEY => readbudgetui::load(self, true),
                 "sharp_tiles" => {
                     self.ui.sharp_tiles = load(self, key).is_none_or(|v| v != "off");
                     self.sharp_tiles_changed();

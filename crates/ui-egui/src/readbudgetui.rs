@@ -1,7 +1,7 @@
 //! Settings › Performance › Whole-Read Memory, stored outside the project.
 
 use rustgis_engine::data::source::read_budget;
-use rustgis_engine::prefs::{READ_BUDGET_KEY as PREF, READ_BUDGET_VERSION as VERSION};
+use rustgis_engine::{READ_BUDGET_KEY as PREF, READ_BUDGET_VERSION as VERSION};
 use serde_json::Value;
 
 use crate::RustGisApp;
