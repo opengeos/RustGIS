@@ -679,7 +679,7 @@ frame, saying so in the status bar, and adds the layer when it lands (its own un
 **Home › Add › Add Data › From URL** does. On the desktop that goes for reading a GeoTIFF's,
 FlatGeobuf's or GeoParquet's header too; in the web app a PMTiles archive, a cloud-optimised
 GeoTIFF or a FlatGeobuf or GeoParquet whose header was fetched already is added at once. A window
-of a cloud-optimised GeoTIFF (`"bbox"`, on the desktop) is read and added the same way. Up to 16
+of a cloud-optimised GeoTIFF (`"bbox"`) is read and added the same way. Up to 16
 downloads wait at a time: a request past 16 fails, and if the command then fails too, none of its
 downloads start. Run by
 `rustgis-cli`, a script or a task, the command waits and answers what was added.
@@ -781,7 +781,12 @@ that needs it left out.
   (`HTTPS_PROXY` and the like are ignored), since a proxy would reach addresses RustGIS can't
   check.
 - At most 2 MB, in UTF-8 (a byte-order mark is dropped). An answer that isn't a success (404,
-  500…) is an error ending in `HTTP <status>`.
+  500…) is an error that names the address (its keys and query left out) and then says
+  `http status: <status>` on the desktop and the command line, with `: ` and the start of the server's
+  answer when it said something (at most 200 characters of plain text; an HTML page gives its title;
+  braces, brackets, angle brackets and parentheses are left out), then the wait it asked for, if any
+  (`(retry after 30 s)`). The answer is left out when it repeats an address's user, password or secret
+  query value. In the web app the browser hides the answer: the error ends in `HTTP <status>` only.
 - Answers are kept for 10 minutes (up to 256 documents and 16 MB in all) while RustGIS runs,
   so asking for the same address again costs nothing. Each plugin has answers of its own: one
   never reads what another fetched. Errors are kept for 30 seconds,
