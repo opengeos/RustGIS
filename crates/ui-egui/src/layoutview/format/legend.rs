@@ -224,7 +224,7 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         .on_hover_text(tl!("Break a layer name or class label wider than the wrap width into lines"))
         .changed()
     {
-        let room = legend_wrap_room_mm(e.w, *columns, *text_size, *patch_width);
+        let room = legend_wrap_room_mm(e.w, drawn_columns(app, li, e), *text_size, *patch_width);
         let width = if wrap { room.clamp(*LEGEND_WRAP_RANGE.start(), *LEGEND_WRAP_RANGE.end()) } else { 0.0 };
         update(app, json!({"wrapWidth": width}));
     }
@@ -399,6 +399,26 @@ fn label_box(app: &mut RustGisApp, ui: &mut Ui, key: &DraftKey, current: &str, h
         app.layout.typing.insert(key.clone(), buf);
     }
     None
+}
+
+/// How many columns a legend's rows are drawn in, as far as its settings say: one for each class in
+/// one row (#3487), one more than its column breaks (#3445) else, its `columns` otherwise. Counted
+/// over every class a layer can list, so with some left out it is more than are drawn, and the
+/// room per column less: what the wrap starts from then breaks too much and never too little.
+fn drawn_columns(app: &RustGisApp, li: usize, e: &Element) -> usize {
+    let ElementKind::Legend { frame, exclude, one_row, column_breaks, columns, .. } = &e.kind else { return 1 };
+    if *one_row {
+        let map = app.session.project.layouts.get(li).and_then(|l| l.element(*frame)).and_then(|f| match &f.kind {
+            ElementKind::MapFrame { map, .. } => app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)),
+            _ => None,
+        });
+        let Some(map) = map else { return *columns };
+        let left_out = |name: &str| exclude.iter().any(|x| x.eq_ignore_ascii_case(name));
+        let layers = map.layers.iter().filter(|l| legend_lists(l) && !left_out(&l.name)).map(|l| class_row_labels(l).len().max(1));
+        let tiles = map.tiles.iter().filter(|t| !t.legends.is_empty() && !left_out(&t.name)).map(|_| 1);
+        return layers.chain(tiles).sum::<usize>().clamp(1, MAX_LEGEND_COLUMNS);
+    }
+    if column_breaks.is_empty() { *columns } else { (column_breaks.len() + 1).min(MAX_LEGEND_COLUMNS) }
 }
 
 /// The layers a legend lists, below the grid.

@@ -5259,6 +5259,48 @@ fn a_legends_wrap_is_set_in_the_format_pane() {
     assert_eq!(h.get_by_role_and_label(Role::SpinButton, "Wrap width").value().as_deref(), Some("22.5 mm"));
 }
 
+/// The width the Format pane offers for a wrap is the room in the columns the legend is drawn in:
+/// those its column breaks open, and one for each class in one row, not its `columns` box, which
+/// those two leave disabled (#3854).
+#[test]
+fn a_legends_wrap_starts_from_the_columns_it_is_drawn_in() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, MAX_LEGEND_COLUMNS};
+    use rustgis_engine::render::layout::legend_wrap_room_mm;
+    let (mut h, li, legend) = legend_format(vec2(1200.0, 900.0));
+    let room_in = |h: &egui_kittest::Harness<'_, RustGisApp>, columns: usize| {
+        let e = h.state().session.project.layouts[li].element(legend).unwrap();
+        match &e.kind {
+            ElementKind::Legend { text_size, patch_width, .. } => legend_wrap_room_mm(e.w, columns, *text_size, *patch_width).max(5.0),
+            other => panic!("{other:?}"),
+        }
+    };
+    let start = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+        h.get_by_role_and_label(Role::CheckBox, "Wrap names").click();
+        h.run_steps(3);
+        let got = match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
+            ElementKind::Legend { wrap_width, .. } => wrap_width.expect("ticked"),
+            other => panic!("{other:?}"),
+        };
+        h.get_by_role_and_label(Role::CheckBox, "Wrap names").click();
+        h.run_steps(3);
+        got
+    };
+    let one_column = start(&mut h);
+    assert_eq!(one_column, room_in(&h, 1), "the columns box, one");
+    // A break at Rivers opens a second column: the room is that of two.
+    h.state_mut().run("layout.update", json!({"element": legend, "columnBreaks": ["Rivers"]})).unwrap();
+    h.run_steps(3);
+    assert_eq!(start(&mut h), room_in(&h, 2), "one column break, two columns");
+    assert!(room_in(&h, 2) < one_column);
+    // In one row each class has a column, and the sample map has more classes than a legend has columns.
+    h.state_mut().run("layout.update", json!({"element": legend, "columnBreaks": []})).unwrap();
+    h.state_mut().run("layout.update", json!({"element": legend, "oneRow": true})).unwrap();
+    h.run_steps(3);
+    assert_eq!(start(&mut h), room_in(&h, MAX_LEGEND_COLUMNS), "one row, as many columns as it takes");
+}
+
 /// The three levels of a legend's texts, as its element holds them.
 fn legend_levels(h: &egui_kittest::Harness<'_, RustGisApp>, li: usize, legend: u32) -> rustgis_engine::map::layout::LegendStyles {
     match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
