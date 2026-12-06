@@ -55,6 +55,8 @@ pub(crate) struct DrapeKey {
 }
 
 impl DrapeKey {
+    /// Captures source detail inside the map view's `with_display_scale` scope. The fallback
+    /// scale of 1 is used only without that scope, where a drape draws at logical resolution.
     pub(crate) fn new(rev: u64, sources: u64) -> Self {
         Self { rev, sources, tile_detail: render::rustgis_tiles::template::detail(1.0).to_bits() }
     }
@@ -262,6 +264,11 @@ mod tests {
 
     #[test]
     fn changing_display_detail_rebuilds_the_drape() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::isolate_account_test("globe_drape::tests::changing_display_detail_rebuilds_the_drape") {
+            return;
+        }
+        render::rustgis_tiles::template::set_sharp(true);
         let ctx = egui::Context::default();
         let mut m = globe(10.0, 20_000.0);
         let mut d = GlobeDrape::default();

@@ -6081,6 +6081,10 @@ mod tests {
     /// #3750: a cheaper pan preview must not swap the basemap's source imagery.
     #[test]
     fn dragging_keeps_the_display_tile_detail() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::isolate_account_test("mapview::tests::dragging_keeps_the_display_tile_detail") {
+            return;
+        }
         use rustgis_engine::render::rustgis_tiles::cache;
         let _turn = crate::fetching::turn();
         let tile = |color| {

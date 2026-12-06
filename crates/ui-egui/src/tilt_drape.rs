@@ -711,6 +711,11 @@ mod tests {
 
     #[test]
     fn changing_display_detail_rebuilds_the_drape() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::isolate_account_test("tilt_drape::tests::changing_display_detail_rebuilds_the_drape") {
+            return;
+        }
+        render::rustgis_tiles::template::set_sharp(true);
         let ctx = egui::Context::default();
         let mut m = tilted(45.0);
         let mut d = TiltDrape::default();

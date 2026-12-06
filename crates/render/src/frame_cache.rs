@@ -582,12 +582,7 @@ mod tests {
         view.width = 1100.0;
         view.height = 20.0;
         view.pixels_per_point = 2.0;
-        rustgis_tiles::cache::set_fetcher(|url, done| {
-            let mut tile = Pixmap::new(256, 256).unwrap();
-            let color = if url.contains("/19/") { (20, 20, 220) } else { (220, 20, 20) };
-            tile.fill(tiny_skia::Color::from_rgba8(color.0, color.1, color.2, 255));
-            done(Ok(tile.encode_png().unwrap()));
-        });
+        crate::tiles::tests::serve();
         let mut tiles = rustgis_map::TileLayer::new("Detail", rustgis_map::TileKind::Raster, "https://mosaic-detail.test/{z}/{x}/{y}.png");
         tiles.max_zoom = 19;
         map.tiles.push(tiles);
