@@ -19,7 +19,8 @@ description: Style a layer by its data (graduated colours, categories, proportio
      "proportional"`, which needs points (for areas, `featureToPoint` first); `"minSize"` and `"maxSize"`
      (points, 4 and 28 by default) keep crowded markers apart. `edit.calculateField` and `featureToPoint` work
      on only the selected features when the layer has a selection: for a map of the whole layer, clear that
-     layer's first with `select.rows` `{"layer": L, "rows": []}`.
+     layer's first with `select.rows` `{"layer": L, "rows": [], "mode": "subset"}` (the default mode clears
+     every layer's).
    - Categories: `{"layer": L, "type": "unique", "field": F}`. More than about 12 categories is hard to read, so
      suggest grouping first.
    - Colours: `layer.ramp` changes the ramp afterwards (`search_commands` "color scheme" for the names).
