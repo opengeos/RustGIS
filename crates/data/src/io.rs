@@ -1720,7 +1720,7 @@ fn save_shapefile(
             .and_then(|(_, part)| part.tmp.as_deref())
             .and_then(|p| crate::dbf::read_declarations(p).ok())
             .map(|(columns, _)| columns);
-        shapefile_declaration_changes(path, files.existing("dbf").or(files.unreadable("dbf")), after.as_deref(), fields)
+        shapefile_declaration_changes(path, again.existing("dbf").or(again.unreadable("dbf")), after.as_deref(), fields)
     } else {
         DeclarationChanges::Unchanged
     };
@@ -1728,6 +1728,16 @@ fn save_shapefile(
     let mut stale: Vec<std::path::PathBuf> =
         crate::sidecar::SHAPEFILE_INDEXES.iter().flat_map(|e| again.spellings(e)).map(Path::to_path_buf).collect();
     stale.extend(old_prj.iter().cloned());
+    // Streamed parts can spend a full source pass in staging after copying the old modes.
+    #[cfg(unix)]
+    for (_, part) in &staged {
+        if destination_permissions(part.destination())? != part.destination_permissions {
+            return Err(DataError::Format(format!(
+                "{}: permissions changed during Shapefile export. Try the export again",
+                part.destination().display()
+            )));
+        }
+    }
     let staged: Vec<_> = staged.iter_mut().filter_map(|(_, part)| part.tmp.take().map(|tmp| (tmp, part.path.clone()))).collect();
     let (kept, stale_left) = place_shapefile(files.file(), &staged, &stale)?;
     let (kept_prj, removed_prj) = old_prj.into_iter().partition(|p| stale_left.contains(p));
@@ -2350,29 +2360,41 @@ fn stage_at<T, E: From<std::io::Error>>(
 }
 
 fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
+    #[cfg(unix)]
+    let destination_permissions = destination_permissions(&path)?;
     let tmp = temp_beside(&path)?;
     // Opened before the guard, so a name already taken is never removed.
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    let staged = StagedWrite { path, tmp: Some(tmp), reserved: None, folder: None };
+    let staged = StagedWrite {
+        path,
+        tmp: Some(tmp),
+        reserved: None,
+        folder: None,
+        #[cfg(unix)]
+        destination_permissions,
+    };
     // The new file takes the old one's mode before any content is written, so a private file
     // (0600) never becomes readable by others. On Windows a new file inherits its folder's access
     // rules, and copying a read-only flag would only make the rename fail.
     #[cfg(unix)]
-    match std::fs::symlink_metadata(&staged.path) {
-        Ok(old) if !old.file_type().is_symlink() => {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = old.permissions();
-            // Mounts that cannot chmod need no syscall when the mode already matches.
-            // If preserving a different mode fails, refuse the save instead of widening it.
-            if file.metadata()?.permissions().mode() != permissions.mode() {
-                file.set_permissions(permissions)?;
-            }
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    if let Some(permissions) = &staged.destination_permissions
+        && file.metadata()?.permissions() != *permissions
+    {
+        // Mounts that cannot chmod need no syscall when the mode already matches.
+        // If preserving a different mode fails, refuse the save instead of widening it.
+        file.set_permissions(permissions.clone())?;
     }
     Ok((staged, std::io::BufWriter::with_capacity(buffer, file)))
+}
+
+#[cfg(unix)]
+fn destination_permissions(path: &Path) -> std::io::Result<Option<std::fs::Permissions>> {
+    match path.symlink_metadata() {
+        Ok(old) if !old.file_type().is_symlink() => Ok(Some(old.permissions())),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn sync_staged(mut out: std::io::BufWriter<std::fs::File>) -> std::io::Result<()> {
@@ -2387,6 +2409,9 @@ fn sync_staged(mut out: std::io::BufWriter<std::fs::File>) -> std::io::Result<()
 pub struct StagedWrite {
     path: std::path::PathBuf,
     tmp: Option<std::path::PathBuf>,
+    /// Mode copied to the temporary file before writing.
+    #[cfg(unix)]
+    destination_permissions: Option<std::fs::Permissions>,
     /// The destination reserved, and the folder made for it ([`stage_streamed_new`]).
     reserved: Option<std::path::PathBuf>,
     folder: Option<std::path::PathBuf>,
@@ -8341,6 +8366,64 @@ mod tests {
         areas.features.truncate_rows(1);
         assert_eq!(write_path(&areas, &dir.path().join("areas.shp"))?, 0);
         Ok(())
+    }
+
+    #[test]
+    fn shapefile_export_compares_dbf_found_during_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roads.shp");
+        let mut ds = Dataset::new("roads", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Text("road".into())]);
+        let (parts, _) = shapefile_parts_in(&ds, Crs::LonLat).unwrap();
+        let mut old = Dataset::new("roads", GeometryType::Point, ds.fields.clone());
+        old.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Text("a longer name".into())]);
+        let (old_parts, _) = shapefile_parts_in(&old, Crs::LonLat).unwrap();
+        let (_, old_dbf) = old_parts.into_iter().find(|(ext, _)| *ext == "dbf").unwrap();
+        let result = save_shapefile(&path, Crs::LonLat, &ds.fields, true, true, |files| {
+            assert!(files.existing("dbf").is_none());
+            std::fs::write(files.path("dbf"), old_dbf)?;
+            let staged = parts
+                .into_iter()
+                .map(|(ext, bytes)| {
+                    stage_at(files.path(ext), 8 << 10, |out| std::io::Write::write_all(out, &bytes)).map(|(stage, ())| (ext, stage))
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            Ok((staged, 0))
+        })
+        .unwrap();
+        assert_eq!(result.declaration_changes, DeclarationChanges::Compared { columns: vec!["name".into()], unresolved: 0 });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shapefile_export_preserves_a_permission_change_during_the_write_pass() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roads.shp");
+        let mut ds = Dataset::new("roads", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Text("old".into())]);
+        write_path(&ds, &path).unwrap();
+        let dbf = path.with_extension("dbf");
+        std::fs::set_permissions(&dbf, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let files = || {
+            let mut files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().path()).collect();
+            files.sort();
+            files.into_iter().map(|p| (std::fs::read(&p).unwrap(), p)).collect::<Vec<_>>()
+        };
+        let before = files();
+        let mut visits = 0;
+        let features = [crate::Feature::new(1, Some(Geometry::Point(Coord::new(3.0, 4.0))), vec![Value::Text("new".into())])];
+        let result = write_shapefile_chunks(&ds, ds.geometry_type, &path, Crs::LonLat, &mut |write| {
+            visits += 1;
+            if visits == 2 {
+                std::fs::set_permissions(&dbf, std::fs::Permissions::from_mode(0o600))?;
+            }
+            write(&features)
+        });
+        assert!(matches!(result, Err(e) if e.to_string().contains("permissions changed")));
+        assert_eq!(std::fs::metadata(&dbf).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(files(), before);
     }
 
     /// Placing a Shapefile's parts: old parts whose copies can't be removed once the new ones land

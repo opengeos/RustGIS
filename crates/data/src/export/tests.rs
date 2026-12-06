@@ -141,6 +141,26 @@ fn an_explicit_export_format_ignores_case_and_the_filename() {
 }
 
 #[test]
+fn shapefile_export_rejects_sidecar_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ds = Dataset::new("roads", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Text("road".into())]);
+    let src = Runs::new(&ds, 1);
+    for ext in ["dbf", "ShX", "qix"] {
+        let path = dir.path().join(format!("roads.{ext}"));
+        std::fs::write(&path, b"existing sidecar").unwrap();
+        assert!(write_source_as_in(&src, &ds, &path, Crs::LonLat, "SHP").unwrap_err().to_string().contains("sidecar"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing sidecar");
+        std::fs::remove_file(path).unwrap();
+    }
+    assert_eq!(src.passes.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let path = dir.path().join("roads.shp");
+    assert_eq!(write_source_as_in(&src, &ds, &path, Crs::LonLat, "SHP").unwrap().written, 1);
+    assert_eq!(read_back(&path).features.len(), 1);
+}
+
+#[test]
 fn a_streamed_csv_counts_guarded_values_across_chunks() {
     let d = folder("csv-guarded");
     let mut ds = Dataset::new("places", GeometryType::None, vec![Field::new("value", FieldType::Text)]);

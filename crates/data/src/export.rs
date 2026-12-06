@@ -235,6 +235,17 @@ fn write_chunks_as(
     if !streams(ext) {
         return Err(DataError::Unsupported(format!(".{ext} written a chunk at a time")));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if ext == "shp"
+        && path.extension().is_some_and(|ext| {
+            crate::sidecar::SHAPEFILE.iter().skip(1).any(|sidecar| ext.as_encoded_bytes().eq_ignore_ascii_case(sidecar.as_bytes()))
+        })
+    {
+        return Err(DataError::Format(format!(
+            "{}: the destination has a reserved Shapefile sidecar extension. Choose a .shp destination",
+            path.display()
+        )));
+    }
     if !src.visits_chunks() {
         return Err(DataError::Unsupported("a source that can't be read a chunk at a time".into()));
     }
