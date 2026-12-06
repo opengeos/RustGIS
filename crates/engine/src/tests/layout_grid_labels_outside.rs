@@ -176,18 +176,19 @@ fn labels_that_leave_the_page_are_said_by_an_export() {
 #[test]
 fn opening_a_damaged_label_position_says_so() {
     let (s, id) = gridded(json!({"labelPosition": "outside"}));
-    let mut project = serde_json::to_value(&s.project).unwrap();
+    let clean = serde_json::to_value(&s.project).unwrap();
     let at = s.project.layouts[0].elements.iter().position(|e| u64::from(e.id) == id).unwrap();
-    project["layouts"][0]["elements"][at]["kind"]["MapFrame"]["grid"]["label_position"] = json!("around");
-    let mut s = Session::new(Project::default());
-    let mark = s.notice_mark();
-    s.run("project.openText", &json!({"text": project.to_string()})).unwrap();
-    let said = s.notices_since(mark);
-    assert!(
-        said.iter().any(|n| n.text.contains("label position") && n.loss().is_some()),
-        "{:?}",
-        said.iter().map(|n| &n.text).collect::<Vec<_>>()
-    );
+    let mut damaged = clean.clone();
+    damaged["layouts"][0]["elements"][at]["kind"]["MapFrame"]["grid"]["label_position"] = json!("around");
+    // What opening `project` says of label positions: each notice, and whether it is a loss.
+    let said = |project: &Value| {
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        s.run("project.openText", &json!({"text": project.to_string()})).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.text.contains("label position")).map(|n| n.loss().is_some()).collect::<Vec<_>>()
+    };
+    assert_eq!(said(&damaged), [true]);
+    assert_eq!(said(&clean), [] as [bool; 0]);
 }
 
 #[test]

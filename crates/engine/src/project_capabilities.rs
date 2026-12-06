@@ -1953,7 +1953,7 @@ fn command_uses_grid_halo(id: &str, params: &Value) -> bool {
 }
 
 fn grids_with_labels_outside(e: &rustgis_map::layout::Element) -> bool {
-    e.kind.grid_labels_outside()
+    e.kind.grid_has_outside_position()
 }
 
 /// A layout command that puts a grid's labels outside its frame (`labelPosition`, in a grid's own
