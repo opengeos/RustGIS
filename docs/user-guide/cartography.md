@@ -906,7 +906,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   `labels.placement={"layer": "Cities", "stack": true}`.
 - **Smaller labels**: a point's label that fits nowhere at its size, at any place it tries, tries
   them all again at up to three smaller sizes, spread evenly down to a minimum you give: a 12 pt
-  label with a minimum of 6 tries 10, 8 and 6. At each size it tries one line first, then, where it
+  label with a minimum of 6 tries 10, 8 and 6. The minimum is a size like the label's own, in
+  points, so where a layer's reference scale makes its labels bigger or smaller the minimum scales
+  with them. At each size it tries one line first, then, where it
   stacks, two. Only where those fail too does a callout move it, at its own size, and View Unplaced
   shows it at that size. A label sized by expression shrinks from its own size, and one already at
   the minimum or under it keeps it. A label moved by hand, of a class showing all labels, or set

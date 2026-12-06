@@ -2994,6 +2994,14 @@ impl Forms {
         sizes * (1 + usize::from(self.two))
     }
 
+    /// How many of the [`count`](Forms::count) forms this label has: the sizes below its own there
+    /// are down to its minimum (a label 1 point above it has one), on one line and, where it
+    /// stacks, on two. The search stops there; a lock's numbers count by `count`.
+    fn available(self) -> usize {
+        let sizes = self.smaller.map_or(1, |(_, steps)| 1 + usize::from(steps));
+        sizes * (1 + usize::from(self.two))
+    }
+
     /// Form `i`: whether on two lines, and its share of the label's size. None for one this label
     /// hasn't.
     fn get(self, i: usize) -> Option<(bool, f32)> {
@@ -10193,7 +10201,7 @@ fn place_labels_with_previews(
                 }
             }
             let mut ready = std::iter::once(original).chain(alternatives);
-            let total = count * if may_reshape { forms.count() } else { 1 };
+            let total = count * if may_reshape { forms.available() } else { 1 };
             for i in 0..total {
                 if may_reshape && i > 0 && i % count == 0 {
                     // None fits so far: in the next form, if the label has it. (Its box is

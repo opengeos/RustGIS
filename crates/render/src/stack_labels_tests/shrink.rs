@@ -180,9 +180,9 @@ fn a_lock_whose_form_is_gone_keeps_its_place_as_built() {
 fn a_label_that_fits_keeps_its_size() {
     let (mut m, id) = shrinking(NAME, false);
     let v = view();
-    let shrinking = placed(&mut m, &v, NAME).unwrap();
+    let shrunk = placed(&mut m, &v, NAME).unwrap();
     class(&mut m, id).min_size = None;
-    assert_eq!(Some(shrinking), placed(&mut m, &v, NAME));
+    assert_eq!(Some(shrunk), placed(&mut m, &v, NAME));
 }
 
 #[test]
@@ -303,4 +303,21 @@ fn turned_and_tilted_views_shrink_alike() {
             assert!(l.size < full || l.text != NAME, "bearing {bearing}, pitch {pitch}: {l:?}");
         }
     }
+}
+
+/// The search stops at the forms a label has, while a lock's numbers count by the full run.
+#[test]
+fn a_label_tries_only_the_sizes_it_has_below_its_own() {
+    // 12 to 6: three sizes below; 7 to 6: one; 6 to 6 and 5 to 6: none. On one line or two.
+    for (size, below) in [(12.0, 3), (7.0, 1), (6.5, 1), (6.0, 0), (5.0, 0)] {
+        for two in [false, true] {
+            let forms = Forms::new(two, size, Some(6.0));
+            let lines = 1 + usize::from(two);
+            assert_eq!(forms.available(), (1 + below) * lines, "size {size}, two {two}");
+            assert_eq!((0..forms.count()).filter(|&i| forms.get(i).is_some()).count(), forms.available(), "size {size}, two {two}");
+            assert_eq!(forms.count(), if below == 0 { lines } else { 4 * lines }, "size {size}, two {two}");
+        }
+    }
+    assert_eq!(Forms::new(true, 12.0, None).available(), 2);
+    assert_eq!(Forms::default().available(), 1);
 }

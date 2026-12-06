@@ -91,8 +91,7 @@ fn annotations_made_from_shrunk_labels_have_no_minimum() {
 
 #[test]
 fn a_files_minimum_size_that_isnt_one_reads_as_off_or_held_to_range() {
-    let fixture = Project::from_json(include_str!("../../../../schema/fixtures/label_shrink.rgis"));
-    let mut fixture = fixture.unwrap();
+    let mut fixture = Project::from_json(include_str!("../../../../schema/fixtures/label_shrink.rgis")).unwrap();
     assert_eq!(fixture.maps[0].layers[0].labels.default.min_size, Some(6.0));
     assert!(fixture.take_read_notices(&crate::project::ALL_PARTS).is_empty());
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["label-shrink"]));
