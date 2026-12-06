@@ -1873,15 +1873,15 @@ fn editing_features_and_fields() {
 
 #[test]
 fn deleting_features_repacks_changed_parts_and_undo_restores_them() {
-    use rustgis_data::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as Attr};
+    use rustgis_data::{Coord, Dataset, Feature, Features, Field, FieldType, Geometry, GeometryType, Value as Attr};
 
     // The final two parts fit together once each loses a row. Undo also
     // holds the untouched first part, which should still be shared.
-    const PART: usize = 4096;
-    let removed = [PART, 2 * PART];
+    let part = Features::ROWS_PER_PART;
+    let removed = [part, 2 * part];
     let mut s = world();
     let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-    let rows: Vec<_> = (0..2 * PART + 2)
+    let rows: Vec<_> = (0..2 * part + 2)
         .map(|i| {
             Feature::new(i as u64 + 1, Some(Geometry::Point(Coord::new(i as f64 / 100.0, 1.0))), vec![Attr::Text(format!("point {i}"))])
         })

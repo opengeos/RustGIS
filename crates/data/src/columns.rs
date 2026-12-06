@@ -86,8 +86,13 @@ impl Part {
     /// Fills this part from its right neighbor. For compaction we require exclusive access,
     /// including no weak handles that a reader could upgrade during the move.
     fn fill_from(&mut self, right: &mut Part) -> bool {
-        let take = (PART - self.len()).min(right.len());
-        if take == 0 || !self.can_move() || !right.can_move() || self.try_grow(self.len() + take).is_err() {
+        let take = PART.saturating_sub(self.len()).min(right.len());
+        if take == 0 || self.cols.len() != right.cols.len() || !self.can_move() || !right.can_move() {
+            return false;
+        }
+        // Give repeated fills room to grow, while keeping capacity within one part.
+        let len = self.len() + take;
+        if self.capacity() < len && self.try_grow(len.max(grown_capacity(self.len()))).is_err() {
             return false;
         }
         move_prefix(&mut self.ids, &mut right.ids, take);
@@ -99,9 +104,11 @@ impl Part {
     }
 
     fn can_move(&mut self) -> bool {
+        let len = self.len();
         Arc::get_mut(&mut self.ids).is_some()
+            && self.geoms.len() == len
             && Arc::get_mut(&mut self.geoms).is_some()
-            && self.cols.iter_mut().all(|c| Arc::get_mut(c).is_some())
+            && self.cols.iter_mut().all(|c| c.len() == len && Arc::get_mut(c).is_some())
     }
 
     /// Row `i` as a [`Feature`].
@@ -746,8 +753,8 @@ impl Table {
                 out.push(p);
             }
         }
-        // A short remainder can still hold almost a full part's capacity after
-        // giving its prefix away. Release that slack at the end of each owned run.
+        // A short output part can still hold almost a full part's capacity after
+        // giving its prefix away. Trim the spare capacity in the owned buffers.
         for p in out.iter_mut().filter(|p| p.len() < PART / 2) {
             trim_buffer(&mut p.ids);
             trim_buffer(&mut p.geoms);
@@ -841,7 +848,7 @@ impl Table {
     }
 }
 
-// Both buffers passed can_move, and the destination has room for every row moved.
+// Both buffers passed the length and ownership checks, and the destination has room.
 fn move_prefix<T: Clone>(left: &mut Arc<Vec<T>>, right: &mut Arc<Vec<T>>, take: usize) {
     Arc::make_mut(left).extend(Arc::make_mut(right).drain(..take));
 }
@@ -1229,5 +1236,16 @@ mod tests {
         let tail = t.parts().last().unwrap();
         assert_eq!(tail.len(), 1);
         assert!(tail.ids.capacity() < PART / 2);
+    }
+
+    #[test]
+    fn repacking_skips_a_part_with_a_short_column_before_moving_rows() {
+        let mut left = Part::of_rows(rows(1).into_iter(), 2);
+        let mut right = Part::of_rows(rows(2).into_iter(), 2);
+        right.cols[1] = Arc::new(Vec::new());
+
+        assert!(!left.fill_from(&mut right));
+        assert_eq!(left.ids.as_slice(), &[1]);
+        assert_eq!(right.ids.as_slice(), &[1, 2]);
     }
 }
