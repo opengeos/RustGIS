@@ -927,7 +927,11 @@ pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool) -> Rast
                     raster.name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
                     return Ok(ReadRaster { raster, admission: RasterAdmission::Tiled(info) });
                 }
-                Err(error) => Some(AdmissionRefusal::OverviewRead(error).message()),
+                Err(error) => {
+                    // An ordinary fallback is still possible, but a cancelled overview read is finished.
+                    rustgis_data::progress::check().map_err(|error| error.to_string())?;
+                    Some(AdmissionRefusal::OverviewRead(error).message())
+                }
             },
             Err(AdmissionRefusal::NotLocalTiff) => None,
             Err(refusal) => Some(refusal.message()),

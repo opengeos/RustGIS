@@ -498,6 +498,12 @@ fn draw_in_place_region(
     };
     let (mut window, mut cut) = (None, false);
     while let Some(l) = levels.get(level) {
+        // Pixels at this resolution already live in the layer. The tile window's
+        // cache budget only applies to finer levels we would have to read.
+        if l.width <= r.width {
+            whole(pm);
+            return if level > needed { Err(TOO_LARGE.into()) } else { Ok(false) };
+        }
         // The part in view, in the level's pixels, `pad` past each side, when it fits.
         let (sx, sy) = (f64::from(l.width) / f64::from(r.width.max(1)), f64::from(l.height) / f64::from(r.height.max(1)));
         let edge = |v: f64, k: f64, max: u32| ((v * k).floor() as i64).clamp(0, i64::from(max)) as u32;
@@ -554,13 +560,6 @@ fn draw_in_place_region(
         }
         return Err(TOO_LARGE.into());
     };
-    // The image at the overview's level is the overview: reached from a finer level the view
-    // needs (too large a part for the tiles kept), it is drawn but refused, as a coarser level is
-    // below.
-    if levels.get(level).is_some_and(|l| l.width <= r.width) {
-        whole(pm);
-        return if level > needed { Err(TOO_LARGE.into()) } else { Ok(false) };
-    }
     let color = match (&style.renderer, &r.color) {
         (_, ColorHint::Palette(p)) => ColorHint::Palette(p.clone()),
         (RasterRenderer::Rgb { .. }, _) => ColorHint::Rgb { alpha: alpha.is_some() },
@@ -2162,6 +2161,78 @@ mod tests {
         }
         assert!(complete);
         assert!(pm.pixels().iter().any(|p| p.alpha() > 0));
+        rustgis_tiles::cog::forget_local_file(address);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn already_held_overview_does_not_need_a_tile_window() {
+        use rustgis_data::raster::cog::{self, Example};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.tif");
+        let address = path.to_str().unwrap();
+        // Keep a very small header fixture. Its first two IFDs have the same chunk counts
+        // as 4097 and 2049 square levels in 1024 tiles. No test reads their payloads.
+        let mut tiff = cog::example_with(&Example { size: 65, tile: 16, bands: 4, ..Example::default() });
+        let u32_at = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let mut ifd = u32_at(&tiff, 4) as usize;
+        for (level, size) in [(0, 4097u32), (1, 2049)] {
+            let count = u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap()) as usize;
+            let end = ifd + 2 + 12 * count;
+            let mut scale = None;
+            for tag in tiff[ifd + 2..end].as_chunks_mut::<12>().0 {
+                match u16::from_le_bytes(tag[..2].try_into().unwrap()) {
+                    256 | 257 => tag[8..12].copy_from_slice(&size.to_le_bytes()),
+                    322 | 323 => tag[8..12].copy_from_slice(&1024u32.to_le_bytes()),
+                    33550 => scale = Some(u32_at(tag, 8) as usize),
+                    _ => {}
+                }
+            }
+            if let Some(at) = scale {
+                let pixel = (1.0 / f64::from(size)).to_le_bytes();
+                tiff[at..at + 8].copy_from_slice(&pixel);
+                tiff[at + 8..at + 16].copy_from_slice(&pixel);
+            }
+            if level == 1 {
+                tiff[end..end + 4].fill(0);
+            }
+            ifd = u32_at(&tiff, end) as usize;
+        }
+        std::fs::write(&path, tiff).unwrap();
+        let info = rustgis_tiles::cog::area::info_blocking(address).unwrap();
+        let layout = &info.layout;
+        let held = &layout.levels[1];
+        let mut raster = Raster::new(
+            "held",
+            held.width,
+            held.height,
+            vec![vec![23.; 2049 * 2049]],
+            layout.transform_of(held),
+            layout.crs,
+            None,
+            ColorHint::Gray,
+            "UInt8",
+        )
+        .unwrap();
+        raster.overview = Some((4097, 4097));
+        assert!(!rustgis_tiles::cog::raster::fits(address, 1, (0, 2049), (0, 2049), &[0]));
+
+        let nw = lonlat_to_merc(Coord::new(10., 46.));
+        let se = lonlat_to_merc(Coord::new(11., 45.));
+        let res = ((se.x - nw.x) / 2480.).max((nw.y - se.y) / 3508.);
+        let camera = Camera::new(Coord::new((nw.x + se.x) / 2., (nw.y + se.y) / 2.), res);
+        let view = View { width: 2480., height: 3508., pixels_per_point: 1., camera, sky: false };
+        let style = RasterStyle::default_for(&raster);
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        let mut pm = Pixmap::new(2480, 3508).unwrap();
+        let draw =
+            |pm: &mut Pixmap, view: &View| draw_in_place(pm, address, &raster, &style, None, view, 1., true, place, Lights::default());
+        assert!(!draw(&mut pm, &view).unwrap());
+        assert!(pm.pixel(1240, 1754).is_some_and(|px| px.alpha() == 255));
+        assert!(!export_in_place(&mut pm, address, &raster, &style, None, &view, 1., place, Lights::default()).unwrap());
+        let fine = View { camera: Camera::new(camera.center, res * 0.85), ..view };
+        assert_eq!(draw(&mut pm, &fine).unwrap_err(), TOO_LARGE);
+        assert_eq!(rustgis_tiles::cog::raster::asked(address, 0) + rustgis_tiles::cog::raster::asked(address, 1), 0);
         rustgis_tiles::cog::forget_local_file(address);
     }
 
