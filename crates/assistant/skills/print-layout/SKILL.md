@@ -32,7 +32,8 @@ description: Make a printable page layout (map frame, title, legend, north arrow
 5. Adjust with `layout.update` (`{"element": id, "x", "y", "w", "h", "text", "size", "bold", "valign", "lineSpacing", "case", "path", "image"}`). The ids come from the
    results of the earlier calls.
 6. Look at the page (`view_map` with `"layout"`, and `"region"` to read small text). Fix a legend over the
-   data, text that overlaps or is cut off, or a frame that leaves the area small, then look again.
+   data, text that overlaps or is cut off, or a frame that leaves the area small, then look again. When the look
+   is refused (a frame on web tiles needs the network), tell the user the page went unchecked and go on.
 7. `layout.export` `{"path": "<folder>/map.pdf"}`, or `.png` with a `dpi` (300 for print). Exporting writes a file, so the
    user is asked first. Give the path in full (`<folder>` stands for a full folder path, such as `C:/Users/me/Documents` or `/home/me/Documents`); a relative path is read from the working folder. `layout.close` goes back to the map.
 
