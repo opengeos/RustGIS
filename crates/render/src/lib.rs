@@ -3835,6 +3835,8 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
     let mut seen_tile = std::collections::HashSet::new();
     let mut seen_repeat = std::collections::HashSet::new();
     let near = |c: &Candidate| ((c.label.x / 4.0).round() as i64, (c.label.y / 4.0).round() as i64);
+    // The labels some band has a place for on one line.
+    let on_one_line: std::collections::HashSet<_> = candidates.iter().filter(|c| c.line.is_none() && !c.two_only).map(|c| c.key).collect();
     candidates.retain(|c| match c.key {
         (u32::MAX, ..) => seen_tile.insert((c.label.text.clone(), near(c))),
         // A line's repeats: each band numbers those on its own stretch, so they are told apart by
@@ -3842,6 +3844,8 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
         (l, r, k, i) if i > 0 => seen_repeat.insert((l, r, k, near(c))),
         // Non-repeated line alternatives claim the key only once a band is placed.
         _ if c.line.is_some() => true,
+        // A band with a place for one line stands for the label over a nearer one with none.
+        key if c.two_only && on_one_line.contains(&key) => false,
         key => seen.insert(key),
     });
     raise_labels(map, view, &mut candidates);
@@ -10066,7 +10070,9 @@ fn place_labels_with_previews(
                 }
                 let (show_text, show_icon) = shows(&l, &text, &icon, taken, locked);
                 let whole = show_text == has_text && show_icon == has_icon;
-                if i == 0 || whole {
+                // (Its own place, or on two lines where only two fit it, is kept to fall back on:
+                // a callout and View Unplaced start there.)
+                if i == 0 || whole || (two_only && i == count && at.is_none()) {
                     at = Some((i, LabelPlace::take(&mut l), text, icon, show_text, show_icon));
                 }
                 if whole {
