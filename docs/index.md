@@ -71,8 +71,9 @@ Map operations are commands you can script from the command line, Python or the 
     Ask about your data or tell the map what to do; it can look at the map and the pictures you
     attach, and mention layers by name. Choose a model provider or sign in with ChatGPT; add
     skills, or connect a coding agent on the desktop and pick its model in the chat pane. File,
-    network and plugin operations wait for your approval, at one access level for every agent,
-    and a reply can be undone.
+    network and plugin operations wait for your approval: the assistant, agent windows and
+    connected agents each have their own setting, with the same Ask, Project folder and Full
+    access levels. Undo takes back a reply's project edits together.
     [AI Assistant](user-guide/assistant.md) · [Skills](user-guide/assistant.md#skills)
 
 -   **Scriptable and extensible**
