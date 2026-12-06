@@ -2914,7 +2914,7 @@ mod tests {
             let mark = session.notice_mark();
             let read = ReadRaster { raster, admission: RasterAdmission::Held(None) };
             add_path_read(&mut session, "aeti.tif", None, None, false, None, Ok(read), false).unwrap();
-            let rounded: Vec<_> = session.notices_since(mark).into_iter().filter(|n| n.loss() == Some(LossCode::ChangedRounded)).collect();
+            let rounded: Vec<_> = session.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::ChangedRounded)).collect();
             assert_eq!(rounded.len(), usize::from(marked), "{rounded:?}");
             assert!(rounded.iter().all(|n| n.text.contains("some values of band(s) 1 rounded")), "{rounded:?}");
         }
