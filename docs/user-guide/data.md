@@ -2145,7 +2145,8 @@ metadata (`.zmetadata`, as xarray writes) and Zarr 3 (`zarr.json`, sharded array
 compressed with blosc (LZ4, zlib or zstd, byte- or bit-shuffled), zlib, gzip, zstd or LZ4, of
 integer or float values, in C or Fortran order. Zarr 2's numcodecs `shuffle` and
 `fixedscaleoffset` filters are undone (the latter as numcodecs does, `stored / scale + offset`,
-its stored type turned back into the array's; NASA POWER's MERRA-2 stores use it); other filters
+its stored type turned back into the array's float type, as NASA POWER's MERRA-2 stores use it;
+whole-number arrays, whose fractions numcodecs cuts off, aren't read); other filters
 aren't read, and say so, naming the array. A sharded array's shards are fetched whole, except in a window (below) and in a series at a point (`zarr.series`), which reads each shard's index and then only the chunk holding the cell, by range.
 `_FillValue`, `missing_value` and a Zarr 2 array's fill value are no data; a Zarr 3 array's fill
 value isn't: chunks never written are left empty, but chunks missing from inside a shard show the
