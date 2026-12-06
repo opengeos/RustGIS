@@ -6012,12 +6012,13 @@ fn render_frame(
         let mask = masks.iter().find(|(id, _)| *id == layer.id).map(|(_, m)| m);
         let (blend, layer_blend) = (blend_mode(layer.blend), layer.blend);
         // A vector layer's drop shadow (#3734), cast from its own drawing.
-        let drop_shadow = layer.shadow.filter(|_| layer.raster.is_none());
+        let mut drop_shadow = layer.shadow.filter(|_| layer.raster.is_none());
         // Drawn on its own and composited when it is see-through, masked, blended or casts a
         // shadow.
-        let offscreen = opacity < 0.999 || mask.is_some() || layer.blend != rustgis_map::effects::Blend::Normal || drop_shadow.is_some();
+        let mut offscreen =
+            opacity < 0.999 || mask.is_some() || layer.blend != rustgis_map::effects::Blend::Normal || drop_shadow.is_some();
         // On the GPU, a picture of its own placed at its opacity (see `GPU_ALONE`).
-        let gpu_own = gpu && offscreen && mask.is_none() && layer.blend == rustgis_map::effects::Blend::Normal && gpu_alone < GPU_ALONE;
+        let mut gpu_own = gpu && offscreen && mask.is_none() && layer.blend == rustgis_map::effects::Blend::Normal && gpu_alone < GPU_ALONE;
         let composite = |pm: &mut Canvas, target: &Pixmap| {
             // A recording keeps the masked layer as a picture cut by its mask, placed with its
             // opacity and blend over the vectors beneath.
@@ -6245,10 +6246,20 @@ fn render_frame(
 
         // A recording keeps a see-through or blended layer as a group of its own; a masked one
         // (its mask is pixels) is drawn as pixels and composited as a picture.
-        let mut target = match (offscreen, pm.is_recording() && mask.is_none()) {
-            (true, true) => pm.sub(w, h)?,
-            (true, false) => Canvas::new(w, h)?,
-            (false, _) => Canvas::new(1, 1)?,
+        // A layer drawn on its own only for its drop shadow (#3734): its picture reserved without
+        // aborting, and when it can't be, the layer drawn as without the shadow, which is said.
+        let shadow_only = drop_shadow.is_some() && opacity >= 0.999 && mask.is_none() && layer.blend == rustgis_map::effects::Blend::Normal;
+        let reserved = if shadow_only { crate::shadow::try_pixmap(w, h) } else { None };
+        if shadow_only && reserved.is_none() {
+            approximations::shadow_left_out(&layer.name);
+            (offscreen, gpu_own, drop_shadow) = (false, false, None);
+        }
+        let mut target = match (offscreen, pm.is_recording() && mask.is_none(), reserved) {
+            (true, true, Some(pic)) => Canvas::recording_on(pic),
+            (true, false, Some(pic)) => Canvas::from_pixmap(pic),
+            (true, true, None) => pm.sub(w, h)?,
+            (true, false, None) => Canvas::new(w, h)?,
+            (false, ..) => Canvas::new(1, 1)?,
         };
         let direct = !offscreen;
         let mut bins = effects::AggregationBins::default();

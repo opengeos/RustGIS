@@ -58,9 +58,14 @@ impl Canvas {
 
     /// A canvas `width` × `height` pixels that records (see the module).
     pub fn recording(width: u32, height: u32) -> Option<Canvas> {
-        let pm = Pixmap::new(width, height)?;
-        let drawing = Drawing::new(width as f32, height as f32);
-        Some(Canvas {
+        Pixmap::new(width, height).map(Canvas::recording_on)
+    }
+
+    /// A canvas that records, the size of `pm`, which it draws onto before placing (see the
+    /// module); `pm` is transparent.
+    pub(crate) fn recording_on(pm: Pixmap) -> Canvas {
+        let drawing = Drawing::new(pm.width() as f32, pm.height() as f32);
+        Canvas {
             pm,
             rec: Some(Box::new(Recording {
                 drawing,
@@ -71,7 +76,7 @@ impl Canvas {
                 decorative: false,
             })),
             bands: None,
-        })
+        }
     }
 
     /// Whether it records.

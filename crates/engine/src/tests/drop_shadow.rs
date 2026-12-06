@@ -127,4 +127,8 @@ fn an_offline_snapshots_shadow_out_of_range_is_said_on_open() {
         p.take_read_notices(&crate::project::ALL_PARTS).into_iter().filter(|n| n.text.english().contains("shadow")).collect();
     assert_eq!(said.len(), 1, "{:?}", said.iter().map(|n| n.text.english()).collect::<Vec<_>>());
     assert_eq!(said[0].loss, Some(LossCode::ChangedRepaired));
+    // Importing only the maps leaves the snapshots behind, and says nothing of their shadows.
+    let mut maps = Project::from_import_maps_json(&file.to_string(), None, 1).unwrap();
+    let said: Vec<String> = maps.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+    assert!(!said.iter().any(|t| t.contains("shadow")), "{said:?}");
 }
