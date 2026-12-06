@@ -139,6 +139,8 @@ Relief, where 0 and `null` are none, or held by a style, layer, map or project a
 inline),
 `shaded-relief-light-color` (a Shaded Relief's coloured light, a sun or shadow colour stored or set by a
 saved step or a recorded relief preset's settings; `null` is white),
+`raster-tone-curve` (a raster layer's tone curve, stored when it changes a tone, or a saved
+`raster.curve` or `raster.saveCurve` step, which an older reader doesn't have),
 `shaded-relief-adapt` (a Shaded Relief's light adapted to the landforms, stored as `adapt`, left out
 at 0, or set by a saved step's `"adapt"` on a Shaded Relief or in a recorded relief preset's
 settings, where 0 and `null` are one light),
