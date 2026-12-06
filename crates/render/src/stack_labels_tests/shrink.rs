@@ -36,6 +36,22 @@ fn expected(m: &Map, v: &View, id: u32, stack: bool) -> Option<(PlacedLabel, f32
     })
 }
 
+/// Asserts the town's label is the first size and line count that fits where `m` has it, and
+/// returns it (none: it fits at none), with the size tried.
+fn checked(m: &Map, v: &View, id: u32, stack: bool, what: &str) -> Option<(PlacedLabel, u32)> {
+    let shown = placed(&mut m.clone(), v, NAME);
+    match (expected(m, v, id, stack), shown) {
+        (Some((want, size)), Some(got)) => {
+            assert_eq!(got.text, want.text, "{what}");
+            assert!((got.size - want.size).abs() < 0.01, "{what}: {} {}", got.size, want.size);
+            assert!((got.x - want.x).abs() < 0.5 && (got.y - want.y).abs() < 0.5, "{what}: {got:?} {want:?}");
+            Some((got, size as u32))
+        }
+        (None, None) => None,
+        (want, got) => panic!("{what}: wanted {want:?}, got {got:?}"),
+    }
+}
+
 /// Markers at many places round the town's label: whichever is in the way, the label that shows is
 /// the first size and line count that fits there. Returns the forms that showed.
 fn swept(stack: bool) -> std::collections::BTreeSet<(u32, bool)> {
@@ -53,34 +69,87 @@ fn swept(stack: bool) -> std::collections::BTreeSet<(u32, bool)> {
             if tall {
                 obstacle(&mut m, at(&v, (here.x, here.y - 1.4 * h)), 4.0);
             }
-            let shown = placed(&mut m, &v, NAME);
-            match (expected(&m, &v, id, stack), shown) {
-                (Some((want, size)), Some(got)) => {
-                    assert_eq!(got.text, want.text, "dx {dx}, tall {tall}");
-                    assert!((got.size - want.size).abs() < 0.01, "dx {dx}, tall {tall}: {} {}", got.size, want.size);
-                    assert!((got.x - want.x).abs() < 0.5 && (got.y - want.y).abs() < 0.5, "dx {dx}: {got:?} {want:?}");
-                    seen.insert((size as u32, got.text.contains('\n')));
-                }
-                (None, None) => {}
-                (want, got) => panic!("dx {dx}, tall {tall}: wanted {want:?}, got {got:?}"),
+            if let Some((got, size)) = checked(&m, &v, id, stack, &format!("dx {dx}, tall {tall}")) {
+                seen.insert((size, got.text.contains('\n')));
             }
         }
     }
     seen
 }
 
+fn sizes(seen: &std::collections::BTreeSet<(u32, bool)>) -> Vec<u32> {
+    seen.iter().map(|&(s, _)| s).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+
 #[test]
 fn a_label_shrinks_to_the_first_size_that_fits() {
     let seen = swept(false);
-    assert!(seen.contains(&(SIZE as u32, false)), "{seen:?}");
-    assert!(seen.iter().any(|&(s, _)| s < SIZE as u32), "{seen:?}");
+    assert_eq!(sizes(&seen), [6, 8, 10, 12], "every size is reached: {seen:?}");
 }
 
 #[test]
 fn at_each_size_one_line_comes_before_two() {
     let seen = swept(true);
-    assert!(seen.contains(&(SIZE as u32, true)), "two lines before smaller: {seen:?}");
-    assert!(seen.iter().any(|&(s, _)| s < SIZE as u32), "{seen:?}");
+    assert_eq!(sizes(&seen), [6, 8, 10, 12], "every size is reached: {seen:?}");
+    assert!(seen.contains(&(12, true)), "two lines before smaller: {seen:?}");
+    assert!(seen.iter().any(|&(s, two)| s < 12 && !two), "{seen:?}");
+}
+
+/// A label of size 20 shrinking to 8 (sizes 20, 16, 12 and 8), with places at x 100 and 300.
+fn offered() -> Candidate {
+    let mut l = label(NAME, 100.0, None, 0.0);
+    (l.y, l.size) = (100.0, 20.0);
+    Candidate {
+        alternatives: vec![LabelPlace { way: Some(LabelPlacement::Center), ..LabelPlace::from((300.0, 100.0)) }],
+        way: Some(LabelPlacement::Center),
+        forms: Forms::new(false, 20.0, Some(8.0)),
+        ..(l, 1.0, (1, 0, 0, 0)).into()
+    }
+}
+
+/// A blocker whose left edge is `edge` points right of the place at `x` of the label at size `size`.
+fn beyond(x: f32, size: f32, edge: f32) -> PlacedLabel {
+    let half = text::measure(NAME, size, false) / 2.0;
+    let own = text::measure("Blocker", 10.0, false) / 2.0;
+    PlacedLabel { x: x + half + edge + own, y: 100.0, ..label("Blocker", x + half + edge + own, None, 0.0) }
+}
+
+/// With every place at a size taken, the next size is tried at all of them, the first place first.
+#[test]
+fn every_place_at_a_size_comes_before_the_next_size_down() {
+    // The first place is taken at every size; the second only down to 16, which its blocker
+    // reaches (and 12 clears).
+    let width = |size: f32| text::measure(NAME, size, false);
+    let blockers = vec![beyond(100.0, 8.0, -10.0), beyond(300.0, 16.0, -(width(16.0) - width(12.0)) / 4.0)];
+    let p = place_labels(vec![offered()], blockers, 500.0, 200.0, false);
+    let l = p.labels.get(2).expect("placed");
+    assert_eq!((l.text.as_str(), l.x), (NAME, 300.0));
+    assert!((l.size - 12.0).abs() < 0.01, "{}", l.size);
+    // Form 2 (the third size) at its second place: 2 forms * 2 places + 1.
+    assert_eq!(p.keys.first().map(|k| k.1.place), Some(5));
+    // The same with nothing in the way: as built, at its own place.
+    let p = place_labels(vec![offered()], Vec::new(), 500.0, 200.0, false);
+    assert_eq!(p.labels.iter().map(|l| (l.size, l.x)).collect::<Vec<_>>(), [(20.0, 100.0)]);
+}
+
+/// A lock that took the third size at the second place replays that, and no other.
+#[test]
+fn a_lock_names_the_place_and_the_size_it_took() {
+    let (mut m, id) = shrinking(NAME, false);
+    class(&mut m, id).other_positions = true;
+    let v = view();
+    let own = placed(&mut m.clone(), &v, NAME).unwrap();
+    m.label_display.locked = true;
+    placed(&mut m, &v, NAME);
+    // 9 places a size (its own and 8 round the point): form `form`, the second place round it.
+    for (form, size) in [(1, 10.0), (2, 8.0), (3, 6.0)] {
+        for (_, w) in m.label_lock.as_mut().unwrap() {
+            w.place = form * 9 + 2;
+        }
+        let l = placed(&mut m, &v, NAME).unwrap();
+        assert!((l.size - size).abs() < 0.01, "form {form}: {}", l.size);
+        assert!(l.center_x() < own.center_x() - 10.0, "form {form}, to the left of its own place: {l:?} {own:?}");
+    }
 }
 
 #[test]
@@ -202,10 +271,12 @@ fn turned_and_tilted_views_shrink_alike() {
     for (bearing, pitch) in [(30.0, 0.0), (0.0, 30.0)] {
         let flat = view();
         let v = View { camera: Camera { bearing, pitch, ..flat.camera }, ..flat };
-        let (mut m, _) = shrinking(NAME, false);
-        let full = placed(&mut m.clone(), &v, NAME).unwrap().size;
-        block_the_end(&mut m, &v, NAME);
-        let l = placed(&mut m, &v, NAME).unwrap();
-        assert!(l.size < full, "bearing {bearing}, pitch {pitch}: {l:?}");
+        for stack in [false, true] {
+            let (mut m, id) = shrinking(NAME, stack);
+            let full = placed(&mut m.clone(), &v, NAME).unwrap().size;
+            block_the_end(&mut m, &v, NAME);
+            let (l, _) = checked(&m, &v, id, stack, &format!("bearing {bearing}, pitch {pitch}, stack {stack}")).expect("fits smaller");
+            assert!(l.size < full || l.text != NAME, "bearing {bearing}, pitch {pitch}: {l:?}");
+        }
     }
 }

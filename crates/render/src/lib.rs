@@ -2975,15 +2975,15 @@ struct Forms {
     /// On two lines too (#3779, #3849).
     two: bool,
     /// At smaller sizes too (#3898): the smallest as a share of its size, and how many sizes there
-    /// are down to it (none for a label already that small).
+    /// are down to it (none for a label already that small: it has no smaller form).
     smaller: Option<(f32, u8)>,
 }
 
 impl Forms {
     /// A label of `size` points that stacks as `two` says and shrinks down to `least`.
     fn new(two: bool, size: f32, least: Option<f32>) -> Forms {
-        let smaller = least
-            .map(|least| if size > least { (least / size, (size - least).ceil().min(f32::from(SHRINK_STEPS)) as u8) } else { (1.0, 0) });
+        let smaller =
+            least.filter(|&least| size > least).map(|least| (least / size, (size - least).ceil().min(f32::from(SHRINK_STEPS)) as u8));
         Forms { two, smaller }
     }
 
@@ -10010,11 +10010,11 @@ fn callout_spot(
 }
 
 /// Puts `l`, in the form `reshaped` says, in `form` instead: as built where it hasn't that one.
-fn reshape(l: &mut PlacedLabel, reshaped: &mut Option<Reshaped>, form: Option<(bool, f32)>) {
+fn reshape(l: &mut PlacedLabel, reshaped: &mut Option<Reshaped>, built: &mut Option<(f32, f32)>, form: Option<(bool, f32)>) {
     if let Some(mut r) = reshaped.take() {
         r.swap(l);
     }
-    *reshaped = form.filter(|&f| f != (false, 1.0)).and_then(|f| Reshaped::of(l, f)).map(|mut r| {
+    *reshaped = form.filter(|&f| f != (false, 1.0)).and_then(|f| Reshaped::of(l, f, built)).map(|mut r| {
         r.swap(l);
         r
     });
@@ -10037,7 +10037,7 @@ struct Reshaped {
 impl Reshaped {
     /// `l`, as built, on two lines where `two` and at `share` of its size. None for text that
     /// doesn't stack.
-    fn of(l: &mut PlacedLabel, (two, share): (bool, f32)) -> Option<Reshaped> {
+    fn of(l: &mut PlacedLabel, (two, share): (bool, f32), built: &mut Option<(f32, f32)>) -> Option<Reshaped> {
         let text = if two {
             let text = rustgis_map::symbology::stacked(&l.text)?;
             #[cfg(test)]
@@ -10047,7 +10047,9 @@ impl Reshaped {
             l.text.clone()
         };
         let measure = |l: &PlacedLabel| (text::label_width(l), text::block_height(&l.text, l.size));
-        let mut r = Reshaped { text, size: l.size * share, built: measure(l), reshaped: (0.0, 0.0) };
+        // (As built once for all its forms.)
+        let built = *built.get_or_insert_with(|| measure(l));
+        let mut r = Reshaped { text, size: l.size * share, built, reshaped: (0.0, 0.0) };
         r.swap(l);
         r.reshaped = measure(l);
         r.swap(l);
@@ -10156,9 +10158,11 @@ fn place_labels_with_previews(
             let count = curves.as_ref().map_or(1 + alternatives.len(), |curves| curves.positions.len());
             // What `l` had as built, once it holds another form (#3779, #3898).
             let mut reshaped: Option<Reshaped> = None;
+            // Its box as built, measured when it is first asked for.
+            let mut built = None;
             if lock_form > 0
                 && let Some(way) = way
-                && let Some(mut r) = forms.get(lock_form.into()).and_then(|f| Reshaped::of(&mut l, f))
+                && let Some(mut r) = forms.get(lock_form.into()).and_then(|f| Reshaped::of(&mut l, f, &mut built))
             {
                 let (dx, dy) = r.moved(way, marks_point);
                 (l.x, l.y) = (l.x + dx, l.y + dy);
@@ -10189,7 +10193,7 @@ fn place_labels_with_previews(
                     // None fits so far: in the next form, if the label has it. (Its box is
                     // measured only now.)
                     form = i / count;
-                    reshape(&mut l, &mut reshaped, forms.get(form));
+                    reshape(&mut l, &mut reshaped, &mut built, forms.get(form));
                 }
                 let place = match &curves {
                     Some(curves) => {
@@ -10248,7 +10252,7 @@ fn place_labels_with_previews(
             place.swap(&mut l);
             // Each place shows the label in its own form.
             if may_reshape && i / count != form {
-                reshape(&mut l, &mut reshaped, forms.get(i / count));
+                reshape(&mut l, &mut reshaped, &mut built, forms.get(i / count));
             }
             // (Duplicates are told by the text as built, however each is shown.)
             l.collide.callout = None;

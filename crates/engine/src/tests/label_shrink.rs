@@ -7,17 +7,22 @@ fn least(s: &Session, layer: &str) -> Option<f32> {
     s.map().layer_by_name(layer).unwrap().labels.default.min_size
 }
 
+/// Whether the layer's labels are saved with a minimum size.
+fn saved(s: &Session, layer: &str) -> bool {
+    serde_json::to_string(&s.map().layer_by_name(layer).unwrap().labels).unwrap().contains("min_size")
+}
+
 #[test]
 fn a_point_layer_takes_a_minimum_size() {
     let mut s = world();
     assert_eq!(least(&s, "Cities"), None);
-    let saved = serde_json::to_value(&s.project).unwrap();
-    assert!(!saved.to_string().contains("\"min_size\":6"), "off isn't written");
+    assert!(!saved(&s, "Cities"), "off isn't written");
     s.run("labels.placement", &json!({"layer": "Cities", "minSize": 6})).unwrap();
     assert_eq!(least(&s, "Cities"), Some(6.0));
-    let saved = serde_json::to_value(&s.project).unwrap();
-    assert_eq!(saved["requires"], json!(["label-shrink"]));
-    let read = Session::new(Project::from_json(&saved.to_string()).unwrap());
+    assert!(saved(&s, "Cities"));
+    let project = serde_json::to_value(&s.project).unwrap();
+    assert_eq!(project["requires"], json!(["label-shrink"]));
+    let read = Session::new(Project::from_json(&project.to_string()).unwrap());
     assert_eq!(least(&read, "Cities"), Some(6.0));
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(least(&s, "Cities"), None, "undoes");
@@ -26,6 +31,7 @@ fn a_point_layer_takes_a_minimum_size() {
     s.run("labels.placement", &json!({"layer": "Cities", "minSize": null})).unwrap();
     assert_eq!(least(&s, "Cities"), None, "null: off");
     assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
+    assert!(!saved(&s, "Cities"), "off again isn't written");
     for bad in [json!(3), json!(73), json!("x"), json!(true), json!(false), json!([6])] {
         let err = s.run("labels.placement", &json!({"layer": "Cities", "minSize": bad})).unwrap_err();
         assert!(err.to_string().contains("minSize must be a number of points from 4 to 72"), "{bad}: {err}");
@@ -76,7 +82,7 @@ fn a_minimum_size_on_a_class_that_shows_all_labels_is_said() {
 }
 
 #[test]
-fn annotations_made_from_shrunk_labels_keep_their_size() {
+fn annotations_made_from_shrunk_labels_have_no_minimum() {
     let mut s = world();
     s.run("labels.placement", &json!({"layer": "Cities", "minSize": 6})).unwrap();
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
