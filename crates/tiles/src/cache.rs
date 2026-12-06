@@ -1839,12 +1839,10 @@ impl<'a> RequestDiagnostics<'a> {
     }
 }
 
-/// The HTTP status a fetch's error is, if it is one: the whole message, as the native fetcher
-/// (`http status: 404`) and the browser's (`HTTP 404`) give it — never a number found inside
-/// another message (an address can hold "404").
 /// Whether a read-queue worker's read of `url` is a file's first (#3938): a range from byte 0 (a
 /// cloud-optimized GeoTIFF's or a PMTiles archive's header) or a connection's test tile. A refusal
 /// of one says what the server answered.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn first_read(url: &str) -> bool {
     url.starts_with(TILE_SAMPLE) || split_range(split_download_limit(url).0).1.is_some_and(|(a, _)| a == 0)
 }
@@ -1865,6 +1863,9 @@ pub fn own_words(error: &str) -> &str {
     }
 }
 
+/// The HTTP status a fetch's error is, if it is one: the whole message, as the native fetcher
+/// (`http status: 404`) and the browser's (`HTTP 404`) give it — never a number found inside
+/// another message (an address can hold "404").
 pub fn http_status(error: &str) -> Option<u16> {
     let e = error.trim();
     let rest = e.strip_prefix("http status: ").or_else(|| e.strip_prefix("HTTP "))?;
@@ -3691,11 +3692,11 @@ mod native {
         let status = resp.status().as_u16();
         // Read as the request's other bodies are: a Cancel ends it at the next bytes, and the
         // agent's timeout bounds it. An answer not read whole (cut short, cancelled) is left out,
-        // not shown as if it were all the server said (#3938).
+        // not shown as if it were all the server said (#3938); its kept headers (a firewall's
+        // name, a request id) stay, through the same secret check as any refusal's.
         let mut body = Vec::new();
         if Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body).is_err() {
-            let message = crate::failure::with_retry_after(format!("http status: {status}"), status, retry_after_header(resp));
-            return Failure::without_answer("", message, Reason::Status(status));
+            body.clear();
         }
         let text = String::from_utf8_lossy(&body);
         let echoed = |t: &str| crate::logins::scrub(t) != t || secrets.iter().any(|s| repeats(t, s));
@@ -5737,6 +5738,7 @@ mod tests {
     }
 
     /// What tells errors apart reads them without a refusing server's words (#3938).
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn own_words_leave_out_the_answer() {
         assert_eq!(own_words("https://x.org/a: http status: 400: larger than 3 bytes"), "https://x.org/a: http status: 400");

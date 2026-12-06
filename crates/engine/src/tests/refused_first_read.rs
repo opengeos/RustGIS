@@ -6,14 +6,14 @@ use serde_json::json;
 /// What the server says.
 const SAID: &str = "Coverage refused: bbox outside the collection";
 
-/// A server on this computer answering its next `n` requests with HTTP 400 and [`SAID`], then
-/// gone.
-fn refusing(n: usize) -> String {
+/// A server on this computer that answers every request with HTTP 400 and [`SAID`]: however
+/// many reads opening the file makes, each is refused the same way.
+fn refusing() -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
-        for stream in listener.incoming().take(n) {
+        for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf);
@@ -30,7 +30,7 @@ fn refusing(n: usize) -> String {
 #[test]
 fn a_refused_cog_says_what_the_server_answered() {
     let mut s = world();
-    let base = refusing(4);
+    let base = refusing();
     let e = s.run("layer.addUrl", &json!({"url": format!("{base}/bad.tif")})).unwrap_err();
     assert!(e.ends_with(&format!("/bad.tif: http status: 400: {SAID}")), "{e}");
 }
