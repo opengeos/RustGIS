@@ -4579,3 +4579,10 @@ fn gradient_stops_that_dont_read_are_counted_past_those_kept() {
     let read = super::symbol::read_gradient_stops(&format!("{valid}0.5;not a colour:0.6;also not"), 3);
     assert_eq!((read.stops.len(), read.unread), (4, 2));
 }
+
+/// A number too large to round to hundredths is said as it is.
+#[test]
+fn two_places_says_a_huge_number() {
+    assert_eq!(super::two_places(12.345), "12.35");
+    assert_eq!(super::two_places(1e307), "1e307");
+}

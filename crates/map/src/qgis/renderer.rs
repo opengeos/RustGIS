@@ -353,7 +353,7 @@ fn heat_ramp(c: Node, note: &mut impl FnMut(NoteKind, String)) -> Option<(Ramp, 
                 note(NoteKind::Approximated, "its heat map colour ramp's steps, drawn blended".into());
             }
             // The ramp's colour model, or one a stop sets for its own interval.
-            if get("spec").is_some_and(|s| s != "rgb") || read.other_model > 0 {
+            if get("spec").is_some_and(|s| s.trim() != "rgb") || read.other_model > 0 {
                 note(NoteKind::Approximated, "its heat map colour ramp, blended in RGB rather than its colour model".into());
             }
             let mut inner: Vec<_> = inner.into_iter().take(MAX_RAMP_STOPS - 2).collect();

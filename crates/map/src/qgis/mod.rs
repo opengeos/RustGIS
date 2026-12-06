@@ -1836,6 +1836,10 @@ fn mercator_ground(crs: rustgis_data::raster::crs::Crs, lon: f64, lat: f64) -> O
 
 /// `v` to two decimals, without trailing zeros: `12.5`, `70`.
 pub(super) fn two_places(v: f64) -> String {
+    // Too large to round to hundredths (they'd overflow): as it is, in exponent form.
+    if v.is_finite() && v.abs() >= 1e15 {
+        return format!("{v:e}");
+    }
     let r = (v * 100.0).round() / 100.0;
     if r.fract() == 0.0 { format!("{r:.0}") } else { format!("{r}") }
 }
