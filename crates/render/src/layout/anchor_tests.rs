@@ -214,3 +214,15 @@ fn what_reads_a_boxs_place_takes_an_anchored_element_to_be_on_the_page_and_a_pla
     assert!(marker(&placed).anchor.is_none() && inks_page(&placed, marker(&placed)));
     assert!((marker(&placed).x - 65.0).abs() < 0.01);
 }
+
+#[test]
+fn the_notice_gives_both_reasons_an_element_is_left_out() {
+    let said = anchored_hidden_notice(&["\"Pin\" (2)".to_string()]).unwrap();
+    assert!(said.contains("outside the frame") && said.contains("its map isn't in the project"), "{said}");
+    assert!(said.starts_with("An anchored element is left out of the export, because its frame doesn't show"), "{said}");
+    let many = anchored_hidden_notice(&["\"A\" (2)".to_string(), "\"B\" (3)".to_string()]).unwrap();
+    assert!(
+        many.starts_with("2 anchored elements are left out") && many.contains("because their frame doesn't show the place their anchor"),
+        "{many}"
+    );
+}

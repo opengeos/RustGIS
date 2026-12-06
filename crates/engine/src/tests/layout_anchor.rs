@@ -107,21 +107,33 @@ fn a_map_frame_and_a_line_take_no_anchor() {
 }
 
 #[test]
-fn removing_the_frame_unanchors_the_element_and_keeps_its_box() {
+fn removing_the_frame_unanchors_the_element_keeps_its_box_and_says_so() {
     let mut s = world();
     s.run("layout.new", &json!({"template": "map"})).unwrap();
     let first = s.project.layouts[0].first_frame().unwrap();
-    let second =
-        s.run("layout.addElement", &json!({"kind": "text", "x": 5, "y": 6, "w": 30, "h": 10})).unwrap()["element"].as_u64().unwrap();
+    let text = s.run("layout.addElement", &json!({"kind": "text", "x": 5, "y": 6, "w": 30, "h": 10})).unwrap()["element"].as_u64().unwrap();
+    let second = s.run("layout.addElement", &json!({"kind": "text"})).unwrap()["element"].as_u64().unwrap();
     let frame2 = {
         let l = &mut s.project.layouts[0];
         let kind = l.element(first).unwrap().kind.clone();
         l.add("Second frame", (0.0, 0.0, 50.0, 50.0), kind)
     };
-    update(&mut s, second, json!({"anchor": {"frame": frame2, "lon": 1, "lat": 2}})).unwrap();
-    s.project.layouts[0].remove(frame2);
-    let e = element(&s, second);
+    for id in [text, second] {
+        update(&mut s, id, json!({"anchor": {"frame": frame2, "lon": 1, "lat": 2}})).unwrap();
+    }
+    update(&mut s, second, json!({"name": "Other"})).unwrap();
+    s.notices.clear();
+    s.run("layout.removeElement", &json!({"element": frame2})).unwrap();
+    let e = element(&s, text);
     assert_eq!((e.anchor, e.x, e.y), (None, 5.0, 6.0));
+    assert_eq!(element(&s, second).anchor, None);
+    let told: Vec<_> = s.notices.iter().filter(|n| n.text.contains("no longer anchored")).collect();
+    assert_eq!(told.len(), 1, "{:?}", s.notices);
+    assert!(told[0].text.contains(&format!("({text})")) && told[0].text.contains("\"Other\""), "{}", told[0].text);
+    // A frame nothing follows says nothing.
+    s.notices.clear();
+    s.run("layout.removeElement", &json!({"element": first})).unwrap();
+    assert!(!s.notices.iter().any(|n| n.text.contains("no longer anchored")), "{:?}", s.notices);
 }
 
 #[test]

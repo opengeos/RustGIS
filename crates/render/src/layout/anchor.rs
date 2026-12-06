@@ -80,5 +80,7 @@ pub fn anchored_hidden_notice(named: &[String]) -> Option<String> {
     } else {
         (format!("{} anchored elements are", named.len()), "their")
     };
-    Some(format!("{count} left out of the export, because the place {pronoun} anchor names isn't inside {pronoun} frame: {shown}{rest}"))
+    Some(format!(
+        "{count} left out of the export, because {pronoun} frame doesn't show the place {pronoun} anchor names (outside the frame, or its map isn't in the project): {shown}{rest}"
+    ))
 }

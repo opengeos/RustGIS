@@ -470,8 +470,21 @@ pub fn commands() -> Vec<C> {
             if let Some(locked) = l.locked_in_removal(id).map(|e| e.id) {
                 unlocked(l, locked)?;
             }
+            // The elements that follow this frame keep the box they were set at, unanchored (#3925).
+            let unanchored: Vec<String> = l
+                .elements
+                .iter()
+                .filter(|e| e.id != id && e.kind.frame() != Some(id) && e.anchor.is_some_and(|a| a.frame == id))
+                .map(|e| format!("\"{}\" ({})", e.name, e.id))
+                .collect();
             if !l.remove(id) {
                 return Err(format!("no element {id}"));
+            }
+            if !unanchored.is_empty() {
+                let shown = unanchored.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+                let more = unanchored.len().saturating_sub(10);
+                let rest = if more > 0 { format!(" and {more} more") } else { String::new() };
+                s.warn(format!("Delete Element: {shown}{rest} followed the frame, and now keep the place they were set at, no longer anchored"));
             }
             say_map_texts(s, &named);
             Ok(Value::Null)

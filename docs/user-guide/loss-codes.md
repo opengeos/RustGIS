@@ -208,10 +208,12 @@ A layout element anchored to a place on a map frame was left out of the export, 
 **Where you see it:** exporting a layout to PNG, PDF or SVG (or a region of its page to PNG), or a
 map series, with an element whose anchor the frame doesn't show on the page, or on some page of the
 series: the place is outside the frame, off the Earth in its projection, or on the far side of a
-globe. The Layout view leaves it out the same way, without a code.
+globe, or the frame's map isn't in the project. The Layout view leaves it out the same way, without
+a code.
 
 **What to do:** Move the frame's centre or change its scale so the place is inside it, change the
-element's anchor, or remove the anchor.
+element's anchor, or remove the anchor. If the frame's map is missing, put the map back or point
+the frame at another one.
 
 ### `dropped.curve` { #dropped.curve }
 
