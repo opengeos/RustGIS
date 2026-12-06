@@ -1977,7 +1977,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
 /// What a drape of the map shows besides the view (see `DrapeKey`), and the tiles come so far (0
 /// for a map that fetches none): a change of either draws it again.
 fn drape_state(app: &RustGisApp) -> (crate::globe_drape::DrapeKey, u64) {
-    let key = crate::globe_drape::DrapeKey { rev: app.session.revision, sources: rustgis_engine::map::source::generation() };
+    let key = crate::globe_drape::DrapeKey::new(app.session.revision, rustgis_engine::map::source::generation());
     let tiles = if fetches_tiles(app.session.map()) { rustgis_engine::render::rustgis_tiles::cache::generation() } else { 0 };
     (key, tiles)
 }

@@ -150,17 +150,24 @@ pub fn sharp() -> bool {
 /// logical pixel, stretched over `ppp` device pixels). A [`with_display_scale`] scope takes
 /// precedence over `ppp`; helper threads must enter that scope too.
 pub fn detail(ppp: f32) -> f32 {
-    detail_with(DISPLAY_SCALE.with(|scale| scale.get()).unwrap_or(ppp), sharp())
+    detail_with(display_scale().unwrap_or(ppp), sharp())
 }
 
 thread_local! {
     static DISPLAY_SCALE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
 }
 
+/// The display scale on this thread, or `None` when detail follows the drawing's own scale.
+/// Workers can carry this scope, and caches can distinguish it from local mosaic scaling.
+pub fn display_scale() -> Option<f32> {
+    DISPLAY_SCALE.with(|scale| scale.get())
+}
+
 /// Draws with tile detail chosen for the display, independently of the resolution of a preview
 /// or reprojection mosaic (#3750). Scoped to this thread and restored on return or unwind;
 /// workers must enter their own scope. Without a scope, [`detail`] uses the drawing's scale.
-/// A nonpositive or nonfinite scale leaves that default in effect.
+/// A nonpositive or nonfinite scale temporarily uses the drawing's own scale, even inside
+/// another display-scale scope.
 pub fn with_display_scale<R>(ppp: f32, draw: impl FnOnce() -> R) -> R {
     struct Restore(Option<f32>);
     impl Drop for Restore {

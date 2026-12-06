@@ -502,8 +502,8 @@ fn draw_all(
 
 /// Draws the pictures of all of `squares` (see [`draw_all`]).
 fn draw_some(r: &Resolved, squares: &[Placed], side: u32, m_per_px: f64, ppp: f32, reach: f64) -> Vec<Option<DrawnPicture>> {
-    let detail = template::detail(ppp);
-    let one = |p: &Placed| template::with_display_scale(detail, || draw_one(r, p, side, m_per_px, ppp, reach));
+    let display_scale = template::display_scale().unwrap_or(ppp);
+    let one = |p: &Placed| template::with_display_scale(display_scale, || draw_one(r, p, side, m_per_px, ppp, reach));
     #[cfg(not(target_arch = "wasm32"))]
     {
         let threads = rustgis_data::threads::for_items(squares.len());
