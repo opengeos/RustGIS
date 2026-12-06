@@ -106,7 +106,7 @@ fn hold(
     let bands = layout.bands;
     let per_chunk = layout.chunk_bands();
     if bands == 0 || l.width == 0 || l.height == 0 || l.tile_width == 0 || l.tile_height == 0 {
-        return Err(err("the overview doesn't fit the hold memory limit"));
+        return Err(err("the overview has an invalid image size, tile size or band count"));
     }
     let n = (l.tiles() as usize)
         .checked_mul(if layout.planar { bands } else { 1 })
@@ -117,7 +117,8 @@ fn hold(
     if compressed > MAX_COMPRESSED as u64 {
         return Err(err("a compressed overview chunk exceeds the tile read limit"));
     }
-    let (reservation, (width, height)) = plan(l, bands).ok_or_else(|| err("the overview doesn't fit the hold memory limit"))?;
+    let (reservation, (width, height)) =
+        plan(l, bands).ok_or_else(|| err("there isn't enough memory to hold the overview. Free memory and try again"))?;
     let cells = width as usize * height as usize;
     let chunk_samples = (l.tile_width as usize).saturating_mul(l.tile_height as usize).saturating_mul(per_chunk);
     if chunk_samples > super::MAX_TILE_BYTES / 4 {
@@ -334,6 +335,21 @@ mod tests {
             let (samples, size) = grid(l, bands, budget)?;
             Some((crate::memory::Holding::of(samples as u64 * 4), size))
         })
+    }
+
+    #[test]
+    fn a_hold_refusal_distinguishes_low_memory_from_an_invalid_grid() {
+        let folder = tempfile::tempdir().unwrap();
+        let bytes = include_bytes!("../../../tests/data/overview/dense-pyramid.tif").to_vec();
+        let (path, revision, header, mut layout) = fixture(folder.path(), bytes);
+        let low = hold_with_budget(&path, &revision, &header, &layout, 1, 3, 1).err().unwrap();
+        let valid = hold_with_budget(&path, &revision, &header, &layout, 1, 4, 1).unwrap();
+        assert_eq!((valid.width, valid.height, valid.bands.len()), (1, 1, 4));
+
+        layout.levels[1].tile_height = 0;
+        let invalid = hold_with_budget(&path, &revision, &header, &layout, 1, 4, 1).err().unwrap();
+        assert!(low.to_string().contains("Free memory and try again"), "{low}");
+        assert!(invalid.to_string().contains("invalid image size, tile size or band count"), "{invalid}");
     }
 
     #[test]

@@ -278,9 +278,11 @@ impl Holding {
         holding
     }
 
-    /// Choose the output and charge its exact size in one operation. The selector returns the
-    /// number of units actually used, and must do only bounded arithmetic while this lock is held.
+    /// Use the same share calculation as [`planned`], with the output size and its reservation
+    /// decided under one lock so concurrent reads share that headroom. Pending reservations also
+    /// reduce the free-memory estimate because their allocations may not yet be visible to the OS.
     /// With known memory there is no minimum allocation. Use `fallback` only if memory is unknown.
+    /// The selector returns the units actually used and does only bounded arithmetic under the lock.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn plan<T>(
         fallback: usize,
