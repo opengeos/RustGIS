@@ -797,7 +797,9 @@ fn array_v2(path: &str, z: &Value, attrs: Option<&Value>) -> Option<Array> {
         codecs.push(numcodec(path, f, dtype, first));
     }
     if let Some(c) = z.get("compressor").filter(|c| !c.is_null()) {
-        codecs.push(numcodec(path, c, dtype, false));
+        // With no filters before it, the compressor decodes to the array's values too.
+        let first = codecs.is_empty();
+        codecs.push(numcodec(path, c, dtype, first));
     }
     let dtype = match dtype {
         Some(d) => d,
@@ -3670,6 +3672,15 @@ mod tests {
                 "v: its fixedscaleoffset filter decodes to whole numbers (<i4), whose fractions numcodecs cuts off: only float values are read"
             )
         );
+        // A fixedscaleoffset compressor with no filters gives the array's values, so it is held
+        // to the array's type as well.
+        let mut z: Value = serde_json::from_str(
+            r#"{"shape":[2,2],"chunks":[2,2],"dtype":"<f4","fill_value":"NaN","filters":null,"order":"C","zarr_format":2}"#,
+        )
+        .unwrap();
+        z["compressor"] = fso(100.into(), ">f4", "<f4");
+        let b = array_v2("v", &z, None).unwrap().unsupported();
+        assert_eq!(b.as_deref(), Some(r#"v: its fixedscaleoffset filter decodes to the data type ">f4", not the array's <f4"#));
         // A boolean array isn't scaled, whether or not the filter names its type.
         let (store, _) =
             filtered_store("|b1", serde_json::json!([{"id": "fixedscaleoffset", "scale": 1, "offset": 1, "astype": "<i2"}]), 2, &[0; 8]);
