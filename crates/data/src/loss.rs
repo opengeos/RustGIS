@@ -143,6 +143,12 @@ loss_codes! {
         "A companion file was left behind and may no longer match the data written.",
         "Remove the named companion file before using the data in another program."
     ),
+    DroppedShapefileCompanion => (
+        "dropped.shapefile-companion",
+        Dropped,
+        "A Shapefile had several spellings of a companion file and was read with just one of them.",
+        "Keep only the intended companion file beside the Shapefile before reading it again."
+    ),
     DroppedEpoch => (
         "dropped.epoch",
         Dropped,
@@ -166,6 +172,12 @@ loss_codes! {
         Dropped,
         "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
         "Copy or add the mask layer with the layer it masks."
+    ),
+    DroppedTransparencyMask => (
+        "dropped.transparency-mask",
+        Dropped,
+        "A TIFF's internal transparency mask was left out, so masked pixels show their stored values.",
+        "Read the TIFF whole if it fits, or make a smaller copy that retains its transparency mask."
     ),
     DroppedPhotoPosition => (
         "dropped.photo-position",
