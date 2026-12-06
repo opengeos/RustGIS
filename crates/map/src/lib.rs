@@ -4015,6 +4015,15 @@ impl Map {
         self.hits_at(p, tol, scale, keep, true, 1).into_iter().next()
     }
 
+    /// As [`Map::hit`], with the rows a click selects: those of the cluster hit, all of them, when
+    /// it is a cluster's circle (#882 piece 8c), else the row hit; from the one grouping the hit
+    /// test makes.
+    pub fn hit_rows(&mut self, p: Coord, tol: f64, scale: f64, keep: impl Fn(&Layer) -> bool) -> Option<(u32, usize, Vec<usize>)> {
+        let mut cluster = None;
+        let (id, row) = self.hits_at_noting(p, tol, scale, keep, true, 1, &mut cluster).into_iter().next()?;
+        Some((id, row, cluster.unwrap_or_else(|| vec![row])))
+    }
+
     /// Every feature under a point in the visible layers `keep` accepts: top layer first and, in
     /// a layer, the one drawn on top first. At most `limit` of them; with `first_layer`, only
     /// those of the top layer with any. A shape whose kept box ([`Layer::projected_extents`]) is
@@ -4029,6 +4038,22 @@ impl Map {
         keep: impl Fn(&Layer) -> bool,
         first_layer: bool,
         limit: usize,
+    ) -> Vec<(u32, usize)> {
+        self.hits_at_noting(p, tol, scale, keep, first_layer, limit, &mut None)
+    }
+
+    /// [`Map::hits_at`], noting in `first_cluster` the rows of the cluster the first hit is drawn
+    /// in, when it is a cluster's.
+    #[expect(clippy::too_many_arguments, reason = "hits_at's, and where to note the first hit's cluster")]
+    fn hits_at_noting(
+        &mut self,
+        p: Coord,
+        tol: f64,
+        scale: f64,
+        keep: impl Fn(&Layer) -> bool,
+        first_layer: bool,
+        limit: usize,
+        first_cluster: &mut Option<Vec<usize>>,
     ) -> Vec<(u32, usize)> {
         let (flat, key, res) = (self.flat(), self.projection.code(), self.camera.res);
         let mut out = Vec::new();
@@ -4056,6 +4081,9 @@ impl Map {
                     break;
                 }
                 if (middle.0 - p.x).hypot(middle.1 - p.y) <= radius + tol {
+                    if out.is_empty() {
+                        *first_cluster = Some(members.clone());
+                    }
                     out.extend(members.iter().map(|&row| (id, row)).take(limit - out.len()));
                 }
             }
@@ -4087,17 +4115,6 @@ impl Map {
         drawn_clusters(l, &rows, res, scale).1
     }
 
-    /// The rows of the cluster of more than one point that row `row` of layer `id` is drawn in at
-    /// this view and `scale` (#882 piece 8c), so a click that hit one of them selects them all;
-    /// none for a point drawn alone or a layer not drawn as clusters.
-    pub fn cluster_members(&mut self, id: u32, row: usize, scale: f64) -> Option<Vec<usize>> {
-        let (flat, key, res) = (self.flat(), self.projection.code(), self.camera.res);
-        let l = self.layer_mut(id).filter(|l| l.clusters().is_some())?;
-        let rows = l.drawn_rows(scale);
-        l.projected_in(&flat, &key);
-        drawn_clusters(l, &rows, res, scale).0.into_iter().map(|(_, _, m)| m).find(|m| m.contains(&row))
-    }
-
     /// Layers eligible for map selection, including the visibility and scale of their groups.
     pub fn selectable_layers(&mut self, scale: f64) -> impl Iterator<Item = &mut Layer> + '_ {
         let held = self.held_by_group(scale);
@@ -4118,6 +4135,8 @@ impl Map {
             let (clustered, in_clusters) = drawn_clusters(l, &rows, res, scale);
             let mut hits: Vec<usize> = clustered
                 .iter()
+                // (An empty rectangle, one the projection can't show, reaches none.)
+                .filter(|_| !e.is_empty())
                 // The rectangle's place nearest the circle's middle lies within its radius.
                 .filter(|(m, r, _)| (m.0.clamp(e.min_x, e.max_x) - m.0).hypot(m.1.clamp(e.min_y, e.max_y) - m.1) <= *r)
                 .flat_map(|(_, _, members)| members.iter().copied())
@@ -6051,8 +6070,10 @@ mod tests {
         // One by the circle's corner, inside its square but not the circle: none.
         assert_eq!(m.hits_in(&Extent::new(40.0, 40.0, 45.0, 45.0), 1e5), vec![]);
         // Its points' clicked members together, by any one of them.
-        assert_eq!(m.cluster_members(id, 1, 1e5), Some(vec![0, 1]));
-        assert_eq!(m.cluster_members(id, 2, 1e5), None);
+        assert_eq!(m.hit_rows(Coord::new(20.0, 0.0), 5.0, 1e5, |_| true).map(|(_, _, r)| r), Some(vec![0, 1]));
+        assert_eq!(m.hit_rows(Coord::new(800.0, 0.0), 5.0, 1e5, |_| true), Some((id, 2, vec![2])));
+        // An empty rectangle (one the projection can't show) reaches no cluster.
+        assert_eq!(m.hits_in(&Extent::EMPTY, 1e5), vec![]);
         // Under a reference scale twice the map's, the circle is drawn twice as large: hit as drawn.
         assert_eq!(m.hit(Coord::new(80.0, 0.0), 5.0, 1e5, |_| true), None);
         m.layer_mut(id).unwrap().reference_scale = Some(2e5);

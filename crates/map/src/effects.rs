@@ -231,14 +231,34 @@ pub struct ClusterGrouping {
     /// The last cluster started in each cell (cells `distance` across, by their first point),
     /// and by cluster the one started before it in its cell: a chain per cell, with no list of
     /// its own to hold.
-    cells: std::collections::HashMap<(i64, i64), usize, std::hash::BuildHasherDefault<CellHasher>>,
+    cells: std::collections::HashMap<(i64, i64), usize, CellHash>,
     before: Vec<usize>,
 }
 
-/// Hashes a cell's two indices with a multiply and a turn each, as FxHash does: grouping looks
-/// up nine cells a point, every frame, and the standard hasher, made to withstand chosen keys,
-/// takes most of that time; cells are where points lie, not keys anyone picks against it.
-#[derive(Default)]
+/// Hashes a cell's two indices with a multiply and a turn each, as FxHash does, from a seed
+/// drawn for each grouping: grouping looks up nine cells a point, every frame, and the standard
+/// hasher takes most of that time. The seed keeps a file's coordinates from being placed so
+/// that their cells collide, which would make the grouping quadratic.
+pub struct CellHash {
+    seed: u64,
+}
+
+impl Default for CellHash {
+    fn default() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        CellHash { seed: std::collections::hash_map::RandomState::new().build_hasher().finish() }
+    }
+}
+
+impl std::hash::BuildHasher for CellHash {
+    type Hasher = CellHasher;
+
+    fn build_hasher(&self) -> CellHasher {
+        CellHasher(self.seed)
+    }
+}
+
+/// The hasher of [`CellHash`].
 pub struct CellHasher(u64);
 
 impl std::hash::Hasher for CellHasher {

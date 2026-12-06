@@ -120,6 +120,26 @@ fn a_clusters_number_stays_upright_when_the_map_turns() {
         assert!(x1 > x0 && y1 > y0, "no number drawn at {bearing}°");
         assert!(x1 - x0 > y1 - y0, "at {bearing}°: {}×{} px, turned", x1 - x0, y1 - y0);
     }
+    // Seven points: "7", its ink mostly in its top half when upright, not upside down.
+    let px: Vec<f64> = (0..7).map(|i| i as f64 - 3.0).collect();
+    for bearing in [0.0, 90.0, 180.0, 270.0] {
+        let mut m = points(&px, c.clone());
+        let mut v = view(10.0);
+        v.camera.bearing = bearing;
+        let r = render(&mut m, &v).unwrap();
+        let ink: Vec<(f32, f32)> = r
+            .pixmap
+            .pixels()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.green() > 200 && p.red() < 80 && p.blue() < 80)
+            .map(|(i, _)| ((i % 200) as f32, (i / 200) as f32))
+            .collect();
+        assert!(!ink.is_empty(), "no number drawn at {bearing}°");
+        let (top, bottom) = ink.iter().fold((f32::MAX, f32::MIN), |(t, b), (_, y)| (t.min(*y), b.max(*y)));
+        let middle = ink.iter().map(|(_, y)| y).sum::<f32>() / ink.len() as f32;
+        assert!(middle < (top + bottom) / 2.0, "at {bearing}°: the 7's ink centre {middle} isn't above {}", (top + bottom) / 2.0);
+    }
 }
 
 /// On the globe, whose features are in longitude/latitude, the points group as on the flat map at

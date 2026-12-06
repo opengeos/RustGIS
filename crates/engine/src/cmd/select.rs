@@ -333,33 +333,27 @@ fn apply_hits(s: &mut Session, hits: Vec<(u32, Vec<usize>)>, m: Mode) -> CmdResu
     Ok(json!({"selected": total}))
 }
 
-fn hit(s: &mut Session, p: &Value) -> Result<Option<(u32, usize)>, String> {
+fn hit(s: &mut Session, p: &Value) -> Result<Option<(u32, usize, Vec<usize>)>, String> {
     let lon = f(p, "lon").ok_or("lon is required")?;
     let lat = f(p, "lat").ok_or("lat is required")?;
     let tol = f(p, "tolerancePx").unwrap_or(4.0).clamp(0.0, 50.0) * s.map().camera.res;
     let scale = s.scale();
     let Some(p) = s.map().to_map(Coord::new(lon, lat)) else { return Ok(None) };
     // The feature drawn on top among the selectable layers: one in a layer that isn't selectable
-    // doesn't hide those below it.
-    Ok(s.map_mut().hit(p, tol, scale, |l| l.selectable))
+    // doesn't hide those below it. A cluster's circle brings all its points (#882 piece 8c).
+    Ok(s.map_mut().hit_rows(p, tol, scale, |l| l.selectable))
 }
 
 fn at_point(s: &mut Session, p: &Value) -> CmdResult {
     let m = mode(p);
     match hit(s, p)? {
-        Some((id, row)) => {
-            // A click on a cluster's circle selects all its points (#882 piece 8c).
-            let scale = s.scale();
-            match s.map_mut().cluster_members(id, row, scale) {
-                Some(rows) => {
-                    set(s, id, rows.clone(), m);
-                    Ok(json!({"layer": id, "row": row, "rows": rows}))
-                }
-                None => {
-                    set(s, id, vec![row], m);
-                    Ok(json!({"layer": id, "row": row}))
-                }
-            }
+        Some((id, row, rows)) if rows.len() > 1 => {
+            set(s, id, rows.clone(), m);
+            Ok(json!({"layer": id, "row": row, "rows": rows}))
+        }
+        Some((id, row, _)) => {
+            set(s, id, vec![row], m);
+            Ok(json!({"layer": id, "row": row}))
         }
         None => {
             if m == Mode::New {
