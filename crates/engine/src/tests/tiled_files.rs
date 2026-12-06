@@ -291,6 +291,35 @@ fn a_large_tiled_file_with_a_lossy_header_is_held_whole_and_says_so() {
     assert!(said.iter().any(|n| n.contains("read as longitude/latitude on WGS 84")), "{said:?}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_band_records_are_reported_before_admission() {
+    let folder = dir("unsupported-pam-band");
+    let _held = HeldWhole::at(512);
+    let code = rustgis_data::loss::LossCode::DroppedValue;
+    for (name, unsupported) in [("unsupported", true), ("supported", false)] {
+        let path = folder.join(format!("{name}.tif"));
+        std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
+        let extra = if unsupported { "<ColorInterp>Alpha</ColorInterp>" } else { "" };
+        std::fs::write(
+            path.with_extension("tif.aux.xml"),
+            format!("<PAMDataset><PAMRasterBand band=\"1\"><Description>Height</Description>{extra}</PAMRasterBand></PAMDataset>"),
+        )
+        .unwrap();
+        let mut session = Session::new(Project::default());
+        let mark = session.notice_mark();
+        session.run("layer.addData", &json!({"path":path})).unwrap();
+        let layer = raster(&session, name);
+        assert_eq!(layer.tiled, !unsupported);
+        assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Height");
+        let notices = session.notices_since(mark);
+        assert_eq!(notices.iter().filter(|n| n.loss() == Some(code)).count(), usize::from(unsupported));
+        if unsupported {
+            assert!(notices.iter().any(|n| n.text.contains("unsupported PAM band record")));
+        }
+    }
+}
+
 /// How each kind of run reads a raster layer read in place from its file: a built-in tool's run
 /// reads the file, a plugin's reads the overview the layer holds and says so, and a suite tool
 /// (which stages the file by its path) neither reads nor says anything. A layer held whole is
@@ -888,6 +917,46 @@ fn pam_companions_reserve_streamed_output_names_until_installation() {
     assert!(session.map().layer_by_name("streamed").is_none());
     for sidecar in [long, short, late] {
         assert_eq!(std::fs::read_to_string(sidecar).unwrap(), prior);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_companions_prevent_installation_of_non_tiled_outputs() {
+    let folder = dir("non-tiled-pam-reservation");
+    let bytes = rustgis_data::raster::cog::example(32, 16);
+    for (name, linked) in [("linked", true), ("embedded", false)] {
+        let path = folder.join(format!("{name}.tif"));
+        let stage = || {
+            let data = rustgis_data::raster::geotiff::read(std::io::Cursor::new(&bytes), name).unwrap();
+            let layer = if linked {
+                rustgis_map::RasterLayer::from_path(data, path.display().to_string())
+            } else {
+                rustgis_map::RasterLayer::from_written(data, format!("{name}.tif"), bytes.clone())
+            };
+            let file = rustgis_data::io::stage_atomic(&path, &bytes).unwrap();
+            crate::cmd::workflows::made_layer(name.into(), layer, None, None).committing(file, Vec::new())
+        };
+        let made = stage();
+        let companion = path.with_extension("tif.aux.xml");
+        let pam = "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>";
+        std::fs::write(&companion, pam).unwrap();
+        let mut session = Session::new(Project::default());
+        let error = crate::cmd::workflows::add_made(&mut session, made).unwrap_err();
+        assert!(error.contains("an .aux.xml sidecar appeared during writing"), "{error}");
+        assert!(!path.exists());
+        assert!(session.map().layer_by_name(name).is_none());
+        assert_eq!(std::fs::read_to_string(&companion).unwrap(), pam);
+
+        std::fs::remove_file(companion).unwrap();
+        crate::cmd::workflows::add_made(&mut session, stage()).unwrap();
+        let output = raster(&session, name);
+        assert!(path.is_file());
+        if linked {
+            output.data.as_ref().unwrap().check_original_file(&path).unwrap();
+        } else {
+            assert!(output.embedded.is_some());
+        }
     }
 }
 

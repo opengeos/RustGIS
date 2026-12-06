@@ -621,6 +621,7 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         pam.lost.push(Note::loss(LossCode::DroppedValue, format!("{unread_metadata} dataset metadata item(s) left out")));
     }
     let mut masks = 0;
+    let (mut unsupported_band_records, mut first_unsupported) = (0, None);
     // Names cut to `MAX_NAME` characters, class names past `MAX_CATEGORIES`, records for no band
     // from 1 to `MAX_BANDS`, a band's records after its first, and the scale, offset, units and
     // other band metadata items and colour tables that aren't read, counted.
@@ -649,6 +650,26 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         if !seen.insert(band) {
             twice += 1;
             continue;
+        }
+        // The other supported or separately reported records are handled below.
+        for record in b.children().filter(|n| n.is_element()) {
+            let tag = record.tag_name().name();
+            if !matches!(
+                tag,
+                "Description"
+                    | "NoDataValue"
+                    | "Metadata"
+                    | "CategoryNames"
+                    | "GDALRasterAttributeTable"
+                    | "Scale"
+                    | "Offset"
+                    | "UnitType"
+                    | "MaskBand"
+                    | "ColorTable"
+            ) {
+                unsupported_band_records += 1;
+                first_unsupported.get_or_insert((tag, band));
+            }
         }
         let text_of = |tag: &str| b.children().find(|n| n.has_tag_name(tag)).and_then(|n| n.text()).map(str::trim);
         // A scale or offset that isn't a number is counted; an empty unit says nothing.
@@ -732,6 +753,13 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
     }
     if masks > 0 {
         pam.lost.push(Note::loss(LossCode::DroppedValue, format!("{masks} PAM band mask(s) left out: pixels are read as stored")));
+    }
+    if let Some((tag, band)) = first_unsupported {
+        let tag = tag.chars().take(40).collect::<String>();
+        pam.lost.push(Note::loss(
+            LossCode::DroppedValue,
+            format!("{unsupported_band_records} unsupported PAM band record(s) left out, starting with <{tag}> on band {band}"),
+        ));
     }
     if odd_bands > 0 {
         pam.lost.push(format!("{odd_bands} band record(s) for no band from 1 to {MAX_BANDS} left out"));

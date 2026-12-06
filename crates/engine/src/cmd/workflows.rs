@@ -484,7 +484,7 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
             let path = dest.display().to_string();
             // Check again at installation because a companion can appear after staging.
             #[cfg(not(target_arch = "wasm32"))]
-            if layer.tiled {
+            {
                 let revision = pam::Revision::of(&dest)
                     .map_err(|e| format!("{path}: could not check for an .aux.xml sidecar ({e}). Choose another output name and retry"))?;
                 if revision != pam::Revision::embedded_only() {
@@ -512,16 +512,14 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
     Ok(v)
 }
 
-/// `layer`, made to read the file just installed at `dest`: one read in place pairs its reads of
-/// the file with the file as installed, as one added from it does, so a command can read it at
-/// once.
+/// Records the installed TIFF and the verified absence of companions for layers sourced from
+/// that file. A layer with embedded bytes reads those bytes for its original grid.
 #[cfg(not(target_arch = "wasm32"))]
 fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rustgis_map::RasterLayer {
-    if layer.tiled
-        && let (Some(revision), Some(held)) = (rustgis_data::raster::FileRevision::of(dest), layer.data.as_mut())
+    if layer.path.as_deref().map(std::path::Path::new) == Some(dest)
+        && let (Some(revision), Some(data)) = (rustgis_data::raster::FileRevision::of(dest), layer.data.as_mut())
     {
-        // The writer made the overview from its own pixels and embedded metadata.
-        std::sync::Arc::make_mut(held).set_embedded_source_revision(revision);
+        std::sync::Arc::make_mut(data).set_embedded_source_revision(revision);
     }
     layer
 }

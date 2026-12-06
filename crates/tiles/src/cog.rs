@@ -4896,6 +4896,56 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn pam_overview_refuses_a_header_retired_during_decode() {
+        struct PauseAfterChunk {
+            reached: std::sync::mpsc::Sender<()>,
+            resume: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl rustgis_data::progress::Probe for PauseAfterChunk {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {
+                if let Some(resume) = self.resume.lock().unwrap().take() {
+                    self.reached.send(()).unwrap();
+                    resume.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                }
+            }
+        }
+
+        let _turn = crate::cache::turn();
+        let path = std::env::temp_dir().join(format!("rustgis-cog-retired-overview-{}.tif", std::process::id()));
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, cog::example(32, 16)).unwrap();
+        let info = area::info_blocking(file).unwrap();
+        let (reached, decoding) = std::sync::mpsc::channel();
+        let (retired, resume) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let worker_info = info.clone();
+            let read = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let _probe =
+                        rustgis_data::progress::install(Some(Arc::new(PauseAfterChunk { reached, resume: Mutex::new(Some(resume)) })));
+                    raster::local_overview_blocking(file, worker_info)
+                })
+                .unwrap();
+            decoding.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            retire_local(file, &info);
+            retired.send(()).unwrap();
+            read.join().unwrap()
+        });
+        assert!(info.revision.get().unwrap().current(file));
+        let fresh = area::info_blocking(file).unwrap();
+        let recovered = raster::local_overview_blocking(file, fresh);
+        forget_file(file);
+        std::fs::remove_file(path).unwrap();
+        assert!(result.unwrap_err().contains(LOCAL_CHANGED));
+        recovered.unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn pam_revision_retires_old_headers_tiles_and_area_readers() {
         let _turn = crate::cache::turn();
         let dir = std::env::temp_dir().join(format!("rustgis-cog-pam-{}", std::process::id()));

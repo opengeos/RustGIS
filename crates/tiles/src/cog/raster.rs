@@ -178,6 +178,7 @@ pub fn local_overview_blocking(path: &str, info: Arc<Info>) -> Result<Raster, St
     revision.pam.record_inputs(path_on_disk);
     raster.set_pam_snapshot(revision.pam.clone());
     crate::cache::check_still(&crate::cache::current_still())?;
+    info.remote.check().map_err(|error| format!("{path}: {error}"))?;
     Ok(raster)
 }
 
