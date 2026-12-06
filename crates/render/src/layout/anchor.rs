@@ -37,9 +37,10 @@ pub fn anchored_at(layout: &Layout, maps: &[Map], e: &Element) -> Option<Anchore
     let at = Coord::new(lon, anchor.lat);
     // A latitude the projection can't hold is no place on its map: Web Mercator keeps the ones past
     // 85 degrees at its edge, which would draw the element there. The place has to come back from the
-    // map as it went.
+    // map as it went, within 0.01 degrees: Eckert IV's inverse is off by 0.001 a thousandth short of
+    // the pole.
     let held =
-        m.projection.is_globe() || m.to_map(at).and_then(|mc| m.to_lonlat(mc)).is_some_and(|back| (back.y - anchor.lat).abs() < 1e-3);
+        m.projection.is_globe() || m.to_map(at).and_then(|mc| m.to_lonlat(mc)).is_some_and(|back| (back.y - anchor.lat).abs() < 1e-2);
     let shown = place_lonlat(m, &view, at, &ring, m.projection.is_globe())
         .filter(|_| held)
         .filter(|&(px, py)| (0.0..=fw).contains(&f64::from(px)) && (0.0..=fh).contains(&f64::from(py)));

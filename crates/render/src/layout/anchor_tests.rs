@@ -266,3 +266,15 @@ fn a_latitude_web_mercator_cannot_place_is_left_out() {
         assert_eq!(at, Some(Anchored::Hidden), "latitude {lat}: {at:?}");
     }
 }
+
+#[test]
+fn an_anchor_a_thousandth_of_a_degree_from_the_pole_stays_on_a_projection_that_shows_it() {
+    let mut eckert = Map::new("m");
+    eckert.set_projection(rustgis_map::Projection::Custom("eckertIV".into()));
+    let mut l = page(Some((0.0, 89.999)));
+    if let ElementKind::MapFrame { center, .. } = &mut l.element_mut(1).unwrap().kind {
+        *center = Coord::new(0.0, 89.9);
+    }
+    let at = anchored_at(&l, &[eckert], marker(&l));
+    assert!(matches!(at, Some(Anchored::At(..))), "{at:?}");
+}

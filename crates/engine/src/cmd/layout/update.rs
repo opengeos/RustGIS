@@ -241,7 +241,10 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let profiles_before: Vec<_> = frame_profiles(s, li, id).into_iter().map(|pid| (pid, off_page(s, li, pid))).collect();
     // The elements anchored to this frame are drawn where it shows their place, so a frame that
     // moves or changes its view moves them (#3925).
-    let anchored_before: Vec<_> = frame_anchored(s, li, id).into_iter().map(|eid| (eid, off_page(s, li, eid))).collect();
+    let frame_keys = ["x", "y", "w", "h", "center", "scale", "bearing", "pitch", "map"];
+    let anchored_ids =
+        if frame_keys.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) { frame_anchored(s, li, id) } else { Vec::new() };
+    let anchored_before = anchored_off_pages(s, li, &anchored_ids);
     // What a publication's scale bar box was measured from, before this change.
     let basis = scale_box_basis(s, li);
     // Locked, it takes no change but being unlocked, which may come with other changes.
@@ -1223,11 +1226,14 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         let before = profiles_before.iter().find(|(p, _)| *p == pid).and_then(|(_, o)| o.as_ref());
         say_off_page_changed(s, li, pid, before);
     }
-    if given(&["x", "y", "w", "h", "center", "scale", "bearing", "pitch", "map"]) {
-        for (eid, before) in &anchored_before {
-            say_off_page_changed(s, li, *eid, before.as_ref());
-            say_text_fit(s, li, *eid, false);
+    for ((eid, before), (_, now)) in anchored_before.iter().zip(anchored_off_pages(s, li, &anchored_ids)) {
+        let same = |o: &rustgis_render::layout::OffPage, b: &rustgis_render::layout::OffPage| {
+            (o.past, o.whole, o.frame) == (b.past, b.whole, b.frame)
+        };
+        if let Some(off) = now.filter(|o| !before.as_ref().is_some_and(|b| same(o, b))) {
+            s.warn(rustgis_render::layout::element_off_page_notice(&off));
         }
+        say_text_fit(s, li, *eid, false);
     }
     say_held(s, "Element Properties", held);
     if let Some(w) = font_told {
@@ -1351,6 +1357,14 @@ pub(in crate::cmd::layout) fn checked_update(
             _ => None,
         }
     })
+}
+
+/// How each of the elements `ids` of the layout `li` runs off the page where it is drawn, from one
+/// placement of the layout for all of them (#3925).
+fn anchored_off_pages(s: &Session, li: usize, ids: &[u32]) -> Vec<(u32, Option<rustgis_render::layout::OffPage>)> {
+    let Some(l) = s.project.layouts.get(li).filter(|_| !ids.is_empty()) else { return Vec::new() };
+    let off = rustgis_render::layout::elements_off_page_placed(l, &s.project.maps);
+    ids.iter().map(|id| (*id, off.iter().find(|o| o.id == *id).cloned())).collect()
 }
 
 /// The elements anchored to the frame `id` of the layout `li` (#3925): none when it isn't a frame.
