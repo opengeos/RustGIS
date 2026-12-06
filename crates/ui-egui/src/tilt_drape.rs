@@ -736,8 +736,8 @@ mod tests {
                 (nothing(key, camera), map)
             }));
         });
-        let (_, work) = d.job.take().unwrap();
-        let _done = work.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        let (_, job) = d.job.take().unwrap();
+        let _done = job.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         template::set_sharp(true);
         assert_eq!(rx.recv().unwrap(), 2.0, "the worker must retain its captured source detail");
     }
