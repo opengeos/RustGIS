@@ -959,6 +959,10 @@ fn v2_name(d: DType) -> String {
 /// A finite stored value that decodes past `out`'s range, or a nonzero one that becomes 0 in it,
 /// is an error, not an infinity or a 0 made up.
 fn unscale(d: &[u8], max: usize, scale: f64, offset: f64, astype: DType, out: DType) -> Result<Vec<u8>> {
+    // A stage holds whole values; a part of one left over is a corrupt chunk, not values to drop.
+    if !d.len().is_multiple_of(astype.size) {
+        return Err(bad("a chunk's decoded stage ends inside a value"));
+    }
     let values = d.chunks_exact(astype.size);
     if values.len().checked_mul(out.size).is_none_or(|n| n > max) {
         return Err(bad("a chunk's decoded stage is too large"));
@@ -987,7 +991,10 @@ fn unscale(d: &[u8], max: usize, scale: f64, offset: f64, astype: DType, out: DT
         let (w, le): (f64, [u8; 8]) = match out.size {
             8 => (v, v.to_le_bytes()),
             4 => (f64::from(v as f32), u64::from((v as f32).to_bits()).to_le_bytes()),
-            _ => (f16(to_half(v)), u64::from(to_half(v)).to_le_bytes()),
+            _ => {
+                let h = to_half(v);
+                (f16(h), u64::from(h).to_le_bytes())
+            }
         };
         // Past the type's range: a finite value made infinite, a nonzero one made 0 by the type,
         // or a nonzero quotient made 0 with no offset to add (a 0 the sum cancels to is a value).
@@ -3541,6 +3548,11 @@ mod tests {
         let (store, chunks) = filtered_store("<f4", filters, 4, &f32s(&[1.0, 2.0, 0.0, 1.0]));
         let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
         assert_eq!(a.decode(&chunks["v/0.0"]).unwrap()[0], 0.0);
+        // A stage that ends inside a value is a corrupt chunk, not values to drop.
+        let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 10, "offset": 0, "dtype": "<f4", "astype": "<f4"}]);
+        let (store, chunks) = filtered_store("<f4", filters, 4, &[0; 15]);
+        let e = store.arrays.iter().find(|a| a.path == "v").unwrap().decode(&chunks["v/0.0"]).unwrap_err().to_string();
+        assert!(e.contains("v: a chunk's decoded stage ends inside a value"), "{e}");
         // A float32 quotient that underflows with no offset is refused.
         let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 1e30, "offset": 0, "dtype": "<f4", "astype": "<f4"}]);
         let (store, chunks) = filtered_store("<f4", filters, 4, &f32s(&[1e-20, 0.0, 0.0, 0.0]));
