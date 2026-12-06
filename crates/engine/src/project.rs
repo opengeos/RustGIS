@@ -200,6 +200,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-adapt",
     HEAT_MAP,
     "raster-relief-preset",
+    "raster-scaled",
     POINT_CLUSTERS,
     "layout-element-anchor",
 ];

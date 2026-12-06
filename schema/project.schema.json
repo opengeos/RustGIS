@@ -1372,6 +1372,7 @@
           "shaded-relief-adapt",
           "heat-map",
           "raster-relief-preset",
+          "raster-scaled",
           "point-clusters",
           "layout-element-anchor"
         ],
@@ -1557,6 +1558,7 @@
     "shaded-relief-adapt",
     "heat-map",
     "raster-relief-preset",
+    "raster-scaled",
     "point-clusters",
     "layout-element-anchor"
   ],
