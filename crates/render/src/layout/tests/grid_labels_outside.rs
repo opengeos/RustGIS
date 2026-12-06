@@ -142,3 +142,15 @@ fn labels_reaching_onto_the_page_from_a_frame_off_it_are_in_the_svg() {
     };
     assert_ne!(svg(outside()), svg(Grid { labels: false, ..outside() }));
 }
+
+/// A frame on the page keeps its outside labels in the SVG, past its own box.
+#[test]
+fn a_frame_on_the_page_keeps_its_outside_labels_in_the_svg() {
+    let svg = |g: Grid| {
+        let (l, mut maps) = page(g, FrameShape::Rectangle);
+        crate::svg::layout_svg(&l, &mut maps, 96.0, &PageInfo::default()).unwrap().0
+    };
+    // Inside the frame the two draw alike, so what differs is outside it.
+    let (labelled, bare) = (svg(outside()), svg(Grid { labels: false, ..outside() }));
+    assert!(labelled.len() > bare.len() + 1000, "{} {}", labelled.len(), bare.len());
+}
