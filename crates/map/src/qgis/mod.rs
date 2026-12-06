@@ -643,12 +643,12 @@ impl Style {
             Some(src) => Some(src.coord_crs()),
             None => Some(layer.dataset.coord_crs()),
         };
-        // Where its points are, for a radius in Web Mercator metres.
-        let middle = self.heat_in_map_units.then(|| layer.extent());
-        let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut()) else { return };
-        if self.heat_in_map_units {
+        // The system its map units are in: the project's, else the layer's, noted.
+        let units = if !self.heat_in_map_units {
+            None
+        } else {
             use rustgis_data::raster::crs::Crs;
-            let crs = match self.heat_units.as_deref() {
+            match self.heat_units.as_deref() {
                 Some(text) => match Crs::parse(text) {
                     Ok(c) => Some(c),
                     Err(_) => {
@@ -666,8 +666,15 @@ impl Style {
                     );
                     crs
                 }
-            };
-            match crs {
+            }
+        };
+        // Where its points are, for a radius in Web Mercator metres only (a layer held in another
+        // system than lon/lat converts every point for it).
+        let middle = (units == Some(rustgis_data::raster::crs::Crs::WebMercator)).then(|| layer.extent());
+        let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut()) else { return };
+        if self.heat_in_map_units {
+            use rustgis_data::raster::crs::Crs;
+            match units {
                 None => report.approximated(
                     name,
                     "its heat map radius in map units, taken as metres (the layer's source isn't open to say its units)",

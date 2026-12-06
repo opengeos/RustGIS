@@ -4414,6 +4414,7 @@ fn a_heat_map_renderer_is_a_heat_map() {
     let (s, report) = read("renderer-heatmapRenderer.qml");
     let h = s.heat.unwrap();
     assert!((h.radius - 10.0 * 96.0 / 25.4).abs() < 1e-9 && h.max.is_none() && h.weight.is_none(), "{h:?}");
+    assert!(!texts(&report).iter().any(|t| t.contains("weight below 0")), "{:?}", report.notes);
     assert!(!texts(&report).iter().any(|t| t.contains("render quality")), "{:?}", report.notes);
 
     // A unit by name (QGIS reads it as millimetres), too small a radius held, a weight that
@@ -4432,12 +4433,19 @@ fn a_heat_map_renderer_is_a_heat_map() {
     assert_eq!((h.radius, h.weight.as_deref(), h.ramp.clone()), (0.1 * 96.0 / 25.4, Some("$area"), HeatMap::default().ramp));
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("radius in unit `Pixel`, taken as millimetres")), "{t:?}");
+    // A weighted heat map: a weight below 0, which QGIS takes off, may add nothing, said.
+    assert!(
+        t.iter().any(|t| t.contains("its heat map weight, where a weight below 0 adds nothing (QGIS takes it off), if there is one")),
+        "{t:?}"
+    );
     // A radius that doesn't read: QGIS's 50 mm, said.
     let mut report = Report::default();
     let s3 = read_style(&qml(r#"radius="abc""#, ""), "p", &mut report).unwrap();
     assert!((s3.heat.unwrap().radius - 50.0 * 96.0 / 25.4).abs() < 1e-9);
     assert!(
-        texts(&report).iter().any(|t| t.contains("its heat map radius `abc`, which doesn't read: taken as 50 mm")),
+        texts(&report)
+            .iter()
+            .any(|t| t.contains("its heat map radius `abc`, which doesn't read: taken as 50 in its unit (QGIS's default is 50 mm)")),
         "{:?}",
         report.notes
     );

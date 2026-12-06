@@ -372,7 +372,8 @@ Each layer keeps its look:
   colour over the whole view, picks its own render quality (noted where QGIS's isn't its
   default), draws no diagram over a heat map and
   shows the layer's point symbol in the legend, not a colour bar: each noted. A negative weight
-  adds nothing in RustGIS, where QGIS takes it off. A layer that isn't of points, or a raster,
+  adds nothing in RustGIS, where QGIS takes it off (noted for a heat map with a weight). A layer
+  that isn't of points, or a raster,
   takes no heat map, noted, and a style with another renderer takes a heat map's place.
 - **Symbols**: simple fills, lines and markers with their colours, widths in any unit, offsets,
   caps, joins, dashes and the symbol's opacity; a line's simple lines as stacked strokes, its

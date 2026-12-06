@@ -252,7 +252,10 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
         None => 50.0,
         Some(v) => num("radius").unwrap_or_else(|| {
             let shown: String = v.chars().take(40).collect();
-            note(NoteKind::Approximated, format!("its heat map radius `{shown}`, which doesn't read: taken as 50 mm"));
+            note(
+                NoteKind::Approximated,
+                format!("its heat map radius `{shown}`, which doesn't read: taken as 50 in its unit (QGIS's default is 50 mm)"),
+            );
             50.0
         }),
     };
@@ -286,6 +289,13 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     // Kept as written: a field of its name is looked up before it is read as an expression, once
     // the layer's fields are known ([`super::Style::check_heat`]).
     heat.weight = r.attribute("weight_expression").map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
+    // The data isn't read here, so whether a weight goes below 0 isn't known: said as a may.
+    if heat.weight.is_some() {
+        note(
+            NoteKind::Approximated,
+            "its heat map weight, where a weight below 0 adds nothing (QGIS takes it off), if there is one".into(),
+        );
+    }
     // QGIS takes a maximum that doesn't read, or isn't above 0, as none: the densest place.
     heat.max = num("max_value").filter(|m| *m > 0.0);
     match child(r, "colorramp").and_then(|c| heat_ramp(c, &mut note)) {
