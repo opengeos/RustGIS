@@ -2209,9 +2209,10 @@ fn own_command_uses(uses: &impl Fn(&str, &Value) -> bool, id: &str, params: &Val
         || (id == "model.new" && inline_steps_uses(params, uses))
 }
 
-/// Whether a saved task's step is read for what it requires. A task refuses every task command, but
-/// only `task.new` and `task.addStep` are left out: the steps they would create never exist. The
-/// others, `task.import` among them, are read as before, what their file requires (#3476).
+/// Whether a saved task's step is read for what it requires. A task refuses every `task.` step when
+/// it runs, so the steps that `task.new` and `task.addStep` would create never exist, and those two
+/// are left out. The others, `task.import` among them, are read as their file requires, as before
+/// (#3476).
 fn read_as_task_step(command: &str) -> bool {
     !matches!(command, "task.new" | "task.addStep")
 }
