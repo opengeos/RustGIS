@@ -30,8 +30,10 @@ pub fn anchored_at(layout: &Layout, maps: &[Map], e: &Element) -> Option<Anchore
     let view = View { width: fw, height: fh, pixels_per_point: 1.0, camera, sky: false };
     let ring = frame_outline_lonlat(m, &camera, fw, fh);
     // On a flat map the place is the copy of the world nearest the frame's centre: a frame centred
-    // at 179 shows -179, which a Mercator projection puts 358 degrees to its west.
-    let lon = if m.projection.is_globe() { anchor.lon } else { anchor.lon + 360.0 * ((center.x - anchor.lon) / 360.0).round() };
+    // at 179 shows -179, which a Mercator projection puts 358 degrees to its west. The centre is the
+    // camera's, which folds a longitude past 270 into the view (`frame_camera`).
+    let mid = m.to_lonlat(camera.center).map_or(center.x, |c| c.x);
+    let lon = if m.projection.is_globe() { anchor.lon } else { anchor.lon + 360.0 * ((mid - anchor.lon) / 360.0).round() };
     let shown = place_lonlat(m, &view, Coord::new(lon, anchor.lat), &ring, m.projection.is_globe())
         .filter(|&(px, py)| (0.0..=fw).contains(&f64::from(px)) && (0.0..=fh).contains(&f64::from(py)));
     Some(match shown {

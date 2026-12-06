@@ -242,3 +242,14 @@ fn what_reads_a_picture_or_a_table_judges_an_anchored_one_where_it_is_drawn() {
     l.element_mut(2).unwrap().kind = serde_json::from_value(json!({"Picture": {"image": "not an image", "source": null}})).unwrap();
     assert!(pictures_not_drawn(&l, &maps()).is_empty(), "left out, not drawn grey");
 }
+
+#[test]
+fn a_frame_centred_past_the_views_reach_picks_the_copy_its_camera_shows() {
+    // A centre of 300 is the meridian -60 a turn nearer (`frame_camera` folds it past 270).
+    let mut l = page(Some((-60.0, 0.0)));
+    if let ElementKind::MapFrame { center, .. } = &mut l.element_mut(1).unwrap().kind {
+        *center = Coord::new(300.0, 0.0);
+    }
+    let Some(Anchored::At(x, y)) = anchored_at(&l, &maps(), marker(&l)) else { panic!("hidden") };
+    assert!((x - 65.0).abs() < 0.01 && (y - 45.0).abs() < 0.01, "{x}, {y}");
+}

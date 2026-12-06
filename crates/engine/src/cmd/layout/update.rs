@@ -254,7 +254,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if matches!(current, Some(ElementKind::Legend { .. } | ElementKind::Colorbar { .. })) {
         given_name(p, "title", "text")?;
     }
-    let null_changes = |k: &str| matches!(k, "dash" | "background" | "border") || current.is_some_and(|kind| kind.null_resets(k));
+    let null_changes =
+        |k: &str| matches!(k, "dash" | "background" | "border" | "anchor") || current.is_some_and(|kind| kind.null_resets(k));
     let changes = p.as_object().is_some_and(|o| {
         o.iter().any(|(k, v)| (!v.is_null() || null_changes(k.as_str())) && !matches!(k.as_str(), "layout" | "element" | "locked"))
     });
@@ -1169,9 +1170,10 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         || (is_legend && ["titleBold", "titleColor", "titleSizeFactor"].iter().any(|k| p.get(*k).is_some()))
     {
         say_text_fit(s, li, id, true);
-    } else if given(&["x", "y", "rotation", "valign"]) {
+    } else if given(&["x", "y", "rotation", "valign"]) || p.get("anchor").is_some() {
         // A move, a turn or a block alignment changes no line a text breaks into, but can take its
-        // ink past the page's edge (#2703); a scale bar's labels move with it (#2581).
+        // ink past the page's edge (#2703); a scale bar's labels move with it (#2581). An anchor,
+        // given or taken away with `null`, moves where the page draws it (#3925).
         say_text_fit(s, li, id, false);
     }
     say_fit_unread(s, li, id, p);

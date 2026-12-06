@@ -313,10 +313,10 @@ fn a_notice_at_edit_time_measures_the_element_where_the_page_draws_it() {
     let mark = s.notice_mark();
     update(&mut s, id, json!({"w": 800, "x": 1})).unwrap();
     assert!(said(&s, mark), "{:?}", s.notices);
-    // And a layout resized under it says the same.
+    // And a layout resized under it says the same, and the notice is the page's own.
     update(&mut s, id, json!({"w": 10})).unwrap();
-    let mark = s.notice_mark();
     update(&mut s, id, json!({"w": 800})).unwrap();
+    let mark = s.notice_mark();
     s.run("layout.page", &json!({"width": 200, "height": 100})).unwrap();
     assert!(said(&s, mark), "{:?}", s.notices);
 }
@@ -371,4 +371,40 @@ fn a_report_says_the_anchored_elements_its_layouts_leave_out_and_draw_past_the_e
     let off = coded(rustgis_data::loss::LossCode::DroppedOffPage);
     assert!(off.len() == 1 && off[0].contains(&format!("\"Wide\" ({wide}) on layout \"Sheet\"")), "{off:?}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_locked_element_keeps_its_anchor_until_unlocked() {
+    let (mut s, frame, id) = with_rectangle();
+    update(&mut s, id, json!({"anchor": {"frame": frame, "lon": 1, "lat": 2}})).unwrap();
+    update(&mut s, id, json!({"locked": true})).unwrap();
+    let before = s.project.layouts[0].clone();
+    assert!(update(&mut s, id, json!({"anchor": null})).is_err());
+    assert!(update(&mut s, id, json!({"anchor": {"lon": 5}})).is_err());
+    assert_eq!(s.project.layouts[0], before, "refused, nothing changed");
+    // Unlocked in the same call, it goes.
+    update(&mut s, id, json!({"anchor": null, "locked": false})).unwrap();
+    assert_eq!(element(&s, id).anchor, None);
+}
+
+#[test]
+fn an_anchor_alone_that_moves_a_text_past_the_edge_is_told_and_one_on_the_page_is_not() {
+    let (mut s, frame, _) = with_rectangle();
+    s.run("layout.update", &json!({"element": frame, "center": [0, 0], "scale": 1_000_000})).unwrap();
+    let add = |s: &mut Session, w: u32| {
+        s.run("layout.addElement", &json!({"kind": "text", "text": "A label", "x": 10, "y": 10, "w": w, "h": 10})).unwrap()["element"]
+            .as_u64()
+            .unwrap()
+    };
+    let (small, wide) = (add(&mut s, 40), add(&mut s, 700));
+    let told = |s: &Session, mark: u64, id: u64| s.notices_since(mark).iter().any(|n| n.text.contains(&format!("({id})")));
+    // Centred on the frame's middle, a text 40 wide is on the page, and its ink with it.
+    let mark = s.notice_mark();
+    update(&mut s, small, json!({"anchor": {"frame": frame, "lon": 0, "lat": 0}})).unwrap();
+    assert!(!told(&s, mark, small), "{:?}", s.notices);
+    // One 700 wide, stored with its ink on the page, starts 200 mm past the left edge there: said,
+    // though only the anchor changed.
+    let mark = s.notice_mark();
+    update(&mut s, wide, json!({"anchor": {"frame": frame, "lon": 0, "lat": 0}})).unwrap();
+    assert!(told(&s, mark, wide), "{:?}", s.notices);
 }
