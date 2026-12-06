@@ -70539,7 +70539,7 @@ fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
     // A raster takes none, said, without the notes on how a heat map is drawn.
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
     let r = s.run("style.importQgis", &json!({"layer": "dem", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")})).unwrap();
-    assert!(r["notes"].to_string().contains("which a raster hasn't"), "{r}");
+    assert!(r["notes"].to_string().contains("its heat map renderer, which draws only points"), "{r}");
     assert!(!r["notes"].to_string().contains("colour bar"), "{r}");
 }
 

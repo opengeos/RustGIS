@@ -1804,7 +1804,6 @@ fn qgis_weight(w: &str, ds: &rustgis_data::Dataset) -> String {
     }
 }
 
-/// `v` to two decimals, without trailing zeros: `12.5`, `70`.
 /// What a Mercator system is called (Web Mercator, by its code, or another Mercator: by a code
 /// or by its PROJ definition, a project's CRS without a code), whose map units stretch the ground
 /// by about 1 / cos(latitude). `None` for any other system.
@@ -1818,20 +1817,23 @@ fn mercator(crs: rustgis_data::raster::crs::Crs) -> Option<&'static str> {
 }
 
 /// Ground metres per unit of the Mercator `crs` along the parallel at `lat` (near `lon`): a
-/// thousandth of a degree east on WGS 84's sphere (as Web Mercator's ground is reckoned) over
+/// thousandth of a degree east-west on WGS 84's sphere (as Web Mercator's ground is reckoned) over
 /// the units it spans there. `None` outside its latitudes or where it doesn't convert.
 fn mercator_ground(crs: rustgis_data::raster::crs::Crs, lon: f64, lat: f64) -> Option<f64> {
     if !(lat.is_finite() && lon.is_finite() && lat.abs() < 85.06) {
         return None;
     }
     let t = crs.transformer().ok()?;
-    let a = t.from_lonlat(rustgis_geom::Coord::new(lon, lat))?;
-    let b = t.from_lonlat(rustgis_geom::Coord::new(lon + 0.001, lat))?;
+    // Kept off the antimeridian, so the step doesn't wrap round.
+    let lon = lon.clamp(-179.99, 179.99);
+    let a = t.from_lonlat(rustgis_geom::Coord::new(lon - 0.0005, lat))?;
+    let b = t.from_lonlat(rustgis_geom::Coord::new(lon + 0.0005, lat))?;
     let units = (b.x - a.x).hypot(b.y - a.y);
     let ground = 6_378_137.0 * 0.001_f64.to_radians() * lat.to_radians().cos();
     Some(ground / units).filter(|f| f.is_finite() && *f > 0.0)
 }
 
+/// `v` to two decimals, without trailing zeros: `12.5`, `70`.
 pub(super) fn two_places(v: f64) -> String {
     let r = (v * 100.0).round() / 100.0;
     if r.fract() == 0.0 { format!("{r:.0}") } else { format!("{r}") }

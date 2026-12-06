@@ -4392,6 +4392,15 @@ fn a_heat_map_renderer_is_a_heat_map() {
             report.notes
         );
     }
+    // At the antimeridian too.
+    let mut by_proj = in_project.clone();
+    by_proj.heat_units = Some("+proj=webmerc +datum=WGS84 +units=m +no_defs".into());
+    let mut l = points_in(Crs::LonLat);
+    l.dataset.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(180.0, 60.0))), vec![rustgis_data::Value::Null; 2]);
+    by_proj.apply(&mut l);
+    let mut report = Report::default();
+    by_proj.check_heat(&mut l, "points", &mut report);
+    assert!((heat(&l).radius - 100.0).abs() < 1e-6, "{} {:?}", heat(&l).radius, report.notes);
     // A radius too large to hold once converted (here 1e308 degrees) is held to the most, said.
     let mut huge = in_project.clone();
     huge.heat_units = Some("EPSG:4326".into());

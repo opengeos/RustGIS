@@ -3373,7 +3373,9 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
                     "its raster colouring, applied before the raster's bands could be checked (a band the file hasn't is drawn from its last)",
                 );
             }
-            if style.raster.is_none() && (style.renderer.is_some() || style.heat.is_some()) {
+            if style.heat.is_some() {
+                report.skipped(name, "its heat map renderer, which draws only points");
+            } else if style.raster.is_none() && style.renderer.is_some() {
                 report.skipped(
                     name,
                     "a feature layer's symbols and labels, which a raster hasn't (only its opacity and scale range are taken)",
