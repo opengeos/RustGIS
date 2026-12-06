@@ -204,7 +204,8 @@ impl Preparing {
         if self.sizing || self.input.as_ref().is_none_or(|input| self.row < input.features.len()) {
             return Err("paste preparation is incomplete".into());
         }
-        if self.pasted.src.features.is_empty() {
+        // One slot per row insertion accepts, including rows without geometry.
+        if self.points.is_empty() {
             return Err(format!("Paste: the copied feature(s) have a place that layer {} ({}) can't hold", self.name, self.own.label()));
         }
         Ok((self.pasted, self.points))
@@ -214,6 +215,21 @@ impl Preparing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aggregate_clipboard_without_admissible_rows_is_refused() {
+        let mut src = Dataset::new("mixed", GeometryType::None, Vec::new());
+        src.push(Some(Geometry::Point(Coord::new(1., 2.))), Vec::new());
+        let seed = Seed { input: Input::Copied(src), own: Crs::LonLat, want: GeometryType::Polyline, name: "lines".into() };
+        assert!(seed.read().is_err(), "an aggregate type must not hide that every row has the wrong shape");
+
+        let mut src = Dataset::new("attributes", GeometryType::None, Vec::new());
+        src.push(None, Vec::new());
+        let seed = Seed { input: Input::Copied(src), own: Crs::LonLat, want: GeometryType::Polyline, name: "lines".into() };
+        let (pasted, points) = seed.read().unwrap();
+        assert_eq!(pasted.src.features.len(), 1);
+        assert_eq!(points, vec![None], "geometry-less rows remain admissible, as in insertion");
+    }
+
     #[test]
     fn sparse_paste_is_refused_before_dense_materialization() {
         let features: Vec<_> =
