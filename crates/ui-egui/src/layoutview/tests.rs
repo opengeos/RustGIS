@@ -5192,6 +5192,73 @@ fn a_legends_area_patch_shape_is_picked_in_the_format_pane() {
     assert_eq!(set(&h), LegendPatchShape::Invalid);
 }
 
+/// A legend's wrap is switched on in the Format pane at the room a class label has, the width typed
+/// within and past its limits, and switched off again, each change one undo step; the pane follows
+/// an undo and a legend that already has a width (#3854).
+#[test]
+fn a_legends_wrap_is_set_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, LEGEND_WRAP_RANGE};
+    use rustgis_engine::render::layout::legend_wrap_room_mm;
+    let (mut h, li, legend) = legend_format(vec2(1200.0, 900.0));
+    let wrap = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
+        ElementKind::Legend { wrap_width, .. } => *wrap_width,
+        other => panic!("{other:?}"),
+    };
+    // What ticking offers: the room a label has in the legend's own box, columns, text and patch.
+    let room = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+        let e = h.state().session.project.layouts[li].element(legend).unwrap();
+        match &e.kind {
+            ElementKind::Legend { columns, text_size, patch_width, .. } => legend_wrap_room_mm(e.w, *columns, *text_size, *patch_width),
+            other => panic!("{other:?}"),
+        }
+    };
+    let type_in = |h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str, text: &str| {
+        h.get_by_role_and_label(Role::SpinButton, label).focus();
+        h.run();
+        h.event(egui::Event::Text(text.into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+    };
+    let tick = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+        h.get_by_role_and_label(Role::CheckBox, "Wrap names").click();
+        h.run_steps(3);
+    };
+    let row_shown = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_by_role_and_label(Role::SpinButton, "Wrap width").is_some();
+    let depth = h.state().session.undo_depth();
+    assert_eq!((wrap(&h), row_shown(&h)), (None, false), "off: no width row");
+    tick(&mut h);
+    let start = room(&h).clamp(*LEGEND_WRAP_RANGE.start(), *LEGEND_WRAP_RANGE.end());
+    assert_eq!(wrap(&h), Some(start), "the room a label has");
+    assert!(
+        start < h.state().session.project.layouts[li].element(legend).unwrap().w,
+        "less than the box: the patch and the indent are in it"
+    );
+    assert!(row_shown(&h));
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "one step");
+    type_in(&mut h, "Wrap width", "40");
+    assert_eq!(wrap(&h), Some(40.0), "within the limits, as typed");
+    assert_eq!(h.state().session.undo_depth(), depth + 2, "one step");
+    type_in(&mut h, "Wrap width", "1");
+    assert_eq!(wrap(&h), Some(*LEGEND_WRAP_RANGE.start()), "the lower limit");
+    type_in(&mut h, "Wrap width", "99999");
+    assert_eq!(wrap(&h), Some(*LEGEND_WRAP_RANGE.end()), "the upper limit");
+    assert_eq!(h.state().session.undo_depth(), depth + 4, "one step each");
+    tick(&mut h);
+    assert_eq!((wrap(&h), row_shown(&h)), (None, false), "off again");
+    assert_eq!(h.state().session.undo_depth(), depth + 5, "one step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!((wrap(&h), row_shown(&h)), (Some(*LEGEND_WRAP_RANGE.end()), true), "an undo brings the width back into the pane");
+    // A legend that already has a width, as a file or a script gives it, shows it ticked.
+    h.state_mut().run("layout.update", json!({"element": legend, "wrapWidth": 22.5})).unwrap();
+    h.run_steps(3);
+    assert!(row_shown(&h));
+    assert_eq!(h.get_by_role_and_label(Role::SpinButton, "Wrap width").value().as_deref(), Some("22.5 mm"));
+}
+
 /// The three levels of a legend's texts, as its element holds them.
 fn legend_levels(h: &egui_kittest::Harness<'_, RustGisApp>, li: usize, legend: u32) -> rustgis_engine::map::layout::LegendStyles {
     match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
