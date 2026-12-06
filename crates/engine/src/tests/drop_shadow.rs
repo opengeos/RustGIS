@@ -132,3 +132,62 @@ fn an_offline_snapshots_shadow_out_of_range_is_said_on_open() {
     let said: Vec<String> = maps.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
     assert!(!said.iter().any(|t| t.contains("shadow")), "{said:?}");
 }
+
+/// What a session said of drop shadows since `mark`: each notice's loss code and text.
+fn shadows_said(s: &Session, mark: u64) -> Vec<(Option<LossCode>, String)> {
+    s.notices_since(mark).iter().filter(|n| n.text.contains("drop shadow")).map(|n| (n.loss, n.text.clone())).collect()
+}
+
+/// Every route that reads layers says a shadow out of range, with its loss code, and says nothing
+/// of one in range: a layer file, a layer file holding a group, a map file, a project's maps
+/// imported, and an offline map opened.
+#[test]
+fn each_route_that_reads_layers_says_a_shadow_out_of_range() {
+    let held = |name: &str| {
+        format!(
+            "1 layer(s) ('{name}'): the drop shadow's offset, blur or opacity is out of range, so it is drawn held to its range (the next change to the shadow keeps that)"
+        )
+    };
+    let mut layer = super::world().map().layer_by_name("Countries").unwrap().clone();
+    for out_of_range in [false, true] {
+        layer.shadow = Some(DropShadow { blur: if out_of_range { 80.0 } else { 4.0 }, ..DropShadow::default() });
+        let want: Vec<_> = if out_of_range { vec![(Some(LossCode::ChangedRepaired), held("Countries"))] } else { Vec::new() };
+        let mut map = super::world().map().clone();
+        map.layers = vec![layer.clone()];
+        map.groups.clear();
+        let mut project = Project::default();
+        project.maps = vec![map.clone()];
+        let group = json!({"format": 2, "requires": ["layer-group", "layer-shadow"],
+            "groups": [{"id": 1, "name": "G", "children": [layer.id]}], "layers": [layer]});
+        for (route, command, text) in [
+            ("layer file", "layer.addLayerFile", String::from_utf8(crate::project::layer_file_bytes(&layer).unwrap()).unwrap()),
+            ("group file", "layer.addLayerFile", group.to_string()),
+            ("map file", "map.import", String::from_utf8(crate::project::map_file_bytes(&map).unwrap()).unwrap()),
+            ("project's maps", "map.import", project.saved_text(None).unwrap().0),
+        ] {
+            let mut s = Session::new(Project::default());
+            let mark = s.notices_given();
+            s.run(command, &json!({"text": text})).unwrap();
+            assert_eq!(shadows_said(&s, mark), want, "{route}");
+        }
+        // An offline map opened.
+        let mut s = super::world();
+        s.run("offline.download", &json!({"name": "Paris", "extent": [1.0, 48.0, 4.0, 50.0]})).unwrap();
+        let snapshot = s.project.offline_areas[0].data.layers.iter_mut().find(|l| l.name == "Countries").unwrap();
+        snapshot.shadow = layer.shadow;
+        let mark = s.notices_given();
+        s.run("offline.open", &json!({"name": "Paris"})).unwrap();
+        assert_eq!(shadows_said(&s, mark), want, "offline map");
+    }
+}
+
+/// A shadow edited by hand with keys left out opens with the defaults for them, as the other
+/// effects do, rather than failing the read.
+#[test]
+fn a_saved_shadow_with_keys_left_out_takes_the_defaults() {
+    let text = include_str!("../../../../schema/fixtures/layer_shadow.rgis");
+    let mut text: serde_json::Value = serde_json::from_str(text).unwrap();
+    text["maps"][0]["layers"][0]["shadow"] = json!({"dx": 2.0});
+    let p = Project::from_json(&text.to_string()).unwrap();
+    assert_eq!(p.maps[0].layers[0].shadow, Some(DropShadow { dx: 2.0, ..DropShadow::default() }));
+}

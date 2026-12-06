@@ -206,7 +206,7 @@ mod tests {
         let soft = DropShadow { dx: 4.0, dy: 0.0, blur: 6.0, opacity: 1.0, ..DropShadow::default() };
         let pm = cast(c.pixels(), &soft, 1.0);
         let Cast::Shadow { pixmap, x, y } = pm else { panic!("a shadow spread back onto the canvas") };
-        assert!((x, y) > (40, 0) && x + pixmap.width() as i32 == 60, "cut to the canvas: {x}, {y}");
+        assert!(x > 40 && y >= 0 && x + pixmap.width() as i32 == 60, "cut to the canvas: {x}, {y}");
         let on_canvas_left_of_the_bar = pixmap.pixel(57 - x as u32, 30 - y as u32).map_or(0, |p| p.alpha());
         assert!(on_canvas_left_of_the_bar > 0, "the blur spreads it back");
         let hard = DropShadow { blur: 0.0, ..soft };

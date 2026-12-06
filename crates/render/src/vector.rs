@@ -593,6 +593,13 @@ pub(crate) fn replay(items: &[Item], pm: &mut Pixmap, base: Transform) -> bool {
                 let pp = PixmapPaint { opacity: image.opacity, quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
                 pm.draw_pixmap(0, 0, pic.as_ref(), &pp, base.pre_concat(image.transform), None);
             }
+            // Unclipped, opaque and of normal blend: drawn straight on, which is what its own
+            // pixels placed over the canvas would give (source-over is associative), without them.
+            Item::Group(g) if g.clip.is_none() && g.opacity >= 1.0 && g.blend == Blend::Normal => {
+                if !replay(&g.items, pm, base.pre_concat(g.transform)) {
+                    return false;
+                }
+            }
             Item::Group(g) => {
                 // Its own pixels over what its clip leaves of the canvas (a polygon's conical
                 // gradient is kept as a picture clipped to it), else over the whole canvas.
@@ -632,6 +639,36 @@ mod tests {
 
     fn square() -> Path {
         PathBuilder::from_rect(tiny_skia::Rect::from_xywh(1.0, 1.0, 4.0, 4.0).unwrap())
+    }
+
+    /// An unclipped group at full opacity and normal blend is drawn straight on, as its items
+    /// would be; a see-through one is placed from its own pixels, at its opacity.
+    #[test]
+    fn a_plain_group_replays_as_its_items() {
+        // A red square and a see-through black outline, in a group at `opacity` or in none.
+        let items = |opacity: Option<f32>| {
+            let mut d = Drawing::new(10.0, 10.0);
+            if let Some(o) = opacity {
+                d.begin_group(o, Blend::Normal, None);
+            }
+            d.fill(square(), Brush::Solid(Color::from_rgba8(200, 40, 40, 255)), FillRule::Winding, Transform::identity());
+            d.stroke(square(), Color::from_rgba8(0, 0, 0, 128), Stroke::default(), Transform::from_translate(2.0, 2.0));
+            if opacity.is_some() {
+                d.end_group();
+            }
+            d.finish().2
+        };
+        let drawn = |items: &[Item]| {
+            let mut pm = Pixmap::new(10, 10).unwrap();
+            assert!(replay(items, &mut pm, Transform::identity()));
+            pm
+        };
+        let group = items(Some(1.0));
+        assert!(matches!(group.as_slice(), [Item::Group(_)]));
+        assert_eq!(drawn(&group).data(), drawn(&items(None)).data());
+        // At half its opacity, from its own pixels: the fill where the outline doesn't reach.
+        let px = drawn(&items(Some(0.5))).pixel(1, 1).unwrap();
+        assert!((99..=101).contains(&px.red()) && (127..=128).contains(&px.alpha()), "{px:?}");
     }
 
     #[test]

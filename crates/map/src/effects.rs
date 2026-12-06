@@ -126,8 +126,10 @@ pub const SHADOW_BLUR_POINTS: f64 = 50.0;
 
 /// A soft shadow under a vector layer's drawing (#3734): the layer's shapes, offset across and
 /// down, blurred and tinted, drawn just beneath it. Sizes are in points, as strokes and markers
-/// are, so the view and a layout at another resolution look alike. Labels cast none.
+/// are, so the view and a layout at another resolution look alike. Labels cast none. A key left
+/// out of a saved one takes its default.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DropShadow {
     /// The offset across (right) and down, in points ([`SHADOW_OFFSET_POINTS`] either way).
     pub dx: f64,
