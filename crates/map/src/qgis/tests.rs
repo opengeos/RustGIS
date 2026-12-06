@@ -4357,7 +4357,7 @@ fn a_heat_map_renderer_is_a_heat_map() {
     let mut report = Report::default();
     in_project.check_heat(&mut l, "points", &mut report);
     assert!((heat(&l).radius - 100.0).abs() < 1e-9, "{}", heat(&l).radius);
-    assert!(texts(&report).iter().any(|t| t.contains("Web Mercator metres, as ground metres at 60° latitude")), "{:?}", report.notes);
+    assert!(texts(&report).iter().any(|t| t.contains("Mercator units, as ground metres at 60° latitude")), "{:?}", report.notes);
     // The same on a layer held in Web Mercator: its latitude is read from its lon/lat extent, not
     // its own y.
     let mut l = points_in(Crs::WebMercator);
@@ -4367,11 +4367,16 @@ fn a_heat_map_renderer_is_a_heat_map() {
     let mut report = Report::default();
     in_project.check_heat(&mut l, "points", &mut report);
     assert!((heat(&l).radius - 100.0).abs() < 1e-6, "{}", heat(&l).radius);
-    assert!(texts(&report).iter().any(|t| t.contains("Web Mercator metres, as ground metres at 60° latitude")), "{:?}", report.notes);
+    assert!(texts(&report).iter().any(|t| t.contains("Mercator units, as ground metres at 60° latitude")), "{:?}", report.notes);
     // Web Mercator given by its PROJ definition (a project CRS without a code) is Web Mercator.
-    for proj in [
-        "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +no_defs",
-        "+proj=webmerc +datum=WGS84 +units=m +no_defs",
+    // So is another Mercator, by its own scale: in feet, at a standard parallel of 60° (its units
+    // ground metres there) or scaled by a half.
+    for (proj, radius) in [
+        ("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +no_defs", 100.0),
+        ("+proj=webmerc +datum=WGS84 +units=m +no_defs", 100.0),
+        ("+proj=merc +datum=WGS84 +units=ft +no_defs", 100.0 * 0.3048),
+        ("+proj=merc +a=6378137 +b=6378137 +lat_ts=60 +units=m +no_defs", 200.0),
+        ("+proj=merc +a=6378137 +b=6378137 +k=0.5 +units=m +no_defs", 200.0),
     ] {
         let mut by_proj = in_project.clone();
         by_proj.heat_units = Some(proj.into());
@@ -4380,9 +4385,9 @@ fn a_heat_map_renderer_is_a_heat_map() {
         by_proj.apply(&mut l);
         let mut report = Report::default();
         by_proj.check_heat(&mut l, "points", &mut report);
-        assert!((heat(&l).radius - 100.0).abs() < 1e-6, "{proj}: {} {:?}", heat(&l).radius, report.notes);
+        assert!((heat(&l).radius - radius).abs() < 1e-6, "{proj}: {} {:?}", heat(&l).radius, report.notes);
         assert!(
-            texts(&report).iter().any(|t| t.contains("Web Mercator metres, as ground metres at 60° latitude")),
+            texts(&report).iter().any(|t| t.contains("Mercator units, as ground metres at 60° latitude")),
             "{proj}: {:?}",
             report.notes
         );

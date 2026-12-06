@@ -668,7 +668,7 @@ impl Style {
                 }
             }
         };
-        // Where its points are, for a radius in Web Mercator metres only (a layer held in another
+        // Where its points are, for a radius in a Mercator's units only (a layer held in another
         // system than lon/lat converts every point for it).
         let mercator = units.and_then(mercator);
         let middle = mercator.map(|_| layer.extent());
@@ -683,21 +683,26 @@ impl Style {
                     h.radius *= 111_320.0;
                     report.approximated(name, "its heat map radius in degrees, taken as 111,320 m a degree (the equator's)");
                 }
-                // Web Mercator stretches the ground by 1 / cos(latitude): ground metres where the
-                // layer's points are.
-                Some(_) if let Some(m) = mercator => {
-                    let lat = middle.map_or(f64::NAN, |m| (m.min_y + m.max_y) / 2.0);
-                    if lat.is_finite() && lat.abs() < 85.06 {
-                        h.radius *= lat.to_radians().cos();
-                        report.approximated(
-                            name,
-                            format!("its heat map radius in {m} metres, as ground metres at {}° latitude", two_places(lat)),
-                        );
-                    } else {
-                        report.approximated(
-                            name,
-                            format!("its heat map radius in {m} metres, taken as ground metres (the layer has no place inside its latitudes to scale it at)"),
-                        );
+                // A Mercator stretches the ground by about 1 / cos(latitude): ground metres where
+                // the layer's points are, measured on the projection there (its unit, scale and
+                // standard parallel all in it).
+                Some(c) if let Some(m) = mercator => {
+                    let at = middle.map(|e| ((e.min_x + e.max_x) / 2.0, (e.min_y + e.max_y) / 2.0));
+                    match at.and_then(|(lon, lat)| mercator_ground(c, lon, lat).map(|f| (lat, f))) {
+                        Some((lat, f)) => {
+                            h.radius *= f;
+                            report.approximated(
+                                name,
+                                format!("its heat map radius in {m} units, as ground metres at {}° latitude", two_places(lat)),
+                            );
+                        }
+                        None => {
+                            h.radius *= c.metres_per_unit();
+                            report.approximated(
+                                name,
+                                format!("its heat map radius in {m} units, taken as ground metres (the layer has no place inside its latitudes to scale it at)"),
+                            );
+                        }
                     }
                 }
                 Some(c) => h.radius *= c.metres_per_unit(),
@@ -1800,18 +1805,31 @@ fn qgis_weight(w: &str, ds: &rustgis_data::Dataset) -> String {
 }
 
 /// `v` to two decimals, without trailing zeros: `12.5`, `70`.
-/// What a Mercator system's metres are called, where its map units stretch the ground by
-/// 1 / cos(latitude): Web Mercator, by its code or by its PROJ definition (a project's CRS
-/// without a code: spherical, or `webmerc` read on WGS 84), or another Mercator (EPSG:3395) on
-/// its equator, with no scale of its own. `None` for any other system.
+/// What a Mercator system is called (Web Mercator, by its code, or another Mercator: by a code
+/// or by its PROJ definition, a project's CRS without a code), whose map units stretch the ground
+/// by about 1 / cos(latitude). `None` for any other system.
 fn mercator(crs: rustgis_data::raster::crs::Crs) -> Option<&'static str> {
     use rustgis_data::raster::crs::Crs;
     if crs == Crs::WebMercator {
         return Some("Web Mercator");
     }
     let t = crs.transformer().ok()?;
-    let p = t.params().filter(|p| p.method == "merc" && p.k_0 == 1.0 && p.lat_0 == 0.0)?;
-    Some(if p.a == 6_378_137.0 && (p.b == p.a || p.b == 6_356_752.314245179) { "Web Mercator" } else { "Mercator" })
+    t.params().is_some_and(|p| p.method == "merc").then_some("Mercator")
+}
+
+/// Ground metres per unit of the Mercator `crs` along the parallel at `lat` (near `lon`): a
+/// thousandth of a degree east on WGS 84's sphere (as Web Mercator's ground is reckoned) over
+/// the units it spans there. `None` outside its latitudes or where it doesn't convert.
+fn mercator_ground(crs: rustgis_data::raster::crs::Crs, lon: f64, lat: f64) -> Option<f64> {
+    if !(lat.is_finite() && lon.is_finite() && lat.abs() < 85.06) {
+        return None;
+    }
+    let t = crs.transformer().ok()?;
+    let a = t.from_lonlat(rustgis_geom::Coord::new(lon, lat))?;
+    let b = t.from_lonlat(rustgis_geom::Coord::new(lon + 0.001, lat))?;
+    let units = (b.x - a.x).hypot(b.y - a.y);
+    let ground = 6_378_137.0 * 0.001_f64.to_radians() * lat.to_radians().cos();
+    Some(ground / units).filter(|f| f.is_finite() && *f > 0.0)
 }
 
 pub(super) fn two_places(v: f64) -> String {
