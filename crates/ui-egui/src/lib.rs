@@ -4315,9 +4315,9 @@ impl RustGisApp {
             Some((task.steps.len(), at.map(|s| (s.title.clone(), s.instructions.clone(), s.command.clone()))))
         };
         let steps_before = (matches!(id, "edit.undo" | "edit.redo") && self.ws.task_edit.is_some()).then(|| task_steps(self)).flatten();
-        // Element ids are per layout: a selection made in one layout must not reach an element
-        // of another, so it ends when the open layout changes (or layouts come and go).
-        let open_layout = |app: &Self| (app.session.active_layout, app.session.project.layouts.len());
+        // Element ids are per layout: keep the selection while the same layout is open.
+        let open_layout =
+            |app: &Self| app.session.active_layout.and_then(|at| app.session.project.layouts.get(at)).map(|layout| layout.instance_id());
         let layout_before = open_layout(self);
         let notice_mark = self.session.notice_mark();
         // A plugin's command that adds data by address doesn't freeze the app: the download is
@@ -11056,13 +11056,15 @@ mod record_tests {
             _ => None,
         };
         assert_eq!(rows, Some(8_000));
-        // From here the server holds every request: the table is added as it was read.
+        // The worker may have reached the server while it was held at startup. Count only
+        // requests held after the decoded table is ready for the frame to add.
+        let held_before_landing = slow.held.load(Ordering::Relaxed);
         slow.open.store(false, Ordering::Relaxed);
         app.poll_data_downloads();
         let table = app.session.project.tables.iter().find(|t| t.name == "ranged").expect("the table");
         let names: Vec<&str> = table.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!((names, table.features.len()), (vec!["a"], 8_000));
-        assert_eq!(slow.held.load(Ordering::Relaxed), 0, "nothing more is asked of the server");
+        assert_eq!(slow.held.load(Ordering::Relaxed), held_before_landing, "nothing more is asked of the server");
         assert!(app.ui.downloads.is_empty() && app.ui.table_reads.is_empty() && app.downloads_under_way().is_empty());
         // Read by range, as asked: no word of downloading it whole.
         assert!(app.session.notices.iter().all(|n| !n.text.contains("downloading the whole file")), "{:?}", app.session.notices);
