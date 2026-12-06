@@ -422,7 +422,8 @@ saved `layout.update` or `layout.publication` with a `"grid"` object, require it
 `halo`, `haloColor` or `haloWidth`.
 
 Projects with a map frame whose grid writes its labels outside the frame (`label_position`,
-written only then) require `layout-grid-labels-outside`, so an older reader refuses them instead
+written only then, and required even with the grid's labels off) require
+`layout-grid-labels-outside`, so an older reader refuses them instead
 of drawing the labels inside and saving the grid again without. A saved `layout.addElement` for a
 grid, and a saved `layout.update` with a `"grid"` object, require it when they give
 `"labelPosition": "outside"`.

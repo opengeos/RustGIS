@@ -178,6 +178,11 @@ pub fn render_region(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInf
     render_page(&part, maps, dpi, info, true, Some(region)).map(|(pm, _)| pm)
 }
 
+/// Whether element `e` is a map frame whose grid writes its labels outside it (#3847).
+fn has_outside_labels(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, ElementKind::MapFrame { grid: Some(g), .. } if g.labels_outside())
+}
+
 /// How far past a map frame's box, in millimetres, its border and grid labels may reach.
 fn frame_reach(e: &rustgis_map::layout::Element) -> f64 {
     match &e.kind {
@@ -381,7 +386,11 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
 /// what only drawing it tells, so one within its picture's first margin of the page counts.
 pub(crate) fn inks_page(layout: &Layout, e: &rustgis_map::layout::Element) -> bool {
     let (w, h) = (layout.width, layout.height);
-    let reach = if matches!(e.kind, ElementKind::ScaleBar { .. }) { f64::from(picture_margin(e, 1.0)) } else { 0.0 };
+    let reach = match e.kind {
+        ElementKind::ScaleBar { .. } => f64::from(picture_margin(e, 1.0)),
+        _ if has_outside_labels(e) => frame_reach(e),
+        _ => 0.0,
+    };
     meets(e, [0.0, 0.0, w, h], reach) || losses::drawn_box(e).is_some_and(|(x0, y0, x1, y1)| x0 < w && x1 > 0.0 && y0 < h && y1 > 0.0)
 }
 
@@ -667,10 +676,13 @@ fn element_bounds(layout: &Layout, id: u32, dpi: f64) -> Option<Option<(tiny_ski
         let mm = [f64::from(b.x()) / k, f64::from(b.y()) / k, f64::from(b.width()) / k, f64::from(b.height()) / k];
         return Some(Some((b, k, mm)));
     }
-    let x0 = (e.x * k).floor().clamp(0.0, f64::from(w));
-    let y0 = (e.y * k).floor().clamp(0.0, f64::from(h));
-    let x1 = ((e.x + e.w) * k).ceil().clamp(0.0, f64::from(w));
-    let y1 = ((e.y + e.h) * k).ceil().clamp(0.0, f64::from(h));
+    // A frame off the page whose outside labels may reach onto it is drawn, as in the page's
+    // picture (#3847).
+    let grow = if has_outside_labels(e) && !meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) { frame_reach(e) } else { 0.0 };
+    let x0 = ((e.x - grow) * k).floor().clamp(0.0, f64::from(w));
+    let y0 = ((e.y - grow) * k).floor().clamp(0.0, f64::from(h));
+    let x1 = ((e.x + e.w + grow) * k).ceil().clamp(0.0, f64::from(w));
+    let y1 = ((e.y + e.h + grow) * k).ceil().clamp(0.0, f64::from(h));
     let bounds = tiny_skia::IntRect::from_xywh(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32);
     Some(bounds.map(|b| (b, k, [x0 / k, y0 / k, (x1 - x0) / k, (y1 - y0) / k])))
 }

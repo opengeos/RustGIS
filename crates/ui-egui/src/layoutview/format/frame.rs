@@ -340,8 +340,8 @@ fn grid_properties(app: &mut RustGisApp, ui: &mut Ui, grid: Option<&Grid>, li: u
             });
             ui.end_row();
         }
-        ui.label(tl!("Labels at"));
-        ui.horizontal(|ui| {
+        let at_label = ui.label(tl!("Labels at"));
+        let choices = ui.horizontal(|ui| {
             let outside = g.label_position == LabelPosition::Outside;
             for (label, v) in [(tl!("Inside"), false), (tl!("Outside"), true)] {
                 if ui.selectable_label(outside == v, label).clicked() && outside != v {
@@ -349,6 +349,7 @@ fn grid_properties(app: &mut RustGisApp, ui: &mut Ui, grid: Option<&Grid>, li: u
                 }
             }
         });
+        choices.response.labelled_by(at_label.id);
         ui.end_row();
         ui.label(tl!("Side labels"));
         ui.horizontal(|ui| {

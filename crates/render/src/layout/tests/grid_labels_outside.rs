@@ -107,3 +107,38 @@ fn mgrs_square_names_stay_inside_with_the_lines_labels_outside() {
     assert!(!ink(&pm, true).is_empty(), "square names");
     assert!(!ink(&pm, false).is_empty(), "line labels");
 }
+
+/// A halo of the grid's own counts in how far its labels reach, for saying the page cuts them.
+#[test]
+fn an_own_halo_widens_what_the_labels_reach() {
+    for label_orientation in [Orientation::Horizontal, Orientation::Vertical] {
+        let reach = |halo| {
+            let g = Grid { label_orientation, halo, ..outside() };
+            let map = Map::new("m");
+            let view = View {
+                width: 200.0,
+                height: 200.0,
+                pixels_per_point: 2.0,
+                camera: frame_camera(&map, Coord::new(0.0, 0.0), 1e8, 0.0, 0.0),
+                sky: false,
+            };
+            plan_grid((400.0, 400.0), &map, &view, &g, false).unwrap().outside_reach((0.0, 0.0), 0.0).unwrap()
+        };
+        let usual = reach(Grid::default().halo);
+        let wide = reach(rustgis_map::layout::TextHalo { on: true, color: None, width: 10.0, damaged: false });
+        let by = text::halo_reach_px(10.0, 2.0);
+        assert!(wide[0] <= usual[0] - by / 2.0 && wide[2] >= usual[2] + by / 2.0, "{label_orientation:?}: {usual:?} {wide:?}");
+        assert!(wide[1] < usual[1] && wide[3] > usual[3], "{label_orientation:?}: {usual:?} {wide:?}");
+    }
+}
+
+/// A frame wholly off the page whose labels reach onto it is in the SVG, as in the picture.
+#[test]
+fn labels_reaching_onto_the_page_from_a_frame_off_it_are_in_the_svg() {
+    let svg = |g: Grid| {
+        let (mut l, mut maps) = page(g, FrameShape::Rectangle);
+        l.elements[0].x = 101.0;
+        crate::svg::layout_svg(&l, &mut maps, 96.0, &PageInfo::default()).unwrap().0
+    };
+    assert_ne!(svg(outside()), svg(Grid { labels: false, ..outside() }));
+}

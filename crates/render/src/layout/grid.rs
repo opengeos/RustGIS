@@ -281,9 +281,19 @@ impl GridPlan {
         }
         let boxes = self.labels.iter().map(|l| {
             let ((cx, cy), (hw, hh)) = (l.placed(origin, push), l.half);
-            [cx - hw, cy - hh, cx + hw, cy + hh]
+            let pad = self.own_halo_pad(l.edge);
+            [cx - hw - pad, cy - hh - pad, cx + hw + pad, cy + hh + pad]
         });
         boxes.reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    }
+
+    /// How far in pixels a halo of the grid's own reaches past the box of a label on `edge`; the
+    /// usual border is already in it.
+    fn own_halo_pad(&self, edge: Edge) -> f32 {
+        let Some((_, width)) = self.own_halo.flatten() else { return 0.0 };
+        let reach = text::halo_reach_px(width as f32, self.ppp);
+        // As [`rotated_text`] pads a side label run along its edge.
+        if matches!(edge, Edge::Left | Edge::Right) && self.vertical { reach.ceil() + 1.0 } else { reach }
     }
 
     /// The usual border is drawn with its letters; a halo of the grid's own goes all round them,
