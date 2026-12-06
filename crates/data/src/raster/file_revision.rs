@@ -82,7 +82,9 @@ impl super::Raster {
     /// Checks fresh metadata at the live path when a read starts or its prepared result lands.
     pub fn check_original_file(&self, path: &Path) -> std::result::Result<(), String> {
         self.original_file_revision()?.check_file(path)?;
-        self.source_pam.as_ref().map_or(Ok(()), |revision| revision.check(path))
+        self.original_pam_revision()
+            .ok_or("The displayed image has no verified .aux.xml snapshot. Use Reload Data, then retry the operation.")?
+            .check(path)
     }
 
     /// Records the adjacent metadata used by the in-place decoder.
@@ -112,10 +114,38 @@ impl super::Raster {
         let metadata = file.metadata().map_err(|e| format!("Could not read the open image file metadata: {e}"))?;
         original.check_metadata(&metadata)
     }
+
+    /// Reads the exact TIFF grid with the metadata that supplied these displayed pixels.
+    /// The caller opens the original file through provenance and runs on the read worker.
+    pub fn read_original_image_grid(&self, file: &std::fs::File, path: &Path) -> std::result::Result<super::ImageGrid, String> {
+        self.check_original_file(path)?;
+        self.check_original_handle(file)?;
+        let pam = super::pam::read(path);
+        let grid = super::geotiff::read_image_grid_with_pam(file, pam.as_ref());
+        if !matches!(grid, Err(crate::DataError::Cancelled)) {
+            self.check_original_handle(file)?;
+            self.check_original_file(path)?;
+        }
+        grid.map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pam_snapshot_is_required_for_a_live_path_check() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("image.tif");
+        let mut raster = super::super::tests::small();
+        let bytes = super::super::geotiff::write(&raster, 0).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        raster.set_source_revision(super::FileRevision::of(&path).unwrap());
+        let error = raster.check_original_file(&path).unwrap_err();
+        assert!(error.contains(".aux.xml") && error.contains("Reload Data"), "{error}");
+        raster.set_pam_revision(super::super::pam::Revision::embedded_only());
+        raster.check_original_file(&path).unwrap();
+    }
+
     #[test]
     fn annotation_grid_revision_detects_replacement_with_the_same_length_and_modification_time() {
         let folder = tempfile::tempdir().unwrap();

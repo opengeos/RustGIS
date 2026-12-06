@@ -1288,9 +1288,13 @@ impl Raster {
             given.sort_by(f64::total_cmp);
             given.dedup();
             if self.nodata.is_none() && !given.is_empty() {
-                let values: Vec<String> = given.iter().take(4).map(|v| v.to_string()).collect();
-                let more = if given.len() > 4 { ", …" } else { "" };
-                let description = if given.len() == 1 { String::new() } else { format!(" ({}{more})", values.join(", ")) };
+                let description = if let [rounded] = given.as_slice() {
+                    format!(" that round to {rounded} as 64-bit floats")
+                } else {
+                    let values: Vec<String> = given.iter().take(4).map(|v| v.to_string()).collect();
+                    let more = if given.len() > 4 { ", …" } else { "" };
+                    format!(" ({}{more})", values.join(", "))
+                };
                 self.lost.push(Note::loss(
                     LossCode::DroppedValue,
                     format!(
@@ -3173,7 +3177,13 @@ pub(crate) mod tests {
         assert_eq!(layout.nodata, held.nodata);
         assert_eq!(held.value(0, 0, 0), None);
         assert_eq!(held.transform, layout.transform);
-        assert_eq!(held.lost, [crate::loss::Note::plain("its .aux.xml sidecar's transform overrides the GeoTIFF's embedded transform")]);
+        assert_eq!(
+            held.lost,
+            [crate::loss::Note::loss(
+                LossCode::DroppedGeoreference,
+                "its .aux.xml sidecar's transform overrides the GeoTIFF's embedded transform"
+            )]
+        );
         let reader = geotiff::reader(std::io::Cursor::new(bytes)).unwrap();
         let overview = geotiff::read_limited_with_pam(reader, "rgb", 16 * 16 * 3, None, Some(&pam), None).unwrap();
         assert_eq!(overview.width, 16);
@@ -3190,7 +3200,8 @@ pub(crate) mod tests {
         let part = Part::pixels((0, 8), (0, 8), (32, 32)).unwrap();
         let verified = read_path(&path).unwrap();
         assert!(read_path_part(&path, part, 1024, Some(&verified)).unwrap().is_some());
-        let unverified = geotiff::read_file(&path, "sample").unwrap();
+        let mut unverified = verified.clone();
+        unverified.source_pam = None;
         std::fs::write(path.with_extension("tif.aux.xml"), "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>")
             .unwrap();
         assert!(read_path_part(&path, part, 1024, Some(&unverified)).unwrap().is_none());

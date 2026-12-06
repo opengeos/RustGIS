@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 
 use rustgis_analysis::{network, rasterops};
+#[cfg(not(target_arch = "wasm32"))]
+use rustgis_data::raster::pam;
 use rustgis_data::raster::{Crs, Raster};
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
 use rustgis_geom::{Coord, Extent};
@@ -472,6 +474,17 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
         Some((file, said)) => {
             let dest = file.destination().to_path_buf();
             let path = dest.display().to_string();
+            // Check again at installation because a companion can appear after staging.
+            #[cfg(not(target_arch = "wasm32"))]
+            if layer.tiled {
+                let revision = pam::Revision::of(&dest)
+                    .map_err(|e| format!("{path}: could not check for an .aux.xml sidecar ({e}). Choose another output name and retry"))?;
+                if revision != pam::Revision::embedded_only() {
+                    return Err(format!(
+                        "{path}: an .aux.xml sidecar appeared during writing. Move it aside or choose another output name and retry"
+                    ));
+                }
+            }
             file.commit()
                 .map_err(|e| if said.is_empty() { format!("{path}: {e}") } else { format!("{path}: {e} ({})", said.join("; ")) })?;
             #[cfg(not(target_arch = "wasm32"))]
@@ -499,8 +512,7 @@ fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rus
     if layer.tiled
         && let (Some(revision), Some(held)) = (rustgis_data::raster::FileRevision::of(dest), layer.data.as_mut())
     {
-        // The writer made the overview from its own pixels and embedded metadata. A sidecar
-        // at the destination, even one predating this output, must not reinterpret its tiles.
+        // The writer made the overview from its own pixels and embedded metadata.
         std::sync::Arc::make_mut(held).set_embedded_source_revision(revision);
     }
     layer

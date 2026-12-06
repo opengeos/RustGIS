@@ -731,8 +731,10 @@ databases](data.md#sql-queries-and-duckdb-databases).
 A local GeoTIFF can take its north-up transform and coordinate system from the adjacent GDAL
 `.aux.xml` sidecar. For each field it supplies, the sidecar takes precedence over the embedded
 georeferencing, matching GDAL's default order.
-A notice names the fields that differ and are replaced. A usable embedded no-data value takes
-precedence over the sidecar's no-data value. [GDAL GeoTIFF georeferencing](https://gdal.org/en/stable/drivers/raster/gtiff.html#georeferencing)
+A [loss notice](loss-codes.md#dropped.georeference) names the fields that differ and are replaced.
+The original image grid used to construct shapes follows the same georeferencing as the loaded
+image. A usable embedded no-data value takes precedence over the sidecar's no-data value.
+[GDAL GeoTIFF georeferencing](https://gdal.org/en/stable/drivers/raster/gtiff.html#georeferencing)
 
 For GDAL subdatasets, the notice counts the other variables, names at most the first 20, and
 counts any names omitted from that list.

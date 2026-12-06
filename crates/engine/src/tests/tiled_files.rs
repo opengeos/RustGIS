@@ -857,6 +857,38 @@ fn chained_band_math_says_cells_past_the_range_once_and_bounds_block_counts() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn pam_companions_reserve_streamed_output_names_until_installation() {
+    use std::io::Write;
+
+    let folder = dir("streamed-pam-reservation");
+    let prior = "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>";
+    let long = folder.join("streamed.tif.aux.xml");
+    let short = folder.join("streamed 2.aux.xml");
+    std::fs::write(&long, prior).unwrap();
+    std::fs::write(&short, prior).unwrap();
+    let bytes = rustgis_data::raster::cog::example(32, 16);
+    let overview = rustgis_data::raster::geotiff::read(std::io::Cursor::new(&bytes), "streamed").unwrap();
+    let (path, file, ()) = crate::cmd::in_blocks::write_new(&folder, "streamed", |output| {
+        output.write_all(&bytes)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(path, folder.join("streamed 3.tif"));
+    let late = path.with_extension("tif.aux.xml");
+    std::fs::write(&late, prior).unwrap();
+    let made = crate::cmd::in_blocks::file_layer("streamed".into(), &path, file, Some(overview), "streamed", Vec::new()).unwrap();
+    let mut session = Session::new(Project::default());
+    let error = crate::cmd::workflows::add_made(&mut session, made).unwrap_err();
+    assert!(error.contains(".aux.xml") && error.contains("retry"), "{error}");
+    assert!(!path.exists());
+    assert!(session.map().layer_by_name("streamed").is_none());
+    for sidecar in [long, short, late] {
+        assert_eq!(std::fs::read_to_string(sidecar).unwrap(), prior);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn streamed_raster_rejects_an_added_pam_sidecar_until_reopened() {
     use crate::render::rustgis_tiles::cog;
     use std::io::Write;

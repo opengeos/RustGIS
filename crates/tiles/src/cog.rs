@@ -346,11 +346,15 @@ pub struct Info {
 impl Info {
     /// Verifies that a displayed native hold belongs to this header's metadata snapshot.
     /// Callers that draw use the already verified header and do no extra filesystem I/O here.
-    pub fn check_displayed(&self, _raster: &rustgis_data::raster::Raster) -> Result<(), String> {
+    pub fn check_displayed(
+        &self,
+        #[cfg(not(target_arch = "wasm32"))] raster: &rustgis_data::raster::Raster,
+        #[cfg(target_arch = "wasm32")] _: &rustgis_data::raster::Raster,
+    ) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(revision) = self.revision.get()
-            && (!_raster.matches_pam_revision(&revision.pam)
-                || !_raster.original_file_revision().is_ok_and(|original| original == &revision.file))
+            && (!raster.matches_pam_revision(&revision.pam)
+                || !raster.original_file_revision().is_ok_and(|original| original == &revision.file))
         {
             return Err(LOCAL_CHANGED.into());
         }

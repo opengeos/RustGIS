@@ -244,7 +244,8 @@ pub struct Layout {
     pub(crate) nodata_exact: Option<super::Exact>,
     sidecar: Option<super::pam::Pam>,
     // A metadata precedence notice, independent of the header losses that can block admission.
-    pam_override: Option<&'static str>,
+    /// Overrides are reported on the resulting raster, including when it can be read in place.
+    pam_override: Option<crate::loss::Note>,
     pub bands: usize,
     pub color: ColorHint,
     pub data_type: &'static str,
@@ -330,7 +331,7 @@ pub fn describe_overview(raster: &mut super::Raster, source: &str, layout: &Layo
         raster.color = ColorHint::Palette(table.clone());
     }
     raster.lost = layout.lost.clone();
-    raster.lost.extend(layout.pam_override);
+    raster.lost.extend(layout.pam_override.clone());
     raster.white_is_zero = layout.white_is_zero;
     raster.sample_bits = layout.sample_bits;
     raster.copyright.clone_from(&layout.copyright);

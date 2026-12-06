@@ -16,6 +16,7 @@ use super::cog::Sparse;
 use super::crs::CustomCrs;
 use super::{ColorHint, Crs, Exact, GeoTransform, ImageGrid, Raster, Uncounted, max_samples};
 use crate::capped::Limit;
+use crate::loss::{LossCode, Note};
 use crate::{DataError, Result};
 
 fn err(e: impl std::fmt::Display) -> DataError {
@@ -43,7 +44,7 @@ struct Geo {
 
 impl Geo {
     /// A supported PAM georeference takes precedence over the file's tags, as in GDAL.
-    fn apply_pam_grid(&mut self, pam: Option<&super::pam::Pam>) -> Option<&'static str> {
+    fn apply_pam_grid(&mut self, pam: Option<&super::pam::Pam>) -> Option<Note> {
         let pam = pam?;
         let mut replaced_grid = false;
         if let Some(grid) = pam.transform {
@@ -59,12 +60,13 @@ impl Geo {
             self.custom_error = None;
             self.unknown_epsg = None;
         }
-        match (replaced_grid, replaced_crs) {
-            (true, true) => Some("its .aux.xml sidecar's transform and coordinate system override the GeoTIFF's embedded georeferencing"),
-            (true, false) => Some("its .aux.xml sidecar's transform overrides the GeoTIFF's embedded transform"),
-            (false, true) => Some("its .aux.xml sidecar's coordinate system overrides the GeoTIFF's embedded coordinate system"),
-            (false, false) => None,
-        }
+        let replaced = match (replaced_grid, replaced_crs) {
+            (true, true) => "its .aux.xml sidecar's transform and coordinate system override the GeoTIFF's embedded georeferencing",
+            (true, false) => "its .aux.xml sidecar's transform overrides the GeoTIFF's embedded transform",
+            (false, true) => "its .aux.xml sidecar's coordinate system overrides the GeoTIFF's embedded coordinate system",
+            (false, false) => return None,
+        };
+        Some(Note::loss(LossCode::DroppedGeoreference, replaced))
     }
 }
 
@@ -73,8 +75,8 @@ impl Geo {
 /// file reader. Unlike [`read`], this requires embedded georeferencing and a recognised CRS;
 /// it never substitutes a scan's stand-in grid or assumes WGS 84 from coordinate ranges.
 ///
-/// PixelIsPoint tie points are normalised to pixel corners, as in [`ImageGrid`]. Sidecars,
-/// subdatasets and externally supplied georeferencing are not applied. This performs synchronous
+/// PixelIsPoint tie points are normalised to pixel corners, as in [`ImageGrid`]. For a displayed
+/// local TIFF paired with its sidecar, use `Raster::read_original_image_grid`. This performs synchronous
 /// header I/O, with individual tag values limited to 1 MiB: desktop callers should use a
 /// background read. Cancel is checked before/after
 /// parsing and between tie points; an individual TIFF decoder/header read cannot be interrupted.
@@ -92,6 +94,10 @@ impl Geo {
 /// # }
 /// ```
 pub fn read_image_grid<R: Read + Seek>(input: R) -> Result<ImageGrid> {
+    read_image_grid_with_pam(input, None)
+}
+
+pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&super::pam::Pam>) -> Result<ImageGrid> {
     crate::progress::check()?;
     let result = (|| {
         let mut limits = Limits::default();
@@ -101,8 +107,19 @@ pub fn read_image_grid<R: Read + Seek>(input: R) -> Result<ImageGrid> {
             return Err(err("image grid requires a full-resolution first image, not an overview or mask"));
         }
         let (width, height) = dec.dimensions().map_err(err)?;
-        let keys = image_grid_tags(&mut dec)?;
-        let geo = geo_tags_with_keys(&mut dec, &keys, false)?;
+        let pam_transform = pam.is_some_and(|pam| pam.transform.is_some());
+        let pam_crs = pam.is_some_and(|pam| pam.crs.is_some());
+        let mut geo = if pam_transform && pam_crs {
+            geo_tags(&mut dec, pam)?
+        } else {
+            let keys = image_grid_keys(&mut dec, !pam_crs)?;
+            if !pam_transform {
+                check_image_grid_transform(&mut dec)?;
+            }
+            geo_tags_with_keys(&mut dec, &keys, pam_transform)?
+        };
+        // The display read already reported any metadata replaced by PAM.
+        let _ = geo.apply_pam_grid(pam);
         let crs = geo.crs.ok_or_else(|| match geo.unknown_epsg {
             Some(code) => err(super::crs::unusable_epsg(code)),
             None => err(geo.custom_error.as_deref().unwrap_or("image grid requires a recognised embedded coordinate system")),
@@ -116,13 +133,11 @@ pub fn read_image_grid<R: Read + Seek>(input: R) -> Result<ImageGrid> {
 
 /// The exact-grid API refuses malformed georeferencing rather than taking a partial matrix,
 /// falling back to another tag, or interpreting inconsistent ground-control points as affine.
-fn image_grid_tags<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Vec<u16>> {
-    let mut keys = dec
-        .find_tag(Tag::GeoKeyDirectoryTag)
-        .map_err(err)?
-        .ok_or_else(|| err("image grid requires embedded GeoTIFF keys"))?
-        .into_u16_vec()
-        .map_err(err)?;
+fn image_grid_keys<R: Read + Seek>(dec: &mut Decoder<R>, required: bool) -> Result<Vec<u16>> {
+    let Some(keys) = dec.find_tag(Tag::GeoKeyDirectoryTag).map_err(err)? else {
+        return if required { Err(err("image grid requires embedded GeoTIFF keys")) } else { Ok(Vec::new()) };
+    };
+    let mut keys = keys.into_u16_vec().map_err(err)?;
     let Some(&[version, revision, minor, count]) = keys.first_chunk::<4>() else {
         return Err(err("image grid has an incomplete GeoKey directory"));
     };
@@ -164,6 +179,14 @@ fn image_grid_tags<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Vec<u16>> {
             return Err(err("image grid requires two-dimensional area or point GeoTIFF georeferencing"));
         }
     }
+    keys.truncate(4 + usize::from(count) * 4);
+    Ok(keys)
+}
+
+fn check_image_grid_transform<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
+    let doubles = |dec: &mut Decoder<R>, tag| -> Result<Option<Vec<f64>>> {
+        dec.find_tag(Tag::Unknown(tag)).map_err(err)?.map(|v| v.into_f64_vec().map_err(err)).transpose()
+    };
     if let Some(m) = doubles(dec, 34264)? {
         if m.len() != 16 || !m.iter().all(|v| v.is_finite()) || m.get(12..) != Some(&[0., 0., 0., 1.]) {
             return Err(err("image grid requires a finite 4 × 4 affine transformation matrix"));
@@ -189,8 +212,7 @@ fn image_grid_tags<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Vec<u16>> {
             }
         }
     }
-    keys.truncate(4 + usize::from(count) * 4);
-    Ok(keys)
+    Ok(())
 }
 
 /// Whether the first sample past the colour ones is declared alpha (extra sample 1, associated, or
@@ -343,7 +365,7 @@ pub(crate) struct CogGeo {
     pub transform: GeoTransform,
     pub nodata: Option<Exact>,
     pub assumed: bool,
-    pub pam_override: Option<&'static str>,
+    pub pam_override: Option<Note>,
 }
 
 /// A cloud-optimised GeoTIFF's coordinate system, georeferencing and no-data value, from its first
@@ -1937,7 +1959,10 @@ fn read_sparse_limited(parts: &Sparse, name: &str, max: usize) -> Result<Partial
 /// [`read`] from a file, decoding its strips or tiles on several threads.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_file(path: &std::path::Path, name: &str) -> Result<Raster> {
-    read_file_with_pam(path, name, None)
+    let mut raster = read_file_with_pam(path, name, None)?;
+    // This entry point explicitly uses only embedded metadata.
+    raster.set_pam_revision(super::pam::Revision::embedded_only());
+    Ok(raster)
 }
 
 /// [`read_file`], with the no-data value a sidecar gives (see [`read_limited_with_pam`]).
@@ -6652,19 +6677,28 @@ mod tests {
             (matching.as_ref(), None, Crs::LonLat, (10., 50.)),
             (
                 different.as_ref(),
-                Some(Note::plain("its .aux.xml sidecar's transform and coordinate system override the GeoTIFF's embedded georeferencing")),
+                Some(Note::loss(
+                    LossCode::DroppedGeoreference,
+                    "its .aux.xml sidecar's transform and coordinate system override the GeoTIFF's embedded georeferencing",
+                )),
                 Crs::WebMercator,
                 (100., 200.),
             ),
             (
                 grid_only.as_ref(),
-                Some(Note::plain("its .aux.xml sidecar's transform overrides the GeoTIFF's embedded transform")),
+                Some(Note::loss(
+                    LossCode::DroppedGeoreference,
+                    "its .aux.xml sidecar's transform overrides the GeoTIFF's embedded transform",
+                )),
                 Crs::LonLat,
                 (11., 51.),
             ),
             (
                 crs_only.as_ref(),
-                Some(Note::plain("its .aux.xml sidecar's coordinate system overrides the GeoTIFF's embedded coordinate system")),
+                Some(Note::loss(
+                    LossCode::DroppedGeoreference,
+                    "its .aux.xml sidecar's coordinate system overrides the GeoTIFF's embedded coordinate system",
+                )),
                 Crs::WebMercator,
                 (10., 50.),
             ),
@@ -6674,7 +6708,7 @@ mod tests {
             assert_eq!(raster.lost.iter().collect::<Vec<_>>(), note.iter().collect::<Vec<_>>());
             let Parse::Done(layout) = layout_with_pam(&header, pam).unwrap() else { panic!("expected the TIFF layout") };
             assert_eq!((layout.crs, layout.transform), (raster.crs, raster.transform));
-            assert!(layout.lost.is_empty(), "an override is informational and does not prevent in-place admission");
+            assert!(layout.lost.is_empty(), "a reported override does not prevent in-place admission");
             describe_overview(&mut raster, "image", &layout, 0, Vec::new());
             assert_eq!(raster.lost.iter().collect::<Vec<_>>(), note.iter().collect::<Vec<_>>());
         }
@@ -6695,6 +6729,8 @@ mod tests {
         let file = file.into_inner();
         let pam = super::super::pam::parse("<PAMDataset><GeoTransform>10,0.5,0,50,0,-0.5</GeoTransform></PAMDataset>");
         let raster = read_with_pam(std::io::Cursor::new(&file), "image", pam.as_ref()).unwrap();
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref()).unwrap();
+        assert_eq!((grid.crs(), grid.affine()), (Crs::LonLat, [10., 0.5, 0., 50., 0., -0.5]));
         let header = Sparse::default().with(0, file);
         let Parse::Done(layout) = layout_with_pam(&header, pam.as_ref()).unwrap() else { panic!("expected the TIFF layout") };
         assert!(raster.georeferenced && raster.lost.is_empty());
