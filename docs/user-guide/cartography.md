@@ -904,6 +904,15 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   pane › Position › **Stack the text on two lines when it doesn't fit** (point and polygon layers),
   or with
   `labels.placement={"layer": "Cities", "stack": true}`.
+- **Smaller labels**: a point's label that fits nowhere at its size, at any place it tries, tries
+  them all again at up to three smaller sizes, spread evenly down to a minimum you give: a 12 pt
+  label with a minimum of 6 tries 10, 8 and 6. At each size it tries one line first, then, where it
+  stacks, two. Only where those fail too does a callout move it, at its own size, and View Unplaced
+  shows it at that size. A label sized by expression shrinks from its own size, and one already at
+  the minimum or under it keeps it. A label moved by hand, of a class showing all labels, or set
+  square to a line or following a guide where it finds one, isn't shrunk. Off by default: a label
+  that now fits can take the place a less important one had. Lock keeps it at the size it took.
+  Turn it on with `labels.placement={"layer": "Cities", "minSize": 7}`, for point layers.
 - **Other places inside polygons**: a polygon's label goes where its shape fits best inside the
   polygon, as seen on the screen (the point with the most room round it for something as wide and
   tall as the text), so a name sits in the body of a lake or bay rather than against a shore. Where
