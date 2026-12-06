@@ -769,6 +769,14 @@ impl Style {
         clustered && self.renderer.is_some() && !(self.heat.is_some() && layer.geometry_type() == rustgis_data::GeometryType::Point)
     }
 
+    /// Whether a style's heat map applied to `layer` takes its point clusters away: a heat map
+    /// takes their place, keeping none of their settings ([`Style::apply`]). Asked before
+    /// applying, so it can be said.
+    pub fn heat_replaces_clusters(&self, layer: &crate::Layer) -> bool {
+        let clustered = layer.aggregation.as_ref().is_some_and(|a| a.cluster.is_some());
+        clustered && self.heat.is_some() && layer.geometry_type() == rustgis_data::GeometryType::Point
+    }
+
     /// Checks an applied 2.5D extrusion against the layer it went on: its height field must be
     /// one of the layer's, and its height, in the layer's units as QGIS reads it, becomes metres
     /// (feet times 0.3048); a layer in degrees, whose height QGIS reads as degrees, or one whose

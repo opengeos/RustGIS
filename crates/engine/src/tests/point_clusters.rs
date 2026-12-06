@@ -136,6 +136,17 @@ fn a_qgis_renderer_replaces_the_clusters_said() {
     let r = s.run("style.importQgis", &json!({"layer": "Cities", "text": qml})).unwrap();
     assert_eq!(s.map().layer_by_name("Cities").unwrap().aggregation, None, "{r}");
     assert!(r["notes"].to_string().contains("the layer's point clusters, which its renderer takes the place of"), "{r}");
+    // A heat map style takes their place too, keeping none of their settings: said.
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "cluster"})).unwrap();
+    let heat = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../map/testdata/qgis/generated/qml/renderer-heatmapRenderer-weight-field-faded.qml"),
+    )
+    .unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "Cities", "text": heat})).unwrap();
+    let a = s.map().layer_by_name("Cities").unwrap().aggregation.clone().unwrap();
+    assert!(a.heat.is_some() && a.cluster.is_none(), "{r}");
+    assert!(r["notes"].to_string().contains("which the style's heat map takes the place of"), "{r}");
 }
 
 /// A click on a cluster's circle selects all its points, a rectangle reaching it too; a click on
