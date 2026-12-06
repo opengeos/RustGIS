@@ -4358,6 +4358,16 @@ fn a_heat_map_renderer_is_a_heat_map() {
     in_project.check_heat(&mut l, "points", &mut report);
     assert!((heat(&l).radius - 100.0).abs() < 1e-9, "{}", heat(&l).radius);
     assert!(texts(&report).iter().any(|t| t.contains("Web Mercator metres, as ground metres at 60° latitude")), "{:?}", report.notes);
+    // The same on a layer held in Web Mercator: its latitude is read from its lon/lat extent, not
+    // its own y.
+    let mut l = points_in(Crs::WebMercator);
+    let y = 6_378_137.0 * (std::f64::consts::FRAC_PI_4 + 60f64.to_radians() / 2.0).tan().ln();
+    l.dataset.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1_113_195.0, y))), vec![rustgis_data::Value::Null; 2]);
+    in_project.apply(&mut l);
+    let mut report = Report::default();
+    in_project.check_heat(&mut l, "points", &mut report);
+    assert!((heat(&l).radius - 100.0).abs() < 1e-6, "{}", heat(&l).radius);
+    assert!(texts(&report).iter().any(|t| t.contains("Web Mercator metres, as ground metres at 60° latitude")), "{:?}", report.notes);
     // With no place to scale at (no points), taken as ground metres, noted.
     let mut l = points_in(Crs::LonLat);
     in_project.apply(&mut l);
@@ -4419,22 +4429,48 @@ fn a_heat_map_renderer_is_a_heat_map() {
     )
     .unwrap();
     let h = s.heat.clone().unwrap();
-    assert_eq!((h.radius, h.weight.as_deref(), h.ramp.clone()), (0.1 * 96.0 / 25.4, None, HeatMap::default().ramp));
+    assert_eq!((h.radius, h.weight.as_deref(), h.ramp.clone()), (0.1 * 96.0 / 25.4, Some("$area"), HeatMap::default().ramp));
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("radius in unit `Pixel`, taken as millimetres")), "{t:?}");
-    assert!(t.iter().any(|t| t.contains("measures geometry")), "{t:?}");
     assert!(t.iter().any(|t| t.contains("cpt-city colour ramp, drawn with Inferno")), "{t:?}");
     let mut l = points_in(Crs::Epsg(2056));
     s.apply(&mut l);
     let mut report = Report::default();
     s.check_heat(&mut l, "p", &mut report);
-    assert_eq!(heat(&l).radius, 1.0);
+    assert_eq!((heat(&l).radius, heat(&l).weight.as_deref()), (1.0, None));
     assert!(texts(&report).iter().any(|t| t.contains("radius of 0.38 points, held to RustGIS's 1 to 200 points")), "{:?}", report.notes);
+    assert!(
+        texts(&report).iter().any(|t| t.contains("its heat map weight `$area`, which measures geometry: each point counts 1")),
+        "{:?}",
+        report.notes
+    );
+    // A field of that name is the field, as QGIS looks a name up first; so is one named
+    // `@map_scale`, not the map's scale.
+    for field in ["$area", "@map_scale"] {
+        let mut s = s.clone();
+        s.heat.as_mut().unwrap().weight = Some(field.into());
+        let mut l = points_in(Crs::Epsg(2056));
+        l.dataset.fields.push(rustgis_data::Field::new(field, rustgis_data::FieldType::Double));
+        s.apply(&mut l);
+        let mut report = Report::default();
+        s.check_heat(&mut l, "p", &mut report);
+        assert_eq!(heat(&l).weight.as_deref(), Some(format!("\"{field}\"").as_str()), "{:?}", report.notes);
+        assert!(!texts(&report).iter().any(|t| t.contains("weight")), "{:?}", report.notes);
+    }
+    // A weight that reads but not once wrapped, 63 brackets deep: left out, said.
+    let mut s2 = s.clone();
+    s2.heat.as_mut().unwrap().weight = Some(format!("{}1{}", "(".repeat(63), ")".repeat(63)));
+    let mut l = points_in(Crs::Epsg(2056));
+    s2.apply(&mut l);
+    let mut report = Report::default();
+    s2.check_heat(&mut l, "p", &mut report);
+    assert_eq!(heat(&l).weight, None);
+    assert!(texts(&report).iter().any(|t| t.contains("which doesn't read once counted as QGIS counts it")), "{:?}", report.notes);
 
     // No radius: QGIS's 50 mm. Percent, stops outside the ramp and preset colours that don't
     // read are noted.
     let mut report = Report::default();
-    let gradient = r#"<colorramp type="gradient" name="[source]"><Option type="Map"><Option name="color1" value="0,0,0,255" type="QString"/><Option name="color2" value="255,255,255,255" type="QString"/><Option name="stops" value="1.5;255,0,0,255:0.5;0,255,0,255" type="QString"/></Option></colorramp>"#;
+    let gradient = r#"<colorramp type="gradient" name="[source]"><Option type="Map"><Option name="color1" value="0,0,0,255" type="QString"/><Option name="color2" value="255,255,255,255" type="QString"/><Option name="stops" value="1.5;255,0,0,255:0.4;not-a-colour:0.5;0,255,0,255:0.6;0,0,255,255;hsv;ccw" type="QString"/></Option></colorramp>"#;
     let s = read_style(&qml(r#"radius_unit="3""#, gradient), "p", &mut report).unwrap();
     let h = s.heat.unwrap();
     assert!((h.radius - 50.0 * 96.0 / 25.4).abs() < 1e-9, "{h:?}");
@@ -4442,6 +4478,10 @@ fn a_heat_map_renderer_is_a_heat_map() {
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("radius in percent, taken as millimetres")), "{t:?}");
     assert!(t.iter().any(|t| t.contains("1 of its heat map colour ramp's stops, placed outside the ramp")), "{t:?}");
+    // A stop that doesn't read is left out, said; one blended in HSV (its interval's own model)
+    // is blended in RGB, said.
+    assert!(t.iter().any(|t| t.contains("1 of its heat map colour ramp's stops, which don't read")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("blended in RGB rather than its colour model")), "{t:?}");
     let mut report = Report::default();
     let preset = r#"<colorramp type="preset" name="[source]"><Option type="Map"><Option name="preset_color_0" value="0,0,0,255" type="QString"/><Option name="preset_color_1" value="not a colour" type="QString"/><Option name="preset_color_name_0" value="x" type="QString"/></Option></colorramp>"#;
     let s = read_style(&qml(r#"radius="5""#, preset), "p", &mut report).unwrap();

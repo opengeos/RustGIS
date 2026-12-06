@@ -548,14 +548,42 @@ fn ramp_stops(stops: &str) -> Stops {
 /// its own colon, in `…,rgb:0.2,0.4,…`, and a stop its colour spec and direction after it). The
 /// valid ones, up to one more than `most` (so a caller can tell there were more).
 pub(super) fn gradient_stops(stops: &str, most: usize) -> Vec<Stop> {
+    read_gradient_stops(stops, most).stops
+}
+
+/// What [`read_gradient_stops`] read of a gradient's `stops`.
+pub(super) struct GradientStops {
+    /// The valid stops, up to one more than asked for.
+    pub stops: Vec<Stop>,
+    /// Entries that don't read as a stop (no position, or no colour), among those looked at.
+    pub unread: usize,
+    /// Valid stops whose interval QGIS blends in a colour model of its own other than RGB.
+    pub other_model: usize,
+}
+
+/// [`gradient_stops`], counting the entries that don't read and the stops blended in another
+/// colour model than RGB.
+pub(super) fn read_gradient_stops(stops: &str, most: usize) -> GradientStops {
     // Each stop read as it ends, so only valid ones count towards what is kept (and one more,
     // to tell it has more), however many entries before them aren't.
     let parse = |s: &str| {
         let mut f = s.split(';');
         let at = f.next()?.trim().parse::<f32>().ok().filter(|a| a.is_finite())?;
-        Some(Stop { at, color: color(f.next()?)? })
+        let stop = Stop { at, color: color(f.next()?)? };
+        let other = f.next().map(str::trim).is_some_and(|m| !m.is_empty() && m != "rgb");
+        Some((stop, other))
     };
-    let mut valid: Vec<Stop> = Vec::new();
+    let mut read = GradientStops { stops: Vec::new(), unread: 0, other_model: 0 };
+    let take = |read: &mut GradientStops, s: Option<String>| {
+        let Some(s) = s.filter(|s| !s.trim().is_empty()) else { return };
+        match parse(&s) {
+            Some((stop, other)) => {
+                read.other_model += usize::from(other);
+                read.stops.push(stop);
+            }
+            None => read.unread += 1,
+        }
+    };
     let mut current: Option<String> = None;
     for part in stops.split(':') {
         // A new stop starts with its position and a semicolon; anything else goes on the last.
@@ -566,16 +594,16 @@ pub(super) fn gradient_stops(stops: &str, most: usize) -> Vec<Stop> {
                 last.push_str(part);
             }
             _ => {
-                valid.extend(current.take().as_deref().and_then(parse));
-                if valid.len() > most {
-                    break;
+                take(&mut read, current.take());
+                if read.stops.len() > most {
+                    return read;
                 }
                 current = Some(part.to_string());
             }
         }
     }
-    valid.extend(current.as_deref().and_then(parse));
-    valid
+    take(&mut read, current);
+    read
 }
 
 fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &mut Report) -> Converted {

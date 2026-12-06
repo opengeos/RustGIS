@@ -707,22 +707,32 @@ impl Style {
             h.radius = drawn;
         }
         if let Some(w) = h.weight.take() {
-            // A field's name on its own QGIS looks up before reading an expression.
-            let read = match layer.dataset.field_index(w.trim()).and_then(|i| layer.dataset.fields.get(i)) {
+            let said = |e: &str| format!("its heat map weight `{}`, {e}: each point counts 1", quoted_expression(&w));
+            // A field's name on its own QGIS looks up before reading an expression (a field named
+            // `$area` or `@map_scale` too).
+            let field = layer.dataset.field_index(w.trim()).and_then(|i| layer.dataset.fields.get(i));
+            let read = match field {
                 // RustGIS's expressions can't name a field with a double quote in its name.
-                Some(f) if f.name.contains('"') => Err("its name holds a double quote".to_string()),
-                Some(_) => Ok(()),
-                None => rustgis_data::query::parse_fields(&w, &layer.dataset).map(|_| ()),
+                Some(f) if f.name.contains('"') => {
+                    Err("which doesn't read on the layer's fields (its name holds a double quote)".to_string())
+                }
+                Some(_) => Ok(qgis_weight(&w, &layer.dataset)),
+                None if expr::reads_measure(&w) => Err("which measures geometry".to_string()),
+                None => {
+                    let w = expr::rustgis_scales(&w);
+                    rustgis_data::query::parse_fields(&w, &layer.dataset)
+                        .map(|_| qgis_weight(&w, &layer.dataset))
+                        .map_err(|e| format!("which doesn't read on the layer's fields ({e})"))
+                }
             };
-            match read {
-                Ok(()) => h.weight = Some(qgis_weight(&w, &layer.dataset)),
-                Err(e) => report.skipped(
-                    name,
-                    format!(
-                        "its heat map weight `{}`, which doesn't read on the layer's fields ({e}): each point counts 1",
-                        quoted_expression(&w)
-                    ),
-                ),
+            // What it became must read too (its wrapping adds depth and length).
+            match read.and_then(|weight| {
+                rustgis_data::query::parse_fields(&weight, &layer.dataset)
+                    .map(|_| weight)
+                    .map_err(|e| format!("which doesn't read once counted as QGIS counts it ({e})"))
+            }) {
+                Ok(weight) => h.weight = Some(weight),
+                Err(e) => report.skipped(name, said(&e)),
             }
         }
     }

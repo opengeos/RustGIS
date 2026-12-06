@@ -276,16 +276,9 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     if heat.metres && limited {
         note(NoteKind::Approximated, "its heat map radius's size limits, left out".into());
     }
-    heat.weight = r.attribute("weight_expression").map(str::trim).filter(|w| !w.is_empty()).and_then(|w| {
-        if expr::reads_measure(w) {
-            note(
-                NoteKind::Skipped,
-                format!("its heat map weight `{}`, which measures geometry: each point counts 1", super::quoted_expression(w)),
-            );
-            return None;
-        }
-        Some(expr::rustgis_scales(w))
-    });
+    // Kept as written: a field of its name is looked up before it is read as an expression, once
+    // the layer's fields are known ([`super::Style::check_heat`]).
+    heat.weight = r.attribute("weight_expression").map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
     heat.max = num("max_value").filter(|m| *m > 0.0);
     match child(r, "colorramp").and_then(|c| heat_ramp(c, &mut note)) {
         Some((ramp, first)) => {
@@ -326,14 +319,19 @@ fn heat_ramp(c: Node, note: &mut impl FnMut(NoteKind, String)) -> Option<(Ramp, 
     let stops: Vec<(Option<f64>, crate::Rgba)> = match kind {
         "gradient" => {
             let (first, last) = (get("color1").and_then(super::color)?, get("color2").and_then(super::color)?);
-            let inner = super::symbol::gradient_stops(get("stops").unwrap_or_default(), MAX_RAMP_STOPS - 2);
+            let read = super::symbol::read_gradient_stops(get("stops").unwrap_or_default(), MAX_RAMP_STOPS - 2);
+            let inner = read.stops;
+            if read.unread > 0 {
+                note(NoteKind::Skipped, format!("{} of its heat map colour ramp's stops, which don't read", read.unread));
+            }
             if inner.len() > MAX_RAMP_STOPS - 2 {
                 note(NoteKind::Approximated, format!("its heat map colour ramp's stops past the first {}, left out", MAX_RAMP_STOPS - 2));
             }
             if get("discrete") == Some("1") {
                 note(NoteKind::Approximated, "its heat map colour ramp's steps, drawn blended".into());
             }
-            if get("spec").is_some_and(|s| s != "rgb") {
+            // The ramp's colour model, or one a stop sets for its own interval.
+            if get("spec").is_some_and(|s| s != "rgb") || read.other_model > 0 {
                 note(NoteKind::Approximated, "its heat map colour ramp, blended in RGB rather than its colour model".into());
             }
             let mut inner: Vec<_> = inner.into_iter().take(MAX_RAMP_STOPS - 2).collect();
