@@ -8227,8 +8227,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     // so a step past an end sends the end, not a value the command refuses.
                     let x = x.clamp(*range.start(), *range.end());
                     if settled && x != v {
-                        let mut p = relief_now(app, l.id).unwrap_or_else(|| relief(*band, az, alt, zf, sh));
-                        match which {
+                        relief_edit(app, l.id, |p| match which {
                             0 => p["azimuth"] = json!(x),
                             1 => p["altitude"] = json!(x),
                             2 => p["zFactor"] = json!(x),
@@ -8245,8 +8244,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                             13 => p["texture"] = json!(x),
                             14 => p["adapt"] = json!(x),
                             _ => {}
-                        }
-                        let _ = app.run("raster.symbology", p);
+                        });
                     }
                     ui.end_row();
                 }
@@ -8257,22 +8255,20 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 .on_hover_text(tl!("Flat ground keeps the ramp's colour and slopes facing the sun brighten"))
                 .changed()
             {
-                let mut p = relief_now(app, l.id).unwrap_or_else(|| relief(*band, az, alt, zf, sh));
-                p["balanced"] = json!(on);
-                let _ = app.run("raster.symbology", p);
+                relief_edit(app, l.id, |p| p["balanced"] = json!(on));
             }
-            rock_on_slopes(app, ui, l.id, *rock, relief(*band, az, alt, zf, sh));
-            coloured_light(app, ui, l.id, (*sun_color, *shadow_color), relief(*band, az, alt, zf, sh));
+            rock_on_slopes(app, ui, l.id, *rock);
+            coloured_light(app, ui, l.id, (*sun_color, *shadow_color));
             let mut tint = ramp.is_some();
             if ui.checkbox(&mut tint, tl!("Tint by elevation")).changed() {
-                let mut p = relief_now(app, l.id).unwrap_or_else(|| relief(*band, az, alt, zf, sh));
-                if tint {
-                    p["ramp"] = json!("Terrain");
-                    p["grey"] = json!(false);
-                } else {
-                    p["grey"] = json!(true);
-                }
-                let _ = app.run("raster.symbology", p);
+                relief_edit(app, l.id, |p| {
+                    if tint {
+                        p["ramp"] = json!("Terrain");
+                        p["grey"] = json!(false);
+                    } else {
+                        p["grey"] = json!(true);
+                    }
+                });
             }
             if let Some(r) = ramp {
                 ramp_picker(app, ui, r, t);
@@ -8518,16 +8514,20 @@ fn relief_now(app: &RustGisApp, layer: u32) -> Option<Value> {
     Some(p)
 }
 
+/// Runs `raster.symbology` with the layer's light as it is now ([`relief_now`]), changed by
+/// `edit`. Nothing when the layer isn't a Shaded Relief now: another control changed its renderer
+/// earlier in the frame, and a relief sent now would put it back (#3919).
+fn relief_edit(app: &mut RustGisApp, layer: u32, edit: impl FnOnce(&mut Value)) {
+    let Some(mut p) = relief_now(app, layer) else { return };
+    edit(&mut p);
+    let _ = app.run("raster.symbology", p);
+}
+
 /// Shaded Relief's Rock on steep slopes (#1913): a check box and, when it is on, the slopes in
-/// degrees the rock colour starts and ends at and the colour. `relief` is the layer's Shaded
-/// Relief as `raster.symbology` takes it, as the pane read it, to which the rock is added; the
-/// layer's light as it is when a control changes ([`relief_now`]) is sent in its place.
-fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Rock>, relief: Value) {
-    let send = |app: &mut RustGisApp, rock: Value| {
-        let mut p = relief_now(app, layer).unwrap_or_else(|| relief.clone());
-        p["rock"] = rock;
-        let _ = app.run("raster.symbology", p);
-    };
+/// degrees the rock colour starts and ends at and the colour, sent with the layer's light as it is
+/// when a control changes ([`relief_edit`]).
+fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Rock>) {
+    let send = |app: &mut RustGisApp, rock: Value| relief_edit(app, layer, |p| p["rock"] = rock);
     let mut on = rock.is_some();
     if ui
         .checkbox(&mut on, tl!("Rock on steep slopes"))
@@ -8548,10 +8548,13 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
                 .labelled_by(input_label.id);
             if drag.settled(ui, &r, &mut x) && x != v {
                 // The other end moves along rather than cross it, from where it is now: the other
-                // field may have changed it earlier in the frame.
-                let rock = match app.session.map().layer(layer).and_then(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
-                    Some(RasterRenderer::ShadedRelief { rock: Some(now), .. }) => *now,
-                    _ => rock,
+                // field may have changed it earlier in the frame. A rock turned off earlier in the
+                // frame stays off: nothing is sent.
+                let Some(RasterRenderer::ShadedRelief { rock: Some(rock), .. }) =
+                    app.session.map().layer(layer).and_then(|l| l.raster.as_ref()).map(|r| r.style.renderer.clone())
+                else {
+                    ui.end_row();
+                    continue;
                 };
                 let (from, to) =
                     if which == 0 { (x.min(89.0), rock.to.max(x.min(89.0) + 1.0)) } else { (rock.from.min(x.max(1.0) - 1.0), x.max(1.0)) };
@@ -8572,23 +8575,21 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
 
 /// Shaded Relief's coloured light (#3772): a check box, on with a warm sun and a cool shadow (the
 /// tones of a hand-finished relief map), and when on a colour for each. On a grey relief the
-/// colours change the light's hue, not its brightness. `relief` is the layer's Shaded Relief as
-/// `raster.symbology` takes it, as the pane read it; the layer's light as it is when a control
-/// changes ([`relief_now`]) is sent in its place. A picker sends only its own colour, as the
-/// command keeps the other.
+/// colours change the light's hue, not its brightness. Sent with the layer's light as it is when
+/// a control changes ([`relief_edit`]); a picker sends only its own colour, as the command keeps
+/// the other.
 fn coloured_light(
     app: &mut RustGisApp,
     ui: &mut Ui,
     layer: u32,
     (sun, shadow): (Option<rustgis_engine::map::Rgba>, Option<rustgis_engine::map::Rgba>),
-    relief: Value,
 ) {
     let send = |app: &mut RustGisApp, colours: &[(&str, Value)]| {
-        let mut p = relief_now(app, layer).unwrap_or_else(|| relief.clone());
-        for (key, colour) in colours {
-            p[*key] = colour.clone();
-        }
-        let _ = app.run("raster.symbology", p);
+        relief_edit(app, layer, |p| {
+            for (key, colour) in colours {
+                p[*key] = colour.clone();
+            }
+        });
     };
     let mut on = sun.is_some() || shadow.is_some();
     if ui
@@ -12356,8 +12357,8 @@ pub(crate) mod tests {
         // The azimuth typed (not committed: the field commits when it loses focus), then a press
         // and release on the control, both in one frame: the field commits as the press takes its
         // focus, and the control acts in the same frame.
-        let type_azimuth = |h: &mut egui_kittest::Harness<'_, RustGisApp>, az: f64| {
-            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, "Azimuth").accesskit_node().locate();
+        let type_into = |h: &mut egui_kittest::Harness<'_, RustGisApp>, field: &str, value: f64| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, field).accesskit_node().locate();
             h.event(egui::Event::AccessKitActionRequest(ActionRequest {
                 action: Action::Focus,
                 target_tree: tree,
@@ -12367,8 +12368,19 @@ pub(crate) mod tests {
             h.run_steps(2);
             let all = egui::Modifiers { command: true, ctrl: true, ..egui::Modifiers::NONE };
             h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: all });
-            h.event(egui::Event::Text(format!("{az}")));
+            h.event(egui::Event::Text(format!("{value}")));
             h.run_steps(2);
+        };
+        let type_azimuth = |h: &mut egui_kittest::Harness<'_, RustGisApp>, az: f64| type_into(h, "Azimuth", az);
+        // What each check box sets, read from the layer.
+        let ticked = |h: &egui_kittest::Harness<'_, RustGisApp>, label: &str| match relief(h) {
+            RasterRenderer::ShadedRelief { balanced, rock, sun_color, shadow_color, ramp, .. } => match label {
+                "Balanced light" => balanced,
+                "Rock on steep slopes" => rock.is_some(),
+                "Coloured light" => sun_color.is_some() && shadow_color.is_some(),
+                _ => ramp.is_some(),
+            },
+            other => panic!("{other:?}"),
         };
         let press_and_release = |h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2| {
             h.event(egui::Event::PointerMoved(at));
@@ -12390,13 +12402,13 @@ pub(crate) mod tests {
         assert_eq!(azimuth(&h), 190.0, "a click elsewhere commits the value typed");
         let mut az = 200.0;
         for label in ["Balanced light", "Rock on steep slopes", "Coloured light", "Tint by elevation"] {
-            let before = relief(&h);
+            let before = ticked(&h, label);
             type_azimuth(&mut h, az);
             assert_ne!(azimuth(&h), az, "{label}: typed, not yet committed");
             let at = h.get_by_role_and_label(Role::CheckBox, label).rect().center();
             press_and_release(&mut h, at);
             assert_eq!(azimuth(&h), az, "{label}: the azimuth typed is kept");
-            assert_ne!(relief(&h), before, "{label}: the check box's own change applies");
+            assert_eq!(ticked(&h, label), !before, "{label}: the check box's own change applies");
             az += 10.0;
         }
         // Rock is on now: its start typed, then the azimuth committed by a click on it, keeps both.
@@ -12404,6 +12416,19 @@ pub(crate) mod tests {
         let at = h.get_by_role_and_label(Role::SpinButton, "From").rect().center();
         press_and_release(&mut h, at);
         assert_eq!(azimuth(&h), az, "the azimuth typed is kept when a rock field takes the focus");
+        // The rock's start typed, then Rock turned off by a click on it in the same frame: the
+        // rock stays off, not turned on again with its old ends by the field committing after it.
+        type_into(&mut h, "From", 33.0);
+        let at = h.get_by_role_and_label(Role::CheckBox, "Rock on steep slopes").rect().center();
+        press_and_release(&mut h, at);
+        assert!(!ticked(&h, "Rock on steep slopes"), "Rock turned off in the same frame stays off");
+        // The azimuth typed, then another renderer picked by a click on its block (the first,
+        // Stretch, right below "Primary symbology") in the same frame: the layer becomes a
+        // Stretch, not a Shaded Relief again by the field committing after it.
+        type_azimuth(&mut h, 300.0);
+        let heading = h.get_by_label("Primary symbology").rect();
+        press_and_release(&mut h, egui::pos2(heading.min.x + 34.0, heading.max.y + 32.0));
+        assert!(matches!(relief(&h), RasterRenderer::Stretch { .. }), "{:?}", relief(&h));
     }
 
     /// A Shaded Relief's style pane sets its texture (#3146), from 0 to 1, right below Generalise:
