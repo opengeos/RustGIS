@@ -230,6 +230,15 @@ pub enum Codec {
     Lz4,
     /// numcodecs' byte shuffle of `n`-byte elements.
     Shuffle(usize),
+    /// numcodecs' `fixedscaleoffset` filter: each value stored as `astype`, written as
+    /// `round((v - offset) * scale)` and read back as `stored / scale + offset` in `out` (the
+    /// filter's `dtype`, the array's own type in its byte order).
+    FixedScaleOffset {
+        scale: f64,
+        offset: f64,
+        astype: DType,
+        out: DType,
+    },
     /// Zarr 3's checksum after the data, dropped.
     Crc32c,
     /// Zarr 3's `bytes` codec: the values' byte order.
@@ -351,15 +360,21 @@ fn unsupported(codecs: &[Codec]) -> Option<String> {
 /// of at most 64 KiB.
 fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fill: Option<f64>) -> Result<(Vec<u8>, bool)> {
     let n = shape.iter().try_fold(1u64, |a, &c| a.checked_mul(c)).ok_or_else(|| bad("a chunk too large"))?;
-    let want = usize::try_from(n).ok().and_then(|n| n.checked_mul(dtype.size)).ok_or_else(|| bad("a chunk too large"))?;
+    let count = usize::try_from(n).map_err(|_| bad("a chunk too large"))?;
+    let want = count.checked_mul(dtype.size).ok_or_else(|| bad("a chunk too large"))?;
+    let too_large = || bad("a chunk's encoded stage is too large");
     // In encoding order, the fixed-size prefix gives the first variable codec's output size
-    // when decoded. Each checksum is part of that output until its own decoder removes it.
-    let first_variable = codecs.iter().position(|c| !matches!(c, Codec::Bytes { .. } | Codec::Shuffle(_) | Codec::Crc32c));
-    let known_limit = codecs.iter().take(first_variable.unwrap_or(codecs.len())).try_fold(want, |limit, c| {
-        if matches!(c, Codec::Crc32c) { limit.checked_add(4).ok_or_else(|| bad("a chunk's encoded stage is too large")) } else { Ok(limit) }
+    // when decoded. Each checksum is part of that output until its own decoder removes it, and
+    // a fixed scale and offset stores the same number of values as `astype`.
+    let first_variable =
+        codecs.iter().position(|c| !matches!(c, Codec::Bytes { .. } | Codec::Shuffle(_) | Codec::Crc32c | Codec::FixedScaleOffset { .. }));
+    let known_limit = codecs.iter().take(first_variable.unwrap_or(codecs.len())).try_fold(want, |limit, c| match c {
+        Codec::Crc32c => limit.checked_add(4).ok_or_else(too_large),
+        Codec::FixedScaleOffset { astype, .. } => count.checked_mul(astype.size).ok_or_else(too_large),
+        _ => Ok(limit),
     })?;
     if known_limit as u64 > MAX_CHUNK_FILE {
-        return Err(bad("a chunk's encoded stage is too large"));
+        return Err(too_large());
     }
     let mut data = bytes.to_vec();
     let mut little = dtype.little;
@@ -372,6 +387,10 @@ fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fil
             Codec::Zstd => unzstd(&data, limit)?,
             Codec::Lz4 => numcodecs_lz4(&data, limit)?,
             Codec::Shuffle(e) => unshuffle(&data, *e),
+            Codec::FixedScaleOffset { scale, offset, astype, out } => {
+                little = out.little;
+                unscale(&data, count, *scale, *offset, *astype, *out)
+            }
             Codec::Crc32c => data.get(..data.len().saturating_sub(4)).unwrap_or_default().to_vec(),
             Codec::Bytes { little: l } => {
                 little = *l;
@@ -758,10 +777,10 @@ fn array_v2(path: &str, z: &Value, attrs: Option<&Value>) -> Option<Array> {
     let dtype = DType::parse_v2(z.get("dtype")?.as_str()?);
     let mut codecs = Vec::new();
     for f in z.get("filters").and_then(Value::as_array).into_iter().flatten().take(8) {
-        codecs.push(numcodec(f));
+        codecs.push(numcodec(path, f, dtype));
     }
     if let Some(c) = z.get("compressor").filter(|c| !c.is_null()) {
-        codecs.push(numcodec(c));
+        codecs.push(numcodec(path, c, dtype));
     }
     let dtype = match dtype {
         Some(d) => d,
@@ -833,8 +852,8 @@ fn sharding(path: &str, c: &Value, shard: &[u64]) -> Codec {
     Codec::Sharding { inner, codecs, index, index_at_end }
 }
 
-/// A Zarr 2 (numcodecs) codec.
-fn numcodec(c: &Value) -> Codec {
+/// A Zarr 2 (numcodecs) codec of the array at `path`, whose values are `dtype` (when read).
+fn numcodec(path: &str, c: &Value, dtype: Option<DType>) -> Codec {
     match c.get("id").and_then(Value::as_str).unwrap_or("") {
         "blosc" => Codec::Blosc,
         "zlib" => Codec::Zlib,
@@ -844,8 +863,60 @@ fn numcodec(c: &Value) -> Codec {
         "shuffle" => {
             Codec::Shuffle(c.get("elementsize").and_then(Value::as_u64).and_then(|e| usize::try_from(e).ok()).unwrap_or(4).clamp(1, 16))
         }
-        other => Codec::Unsupported(format!("the {other} codec isn't read")),
+        "fixedscaleoffset" => fixed_scale_offset(path, c, dtype),
+        other => Codec::Unsupported(format!("{path}: the {other} codec isn't read")),
     }
+}
+
+/// numcodecs' `FixedScaleOffset(offset, scale, dtype, astype)` filter of the array at `path`,
+/// whose values are `dtype` (when read). Its `dtype` must be the array's kind and size; `astype`
+/// defaults to it, as in numcodecs.
+fn fixed_scale_offset(path: &str, c: &Value, dtype: Option<DType>) -> Codec {
+    let why = |m: String| Codec::Unsupported(format!("{path}: its fixedscaleoffset filter {m}"));
+    let text = |k: &str| c.get(k).unwrap_or(&Value::Null).to_string();
+    let Some(scale) = c.get("scale").and_then(Value::as_f64).filter(|s| s.is_finite() && *s != 0.0) else {
+        return why(format!("has a scale of {}, not a finite number other than 0", text("scale")));
+    };
+    let Some(offset) = c.get("offset").and_then(Value::as_f64).filter(|o| o.is_finite()) else {
+        return why(format!("has an offset of {}, not a finite number", text("offset")));
+    };
+    let number = |d: DType| (d.kind != Kind::Bool).then_some(d);
+    let out = match c.get("dtype").filter(|d| !d.is_null()) {
+        None => dtype,
+        Some(d) => match d.as_str().and_then(DType::parse_v2).and_then(number) {
+            Some(d) => Some(d),
+            None => return why(format!("decodes to the data type {d}, which isn't read")),
+        },
+    };
+    // The array's own type unread is said apart (`array_v2`).
+    let Some(out) = out else { return Codec::Unsupported(format!("{path}: its data type isn't read")) };
+    if let Some(a) = dtype.filter(|a| (a.kind, a.size) != (out.kind, out.size)) {
+        return why(format!("decodes to the data type {}, not the array's ({} bytes)", text("dtype"), a.size));
+    }
+    let astype = match c.get("astype").filter(|d| !d.is_null()) {
+        None => out,
+        Some(d) => match d.as_str().and_then(DType::parse_v2).and_then(number) {
+            Some(d) => d,
+            None => return why(format!("stores the data type {d}, which isn't read")),
+        },
+    };
+    Codec::FixedScaleOffset { scale, offset, astype, out }
+}
+
+/// Undoes numcodecs' `fixedscaleoffset` on the `astype` values in `d` (at most `count` of
+/// them): `stored / scale + offset`, as `out`. numpy keeps a `float32` store's arithmetic in
+/// single precision, so that is done here too; other stores divide in `f64`. A whole-number
+/// `out` is cut towards zero, as numpy's `astype` does.
+fn unscale(d: &[u8], count: usize, scale: f64, offset: f64, astype: DType, out: DType) -> Vec<u8> {
+    let single = astype.kind == Kind::Float && astype.size == 4;
+    let values = d.chunks_exact(astype.size).take(count);
+    let mut o = Vec::with_capacity(values.len().saturating_mul(out.size));
+    for b in values {
+        let s = astype.value(b);
+        let v = if single { f64::from(s as f32 / scale as f32 + offset as f32) } else { s / scale + offset };
+        o.extend_from_slice(&out.encode(v, out.little));
+    }
+    o
 }
 
 fn array_v3(path: &str, z: &Value) -> Option<Array> {
@@ -3260,6 +3331,107 @@ mod tests {
         let info = info(&store, &chunks);
         assert_eq!(info["variables"][0]["dims"][0]["labels"], serde_json::json!(["2000-01-01", "2000-01-02 06:00"]));
         assert_eq!(info["variables"][0]["longName"], "temperature");
+    }
+
+    /// A consolidated Zarr 2 store with `v(lat=2, lon=2)` of type `dtype`, encoded with
+    /// `filters` and blosc (LZ4, byte shuffle of `typesize`-byte elements), on latitude and longitude.
+    fn filtered_store(dtype: &str, filters: Value, typesize: u8, stored: &[u8]) -> (Store, HashMap<String, Vec<u8>>) {
+        let coord = serde_json::json!({"shape": [2], "chunks": [2], "dtype": "<f8", "compressor": null, "fill_value": "NaN", "filters": null, "order": "C", "zarr_format": 2});
+        let meta = serde_json::json!({"metadata": {
+            ".zgroup": {"zarr_format": 2},
+            "v/.zarray": {"shape": [2, 2], "chunks": [2, 2], "dtype": dtype, "fill_value": "NaN", "filters": filters, "order": "C", "zarr_format": 2,
+                "compressor": {"id": "blosc", "cname": "lz4", "clevel": 5, "shuffle": 1, "blocksize": 0}},
+            "v/.zattrs": {"_ARRAY_DIMENSIONS": ["lat", "lon"], "units": "m s-1"},
+            "lat/.zarray": coord.clone(),
+            "lat/.zattrs": {"_ARRAY_DIMENSIONS": ["lat"], "units": "degrees_north"},
+            "lon/.zarray": coord,
+            "lon/.zattrs": {"_ARRAY_DIMENSIONS": ["lon"], "units": "degrees_east"},
+        }, "zarr_consolidated_format": 1});
+        let store = parse_store(&[(".zmetadata".into(), meta.to_string().into_bytes())]).unwrap();
+        let f64s = |v: [f64; 2]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let chunks = HashMap::from([
+            ("v/0.0".to_string(), blosc_frame(stored, typesize)),
+            ("lat/0".into(), f64s([-10.0, 10.0])),
+            ("lon/0".into(), f64s([-50.0, -40.0])),
+        ]);
+        (store, chunks)
+    }
+
+    /// NASA POWER's MERRA-2 stores: `float32` values kept to two decimals by numcodecs'
+    /// `FixedScaleOffset(offset=1000, scale=100, dtype="<f4", astype="<f4")` before blosc.
+    #[test]
+    fn a_fixed_scale_and_offset_is_undone() {
+        let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 100, "offset": 1000, "dtype": "<f4", "astype": "<f4"}]);
+        // As numcodecs encodes them, in float32: round((v - offset) * scale); NaN (the fill) stays NaN.
+        let values = [5.67f32, 0.0, f32::NAN, 12.34];
+        let stored: Vec<f32> = values.iter().map(|v| ((v - 1000.0) * 100.0).round()).collect();
+        assert_eq!(stored[..2], [-99433.0, -100000.0]);
+        let (store, chunks) = filtered_store("<f4", filters, 4, &f32s(&stored));
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        assert_eq!(a.unsupported(), None);
+        assert_eq!(a.codecs[0], Codec::FixedScaleOffset { scale: 100.0, offset: 1000.0, astype: a.dtype, out: a.dtype });
+        // Read back as numpy does, in float32: stored / scale + offset.
+        let want: Vec<f32> = stored.iter().map(|s| s / 100.0 + 1000.0).collect();
+        let got = a.decode(&chunks["v/0.0"]).unwrap();
+        for ((g, w), v) in got.iter().zip(&want).zip(&values) {
+            assert!(g.to_bits() == f64::from(*w).to_bits() || (g.is_nan() && v.is_nan()), "{g} for {w}");
+            assert!(v.is_nan() || (*g as f32 - v).abs() < 1e-3, "{g} for {v}");
+        }
+        // The whole read: north up, the NaN fill no data, nothing rounded.
+        let p = plan(&store, &Selection { variable: "v".into(), index: vec![], window: None }).unwrap();
+        let r = assemble(&store, &p, &chunks, "v", None).unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        assert_eq!(bits(&r.bands[0].data[..2]), bits(&want[2..]));
+        assert_eq!(bits(&r.bands[0].data[2..]), bits(&want[..2]));
+        assert!(r.rounded.is_empty());
+    }
+
+    /// A filter that changes the type: `int16` stored (big-endian too) for a `float64` array, read back in `f64`.
+    #[test]
+    fn a_fixed_scale_and_offset_can_store_another_type() {
+        let values = [20.0f64, 23.4, -1.1, 3296.7];
+        let stored: Vec<i16> = values.iter().map(|v| ((v - 20.0) * 10.0).round() as i16).collect();
+        assert_eq!(stored, [0, 34, -211, 32767]);
+        let want: Vec<f64> = stored.iter().map(|s| f64::from(*s) / 10.0 + 20.0).collect();
+        for (astype, bytes) in [
+            ("<i2", stored.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>()),
+            (">i2", stored.iter().flat_map(|s| s.to_be_bytes()).collect()),
+        ] {
+            let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 10, "offset": 20.0, "dtype": "<f8", "astype": astype}]);
+            let (store, chunks) = filtered_store("<f8", filters, 2, &bytes);
+            let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+            assert_eq!(a.decode(&chunks["v/0.0"]).unwrap(), want, "{astype}");
+            for (g, v) in want.iter().zip(values) {
+                assert!((g - v).abs() < 1e-9, "{g} for {v}");
+            }
+        }
+        // Without `astype` (numcodecs' default), the values are stored as the array's type.
+        let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 4, "offset": 0, "dtype": "<f8"}]);
+        let (store, chunks) =
+            filtered_store("<f8", filters, 8, &[2.0f64, 3.0, 4.0, 5.0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        assert_eq!(a.decode(&chunks["v/0.0"]).unwrap(), [0.5, 0.75, 1.0, 1.25]);
+    }
+
+    /// A filter that can't be undone, or isn't read, says why and names its array.
+    #[test]
+    fn unread_numcodecs_filters_name_their_array() {
+        let why = |filter: Value| {
+            let (store, _) = filtered_store("<f4", serde_json::json!([filter]), 4, &[0; 16]);
+            store.arrays.iter().find(|a| a.path == "v").unwrap().unsupported().unwrap_or_default()
+        };
+        let fso = |scale: Value, dtype: &str, astype: &str| serde_json::json!({"id": "fixedscaleoffset", "scale": scale, "offset": 1000, "dtype": dtype, "astype": astype});
+        assert_eq!(why(fso(0.into(), "<f4", "<f4")), "v: its fixedscaleoffset filter has a scale of 0, not a finite number other than 0");
+        assert!(why(fso(Value::Null, "<f4", "<f4")).starts_with("v: its fixedscaleoffset filter has a scale of null"));
+        assert_eq!(why(fso(100.into(), "<f4", "|b1")), r#"v: its fixedscaleoffset filter stores the data type "|b1", which isn't read"#);
+        assert_eq!(
+            why(fso(100.into(), "<f8", "<f4")),
+            r#"v: its fixedscaleoffset filter decodes to the data type "<f8", not the array's (4 bytes)"#
+        );
+        assert_eq!(why(serde_json::json!({"id": "quantize", "digits": 2, "dtype": "<f4"})), "v: the quantize codec isn't read");
+        let (store, _) = filtered_store("<f4", serde_json::json!([{"id": "quantize"}]), 4, &[0; 16]);
+        let e = plan(&store, &Selection { variable: "v".into(), index: vec![], window: None }).unwrap_err().to_string();
+        assert!(e.contains("v: the quantize codec isn't read"), "{e}");
     }
 
     #[test]
