@@ -67,7 +67,7 @@ fn a_grid_with_its_labels_inside_saves_and_draws_as_before() {
 }
 
 #[test]
-fn a_grids_labels_go_outside_and_back_each_one_undo_step() {
+fn a_grids_labels_go_outside_and_come_back_by_undo_or_by_inside() {
     let (mut s, id) = gridded(json!({}));
     let usual = svg(&mut s);
     update(&mut s, id, json!({"labelPosition": "outside"})).unwrap();
@@ -134,6 +134,9 @@ fn a_saved_command_that_puts_labels_outside_requires_it() {
         ("layout.addElement", json!({"kind": "grid", "labelPosition": "outside"}), true),
         ("layout.addElement", json!({"kind": "grid", "labelPosition": "inside"}), false),
         ("layout.addElement", json!({"kind": "grid"}), false),
+        // `off` removes the grid, so nothing outside is saved.
+        ("layout.addElement", json!({"kind": "grid", "labelPosition": "outside", "off": true}), false),
+        ("layout.addElement", json!({"kind": "grid", "labelPosition": "outside", "off": "yes"}), false),
         ("layout.update", json!({"element": 1, "grid": {"labelPosition": "outside"}}), true),
         ("layout.update", json!({"element": 1, "grid": {"step": 5}}), false),
         ("script.run", json!({"script": "layout.addElement {\"kind\": \"grid\", \"labelPosition\": \"outside\"}"}), true),

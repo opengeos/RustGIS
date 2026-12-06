@@ -1965,7 +1965,9 @@ fn command_puts_grid_labels_outside(id: &str, params: &Value) -> bool {
     };
     match id {
         "layout.addElement" => {
-            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid")) && outside(params)
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid"))
+                && params.get("off").and_then(crate::cmd::bool_value) != Some(true)
+                && outside(params)
         }
         "layout.update" => params.get("grid").is_some_and(outside),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"label_position"], grids_with_labels_outside),
