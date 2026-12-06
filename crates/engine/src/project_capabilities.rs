@@ -88,21 +88,21 @@ impl Project {
             false
         });
         merge_opened(&mut required, opened);
-        let ordered = &command_uses_table_export_order;
+        let export_order = &command_uses_table_export_order;
         if self
             .tasks
             .iter()
-            .any(|task| task.steps.iter().any(|s| read_as_task_step(&s.command) && command_uses(ordered, &s.command, &s.params)))
+            .any(|task| task.steps.iter().any(|s| read_as_task_step(&s.command) && command_uses(export_order, &s.command, &s.params)))
             || self.gp_history.iter().any(|record| {
-                command_uses(ordered, &record.id, &record.params)
-                    || record.command.as_ref().is_some_and(|(id, params)| command_uses(ordered, id, params))
+                command_uses(export_order, &record.id, &record.params)
+                    || record.command.as_ref().is_some_and(|(id, params)| command_uses(export_order, id, params))
             })
             || self.notebooks.iter().any(|notebook| {
                 notebook.language().is_none()
                     && notebook
                         .cells
                         .iter()
-                        .any(|cell| cell.kind == crate::cmd::notebook::CellKind::Code && script_uses(&cell.source, ordered))
+                        .any(|cell| cell.kind == crate::cmd::notebook::CellKind::Code && script_uses(&cell.source, export_order))
             })
         {
             // The walk over opened documents may have added it already.
