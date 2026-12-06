@@ -589,6 +589,24 @@ pub(super) fn read_notices(s: &mut Session, name: &str, layer: &mut RasterLayer,
                 ));
             }
         }
+        // Bands rounded as they were read and again as they were scaled ([`Raster::to_physical`]):
+        // how many cells that is isn't known, as the two can be the same, so no count is given.
+        let some: Vec<String> = r
+            .rounded_some
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| **m && r.rounded.get(*i).is_none_or(|n| *n == 0))
+            .map(|(i, _)| (i + 1).to_string())
+            .collect();
+        if !some.is_empty() && !layer.reads_in_place() {
+            s.say(rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::ChangedRounded,
+                format!(
+                    "{name}: some values of band(s) {} rounded as the file was read and scaled: pixels are held as 32-bit floats, exact for whole numbers up to 16,777,216 and to about 7 significant digits, so an export writes the rounded values",
+                    some.join(", ")
+                ),
+            ));
+        }
     }
 }
 
@@ -2868,6 +2886,37 @@ mod tests {
                 let reason = result["inPlaceReason"].as_str().unwrap();
                 assert!(reason.contains(".aux.xml") && notice.text.contains(reason));
             }
+        }
+    }
+
+    /// A band rounded as it was read and again as it was scaled (marked, with no count) is said
+    /// with `changed.rounded`, as a counted band is; a band with neither says nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_band_rounded_with_no_count_is_said() {
+        use rustgis_data::loss::LossCode;
+        let raster = Raster::new(
+            "aeti",
+            2,
+            1,
+            vec![vec![5_033_165.0, 1.0]],
+            raster::GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.5, pixel_height: -0.5 },
+            raster::Crs::LonLat,
+            None,
+            raster::ColorHint::Gray,
+            "UInt32",
+        )
+        .unwrap();
+        for marked in [true, false] {
+            let mut raster = raster.clone();
+            raster.rounded_some = if marked { vec![true] } else { Vec::new() };
+            let mut session = Session::new(crate::Project::default());
+            let mark = session.notice_mark();
+            let read = ReadRaster { raster, admission: RasterAdmission::Held(None) };
+            add_path_read(&mut session, "aeti.tif", None, None, false, None, Ok(read), false).unwrap();
+            let rounded: Vec<_> = session.notices_since(mark).into_iter().filter(|n| n.loss() == Some(LossCode::ChangedRounded)).collect();
+            assert_eq!(rounded.len(), usize::from(marked), "{rounded:?}");
+            assert!(rounded.iter().all(|n| n.text.contains("some values of band(s) 1 rounded")), "{rounded:?}");
         }
     }
 

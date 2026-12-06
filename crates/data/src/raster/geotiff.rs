@@ -6749,6 +6749,26 @@ mod tests {
         assert_eq!((r.data_type.as_str(), r.bands[0].data[0]), ("Int16", 10.0));
     }
 
+    /// A sidecar whose pair for a band isn't a number cancels the file's own scale for that band:
+    /// the band keeps its stored values, as the sidecar's notice says.
+    #[test]
+    fn a_sidecars_pair_that_isnt_a_number_cancels_the_files_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.tif");
+        let tag = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.5</Item></GDALMetadata>"#;
+        std::fs::write(&path, int16_tiff(&[10, -9999, 20, 30], Some(tag))).unwrap();
+        std::fs::write(
+            dir.path().join("plain.tif.aux.xml"),
+            r#"<PAMDataset><PAMRasterBand band="1"><Scale>2oops</Scale></PAMRasterBand></PAMDataset>"#,
+        )
+        .unwrap();
+        let mut r = super::super::read_path(&path).unwrap();
+        assert!(r.pending_scales().is_empty(), "{:?}", r.pending_scales());
+        assert!(r.lost.iter().any(|l| l.text.contains("keep their stored values")), "{:?}", r.lost);
+        assert!(r.to_physical().is_empty());
+        assert_eq!(r.bands[0].data[0], 10.0);
+    }
+
     /// A raster with an alpha band isn't scaled: its alpha's range follows the stored type, which
     /// `Float32` would change. Each band given a pair says so, with its code.
     #[test]

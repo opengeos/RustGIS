@@ -39724,6 +39724,11 @@ fn a_raster_added_by_path_is_in_physical_units() {
     let mut again = Session::new(Project::default());
     again.run("project.openText", &json!({"text": text})).unwrap();
     assert_eq!(pixels(&again, "aeti").2, vec![2.8, -9999.0, 4.6, 0.3]);
+    // Reloaded and repaired, it keeps its units.
+    again.run("layer.reloadData", &json!({"layer": "aeti"})).unwrap();
+    assert_eq!(pixels(&again, "aeti"), (true, "Float32".to_string(), vec![2.8, -9999.0, 4.6, 0.3]));
+    again.run("layer.repairSource", &json!({"layer": "aeti", "path": path.display().to_string()})).unwrap();
+    assert_eq!(pixels(&again, "aeti"), (true, "Float32".to_string(), vec![2.8, -9999.0, 4.6, 0.3]));
     // One saved without the key opens as stored, and says so.
     let old = text.replace("\"scaled\":true,", "").replace(",\"scaled\":true", "");
     assert!(!old.contains("\"scaled\""));

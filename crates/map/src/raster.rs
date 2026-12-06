@@ -337,8 +337,9 @@ impl RasterLayer {
         let sub = subdataset.or(self.subdataset.as_deref());
         // A large tiled GeoTIFF is read in place, as when it was added (#2761): its overview,
         // waited for (a repair or reload reads ahead of the window, natively); read whole when
-        // that can't be read after all.
-        let in_place = if sub.is_none() && self.crs.is_none() && self.placement.is_none() && probed_tiled(path) {
+        // that can't be read after all. A layer in physical units is read whole, as tiles read in
+        // place aren't scaled yet.
+        let in_place = if sub.is_none() && self.crs.is_none() && self.placement.is_none() && !self.scaled && probed_tiled(path) {
             read_in_place_now(path)
         } else {
             None
@@ -349,7 +350,9 @@ impl RasterLayer {
             None => {
                 // Not read whole for a read asked to stop (a Cancel, a project replaced).
                 rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
-                self.read_placed(path, sub, false).map_err(|e| format!("{path}: {e}"))?
+                let mut whole = self.read_placed(path, sub, false).map_err(|e| format!("{path}: {e}"))?;
+                physical_units(&mut whole, self.scaled);
+                whole
             }
         };
         self.validate_replacement(&r, path)?;
@@ -361,7 +364,8 @@ impl RasterLayer {
         let mut layer = RasterLayer {
             path: Some(path.into()),
             in_place: false,
-            scaled: false,
+            // Read whole, in the units the layer had; read in place, as stored (and said so).
+            scaled: self.scaled && !tiled,
             tiled,
             file_name: None,
             embedded: None,
@@ -736,6 +740,9 @@ impl RasterLayer {
                 && self.subdataset.is_none()
                 && self.crs.is_none()
                 && self.placement.is_none()
+                // A layer saved in physical units is read whole again, as tiles read in place
+                // aren't scaled yet: its values keep their units.
+                && !self.scaled
                 && self.path.as_deref().is_some_and(probed_tiled);
         }
         // Read in place: its overview, by the reader the app installed; waited for natively when
@@ -765,7 +772,11 @@ impl RasterLayer {
                     self.error_said = false;
                     return Err(e);
                 }
-                Ok(()) => return Ok(()),
+                // Read in place, its values are as stored (and said so).
+                Ok(()) => {
+                    self.scaled = false;
+                    return Ok(());
+                }
             }
         }
         if self.embedded.is_none()

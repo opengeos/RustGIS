@@ -67,6 +67,9 @@ pub struct PamBand {
     /// `v × scale + offset`. `None` when the file gives none.
     pub scale: Option<f64>,
     pub offset: Option<f64>,
+    /// Whether the band's scale or offset isn't a number: both are then `None`, and the band keeps
+    /// its stored values, even where an earlier document (the file's own tag) gave it a scale.
+    pub scale_refused: bool,
 }
 
 impl PamBand {
@@ -74,8 +77,9 @@ impl PamBand {
     /// document's (a sidecar's) replaces an earlier one's (the file's tag) for the band, as GDAL's
     /// sidecar overrides the file, and a scale of 1 with an offset of 0 says the values are as
     /// stored.
+    /// A pair refused as not a number ([`PamBand::scale_refused`]) gives one: the stored values.
     pub fn gives_scale(&self) -> bool {
-        self.scale.is_some() || self.offset.is_some()
+        self.scale.is_some() || self.offset.is_some() || self.scale_refused
     }
 
     /// The band's scale and offset, when it gives one that changes its values (not a scale of 1
@@ -489,7 +493,18 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
                 rat.named += usize::from(name_column(&table_fields(table)).is_some());
             }
         }
-        pam.bands.push(PamBand { band, description, nodata, stats, categories, from_table, wavelength, scale, offset });
+        pam.bands.push(PamBand {
+            band,
+            description,
+            nodata,
+            stats,
+            categories,
+            from_table,
+            wavelength,
+            scale,
+            offset,
+            scale_refused: odd_pair,
+        });
     }
     if odd_bands > 0 {
         pam.lost.push(format!("{odd_bands} band record(s) for no band from 1 to {MAX_BANDS} left out"));
@@ -908,8 +923,14 @@ fn read_scales(root: roxmltree::Node<'_, '_>, pam: &mut Pam) -> (usize, usize, u
             *slot = Some(value);
         }
     }
-    for b in pam.bands.iter_mut().filter(|b| not_numbers.contains(&b.band)) {
-        (b.scale, b.offset) = (None, None);
+    for &band in &not_numbers {
+        let at = *at_of.entry(band).or_insert_with(|| {
+            pam.bands.push(PamBand { band, ..PamBand::default() });
+            pam.bands.len() - 1
+        });
+        if let Some(b) = pam.bands.get_mut(at) {
+            (b.scale, b.offset, b.scale_refused) = (None, None, true);
+        }
     }
     // A band given only a scale of 1 and an offset of 0 is told nothing that changes it.
     pam.bands.retain(|b| b.scaling().is_some() || b != &PamBand { band: b.band, scale: b.scale, offset: b.offset, ..PamBand::default() });
