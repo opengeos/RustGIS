@@ -1071,10 +1071,10 @@ pub(super) fn beyond(measured: f32, room: f32, size: f32) -> bool {
 /// A fitted legend is drawn as a manual legend of the columns and size returned, and `too_wide`
 /// and `too_tall` say what still doesn't fit there. A room that is no number or below 0 is no room;
 /// no rows always fit. At most 11 sizes are tried ([`largest_fitting`]), in at most
-/// [`MAX_LEGEND_COLUMNS`] columns each: 66 layouts, whatever is asked. Rows broken at a width that
-/// fit at neither end of the sizes, though short enough at the least, have every size between tried
-/// too ([`Trials::between`]). The rows' point symbols are measured once, and their heights and texts
-/// once a size tried ([`Trials`]).
+/// [`MAX_LEGEND_COLUMNS`] columns each: 66 layouts, whatever is asked. Only rows broken at a width
+/// that fit at neither end of the sizes, though short enough at the least, have every size between
+/// tried too ([`Trials::between`]): up to the 385 of the list, for the largest text. The rows' point
+/// symbols are measured once, and their heights and texts once a size tried ([`Trials`]).
 pub(super) fn fit_legend_patched(
     rows: &[LegendRow],
     look: impl Into<Look>,
@@ -1171,9 +1171,17 @@ impl Trials<'_, '_> {
     /// more words on a line: when neither `text_size` nor the least size fits (what
     /// [`largest_fitting`] leaves then), the largest of the sizes between them that does, each
     /// tried in turn in `n` columns (or from `n` up under [`LegendFit::AdjustColumnsAndSize`]).
-    /// None are tried when the rows are too tall at the least size in the most columns the fit
-    /// may use, since a smaller text is never taller, but for a name past the lines a text draws.
+    /// None are tried when no name is broken at `text_size`, as none is at a smaller one and rows
+    /// as they are only narrow with their text; nor when the rows are too tall at the least size
+    /// in the most columns the fit may use, since a smaller text is never taller (both but for a
+    /// name past the lines a text draws).
     fn between(&mut self, n: usize, fit: LegendFit, text_size: f64) -> Option<Fitted> {
+        let start = self.take(legend_size(text_size));
+        let breaks = start.lines.iter().any(|lines| !lines.is_empty());
+        self.sizes.push(start);
+        if !breaks {
+            return None;
+        }
         let least = *LAYOUT_TEXT_SIZE.start();
         let grows = fit == LegendFit::AdjustColumnsAndSize;
         let most = if grows && !broken(self.rows) { MAX_LEGEND_COLUMNS } else { n };
@@ -1231,7 +1239,7 @@ impl Trials<'_, '_> {
 /// says fits, found by halving the list, else the least. That is the largest that fits when a
 /// smaller text fits wherever a larger one does, which holds but for a row moved to another column
 /// by a rounding; then it can be a smaller size that fits, never one that doesn't. The list holds
-/// at most 385 sizes, `text_size` being in range, so `try_at` is asked at most 11 times, where
+/// at most 385 sizes, `text_size` being in range, so `try_at` is asked at most 11 times here, where
 /// trying each size in turn would ask up to 385. Each answer is one `try_at` measured, so a size
 /// called fitting fits.
 fn largest_fitting(text_size: f64, mut try_at: impl FnMut(f64) -> (Fitted, bool)) -> Fitted {

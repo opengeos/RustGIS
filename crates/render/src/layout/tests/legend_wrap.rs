@@ -340,3 +340,19 @@ fn a_fit_finds_a_middle_size_where_broken_rows_are_narrower_than_at_the_least() 
     let fitted = fit_legend_patched(&rows, wrapping(mm).look(), (1, LegendFit::AdjustSize), (room.0, 1.0), (1e6, 9.0));
     assert!(!fitted.fits() && fitted.text_size == 4.0, "{fitted:?}");
 }
+
+/// A legend with a width that breaks none of its names fits as without one: the sizes between its
+/// ends are not tried, as no smaller text can make a row of it narrower.
+#[test]
+fn a_fit_that_breaks_no_name_tries_no_more_sizes_than_without_a_width() {
+    let map = classes("g", &["a", "b", "c"]);
+    let measured = |wrap: Option<f64>| {
+        let o = LegendOptions { wrap, ..plain() };
+        let rows = legend_rows(&map, None, &o);
+        TEXT_MEASURES.with(|n| n.set(0));
+        let fitted = fit_legend_patched(&rows, o.look(), (1, LegendFit::AdjustSize), (1.0, 600.0), (1e6, 100.0));
+        assert!(!fitted.fits(), "{fitted:?}");
+        TEXT_MEASURES.with(std::cell::Cell::get)
+    };
+    assert_eq!(measured(Some(2000.0)), measured(None));
+}
