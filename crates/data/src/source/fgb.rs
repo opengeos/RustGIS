@@ -949,7 +949,9 @@ fn geometry_of(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> Option<c
 type GeometryKind = flatgeobuf::GeometryType;
 
 /// Checks coordinate counts and ring or line ends before decoding geometry, including each
-/// nested part. A feature that fails these checks is skipped as unreadable (#3006).
+/// nested part. The decoder follows the stored ends and takes only the first coordinate of a
+/// point. Check before decoding to bound nesting and reject malformed geometry, including a
+/// point with a stray ordinate that would otherwise be dropped (#3006).
 fn geometry_fits(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> bool {
     // As the reader does: the file's type, or the feature's own when the file says Unknown.
     feature.fbs_feature().geometry().is_none_or(|g| {
@@ -1108,7 +1110,7 @@ pub fn write_in(ds: &crate::Dataset, crs: Crs) -> Result<Vec<u8>> {
 /// hands to the function it is given, a run at a time, their attributes named by `fields`.
 /// Returns how many were left out for having no geometry. The writer keeps each feature in a
 /// temporary file on native targets and holds the encoded features in memory on wasm. Index
-/// construction uses memory on both.
+/// construction also holds bounds and an index entry per written feature on both targets.
 ///
 /// A point layer's file takes the type of its first point. Should a later one be of the other
 /// kind (a multipoint after points, or a point after multipoints), the export starts again
@@ -1128,6 +1130,35 @@ pub(crate) fn write_features(
         }
     }
     Err(DataError::Format("FlatGeobuf: the export didn't settle on a geometry type".into()))
+}
+
+/// The browser has no physical-memory figure for the planner. Use a fixed share of wasm
+/// memory for staging alongside the separate feature-read and download buffers.
+#[cfg(any(target_arch = "wasm32", test))]
+const STAGING_BUDGET: usize = 256 << 20;
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn stage_row(staging: usize, row_bytes: usize) -> Result<usize> {
+    // The encoder doesn't expose its staging size ahead of time. Allow twice the row
+    // estimate for the encoded data and buffer growth, plus 128 bytes for index bookkeeping.
+    let staging = staging.saturating_add(row_bytes.saturating_mul(2).saturating_add(128));
+    if staging > STAGING_BUDGET {
+        return Err(DataError::Format(
+            "FlatGeobuf: the layer exceeds the browser's 256 MiB writer memory budget; export a smaller layer or use the desktop app"
+                .into(),
+        ));
+    }
+    Ok(staging)
+}
+
+#[cfg(test)]
+#[test]
+fn browser_staging_accepts_its_limit_and_refuses_the_next_row() {
+    let full = stage_row((256 << 20) - 256, 64).unwrap();
+    assert_eq!(full, 256 << 20);
+    let error = stage_row(full, 1).unwrap_err().to_string();
+    assert!(error.contains("256 MiB writer memory budget"), "{error}");
+    assert!(stage_row(0, usize::MAX).is_err());
 }
 
 /// One run of [`write_features`], each feature's geometry type in the file when `mixed_points`:
@@ -1150,7 +1181,7 @@ fn write_run(
         GeometryType::Point => G::Unknown,
         GeometryType::Polyline => G::MultiLineString,
         GeometryType::Polygon => G::MultiPolygon,
-        GeometryType::None => return Err(DataError::Unsupported("a table without geometry as FlatGeobuf".into())),
+        GeometryType::None => return Err(DataError::Unsupported("a table without geometry as FlatGeobuf. Export to CSV instead".into())),
     };
     let wkt = crate::raster::wkt::to_wkt(crs);
     let code = i32::from(crs.epsg());
@@ -1203,18 +1234,8 @@ fn write_run(
             }
             #[cfg(target_arch = "wasm32")]
             {
-                // Budget for encoded geometry and properties, buffer growth and index entries,
-                // alongside the separate feature-read and download buffers. The writer doesn't
-                // expose the size of its staging buffer before it grows.
-                const STAGING_BUDGET: usize = 256 << 20;
                 let row_bytes = crate::Features::held_bytes_for_rows(std::slice::from_ref(feat));
-                staging = staging.saturating_add(row_bytes.saturating_mul(2).saturating_add(128));
-                if staging > STAGING_BUDGET {
-                    return Err(DataError::Format(
-                        "FlatGeobuf: the layer exceeds the browser's 256 MiB writer memory budget; export a smaller layer or use the desktop app"
-                            .into(),
-                    ));
-                }
+                staging = stage_row(staging, row_bytes)?;
             }
             // Refuse an invalid date before writing its native column: otherwise another reader
             // could replace it with null, while this writer reported a successful, lossless export.

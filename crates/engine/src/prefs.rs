@@ -16,6 +16,10 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 #[path = "tests/released_files.rs"]
 mod released_files;
 
+/// The whole-read cap is versioned within its preference string.
+pub const READ_BUDGET_KEY: &str = "whole_read_budget";
+pub const READ_BUDGET_VERSION: &str = "v1:";
+
 /// Reads the desktop preferences. A missing file is normal; unreadable or malformed files
 /// return an error without including any preference values in the diagnostic.
 pub fn read() -> Result<Map<String, Value>, String> {
@@ -162,6 +166,7 @@ pub const DROPPED_WHEN_OVERTAKEN: &[&str] = &[
     "ask_file_layers",
     "download_datum_grids",
     "sharp_tiles",
+    READ_BUDGET_KEY,
 ];
 
 /// Settings of [`DROPPED_WHEN_OVERTAKEN`] the window saves together: the theme's name, whether
@@ -653,11 +658,18 @@ fn write_raw(
     };
     // A newer RustGIS's setting this version can't read (an object or a list) is never written
     // over. A null, true or false, or a number was never a newer form: written over, as before.
-    if matches!(map.get(key), Some(Value::Object(_) | Value::Array(_))) {
+    let stored = map.get(key);
+    // Check the version under the same lock on both the initial write and any later retry.
+    if matches!(stored, Some(Value::Object(_) | Value::Array(_)))
+        || (key == READ_BUDGET_KEY && stored.is_some_and(|v| v.as_str().is_none_or(|s| !s.starts_with(READ_BUDGET_VERSION))))
+    {
         return Ok(Updated::Newer);
     }
     let held = malformed.is_none().then(|| map.get(key));
     let Some(value) = value(held) else { return Ok(Updated::Unchanged) };
+    if key == READ_BUDGET_KEY && stored.and_then(Value::as_str) == Some(value.as_str()) {
+        return Ok(Updated::Unchanged);
+    }
     let set_aside = match malformed {
         Some(bytes) => Some(set_aside(path, &bytes)?),
         None => None,
@@ -1361,6 +1373,34 @@ mod tests {
         assert_eq!(said.iter().filter(|r| matches!(r, Retried::Failed(e) if e.contains("newer RustGIS"))).count(), 1, "{said:?}");
         assert!(started.elapsed() < std::time::Duration::from_millis(1000), "no more passes once refused");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn busy_read_budget_saves_retry_and_respect_the_stored_version() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-read-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        std::fs::write(&path, r#"{"whole_read_budget":"v1:256"}"#).unwrap();
+
+        let held = lock(&path).unwrap();
+        assert!(matches!(held, Locked::Held(_)));
+        assert_eq!(write_in(&path, READ_BUDGET_KEY, "v1:512").unwrap(), Updated::Busy);
+        drop(held);
+        let (results, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
+        assert!(!left && matches!(results.as_slice(), [Retried::Saved(_)]), "{results:?}");
+        assert_eq!(read_at(&path).unwrap()[READ_BUDGET_KEY], "v1:512");
+
+        let held = lock(&path).unwrap();
+        assert!(matches!(held, Locked::Held(_)));
+        assert_eq!(write_in(&path, READ_BUDGET_KEY, "v1:1024").unwrap(), Updated::Busy);
+        std::fs::write(&path, r#"{"whole_read_budget":"v2:adaptive"}"#).unwrap();
+        drop(held);
+        let (results, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
+        assert!(!left && matches!(results.as_slice(), [Retried::Failed(e)] if e.contains("newer RustGIS")), "{results:?}");
+        assert_eq!(read_at(&path).unwrap()[READ_BUDGET_KEY], "v2:adaptive");
         forget_values(&path);
         std::fs::remove_dir_all(dir).unwrap();
     }
