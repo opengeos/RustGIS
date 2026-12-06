@@ -249,6 +249,190 @@ pub fn offered(bands: &[Band]) -> Vec<&'static Combination> {
     COMBINATIONS.iter().filter(|c| c.channels.iter().all(|channel| find(bands, channel).is_some())).collect()
 }
 
+/// The longest formula taken, in characters.
+pub const MAX_FORMULA: usize = 1000;
+
+/// The most bands one formula reads: each is a file read over the window.
+pub const MAX_FORMULA_BANDS: usize = 16;
+
+/// How deep a formula's brackets nest.
+const MAX_FORMULA_DEPTH: usize = 50;
+
+/// A user's own index formula over band names, such as `(nir - red) / (nir + red)`, checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Formula {
+    /// The band names it reads, as written, in order of first use (each once, any case).
+    pub names: Vec<String>,
+    /// The same formula as band math over the bands read in that order: `b1` for the first name,
+    /// `b2` for the next, and each number written out in full (`1e-4` as `0.0001`).
+    pub expression: String,
+}
+
+/// One piece of a formula.
+#[derive(Clone, Debug, PartialEq)]
+enum Token {
+    Num(f64),
+    Name(String),
+    Op(char),
+}
+
+/// Checks a formula and turns it into band math ([`Formula`]). Only numbers (an exponent too:
+/// `1e-4` is a number, not a band called `e`), band names, `+ - * /` and brackets are taken;
+/// anything else is refused with what it is, so nothing is evaluated as code. Whether the item has
+/// the bands is [`find`]'s, asked by whoever reads them.
+pub fn formula(text: &str) -> Result<Formula, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("enter a formula, such as (nir - red) / (nir + red)".into());
+    }
+    if text.chars().count() > MAX_FORMULA {
+        return Err(format!("the formula is longer than {MAX_FORMULA} characters"));
+    }
+    let tokens = tokens(text)?;
+    let mut names: Vec<String> = Vec::new();
+    let mut expression = String::with_capacity(text.len());
+    for (i, t) in tokens.iter().enumerate() {
+        match t {
+            Token::Num(n) => expression.push_str(&n.to_string()),
+            Token::Op(c) => expression.push(*c),
+            Token::Name(n) => {
+                if tokens.get(i + 1) == Some(&Token::Op('(')) {
+                    return Err(format!("'{n}(' is a function: a formula takes numbers, band names, + - * / and brackets"));
+                }
+                let at = match names.iter().position(|m| m.eq_ignore_ascii_case(n)) {
+                    Some(at) => at,
+                    None => {
+                        if names.len() == MAX_FORMULA_BANDS {
+                            return Err(format!("the formula reads more than {MAX_FORMULA_BANDS} bands"));
+                        }
+                        names.push(n.clone());
+                        names.len() - 1
+                    }
+                };
+                expression.push_str(&format!("b{}", at + 1));
+            }
+        }
+        expression.push(' ');
+    }
+    if names.is_empty() {
+        return Err("the formula names no band".into());
+    }
+    let mut at = 0;
+    sum(&tokens, &mut at, 0)?;
+    if let Some(t) = tokens.get(at) {
+        return Err(format!("unexpected {} in the formula", shown(t)));
+    }
+    // The band math takes 2,000 characters; a number written out in full (`1e-300`) can pass that.
+    if expression.len() > 1900 {
+        return Err("the formula is too long once its numbers are written out in full".into());
+    }
+    Ok(Formula { names, expression: expression.trim_end().to_string() })
+}
+
+/// Whether the bands hold every band a formula names ([`find`], or an asset's key).
+pub fn formula_offered(f: &Formula, bands: &[Band]) -> bool {
+    f.names.iter().all(|n| find_key(bands, n).or_else(|| find(bands, n)).is_some())
+}
+
+/// A formula's pieces.
+fn tokens(text: &str) -> Result<Vec<Token>, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if c.is_whitespace() {
+            i += 1;
+        } else if c.is_ascii_digit() || c == '.' {
+            let start = i;
+            while chars.get(i).is_some_and(|c| c.is_ascii_digit() || *c == '.') {
+                i += 1;
+            }
+            // An exponent, only when digits follow it (`2e` is 2 and then a band called e).
+            if chars.get(i).is_some_and(|c| matches!(c, 'e' | 'E')) {
+                let sign = usize::from(chars.get(i + 1).is_some_and(|c| matches!(c, '+' | '-')));
+                if chars.get(i + 1 + sign).is_some_and(char::is_ascii_digit) {
+                    i += 1 + sign;
+                    while chars.get(i).is_some_and(char::is_ascii_digit) {
+                        i += 1;
+                    }
+                }
+            }
+            let num: String = chars.get(start..i).unwrap_or(&[]).iter().collect();
+            let value = num.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("'{num}' isn't a number"))?;
+            out.push(Token::Num(value));
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while chars.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                i += 1;
+            }
+            out.push(Token::Name(chars.get(start..i).unwrap_or(&[]).iter().collect()));
+        } else if matches!(c, '+' | '-' | '*' | '/' | '(' | ')') {
+            out.push(Token::Op(c));
+            i += 1;
+        } else {
+            return Err(format!("'{c}' can't be used in a formula: it takes numbers, band names, + - * / and brackets"));
+        }
+    }
+    Ok(out)
+}
+
+/// A token as an error names it.
+fn shown(t: &Token) -> String {
+    match t {
+        Token::Num(n) => format!("'{n}'"),
+        Token::Name(n) => format!("'{n}'"),
+        Token::Op(c) => format!("'{c}'"),
+    }
+}
+
+/// A sum or difference of products.
+fn sum(t: &[Token], at: &mut usize, depth: usize) -> Result<(), String> {
+    product(t, at, depth)?;
+    while matches!(t.get(*at), Some(Token::Op('+' | '-'))) {
+        *at += 1;
+        product(t, at, depth)?;
+    }
+    Ok(())
+}
+
+/// A product or quotient of values.
+fn product(t: &[Token], at: &mut usize, depth: usize) -> Result<(), String> {
+    value(t, at, depth)?;
+    while matches!(t.get(*at), Some(Token::Op('*' | '/'))) {
+        *at += 1;
+        value(t, at, depth)?;
+    }
+    Ok(())
+}
+
+/// A number, a band, a negated value or a bracketed sum.
+fn value(t: &[Token], at: &mut usize, depth: usize) -> Result<(), String> {
+    if depth > MAX_FORMULA_DEPTH {
+        return Err("the formula's brackets nest too deeply".into());
+    }
+    match t.get(*at) {
+        Some(Token::Num(_) | Token::Name(_)) => {
+            *at += 1;
+            Ok(())
+        }
+        Some(Token::Op('-')) => {
+            *at += 1;
+            value(t, at, depth + 1)
+        }
+        Some(Token::Op('(')) => {
+            *at += 1;
+            sum(t, at, depth + 1)?;
+            if t.get(*at) != Some(&Token::Op(')')) {
+                return Err("a bracket isn't closed".into());
+            }
+            *at += 1;
+            Ok(())
+        }
+        Some(other) => Err(format!("unexpected {} in the formula", shown(other))),
+        None => Err("the formula ends too soon".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,5 +904,48 @@ mod tests {
         let junk = bands(&item(&[("x", json!({"eo:bands": [1, "a", null, {"common_name": 7}], "raster:bands": "no"}))]));
         assert_eq!(junk.len(), 4);
         assert!(find(&junk, "red").is_none());
+    }
+
+    #[test]
+    fn a_formula_becomes_band_math_over_the_bands_it_names_in_order() {
+        let f = formula("(NIR - red) / (nir + Red)").unwrap();
+        assert_eq!(f.names, ["NIR", "red"], "each name once, any case, in order of first use");
+        assert_eq!(f.expression, "( b1 - b2 ) / ( b1 + b2 )");
+        // A number with an exponent is one number, written out in full; `e` alone is a band.
+        let f = formula("1e-4 * nir + 2E2 - -e").unwrap();
+        assert_eq!(f.names, ["nir", "e"]);
+        assert_eq!(f.expression, "0.0001 * b1 + 200 - - b2");
+        assert_eq!(formula("2.5 * (swir16 - .5)").unwrap().expression, "2.5 * ( b1 - 0.5 )");
+    }
+
+    #[test]
+    fn a_formula_that_is_not_arithmetic_over_bands_is_refused_with_why() {
+        let said = |text: &str| formula(text).unwrap_err();
+        assert!(said("  ").contains("enter a formula"));
+        assert!(said("2 + 3").contains("names no band"));
+        assert!(said("sqrt(nir)").contains("'sqrt(' is a function"));
+        assert!(said("__proto__(nir)").contains("is a function"));
+        assert!(said("nir ^ 2").contains("'^' can't be used"));
+        assert!(said("nir; red").contains("';' can't be used"));
+        assert!(said("(nir - red").contains("isn't closed"));
+        assert!(said("nir - red)").contains("unexpected ')'"));
+        assert!(said("nir red").contains("unexpected 'red'"));
+        assert!(said("nir *").contains("ends too soon"));
+        assert!(said("1.2.3 * nir").contains("isn't a number"));
+        assert!(said("1e999 * nir").contains("isn't a number"));
+        assert!(said(&format!("{}nir{}", "(".repeat(60), ")".repeat(60))).contains("nest too deeply"));
+        assert!(said(&"nir+".repeat(400)).contains("longer than 1000"));
+        let many: Vec<String> = (0..=MAX_FORMULA_BANDS).map(|i| format!("b{i}x")).collect();
+        assert!(said(&many.join(" + ")).contains("more than 16 bands"));
+        assert!(said(&"1e-300 * nir + ".repeat(7)).contains("ends too soon"));
+        assert!(said(&format!("{}nir", "1e-300 * nir + ".repeat(7))).contains("written out in full"));
+    }
+
+    #[test]
+    fn a_formula_is_offered_only_when_the_item_has_every_band_it_names() {
+        let b = bands(&sentinel());
+        assert!(formula_offered(&formula("(nir - swir22) / (nir + swir22)").unwrap(), &b));
+        assert!(formula_offered(&formula("nir08 / swir22").unwrap(), &b), "a key of its own");
+        assert!(!formula_offered(&formula("(nir - rededge) / nir").unwrap(), &b), "no red edge");
     }
 }

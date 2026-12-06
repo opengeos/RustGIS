@@ -212,6 +212,12 @@ pub struct State {
     api_from_document: bool,
     pub error: Option<String>,
     pub info: Option<String>,
+    /// The Index menu's Custom formula dialog, while it is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) formula: Option<crate::stacformula::Dialog>,
+    /// The formulas the user saved, read once (or why they can't be: they are then kept as they are).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) formulas: Option<Result<Vec<(String, String)>, String>>,
 }
 
 impl State {
@@ -280,6 +286,10 @@ impl Default for State {
             api_from_document: false,
             error: None,
             info: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            formula: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            formulas: None,
         }
     }
 }
@@ -2214,6 +2224,13 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
     // The spectral index picked on a card, the same way.
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut index: Option<(usize, &'static str)> = None;
+    // A saved formula picked on a card (its item's place, name and formula), and the card whose
+    // Custom formula… was chosen.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let (mut formula, mut custom): (Option<(usize, String, String)>, Option<usize>) = (None, None);
+    // Read once, before the cards borrow the state; an unreadable preference offers none.
+    #[cfg(not(target_arch = "wasm32"))]
+    let saved_formulas = crate::stacformula::saved(app).unwrap_or_default();
     // A window starts from its last size: without a floor the list would get egui's 64 px back.
     let tall = (app.ui.stac.items.len() as f32 * 96.0 + if app.ui.stac.details.is_some() { 200.0 } else { 0.0 }).min(440.0);
     egui::ScrollArea::vertical().max_height(440.0).min_scrolled_height(tall).show(ui, |ui| {
@@ -2293,13 +2310,29 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                                         "This item is from a local or private network, whose files Bands and Index don't read yet"
                                     ));
                                 }
-                                if !indices.is_empty() {
+                                // The user's saved formulas this item's bands can make, then Custom formula….
+                                let own = if public { crate::stacformula::offered(&saved_formulas, &all) } else { Vec::new() };
+                                if public && !all.is_empty() {
                                     ui.menu_button(tl!("Index"), |ui| {
                                         for (id, name) in &indices {
                                             if ui.button(menu_name(name)).clicked() {
                                                 index = Some((i, *id));
                                                 ui.close();
                                             }
+                                        }
+                                        if !own.is_empty() {
+                                            ui.separator();
+                                        }
+                                        for (name, f) in &own {
+                                            if ui.button(name).on_hover_text(f).clicked() {
+                                                formula = Some((i, name.clone(), f.clone()));
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                        if ui.button(tl!("Custom formula…")).clicked() {
+                                            custom = Some(i);
+                                            ui.close();
                                         }
                                     })
                                     .response
@@ -2377,6 +2410,21 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let Some(item) = app.ui.stac.items.get(i).cloned() else { return };
         add_item_index(app, &item, id);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some((i, name, f)) = formula {
+            let Some(item) = app.ui.stac.items.get(i).cloned() else { return };
+            crate::stacformula::add(app, &item, &name, &f);
+        }
+        if let Some(i) = custom
+            && let Some(item) = app.ui.stac.items.get(i)
+        {
+            app.ui.stac.formula = Some(crate::stacformula::Dialog { item: i, id: item.id.clone(), ..Default::default() });
+        }
+        crate::stacformula::dialog(app, ui.ctx());
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (formula, custom);
     if let Some(i) = add {
         let Some(item) = app.ui.stac.items.get(i).cloned() else { return };
         let key = app.ui.stac.chosen.get(i).cloned().unwrap_or_default();
@@ -2424,7 +2472,7 @@ fn indices_offered(bands: &[stac::bands::Band]) -> Vec<(&'static str, &'static s
 /// The Workflows section that shows a band combination's progress and Cancel while it is read: one
 /// no extension owns, so it opens with the Imagery extension off too (its Indices section would not).
 #[cfg(not(target_arch = "wasm32"))]
-const BANDS_SECTION: &str = "rasterFunctions";
+pub(crate) const BANDS_SECTION: &str = "rasterFunctions";
 
 /// Adds an item's band combination as one image for the part of the map in view: `stac.addBands`
 /// reads the three files' windows on a thread of its own, with progress and Cancel in the Workflows

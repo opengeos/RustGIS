@@ -1,0 +1,271 @@
+//! The STAC Index menu's own formulas: **Custom formula…** opens a dialog that takes a name and a
+//! formula over band names, such as `(nir - red) / (nir + red)`, checks it as it is typed against
+//! the item's bands, and adds it as `stac.addIndex` with `formula`. A formula added is remembered
+//! (the preference [`PREF`], name → formula) and offered in the Index menu of every item that has
+//! its bands; the dialog's Saved list deletes one. The formula's rules are
+//! [`stac::bands::formula`]'s. Desktop only, as the Index menu is.
+
+#[cfg(not(target_arch = "wasm32"))]
+use rustgis_engine::render::rustgis_tiles::stac::{self, Item, bands as sb};
+#[cfg(not(target_arch = "wasm32"))]
+use serde_json::json;
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{RustGisApp, i18n};
+
+/// The preference that keeps the saved formulas: a JSON object, name → formula.
+#[cfg(not(target_arch = "wasm32"))]
+const PREF: &str = "stac_formulas";
+
+/// The longest name taken for a formula, in characters.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_NAME: usize = 100;
+
+/// The most formulas kept.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SAVED: usize = 100;
+
+/// The Custom formula dialog, open on one card.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Dialog {
+    /// The card's item, by its place in the results.
+    pub item: usize,
+    /// That item's id: a new search that puts another item there closes the dialog.
+    pub id: String,
+    pub name: String,
+    pub text: String,
+}
+
+/// The saved formulas, name → formula, read from the preference once and kept. A preference that is
+/// not an object of text (damaged, or from a newer RustGIS) is an error, and is then never written over.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn saved(app: &mut RustGisApp) -> Result<Vec<(String, String)>, String> {
+    if app.ui.stac.formulas.is_none() {
+        app.ui.stac.formulas = Some(read(crate::assistant::pref(app, PREF).as_deref()));
+    }
+    app.ui.stac.formulas.clone().unwrap_or_else(|| Ok(Vec::new()))
+}
+
+/// The saved formulas in a preference's text (none when there is none).
+#[cfg(not(target_arch = "wasm32"))]
+fn read(pref: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    let Some(text) = pref else { return Ok(Vec::new()) };
+    let unread = || tl!("The saved formulas can't be read (damaged, or from a newer RustGIS), so they are kept as they are").to_string();
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| unread())?;
+    let map = value.as_object().ok_or_else(unread)?;
+    map.iter().map(|(name, f)| f.as_str().map(|f| (name.clone(), f.to_string())).ok_or_else(unread)).collect()
+}
+
+/// Keeps the saved formulas: in the app, and in the preference.
+#[cfg(not(target_arch = "wasm32"))]
+fn store(app: &mut RustGisApp, formulas: Vec<(String, String)>) {
+    let object: serde_json::Map<String, serde_json::Value> = formulas.iter().map(|(n, f)| (n.clone(), json!(f))).collect();
+    app.save_pref(PREF, &serde_json::Value::Object(object).to_string());
+    app.ui.stac.formulas = Some(Ok(formulas));
+}
+
+/// The saved formulas an item's bands can make, as (name, formula), for its Index menu.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn offered(saved: &[(String, String)], bands: &[sb::Band]) -> Vec<(String, String)> {
+    saved.iter().filter(|(_, f)| sb::formula(f).is_ok_and(|f| sb::formula_offered(&f, bands))).cloned().collect()
+}
+
+/// Adds an item's index by a formula: `stac.addIndex` reads the files' windows on a thread of its
+/// own, with progress and Cancel in the Workflows pane, as a built-in index does.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add(app: &mut RustGisApp, item: &Item, name: &str, formula: &str) {
+    let layer: String = format!("{} {name}", item.id).chars().take(200).collect();
+    let p = json!({"item": stac::item_json(item), "formula": formula, "name": layer, "bbox": "view"});
+    crate::analysispane::run_elsewhere(app, crate::stacui::BANDS_SECTION, "stac.addIndex", p);
+}
+
+/// What stops a formula from being added, or `None`: a name and a formula the item's bands can make.
+#[cfg(not(target_arch = "wasm32"))]
+fn problem(name: &str, text: &str, bands: &[sb::Band]) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some(tl!("Give the formula a name").to_string());
+    }
+    if name.chars().count() > MAX_NAME {
+        return Some(i18n::fmt("The name is longer than {n} characters", &[("n", &MAX_NAME.to_string())]));
+    }
+    if sb::INDICES.iter().any(|i| i.id.eq_ignore_ascii_case(name) || i.name.eq_ignore_ascii_case(name)) {
+        return Some(tl!("That name is a built-in index's").to_string());
+    }
+    let f = match sb::formula(text) {
+        Ok(f) => f,
+        Err(e) => return Some(e),
+    };
+    let missing: Vec<&str> =
+        f.names.iter().map(String::as_str).filter(|n| sb::find_key(bands, n).or_else(|| sb::find(bands, n)).is_none()).collect();
+    (!missing.is_empty()).then(|| i18n::fmt("This item has no band {names}", &[("names", &missing.join(", "))]))
+}
+
+/// The names an item's bands go by, for the dialog: common names, else keys, each once.
+#[cfg(not(target_arch = "wasm32"))]
+fn names(bands: &[sb::Band]) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    let names: Vec<&str> = bands
+        .iter()
+        .map(|b| if b.common.is_empty() { b.asset.as_str() } else { b.common.as_str() })
+        .filter(|n| seen.insert(*n))
+        .take(40)
+        .collect();
+    names.join(", ")
+}
+
+/// Draws the Custom formula dialog while it is open; Add adds the index and remembers the formula.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
+    let Some(mut d) = app.ui.stac.formula.clone() else { return };
+    let Some(item) = app.ui.stac.items.get(d.item).filter(|i| i.id == d.id).cloned() else {
+        app.ui.stac.formula = None;
+        return;
+    };
+    let bands = sb::bands(&item);
+    let saved = saved(app);
+    let (mut open, mut added, mut cancel, mut delete) = (true, false, false, None::<String>);
+    egui::Window::new(tl!("Custom index formula"))
+        .id(egui::Id::unique("stac_formula"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.label(tl!("Write a formula over band names, for example (nir - red) / (nir + red). Use + - * / ( ) and numbers."));
+            ui.add(egui::Label::new(i18n::fmt("Bands this item offers: {names}", &[("names", &names(&bands))])).wrap());
+            match &saved {
+                Ok(list) if !list.is_empty() => {
+                    ui.horizontal(|ui| {
+                        ui.label(tl!("Saved"));
+                        egui::ComboBox::from_id_salt("stac_formula_saved").selected_text(tl!("Choose…")).show_ui(ui, |ui| {
+                            for (name, f) in list {
+                                if ui.selectable_label(d.name == *name, name).on_hover_text(f).clicked() {
+                                    (d.name, d.text) = (name.clone(), f.clone());
+                                }
+                            }
+                        });
+                        let known = list.iter().any(|(n, _)| *n == d.name.trim());
+                        if ui.add_enabled(known, egui::Button::new(tl!("Delete"))).on_hover_text(tl!("Forget this saved formula")).clicked()
+                        {
+                            delete = Some(d.name.trim().to_string());
+                        }
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    ui.colored_label(ui.visuals().warn_fg_color, e);
+                }
+            }
+            egui::Grid::new("stac_formula_fields").num_columns(2).show(ui, |ui| {
+                ui.label(tl!("Name"));
+                ui.add(egui::TextEdit::singleline(&mut d.name).hint_text(tl!("e.g. Green ratio")).desired_width(300.0));
+                ui.end_row();
+                ui.label(tl!("Formula"));
+                ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("(nir - red) / (nir + red)").desired_width(300.0));
+                ui.end_row();
+            });
+            let why = problem(&d.name, &d.text, &bands);
+            // Said once something is typed: an empty dialog is not an error yet.
+            if let Some(w) = why.as_ref().filter(|_| !d.name.trim().is_empty() || !d.text.trim().is_empty()) {
+                ui.colored_label(ui.visuals().error_fg_color, w);
+            }
+            ui.horizontal(|ui| {
+                added = ui
+                    .add_enabled(why.is_none(), egui::Button::new(tl!("Add")))
+                    .on_hover_text(tl!("Add this index for the part of the map in view, and remember the formula"))
+                    .clicked();
+                cancel = ui.button(tl!("Cancel")).clicked();
+            });
+        });
+    if let Some(name) = delete
+        && let Ok(mut list) = saved.clone()
+    {
+        list.retain(|(n, _)| *n != name);
+        store(app, list);
+    }
+    if added {
+        let (name, text) = (d.name.trim().to_string(), d.text.trim().to_string());
+        match saved {
+            Ok(mut list) => {
+                list.retain(|(n, _)| *n != name);
+                list.push((name.clone(), text.clone()));
+                list.sort();
+                if list.len() > MAX_SAVED {
+                    app.ui.stac.error =
+                        Some(i18n::fmt("The formula was added but not remembered: at most {n} are kept", &[("n", &MAX_SAVED.to_string())]));
+                } else {
+                    store(app, list);
+                }
+            }
+            Err(e) => app.ui.stac.error = Some(i18n::fmt("The formula was added but not remembered: {why}", &[("why", &e)])),
+        }
+        add(app, &item, &name, &text);
+        app.ui.stac.formula = None;
+        return;
+    }
+    app.ui.stac.formula = (open && !cancel).then_some(d);
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use super::*;
+
+    fn item(assets: &[&str]) -> Item {
+        let assets: serde_json::Map<String, serde_json::Value> = assets
+            .iter()
+            .map(|b| {
+                let a = json!({"href": format!("https://scene.invalid/{b}.tif"), "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                    "eo:bands": [{"common_name": b}]});
+                (b.to_string(), a)
+            })
+            .collect();
+        let feature = json!({"type": "Feature", "id": "scene", "bbox": [0, 0, 1, 1], "properties": {"datetime": "2024-06-01T00:00:00Z"}, "assets": assets});
+        stac::item_from_json(&feature, None).unwrap()
+    }
+
+    #[test]
+    fn the_saved_formulas_are_read_and_a_preference_that_cant_be_is_said_and_kept() {
+        assert_eq!(read(None).unwrap(), []);
+        assert_eq!(read(Some(r#"{"Green ratio": "green / red"}"#)).unwrap(), [("Green ratio".to_string(), "green / red".to_string())]);
+        // Damaged, or a newer RustGIS's shape: an error, so nothing is written over it.
+        for text in ["not json", "[1]", r#"{"a": {"formula": "nir"}}"#] {
+            assert!(read(Some(text)).unwrap_err().contains("kept as they are"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_saved_formula_is_offered_only_for_an_item_with_its_bands() {
+        let saved = vec![("Green ratio".to_string(), "green / red".to_string()), ("Edge".to_string(), "rededge / nir".to_string())];
+        let b = sb::bands(&item(&["red", "green", "nir"]));
+        assert_eq!(offered(&saved, &b), [("Green ratio".to_string(), "green / red".to_string())]);
+    }
+
+    #[test]
+    fn the_dialog_says_what_stops_a_formula_before_it_is_added() {
+        let b = sb::bands(&item(&["red", "green", "nir"]));
+        assert!(problem("Mine", "(nir - red) / (nir + red)", &b).is_none());
+        assert!(problem(" ", "nir / red", &b).is_some_and(|w| w.contains("name")));
+        assert!(problem("NDVI", "nir / red", &b).is_some_and(|w| w.contains("built-in")));
+        assert!(problem("ndvi (vegetation)", "nir / red", &b).is_some_and(|w| w.contains("built-in")));
+        assert!(problem("Mine", "nir ^ 2", &b).is_some_and(|w| w.contains("'^'")));
+        assert!(problem("Mine", "(nir - swir16) / rededge", &b).is_some_and(|w| w.contains("swir16, rededge")));
+        assert!(problem(&"n".repeat(101), "nir / red", &b).is_some_and(|w| w.contains("100")));
+    }
+
+    #[test]
+    fn a_remembered_formula_is_kept_in_the_preference_and_reads_back() {
+        let mut app = RustGisApp::with_sample();
+        let saved_prefs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let keep = saved_prefs.clone();
+        app.services.save_pref = Some(Box::new(move |k: &str, v: &str| keep.lock().unwrap().push((k.to_string(), v.to_string()))));
+        let list = vec![("Green ratio".to_string(), "green / red".to_string())];
+        store(&mut app, list.clone());
+        assert_eq!(saved(&mut app).unwrap(), list);
+        let prefs = saved_prefs.lock().unwrap().clone();
+        assert_eq!(prefs, [(PREF.to_string(), r#"{"Green ratio":"green / red"}"#.to_string())]);
+        assert_eq!(read(Some(&prefs[0].1)).unwrap(), list, "what is kept reads back");
+    }
+}

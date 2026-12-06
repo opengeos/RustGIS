@@ -138,6 +138,8 @@ mod sourcespane;
 mod spectralui;
 mod sqlbox;
 mod sqlpane;
+#[cfg(not(target_arch = "wasm32"))]
+mod stacformula;
 mod stacui;
 mod table;
 mod textform;

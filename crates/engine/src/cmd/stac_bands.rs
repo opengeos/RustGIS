@@ -20,7 +20,7 @@ pub fn commands() -> Vec<C> {
         r#"{"item": a STAC item (from stac.search), "combination"?: "trueColor"|"colorInfrared"|"shortwaveInfrared"|"falseColorUrban"|"agriculture"|"geology"|"bathymetric" (default trueColor), "red"?, "green"?, "blue"?: band names (red, nir, swir16… or an asset's key) used instead of a combination, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)}"#,
     ),
     C::new("stac.addIndex", "Add STAC Index", "Home › Add › Web Data › STAC Search", add_index).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-        r#"{"item": a STAC item (from stac.search), "index": "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi" (the Indices section's formulas, on the item's bands: NDVI nir and red, NDWI green and nir, SAVI nir and red, NBR nir and swir22, NDBI swir16 and nir, EVI nir, red and blue; their scale and offset applied), "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band"#,
+        r#"{"item": a STAC item (from stac.search), "index"?: "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi" (the Indices section's formulas, on the item's bands: NDVI nir and red, NDWI green and nir, SAVI nir and red, NBR nir and swir22, NDBI swir16 and nir, EVI nir, red and blue; their scale and offset applied), "formula"?: the user's own index instead of index, in quoted prose: arithmetic over the item's band names (red, nir, swir16… or an asset's key), numbers (1e-4 too), + - * / and brackets, such as "(nir - red) / (nir + red)"; at most 16 bands and 1,000 characters; drawn red to blue over -1 to 1, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band"#,
     )]
 }
 
@@ -179,6 +179,12 @@ mod desktop {
         }))
     }
 
+    /// What `stac.addIndex` is asked to make: a built-in index, or the user's own formula (as typed, and checked).
+    enum Asked {
+        Index(&'static sb::Index),
+        Formula(String, sb::Formula),
+    }
+
     /// `stac.addIndex`: the bands an index reads, read as a combination's are (the item's files, by
     /// range, over the window), and the index made from them as one band of numbers, by the
     /// Indices section's formula. The band math checks Cancel and counts its rows as it runs (see
@@ -188,31 +194,53 @@ mod desktop {
         if let Some(k) = ["combination", "red", "green", "blue"].into_iter().find(|k| given(p, k)) {
             return Err(format!("{k} is for stac.addBands (stac.addIndex takes an index)"));
         }
-        let id = text(p, "index")?.ok_or_else(|| {
-            let ids: Vec<&str> = sb::INDICES.iter().map(|i| i.id).collect();
-            format!("give index: {}", ids.join(", "))
-        })?;
-        let ix = sb::INDICES.iter().find(|i| i.id.eq_ignore_ascii_case(id)).ok_or_else(|| {
-            let ids: Vec<&str> = sb::INDICES.iter().map(|i| i.id).collect();
-            format!("unknown index '{id}' (the indices are {})", ids.join(", "))
-        })?;
-        let wanted: Vec<String> = ix.channels.iter().map(|c| (*c).to_string()).collect();
-        let (picked, hrefs, bbox, cell) = plan(s, p, &item, &all, &wanted, false)?;
-        // Where each input is in the bands read, for the formula (the ones it doesn't use are never named).
-        let at = |names: &[&str]| ix.channels.iter().position(|c| names.contains(c)).map_or(1, |i| i as u64 + 1);
-        let expr = super::super::imagery::index_expression(
-            ix.id,
-            at(&["blue"]),
-            at(&["green"]),
-            at(&["red"]),
-            at(&["nir"]),
-            at(&["swir16", "swir22"]),
-        )?;
+        // A built-in index by its id, or the user's own formula over band names: one of the two.
+        let what = match (text(p, "index")?, text(p, "formula")?) {
+            (Some(_), Some(_)) => return Err("give index or formula, not both".into()),
+            (None, None) => {
+                let ids: Vec<&str> = sb::INDICES.iter().map(|i| i.id).collect();
+                return Err(format!("give index: {} (or formula: arithmetic over band names)", ids.join(", ")));
+            }
+            (Some(id), None) => Asked::Index(sb::INDICES.iter().find(|i| i.id.eq_ignore_ascii_case(id)).ok_or_else(|| {
+                let ids: Vec<&str> = sb::INDICES.iter().map(|i| i.id).collect();
+                format!("unknown index '{id}' (the indices are {})", ids.join(", "))
+            })?),
+            (None, Some(f)) => Asked::Formula(f.to_string(), sb::formula(f)?),
+        };
+        let (wanted, keys_first): (Vec<String>, bool) = match &what {
+            Asked::Index(ix) => (ix.channels.iter().map(|c| (*c).to_string()).collect(), false),
+            // Names the user typed: an asset's exact key comes first, as for stac.addBands' own bands.
+            Asked::Formula(_, f) => (f.names.clone(), true),
+        };
+        let (picked, hrefs, bbox, cell) = plan(s, p, &item, &all, &wanted, keys_first)?;
+        let expr = match &what {
+            Asked::Index(ix) => {
+                // Where each input is in the bands read, for the formula (the ones it doesn't use are never named).
+                let at = |names: &[&str]| ix.channels.iter().position(|c| names.contains(c)).map_or(1, |i| i as u64 + 1);
+                super::super::imagery::index_expression(
+                    ix.id,
+                    at(&["blue"]),
+                    at(&["green"]),
+                    at(&["red"]),
+                    at(&["nir"]),
+                    at(&["swir16", "swir22"]),
+                )?
+            }
+            Asked::Formula(_, f) => f.expression.clone(),
+        };
         let name = match text(p, "name")? {
             Some(n) => super::super::within("name", "the output's name", n, 200)?,
-            None => format!("{} {}", item.id, ix.id.to_ascii_uppercase()),
+            None => match &what {
+                Asked::Index(ix) => format!("{} {}", item.id, ix.id.to_ascii_uppercase()),
+                Asked::Formula(text, _) => format!("{} {}", item.id, text.chars().take(60).collect::<String>()),
+            },
         };
-        let id = ix.id;
+        // How the layer is drawn and recorded, and what an error calls it.
+        let (look, record, called) = match &what {
+            Asked::Index(ix) => (index_look(ix.id), json!({"index": ix.id}), format!("the {} index", ix.id)),
+            // A formula's range is unknown: the -1 to 1 of a normalized difference, red to blue.
+            Asked::Formula(text, _) => ((Ramp::Diverging, -1.0, 1.0), json!({"formula": text}), "the formula".to_string()),
+        };
         let anonymous = s.web_logins.is_anonymous();
         let signs = item.signs_with_planetary_computer();
         Ok(Box::new(move || {
@@ -222,15 +250,16 @@ mod desktop {
             notes.extend(rustgis_analysis::rasterops::past_f32_note(past).map(|note| Note::loss(LossCode::DroppedValue, note)));
             // An index with no value anywhere (every cell 0 / 0, say) is no result: an error, not an empty layer.
             if !rustgis_analysis::rasterops::has_values(&band, stacked.width as usize)? {
-                return Err(format!(
-                    "the {id} index has no value in any cell: its bands are zero or empty here, so it can't be worked out"
-                ));
+                return Err(format!("{called} has no value in any cell: its bands are zero or empty here, so it can't be worked out"));
             }
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let raster = rustgis_analysis::rasterops::derive(&stacked, &name, vec![band])?;
             // Drawn in colour over the range the index means something in, not grey over this window's own.
-            let (ramp, min, max) = index_look(id);
-            made_noted(raster, notes, json!({"index": id, "bands": wanted, "bbox": bbox}), |layer| {
+            let (ramp, min, max) = look;
+            let mut record = record;
+            record["bands"] = json!(wanted);
+            record["bbox"] = json!(bbox);
+            made_noted(raster, notes, record, |layer| {
                 layer.style.renderer = RasterRenderer::Stretch { band: 0, ramp, invert: false };
                 layer.style.stretch = Stretch::Custom { min, max, bands: None };
             })
@@ -1011,6 +1040,17 @@ mod tests {
         // Blank and null are not given; each command alone is fine.
         assert!(super::bands_work(&s, &with(json!({}), "index", json!(" "))).is_ok());
         assert!(super::index_work(&s, &with(json!({"index": "ndvi"}), "combination", json!(null))).is_ok());
+        // The user's own formula: alone it is planned; with an index, or naming a band the item lacks, or
+        // not arithmetic, it is refused with why, before any file is read.
+        let formula = |f: &str| with(json!({}), "formula", json!(f));
+        assert!(super::index_work(&s, &formula("(nir - red) / (nir + red) * 1e-4")).is_ok());
+        assert!(super::index_work(&s, &formula("green / BLUE")).is_ok(), "any case");
+        let err = |p: serde_json::Value| super::index_work(&s, &p).err().unwrap_or_default();
+        assert!(err(with(formula("nir / red"), "index", json!("ndvi"))).contains("not both"));
+        let e = err(formula("(nir - swir16) / nir"));
+        assert!(e.contains("no band 'swir16'") && e.contains("it has"), "{e}");
+        assert!(err(formula("sqrt(nir)")).contains("is a function"));
+        assert!(err(with(json!({}), "formula", json!("  "))).contains("give index"), "blank is not given");
     }
 
     #[test]
