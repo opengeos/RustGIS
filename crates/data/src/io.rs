@@ -1851,6 +1851,7 @@ fn compare_dbf_declarations(
 /// Writes each of a Shapefile's parts (its path and bytes) to a temporary file beside it, synced
 /// to the disk; returns each temporary file with the part it becomes. Nothing is left behind
 /// when one fails or the run is cancelled (see [`place_shapefile`]).
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn stage_shapefile(parts: &[(std::path::PathBuf, Vec<u8>)]) -> Result<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
     let mut written: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     let staged = parts.iter().try_for_each(|(target, bytes)| {
@@ -2101,6 +2102,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// before any content is written: a private part (`0600`) stays private once the new file
 /// replaces it, and its content is never readable by others meanwhile. A mode that can't be set
 /// is an error, rather than a part made readable.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn write_new_like(path: &Path, like: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     let mode = match std::fs::symlink_metadata(like) {
@@ -2128,6 +2130,7 @@ fn write_new_like(path: &Path, like: &Path, bytes: &[u8]) -> std::io::Result<()>
 
 /// [`write_new`] with the content written by `write`, through a buffer, as it goes; `write` is
 /// also given the file opened, before anything is written to it.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn write_new_with(path: &Path, write: impl FnOnce(&std::fs::File, &mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<()> {
     use std::io::Write;
     let f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -2366,7 +2369,7 @@ fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(Stag
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     }
     Ok((staged, std::io::BufWriter::with_capacity(buffer, file)))
 }
