@@ -1033,6 +1033,9 @@ pub struct Example {
     /// places alike. Byte values repeat every 256 columns, so a `size` that is a multiple of 256
     /// adds no step of its own at the seam (signed bytes repeat every 100 instead).
     pub global: Option<f64>,
+    /// Without `classes` or `wavelengths`: band 1's scale, 0.1, in GDAL's metadata (its only
+    /// item there), as WaPOR's files give theirs.
+    pub scaled: bool,
 }
 
 impl Default for Example {
@@ -1060,6 +1063,7 @@ impl Default for Example {
             no_epsg: false,
             strips: false,
             global: None,
+            scaled: false,
         }
     }
 }
@@ -1220,6 +1224,9 @@ pub fn example_with(e: &Example) -> Vec<u8> {
             } else if e.wavelengths {
                 let items: String = (0..nb).map(|b| format!(r#"<Item name="wavelength" sample="{b}">{}</Item>"#, 400 + 100 * b)).collect();
                 t.push((42112, V::A([format!("<GDALMetadata>{items}</GDALMetadata>").as_bytes(), b"\0"].concat())));
+            } else if e.scaled {
+                let xml = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item></GDALMetadata>"#;
+                t.push((42112, V::A([xml.as_bytes(), b"\0"].concat())));
             }
         }
         if e.int8 {

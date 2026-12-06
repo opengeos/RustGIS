@@ -1361,9 +1361,9 @@ impl Raster {
             }
         }
         for (from, items) in counts {
-            let text = format!("{from}: {items} scale or offset(s) not applied: the values are as stored");
-            self.lost.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedScale, text.clone()));
-            self.unscaled_said.push(text);
+            let note = pam::not_applied_note(&from, items);
+            self.unscaled_said.push(note.text.clone());
+            self.lost.push(note);
         }
     }
 

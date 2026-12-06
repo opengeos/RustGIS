@@ -164,6 +164,21 @@ impl Pam {
         self.bands.iter().find(|b| b.band == band)
     }
 
+    /// What says, with [`crate::loss::LossCode::DroppedScale`], that the scales and offsets this
+    /// document gives the bands from 1 to `bands` aren't applied, as `from`'s ([`GDAL_METADATA`],
+    /// [`SIDECAR`]): for a raster whose values are read as stored, such as a file drawn in place
+    /// as tiles. `None` when it gives none that changes the values.
+    pub fn not_applied(&self, bands: usize, from: &str) -> Option<crate::loss::Note> {
+        let items: usize = self
+            .bands
+            .iter()
+            .filter(|b| (1..=bands).contains(&b.band))
+            .filter_map(PamBand::scaling)
+            .map(|s| usize::from(s.scale != 1.0) + usize::from(s.offset != 0.0))
+            .sum();
+        (items > 0).then(|| not_applied_note(from, items))
+    }
+
     /// The no-data value the bands that give one agree on. A raster holds one no-data value for
     /// all its bands, so bands giving different ones give none.
     pub fn nodata(&self) -> Option<f64> {
@@ -176,6 +191,15 @@ impl Pam {
         let first = values.next()?;
         values.all(|v| v == first).then_some(first)
     }
+}
+
+/// The notice that `items` scales or offsets (a scale and an offset that change the values being
+/// one each) from `from` aren't applied, with [`crate::loss::LossCode::DroppedScale`].
+pub(crate) fn not_applied_note(from: &str, items: usize) -> crate::loss::Note {
+    crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedScale,
+        format!("{from}: {items} scale or offset(s) not applied: the values are as stored"),
+    )
 }
 
 /// GDAL's item for a band's central wavelength, in micrometres (its `IMAGERY` metadata domain,
