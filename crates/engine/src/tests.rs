@@ -39770,6 +39770,30 @@ fn a_project_saved_before_scales_opens_with_stored_values() {
     assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedScale)));
 }
 
+/// `"scaled"` given for data with no raster bands (a table) is said to be ignored, as a plain
+/// notice; not given, or given for a raster, nothing is said of it (#3882).
+#[test]
+fn scaled_given_for_a_table_is_said_ignored() {
+    let dir = std::env::temp_dir().join(format!("rustgis-scaled-ignored-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("towns.csv");
+    std::fs::write(&csv, "name,x,y\nA,10,45\n").unwrap();
+    let tif = scaled_tiff(&dir, "aeti", [28.0, -9999.0, 46.0, 3.0]);
+    let ignored = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.text.contains("scaled was ignored")).count();
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": csv.display().to_string(), "scaled": false})).unwrap();
+    let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("scaled was ignored")).cloned().collect();
+    assert!(said.len() == 1 && said[0].loss().is_none(), "{said:?}");
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": csv.display().to_string(), "name": "again"})).unwrap();
+    assert_eq!(ignored(&s, mark), 0);
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": tif.display().to_string(), "scaled": false})).unwrap();
+    assert_eq!(ignored(&s, mark), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A project with a raster in physical units requires `raster-scaled`, so an older RustGIS, which
 /// would read its stored values under a stretch in physical units and save it without `scaled`,
 /// refuses it; one in stored values, one whose file gives no scale, and one saved before scales

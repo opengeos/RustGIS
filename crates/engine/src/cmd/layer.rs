@@ -2245,6 +2245,17 @@ pub(crate) fn dbf_encoding_ignored(s: &mut Session, encoding: Option<&str>) {
     }
 }
 
+/// Why `"scaled"` does nothing for data with no raster bands (a table, vector data, a photo, a
+/// tile archive).
+pub(crate) const SCALED_NO_BANDS: &str = "scaled was ignored because the data has no raster bands to scale";
+
+/// Says `"scaled"` was ignored, when it is given, and why ([`SCALED_NO_BANDS`]).
+pub(crate) fn scaled_ignored(s: &mut Session, p: &Value, why: &str) {
+    if p.get("scaled").is_some_and(|v| !v.is_null()) {
+        s.notify(why, false);
+    }
+}
+
 pub(crate) fn takes_dbf_encoding(name: &str) -> bool {
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("");
     ["shp", "dbf", "zip"].iter().any(|format| ext.eq_ignore_ascii_case(format))
@@ -2344,6 +2355,7 @@ fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
             if let Some(crs) = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()) {
                 super::parse_crs(s, crs)?;
             }
+            scaled_ignored(s, p, SCALED_NO_BANDS);
             return add_read(s, p, read?, None);
         }
         // A standalone table already read stays a table if a companion appears meanwhile.
@@ -2361,7 +2373,18 @@ fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     // A photo: a point in the photo layer (one without a GPS position is named and left out). In the
     // browser `add_photos` asks for an upload, so a JPEG isn't taken for a scan there either. A
     // JPEG with a world file beside it (`.jgw`) is a picture placed by it, a raster (#2075).
-    if !scan && rustgis_data::photo::is_photo_name(path) && !rustgis_data::raster::world::places(Path::new(path)) {
+    let photo = !scan && rustgis_data::photo::is_photo_name(path) && !rustgis_data::raster::world::places(Path::new(path));
+    // `"scaled"` is for a raster's bands; a Zarr store's are scaled as its attributes say, always.
+    #[cfg(not(target_arch = "wasm32"))]
+    let (gdal, zarr) = (rustgis_data::raster::gdal::is_gdal_raster_name(path), rustgis_data::raster::zarr::is_store(Path::new(path)));
+    #[cfg(target_arch = "wasm32")]
+    let (gdal, zarr) = (false, false);
+    if zarr {
+        scaled_ignored(s, p, "scaled was ignored because a Zarr store's scale and offset are always applied");
+    } else if photo || !(rustgis_data::raster::is_raster_name(path) || gdal) {
+        scaled_ignored(s, p, SCALED_NO_BANDS);
+    }
+    if photo {
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(PHOTOS).to_string();
         return add_photos(s, &json!({"paths": [path], "name": name}));
     }

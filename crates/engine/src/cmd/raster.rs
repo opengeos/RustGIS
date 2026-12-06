@@ -1522,7 +1522,12 @@ pub(crate) fn add_named_bytes_read(
     // A geotagged photo (an upload, a drop): a point in the photo layer, so several uploads
     // gather in one.
     let scan = wants_scan(p, &name)?;
-    if !scan && rustgis_data::photo::is_photo_name(&name) {
+    // `"scaled"` is for a raster's bands: said ignored for anything else.
+    let photo = !scan && rustgis_data::photo::is_photo_name(&name);
+    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name)) {
+        super::layer::scaled_ignored(s, p, super::layer::SCALED_NO_BANDS);
+    }
+    if photo {
         let layer = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(super::layer::PHOTOS).to_string();
         return super::layer::add_photos_to(s, &layer, zoom, |reader| reader.add(&name, &bytes));
     }
@@ -1568,7 +1573,9 @@ pub(crate) fn add_named_bytes_read(
         if scan {
             r = r.into_scan().map_err(|e| format!("{name}: {e}"))?;
         }
-        // Its scales and offsets applied where it was read: here, as a file this size is read.
+        // Its scales and offsets applied where it was read: here, as a file this size is read. Not
+        // on the desktop's UI thread, as no caller there is ([`add_named_bytes`]); like the read,
+        // it doesn't look at Cancel, and works in place on the bands, with no copy.
         let scaled = super::layer::scaled(p);
         rustgis_map::raster::physical_units(&mut r, scaled);
         let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
