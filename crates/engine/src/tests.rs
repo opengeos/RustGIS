@@ -57657,7 +57657,7 @@ fn a_window_read_with_callbacks_lands_and_is_added() {
     // Reads the window, running the turns as they come; `stop` is set once `after` turns have run.
     let read = |w: crate::cmd::layer::WindowAsked, stop: Arc<AtomicBool>, after: usize| {
         let (tx, rx) = std::sync::mpsc::channel();
-        let ceiling = crate::render::rustgis_tiles::cog::window_ceiling(&url);
+        let ceiling = crate::render::rustgis_tiles::cog::window_ceiling(w.address());
         read_cog_window_async(w, ceiling, stop.clone(), Box::new(move |r| tx.send(r).unwrap_or_default()));
         let mut ran = 0;
         loop {

@@ -7152,6 +7152,14 @@ struct RowsAsked {
     anonymous: bool,
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+impl WindowAsked {
+    /// The address read, which its reach is taken from ([`read_cog_window_async`]'s `ceiling`).
+    pub fn address(&self) -> &str {
+        &self.url
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl WindowAsked {
     /// A window of the file at `url` over `bbox` (west, south, east, north in degrees), with the

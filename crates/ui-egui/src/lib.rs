@@ -7805,7 +7805,7 @@ impl RustGisApp {
             let claimed = claim.and_then(|id| self.session.download_still(id));
             // What the address may reach as the window is asked for: its read keeps to it, however
             // long it waits, the address named directly meanwhile or not.
-            let ceiling = rustgis_engine::render::rustgis_tiles::cog::window_ceiling(&asked.url);
+            let ceiling = rustgis_engine::render::rustgis_tiles::cog::window_ceiling(asked.address());
             let stopped = left.clone();
             // The page may have nothing else to draw: the read landing asks for the frame that takes it.
             let wake = self.frame_ctx.clone();
