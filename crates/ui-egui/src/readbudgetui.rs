@@ -8,20 +8,43 @@ use crate::{PrefUpdate, RustGisApp};
 const PREF: &str = "whole_read_budget";
 const VERSION: &str = "v1:";
 
-fn parse(saved: &str) -> Result<Option<u32>, ()> {
-    match saved.strip_prefix(VERSION).ok_or(())? {
-        "auto" => Ok(None),
-        text => text.parse().ok().filter(|&n| read_budget::valid(n)).map(Some).ok_or(()),
+/// What a saved value says.
+enum Saved {
+    /// A cap in MiB, or Automatic.
+    Read(Option<u32>),
+    /// This version's own value that doesn't parse, such as one edited by hand: Automatic, and a
+    /// save replaces it.
+    Damaged,
+    /// Another version's value: kept as it is.
+    Newer,
+}
+
+fn parse(saved: &str) -> Saved {
+    match saved.strip_prefix(VERSION) {
+        None => Saved::Newer,
+        Some("auto") => Saved::Read(None),
+        Some(text) => match text.parse().ok().filter(|&n| read_budget::valid(n)) {
+            Some(n) => Saved::Read(Some(n)),
+            None => Saved::Damaged,
+        },
     }
 }
 
 pub(crate) fn load(app: &mut RustGisApp) {
     let Some(saved) = app.services.load_pref.as_ref().and_then(|load| load(PREF)) else { return };
-    let setting = parse(&saved);
-    // A value this version can't read is left in the store. It starts in Automatic.
-    let _ = read_budget::set(setting.unwrap_or(None));
-    if setting.is_err() {
-        app.session.notify(crate::tl!("The saved whole-read memory cap isn't supported by this version. Using Automatic."), true);
+    match parse(&saved) {
+        Saved::Read(setting) => {
+            let _ = read_budget::set(setting);
+        }
+        Saved::Damaged => {
+            let _ = read_budget::set(None);
+            app.session.notify(crate::tl!("The saved whole-read memory cap couldn't be read. Using Automatic."), true);
+        }
+        // A value this version can't read is left in the store. It starts in Automatic.
+        Saved::Newer => {
+            let _ = read_budget::set(None);
+            app.session.notify(crate::tl!("The saved whole-read memory cap isn't supported by this version. Using Automatic."), true);
+        }
     }
 }
 
@@ -39,7 +62,7 @@ fn save(app: &mut RustGisApp, cap_mib: Option<u64>) {
     if let Some(update) = &app.services.update_pref {
         let mut unreadable = false;
         let outcome = update(PREF, &mut |held| {
-            unreadable = held.is_some_and(|text| parse(text).is_err());
+            unreadable = held.is_some_and(|text| matches!(parse(text), Saved::Newer));
             (!unreadable && held != Some(value.as_str())).then(|| value.clone())
         });
         if unreadable || outcome == PrefUpdate::Refused {
@@ -49,7 +72,7 @@ fn save(app: &mut RustGisApp, cap_mib: Option<u64>) {
         }
     } else {
         let held = app.services.load_pref.as_ref().and_then(|load| load(PREF));
-        if held.is_some_and(|text| parse(&text).is_err()) {
+        if held.is_some_and(|text| matches!(parse(&text), Saved::Newer)) {
             newer_notice(app);
         } else if let Some(save) = &app.services.save_pref {
             save(PREF, &value);

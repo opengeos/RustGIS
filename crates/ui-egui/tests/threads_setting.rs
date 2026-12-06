@@ -91,5 +91,16 @@ fn read_budget_restores_known_preferences_and_preserves_newer_ones() {
         assert_eq!(prefs.lock().unwrap()[KEY], "v2:adaptive");
         assert!(older.session.notices.iter().any(|n| n.text.contains("changed for this run")));
         read_budget::set(None).unwrap();
+
+        // A value of this version that doesn't parse is damaged, not newer: Automatic, and a save replaces it.
+        for damaged in ["v1:0", "v1:abc", "v1:-5"] {
+            prefs.lock().unwrap().insert(KEY.into(), damaged.into());
+            let mut app = start(&prefs, desktop);
+            assert_eq!(app.run("ui.readBudget", Value::Null).unwrap()["mib"], Value::Null, "{damaged}");
+            assert!(app.session.notices.iter().any(|n| n.text.contains("couldn't be read")), "{damaged}");
+            app.run("ui.readBudget", json!({"mib": 512})).unwrap();
+            assert_eq!(prefs.lock().unwrap()[KEY], "v1:512", "{damaged}");
+            read_budget::set(None).unwrap();
+        }
     }
 }
