@@ -5,6 +5,9 @@ use crate::{Project, Session, sample};
 
 #[path = "tests/drop_shadow.rs"]
 mod drop_shadow;
+#[path = "tests/raster_palette.rs"]
+mod raster_palette;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/export_own_source.rs"]
 mod export_own_source;
@@ -25573,6 +25576,28 @@ fn panel_input_notices_are_not_repeated_after_a_download_retry() {
     assert!(ran[0].1.is_ok(), "{ran:?}");
     let notices = session.notices_since(mark).iter().filter(|notice| notice.text.contains("clamped or reordered")).collect::<Vec<_>>();
     assert_eq!(notices.len(), 1, "{notices:?}");
+    rustgis_plugins::unload(id);
+}
+
+/// On the desktop window's thread a WebAssembly command with a long `timeout` runs without a clock
+/// (its `timeout` is dropped there), so what stops a spinning one is its fuel: its error says so,
+/// and doesn't claim the app's two minutes did.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_wasm_command_out_of_fuel_on_the_window_thread_is_not_blamed_on_the_two_minutes() {
+    let id = "eng-fuel-window";
+    let mut manifest: Value = serde_json::from_str(&rustgis_plugins::testing::manifest(id, &[])).unwrap();
+    manifest["commands"][2]["timeout"] = json!(600);
+    let wasm = rustgis_plugins::testing::wasm();
+    let package = rustgis_plugins::testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &wasm)]);
+    rustgis_plugins::load(rustgis_plugins::Package::from_zip(&package).unwrap(), "test").unwrap();
+    for on_window_thread in [true, false] {
+        let mut s = world();
+        s.on_window_thread = on_window_thread;
+        let e = s.run(&format!("plugin:{id}/s"), &json!({})).unwrap_err();
+        assert!(e.contains("used its 500 million instructions and was stopped") && e.contains("layer.addUrl"), "{on_window_thread}: {e}");
+        assert!(!e.contains("after 120 seconds") && !e.contains("on the command line"), "{on_window_thread}: {e}");
+    }
     rustgis_plugins::unload(id);
 }
 
@@ -71271,6 +71296,12 @@ fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
     // A field of numbers as it is: an empty one counts nothing, as in QGIS.
     assert_eq!(heat(&s).unwrap().weight.as_deref(), Some("value"), "{r}");
     assert!(!r["notes"].to_string().contains("diagrams"), "{r}");
+    // The heat map the layer had (the first style's) is replaced by the second's: said; the same
+    // style again replaces nothing, so says nothing.
+    assert!(r["notes"].to_string().contains("the layer's own heat map settings, which the style's heat map replaces"), "{r}");
+    let again =
+        s.run("style.importQgis", &json!({"layer": "shops", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")})).unwrap();
+    assert!(!again["notes"].to_string().contains("heat map settings"), "{again}");
     // A diagram doesn't show over the heat map, where QGIS draws it: said.
     s.run("layer.diagram", &json!({"layer": "shops", "kind": "pie", "fields": ["value"]})).unwrap();
     let r =
