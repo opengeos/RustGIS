@@ -10,14 +10,15 @@ description: Style a layer by its data (graduated colours, categories, proportio
 2. Style it with `run_command` `layer.symbology`:
    - Numbers: `{"layer": L, "type": "graduated", "field": F, "classes": 5, "method": "naturalBreaks"}`, with an
      optional `"ramp"`. `headTailBreaks` suits a few very large values among many small ones, and `"breaks": [upper
-     bounds]` sets the classes by hand; `search_commands` lists the other methods.
-   - Where the field is yours to choose, shade areas by a rate or a density (per person, per km²), so a big area
-     doesn't read as "more"; a field the user names is the one to use. `"field"` takes a field, not an
+     bounds]` in place of `"method"` sets the classes by hand; `search_commands` lists the other methods.
+   - Where the field is yours to choose, shade areas by a rate or a density (per person, per km²), so a big
+     area doesn't read as "more"; a field the user names is the one to use. `"field"` takes a field, not an
      expression, so write the rate first: `edit.addField` (`"type": "double"`), then `edit.calculateField`
-     (e.g. `"expression": "population / area('km2')"`), and style that field. Name the new field in your reply,
-     and ask first when the request doesn't make clear which rate. A count or a size suits
-     `"type": "proportional"`; `"minSize"` and `"maxSize"` (points, 4 and 28 by default) keep
-     crowded markers apart.
+     (e.g. `"expression": "population / area('km2')"`), and style that field. `edit.calculateField` fills only
+     the selected features when there is a selection, so run `select.clear` first unless the user asked about
+     those features. Name the new field in your reply, and ask first when the request doesn't make clear which
+     rate. A count or a size suits `"type": "proportional"`, which needs points (for areas, `featureToPoint`
+     first); `"minSize"` and `"maxSize"` (points, 4 and 28 by default) keep crowded markers apart.
    - Categories: `{"layer": L, "type": "unique", "field": F}`. More than about 12 categories is hard to read, so
      suggest grouping first.
    - Colours: `layer.ramp` changes the ramp afterwards (`search_commands` "color scheme" for the names).

@@ -15,7 +15,8 @@ Based on the RustGIS user guide, Analysis › Geoprocessing tools
    - overlay: `clip`, `erase`, `intersect` (the parts inside each overlay polygon, with both layers'
      attributes), `identity` (the same, plus the parts outside every overlay polygon), `union` (two
      polygon layers: every piece either covers), `symmetricalDifference` (the pieces only one covers),
-     `update` (one layer's polygons laid over the other's), `split` (one clipped layer per split polygon)
+     `update` (one layer's polygons laid over the other's), `split` (one clipped layer per split polygon, or per
+     value of its `field`)
    - generalization: `dissolve`, `simplify`
    - geometry: `convexHull`, `featureToPoint`, `featureVerticesToPoints`, `pointsAlongLines`,
      `xyTableToPoint`, `calculateGeometry`, `polygonToLine`, `splitLineAtVertices`,
