@@ -8536,6 +8536,11 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
     {
         send(app, if on { json!({}) } else { json!(false) });
     }
+    // Turned off, its controls aren't drawn even in this frame, where the rock read at its start
+    // is still on: one of them sending the rock now would turn it on again (#3919).
+    if !on {
+        return;
+    }
     let Some(rock) = rock else { return };
     egui::Grid::new(("relief_rock", layer)).num_columns(2).spacing(vec2(10.0, 4.0)).show(ui, |ui| {
         for (label, v, which) in [("From", rock.from, 0), ("To", rock.to, 1)] {
@@ -12422,6 +12427,28 @@ pub(crate) mod tests {
         let at = h.get_by_role_and_label(Role::CheckBox, "Rock on steep slopes").rect().center();
         press_and_release(&mut h, at);
         assert!(!ticked(&h, "Rock on steep slopes"), "Rock turned off in the same frame stays off");
+        // Rock turned off: in the very frame of the click, its controls (From, To and its colour)
+        // aren't drawn, so none of them can send the rock, and turn it on again, in that frame.
+        let at = h.get_by_role_and_label(Role::CheckBox, "Rock on steep slopes").rect().center();
+        press_and_release(&mut h, at);
+        assert!(ticked(&h, "Rock on steep slopes") && h.query_by_label("From").is_some(), "Rock on again, with its controls");
+        let at = h.get_by_role_and_label(Role::CheckBox, "Rock on steep slopes").rect().center();
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.step();
+        assert!(!ticked(&h, "Rock on steep slopes"), "the click turns Rock off");
+        assert!(
+            h.query_by_label("From").is_none() && h.query_by_label("To").is_none() && h.query_by_label("Color").is_none(),
+            "no rock control in the frame Rock is turned off in"
+        );
+        h.run_steps(3);
         // The azimuth typed, then another renderer picked by a click on its block (the first,
         // Stretch, right below "Primary symbology") in the same frame: the layer becomes a
         // Stretch, not a Shaded Relief again by the field committing after it.
