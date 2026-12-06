@@ -124,7 +124,7 @@ impl Project {
         // A coordinate system whose PROJ definition, which an older reader reads, doesn't place
         // points as its WKT does (angles in grads, a datum transformation the definition can't
         // hold).
-        if project_needs_wkt(self) {
+        if project_needs_wkt(self) && !required.contains(&"crs-wkt") {
             required.push("crs-wkt");
         }
         required
@@ -2173,7 +2173,8 @@ fn svg_picture(p: rustgis_map::Picture) -> bool {
 }
 
 /// Use the executor's line grammar; comments/invalid lines are not executable commands, and
-/// script_line refuses nested scripts, so this check cannot recurse through script.run.
+/// script_line refuses nested scripts, so this check cannot recurse through script.run. The one
+/// level it reads further is the steps a line creates ([`created_task_steps_use`]).
 fn script_uses(script: &str, uses: impl Fn(&str, &Value) -> bool) -> bool {
     script_lines_use(script, |id, params| command_uses(&uses, id, params))
 }
@@ -2256,12 +2257,18 @@ fn created_task_steps_use(id: &str, params: &Value, uses: &impl Fn(&str, &Value)
     })
 }
 
-/// Whether a script that a created step runs creates task steps again.
+/// Whether a script that a created step runs creates task steps again: a line whose steps name a
+/// command a task runs, as a created step is read ([`created_task_steps_use`]). One that can't be
+/// taken as a step, such as a bare `task.addStep`, creates nothing.
 fn creates_steps_two_levels_down(id: &str, params: &Value) -> bool {
+    let takes_a_step = |step: &Value| {
+        let (command, _) = created_step(step);
+        !command.is_empty() && read_as_task_step(command)
+    };
     created_steps(id, params)
         .iter()
         .filter_map(created_script)
-        .any(|script| script_lines_use(script, |id, params| !created_steps(id, params).is_empty()))
+        .any(|script| script_lines_use(script, |id, params| created_steps(id, params).iter().any(takes_a_step)))
 }
 
 /// A `model.new`'s inline `steps` read as it reads them: an array of `{tool, params}`, at most
@@ -3694,6 +3701,16 @@ mod tests {
                 json!({"title": "E", "command": "share.exportTable", "params": {"path": "a.csv", "sort": "name"}}),
                 Some("table-export-order"),
             ),
+            // A created `model.new` with inline steps, and a created script that holds a graph or isn't text.
+            (
+                json!({"title": "M", "command": "model.new", "params": {"steps": [{"tool": "a5Grid", "params": {"system": "H3"}}]}}),
+                Some("dggs-system"),
+            ),
+            (
+                json!({"title": "R", "command": "script.run", "params": {"script": format!("model.run {}", graph_of_one_tool("a5Grid", json!({"system": "H3"})))}}),
+                Some("dggs-system"),
+            ),
+            (json!({"title": "T", "command": "script.run", "params": {"script": 7}}), None),
             // A task doesn't run a task command, so what a created `task.new` would create isn't read;
             // a created `task.import` is read as a saved one is (#3476).
             (json!({"title": "N", "command": "task.new", "params": {"steps": [weigh(9)]}}), None),
@@ -3796,7 +3813,29 @@ mod tests {
         ]}]);
         let project = Project::from_json(&document.to_string()).unwrap();
         assert_eq!(needs(&serde_json::to_value(&project).unwrap().get("requires").cloned()), all);
+        // Everything is required already, so `requires` can't show that the walk went on to the
+        // second cell: the texts it read can. The project it opened is one of them.
+        let reads = OpenedReads::default();
+        let _ = project.required_capabilities_at(0, &reads);
+        assert!(reads.read.borrow().values().any(|texts| !texts.is_empty()), "the document a later cell opens is read");
 
+        // A name that a project's own coordinate system also asks for is said once.
+        let mut own = serde_json::from_str::<Value>(include_str!("../../../schema/fixtures/crs_wkt_required.rgis")).unwrap();
+        own["notebooks"] = document["notebooks"].clone();
+        let own = Project::from_json(&own.to_string()).unwrap();
+        let said = serde_json::to_value(&own).unwrap()["requires"].as_array().unwrap().clone();
+        assert_eq!(said.iter().filter(|name| *name == "crs-wkt").count(), 1, "{said:?}");
+
+        // What a second-level `task.addStep` can't take as a step leaves nothing unread, as for `task.new`.
+        for line in [
+            "task.addStep".to_string(),
+            "task.addStep {}".to_string(),
+            r#"task.addStep {"title":"A"}"#.to_string(),
+            r#"task.addStep {"title":"A","command":"task.new"}"#.to_string(),
+        ] {
+            let nest = format!("task.new {}", json!({"steps": [script_step(&line)]}));
+            assert!(task_capabilities(&[task_step(script_step(&nest))]).is_empty(), "{line}");
+        }
         // A second-level command that creates no step leaves nothing unread.
         let many = json!({"steps": vec![json!({"title": "P", "command": "map.zoomIn"}); crate::cmd::items::MAX_TASK_STEPS + 1]});
         for line in ["task.new {}".to_string(), r#"task.new {"steps":[]}"#.to_string(), format!("task.new {many}")] {
