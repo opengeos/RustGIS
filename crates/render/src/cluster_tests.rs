@@ -121,3 +121,31 @@ fn a_clusters_number_stays_upright_when_the_map_turns() {
         assert!(x1 - x0 > y1 - y0, "at {bearing}°: {}×{} px, turned", x1 - x0, y1 - y0);
     }
 }
+
+/// On the globe, whose features are in longitude/latitude, the points group as on the flat map at
+/// the view's scale, as the map's hit tests group them: the near pair as one circle at its middle,
+/// the far point alone, and a click on the circle reaching the pair.
+#[test]
+fn on_the_globe_points_group_as_the_hit_tests_do() {
+    let red = Rgba::rgb(220, 20, 20);
+    let c = Cluster { distance: 40.0, size: 10.0, fill: Some(red), count: None, ..Cluster::default() };
+    let mut m = points(&[-15.0, 15.0, 80.0], c);
+    m.projection = rustgis_map::Projection::Globe;
+    let own = m.layers[0].symbol(0).fill;
+    let v = view(10.0);
+    let r = render(&mut m, &v).unwrap();
+    let mid = at(&r, 0);
+    assert!(mid.red() > 200 && mid.green() < 40 && mid.blue() < 40, "{mid:?}");
+    assert!(blank(at(&r, -15)) && blank(at(&r, 15)), "{:?} {:?}", at(&r, -15), at(&r, 15));
+    // (The globe's shading tints it a little.)
+    let alone = at(&r, 80);
+    assert!(
+        alone.red().abs_diff(own.r()) < 16 && alone.green().abs_diff(own.g()) < 16 && alone.blue().abs_diff(own.b()) < 16,
+        "{alone:?} {own:?}"
+    );
+    m.camera = v.camera;
+    let id = m.layers[0].id;
+    let mut hits = m.hits_at(rustgis_geom::lonlat_to_merc(Coord::new(0.0, 0.0)), 5.0 * 10.0, 1e5, |_| true, false, 10);
+    hits.sort_unstable();
+    assert_eq!(hits, vec![(id, 0), (id, 1)]);
+}

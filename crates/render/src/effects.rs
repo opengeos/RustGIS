@@ -100,6 +100,9 @@ impl AggregationBins {
 #[derive(Default)]
 pub(crate) struct ClusterGroups {
     grouping: Option<ClusterGrouping>,
+    /// On the globe, whose features are in longitude/latitude, the flat map's projection the
+    /// points are grouped in, as the map's hit tests group them; None on the flat map.
+    plane: Option<rustgis_map::projection::Flat>,
     /// By cluster: its points' colour while they share one (None once they don't), and whether
     /// any of them is selected.
     fills: Vec<Option<Rgba>>,
@@ -108,7 +111,8 @@ pub(crate) struct ClusterGroups {
 
 impl ClusterGroups {
     /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates (those of
-    /// `geoms`): each point that joins another is left out of `rows`, so the layer draws only
+    /// `geoms`, or on the globe, where `geoms` are in longitude/latitude, those `plane` projects
+    /// them to): each point that joins another is left out of `rows`, so the layer draws only
     /// those alone. `fill` gives a row's colour, `selected` whether it is selected.
     ///
     /// A layer read in parts groups each part's points with the clusters before it: a point
@@ -119,14 +123,24 @@ impl ClusterGroups {
         geoms: &[Option<&Geometry>],
         rows: &mut [bool],
         distance: f64,
+        plane: Option<&rustgis_map::projection::Flat>,
         fill: impl Fn(usize) -> Rgba,
         selected: impl Fn(usize) -> bool,
     ) {
+        if self.grouping.is_none() {
+            self.plane = plane.cloned();
+        }
         let grouping = self.grouping.get_or_insert_with(|| ClusterGrouping::new(distance));
         // The cluster each of the chunk's points went to, to leave out those not alone.
         let mut joined: Vec<(usize, usize)> = Vec::new();
         for (row, g) in geoms.iter().enumerate() {
             let Some(c) = g.and_then(rustgis_map::effects::cluster_point) else { continue };
+            let Some(c) = (match &self.plane {
+                Some(f) => f.forward_checked(c),
+                None => Some(c),
+            }) else {
+                continue;
+            };
             if rows.get(row) != Some(&true) {
                 continue;
             }
@@ -161,7 +175,14 @@ impl ClusterGroups {
         let (w, h) = (pm.width() as f32, pm.height() as f32);
         for (k, gr) in grouping.groups().iter().enumerate().filter(|(_, g)| g.count > 1) {
             let (mx, my) = gr.middle();
-            let (x, y) = ctx.px(rustgis_data::Coord::new(mx, my));
+            let m = rustgis_data::Coord::new(mx, my);
+            let Some(m) = (match &self.plane {
+                Some(f) => f.inverse(m),
+                None => Some(m),
+            }) else {
+                continue;
+            };
+            let (x, y) = ctx.px(m);
             if !(x.is_finite() && y.is_finite()) || x < -reach || y < -reach || x > w + reach || y > h + reach {
                 continue;
             }

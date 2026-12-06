@@ -6412,11 +6412,12 @@ fn render_frame(
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             if let Some(c) = layer.clusters() {
                 // In the map's coordinates at the view's map units a pixel, as the map's hit tests
-                // group them (on the globe too, so a click reaches the points of the circle drawn).
+                // group them (on the globe too, its lon/lat points projected as the flat map's, so a
+                // click reaches the points of the circle drawn).
                 let (points, _) = c.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let fill = |r: usize| styler.symbol(r).fill;
-                clusters.add(&geoms, &mut rows, points * view.camera.res, fill, |r| picked.contains(&r));
+                clusters.add(&geoms, &mut rows, points * view.camera.res, globe.is_some().then_some(&flat), fill, |r| picked.contains(&r));
                 cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
             }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,

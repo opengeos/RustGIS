@@ -339,7 +339,7 @@ impl ClusterGrouping {
 pub fn cluster_point(g: &rustgis_data::Geometry) -> Option<rustgis_data::Coord> {
     match g {
         rustgis_data::Geometry::Point(c) => Some(*c),
-        rustgis_data::Geometry::MultiPoint(v) if v.len() == 1 => Some(v[0]),
+        rustgis_data::Geometry::MultiPoint(v) if v.len() == 1 => v.first().copied(),
         // A multipoint of several points is drawn as it is: one place for all would hide those
         // apart from the others under a cluster's circle.
         _ => None,
