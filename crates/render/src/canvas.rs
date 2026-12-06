@@ -155,6 +155,27 @@ impl Canvas {
         self.rec.map(|r| r.drawing)
     }
 
+    /// What a recording canvas kept, drawn back onto its own pixels (empty once placed) for `f`
+    /// to read, then cleared: a layer's drop shadow is cast from it ([`crate::shadow`]). `None`
+    /// on one that doesn't record.
+    pub(crate) fn with_replayed<R>(&mut self, f: impl FnOnce(&Pixmap) -> R) -> Option<R> {
+        self.flush();
+        let Some(r) = &self.rec else { return None };
+        r.drawing.replay_onto(&mut self.pm);
+        let read = f(&self.pm);
+        self.pm.fill(tiny_skia::Color::TRANSPARENT);
+        Some(read)
+    }
+
+    /// Keeps `pic`, its top left at (`x`, `y`) on the canvas's pixels, beneath everything a
+    /// recording canvas kept: a layer's drop shadow under its vectors ([`crate::shadow`]).
+    pub(crate) fn keep_beneath(&mut self, pic: PixmapRef, x: i32, y: i32) {
+        self.flush();
+        if let Some(r) = &mut self.rec {
+            r.drawing.image_beneath(pic, Transform::from_translate(x as f32, y as f32));
+        }
+    }
+
     /// Its width in pixels.
     pub fn width(&self) -> u32 {
         self.pm.width()

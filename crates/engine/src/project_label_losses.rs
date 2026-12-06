@@ -492,6 +492,38 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
         .collect()
 }
 
+/// One notice a kind, each a `changed.repaired` loss, for the drop shadows of `layers` (#3734) not
+/// drawn as saved: one edited by hand out of range, drawn held to it and kept as saved until the
+/// shadow is next changed, and one saved with a raster layer, which casts none.
+pub(crate) fn shadow_notices<'a>(
+    layers: impl Iterator<Item = &'a rustgis_map::Layer>,
+) -> Vec<(rustgis_data::loss::LossCode, crate::notice_text::NoticeText)> {
+    let (mut held, mut raster) = (Vec::new(), Vec::new());
+    for l in layers {
+        match l.shadow {
+            Some(_) if l.is_raster() => raster.push(&l.name),
+            Some(sh) if sh.check().is_err() => held.push(&l.name),
+            _ => {}
+        }
+    }
+    let mut notices = Vec::new();
+    if !held.is_empty() {
+        notices.push(format!(
+            "{} layer(s) ({}): the drop shadow's offset, blur or opacity is out of range, so it is drawn held to its range (the next change to the shadow keeps that)",
+            held.len(),
+            names(&held)
+        ));
+    }
+    if !raster.is_empty() {
+        notices.push(format!(
+            "{} layer(s) ({}): a raster layer casts no drop shadow, so the one saved with it isn't drawn (layer.shadow with \"off\": true clears it)",
+            raster.len(),
+            names(&raster)
+        ));
+    }
+    notices.into_iter().map(|m| (rustgis_data::loss::LossCode::ChangedRepaired, m.into())).collect()
+}
+
 /// The layers a notice names; the rest are counted.
 const MAX_NAMED: usize = 3;
 

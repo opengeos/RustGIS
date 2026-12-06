@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use ab_glyph::{Font, FontRef, GlyphId};
 use rustgis_map::effects::Blend;
-#[cfg(test)]
 use tiny_skia::Pixmap;
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Path, PixmapRef, Transform};
 
@@ -378,6 +377,24 @@ impl Drawing {
         }
     }
 
+    /// Places `image` beneath everything kept so far, the groups still open included (a layer's
+    /// drop shadow, [`crate::shadow`]).
+    pub(crate) fn image_beneath(&mut self, image: PixmapRef, transform: Transform) {
+        let (open, kept) = (std::mem::take(&mut self.open), std::mem::take(&mut self.items));
+        self.image(image, transform, 1.0, true);
+        self.items.extend(kept);
+        self.open = open;
+    }
+
+    /// Draws what is kept so far back onto `pm` ([`replay`]); the items of groups still open are
+    /// drawn as they are, without the group's opacity, blend or clip.
+    pub(crate) fn replay_onto(&self, pm: &mut Pixmap) {
+        replay(&self.items, pm, Transform::identity());
+        for g in &self.open {
+            replay(&g.items, pm, g.transform);
+        }
+    }
+
     /// The items, every group ended.
     pub fn finish(mut self) -> (f32, f32, Vec<Item>) {
         while !self.open.is_empty() {
@@ -514,9 +531,9 @@ pub(crate) fn without_layers(items: Vec<Item>) -> Vec<Item> {
         .collect()
 }
 
-/// Draws `items` (moved by `base`) back onto pixels with tiny-skia: for tests comparing a
-/// recording with what the renderer draws.
-#[cfg(test)]
+/// Draws `items` (moved by `base`) back onto pixels with tiny-skia: for a layer's drop shadow
+/// cast from its recording ([`crate::shadow`]), and for tests comparing a recording with what the
+/// renderer draws.
 pub(crate) fn replay(items: &[Item], pm: &mut Pixmap, base: Transform) {
     use tiny_skia::{GradientStop, Paint, PixmapPaint, Point, SpreadMode};
     let paint = |c: Color| {
@@ -578,15 +595,29 @@ pub(crate) fn replay(items: &[Item], pm: &mut Pixmap, base: Transform) {
                 pm.draw_pixmap(0, 0, pic.as_ref(), &pp, base.pre_concat(image.transform), None);
             }
             Item::Group(g) => {
-                let Some(mut own) = Pixmap::new(pm.width(), pm.height()) else { continue };
-                replay(&g.items, &mut own, base.pre_concat(g.transform));
-                let mask = g.clip.as_ref().and_then(|c| {
-                    let mut m = tiny_skia::Mask::new(pm.width(), pm.height())?;
-                    m.fill_path(&c.path, c.rule, true, base.pre_concat(c.transform));
-                    Some(m)
-                });
+                // Its own pixels over what its clip leaves of the canvas (a polygon's conical
+                // gradient is kept as a picture clipped to it), else over the whole canvas.
+                let Some(canvas) = tiny_skia::IntRect::from_xywh(0, 0, pm.width(), pm.height()) else { continue };
+                let area = match &g.clip {
+                    Some(c) => {
+                        let bounds = c.path.bounds().transform(base.pre_concat(c.transform)).and_then(|r| r.round_out());
+                        match bounds.and_then(|r| r.intersect(&canvas)) {
+                            Some(a) => a,
+                            None => continue,
+                        }
+                    }
+                    None => canvas,
+                };
+                let shift = Transform::from_translate(-(area.x() as f32), -(area.y() as f32));
+                let Some(mut own) = Pixmap::new(area.width(), area.height()) else { continue };
+                replay(&g.items, &mut own, shift.pre_concat(base.pre_concat(g.transform)));
+                if let Some(c) = &g.clip {
+                    let Some(mut m) = tiny_skia::Mask::new(area.width(), area.height()) else { continue };
+                    m.fill_path(&c.path, c.rule, true, shift.pre_concat(base.pre_concat(c.transform)));
+                    own.apply_mask(&m);
+                }
                 let pp = PixmapPaint { opacity: g.opacity, blend_mode: crate::blend_mode(g.blend), ..PixmapPaint::default() };
-                pm.draw_pixmap(0, 0, own.as_ref(), &pp, Transform::identity(), mask.as_ref());
+                pm.draw_pixmap(area.x(), area.y(), own.as_ref(), &pp, Transform::identity(), None);
             }
         }
     }
