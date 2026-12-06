@@ -2229,7 +2229,21 @@ mod tests {
             |pm: &mut Pixmap, view: &View| draw_in_place(pm, address, &raster, &style, None, view, 1., true, place, Lights::default());
         assert!(!draw(&mut pm, &view).unwrap());
         assert!(pm.pixel(1240, 1754).is_some_and(|px| px.alpha() == 255));
+        let held_pixel = pm.pixel(1240, 1754);
+        pm.fill(tiny_skia::Color::TRANSPARENT);
+        let band = OutputBand { rows: (1750, 1760), origin: None, samples: None };
+        assert!(
+            !draw_in_place_region(&mut pm, address, &raster, &style, None, &view, 1., true, place, Lights::default(), Some(&band)).unwrap()
+        );
+        assert_eq!(pm.pixel(1240, 1754), held_pixel);
+        for y in [1749, 1760] {
+            assert!(pm.pixel(1240, y).is_some_and(|px| px.alpha() == 0));
+        }
+        pm.fill(tiny_skia::Color::TRANSPARENT);
         assert!(!export_in_place(&mut pm, address, &raster, &style, None, &view, 1., place, Lights::default()).unwrap());
+        for y in [1749, 1754, 1760] {
+            assert_eq!(pm.pixel(1240, y), held_pixel);
+        }
         let fine = View { camera: Camera::new(camera.center, res * 0.85), ..view };
         assert_eq!(draw(&mut pm, &fine).unwrap_err(), TOO_LARGE);
         assert_eq!(rustgis_tiles::cog::raster::asked(address, 0) + rustgis_tiles::cog::raster::asked(address, 1), 0);

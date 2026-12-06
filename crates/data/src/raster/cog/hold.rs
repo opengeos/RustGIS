@@ -63,7 +63,8 @@ impl HeldLevel {
 /// Hold a local GeoTIFF level under an explicit output budget. Each worker reads from a
 /// verified handle and uses the shared header, one decoder and one compressed chunk buffer.
 /// An individual file read or codec call may block. Cancel and progress are checked between
-/// chunks, and the live file revision is checked again before returning pixels.
+/// chunks, and the live file revision is checked again before returning pixels. The
+/// chunk count is the pixel-read step of the read-ahead's progress.
 pub fn hold_local_level(path: &Path, revision: &FileRevision, header: &Sparse, layout: &Layout, level: usize) -> Result<HeldLevel> {
     let ceiling = if crate::memory::on_phone() { super::super::BROWSER_SAMPLES } else { DESKTOP_SAMPLES };
     let budget = crate::memory::planned(PARALLEL_SAMPLES, ceiling, 4);
@@ -121,6 +122,8 @@ fn hold(
     };
     progress::begin(n);
     progress::check()?;
+    // Walker work is bounded by the number of retained and skipped IFDs in the layout scan.
+    let metadata_ranges = crate::raster::geotiff::metadata_ranges(header.reader(), l.ifd, MAX_LEVELS + MAX_SKIPPED)?;
     crate::provenance::path(path);
     let _memory = memory::Holding::of((cells as u64).saturating_mul(bands as u64).saturating_mul(4));
     let data = (0..bands)
@@ -161,8 +164,13 @@ fn hold(
             let Some(&count) = counts.get(index) else { break };
             if count != 0 {
                 let &at = l.offsets.get(index).filter(|at| **at != 0).ok_or_else(|| err("an overview chunk has bytes but no offset"))?;
-                if at.checked_add(count).is_none_or(|end| end > metadata.len()) {
-                    return Err(err("an overview chunk is outside the file"));
+                let end = at
+                    .checked_add(count)
+                    .filter(|&end| end <= metadata.len())
+                    .ok_or_else(|| err("an overview chunk is outside the file"))?;
+                let before_end = metadata_ranges.partition_point(|range| range.start < end);
+                if before_end.checked_sub(1).and_then(|last| metadata_ranges.get(last)).is_some_and(|range| range.end > at) {
+                    return Err(err("an overview chunk overlaps TIFF metadata"));
                 }
                 {
                     let mut piece = chunk.borrow_mut();
@@ -335,6 +343,23 @@ mod tests {
         let edge = |r: &Raster| r.transform.to_world(f64::from(r.width), f64::from(r.height));
         let (full, reduced) = (edge(&raster), edge(&small));
         assert!((full.x - reduced.x).abs() < 1e-12 && (full.y - reduced.y).abs() < 1e-12);
+    }
+
+    #[test]
+    fn refuses_a_tile_that_overlaps_out_of_line_tiff_metadata() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut bytes = super::super::example(16, 16);
+        let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let count = usize::from(u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()));
+        let entries = bytes[ifd + 2..ifd + 2 + 12 * count].as_chunks_mut::<12>().0;
+        let tag = |entry: &[u8; 12]| u16::from_le_bytes(entry[..2].try_into().unwrap());
+        let tiepoint: [u8; 4] = entries.iter().find(|entry| tag(entry) == 33922).unwrap()[8..12].try_into().unwrap();
+        // The tile now starts inside the GeoTIFF tiepoint array. The file still has
+        // enough bytes for its declared tile count, and the same header parses.
+        entries.iter_mut().find(|entry| tag(entry) == 324).unwrap()[8..12].copy_from_slice(&tiepoint);
+        let (path, revision, header, layout) = fixture(folder.path(), bytes);
+        let result = hold(&path, &revision, &header, &layout, 0, 16 * 16, 1);
+        assert!(result.is_err_and(|error| error.to_string().contains("overlaps TIFF metadata")));
     }
 
     #[test]
