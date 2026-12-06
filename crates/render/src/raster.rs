@@ -417,7 +417,7 @@ fn draw_in_place_region(
         let zoomed_in = in_view(r, view, place, pm.width(), pm.height(), full_res).is_some_and(|w| !w.held_resolves_view());
         return if zoomed_in { Err(TURNED.into()) } else { Ok(false) };
     }
-    let info = match rustgis_tiles::cog::info(address) {
+    let info = match rustgis_tiles::cog::info_for_display(address, r) {
         Ok(Some(info)) => info,
         Ok(None) => {
             if band.is_none() {
@@ -432,12 +432,6 @@ fn draw_in_place_region(
             return Err(e);
         }
     };
-    if let Err(error) = info.check_displayed(r) {
-        if band.is_none() {
-            whole(pm);
-        }
-        return Err(error);
-    }
     let Some(mut want) = in_view(r, view, place, pm.width(), pm.height(), full_res) else {
         whole(pm);
         return Ok(false);

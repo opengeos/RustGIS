@@ -970,7 +970,7 @@ pub struct Raster {
     source_file: Option<std::result::Result<file_revision::FileRevision, String>>,
     /// The adjacent PAM revision and selection retained for paired reads.
     #[cfg(not(target_arch = "wasm32"))]
-    source_pam: Option<pam::Source>,
+    source_pam: Option<pam::Snapshot>,
     /// Whether the pixels come from a reduced-resolution overview: the size, in the file's pixels,
     /// of what was read (the file's, or a part's, [`read_path_part`]).
     pub overview: Option<(u32, u32)>,
@@ -1881,18 +1881,22 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     // The `.aux.xml` sidecar, read first: a no-data value it gives (for a file that has none) keeps
     // those pixels out of the rounded count as they are read.
     #[cfg(not(target_arch = "wasm32"))]
-    let pam_revision = matches!(ext.as_str(), "tif" | "tiff").then(|| pam::Revision::of(path));
+    let snapshot = matches!(ext.as_str(), "tif" | "tiff").then(|| pam::Snapshot::capture(path)).transpose().map_err(DataError::Format)?;
     #[cfg(not(target_arch = "wasm32"))]
-    let (pam, pam_candidate) = pam::read_with_candidate(path);
+    let other_pam = snapshot.is_none().then(|| pam::read(path)).flatten();
+    #[cfg(not(target_arch = "wasm32"))]
+    let pam = snapshot.as_ref().and_then(pam::Snapshot::metadata).or(other_pam.as_ref());
     #[cfg(target_arch = "wasm32")]
-    let pam = pam::read(path);
-    let sidecar_nodata = pam.as_ref().and_then(pam::Pam::nodata);
+    let sidecar = pam::read(path);
+    #[cfg(target_arch = "wasm32")]
+    let pam = sidecar.as_ref();
+    let sidecar_nodata = pam.and_then(pam::Pam::nodata);
     let mut r = match ext.as_str() {
         "tif" | "tiff" => {
             #[cfg(not(target_arch = "wasm32"))]
-            let r = geotiff::read_file_with_pam(path, &name, pam.as_ref())?;
+            let r = geotiff::read_file_with_pam(path, &name, pam, None)?;
             #[cfg(target_arch = "wasm32")]
-            let r = geotiff::read_with_pam(std::io::BufReader::new(crate::provenance::open(path)?), &name, pam.as_ref())?;
+            let r = geotiff::read_with_pam(std::io::BufReader::new(crate::provenance::open(path)?), &name, pam)?;
             r
         }
         "png" | "jpg" | "jpeg" => read_scan(&name, std::io::BufReader::new(crate::provenance::open(path)?))?,
@@ -1933,7 +1937,7 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     // again with the one applied (none, when the bands it has give none), so the rounded count
     // leaves out just its pixels, and a sparse GeoTIFF's missing chunks hold it (#2761). Only an
     // ASCII grid or a GRIB file is read again. GeoTIFF resolves the value once its band count is known.
-    let applied = pam.as_ref().map(|p| p.nodata_within(r.bands.len()));
+    let applied = pam.map(|p| p.nodata_within(r.bands.len()));
     if let Some(nd) = applied
         && nd != sidecar_nodata
         && r.nodata.is_none()
@@ -1947,27 +1951,21 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
             grib::read_with_nodata(std::io::BufReader::new(crate::provenance::open(path)?), &name, nd)?
         };
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(revision) = pam_revision {
-        match revision {
-            Ok(revision) => {
-                revision.check(path).map_err(DataError::Format)?;
-                r.set_pam_source(revision, pam_candidate);
-            }
-            Err(error) => {
-                // A missing revision prevents later paired reads. The PAM reader reports any metadata loss separately.
-                r.lost.push(format!(
-                    "the .aux.xml sidecar revision could not be verified ({error}). Use Reload Data before reading parts of the TIFF"
-                ));
-            }
-        }
-    }
-    if let Some(p) = &pam {
+    if let Some(p) = pam {
         if matches!(ext.as_str(), "tif" | "tiff") {
             r.apply_tiff_pam(p);
         } else {
             r.apply_pam(p, pam::SIDECAR);
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(snapshot) = snapshot {
+        match snapshot.revision() {
+            Ok(_) => snapshot.check(path).map_err(DataError::Format)?,
+            // The pixels can still be displayed. The PAM reader reports any metadata loss separately.
+            Err(error) => r.lost.push(format!("{error}. Use Reload Data before reading parts of the TIFF")),
+        }
+        r.set_pam_snapshot(snapshot);
     }
     if world && matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg") {
         r = apply_world_file(path, r);
@@ -1978,6 +1976,23 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     }
     r.source = Some(path.display().to_string());
     Ok(r)
+}
+
+/// Reads a displayed local TIFF at the finest level that fits, using its admitted metadata.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_displayed_tiff(path: &Path, displayed: &Raster) -> Result<Raster> {
+    displayed.check_original_file(path).map_err(DataError::Format)?;
+    let snapshot = displayed.original_pam_snapshot().map_err(DataError::Format)?;
+    snapshot.record_inputs(path);
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+    let mut raster = geotiff::read_file_with_pam(path, name, snapshot.metadata(), Some(displayed))?;
+    snapshot.check(path).map_err(DataError::Format)?;
+    if let Some(pam) = snapshot.metadata() {
+        raster.apply_tiff_pam(pam);
+    }
+    raster.set_pam_snapshot(snapshot.clone());
+    raster.source = Some(path.display().to_string());
+    Ok(apply_world_file(path, raster))
 }
 
 /// Part of a raster file's image: its left, top, right and bottom edges as fractions of the
@@ -2072,8 +2087,9 @@ pub fn chunk_size(path: &Path) -> Option<(u32, u32)> {
 /// file. `Ok(None)` when the file isn't read so: not a GeoTIFF, one with a world file beside it,
 /// one [`geotiff`] can't read by part (rotated, skewed or without coordinates), or, with
 /// `same_as`, no longer the revision of the file that raster was read from, which the part was
-/// found on. Read the whole file then. A part read at a coarser level says it with `overview`,
-/// the part's size in the file's pixels. Failure to capture the sidecar revision is an error.
+/// found on. A whole-file fallback must still verify the displayed snapshot. A part read at a
+/// coarser level says it with `overview`, the part's size in the file's pixels. Failure to
+/// capture the sidecar revision is an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Raster>) -> Result<Option<PartRead>> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -2088,20 +2104,26 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
         return Ok(None);
     }
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
-    let revision = pam::Revision::of(path).map_err(|error| {
-        DataError::Format(format!(
-            "the .aux.xml sidecar revision could not be verified ({error}). Check sidecar access, then use Reload Data and retry"
-        ))
-    })?;
-    if let Some(original) = same_as
-        && !original.matches_pam_revision(&revision)
-    {
-        return Ok(None);
-    }
-    let pam = pam::read(path);
-    let Some(mut read) = geotiff::read_file_part(path, &name, pam.as_ref(), part, max, same_as)? else { return Ok(None) };
-    revision.check(path).map_err(DataError::Format)?;
-    if let Some(p) = &pam {
+    let snapshot = if let Some(original) = same_as {
+        let revision = pam::Revision::of(path).map_err(|error| {
+            DataError::Format(format!(
+                "the .aux.xml sidecar revision could not be verified ({error}). Check sidecar access, then use Reload Data and retry"
+            ))
+        })?;
+        let Ok(snapshot) = original.original_pam_snapshot() else { return Ok(None) };
+        if snapshot.revision() != Ok(&revision) {
+            return Ok(None);
+        }
+        snapshot.clone()
+    } else {
+        let snapshot = pam::Snapshot::capture(path).map_err(DataError::Format)?;
+        snapshot.revision().map_err(|error| DataError::Format(error.into()))?;
+        snapshot
+    };
+    snapshot.record_inputs(path);
+    let Some(mut read) = geotiff::read_file_part(path, &name, snapshot.metadata(), part, max, same_as)? else { return Ok(None) };
+    snapshot.check(path).map_err(DataError::Format)?;
+    if let Some(p) = snapshot.metadata() {
         read.raster.apply_tiff_pam(p);
     }
     read.raster.source = Some(path.display().to_string());

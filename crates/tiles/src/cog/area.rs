@@ -168,6 +168,15 @@ fn decoded(grid: &Info, index: u32, picked: Vec<Picked>) -> Result<Tile, String>
 pub fn info_blocking(file: &str) -> Result<Arc<Info>, String> {
     wait(|done| info(file, done))
 }
+
+/// Uses the displayed grid when an area's native header needs to be rebuilt.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn info_for_display_blocking(file: &str, raster: &Raster) -> Result<Arc<Info>, String> {
+    let path = split(file).0;
+    let source = HeaderSource::displayed(path, raster)?;
+    ask_again_if_dropped(path);
+    wait(|done| with_info_from(path, crate::cache::ceiling_for(path), source, done))
+}
 #[cfg(not(target_arch = "wasm32"))]
 fn wait<T: Send + 'static>(start: impl FnOnce(Box<dyn FnOnce(Result<T, String>) + Send>)) -> Result<T, String> {
     rustgis_data::progress::check().map_err(|e| e.to_string())?;

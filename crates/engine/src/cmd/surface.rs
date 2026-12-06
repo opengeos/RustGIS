@@ -340,8 +340,7 @@ impl Plan {
             rustgis_data::progress::step(self.prepared.points.len()).map_err(|e| e.to_string())?;
             return self.complete(None);
         }
-        self.original()?;
-        let info = cog::area::info_blocking(&self.path)?;
+        let info = cog::area::info_for_display_blocking(&self.path, self.original()?)?;
         let to = self.operation(&info)?;
         for i in 0..self.prepared.points.len() {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;

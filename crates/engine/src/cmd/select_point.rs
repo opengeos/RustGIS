@@ -125,6 +125,7 @@ impl Plan {
             let path = pick.path.clone();
             let answer = match &pick.raster {
                 Some(raster) => cog::point_from_displayed_blocking(path, self.at, raster),
+                None if cog::is_local_file(&path) => Err("The raster pixels are unavailable. Use Reload Data, then identify again.".into()),
                 None => cog::point_from_file_blocking(path, self.at),
             };
             rustgis_data::progress::step(1).map_err(|e| e.to_string())?;

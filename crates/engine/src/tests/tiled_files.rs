@@ -471,8 +471,7 @@ fn thousandths(dir: &std::path::Path) -> String {
 
 /// Clip by extent of a layer read in place reads only the part of its file under the extent
 /// (#2865): the clip is the one made of the file held whole, to the pixel, and the file isn't
-/// read whole for it. A file replaced since the layer read it is read whole, so the clip is of the
-/// file as it is.
+/// read whole for it. Reloading a replaced file admits its new grid before clipping it.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_clip_by_extent_reads_only_its_part_of_a_tiled_file() {
@@ -522,17 +521,18 @@ fn a_clip_by_extent_reads_only_its_part_of_a_tiled_file() {
     let notes = said(&s, mark);
     let note = "Process: read at the finest level each can hold: checks at its 500 × 500 overview of the 1000 × 1000 raster, a 62 × 177 part of it";
     assert!(notes.iter().any(|n| n == note), "{notes:?}");
-    // The file replaced by one a twentieth of a degree east: read whole, and clipped where it is.
+    // An externally replaced source requires reload before clipping the new file.
     const N: u32 = 1000;
+    let band = (0..N * N).map(|i| (i % 251) as f32).collect::<Vec<_>>();
     let shifted = Raster::new(
         "checks",
         N,
         N,
-        vec![(0..N * N).map(|i| (i % 251) as f32).collect()],
+        vec![band.clone(), band.clone(), band],
         GeoTransform { origin_x: 10.05, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 },
         Crs::LonLat,
         None,
-        ColorHint::Gray,
+        ColorHint::Rgb { alpha: false },
         "UInt8",
     )
     .unwrap();
@@ -540,8 +540,12 @@ fn a_clip_by_extent_reads_only_its_part_of_a_tiled_file() {
     let extent = [10.3, 45.55, 10.42, 45.9];
     s.run("layer.remove", &json!({"layer": "clip"})).ok();
     let before = reads();
+    let error = s.run("raster.process", &clip(extent)).unwrap_err();
+    assert!(error.contains("Reload Data"), "{error}");
+    assert_eq!(reads(), before);
+    assert!(s.map().layer_by_name("clip").is_none());
+    s.run("layer.reloadData", &json!({"layer":"checks"})).unwrap();
     s.run("raster.process", &clip(extent)).unwrap();
-    assert_eq!(reads(), before + 1, "a replaced file is read whole");
     let (got, want) = (raster(&s, "clip").data.clone().unwrap(), whole(extent));
     assert_eq!((got.width, got.height, got.transform), (want.width, want.height, want.transform));
     assert!(got.bands[0].data == want.bands[0].data, "the clip is of the file as it is now");
@@ -885,6 +889,50 @@ fn pam_companions_reserve_streamed_output_names_until_installation() {
     for sidecar in [long, short, late] {
         assert_eq!(std::fs::read_to_string(sidecar).unwrap(), prior);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_snapshot_gives_the_same_grid_to_local_overview_original_and_partial_reads() {
+    use crate::render::rustgis_tiles::cog;
+    use rustgis_data::raster::{Part, read_displayed_tiff, read_path, read_path_part};
+
+    let dir = dir("pam-snapshot");
+    let path = dir.join("pam.tif");
+    std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
+    std::fs::write(
+        path.with_extension("tif.aux.xml"),
+        "<PAMDataset><SRS>EPSG:3857</SRS><GeoTransform>100,2,0,200,0,-2</GeoTransform></PAMDataset>",
+    )
+    .unwrap();
+    let address = path.to_str().unwrap();
+    let info = cog::area::info_blocking(address).unwrap();
+    let held = cog::raster::local_overview_blocking(address, info.clone()).unwrap();
+    let whole = read_path(&path).unwrap();
+    let expected = GeoTransform { origin_x: 100., origin_y: 200., pixel_width: 2., pixel_height: -2. };
+    assert_eq!((info.layout.transform, whole.transform), (expected, expected));
+    assert_eq!((info.layout.crs, whole.crs, held.crs), (Crs::WebMercator, Crs::WebMercator, Crs::WebMercator));
+    assert_eq!((held.transform.origin_x, held.transform.origin_y), (100., 200.));
+    let original = held.read_original_image_grid(&std::fs::File::open(&path).unwrap(), &path).unwrap();
+    assert_eq!((original.crs(), original.affine()), (Crs::WebMercator, [100., 2., 0., 200., 0., -2.]));
+    let part = Part::pixels((0, 8), (0, 8), (32, 32)).unwrap();
+    let partial = read_path_part(&path, part, 1024, Some(&held)).unwrap().unwrap();
+    assert_eq!((partial.grid.0, partial.raster.crs), (expected, Crs::WebMercator));
+    let reopened = read_displayed_tiff(&path, &held).unwrap();
+    assert_eq!((reopened.transform, reopened.crs), (expected, Crs::WebMercator));
+    let original_pixel = crate::geom::Coord::new(105., 193.);
+    let location = Crs::WebMercator.transformer().unwrap().to_lonlat(original_pixel).unwrap();
+    cog::forget_local_file(address);
+    let identified = cog::point_from_displayed_blocking(address.to_owned(), location, &held).unwrap().unwrap();
+    assert_eq!((identified.col, identified.row, identified.values[0]), (2, 3, whole.value(0, 2, 3)));
+    let mut session = Session::new(Project::default());
+    let id = session.map_mut().add_raster("pam", rustgis_map::RasterLayer::tiled_file(held, address.to_owned()));
+    let frame: crate::box_edit::Frame = serde_json::from_value(session.run("raster.imageGrid", &json!({"layer":id})).unwrap()).unwrap();
+    assert_eq!((frame.epsg, frame.width, frame.height, frame.affine), (3857, 32, 32, [100., 2., 0., 200., 0., -2.]));
+    session.run("raster.function", &json!({"layer":id,"function":"bandMath","expression":"b1","name":"output"})).unwrap();
+    let output = raster(&session, "output").data.as_deref().unwrap();
+    assert_eq!((output.transform, output.crs), (expected, Crs::WebMercator));
+    cog::forget_local_file(address);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

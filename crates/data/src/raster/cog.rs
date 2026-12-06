@@ -242,7 +242,7 @@ pub struct Layout {
     pub nodata: Option<f64>,
     /// The no-data value as the file writes it, whose samples aren't counted as rounded.
     pub(crate) nodata_exact: Option<super::Exact>,
-    sidecar: Option<super::pam::Pam>,
+    sidecar: Option<Arc<super::pam::Pam>>,
     // A metadata precedence notice, independent of the header losses that can block admission.
     /// Overrides are reported on the resulting raster, including when it can be read in place.
     pam_override: Option<crate::loss::Note>,
@@ -393,8 +393,13 @@ pub fn layout(bytes: &Sparse) -> Result<Parse> {
     layout_with_pam(bytes, None)
 }
 
-/// Parse using the adjacent metadata captured before the original-grid reader starts.
+/// Parse using the adjacent metadata captured before the layout reader starts.
 pub fn layout_with_pam(bytes: &Sparse, pam: Option<&super::pam::Pam>) -> Result<Parse> {
+    layout_with_shared_pam(bytes, pam.cloned().map(Arc::new).as_ref())
+}
+
+/// Parse while sharing the adjacent metadata with the local TIFF's retained snapshot.
+pub fn layout_with_shared_pam(bytes: &Sparse, pam: Option<&Arc<super::pam::Pam>>) -> Result<Parse> {
     let r = bytes.reader();
     let watch = r.clone();
     match read_layout(r, pam) {
@@ -408,7 +413,8 @@ pub fn layout_with_pam(bytes: &Sparse, pam: Option<&super::pam::Pam>) -> Result<
 
 /// Read the full image header without fetching its pixels, retaining the file metadata that
 /// whole-file and windowed reads need to choose the same default appearance.
-fn read_layout(r: Sparse, pam: Option<&super::pam::Pam>) -> Result<Parse> {
+fn read_layout(r: Sparse, sidecar: Option<&Arc<super::pam::Pam>>) -> Result<Parse> {
+    let pam = sidecar.map(Arc::as_ref);
     // The same bytes, to tell a tag not read yet from one that is broken.
     let seen = r.clone();
     let rd = super::geotiff::reader(r).map_err(err)?;
@@ -783,7 +789,7 @@ fn read_layout(r: Sparse, pam: Option<&super::pam::Pam>) -> Result<Parse> {
         transform: geo.transform,
         nodata: nodata_exact.map(super::Exact::wide),
         nodata_exact,
-        sidecar: pam.cloned(),
+        sidecar: sidecar.cloned(),
         pam_override: geo.pam_override,
         bands,
         color,

@@ -317,7 +317,7 @@ impl Plan {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn read(self) -> Result<spectral_point::Prepared, String> {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        let info = cog::area::info_blocking(&self.path)?;
+        let info = cog::area::info_for_display_blocking(&self.path, &self.raster)?;
         let mut scan = Scan::new(self, info)?;
         while let Some(index) = scan.next()? {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;

@@ -346,7 +346,7 @@ fn mdi_text<'a>(node: roxmltree::Node<'a, '_>, key: &str) -> Option<&'a str> {
 
 /// Which adjacent name supplied the metadata for a displayed TIFF.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Candidate {
+enum Candidate {
     Appended,
     Replaced,
 }
@@ -373,9 +373,68 @@ pub fn sidecar_paths(path: &Path) -> Vec<PathBuf> {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
-pub(super) struct Source {
-    pub(super) revision: Revision,
-    pub(super) candidate: Option<Candidate>,
+pub struct Snapshot {
+    revision: Result<Revision, String>,
+    selected: Option<std::sync::Arc<PathBuf>>,
+    parsed: Option<std::sync::Arc<Pam>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Snapshot {
+    /// Resolves the adjacent names once, with the filesystem revision checked around parsing.
+    /// If the initial revision is unavailable, the whole-file reader can still report and use
+    /// what it read. Later reads which must pair with those pixels require a verified revision.
+    pub fn capture(path: &Path) -> Result<Self, String> {
+        let revision = Revision::of(path).map_err(|error| format!("the .aux.xml sidecar revision could not be verified ({error})"));
+        let (parsed, selected) = read_with_path(path);
+        if let Ok(revision) = &revision {
+            revision.check(path)?;
+        }
+        let selected = selected.map(|path| std::sync::Arc::new(std::path::absolute(&path).unwrap_or(path)));
+        Ok(Self { revision, selected, parsed: parsed.map(std::sync::Arc::new) })
+    }
+
+    pub(super) fn embedded_only() -> Self {
+        Self { revision: Ok(Revision::embedded_only()), selected: None, parsed: None }
+    }
+
+    pub fn revision(&self) -> Result<&Revision, &str> {
+        self.revision.as_ref().map_err(String::as_str)
+    }
+
+    pub fn current(&self, path: &Path) -> bool {
+        self.revision().is_ok_and(|revision| revision.current(path))
+    }
+
+    pub fn check(&self, path: &Path) -> Result<(), String> {
+        self.revision().map_err(|error| format!("{error}. Check sidecar access, then use Reload Data and retry"))?.check(path)
+    }
+
+    /// Both the revisions and the chosen candidate must agree, including after a cache eviction.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.selected == other.selected && matches!((self.revision(), other.revision()), (Ok(a), Ok(b)) if a == b)
+    }
+
+    pub fn parsed(&self) -> Option<std::sync::Arc<Pam>> {
+        self.parsed.clone()
+    }
+
+    pub(super) fn metadata(&self) -> Option<&Pam> {
+        self.parsed.as_deref()
+    }
+
+    /// Includes the other candidate when its presence influenced selection.
+    pub fn record_inputs(&self, path: &Path) {
+        if let Ok(revision) = self.revision() {
+            revision.record_inputs(path);
+        }
+    }
+
+    /// A test can isolate an I/O failure from the ctime change caused by changing permissions.
+    #[cfg(test)]
+    pub(super) fn refresh_test_revision(&mut self, image: &Path) {
+        self.revision = Revision::of(image).map_err(|error| error.to_string());
+    }
 }
 
 /// The two adjacent names are checked in precedence order. The absence of each candidate
@@ -411,8 +470,7 @@ impl Revision {
         Self::of(path).is_ok_and(|current| current == *self)
     }
 
-    /// Records the sidecar inputs of an uncached native hold, even if its header was shared.
-    pub fn record_inputs(&self, path: &Path) {
+    fn record_inputs(&self, path: &Path) {
         for (path, revision) in sidecar_paths(path).iter().zip(&self.0) {
             if revision.is_some() {
                 crate::provenance::path(path);
@@ -435,25 +493,11 @@ impl Revision {
 /// each one's reason, named, when both are there; when the first doesn't and the other does, the
 /// other is read and says the first was left out.
 pub fn read(path: &Path) -> Option<Pam> {
-    read_with_candidate(path).0
-}
-
-/// An exact grid must reopen only the sidecar selected by the display read.
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn read_for_grid(image: &Path, candidate: Candidate) -> Result<Pam, String> {
-    let path = candidate.path(image);
-    let read = || {
-        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-        if !meta.is_file() {
-            return Err("it is no longer a regular file".into());
-        }
-        read_candidate(&path, meta.len())
-    };
-    read().map_err(|e| format!("Could not read {} ({e}). Check sidecar access, then use Reload Data and retry.", path.display()))
+    read_with_path(path).0
 }
 
 /// Also records which sidecar successfully parsed, if any.
-pub(super) fn read_with_candidate(path: &Path) -> (Option<Pam>, Option<Candidate>) {
+fn read_with_path(path: &Path) -> (Option<Pam>, Option<PathBuf>) {
     let mut whys: Vec<(String, String)> = Vec::new();
     for candidate in Candidate::ORDER {
         let p = candidate.path(path);
@@ -476,7 +520,7 @@ pub(super) fn read_with_candidate(path: &Path) -> (Option<Pam>, Option<Candidate
                         ),
                     );
                 }
-                return (Some(pam), Some(candidate));
+                return (Some(pam), Some(p));
             }
             Err(e) => whys.push((name, e)),
         }

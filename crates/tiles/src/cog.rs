@@ -199,22 +199,61 @@ type InfoThen = Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>;
 const LOCAL_CHANGED: &str = "the file changed while it was read (the TIFF or its .aux.xml sidecar). Use Reload Data, then retry";
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct LocalRevision {
     file: rustgis_data::raster::FileRevision,
-    pam: rustgis_data::raster::pam::Revision,
+    pam: rustgis_data::raster::pam::Snapshot,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LocalRevision {
-    fn of(path: &std::path::Path) -> std::io::Result<Self> {
-        let file = rustgis_data::raster::FileRevision::capture(&std::fs::metadata(path)?)?;
-        let pam = rustgis_data::raster::pam::Revision::of(path)?;
-        Ok(Self { file, pam })
+    fn current(&self, path: &str) -> bool {
+        let path = std::path::Path::new(path);
+        self.file.check_file(path).is_ok() && self.pam.current(path)
     }
 
-    fn current(&self, path: &str) -> bool {
-        Self::of(std::path::Path::new(path)).is_ok_and(|current| current == *self)
+    fn matches(&self, other: &Self) -> bool {
+        self.file == other.file && self.pam.matches(&other.pam)
+    }
+}
+
+/// When a header is requested by a displayed layer, even a cache miss uses its admitted PAM.
+#[derive(Clone, Default)]
+struct HeaderSource {
+    #[cfg(not(target_arch = "wasm32"))]
+    local: Option<LocalRevision>,
+}
+
+impl HeaderSource {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn displayed(url: &str, raster: &rustgis_data::raster::Raster) -> Result<Self, String> {
+        let local = if is_local_file(url) {
+            Some(LocalRevision { file: raster.original_file_revision()?.clone(), pam: raster.original_pam_snapshot()?.clone() })
+        } else {
+            None
+        };
+        Ok(Self { local })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_unloaded(&self, url: &str) -> Result<(), String> {
+        if let Some(revision) = &self.local {
+            local_read_allowed(url, crate::cache::ceiling_for(url))?;
+            if !revision.current(url) {
+                return Err(LOCAL_CHANGED.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_info(&self, #[cfg(not(target_arch = "wasm32"))] info: &Info, #[cfg(target_arch = "wasm32")] _: &Info) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(source) = &self.local
+            && !info.revision.get().is_some_and(|revision| source.matches(revision))
+        {
+            return Err(LOCAL_CHANGED.into());
+        }
+        Ok(())
     }
 }
 
@@ -344,6 +383,18 @@ pub struct Info {
 }
 
 impl Info {
+    /// Whether a refreshed header can retain the previous header's cached tiles.
+    fn same_local_source(&self, #[cfg(not(target_arch = "wasm32"))] other: &Self, #[cfg(target_arch = "wasm32")] _: &Self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        match (self.revision.get(), other.revision.get()) {
+            (Some(a), Some(b)) => a.matches(b),
+            (None, None) => true,
+            _ => false,
+        }
+        #[cfg(target_arch = "wasm32")]
+        true
+    }
+
     /// Verifies that a displayed native hold belongs to this header's metadata snapshot.
     /// Callers that draw use the already verified header and do no extra filesystem I/O here.
     pub fn check_displayed(
@@ -353,7 +404,7 @@ impl Info {
     ) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(revision) = self.revision.get()
-            && (!raster.matches_pam_revision(&revision.pam)
+            && (!raster.matches_pam_snapshot(&revision.pam)
                 || !raster.original_file_revision().is_ok_and(|original| original == &revision.file))
         {
             return Err(LOCAL_CHANGED.into());
@@ -603,6 +654,23 @@ fn remove_ready_tiles(t: &mut Tiles, of: impl Fn(&(String, usize, u32), u64) -> 
 
 /// A file's info: `Ok(None)` while it is being read (asking for it starts the read).
 pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
+    info_from(url, HeaderSource::default())
+}
+
+/// A drawable header bound to the metadata of the held raster, reusing it after a cache miss too.
+pub fn info_for_display(
+    url: &str,
+    #[cfg(not(target_arch = "wasm32"))] raster: &rustgis_data::raster::Raster,
+    #[cfg(target_arch = "wasm32")] _: &rustgis_data::raster::Raster,
+) -> Result<Option<Arc<Info>>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let source = HeaderSource::displayed(split(url).0, raster)?;
+    #[cfg(target_arch = "wasm32")]
+    let source = HeaderSource::default();
+    info_from(url, source)
+}
+
+fn info_from(url: &str, source: HeaderSource) -> Result<Option<Arc<Info>>, String> {
     crate::cache::check_still(&crate::cache::current_still())?;
     crate::logins::check(url).map_err(str::to_string)?;
     let (url, look) = split(url);
@@ -616,6 +684,7 @@ pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
                 let info = info.clone();
                 drop(i);
                 info.remote.check()?;
+                source.check_info(&info)?;
                 if info.remote.available() && !is_local_file(url) {
                     let validation = info.remote.validation.lock().unwrap_or_else(|e| e.into_inner());
                     let fresh = validation.fresh();
@@ -645,7 +714,9 @@ pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
             _ => {}
         }
     }
-    with_info(url, Box::new(|_| crate::cache::notify()));
+    #[cfg(not(target_arch = "wasm32"))]
+    source.check_unloaded(url)?;
+    with_info_from(url, crate::cache::ceiling_for(url), source, Box::new(|_| crate::cache::notify()));
     Ok(None)
 }
 
@@ -738,6 +809,12 @@ fn drawn(info: Arc<Info>, cube: bool) -> Result<Arc<Info>, String> {
 
 /// Retains a waiter's original ceiling when another reader's in-flight load must finish first.
 fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
+    with_info_from(url, ceiling, HeaderSource::default(), then);
+}
+
+fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSource, then: InfoThen) {
+    let wanted = source.clone();
+    let then: InfoThen = Box::new(move |result| then(result.and_then(|info| wanted.check_info(&info).map(|()| info))));
     let then = caller_callback(then);
     let started_reach = ceiling.min(crate::cache::ceiling_for(url));
     if let Err(e) = crate::cache::check_still(&crate::cache::current_still()) {
@@ -767,7 +844,8 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                     waiting.push(then);
                 } else {
                     let url = url.to_string();
-                    waiting.push(crate::cache::caller_retry(Box::new(move |_| with_info_at(&url, started_reach, then))));
+                    let source = source.clone();
+                    waiting.push(crate::cache::caller_retry(Box::new(move |_| with_info_from(&url, started_reach, source, then))));
                 }
                 return (Next::Waiting, false);
             }
@@ -804,6 +882,7 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
     load(
         url.to_string(),
         started_reach,
+        source,
         Box::new(move |r| {
             let r = crate::cache::check_still(&crate::cache::current_still()).and(r);
             let r = crate::logins::check(&key)
@@ -828,7 +907,7 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                 };
                 let changed = match (previous.as_ref(), &mut r) {
                     (Some(previous), Ok(info)) => {
-                        let same = previous.remote.same_version(&info.remote);
+                        let same = previous.remote.same_version(&info.remote) && previous.same_local_source(info);
                         info.remote.link_version(same.then_some(previous.remote.as_ref()));
                         if same {
                             info.id = previous.id;
@@ -1059,37 +1138,21 @@ fn local_read_allowed(url: &str, ceiling: crate::address::Reach) -> Result<(), S
 /// and doesn't say it answers ranges isn't read as a GeoTIFF at all (a server ignoring the range
 /// would send its whole answer); a GeoTIFF mislabelled so on a server that answers ranges is still
 /// read. Without an answer, the first [`HEAD`] bytes are read as for any other file.
-fn load(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<Info, String>) + Send>) {
+fn load(url: String, ceiling: crate::address::Reach, source: HeaderSource, done: Box<dyn FnOnce(Result<Info, String>) + Send>) {
     // A file on this computer: its header read from the file, as any other part of it is.
     if is_local_file(&url) {
         if let Err(e) = local_read_allowed(&url, ceiling) {
             done(Err(e));
             return;
         }
-        // The revision the header is read at, taken before it is read, kept with the header.
-        #[cfg(not(target_arch = "wasm32"))]
-        let done: Box<dyn FnOnce(Result<Info, String>) + Send> = {
-            let revision = LocalRevision::of(std::path::Path::new(&url));
-            let path = url.clone();
-            Box::new(move |r: Result<Info, String>| {
-                let result = match revision {
-                    Ok(revision) if !revision.current(&path) => Err(message_with_address(&path, LOCAL_CHANGED)),
-                    Ok(revision) => r.inspect(|info| {
-                        let _ = info.revision.set(revision);
-                    }),
-                    Err(error) => r.and(Err(message_with_address(&path, &error.to_string()))),
-                };
-                done(result);
-            })
-        };
-        return read_header(url, HEAD, ceiling, done);
+        return read_header(url, HEAD, ceiling, source, done);
     }
     if let Err(e) = crate::address::check_reach(&url, ceiling) {
         done(Err(e));
         return;
     }
     if named_tiff(&url) {
-        return read_header(url, HEAD, ceiling, done);
+        return read_header(url, HEAD, ceiling, source, done);
     }
     let u = url.clone();
     crate::cache::head_with_ceiling(
@@ -1100,7 +1163,7 @@ fn load(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result
             if h.content_type.as_deref().is_some_and(not_tiff_type) && !h.accepts_ranges && h.tiff_header_length.is_none() {
                 return done(Err(message_with_address(&u, "not a GeoTIFF")));
             }
-            read_header(u, header_length(h.tiff_header_length), ceiling, done);
+            read_header(u, header_length(h.tiff_header_length), ceiling, source, done);
         }),
     );
 }
@@ -1125,7 +1188,32 @@ fn header_length(announced: Option<u64>) -> u64 {
 }
 
 /// Reads a file's first `len` bytes, then whatever more the IFDs need.
-fn read_header(url: String, len: u64, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<Info, String>) + Send>) {
+fn read_header(
+    url: String,
+    len: u64,
+    ceiling: crate::address::Reach,
+    #[cfg(not(target_arch = "wasm32"))] source: HeaderSource,
+    #[cfg(target_arch = "wasm32")] _: HeaderSource,
+    done: Box<dyn FnOnce(Result<Info, String>) + Send>,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let local = if is_local_file(&url) {
+        match std::fs::metadata(&url).and_then(|metadata| rustgis_data::raster::FileRevision::capture(&metadata)) {
+            Ok(revision) => {
+                if source
+                    .local
+                    .as_ref()
+                    .is_some_and(|expected| expected.file != revision || !expected.pam.current(std::path::Path::new(&url)))
+                {
+                    return done(Err(message_with_address(&url, LOCAL_CHANGED)));
+                }
+                Some(revision)
+            }
+            Err(error) => return done(Err(message_with_address(&url, &error.to_string()))),
+        }
+    } else {
+        None
+    };
     let u = url.clone();
     let remote = Arc::new(RemoteRevision::default());
     let revision = remote.clone();
@@ -1138,10 +1226,41 @@ fn read_header(url: String, len: u64, ceiling: crate::address::Reach, done: Box<
         Box::new(move |r| match r {
             Ok(b) if cog::is_tiff(&b) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                let pam = is_local_file(&u).then(|| rustgis_data::raster::pam::read(std::path::Path::new(&u))).flatten();
-                #[cfg(target_arch = "wasm32")]
-                let pam = None;
-                step(u, Sparse::default().with(0, b), 0, ceiling, remote, pam, done);
+                if let Some(file) = local {
+                    // Resolve and parse PAM on the first range worker, once for the entire load.
+                    let pam = match source.local {
+                        Some(revision) => revision.pam,
+                        None => match rustgis_data::raster::pam::Snapshot::capture(std::path::Path::new(&u)) {
+                            Ok(pam) => pam,
+                            Err(error) => return done(Err(message_with_address(&u, &error))),
+                        },
+                    };
+                    if let Err(error) = pam.revision() {
+                        return done(Err(message_with_address(&u, error)));
+                    }
+                    let parsed = pam.parsed();
+                    let revision = LocalRevision { file, pam };
+                    let path = u.clone();
+                    return step(
+                        u,
+                        Sparse::default().with(0, b),
+                        0,
+                        ceiling,
+                        remote,
+                        parsed,
+                        Box::new(move |r| {
+                            let result = if !revision.current(&path) {
+                                Err(message_with_address(&path, LOCAL_CHANGED))
+                            } else {
+                                r.inspect(|info| {
+                                    let _ = info.revision.set(revision);
+                                })
+                            };
+                            done(result);
+                        }),
+                    );
+                }
+                step(u, Sparse::default().with(0, b), 0, ceiling, remote, None, done);
             }
             Ok(_) => done(Err(message_with_address(&u, "not a GeoTIFF"))),
             Err(e) => done(Err(message_with_address(&u, &e))),
@@ -1155,10 +1274,10 @@ fn step(
     rounds: usize,
     ceiling: crate::address::Reach,
     remote: Arc<RemoteRevision>,
-    pam: Option<rustgis_data::raster::pam::Pam>,
+    pam: Option<Arc<rustgis_data::raster::pam::Pam>>,
     done: Box<dyn FnOnce(Result<Info, String>) + Send>,
 ) {
-    match cog::layout_with_pam(&have, pam.as_ref()) {
+    match cog::layout_with_shared_pam(&have, pam.as_ref()) {
         Ok(Parse::Done(layout)) => stats(url, have, *layout, ceiling, remote, done),
         Ok(Parse::NotTiled(why)) => done(Err(format!("{NOT_COG}: {why}"))),
         Ok(Parse::Need(a, b)) => {
@@ -1638,8 +1757,7 @@ pub fn point_from_file_blocking(file: String, lonlat: Coord) -> Result<Option<Po
 /// Reads the original pixel with the same metadata snapshot as the displayed raster.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn point_from_displayed_blocking(file: String, lonlat: Coord, raster: &rustgis_data::raster::Raster) -> Result<Option<Point>, String> {
-    let info = area::info_blocking(&file)?;
-    info.check_displayed(raster)?;
+    let info = area::info_for_display_blocking(&file, raster)?;
     read_point_blocking(info, file, lonlat)
 }
 
@@ -4894,7 +5012,7 @@ mod tests {
         let read = raster::overview_blocking(&wide.display().to_string()).unwrap();
         assert_eq!(read.rounded, vec![200 * 200 / 2]);
         let (tx, rx) = std::sync::mpsc::channel();
-        load(url.clone(), crate::address::Reach::Public, Box::new(move |r| tx.send(r.err()).unwrap()));
+        load(url.clone(), crate::address::Reach::Public, HeaderSource::default(), Box::new(move |r| tx.send(r.err()).unwrap()));
         let refused = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_or_default();
         assert!(refused.contains("a file on this computer can't be read from here"), "{refused}");
         for not in [

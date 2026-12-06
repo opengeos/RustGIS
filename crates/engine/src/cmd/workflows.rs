@@ -169,12 +169,20 @@ impl Input {
             && RUN_READS.with(|r| r.borrow().is_some())
         {
             let kept = RUN_READS.with(|r| {
-                r.borrow().as_ref().and_then(|read| read.iter().find(|k| k.path.as_deref() == Some(path)).and_then(|k| k.kept.clone()))
+                r.borrow().as_ref().and_then(|reads| {
+                    reads
+                        .iter()
+                        .filter(|read| read.path.as_deref() == Some(path))
+                        .find_map(|read| read.kept.as_ref().filter(|(raster, _)| self.held.matches_original_source(raster)).cloned())
+                })
             });
             let (raster, count) = match kept {
-                Some(k) => k,
+                Some(k) => {
+                    self.held.check_original_file(std::path::Path::new(path)).map_err(|e| format!("{name}: {e}"))?;
+                    k
+                }
                 None => {
-                    let (raster, count) = super::gp::read_tiled(name, path)?;
+                    let (raster, count) = super::gp::read_tiled(name, path, &self.held)?;
                     let note = super::gp::ReadNote::of(name, &raster);
                     RUN_READS.with(|r| {
                         if let Some(read) = r.borrow_mut().as_mut() {

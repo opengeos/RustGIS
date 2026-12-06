@@ -1980,17 +1980,27 @@ fn read_sparse_limited(parts: &Sparse, name: &str, max: usize) -> Result<Partial
 /// [`read`] from a file, decoding its strips or tiles on several threads.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_file(path: &std::path::Path, name: &str) -> Result<Raster> {
-    let mut raster = read_file_with_pam(path, name, None)?;
+    let mut raster = read_file_with_pam(path, name, None, None)?;
     // This entry point explicitly uses only embedded metadata.
-    raster.set_pam_revision(super::pam::Revision::embedded_only());
+    raster.set_pam_snapshot(super::pam::Snapshot::embedded_only());
     Ok(raster)
 }
 
 /// [`read_file`], with the no-data value a sidecar gives (see [`read_limited_with_pam`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn read_file_with_pam(path: &std::path::Path, name: &str, pam: Option<&super::pam::Pam>) -> Result<Raster> {
+pub(super) fn read_file_with_pam(
+    path: &std::path::Path,
+    name: &str,
+    pam: Option<&super::pam::Pam>,
+    same_as: Option<&Raster>,
+) -> Result<Raster> {
     let file = crate::provenance::open(path).map_err(err)?;
     let revision = file.metadata().and_then(|metadata| super::file_revision::FileRevision::capture(&metadata));
+    if let Some(original) = same_as
+        && !revision.as_ref().is_ok_and(|revision| original.is_from(revision))
+    {
+        return Err(err("the TIFF changed since its pixels were loaded. Use Reload Data, then retry the operation"));
+    }
     read_file_with_revision(path, name, pam, file, revision)
 }
 
