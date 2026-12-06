@@ -2497,9 +2497,21 @@ pub type BandsDone = Box<dyn FnOnce(Result<BandsRead, String>) + Send>;
 /// [`window_info_until`] for a reader that can't wait (the browser, #3881): `then` gets the
 /// header of a file for a window, a file in strips too.
 pub fn window_info(url: &str, then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
+    window_info_at(url, window_ceiling(url), then);
+}
+
+/// What a window of `url` may reach now: its read keeps it, so a window that waits its turn
+/// (the browser's, #3928) doesn't reach further for the address being named directly meanwhile.
+pub fn window_ceiling(url: &str) -> crate::address::Reach {
+    crate::cache::ceiling_for(split(url).0)
+}
+
+/// [`window_info`] reaching no further than `ceiling` ([`window_ceiling`] when the read was
+/// asked for), nor than the address may reach now. The window's tiles keep the header's reach.
+pub fn window_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
     let url = split(url).0;
     ask_again_if_dropped(url);
-    with_drawn_info(url, true, then);
+    with_info_at(url, ceiling, Box::new(move |r| then(r.and_then(|info| drawn(info, true)))));
 }
 
 /// [`read_bands_counted_blocking`] taking every `step`-th column and row of the window, in a
@@ -4349,8 +4361,6 @@ mod tests {
         forget_file(&url);
     }
 
-    /// A joint read whose tiles the fetch queue keeps dropping ends, saying so, rather than
-    /// asking without end: within eight drops a tile (64 at least).
     /// A header for the joint read's tests ([`super::fetch_all_with`]), whose tiles a stand-in gets.
     fn gather_info() -> std::sync::Arc<super::Info> {
         info_of(|_| {})
@@ -4517,6 +4527,8 @@ mod tests {
         assert!(e.contains(super::STOPPED), "{e}");
     }
 
+    /// A joint read whose tiles the fetch queue keeps dropping ends, saying so, rather than
+    /// asking without end: within eight drops a tile (64 at least).
     #[test]
     fn a_read_the_queue_keeps_dropping_ends() {
         use std::sync::Arc;

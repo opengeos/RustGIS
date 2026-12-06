@@ -7695,13 +7695,21 @@ pub type WindowDone = Box<dyn FnOnce(Result<CogWindow, String>) + Send>;
 /// ([`crate::cooperative`]), as a spectral zone's tiles are read. `done` gets the window as the
 /// desktop makes it, with the same checks, limits and notes. Once `stop` is set it asks for
 /// nothing more and ends with [`cog::STOPPED`]; the request's own `Still` (a download's Cancel)
-/// is carried to each read it starts later. It has no deadline of its own: a request the browser
-/// gives up on ends it. A GRIB record's rows (`"bytes"`) are read on the desktop for now.
+/// is carried to each read it starts later. It reaches no further than `ceiling`, what the
+/// address could reach when the read was asked for ([`cog::window_ceiling`]), however long it
+/// waited for its turn. It has no deadline of its own: a request the browser gives up on ends
+/// it. A GRIB record's rows (`"bytes"`) are read on the desktop for now.
 ///
 /// [`cog::read_bands_stepped`]: crate::render::rustgis_tiles::cog::read_bands_stepped
+/// [`cog::window_ceiling`]: crate::render::rustgis_tiles::cog::window_ceiling
 /// [`cog::STOPPED`]: crate::render::rustgis_tiles::cog::STOPPED
 #[cfg(any(target_arch = "wasm32", test))]
-pub fn read_cog_window_async(asked: WindowAsked, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, done: WindowDone) {
+pub fn read_cog_window_async(
+    asked: WindowAsked,
+    ceiling: crate::render::rustgis_tiles::address::Reach,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: WindowDone,
+) {
     use crate::render::rustgis_tiles::{cache, cog};
     let shown = crate::render::rustgis_tiles::s3::split_anonymous(&asked.url).0.to_string();
     if asked.rows.is_some() {
@@ -7723,8 +7731,9 @@ pub fn read_cog_window_async(asked: WindowAsked, stop: std::sync::Arc<std::sync:
         return done(Err(e));
     }
     cache::with_optional_still(still, || {
-        cog::window_info(
+        cog::window_info_at(
             &fetch,
+            ceiling,
             Box::new(move |info| {
                 let scheduler = run.scheduler.clone();
                 on_turn(

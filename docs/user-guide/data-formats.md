@@ -253,7 +253,8 @@ tile), without a STAC catalogue:
   script or model is answered `"pending"` and goes on, as with a whole file it downloads). These
   are read one at a time, with 16 under way at most, and the next starts once the app has taken
   the last. If another project is opened meanwhile, one still waiting isn't read, and one being
-  read can't be cancelled yet: it runs to its end and isn't added. Each is said in a notice.
+  read is stopped and isn't added; Cancel in the status bar stops one too. Each is said in a
+  notice.
   In the web app every window of a cloud-optimised GeoTIFF (`layer.addUrl` with `"bbox"`) is read
   this way, from a script or a plugin's command alike, with callbacks on the page's later turns
   instead of a thread, under the same limits and with the same notices; the rows of a GRIB

@@ -57657,7 +57657,8 @@ fn a_window_read_with_callbacks_lands_and_is_added() {
     // Reads the window, running the turns as they come; `stop` is set once `after` turns have run.
     let read = |w: crate::cmd::layer::WindowAsked, stop: Arc<AtomicBool>, after: usize| {
         let (tx, rx) = std::sync::mpsc::channel();
-        read_cog_window_async(w, stop.clone(), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        let ceiling = crate::render::rustgis_tiles::cog::window_ceiling(&url);
+        read_cog_window_async(w, ceiling, stop.clone(), Box::new(move |r| tx.send(r).unwrap_or_default()));
         let mut ran = 0;
         loop {
             if let Ok(r) = rx.try_recv() {
@@ -57715,6 +57716,40 @@ fn a_window_read_with_callbacks_lands_and_is_added() {
         (0..r.height as i64).flat_map(|y| (0..r.width as i64).map(move |x| (x, y))).map(|(x, y)| r.value(0, x, y)).collect::<Vec<_>>()
     };
     assert_eq!(cells(&a), cells(&b), "the same values");
+}
+
+/// A browser window keeps the reach its address had when it was asked for (#3928): one asked for
+/// while the address could reach only the internet, then named directly (which lets it reach this
+/// computer) while the window waited its turn, still can't read a file on this computer.
+#[test]
+fn a_window_waiting_its_turn_keeps_the_reach_it_was_asked_with() {
+    use crate::cmd::layer::{read_cog_window_async, window_asked};
+    use crate::render::rustgis_tiles::{address::Reach, cache, cog};
+    use rustgis_data::raster::cog::example;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let (base, sent) = serve_ranges(example(1024, 256));
+    let url = format!("{base}/kept-reach.tif");
+    let s = world();
+    let asked = || window_asked(&s, &json!({"url": url, "bbox": [10.25, 45.5, 10.5, 45.75], "name": "Window"})).unwrap();
+    // Asked for from a document: the internet only.
+    cache::restrict_to_public(&url);
+    let ceiling = cog::window_ceiling(&url);
+    assert_eq!(ceiling, Reach::Public);
+    // Named directly while it waits: the address may now reach this computer.
+    cache::allow_named(&url);
+    assert_eq!(cog::window_ceiling(&url), Reach::Local);
+    let read = |ceiling: Reach| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_cog_window_async(asked(), ceiling, Arc::new(AtomicBool::new(false)), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        // test-wait: the test server answers on its own thread
+        rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the read ended")
+    };
+    let before = sent.load(std::sync::atomic::Ordering::Relaxed);
+    let e = read(ceiling).err().expect("a file on this computer isn't read with the internet's reach");
+    assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), before, "nothing asked of this computer: {e}");
+    // Asked for now, with the reach it has now, it is read.
+    assert!(read(cog::window_ceiling(&url)).is_ok());
 }
 
 /// A file whose 0 is white keeps its stored values and stays drawn that way round however its
