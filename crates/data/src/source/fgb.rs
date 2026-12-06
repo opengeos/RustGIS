@@ -951,7 +951,7 @@ type GeometryKind = flatgeobuf::GeometryType;
 /// Checks coordinate counts and ring or line ends before decoding geometry, including each
 /// nested part. The decoder follows the stored ends and takes only the first coordinate of a
 /// point. Check before decoding to bound nesting and reject malformed geometry, including a
-/// point with a stray ordinate that would otherwise be dropped (#3006).
+/// point with extra ordinates that would otherwise be dropped (#3006).
 fn geometry_fits(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> bool {
     // As the reader does: the file's type, or the feature's own when the file says Unknown.
     feature.fbs_feature().geometry().is_none_or(|g| {
@@ -980,9 +980,8 @@ fn geometry_part_fits(g: &flatgeobuf::Geometry<'_>, kind: GeometryKind, depth: u
     );
     if !from_parts {
         let values = g.xy().map_or(0, |xy| xy.len());
-        // Read in pairs. A point the reader would take its first pair of, past a stray value, is
-        // refused too: keeping it would drop that value without a word; refused, it is counted.
-        if !values.is_multiple_of(2) || (kind == K::Point && values < 2) {
+        // A point holds exactly one pair; the decoder only reads its first pair.
+        if !values.is_multiple_of(2) || (kind == K::Point && values != 2) {
             return false;
         }
         // Ends are read only for these kinds, and only when there are two or more of them.
@@ -1416,11 +1415,10 @@ mod geometry_fits_tests {
         assert!(!odd(GeometryKind::LineString));
     }
 
-    /// A file whose point holds a third `xy` value reads through the layer reader without a
-    /// panic: the feature is skipped and counted (`skipped`, which the add says), its stray value
-    /// never dropped unsaid (#3017).
+    /// The layer reader keeps a point with one pair of ordinates and counts a point with
+    /// extra ordinates as skipped (#3017).
     #[test]
-    fn a_point_with_an_odd_xy_is_skipped_and_said() {
+    fn a_point_with_extra_ordinates_is_skipped_and_said() {
         use flatgeobuf::{Feature, FeatureArgs, Header, HeaderArgs};
         let mut fbb = FlatBufferBuilder::new();
         let name = fbb.create_string("p");
@@ -1436,15 +1434,17 @@ mod geometry_fits_tests {
         );
         fbb.finish_size_prefixed(header, None);
         let header = fbb.finished_data().to_vec();
-        let mut fbb = FlatBufferBuilder::new();
-        let xy = fbb.create_vector(&[1.0, 2.0, 3.0]);
-        let g = Geometry::create(&mut fbb, &GeometryArgs { xy: Some(xy), ..Default::default() });
-        let f = Feature::create(&mut fbb, &FeatureArgs { geometry: Some(g), ..Default::default() });
-        fbb.finish_size_prefixed(f, None);
-        let file = [&[b'f', b'g', b'b', flatgeobuf::VERSION, b'f', b'g', b'b', 0][..], &header, fbb.finished_data()].concat();
-        let (ds, report) = crate::io::read_bytes("p.fgb", &file).unwrap();
-        let kept = ds.features.iter().filter(|f| f.geometry.is_some()).count();
-        assert_eq!((kept, report.skipped), (0, 1), "{report:?}");
+        for (coords, expected) in [(&[1.0, 2.0][..], (1, 0)), (&[1.0, 2.0, 3.0][..], (0, 1)), (&[1.0, 2.0, 3.0, 4.0][..], (0, 1))] {
+            let mut fbb = FlatBufferBuilder::new();
+            let xy = fbb.create_vector(coords);
+            let g = Geometry::create(&mut fbb, &GeometryArgs { xy: Some(xy), ..Default::default() });
+            let f = Feature::create(&mut fbb, &FeatureArgs { geometry: Some(g), ..Default::default() });
+            fbb.finish_size_prefixed(f, None);
+            let file = [&[b'f', b'g', b'b', flatgeobuf::VERSION, b'f', b'g', b'b', 0][..], &header, fbb.finished_data()].concat();
+            let (ds, report) = crate::io::read_bytes("p.fgb", &file).unwrap();
+            let kept = ds.features.iter().filter(|f| f.geometry.is_some()).count();
+            assert_eq!((kept, report.skipped), expected, "{coords:?}: {report:?}");
+        }
     }
 
     /// Collections nested around a point are followed 32 levels deep and refused past that, so a

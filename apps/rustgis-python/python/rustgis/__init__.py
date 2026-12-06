@@ -985,9 +985,10 @@ class Session(_Api):
             if settings:
                 with _SETTINGS_LOCK:
                     for command, key, encoded in settings:
+                        current = self._run_encoded(command, "")[key]
                         prior = _STARTING.get(command)
-                        if prior is None:
-                            prior = [(None, self._run_encoded(command, "")[key])]
+                        if prior is None or prior[-1][1] != current:
+                            prior = [(None, current)]
                         result = self._run_encoded(command, encoded)
                         prior.append((token, result[key]))
                         _STARTING[command] = prior
@@ -998,15 +999,15 @@ class Session(_Api):
             if data is not None:
                 for path in [data] if isinstance(data, (str, os.PathLike)) else data:
                     self.add_data(path)
-        except BaseException:
+        except BaseException as failure:
             if settings:
-                self._finish_start(token, succeeded=False)
+                self._finish_start(token, failure)
             raise
         else:
             if settings:
-                self._finish_start(token, succeeded=True)
+                self._finish_start(token)
 
-    def _finish_start(self, token: object, *, succeeded: bool) -> None:
+    def _finish_start(self, token: object, failure: Optional[BaseException] = None) -> None:
         with _SETTINGS_LOCK:
             for command, key in _PROCESS_SETTINGS.items():
                 starts = _STARTING.get(command)
@@ -1014,7 +1015,7 @@ class Session(_Api):
                     continue
                 for index, (owner, value) in enumerate(starts):
                     if owner is token:
-                        if succeeded:
+                        if failure is None:
                             # A committed value supersedes earlier starts, even for the same value.
                             starts[:index + 1] = [(None, value)]
                         else:
@@ -1022,8 +1023,18 @@ class Session(_Api):
                             # Forget failed starts underneath a newer owner too, so a later
                             # rollback cannot bring a failed start's setting back.
                             if index == len(starts):
-                                self._run_encoded(command, json.dumps({key: starts[-1][1]}))
-                        if len(starts) == 1:
+                                try:
+                                    # A native command (for example, script.run) can set the
+                                    # value without passing through Session.run's setting path.
+                                    if self._run_encoded(command, "")[key] == value:
+                                        self._run_encoded(command, json.dumps({key: starts[-1][1]}))
+                                    else:
+                                        starts.clear()
+                                except BaseException as restore_error:
+                                    BaseException.add_note(failure, f"Could not restore {command}: {restore_error}")
+                                    # The current setting is uncertain. No earlier start owns it.
+                                    starts.clear()
+                        if len(starts) <= 1:
                             del _STARTING[command]
                         break
 

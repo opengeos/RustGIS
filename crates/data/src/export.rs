@@ -317,60 +317,59 @@ fn write_chunks_as(
         written_values.clear();
         // The source counts scanned rows; nested writers only check Cancel, so rows count once.
         crate::progress::begin(src.info().count.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)));
-        let batch = src.visit_chunks(None, bytes, &mut |mut chunk| {
-            // Read-place notices describe the source before filtering. The export statistics
-            // describe kept rows only, and the Shapefile Mercator count uses drawable parts.
-            let mut stats = |g: &crate::Geometry, kept: bool| {
-                let extent = kept && count_extent;
-                let mercator = kept && count_mercator;
-                if !(extent || mercator || count_read_places) {
-                    return;
-                }
-                if extent && !count_read_places && !mercator && to_lonlat.is_none() {
-                    g.for_each_coord(|c| lonlat_extent.expand(c));
-                    return;
-                }
-                let mut bounds = rustgis_geom::Extent::EMPTY;
-                let mut placed = true;
-                let visit = |c: rustgis_geom::Coord, drawn: bool| match to_lonlat.as_ref().map_or(Some(c), |t| t.point(c)) {
-                    Some(lonlat) => {
-                        if extent || count_read_places {
-                            bounds.expand(lonlat);
-                        }
-                        if mercator && drawn && lonlat.x.is_finite() && lonlat.y.abs() > rustgis_geom::MAX_LAT {
-                            beyond_web_mercator += 1;
-                        }
+        // Read-place notices describe the source before filtering. The export statistics
+        // describe kept rows only, and the Shapefile Mercator count uses drawable parts.
+        let mut stats = |g: &crate::Geometry, kept: bool, lonlat_extent: &mut rustgis_geom::Extent| {
+            let extent = kept && count_extent;
+            let mercator = kept && count_mercator;
+            if !(extent || mercator || count_read_places) {
+                return;
+            }
+            if extent && !count_read_places && !mercator && to_lonlat.is_none() {
+                g.for_each_coord(|c| lonlat_extent.expand(c));
+                return;
+            }
+            let mut bounds = rustgis_geom::Extent::EMPTY;
+            let mut placed = true;
+            let mut visit = |c: rustgis_geom::Coord, drawn: bool| match to_lonlat.as_ref().map_or(Some(c), |t| t.point(c)) {
+                Some(lonlat) => {
+                    if extent || count_read_places {
+                        bounds.expand(lonlat);
                     }
-                    None if c.is_finite() => placed = false,
-                    None => {}
-                };
-                if mercator && ext == "shp" {
-                    crate::io::shapefile_coords(g, geometry_type, extent || count_read_places, visit);
-                } else {
-                    let mut visit = visit;
-                    g.for_each_coord(|c| visit(c, true));
+                    if mercator && drawn && lonlat.x.is_finite() && lonlat.y.abs() > rustgis_geom::MAX_LAT {
+                        beyond_web_mercator += 1;
+                    }
                 }
-                if count_read_places {
-                    read_places.record(bounds, placed);
-                }
-                if extent {
-                    lonlat_extent = lonlat_extent.union(&bounds);
-                }
+                None if c.is_finite() => placed = false,
+                None => {}
             };
+            if mercator && ext == "shp" {
+                crate::io::shapefile_coords(g, geometry_type, extent || count_read_places, visit);
+            } else {
+                g.for_each_coord(|c| visit(c, true));
+            }
+            if count_read_places {
+                read_places.record(bounds, placed);
+            }
+            if extent {
+                *lonlat_extent = lonlat_extent.union(&bounds);
+            }
+        };
+        let batch = src.visit_chunks(None, bytes, &mut |mut chunk| {
             if let Some((expr, input)) = &mut scratch {
                 input.to_mut().features = chunk.into();
                 filtered += retain_matches(input, expr, total.saturating_add(filtered), false, |ds, row, kept| {
                     if (count_read_places || (kept && (count_extent || count_mercator)))
                         && let Some(g) = ds.features.geometry(row)
                     {
-                        stats(g, kept);
+                        stats(g, kept, &mut lonlat_extent);
                     }
                 })?;
                 chunk = std::mem::take(&mut input.to_mut().features).into_vec();
             } else if count_read_places || count_extent || count_mercator {
                 for g in chunk.iter().filter_map(|f| f.geometry.as_ref()) {
                     crate::progress::check()?;
-                    stats(g, true);
+                    stats(g, true, &mut lonlat_extent);
                 }
             }
             if let Some(t) = &t {
