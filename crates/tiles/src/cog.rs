@@ -2674,10 +2674,11 @@ fn plan_bands(info: &Arc<Info>, level: usize, bands: &[usize], cols: (u32, u32),
 
 /// The most bytes the decoded tiles of one read of values may take at once (#3928): what the
 /// computer can spare now ([`rustgis_data::memory::planned`]), from 1 GiB up to 16 GiB, on the
-/// desktop; 1 GiB in the browser, whose memory a page shares with the whole app.
+/// desktop; 256 MiB in the browser, whose 4 GiB a page shares with the whole app and the window's
+/// own values, raster and GeoTIFF (64 tiles of 1024 × 1024 one-band values fit).
 fn decoded_budget() -> u64 {
     #[cfg(target_arch = "wasm32")]
-    return 1 << 30;
+    return 256 << 20;
     #[cfg(not(target_arch = "wasm32"))]
     return (rustgis_data::memory::planned(1 << 10, 16 << 10, 1 << 20) as u64).saturating_mul(1 << 20);
 }

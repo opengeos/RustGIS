@@ -459,6 +459,53 @@ mod work_off_frame_tests {
 #[cfg(not(target_arch = "wasm32"))]
 static WINDOW_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// How a window waiting for its turn in the browser starts ([`WindowTurns`]): with the token it
+/// holds while it reads, or none when it was cancelled (or its project closed) while it waited.
+#[cfg(any(target_arch = "wasm32", test))]
+type WindowStart = Box<dyn FnOnce(Option<std::sync::Arc<()>>) + Send>;
+
+/// The browser's windows take their turns as the desktop's threads take [`WINDOW_TURN`] (#3928):
+/// one read at a time, each holding up to 256 MB of values and its decoded tiles, in the page's
+/// one memory. The frame passes the turn ([`WindowTurns::pass`]). A read holds it until its last
+/// request has answered, cancelled or not; a request that stalls is given up (the browser's
+/// fetches of a file's parts are), so one that never answers doesn't hold it for good.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct WindowTurns {
+    /// The token of the read holding the turn: it holds it while its count is above 0.
+    held: Option<std::sync::Weak<()>>,
+    /// The windows waiting for it, oldest first, each with its Cancel (`left`).
+    waiting: std::collections::VecDeque<(std::sync::Arc<std::sync::atomic::AtomicBool>, WindowStart)>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl WindowTurns {
+    /// Adds a window to those waiting for the turn.
+    fn wait(&mut self, left: std::sync::Arc<std::sync::atomic::AtomicBool>, start: WindowStart) {
+        self.waiting.push_back((left, start));
+    }
+
+    /// Ends the waiting windows cancelled meanwhile and, while the turn is free, starts the next
+    /// (one that ends at once, from what was read before, lets the next start too).
+    fn pass(&mut self) {
+        let left = |l: &std::sync::Arc<std::sync::atomic::AtomicBool>| l.load(std::sync::atomic::Ordering::Relaxed);
+        let (given_up, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting).into_iter().partition(|(l, _)| left(l));
+        self.waiting = waiting.into();
+        for (_, start) in given_up {
+            start(None);
+        }
+        while !self.held.as_ref().is_some_and(|t| t.strong_count() > 0) {
+            let Some((_, start)) = self.waiting.pop_front() else {
+                self.held = None;
+                return;
+            };
+            let turn = std::sync::Arc::new(());
+            self.held = Some(std::sync::Arc::downgrade(&turn));
+            start(Some(turn));
+        }
+    }
+}
+
 /// How many windows may be under way off the frame, being read or waiting for their turn: each
 /// holds a thread.
 const MAX_WINDOW_READS: usize = 16;
@@ -1347,6 +1394,9 @@ pub struct UiState {
     /// Windows and pages cancelled while their threads were still reading or drawing: each takes a
     /// place under [`MAX_WINDOW_READS`] until its thread ends (and lets its slot go).
     pub(crate) windows_ending: Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>>,
+    /// The browser's windows' turns, one read at a time ([`WindowTurns`]).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) window_turns: WindowTurns,
     /// PDF downloads waiting for a place among [`UiState::page_reads`] (past
     /// [`MAX_WINDOW_READS`] reads under way), oldest first: the download, its bytes, and its page
     /// to draw ([`rustgis_engine::cmd::raster::download_page`]).
@@ -1579,6 +1629,8 @@ impl Default for UiState {
             #[cfg(not(target_arch = "wasm32"))]
             page_reads: Vec::new(),
             windows_ending: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            window_turns: WindowTurns::default(),
             #[cfg(not(target_arch = "wasm32"))]
             page_queue: Vec::new(),
             service_pages: Vec::new(),
@@ -7456,6 +7508,10 @@ impl RustGisApp {
                     Err(e) => self.landed_failed(id, &url, &p, e),
                 }
             }
+            // The browser's next window starts once the one before has let its turn go, and those
+            // cancelled while they waited end.
+            #[cfg(target_arch = "wasm32")]
+            self.ui.window_turns.pass();
         }
     }
 
@@ -7739,36 +7795,52 @@ impl RustGisApp {
             }
             progress
         };
-        // In the browser it is read with callbacks on later turns of the page (#3881), under its
-        // download's Cancel; `left`, set once it is cancelled or its project closed, stops it too.
+        // In the browser it is read with callbacks on later turns of the page (#3881), one window
+        // at a time ([`WindowTurns`]), under its download's Cancel; `left`, set once it is cancelled
+        // or its project closed, stops it too.
         #[cfg(target_arch = "wasm32")]
         let progress = {
             let claimed = claim.and_then(|id| self.session.download_still(id));
             let stopped = left.clone();
             // The page may have nothing else to draw: the read landing asks for the frame that takes it.
             let wake = self.frame_ctx.clone();
-            rustgis_engine::render::rustgis_tiles::cache::with_optional_still(claimed, || {
-                rustgis_engine::cmd::layer::read_cog_window_async(
-                    asked,
-                    left.clone(),
-                    Box::new(move |read| {
-                        let read = read.map_err(|e| {
-                            if stopped.load(std::sync::atomic::Ordering::Relaxed)
-                                && e.contains(rustgis_engine::render::rustgis_tiles::cog::STOPPED)
-                            {
-                                tl!("given up during its read: its project was closed, or more than 64 downloads started after it")
-                                    .to_string()
-                            } else {
-                                e
-                            }
-                        });
-                        *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
-                        if let Some(ctx) = &wake {
-                            ctx.request_repaint();
-                        }
-                    }),
-                );
+            let landed = move |read: Result<rustgis_engine::cmd::layer::CogWindow, String>| {
+                *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+                if let Some(ctx) = &wake {
+                    ctx.request_repaint();
+                }
+            };
+            let start: WindowStart = Box::new(move |turn| {
+                let Some(turn) = turn else {
+                    return landed(Err(tl!(
+                        "given up before its read began: its project was closed, or more than 64 downloads started after it"
+                    )
+                    .to_string()));
+                };
+                rustgis_engine::render::rustgis_tiles::cache::with_optional_still(claimed, || {
+                    rustgis_engine::cmd::layer::read_cog_window_async(
+                        asked,
+                        stopped.clone(),
+                        Box::new(move |read| {
+                            let read = read.map_err(|e| {
+                                if stopped.load(std::sync::atomic::Ordering::Relaxed)
+                                    && e.contains(rustgis_engine::render::rustgis_tiles::cog::STOPPED)
+                                {
+                                    tl!("given up during its read: its project was closed, or more than 64 downloads started after it")
+                                        .to_string()
+                                } else {
+                                    e
+                                }
+                            });
+                            landed(read);
+                            // The turn passes once what it read is in its slot.
+                            drop(turn);
+                        }),
+                    );
+                });
             });
+            self.ui.window_turns.wait(left.clone(), start);
+            self.ui.window_turns.pass();
             None
         };
         // Named redacted, and by the address an S3 connection's wraps.
@@ -11308,6 +11380,61 @@ mod record_tests {
         assert!(app.ui.table_reads.is_empty());
         let said = "https://example.com/old.parquet: its project was closed while it was read, so it wasn't added";
         assert!(app.session.notices.iter().any(|n| n.text == said), "{said:?} in {:?}", app.session.notices);
+    }
+
+    /// The browser's windows take turns, as the desktop's threads do (#3928): the second starts
+    /// once the first lets its turn go (its read landed, or, cancelled, its requests answered),
+    /// never while the first reads; one cancelled while it waits ends at once, without a turn.
+    #[test]
+    fn browser_windows_read_one_at_a_time() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::sync::{Arc, Mutex};
+        type Turns = Arc<Mutex<Vec<(usize, Option<Arc<()>>)>>>;
+        let started: Turns = Arc::default();
+        let mut turns = crate::WindowTurns::default();
+        let window = |n: usize| -> crate::WindowStart {
+            let started = started.clone();
+            Box::new(move |turn| started.lock().unwrap().push((n, turn)))
+        };
+        let lefts: Vec<Arc<AtomicBool>> = (0..4).map(|_| Arc::default()).collect();
+        for (n, left) in lefts.iter().enumerate() {
+            turns.wait(left.clone(), window(n));
+        }
+        turns.pass();
+        let taken = |started: &Turns| started.lock().unwrap().iter().map(|(n, t)| (*n, t.is_some())).collect::<Vec<_>>();
+        assert_eq!(taken(&started), [(0, true)], "one window reads at a time");
+        turns.pass();
+        assert_eq!(taken(&started), [(0, true)], "the second waits while the first reads");
+        // The first is cancelled: it keeps the turn until its requests have answered.
+        lefts[0].store(true, Relaxed);
+        // The third is cancelled while it waits: it ends at once, without a turn.
+        lefts[2].store(true, Relaxed);
+        turns.pass();
+        assert_eq!(taken(&started), [(0, true), (2, false)], "a window cancelled while it waits ends");
+        // The first's last request answers: its turn goes to the second.
+        let first = started.lock().unwrap()[0].1.take();
+        drop(first);
+        turns.pass();
+        assert_eq!(taken(&started), [(0, false), (2, false), (1, true)]);
+        // The second lands: the fourth starts.
+        let second = started.lock().unwrap()[2].1.take();
+        drop(second);
+        turns.pass();
+        assert_eq!(taken(&started), [(0, false), (2, false), (1, false), (3, true)]);
+        // A window that ends as it starts (read before) lets the next start at once.
+        let fourth = started.lock().unwrap()[3].1.take();
+        drop(fourth);
+        let (left, at_once) = (Arc::new(AtomicBool::new(false)), started.clone());
+        turns.wait(
+            left,
+            Box::new(move |turn| {
+                assert!(turn.is_some(), "started with the turn, which it lets go as it ends");
+                at_once.lock().unwrap().push((4, None));
+            }),
+        );
+        turns.wait(Arc::default(), window(5));
+        turns.pass();
+        assert_eq!(taken(&started)[4..], [(4, false), (5, true)], "the next starts once one ends at once");
     }
 
     /// A window being read when its project is replaced, even one no download claims (`ui.addUrl`

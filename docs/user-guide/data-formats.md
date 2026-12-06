@@ -234,7 +234,7 @@ tile), without a STAC catalogue:
   overview does, or asking for a smaller box; one over the second asks for a coarser level or a
   smaller box. The tiles a window crosses are held decoded while it is read, so a window whose
   tiles would take more than the read may hold (what the computer can spare, from 1 GiB to
-  16 GiB, on the desktop; 1 GiB in the web app), such as a narrow strip across very large tiles,
+  16 GiB, on the desktop; 256 MiB in the web app), such as a narrow strip across very large tiles,
   is refused before anything is read, asking for a smaller box or a larger `"cellSize"`. The header and then each band's tiles are waited for up to two minutes each. No
   band is started after five minutes in all, the header's read counted (the last one started
   may take two minutes more): past that the window is given up, saying how many bands were read.
@@ -256,7 +256,9 @@ tile), without a STAC catalogue:
   this way, from a script or a plugin's command alike, with callbacks on the page's later turns
   instead of a thread, under the same limits and with the same notices; the rows of a GRIB
   record's box (`"bytes"` with `"bbox"`) are still read on the desktop and the command line only.
-  There the waits above don't apply (the browser's own request limits do). Cancel in the status
+  There the waits above don't apply (the browser's own request limits do, and a request that
+  sends nothing for 30 seconds is given up), and windows are read one at a time, as on the
+  desktop: the others wait their turn in the status bar, where each can be cancelled. Cancel in the status
   bar, or another project opened, asks for no more of its tiles and starts no next batch of bands;
   tiles already asked for may still be fetched and decoded.
 - The file's no-data, colour table (a palette file draws in its colours) and band names come
