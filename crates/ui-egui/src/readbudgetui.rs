@@ -28,11 +28,17 @@ fn parse(saved: &str) -> Saved {
     }
 }
 
-pub(crate) fn load(app: &mut RustGisApp, reset_missing: bool) {
+/// How to treat an absent cap at startup or after another copy changes the preference.
+pub(crate) enum OnMissing {
+    Keep,
+    Reset,
+}
+
+pub(crate) fn load(app: &mut RustGisApp, missing: OnMissing) {
     let stored = app.services.load_pref.as_ref().and_then(|load| load(PREF));
     let saved = match stored.as_deref() {
         Some(text) => parse(text),
-        None if reset_missing => Saved::Read(None),
+        None if matches!(missing, OnMissing::Reset) => Saved::Read(None),
         None => return,
     };
     match saved {

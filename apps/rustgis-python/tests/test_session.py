@@ -651,6 +651,36 @@ def test_start_error_survives_failed_settings_restore(monkeypatch):
         s.run("gp.readBudget", mib=None)
 
 
+def test_failed_nested_start_restores_normalized_setting():
+    class Scalar:
+        value = 3
+
+        def item(self):
+            return self.value
+
+    s = rustgis.Session(threads=2)
+    threads = Scalar()
+
+    def inner_data():
+        raise RuntimeError("inner start failed")
+        yield
+
+    def outer_data():
+        threads.value = 5
+        with pytest.raises(RuntimeError, match="inner start failed"):
+            rustgis.Session(data=inner_data(), threads=4)
+        assert s.run("gp.threads")["threads"] == 3
+        raise RuntimeError("outer start failed")
+        yield
+
+    try:
+        with pytest.raises(RuntimeError, match="outer start failed"):
+            rustgis.Session(data=outer_data(), threads=threads)
+        assert s.run("gp.threads")["threads"] == 2
+    finally:
+        s.run("gp.threads", threads=None)
+
+
 def test_failed_start_preserves_settings_written_by_a_script():
     s = rustgis.Session(threads=2, read_budget_mib=64)
 
@@ -667,7 +697,6 @@ def test_failed_start_preserves_settings_written_by_a_script():
     finally:
         s.run("gp.threads", threads=None)
         s.run("gp.readBudget", mib=None)
-
 
 
 def test_failed_start_preserves_same_value_setting_written_by_script():

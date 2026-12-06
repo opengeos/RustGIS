@@ -1293,6 +1293,42 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_read_budget_save_announces_the_pending_retry() {
+        // Isolate the config directory and process-wide notices from other tests.
+        const CHILD: &str = "RUSTGIS_TEST_BUSY_READ_BUDGET_SAVE";
+        if std::env::var_os(CHILD).is_some() {
+            let file = prefs::dir().unwrap().join(rustgis_engine::prefs::FILE);
+            let old = r#"{"whole_read_budget":"v1:256"}"#;
+            std::fs::write(&file, old).unwrap();
+            let lock = std::fs::File::create(file.with_extension("json.lock")).unwrap();
+            lock.try_lock().unwrap();
+            let mut app =
+                super::RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default())).with_services(prefs::services());
+            app.run("ui.readBudget", serde_json::json!({"mib": 512})).unwrap();
+            assert_eq!(prefs::take_notices(), [prefs::Notice::ReadBudgetPending]);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+            drop(lock);
+
+            assert!(prefs::retry_saves(std::time::Duration::ZERO).is_none());
+            assert_eq!(rustgis_engine::prefs::read().unwrap()[rustgis_engine::READ_BUDGET_KEY], "v1:512");
+            assert!(prefs::take_notices().is_empty(), "a successful retry stays quiet");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("rustgis-busy-budget-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _cleanup = TempDir(dir.clone());
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_busy_read_budget_save_announces_the_pending_retry"])
+            .env("RUSTGIS_CONFIG_DIR", &dir)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && out.contains("1 passed"), "{out}");
+    }
+
+    #[test]
     fn settings_that_cannot_be_saved_are_said_once_until_saving_works() {
         use prefs::Notice;
         // Clean saves say nothing.

@@ -90,8 +90,8 @@ fn write_in(path: &Path, key: &str, value: &str) -> Result<Updated, String> {
             };
             pending.insert(id, value.to_string());
         }
-        // Saved: a refusal of the key said before is over, and is said again if one comes back.
-        Ok(Updated::Saved(_)) => {
+        // The file holds the requested value: say a future refusal of this key again.
+        Ok(Updated::Saved(_) | Updated::Unchanged) => {
             SAID_NEWER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
         }
         // What is stored is a newer RustGIS's: never written over, and not tried again this
@@ -416,9 +416,8 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retr
                     }
                     Ok(done) => {
                         FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
-                        if matches!(done, Updated::Saved(_)) {
-                            SAID_NEWER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
-                        }
+                        // Either saved here or already held; overtaken retries were handled above.
+                        SAID_NEWER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
                         said.push(Retried::Saved(match done {
                             Updated::Saved(set_aside) => set_aside,
                             _ => None,
@@ -651,7 +650,8 @@ fn write_with(
 /// [`write_with`], `value` given what `bytes` hold under `key` as it is stored: `Some(None)`
 /// when the key isn't there (or there is no file), none when the file doesn't parse (it is set
 /// aside and a new one started). An object or a list is a newer RustGIS's setting, refused before
-/// `value` is asked. Text, numbers, flags and null can be replaced.
+/// `value` is asked. The callback may also refuse a value, as the locked writer does for
+/// unsupported versions of the whole-read budget. Numbers, flags and null can be replaced.
 fn write_raw(
     path: &Path,
     key: &str,
@@ -1421,6 +1421,30 @@ mod tests {
         std::fs::write(&path, r#"{"whole_read_budget": 256}"#).unwrap();
         assert_eq!(write_in(&path, READ_BUDGET_KEY, "v1:512").unwrap(), Updated::Saved(None));
         assert_eq!(read_at(&path).unwrap()[READ_BUDGET_KEY], "v1:512");
+        forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_already_saved_read_budget_rearms_the_newer_notice() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-already-saved-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        let newer = r#"{"whole_read_budget":"v2:adaptive"}"#;
+        std::fs::write(&path, newer).unwrap();
+        assert_eq!(write_in(&path, READ_BUDGET_KEY, "v1:512").unwrap(), Updated::Newer);
+        assert!(newer_notice_once_in(&path, READ_BUDGET_KEY).is_some());
+        assert!(newer_notice_once_in(&path, READ_BUDGET_KEY).is_none());
+
+        let already_saved = r#"{"whole_read_budget":"v1:512"}"#;
+        std::fs::write(&path, already_saved).unwrap();
+        assert_eq!(write_in(&path, READ_BUDGET_KEY, "v1:512").unwrap(), Updated::Unchanged);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), already_saved);
+
+        std::fs::write(&path, newer).unwrap();
+        assert_eq!(write_in(&path, READ_BUDGET_KEY, "v1:512").unwrap(), Updated::Newer);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        assert!(newer_notice_once_in(&path, READ_BUDGET_KEY).is_some());
         forget_values(&path);
         std::fs::remove_dir_all(dir).unwrap();
     }

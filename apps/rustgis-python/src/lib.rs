@@ -189,19 +189,13 @@ impl Engine {
     ) -> PyResult<Option<rustgis_engine::data::SettingWrite>> {
         let params: Value = serde_json::from_str(params).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let value = params.get(key).ok_or_else(|| PyValueError::new_err("missing process setting"))?;
-        with_native(py, || {
-            use rustgis_engine::data::{source::read_budget, threads};
-            match key {
-                "threads" => {
-                    threads::parse(value).and_then(|count| threads::write_setting(count, expected)).map_err(|e| format!("gp.threads: {e}"))
-                }
-                "mib" => read_budget::parse(value)
-                    .and_then(|cap| read_budget::write_setting(cap, expected))
-                    .map_err(|e| format!("gp.readBudget: {e}")),
-                _ => Err("unknown process setting".into()),
-            }
-        })
-        .map_err(RustGISError::new_err)
+        let command = match key {
+            "threads" => "gp.threads",
+            "mib" => "gp.readBudget",
+            _ => return Err(RustGISError::new_err("unknown process setting")),
+        };
+        with_native(py, || rustgis_engine::cmd::workflows::write_process_setting(command, value, expected))
+            .map_err(|e| RustGISError::new_err(format!("{command}: {e}")))
     }
 
     /// The map as a PNG: `width` and `height` in pixels (the view's own size when left out) at

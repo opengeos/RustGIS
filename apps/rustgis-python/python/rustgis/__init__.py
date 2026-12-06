@@ -979,7 +979,8 @@ class Session(_Api):
         for command, value in (("gp.threads", threads), ("gp.readBudget", read_budget_mib)):
             if value is not None:
                 key = _PROCESS_SETTINGS[command]
-                settings.append((command, key, value, self._encode_params(command, {key: value})))
+                encoded = self._encode_params(command, {key: value})
+                settings.append((command, key, json.loads(encoded)[key], encoded))
         token = object()
         try:
             if settings:
