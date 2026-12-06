@@ -331,20 +331,27 @@ fn write_chunks_as(
             }
             let mut bounds = rustgis_geom::Extent::EMPTY;
             let mut placed = true;
+            let mut count_mercator_vertex = |lonlat: rustgis_geom::Coord| {
+                if lonlat.x.is_finite() && lonlat.y.abs() > rustgis_geom::MAX_LAT {
+                    beyond_web_mercator += 1;
+                }
+            };
             let mut visit = |c: rustgis_geom::Coord, drawn: bool| match to_lonlat.as_ref().map_or(Some(c), |t| t.point(c)) {
                 Some(lonlat) => {
                     if extent || count_read_places {
                         bounds.expand(lonlat);
                     }
-                    if mercator && drawn && lonlat.x.is_finite() && lonlat.y.abs() > rustgis_geom::MAX_LAT {
-                        beyond_web_mercator += 1;
+                    if mercator && drawn {
+                        count_mercator_vertex(lonlat);
                     }
                 }
                 None if c.is_finite() => placed = false,
                 None => {}
             };
             if mercator && ext == "shp" {
-                crate::io::shapefile_coords(g, geometry_type, extent || count_read_places, visit);
+                use crate::io::ShapefileCoords::{All, Drawable};
+                let selection = if extent || count_read_places { All } else { Drawable };
+                crate::io::shapefile_coords(g, geometry_type, selection, visit);
             } else {
                 g.for_each_coord(|c| visit(c, true));
             }

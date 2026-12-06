@@ -901,16 +901,7 @@ fn threads(_: &mut Session, p: &Value) -> CmdResult {
 fn read_budget(_: &mut Session, p: &Value) -> CmdResult {
     use rustgis_data::source::read_budget;
     if let Some(value) = p.get("mib") {
-        let setting = if value.is_null() {
-            None
-        } else {
-            // JSON integers wider than u64 can arrive as floating-point values.
-            if value.as_f64().is_some_and(|n| !(0.0..=f64::from(read_budget::MOST_MIB)).contains(&n)) {
-                return Err(format!("expected a whole number from 1 to {} MiB", read_budget::MOST_MIB));
-            }
-            Some(value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("mib must be a whole number or null")?)
-        };
-        read_budget::set(setting)?;
+        read_budget::set(read_budget::parse(value)?)?;
     }
     Ok(json!({"mib": read_budget::setting(), "bytes": read_budget::bytes()}))
 }

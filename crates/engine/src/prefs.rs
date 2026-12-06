@@ -60,21 +60,6 @@ pub fn write(key: &str, value: &str) -> Result<Updated, String> {
     write_in(&dir.join(FILE), key, value)
 }
 
-/// Apply the version rule after taking the file lock, on both a save and its retry.
-fn replacement(key: &str, held: Option<Option<&Value>>, value: &str) -> Result<Option<String>, Updated> {
-    if key == READ_BUDGET_KEY
-        && let Some(stored) = held.flatten().and_then(Value::as_str)
-    {
-        if !stored.starts_with(READ_BUDGET_VERSION) {
-            return Err(Updated::Newer);
-        }
-        if stored == value {
-            return Ok(None);
-        }
-    }
-    Ok(Some(value.to_string()))
-}
-
 /// [`write`] of the file at `path` (a test folder in tests). The write and what is left to save
 /// change together under [`WRITE_LOCK`], so a value left to save is never older than one written
 /// since.
@@ -83,7 +68,7 @@ fn write_in(path: &Path, key: &str, value: &str) -> Result<Updated, String> {
     // Take the retry's baseline before trying the lock. If its holder saves and releases
     // just after a Busy result, reading afterward would mistake that save for the baseline.
     let base = if DROPPED_WHEN_OVERTAKEN.contains(&key) { stored_value(path, key) } else { None };
-    let done = update_file_raw(path, key, |held| replacement(key, held, value), sync_directory);
+    let done = update_file(path, key, |_| Some(value.to_string()));
     let id = (path.to_path_buf(), key.to_string());
     let mut pending = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut refused = REFUSED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -348,7 +333,6 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retr
                     &path,
                     &key,
                     |held| {
-                        let replacement = replacement(&key, held, &value)?;
                         let left = |other: &str| {
                             let other_id = (path.clone(), other.to_string());
                             let value = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&other_id).cloned()?;
@@ -373,9 +357,9 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retr
                                     (other, held_already)
                                 })
                                 .collect();
-                            return Ok(None);
+                            return None;
                         }
-                        Ok(replacement)
+                        Some(value.clone())
                     },
                     |path| {
                         replaced = true;
@@ -509,7 +493,7 @@ fn update_file_with(
     value: impl FnOnce(Option<&str>) -> Option<String>,
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<Updated, String> {
-    update_file_raw(path, key, |held| Ok(value(held.flatten().and_then(Value::as_str))), sync)
+    update_file_raw(path, key, |held| value(held.flatten().and_then(Value::as_str)), sync)
 }
 
 /// [`update_file_with`], `value` given what the file holds under `key` as it is stored
@@ -517,7 +501,7 @@ fn update_file_with(
 fn update_file_raw(
     path: &Path,
     key: &str,
-    value: impl FnOnce(Option<Option<&Value>>) -> Result<Option<String>, Updated>,
+    value: impl FnOnce(Option<Option<&Value>>) -> Option<String>,
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<Updated, String> {
     let (_held, unlocked) = match lock(path)? {
@@ -528,10 +512,24 @@ fn update_file_raw(
     // The sync runs only once the file was replaced, so it tells a replaced file apart from a
     // write that didn't happen, whatever the sync itself comes to.
     let mut replaced = false;
-    let done = write_raw(path, key, value, std::fs::read(path), |p| {
-        replaced = true;
-        sync(p)
-    });
+    let done = write_raw(
+        path,
+        key,
+        |held| {
+            // Every desktop write checks the cap's version with the file still locked.
+            let stored = held.flatten().and_then(Value::as_str);
+            if key == READ_BUDGET_KEY && stored.is_some_and(|text| !text.starts_with(READ_BUDGET_VERSION)) {
+                return Err(Updated::Newer);
+            }
+            let next = value(held);
+            Ok(next.filter(|text| key != READ_BUDGET_KEY || Some(text.as_str()) != stored))
+        },
+        std::fs::read(path),
+        |p| {
+            replaced = true;
+            sync(p)
+        },
+    );
     // Replaced without the lock (some network folders, a lock file that isn't a regular file of
     // this user's or can't be opened), as before the lock: logged once a session for each
     // settings file, as every save would log it again, and kept for the app to say once
@@ -1424,6 +1422,23 @@ mod tests {
         assert_eq!(write_in(&path, READ_BUDGET_KEY, "v1:512").unwrap(), Updated::Saved(None));
         assert_eq!(read_at(&path).unwrap()[READ_BUDGET_KEY], "v1:512");
         forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn updating_a_read_budget_protects_newer_versions_and_recovers_scalars() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-update-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        let newer = r#"{"whole_read_budget":"v2:adaptive"}"#;
+        std::fs::write(&path, newer).unwrap();
+        assert_eq!(update_file(&path, READ_BUDGET_KEY, |_| Some("v1:512".into())).unwrap(), Updated::Newer);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        for scalar in ["null", "256", "true"] {
+            std::fs::write(&path, format!(r#"{{"whole_read_budget":{scalar}}}"#)).unwrap();
+            assert_eq!(update_file(&path, READ_BUDGET_KEY, |_| Some("v1:512".into())).unwrap(), Updated::Saved(None));
+            assert_eq!(read_at(&path).unwrap()[READ_BUDGET_KEY], "v1:512");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

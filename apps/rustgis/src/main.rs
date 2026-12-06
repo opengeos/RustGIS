@@ -63,6 +63,8 @@ mod prefs {
         SetAside(PathBuf),
         /// A setting couldn't be saved.
         NotSaved(String),
+        /// The whole-read cap is queued for the next preference retry.
+        ReadBudgetPending,
         /// Settings were saved without the lock other copies of RustGIS share, and why.
         Unlocked(String),
         /// Changes of this many settings, left to save, were dropped in one retry: another copy
@@ -177,6 +179,9 @@ mod prefs {
                 &[("path", &path.display().to_string())],
             ),
             Notice::NotSaved(error) => fmt("Settings could not be saved reliably ({error}).", &[("error", error)]),
+            Notice::ReadBudgetPending => {
+                fmt("Settings are busy. The whole-read memory cap changed for this run. RustGIS will retry saving it.", &[])
+            }
             Notice::Overtaken(1) => {
                 fmt("1 setting changed here wasn't saved: another copy of RustGIS saved it since, so that copy's value is kept.", &[])
             }
@@ -212,6 +217,9 @@ mod prefs {
                     if let Some(notice) = rustgis_engine::prefs::newer_notice_once(key) {
                         saved(Err(notice));
                     }
+                }
+                Ok(rustgis_engine::prefs::Updated::Busy) if key == rustgis_engine::READ_BUDGET_KEY => {
+                    notices().push(Notice::ReadBudgetPending);
                 }
                 Ok(_) => {}
                 Err(error) => saved(Err(error)),
@@ -630,10 +638,11 @@ impl eframe::App for App {
             }
             self.0.ui.titlebar = titlebar;
         }
-        // Settings that couldn't be read or saved, since the last frame.
+        // Preference notices from the last frame.
         for notice in prefs::take_notices() {
             let text = prefs::text(&notice);
-            self.0.session.notify(text, true);
+            let error = !matches!(notice, prefs::Notice::ReadBudgetPending);
+            self.0.session.notify(text, error);
         }
         self.0.logic(ctx);
         // A command that has ended stays noted while what it started runs in the background.

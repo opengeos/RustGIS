@@ -921,7 +921,7 @@ class _Api:
 # bookkeeping, leaving project loading free to run concurrently or start another session.
 _PROCESS_SETTINGS = {"gp.threads": "threads", "gp.readBudget": "mib"}
 _SETTINGS_LOCK = threading.RLock()
-_STARTING: Dict[str, List[Tuple[Optional[object], Optional[int]]]] = {}
+_STARTING: Dict[str, List[Tuple[Optional[object], Optional[int], int]]] = {}
 
 
 class Session(_Api):
@@ -979,18 +979,17 @@ class Session(_Api):
         for command, value in (("gp.threads", threads), ("gp.readBudget", read_budget_mib)):
             if value is not None:
                 key = _PROCESS_SETTINGS[command]
-                settings.append((command, key, self._encode_params(command, {key: value})))
+                settings.append((command, key, value, self._encode_params(command, {key: value})))
         token = object()
         try:
             if settings:
                 with _SETTINGS_LOCK:
-                    for command, key, encoded in settings:
-                        current = self._run_encoded(command, "")[key]
+                    for command, key, value, encoded in settings:
+                        previous, before, written = self._write_setting(key, encoded)
                         prior = _STARTING.get(command)
-                        if prior is None or prior[-1][1] != current:
-                            prior = [(None, current)]
-                        result = self._run_encoded(command, encoded)
-                        prior.append((token, result[key]))
+                        if prior is None or prior[-1][2] != before:
+                            prior = [(None, previous, before)]
+                        prior.append((token, value, written))
                         _STARTING[command] = prior
             if sample:
                 self.run("project.sample")
@@ -1013,23 +1012,24 @@ class Session(_Api):
                 starts = _STARTING.get(command)
                 if starts is None:
                     continue
-                for index, (owner, value) in enumerate(starts):
+                for index, (owner, value, generation) in enumerate(starts):
                     if owner is token:
                         if failure is None:
                             # A committed value supersedes earlier starts, even for the same value.
-                            starts[:index + 1] = [(None, value)]
+                            starts[:index + 1] = [(None, value, generation)]
                         else:
                             starts.pop(index)
                             # Forget failed starts underneath a newer owner too, so a later
                             # rollback cannot bring a failed start's setting back.
                             if index == len(starts):
                                 try:
-                                    # A native command (for example, script.run) can set the
-                                    # value without passing through Session.run's setting path.
-                                    if self._run_encoded(command, "")[key] == value:
-                                        self._run_encoded(command, json.dumps({key: starts[-1][1]}))
-                                    else:
+                                    previous_owner, previous, _ = starts[-1]
+                                    restored = self._write_setting(key, json.dumps({key: previous}), generation)
+                                    if restored is None:
                                         starts.clear()
+                                    else:
+                                        # Reactivate the prior start with the restore's generation.
+                                        starts[-1] = (previous_owner, previous, restored[2])
                                 except BaseException as restore_error:
                                     BaseException.add_note(failure, f"Could not restore {command}: {restore_error}")
                                     # The current setting is uncertain. No earlier start owns it.
@@ -1037,6 +1037,11 @@ class Session(_Api):
                         if len(starts) <= 1:
                             del _STARTING[command]
                         break
+
+    def _write_setting(
+        self, key: str, encoded: str, expected: Optional[int] = None,
+    ) -> Optional[Tuple[Optional[int], int, int]]:
+        return self._engine._write_setting(key, encoded, expected)
 
     def run(self, command: str, params: Optional[Dict[str, Any]] = None, /, **kwargs: Any) -> Any:
         """Runs a RustGIS command by id.

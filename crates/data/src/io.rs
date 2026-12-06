@@ -7435,12 +7435,19 @@ fn shapefile_keeps(g: Option<&Geometry>, gt: GeometryType) -> bool {
 /// none of another kind than the layer's, and of a line or a polygon only the parts it can draw,
 /// a line part of two vertices, a ring of three (a polygon's holes go with its outer ring).
 pub(crate) fn shapefile_vertices(g: &Geometry, gt: GeometryType, mut f: impl FnMut(Coord)) {
-    shapefile_coords(g, gt, false, |c, _| f(c));
+    shapefile_coords(g, gt, ShapefileCoords::Drawable, |c, _| f(c));
 }
 
-/// Visits the vertices in order, marking which the writer can draw. With `all`, also visits
-/// the others, so export statistics for the original shape can share the same traversal.
-pub(crate) fn shapefile_coords(g: &Geometry, gt: GeometryType, all: bool, mut f: impl FnMut(Coord, bool)) {
+/// Which vertices to visit when counting Shapefile export statistics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShapefileCoords {
+    Drawable,
+    All,
+}
+
+/// Visits the vertices in order, marking which the writer can draw.
+pub(crate) fn shapefile_coords(g: &Geometry, gt: GeometryType, selection: ShapefileCoords, mut f: impl FnMut(Coord, bool)) {
+    let all = selection == ShapefileCoords::All;
     let mut part = |coords: &[Coord], drawn: bool| {
         if all || drawn {
             coords.iter().copied().for_each(|c| f(c, drawn));

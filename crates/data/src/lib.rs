@@ -46,6 +46,8 @@ pub mod photo;
 pub mod png;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod process;
+mod process_setting;
+pub use process_setting::SettingWrite;
 pub mod progress;
 pub mod provenance;
 #[cfg(not(target_arch = "wasm32"))]

@@ -1180,7 +1180,9 @@ fn write_run(
         GeometryType::Point => G::Unknown,
         GeometryType::Polyline => G::MultiLineString,
         GeometryType::Polygon => G::MultiPolygon,
-        GeometryType::None => return Err(DataError::Unsupported("a table without geometry as FlatGeobuf. Export to CSV instead".into())),
+        GeometryType::None => {
+            return Err(DataError::Unsupported("a table without geometry as FlatGeobuf (export it to CSV instead)".into()));
+        }
     };
     let wkt = crate::raster::wkt::to_wkt(crs);
     let code = i32::from(crs.epsg());
