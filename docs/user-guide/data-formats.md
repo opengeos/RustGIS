@@ -211,8 +211,8 @@ A GeoTIFF in strips, a rotated image or an unsupported tiled image downloads who
 GeoTIFF added with `"whole": true` (for raster tools that need every pixel at full resolution).
 The web app needs the server to allow range requests (CORS with the `Range` header).
 
-On the desktop and the command line, `"bbox"` reads just an area of a cloud-optimised GeoTIFF as
-a raster layer, for files too large to download whole (a national land-cover map, a 1° elevation
+On the desktop, the command line and in the web app, `"bbox"` reads just an area of a
+cloud-optimised GeoTIFF as a raster layer, for files too large to download whole (a national land-cover map, a 1° elevation
 tile), without a STAC catalogue:
 
 ```json
@@ -249,6 +249,11 @@ tile), without a STAC catalogue:
   are read one at a time, with 16 under way at most, and the next starts once the app has taken
   the last. If another project is opened meanwhile, one still waiting isn't read, and one being
   read can't be cancelled yet: it runs to its end and isn't added. Each is said in a notice.
+  In the web app every `layer.addUrl` with `"bbox"` is read this way, from a script or a plugin's
+  command alike, with callbacks on the page's later turns instead of a thread, under the same
+  limits and with the same notices. There the waits above don't apply (the browser's own request
+  limits do), and Cancel in the status bar, or another project opened, stops the read before its
+  next tile.
 - The file's no-data, colour table (a palette file draws in its colours) and band names come
   with it, and class names given as `CLASS_<value>` items in GDAL's metadata tag, as the MapBiomas
   files on Source Cooperative give theirs. These come from the file's own tags: an `.aux.xml`
@@ -257,8 +262,7 @@ tile), without a STAC catalogue:
 - The window is kept in the project as a GeoTIFF, with its colour table and class names, not
   read again from the address. A window of several bands that aren't colour (or grey and alpha)
   keeps only its first band once the project is reopened, with a notice. Files stored bottom up
-  aren't read this way yet. In the web app, `"bbox"` is refused for now: the file is drawn in
-  place without it. An address that names another kind of file (`.geojson`, `.fgb`) is refused
+  aren't read this way yet. An address that names another kind of file (`.geojson`, `.fgb`) is refused
   with `"bbox"` before anything is read; `"cog": true` takes a GeoTIFF by another name. A
   window is a raster layer that the time slider doesn't step through, so `"cube": true` is
   refused with it.
