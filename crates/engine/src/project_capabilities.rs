@@ -2479,10 +2479,12 @@ fn zarr_window(layer: &Layer) -> bool {
     layer.raster.as_ref().and_then(|r| r.time_zarr.as_ref()).is_some_and(|z| z.window.is_some())
 }
 
-/// Whether a raster's values are in physical units, its bands' scales applied (#3882): an older
-/// reader would read them as stored, under a style in physical units, and save it so.
+/// Whether a raster's values are in physical units, a band's scale applied (#3882): an older
+/// reader would read them as stored, under a style in physical units, and save it so. A raster
+/// read to scale whose file gives no scale reads the same either way, and needs nothing; one not
+/// read yet is counted, as its file may give one.
 fn raster_scaled(layer: &Layer) -> bool {
-    layer.raster.as_ref().is_some_and(|r| r.scaled)
+    layer.raster.as_ref().is_some_and(|r| r.scaled && r.data.as_ref().is_none_or(|d| d.in_physical_units))
 }
 
 /// Whether a raster keeps where its rows were read from (#3055): an older reader would save it

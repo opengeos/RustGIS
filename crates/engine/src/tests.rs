@@ -39772,7 +39772,8 @@ fn a_project_saved_before_scales_opens_with_stored_values() {
 
 /// A project with a raster in physical units requires `raster-scaled`, so an older RustGIS, which
 /// would read its stored values under a stretch in physical units and save it without `scaled`,
-/// refuses it; one in stored values (and one saved before scales were applied) doesn't. This
+/// refuses it; one in stored values, one whose file gives no scale, and one saved before scales
+/// were applied don't. This
 /// version opens the fixture, with its values scaled (#3882).
 #[test]
 fn a_scaled_raster_requires_raster_scaled() {
@@ -39784,6 +39785,12 @@ fn a_scaled_raster_requires_raster_scaled() {
     let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let mut s = Session::new(Project::default());
     s.run("layer.addDataBytes", &json!({"fileName": "kept.tif", "data": data, "scaled": false})).unwrap();
+    assert!(!requires(&s));
+    // A raster whose file gives no scale reads the same in an older reader.
+    let plain = example_with(&Example { size: 32, tile: 16, no_overviews: true, ..Example::default() });
+    s.run("layer.addDataBytes", &json!({"fileName": "plain.tif", "data": base64::engine::general_purpose::STANDARD.encode(&plain)}))
+        .unwrap();
+    assert!(s.map().layer_by_name("plain").unwrap().raster.as_ref().unwrap().scaled);
     assert!(!requires(&s));
     s.run("layer.addDataBytes", &json!({"fileName": "cube.tif", "data": data})).unwrap();
     assert!(requires(&s));

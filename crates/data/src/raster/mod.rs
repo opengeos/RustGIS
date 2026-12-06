@@ -1038,6 +1038,9 @@ pub struct Raster {
     /// clipping and imagery commands that keep its grey keep this too. Exporting to GeoTIFF
     /// writes byte or float samples, not sub-byte samples, so that copy reopens without this mark.
     pub sample_bits: Option<u8>,
+    /// Whether [`Raster::to_physical`] applied a band's scale or offset: its values are in the units
+    /// the file says they mean, not as stored.
+    pub in_physical_units: bool,
     /// By band, the scale and offset the file gives it ([`Raster::apply_pam`]) and where from,
     /// not yet applied: [`Raster::to_physical`] applies them. Empty when none is given.
     scales: Vec<Option<(pam::Scaling, String)>>,
@@ -1235,6 +1238,7 @@ impl Raster {
             copyright: None,
             white_is_zero: false,
             sample_bits: None,
+            in_physical_units: false,
             scales: Vec::new(),
             unscaled_said: Vec::new(),
             transformer,
@@ -1508,6 +1512,7 @@ impl Raster {
             return Vec::new();
         }
         self.data_type = "Float32".to_string();
+        self.in_physical_units = true;
         // Its values are no longer a few bits a sample (a 1-bit band isn't black and white now).
         self.sample_bits = None;
         applied.push("values in physical units, Float32".to_string());
@@ -1677,7 +1682,7 @@ impl Raster {
             r.step = if exact { self.step } else { 1 };
             (r.source, r.lost, r.copyright) = (self.source, self.lost, self.copyright);
             r.white_is_zero = self.white_is_zero;
-            r.sample_bits = self.sample_bits;
+            (r.sample_bits, r.in_physical_units) = (self.sample_bits, self.in_physical_units);
             (r.rounded, r.rounded_some) = (self.rounded, self.rounded_some);
             // Its bands are the file's, turned: the scales they keep, and that they aren't applied.
             (r.scales, r.unscaled_said) = (self.scales, self.unscaled_said);
