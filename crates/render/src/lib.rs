@@ -2963,8 +2963,9 @@ struct LabelPlace {
     two_only: bool,
 }
 
-/// How many smaller sizes a label with a minimum tries (#3898): fixed, so a lock's number names the
-/// same form whatever size the label has since.
+/// How many smaller sizes a label with a minimum tries (#3898): fixed, so a lock's form number stays
+/// in range whatever size the label has since. A form's size is worked from the label's size when
+/// it is placed, though: a lock replayed after an expression's size changed lands at the new one.
 const SHRINK_STEPS: u8 = 3;
 const _: () = assert!(2 * (1 + SHRINK_STEPS as usize) * (1 + ROUND_PLACES) <= u8::MAX as usize);
 
@@ -2988,6 +2989,7 @@ impl Forms {
     }
 
     fn count(self) -> usize {
+        // The full run of sizes whatever `steps` is: a lock's form numbers count by it.
         let sizes = if self.smaller.is_some() { 1 + usize::from(SHRINK_STEPS) } else { 1 };
         sizes * (1 + usize::from(self.two))
     }
