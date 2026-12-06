@@ -82,6 +82,9 @@ struct Key {
     rows: std::sync::Weak<rustgis_engine::data::Table>,
     fields: Vec<rustgis_engine::data::Field>,
     query: Option<String>,
+    /// The coordinate system its coordinates are in: Define Projection changes where they are,
+    /// and so what is in view, without changing a row.
+    crs: rustgis_engine::data::raster::Crs,
     /// The view, for a chart of the features in view: the camera and the view's size.
     view: Option<[f64; 7]>,
 }
@@ -92,6 +95,7 @@ impl Key {
             rows: l.dataset.features.allocation_key(),
             fields: l.dataset.fields.clone(),
             query: l.definition_query.clone(),
+            crs: l.dataset.coord_crs(),
             view: view_of(app, asked),
         }
     }
@@ -101,6 +105,7 @@ impl Key {
         l.dataset.features.allocation_key().ptr_eq(&self.rows)
             && l.dataset.fields == self.fields
             && l.definition_query == self.query
+            && l.dataset.coord_crs() == self.crs
             && view_of(app, asked) == self.view
     }
 }
@@ -172,8 +177,8 @@ fn live<'a>(app: &'a RustGisApp, asked: &Asked) -> Option<&'a rustgis_engine::ma
     map.layer(asked.layer).filter(|l| map.instance_id() == asked.map && l.instance_id() == asked.instance)
 }
 
-/// Whether `answer` is `info.chart`'s for `asked`: the command is anyone's to run, so an answer
-/// to another request is not this chart's.
+/// Whether `answer` is `info.chart`'s for `asked`: an answer to another request (a read that
+/// outlived what it was asked for, say) is not this chart's.
 fn answers(answer: &Value, asked: &Asked) -> bool {
     let field = (asked.statistic != "count").then_some(asked.field.as_str());
     answer["layerId"].as_u64() == Some(u64::from(asked.layer))
@@ -191,11 +196,14 @@ pub(crate) fn landed(app: &mut RustGisApp, landed: crate::Landed) {
         crate::Landed::Ran(answer) => answer,
         crate::Landed::NotRun(why) => Err(why),
     };
-    // Another request's answer (the command run from Command Search, say) leaves this one waiting.
-    if shown.as_ref().is_ok_and(|answer| !answers(answer, &sent)) {
-        return;
-    }
+    // Only the pane's own run lands here ([`asking`]), so the read is over whatever it answered:
+    // left waiting, no chart would be read again. An answer that isn't to what was sent is not
+    // shown as the chart's: the chart says so and offers to try again.
     app.ws.charts.reading = None;
+    let shown = match shown {
+        Ok(answer) if !answers(&answer, &sent) => Err(tl!("The answer was to another request.").to_string()),
+        shown => shown,
+    };
     // A chart edited while it was read asks something else by now: this answer isn't its own, and
     // it is read again, having no key.
     if let Some(chart) = app.ws.charts.charts.iter_mut().find(|c| c.id == id && c.asked == sent) {
@@ -368,7 +376,9 @@ pub fn offer(app: &mut RustGisApp, ui: &mut Ui, id: u32) {
     if !open {
         if ui.button(tl!("Chart this layer…")).clicked() {
             let Some(l) = app.session.map().layer(id) else { return };
-            let fields = &l.dataset.fields;
+            // Of fields of one name, `info.chart` reads the first: only that one is started on.
+            let ds = &l.dataset;
+            let fields: Vec<_> = ds.fields.iter().enumerate().filter(|(i, f)| ds.reads_field(*i, &f.name)).map(|(_, f)| f).collect();
             // Grouped by the first field that isn't a number, as the overview's bars are.
             let group = fields.iter().find(|f| !f.ty.is_numeric() && !f.name.eq_ignore_ascii_case("name")).or(fields.first());
             let field = fields.iter().find(|f| f.ty.is_numeric()).map(|f| f.name.clone()).unwrap_or_default();
@@ -719,24 +729,84 @@ mod tests {
         assert!(features(&h, 0).expect("read again") < whole);
     }
 
-    /// `info.chart` is anyone's to run: an answer to another request leaves the chart being read
-    /// waiting for its own.
+    /// An answer that isn't to what the chart asked isn't shown as its own, and doesn't leave it
+    /// reading for good: the chart says so and offers to try again, and the next chart is read.
     #[test]
-    fn another_requests_answer_is_not_taken_for_the_chart_being_read() {
+    fn an_answer_to_another_request_ends_the_read_and_offers_to_try_again() {
         let mut h = window();
         click(&mut h, "Chart this layer…");
         click(&mut h, "Add chart");
         let state = h.state_mut();
         let asked = state.ws.charts.charts[0].asked.clone();
         state.ws.charts.reading = Some((state.ws.charts.charts[0].id, asked.clone()));
+        // A second chart after it, not read yet.
+        let mut second = state.ws.charts.charts[0].clone();
+        (second.id, second.key, second.shown) = (second.id + 1, None, None);
+        state.ws.charts.next = second.id;
+        state.ws.charts.charts.push(second);
         let mut other = asked.clone();
         other.in_view = true;
         let answer = state.session.run("info.chart", &other.params()).unwrap();
         landed(state, crate::Landed::Ran(Ok(answer)));
-        assert!(h.state().ws.charts.reading.is_some());
-        let own = h.state_mut().session.run("info.chart", &asked.params()).unwrap();
-        landed(h.state_mut(), crate::Landed::Ran(Ok(own)));
-        assert!(h.state().ws.charts.reading.is_none());
+        assert!(h.state().ws.charts.reading.is_none(), "the read is over");
+        assert!(matches!(h.state().ws.charts.charts[0].shown, Some(Err(_))), "not shown as the chart's");
+        h.run_steps(3);
+        assert!(features(&h, 1).is_some(), "the chart after it is read");
+        click(&mut h, "Try again");
+        assert!(features(&h, 0).is_some());
+    }
+
+    /// A layer with a number field `Region` before a text field `region`: `info.chart` reads the
+    /// first of the two by either name.
+    fn pads(h: &mut Window) -> u32 {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Data};
+        let fields = vec![Field::new("Region", FieldType::Double), Field::new("region", FieldType::Text)];
+        let mut ds = Dataset::new("Pads", GeometryType::Point, fields);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Data::Float(1.0), Data::Text("second".into())]);
+        let id = h.state_mut().session.map_mut().add_dataset(ds);
+        // The view moves, so the overview is worked out again, with a card for the layer.
+        zoom(h, [-10.0, -10.0, 10.0, 10.0]);
+        h.run_steps(8);
+        id
+    }
+
+    /// The form starts on fields the chart reads: of two named alike but for case, the first.
+    #[test]
+    fn chart_this_layer_starts_on_the_field_read_of_two_whose_names_differ_only_by_case() {
+        for desktop in [false, true] {
+            let mut h = if desktop { desktop_window() } else { window() };
+            let id = pads(&mut h);
+            // Its card's button: the one whose form is of this layer.
+            let cards = h.get_all_by_label("Chart this layer…").count();
+            for at in 0..cards {
+                h.get_all_by_label("Chart this layer…").nth(at).unwrap().click();
+                h.run_steps(3);
+                if h.state().ws.charts.form.as_ref().is_some_and(|f| f.asked.layer == id) {
+                    break;
+                }
+                click(&mut h, "Cancel");
+            }
+            click(&mut h, "Add chart");
+            landed_all(&mut h);
+            assert_eq!(h.state().ws.charts.charts[0].asked.group, "Region");
+            assert_eq!(features(&h, 0), Some(1), "read, not left reading");
+        }
+    }
+
+    /// Define Projection says the same coordinates are somewhere else: what is in view changes
+    /// though no row does.
+    #[test]
+    fn a_chart_of_the_view_is_read_again_when_its_layers_projection_is_defined() {
+        let mut h = window();
+        click(&mut h, "Chart this layer…");
+        click(&mut h, "In view");
+        click(&mut h, "Add chart");
+        assert!(features(&h, 0).is_some(), "read once");
+        let layer = h.state().ws.charts.charts[0].asked.layer;
+        h.state_mut().session.run("layer.defineProjection", &json!({"layer": layer, "crs": "EPSG:3857"})).unwrap();
+        let revision = h.state().session.revision;
+        h.run_steps(8);
+        assert!(h.state().session.revision > revision, "read again for where its features are now");
     }
 
     /// `info.chart` run by someone else (Command Search, the assistant) and refused is theirs: the
