@@ -1190,13 +1190,16 @@ its own symbol, around the middle of their group, as QGIS's point displacement r
 points are grouped as clusters are (above). A group's points are placed as QGIS 4.4 places them:
 on one **Ring** around the middle (the first below it, the others in turn counter-clockwise), on
 **Concentric rings** around the center symbol, each holding as many as fit, or on a **Grid** filled
-row by row, its places joined by lines. The ring is as wide as the group's largest symbol needs. A
+row by row, its places joined by lines. A ring grows with the number of points and the group's
+largest symbol, so they don't overlap; concentric rings draw the outermost one. A
 point with no other near it is drawn where it is. A displaced point keeps its own symbol, size,
 marks and turn; its label and diagram stay at its own place, as in QGIS. Clicking a displaced
 point's symbol identifies or selects that point, as a selection rectangle reaching it does, and a
 selected point is ringed where it is drawn; selecting by a drawn outline or a radius goes by where
 the points lie. The places are on the page, so they stay upright when the map turns, and grow with
-the layer's symbols at a reference scale. A layer read in parts groups as clusters do. A QGIS style
+the layer's symbols at a reference scale. A layer read in parts groups as clusters do: a point
+alone in its part that a later part's point joins is drawn both at its place and in its group,
+and a click reaches it in its group. A QGIS style
 with a renderer of its own, or a heat map, imported onto the layer takes the displacement's place
 (said). The **Displacement** menu beside **Aggregation** sets:
 
@@ -1217,7 +1220,8 @@ layer.aggregation={"layer":"Museums","shape":"displacement","center":false,"ring
 ```
 
 A displacement key left out keeps the layer's setting; switching from clusters keeps their
-distance. `ring` and `center` take a colour, `true` for the default, or `false` for none. A number
+distance. `ring` and `center` take a colour, `true` to show it (in the default colour when it was off), or
+`false` for none. A number
 saved out of range (a file edited by hand) draws, and is saved at its next change, held to its
 range. A project, map or layer file with displacement lists the `point-displacement` capability, so
 a RustGIS from before it refuses the file instead of drawing bins.

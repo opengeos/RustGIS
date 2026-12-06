@@ -207,8 +207,9 @@ pub(crate) struct DisplacedGroups {
     grouping: Option<ClusterGrouping>,
     /// As [`ClusterGroups`]' plane: the flat map's projection on the globe.
     plane: Option<rustgis_map::projection::Flat>,
-    /// Each point grouped, in the order added: its group, its style (in `styles`) and whether it
-    /// is selected. 12 bytes a point, its style kept once for all the points that share it.
+    /// Each point grouped, in the order added (alone too, as a later point may join it): its group,
+    /// its style (in `styles`) and whether it is selected. 12 bytes a point; a style is kept once
+    /// for points that share one of the latest few kept ([`DISPLACED_STYLE_LOOKBACK`]).
     points: Vec<(u32, u32, bool)>,
     /// The points' styles: symbol, marks and turn (radians).
     styles: Vec<(Symbol, Vec<LineStroke>, f32)>,
@@ -319,8 +320,9 @@ impl DisplacedGroups {
             if !(x.is_finite() && y.is_finite()) || x < -reach || y < -reach || x > w + reach || y > h + reach {
                 continue;
             }
+            let from = start.get(k).copied().unwrap_or(0);
             let members: Vec<&(u32, u32, bool)> =
-                order.get(start[k]..start[k] + g.count as usize).unwrap_or_default().iter().filter_map(|i| self.points.get(*i)).collect();
+                order.get(from..from + g.count as usize).unwrap_or_default().iter().filter_map(|i| self.points.get(*i)).collect();
             let style = |p: &(u32, u32, bool)| self.styles.get(p.1 as usize);
             let side = members.iter().filter_map(|p| style(p)).map(|(s, ..)| f64::from(s.size).max(0.0)).fold(0.0, f64::max);
             let layout = rustgis_map::effects::displaced_layout(members.len(), side, centre, gap, d.placement);
