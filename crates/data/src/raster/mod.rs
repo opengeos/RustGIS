@@ -581,8 +581,10 @@ struct ScaleCounts {
     rounded: u64,
     /// Values that landed on the no-data value, which they then hold, as no-data.
     landed: u64,
-    /// Finite values scaled past `f32`'s range, to an infinity (counted in `rounded` too).
+    /// Finite values scaled past `f32`'s range, which then hold no value (NaN).
     overflowed: u64,
+    /// Nonzero values scaled below `f32`'s smallest, which then hold 0 (not counted in `rounded`).
+    underflowed: u64,
 }
 
 impl ScaleCounts {
@@ -592,7 +594,12 @@ impl ScaleCounts {
     }
 
     fn add(self, o: ScaleCounts) -> ScaleCounts {
-        ScaleCounts { rounded: self.rounded + o.rounded, landed: self.landed + o.landed, overflowed: self.overflowed + o.overflowed }
+        ScaleCounts {
+            rounded: self.rounded + o.rounded,
+            landed: self.landed + o.landed,
+            overflowed: self.overflowed + o.overflowed,
+            underflowed: self.underflowed + o.underflowed,
+        }
     }
 }
 
@@ -603,9 +610,18 @@ fn scale_values(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32>)
         let mut c = ScaleCounts::default();
         for v in part.iter_mut().filter(|v| v.is_finite() && nd.is_none_or(|d| **v != d)) {
             let (f, held) = s.apply(*v, whole);
-            c.rounded += u64::from(!held);
+            if f.is_infinite() {
+                // Past f32's range: no value, rather than an infinity no file declared.
+                c.overflowed += 1;
+                *v = f32::NAN;
+                continue;
+            }
+            if f == 0.0 && f64::from(*v) * s.scale + s.offset != 0.0 {
+                c.underflowed += 1;
+            } else {
+                c.rounded += u64::from(!held);
+            }
             c.landed += u64::from(nd == Some(f));
-            c.overflowed += u64::from(f.is_infinite());
             *v = f;
         }
         c
@@ -632,12 +648,19 @@ fn scale_values(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32>)
 }
 
 /// `stats` of a band scaled by `s`, as whole-band statistics for [`BandStats::of_band`] (a
-/// reduced overview's stand-ins): `None` when it counted no value.
-fn scaled_stats(stats: &BandStats, s: pam::Scaling) -> Option<pam::Stats> {
+/// reduced overview's stand-ins): `None` when it counted no value, or when scaling can take a
+/// value in its range off the band (past `f32`'s range, or onto the no-data value `nd`), as the
+/// whole band's population is then no longer the one they describe.
+fn scaled_stats(stats: &BandStats, s: pam::Scaling, nd: Option<f32>) -> Option<pam::Stats> {
     if stats.count == 0 {
         return None;
     }
     let (a, b) = (stats.min * s.scale + s.offset, stats.max * s.scale + s.offset);
+    let (lo, hi) = (a.min(b), a.max(b));
+    let past = |x: f64| (x as f32).is_infinite();
+    if past(lo) || past(hi) || nd.is_some_and(|d| (lo..=hi).contains(&f64::from(d))) {
+        return None;
+    }
     Some(pam::Stats {
         min: a.min(b),
         max: a.max(b),
@@ -1409,7 +1432,7 @@ impl Raster {
         let whole = !self.data_type.starts_with("Float");
         let nd = self.nodata.map(|v| v as f32);
         let (mut applied, mut refused) = (Vec::new(), Vec::new());
-        let mut landed = 0u64;
+        let (mut landed, mut overflowed, mut underflowed) = (0u64, 0u64, 0u64);
         let opaque = alpha_max(&self.data_type);
         for (i, given) in pending.into_iter().enumerate().take(n) {
             let Some((scaling, from)) = given else { continue };
@@ -1450,10 +1473,12 @@ impl Raster {
                 }
             }
             landed += counts.landed;
+            overflowed += counts.overflowed;
+            underflowed += counts.underflowed;
             applied.push(format!("band {} {} ({})", i + 1, scaling.describe(), from.trim_start_matches("its ")));
             // Its statistics, again: an overview's range, mean and spread from its whole band's,
             // unless scaling took some of its values away.
-            let stored = (self.overview.is_some() && counts.removed() == 0).then(|| scaled_stats(&band.stats, scaling)).flatten();
+            let stored = (self.overview.is_some() && counts.removed() == 0).then(|| scaled_stats(&band.stats, scaling, nd)).flatten();
             let valid = move |v: f32| v.is_finite() && nd.is_none_or(|d| v != d);
             let stats = self.bands.get(i).map(|b| BandStats::of_band(&b.data, valid, None, opaque, stored));
             if let (Some(stats), Some(band)) = (stats, self.bands.get_mut(i)) {
@@ -1467,10 +1492,24 @@ impl Raster {
                 format!("{landed} value(s) scaled onto the no-data value: those cells have no value"),
             ));
         }
+        if overflowed > 0 {
+            self.lost.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedValue,
+                format!("{overflowed} value(s) scaled past the range of 32-bit floats: those cells have no value"),
+            ));
+        }
+        if underflowed > 0 {
+            self.lost.push(crate::loss::Note::loss(
+                crate::loss::LossCode::ChangedRounded,
+                format!("{underflowed} nonzero value(s) scaled to 0, below the smallest 32-bit float"),
+            ));
+        }
         if applied.is_empty() {
             return Vec::new();
         }
         self.data_type = "Float32".to_string();
+        // Its values are no longer a few bits a sample (a 1-bit band isn't black and white now).
+        self.sample_bits = None;
         applied.push("values in physical units, Float32".to_string());
         vec![applied.join(", ")]
     }
@@ -3817,7 +3856,7 @@ mod scan_tests {
             rounded += u64::from(!held);
             *v = f;
         }
-        assert_eq!(counts, ScaleCounts { rounded, landed: 0, overflowed: 0 });
+        assert_eq!(counts, ScaleCounts { rounded, ..ScaleCounts::default() });
         assert!(threaded.iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 }
