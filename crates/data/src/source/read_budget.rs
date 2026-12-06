@@ -25,7 +25,7 @@ pub fn set(cap_mib: Option<u32>) -> Result<(), String> {
 /// a later write (including one with the same value) leaves the setting alone.
 pub fn write_setting(cap_mib: Option<u32>, expected: Option<u64>) -> Result<Option<SettingWrite>, String> {
     if cap_mib.is_some_and(|n| !valid(n)) {
-        return Err(format!("expected a whole number from 1 to {MOST_MIB} MiB"));
+        return Err(range_error());
     }
     Ok(CAP_MIB.write(cap_mib, expected))
 }
@@ -37,9 +37,13 @@ pub fn parse(value: &serde_json::Value) -> Result<Option<u32>, String> {
     }
     // JSON integers wider than u64 can arrive as floating-point values.
     if value.as_f64().is_some_and(|n| !(1.0..=f64::from(MOST_MIB)).contains(&n)) {
-        return Err(format!("expected a whole number from 1 to {MOST_MIB} MiB"));
+        return Err(range_error());
     }
     value.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some).ok_or_else(|| "mib must be a whole number or null".into())
+}
+
+fn range_error() -> String {
+    format!("expected a whole number from 1 to {MOST_MIB} MiB")
 }
 
 /// Whether this platform accepts the explicit cap in MiB.

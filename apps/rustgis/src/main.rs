@@ -179,9 +179,7 @@ mod prefs {
                 &[("path", &path.display().to_string())],
             ),
             Notice::NotSaved(error) => fmt("Settings could not be saved reliably ({error}).", &[("error", error)]),
-            Notice::ReadBudgetPending => {
-                fmt("Settings are busy. The whole-read memory cap changed for this run. RustGIS will retry saving it.", &[])
-            }
+            Notice::ReadBudgetPending => rustgis_ui_egui::read_budget_save_pending(),
             Notice::Overtaken(1) => {
                 fmt("1 setting changed here wasn't saved: another copy of RustGIS saved it since, so that copy's value is kept.", &[])
             }
@@ -212,6 +210,7 @@ mod prefs {
             // `retry_prefs` writes it on a later frame (and `on_exit` at the end).
             save_pref: Some(Box::new(|key: &str, value: &str| match rustgis_engine::prefs::write(key, value) {
                 Ok(rustgis_engine::prefs::Updated::Saved(set_aside)) => saved(Ok(set_aside)),
+                Ok(rustgis_engine::prefs::Updated::Unchanged) => saved(Ok(None)),
                 // Never written over, nor tried again this session; said once for the key.
                 Ok(rustgis_engine::prefs::Updated::Newer) => {
                     if let Some(notice) = rustgis_engine::prefs::newer_notice_once(key) {
@@ -1320,6 +1319,43 @@ mod tests {
         let _cleanup = TempDir(dir.clone());
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::a_busy_read_budget_save_announces_the_pending_retry"])
+            .env("RUSTGIS_CONFIG_DIR", &dir)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && out.contains("1 passed"), "{out}");
+    }
+
+    #[test]
+    fn an_unchanged_read_budget_save_rearms_the_refusal_notice() {
+        const CHILD: &str = "RUSTGIS_TEST_DESKTOP_READ_BUDGET_REFUSAL";
+        if std::env::var_os(CHILD).is_some() {
+            let file = prefs::dir().unwrap().join(rustgis_engine::prefs::FILE);
+            let save = prefs::services().save_pref.unwrap();
+            let newer = r#"{"whole_read_budget":"v2:adaptive"}"#;
+            let refuse = || {
+                std::fs::write(&file, newer).unwrap();
+                save(rustgis_engine::READ_BUDGET_KEY, "v1:512");
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+                let said = prefs::take_notices();
+                assert!(matches!(&said[..], [prefs::Notice::NotSaved(error)] if error.contains("newer RustGIS")), "{said:?}");
+            };
+            refuse();
+            let already_saved = r#"{"whole_read_budget": "v1:512"}"#;
+            std::fs::write(&file, already_saved).unwrap();
+            save(rustgis_engine::READ_BUDGET_KEY, "v1:512");
+            assert!(prefs::take_notices().is_empty());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), already_saved);
+            refuse();
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("rustgis-budget-refusal-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _cleanup = TempDir(dir.clone());
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::an_unchanged_read_budget_save_rearms_the_refusal_notice"])
             .env("RUSTGIS_CONFIG_DIR", &dir)
             .env(CHILD, "1")
             .output()

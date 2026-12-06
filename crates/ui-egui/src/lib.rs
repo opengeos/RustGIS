@@ -99,6 +99,8 @@ mod problemreport;
 mod publicationwizard;
 mod readbudgetui;
 #[cfg(not(target_arch = "wasm32"))]
+pub use readbudgetui::read_budget_save_pending;
+#[cfg(not(target_arch = "wasm32"))]
 mod readjob;
 #[cfg(any(target_arch = "wasm32", test))]
 mod surfaceui;

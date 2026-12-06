@@ -349,9 +349,8 @@ fn write_chunks_as(
                 None => {}
             };
             if mercator && ext == "shp" {
-                use crate::io::ShapefileCoords::{All, Drawable};
-                let selection = if extent || count_read_places { All } else { Drawable };
-                crate::io::shapefile_coords(g, geometry_type, selection, visit);
+                // A Shapefile in Web Mercator also needs the longitude/latitude extent.
+                crate::io::shapefile_coords(g, geometry_type, crate::io::ShapefileCoords::All, visit);
             } else {
                 g.for_each_coord(|c| visit(c, true));
             }
