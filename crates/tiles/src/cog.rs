@@ -2332,11 +2332,9 @@ pub fn probe(url: &str, then: Box<dyn FnOnce(Result<bool, String>) + Send>) {
 }
 
 /// The most tiles of a file one read of values takes.
-#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_VALUE_TILES: usize = 4096;
 
 /// The most values one read returns: 64 million, 256 MB, refused before anything is allocated.
-#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_VALUES_READ: u64 = 64_000_000;
 
 /// A file's header, waiting for it: for an analysis that reads the values (opengeos/RustGIS#579).
@@ -2372,7 +2370,6 @@ fn info_until_then(url: &str, stop: &std::sync::atomic::AtomicBool, strips: bool
 }
 
 /// What a read given up for its `stop` says.
-#[cfg(not(target_arch = "wasm32"))]
 pub const STOPPED: &str = "stopped before it was read";
 
 /// How often a blocking read looks at its `stop` while it waits.
@@ -2462,11 +2459,27 @@ pub fn read_bands_counted_blocking(
     read_bands_stepped_blocking(info, url, level, bands, cols, rows, 1, wait, stop)
 }
 
+/// The values of a window's bands as [`read_bands_stepped`] reads them, in the order asked: each
+/// band's values, how many of them `f32` rounded, and how many it can't hold (left out, NaN).
+pub type BandsRead = Vec<(Vec<f32>, u64, u64)>;
+
+/// What [`read_bands_stepped`] calls, once, with the window's bands or why they weren't read.
+pub type BandsDone = Box<dyn FnOnce(Result<BandsRead, String>) + Send>;
+
+/// [`window_info_until`] for a reader that can't wait (the browser, #3881): `then` gets the
+/// header of a file for a window, a file in strips too.
+pub fn window_info(url: &str, then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
+    let url = split(url).0;
+    ask_again_if_dropped(url);
+    with_drawn_info(url, true, then);
+}
+
 /// [`read_bands_counted_blocking`] taking every `step`-th column and row of the window, in a
 /// window of `⌈w / step⌉ × ⌈h / step⌉` values: each is the cell in the middle of its block of
 /// `step × step` (nearest), or the last inside the file of a block the file's edge cuts. Only a
 /// file in strips reads fewer bytes for it, the strips of the rows taken (#2592); a tiled file's
-/// tiles are read whole, as its overviews are what make it cheap.
+/// tiles are read whole, as its overviews are what make it cheap. It waits for
+/// [`read_bands_stepped`], which reads them, so the two read the same (#3881).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_bands_stepped_blocking(
     info: &Arc<Info>,
@@ -2478,8 +2491,98 @@ pub fn read_bands_stepped_blocking(
     step: u32,
     wait: Duration,
     stop: &std::sync::atomic::AtomicBool,
-) -> Result<Vec<(Vec<f32>, u64, u64)>, String> {
+) -> Result<BandsRead, String> {
+    let shown = split(url).0.to_string();
+    // The read's own stop: set once this one gives up, so it asks for nothing more.
+    let given_up = Arc::new(std::sync::atomic::AtomicBool::new(stop.load(Ordering::Relaxed)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    read_bands_stepped(info, url, level, bands, cols, rows, step, given_up.clone(), Box::new(move |r| tx.send(r).unwrap_or_default()));
+    let late = if info.layout.strips {
+        format!("strips not read in {} s", wait.as_secs())
+    } else if wait == Duration::from_secs(120) {
+        "tiles not read in two minutes".to_string()
+    } else {
+        format!("tiles not read in {} s", wait.as_secs())
+    };
+    let read = wait_until(&rx, wait, stop);
+    if read.is_err() {
+        given_up.store(true, Ordering::Relaxed);
+    }
+    read.map_err(|stopped| stopped_or(stopped, &shown, &late))?
+}
+
+/// [`read_bands_stepped_blocking`] for a reader that can't wait (the browser, #3881): `done` gets
+/// the window's bands once all of its tiles (or strips) have landed, with the same checks, limits
+/// and counts. It asks for nothing more once `stop` is set, and then ends with [`STOPPED`]; the
+/// tiles already asked for are still fetched, for the cache. It has no deadline of its own: a
+/// caller that waits gives it one ([`read_bands_stepped_blocking`]).
+pub fn read_bands_stepped(
+    info: &Arc<Info>,
+    url: &str,
+    level: usize,
+    bands: &[usize],
+    cols: (u32, u32),
+    rows: (u32, u32),
+    step: u32,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    done: BandsDone,
+) {
     let url = split(url).0.to_string();
+    let planned = match plan_bands(info, level, bands, cols, rows, step) {
+        Ok(planned) => planned,
+        Err(e) => return done(Err(e)),
+    };
+    match planned {
+        Planned::Empty(outs) => done(Ok(outs)),
+        Planned::Strips(window, outs) => read_strips(info, &url, level, bands, window, outs, stop, done),
+        Planned::Tiles { window, mut outs, tiles, across, tw, th } => {
+            if stop.load(Ordering::Relaxed) {
+                return done(Err(message_with_address(&url, STOPPED)));
+            }
+            let shown = url.clone();
+            fetch_bands(
+                info.clone(),
+                url,
+                level,
+                tiles.clone(),
+                bands.to_vec(),
+                Box::new(move |r| {
+                    if stop.load(Ordering::Relaxed) {
+                        return done(Err(message_with_address(&shown, STOPPED)));
+                    }
+                    let picked = match r {
+                        Ok(picked) => picked,
+                        Err(e) => return done(Err(e)),
+                    };
+                    for (&t, p) in tiles.iter().zip(&picked) {
+                        let at = ((t % across).saturating_mul(tw), (t / across).saturating_mul(th), tw, th);
+                        for ((chunk, b), out) in p.iter().zip(outs.iter_mut()) {
+                            window.copy(chunk, *b, at, out);
+                        }
+                    }
+                    done(Ok(outs));
+                }),
+            );
+        }
+    }
+}
+
+/// What a window's read takes, checked before anything is asked for ([`plan_bands`]).
+enum Planned {
+    /// The window lies outside the file: its values, all none.
+    Empty(BandsRead),
+    /// A file in strips: the strips of its rows ([`read_strips`]).
+    Strips(Window, BandsRead),
+    /// A tiled file: its tiles, in rows of `across`, each `tw × th`.
+    Tiles { window: Window, outs: BandsRead, tiles: Vec<u32>, across: u32, tw: u32, th: u32 },
+}
+
+/// The checks and the values a window's read takes, before anything is asked for: the level and
+/// bands, the window's size (at most [`MAX_VALUES_READ`] values, reserved here so a window the
+/// machine can't hold is an error, not a crash: #1291) and, for a tiled file, its tiles (at most
+/// [`MAX_VALUE_TILES`], counted in checked arithmetic, so a hostile header can't make a long list
+/// or a wrapped index).
+fn plan_bands(info: &Arc<Info>, level: usize, bands: &[usize], cols: (u32, u32), rows: (u32, u32), step: u32) -> Result<Planned, String> {
     let l = info.layout.levels.get(level).ok_or("no such overview")?;
     if bands.iter().any(|b| *b >= info.layout.bands.max(1)) {
         return Err(format!("the file has {} band(s)", info.layout.bands));
@@ -2494,23 +2597,19 @@ pub fn read_bands_stepped_blocking(
     // The part of the window inside the file.
     let (x0, x1) = (cols.0.min(l.width), cols.1.min(l.width));
     let (y0, y1) = (rows.0.min(l.height), rows.1.min(l.height));
-    // Reserved first: a window the machine can't hold is an error, not a crash (#1291).
-    let mut outs = bands
+    let outs = bands
         .iter()
         .map(|_| rustgis_data::raster::filled(w, h, f32::NAN).map(|v| (v, 0u64, 0u64)).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<BandsRead, String>>()?;
     if x1 <= x0 || y1 <= y0 {
-        return Ok(outs);
+        return Ok(Planned::Empty(outs));
     }
     let nodata = info.layout.nodata.map(|v| v as f32);
     let window = Window { x: (x0, x1), y: (y0, y1), from: (cols.0, rows.0), w, step, off: (step - 1) / 2, nodata };
     if info.layout.strips {
-        read_strips(info, &url, level, bands, &window, &mut outs, wait, stop)?;
-        return Ok(outs);
+        return Ok(Planned::Strips(window, outs));
     }
     let (tw, th, across) = (l.tile_width.max(1), l.tile_height.max(1), l.across().max(1));
-    // The tiles the window takes, counted before they are listed, in checked arithmetic: a
-    // hostile header can't make a long list or a wrapped index.
     let (c0, c1, r0, r1) = (x0 / tw, (x1 - 1) / tw, y0 / th, (y1 - 1) / th);
     let count = (u64::from(c1 - c0) + 1) * (u64::from(r1 - r0) + 1);
     if count > MAX_VALUE_TILES as u64 {
@@ -2518,30 +2617,12 @@ pub fn read_bands_stepped_blocking(
     }
     let tiles: Vec<u32> =
         (r0..=r1).flat_map(|ty| (c0..=c1).filter_map(move |tx| ty.checked_mul(across).and_then(|t| t.checked_add(tx)))).collect();
-    if stop.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(message_with_address(&url, STOPPED));
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    fetch_bands(info.clone(), url.clone(), level, tiles.clone(), bands.to_vec(), Box::new(move |r| tx.send(r).unwrap_or_default()));
-    let late = if wait == Duration::from_secs(120) {
-        "tiles not read in two minutes".to_string()
-    } else {
-        format!("tiles not read in {} s", wait.as_secs())
-    };
-    let picked = wait_until(&rx, wait, stop).map_err(|stopped| stopped_or(stopped, &url, &late))??;
-    for (&t, p) in tiles.iter().zip(&picked) {
-        let at = ((t % across).saturating_mul(tw), (t / across).saturating_mul(th), tw, th);
-        for ((chunk, b), out) in p.iter().zip(outs.iter_mut()) {
-            window.copy(chunk, *b, at, out);
-        }
-    }
-    Ok(outs)
+    Ok(Planned::Tiles { window, outs, tiles, across, tw, th })
 }
 
 /// Where a read's values go: the window's part inside the file (columns `x`, rows `y` of the
 /// level's grid), its first column and row (`from`), its width (in values), the cells it steps
 /// by and where in a step's block it takes one (`off`), and the value that means none.
-#[cfg(not(target_arch = "wasm32"))]
 struct Window {
     x: (u32, u32),
     y: (u32, u32),
@@ -2552,7 +2633,6 @@ struct Window {
     nodata: Option<f32>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Window {
     /// The cell of the level's grid the window's value `i` takes along one axis: `from + i × step
     /// + off`, or the last inside the file (before `end`) when the file's edge cuts its block.
@@ -2598,24 +2678,20 @@ impl Window {
 
 /// The most bytes one request of a window of a file in strips asks for (#2592): strips that
 /// follow one another in the file are read together up to this (a strip larger is read alone).
-#[cfg(not(target_arch = "wasm32"))]
 const STRIP_RUN_BYTES: u64 = 4 << 20;
 
 /// Strips this close in the file are read in one request, with the bytes between them: those a
 /// window that steps over strips (`cellSize`) leaves out, when a request costs about as much as
 /// reading them from a slow server (#2592).
-#[cfg(not(target_arch = "wasm32"))]
 const STRIP_GAP_BYTES: u64 = 256 << 10;
 
 /// The requests of a window of a file in strips under way at once.
-#[cfg(not(target_arch = "wasm32"))]
 const STRIP_RUNS_AT_ONCE: usize = 8;
 
 /// The chunks of `chunks` (in the order of the file's index) split into runs whose bytes follow
 /// one another in the file, or with at most `gap` bytes between two, of at most `max` bytes each
 /// (gaps counted) unless a chunk alone is larger: each run (a range of places in `chunks`) is one
 /// request. A chunk without bytes is in no run (see [`cog::Layout::absent_value`]).
-#[cfg(not(target_arch = "wasm32"))]
 fn strip_runs(l: &Level, chunks: &[u32], max: u64, gap: u64) -> Vec<std::ops::Range<usize>> {
     let place = |c: u32| Some((*l.offsets.get(c as usize)?, *l.counts.get(c as usize)?));
     let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
@@ -2636,137 +2712,271 @@ fn strip_runs(l: &Level, chunks: &[u32], max: u64, gap: u64) -> Vec<std::ops::Ra
     runs
 }
 
-/// [`read_bands_stepped_blocking`] for a file in strips (#2592): the strips of the rows the window
-/// takes, those that follow one another in the file (or lie within [`STRIP_GAP_BYTES`]) read in
-/// requests of up to [`STRIP_RUN_BYTES`],
-/// [`STRIP_RUNS_AT_ONCE`] under way at once, and each strip, decoded, is copied out to the
-/// window's columns. The strips aren't kept in the tile cache: no map tile draws them. The
-/// [`MAX_VALUE_TILES`] bound counts the requests, not the strips.
-#[cfg(not(target_arch = "wasm32"))]
+/// A window of a file in strips being read ([`read_strips`]): what doesn't change while it is.
+struct StripRead {
+    info: Arc<Info>,
+    url: String,
+    level: usize,
+    window: Window,
+    /// Each chunk the window takes, with the bands it holds: (place in the values, place in the chunk).
+    wanted: BTreeMap<u32, Vec<(usize, usize)>>,
+    chunks: Vec<u32>,
+    /// The requests: ranges of places in `chunks` ([`strip_runs`]).
+    runs: Vec<std::ops::Range<usize>>,
+    ceiling: crate::address::Reach,
+    /// The request's own (a download's Cancel), carried to each request made later.
+    still: Option<crate::cache::Still>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    state: Mutex<StripState>,
+}
+
+/// What changes as a window of a file in strips is read.
+struct StripState {
+    outs: BandsRead,
+    /// The next request not yet made, those to make again (the fetch queue dropped them), and how
+    /// many are under way.
+    next: usize,
+    again: Vec<usize>,
+    in_flight: usize,
+    dropped: usize,
+    /// Whether requests are being made: one that answers at once doesn't make more itself.
+    making: bool,
+    /// Taken once the read ends, well or not: later answers then do nothing.
+    done: Option<BandsDone>,
+}
+
+impl StripRead {
+    fn state(&self) -> std::sync::MutexGuard<'_, StripState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ends the read with `r`, once.
+    fn end(&self, r: Result<BandsRead, String>) {
+        let done = self.state().done.take();
+        if let Some(done) = done {
+            done(r);
+        }
+    }
+
+    /// Where request `k`'s bytes start and end in the file, with its chunks.
+    fn span(&self, k: usize) -> (&[u32], u64, u64) {
+        let l = self.info.layout.levels.get(self.level);
+        let place = |c: u32| {
+            l.map_or((0, 0), |l| (l.offsets.get(c as usize).copied().unwrap_or(0), l.counts.get(c as usize).copied().unwrap_or(0)))
+        };
+        let run = self.runs.get(k).and_then(|r| self.chunks.get(r.clone())).unwrap_or_default();
+        let (first, last) = (place(run.first().copied().unwrap_or(0)).0, run.last().map_or(0, |&c| place(c).0.saturating_add(place(c).1)));
+        (run, first, last)
+    }
+}
+
+/// [`read_bands_stepped`] for a file in strips (#2592): the strips of the rows the window takes,
+/// those that follow one another in the file (or lie within [`STRIP_GAP_BYTES`]) read in requests
+/// of up to [`STRIP_RUN_BYTES`], [`STRIP_RUNS_AT_ONCE`] under way at once, and each strip, decoded,
+/// copied out to the window's columns as its request answers. The strips aren't kept in the tile
+/// cache: no map tile draws them. The [`MAX_VALUE_TILES`] bound counts the requests, not the strips.
 fn read_strips(
     info: &Arc<Info>,
     url: &str,
     level: usize,
     bands: &[usize],
-    window: &Window,
-    outs: &mut [(Vec<f32>, u64, u64)],
-    wait: Duration,
-    stop: &std::sync::atomic::AtomicBool,
-) -> Result<(), String> {
-    info.remote.check()?;
-    let l = info.layout.levels.get(level).ok_or("no such overview")?;
-    let th = l.tile_height.max(1);
-    // Each chunk the window takes, with the bands it holds: (place in `outs`, place in the chunk).
-    let mut wanted: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
-    let (from, end) = (window.from.1, window.y.1);
-    let mut strips: Vec<u32> = window.picks(from, end, window.y.0, end).map(|j| window.cell(from, end, j) / th).collect();
-    strips.dedup();
-    for strip in strips {
-        for (i, &b) in bands.iter().enumerate() {
-            let (c, at) = info.layout.chunk(l, strip, b).ok_or_else(|| format!("no band {} in strip {strip}", b + 1))?;
-            wanted.entry(c).or_default().push((i, at));
-        }
-    }
-    // Those the file leaves out (no bytes, as a tile is) are in no run: 0, or no data where the
-    // file has a no-data value.
-    let left_out = |c: u32| l.counts.get(c as usize) == Some(&0);
-    let fill = info.layout.absent_value();
-    if !fill.is_nan() && wanted.keys().any(|&c| left_out(c)) {
-        let blank: cog::Tile = vec![vec![fill; l.tile_width.max(1) as usize * th as usize]; info.layout.chunk_bands()].into();
-        for (&c, places) in wanted.iter().filter(|(c, _)| left_out(**c)) {
-            let strip = c % l.tiles().max(1);
-            for &(i, b) in places {
-                if let Some(out) = outs.get_mut(i) {
-                    window.copy(&blank, b, (0, strip.saturating_mul(th), l.tile_width.max(1), th), out);
-                }
-            }
-        }
-    }
-    let chunks: Vec<u32> = wanted.keys().copied().collect();
-    let runs = strip_runs(l, &chunks, STRIP_RUN_BYTES, STRIP_GAP_BYTES);
-    if runs.len() > MAX_VALUE_TILES {
-        return Err(format!("{} reads of the file's strips for one read; at most {MAX_VALUE_TILES}: take a smaller area", runs.len()));
-    }
-    let ceiling = info.reach.min(crate::cache::ceiling_for(url));
-    let end = Instant::now() + wait;
-    let late = format!("strips not read in {} s", wait.as_secs());
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Vec<u8>, String>)>();
-    // A run's chunks, and where its bytes start and end in the file (`strip_runs` saw them all).
-    let place = |c: u32| (l.offsets.get(c as usize).copied().unwrap_or(0), l.counts.get(c as usize).copied().unwrap_or(0));
-    let span = |k: usize| {
-        let run = runs.get(k).and_then(|r| chunks.get(r.clone())).unwrap_or_default();
-        let (first, last) = (place(run.first().copied().unwrap_or(0)).0, run.last().map_or(0, |&c| place(c).0.saturating_add(place(c).1)));
-        (run, first, last)
-    };
-    let (mut next, mut again, mut in_flight, mut dropped) = (0, Vec::new(), 0, 0);
-    loop {
+    window: Window,
+    mut outs: BandsRead,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    done: BandsDone,
+) {
+    let planned = (|| -> Result<_, String> {
         info.remote.check()?;
-        while in_flight < STRIP_RUNS_AT_ONCE {
-            let k = match again.pop() {
-                Some(k) => k,
-                None if next < runs.len() => {
-                    next += 1;
-                    next - 1
-                }
-                None => break,
-            };
-            if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(message_with_address(url, STOPPED));
+        let l = info.layout.levels.get(level).ok_or("no such overview")?;
+        let th = l.tile_height.max(1);
+        let mut wanted: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
+        let (from, end) = (window.from.1, window.y.1);
+        let mut strips: Vec<u32> = window.picks(from, end, window.y.0, end).map(|j| window.cell(from, end, j) / th).collect();
+        strips.dedup();
+        for strip in strips {
+            for (i, &b) in bands.iter().enumerate() {
+                let (c, at) = info.layout.chunk(l, strip, b).ok_or_else(|| format!("no band {} in strip {strip}", b + 1))?;
+                wanted.entry(c).or_default().push((i, at));
             }
-            crate::cache::check_still(&crate::cache::current_still())?;
-            crate::logins::check(url).map_err(str::to_string)?;
-            if ceiling > crate::cache::ceiling_for(url) {
+        }
+        // Those the file leaves out (no bytes, as a tile is) are in no run: 0, or no data where
+        // the file has a no-data value.
+        let left_out = |c: u32| l.counts.get(c as usize) == Some(&0);
+        let fill = info.layout.absent_value();
+        if !fill.is_nan() && wanted.keys().any(|&c| left_out(c)) {
+            let blank: cog::Tile = vec![vec![fill; l.tile_width.max(1) as usize * th as usize]; info.layout.chunk_bands()].into();
+            for (&c, places) in wanted.iter().filter(|(c, _)| left_out(**c)) {
+                let strip = c % l.tiles().max(1);
+                for &(i, b) in places {
+                    if let Some(out) = outs.get_mut(i) {
+                        window.copy(&blank, b, (0, strip.saturating_mul(th), l.tile_width.max(1), th), out);
+                    }
+                }
+            }
+        }
+        let chunks: Vec<u32> = wanted.keys().copied().collect();
+        let runs = strip_runs(l, &chunks, STRIP_RUN_BYTES, STRIP_GAP_BYTES);
+        if runs.len() > MAX_VALUE_TILES {
+            return Err(format!("{} reads of the file's strips for one read; at most {MAX_VALUE_TILES}: take a smaller area", runs.len()));
+        }
+        Ok((wanted, chunks, runs))
+    })();
+    let (wanted, chunks, runs) = match planned {
+        Ok(planned) => planned,
+        Err(e) => return done(Err(e)),
+    };
+    let read = Arc::new(StripRead {
+        info: info.clone(),
+        url: url.to_string(),
+        level,
+        window,
+        wanted,
+        chunks,
+        runs,
+        ceiling: info.reach.min(crate::cache::ceiling_for(url)),
+        still: crate::cache::current_still(),
+        stop,
+        state: Mutex::new(StripState { outs, next: 0, again: Vec::new(), in_flight: 0, dropped: 0, making: false, done: Some(done) }),
+    });
+    make_strip_requests(&read);
+}
+
+/// Makes the requests of a window of a file in strips while fewer than [`STRIP_RUNS_AT_ONCE`] are
+/// under way, and ends the read once all have answered. An answer that comes at once (from the
+/// cache, or a test's fetcher) is taken in place, and this goes on making them.
+fn make_strip_requests(read: &Arc<StripRead>) {
+    let stopped = |read: &StripRead| message_with_address(&read.url, STOPPED);
+    {
+        let mut state = read.state();
+        if state.making || state.done.is_none() {
+            return;
+        }
+        state.making = true;
+    }
+    loop {
+        let k = {
+            let mut state = read.state();
+            if state.done.is_none() {
+                return;
+            }
+            let k = if state.in_flight >= STRIP_RUNS_AT_ONCE {
+                None
+            } else if let Some(k) = state.again.pop() {
+                Some(k)
+            } else if state.next < read.runs.len() {
+                state.next += 1;
+                Some(state.next - 1)
+            } else {
+                None
+            };
+            match k {
+                Some(k) => {
+                    state.in_flight += 1;
+                    k
+                }
+                None => {
+                    state.making = false;
+                    let finished = state.in_flight == 0 && state.again.is_empty() && state.next >= read.runs.len();
+                    let outs = if finished { Some(std::mem::take(&mut state.outs)) } else { None };
+                    drop(state);
+                    if let Some(outs) = outs {
+                        read.end(Ok(outs));
+                    }
+                    return;
+                }
+            }
+        };
+        let checked = (|| -> Result<(), String> {
+            read.info.remote.check()?;
+            if read.stop.load(Ordering::Relaxed) {
+                return Err(stopped(read));
+            }
+            crate::cache::check_still(&read.still)?;
+            crate::logins::check(&read.url).map_err(str::to_string)?;
+            if read.ceiling > crate::cache::ceiling_for(&read.url) {
                 return Err(REACH_CHANGED.into());
             }
-            let (run, at, until) = span(k);
+            Ok(())
+        })();
+        let (run, at, until) = read.span(k);
+        let checked = checked.and_then(|()| {
             // Bytes at offset 0 would be the file's header: a broken index, said.
             if at == 0 {
-                return Err(format!("strip {} of level {level} has bytes but no offset", run.first().copied().unwrap_or(0)));
+                Err(format!("strip {} of level {} has bytes but no offset", run.first().copied().unwrap_or(0), read.level))
+            } else {
+                Ok(())
             }
-            let tx = tx.clone();
-            read(url, at, until - at, ceiling, info.remote.clone(), Box::new(move |r| tx.send((k, r)).unwrap_or_default()));
-            in_flight += 1;
+        });
+        if let Err(e) = checked {
+            read.state().making = false;
+            return read.end(Err(e));
         }
-        if in_flight == 0 {
+        let answered = read.clone();
+        crate::cache::with_optional_still(read.still.clone(), || {
+            self::read(
+                &read.url,
+                at,
+                until - at,
+                read.ceiling,
+                read.info.remote.clone(),
+                Box::new(move |r| strip_request_answered(&answered, k, r)),
+            );
+        });
+    }
+}
+
+/// Request `k` of a window of a file in strips has answered: its strips are decoded and copied
+/// out, a dropped one asked for again, and the next requests made.
+fn strip_request_answered(read: &Arc<StripRead>, k: usize, r: Result<Vec<u8>, String>) {
+    let taken = (|| -> Result<(), String> {
+        let mut state = read.state();
+        if state.done.is_none() {
             return Ok(());
         }
-        let left = end.saturating_duration_since(Instant::now());
-        let (k, r) = wait_until(&rx, left, stop).map_err(|stopped| stopped_or(stopped, url, &late))?;
-        in_flight -= 1;
+        state.in_flight = state.in_flight.saturating_sub(1);
         // The address may reach less than when its strips were asked for: not used (#2592).
-        if ceiling > crate::cache::ceiling_for(url) {
+        if read.ceiling > crate::cache::ceiling_for(&read.url) {
             return Err(REACH_CHANGED.into());
         }
         let bytes = match r {
             // Dropped by the fetch queue (other reads filled it): asked for again, a delay, until
             // the drops pass `drops_allowed`.
             Err(e) if e == crate::cache::DROPPED => {
-                dropped += 1;
-                if dropped > drops_allowed(runs.len()) {
-                    return Err(format!("the fetch queue dropped its strips {dropped} times (other reads filled it): busy"));
+                state.dropped += 1;
+                if state.dropped > drops_allowed(read.runs.len()) {
+                    return Err(format!("the fetch queue dropped its strips {} times (other reads filled it): busy", state.dropped));
                 }
-                again.push(k);
-                continue;
+                state.again.push(k);
+                return Ok(());
             }
             Err(e) => return Err(e),
             Ok(b) => b,
         };
-        let (run, start, _) = span(k);
+        let l = read.info.layout.levels.get(read.level).ok_or("no such overview")?;
+        let th = l.tile_height.max(1);
+        let (run, start, _) = read.span(k);
         for &c in run {
-            if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(message_with_address(url, STOPPED));
+            if read.stop.load(Ordering::Relaxed) {
+                return Err(message_with_address(&read.url, STOPPED));
             }
-            let (at, len) = place(c);
+            let (at, len) = (l.offsets.get(c as usize).copied().unwrap_or(0), l.counts.get(c as usize).copied().unwrap_or(0));
             let at = (at - start) as usize;
-            let own = bytes.get(at..at.saturating_add(len as usize)).ok_or_else(|| format!("strip {c} of level {level} cut short"))?;
-            let tile = cog::decode_tile_counted(&info.header, &info.layout, level, c, own.to_vec()).map_err(|e| e.to_string())?;
+            let own =
+                bytes.get(at..at.saturating_add(len as usize)).ok_or_else(|| format!("strip {c} of level {} cut short", read.level))?;
+            let tile =
+                cog::decode_tile_counted(&read.info.header, &read.info.layout, read.level, c, own.to_vec()).map_err(|e| e.to_string())?;
             let strip = c % l.tiles().max(1);
-            for &(i, b) in wanted.get(&c).into_iter().flatten() {
-                if let Some(out) = outs.get_mut(i) {
-                    window.copy(&tile, b, (0, strip.saturating_mul(th), l.tile_width.max(1), th), out);
+            for &(i, b) in read.wanted.get(&c).into_iter().flatten() {
+                if let Some(out) = state.outs.get_mut(i) {
+                    read.window.copy(&tile, b, (0, strip.saturating_mul(th), l.tile_width.max(1), th), out);
                 }
             }
         }
+        Ok(())
+    })();
+    match taken {
+        Ok(()) => make_strip_requests(read),
+        Err(e) => read.end(Err(e)),
     }
 }
 
@@ -3426,6 +3636,57 @@ mod tests {
         assert_eq!(bytes.load(Ordering::SeqCst) - header, strips, "only the window's strips are read");
         assert_eq!(asked.load(Ordering::SeqCst) - headers, 1, "in one request");
         assert!(strips < file.len() as u64 / 3);
+        crate::cache::clear_fetcher();
+        super::forget_file(url);
+    }
+
+    /// The callback read of a window ([`super::read_bands_stepped`], the browser's, #3881) gives
+    /// the same values and counts as the blocking one, which waits on it: for a file in strips and
+    /// a tiled one, a window inside the file, one stepped and one reaching past its edge. A read
+    /// stopped before it starts asks for nothing and ends with [`super::STOPPED`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_callback_read_of_a_window_gives_what_the_blocking_one_does() {
+        let _turn = crate::cache::turn();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let wait = Duration::from_secs(120);
+        let by_callback = |info: &Arc<super::Info>, url: &str, cols: (u32, u32), rows: (u32, u32), step: u32| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            super::read_bands_stepped(info, url, 0, &[0], cols, rows, step, stop, Box::new(move |r| tx.send(r).unwrap_or_default()));
+            rx.recv_timeout(wait).expect("the callback is called")
+        };
+        let bits = |read: &super::BandsRead| {
+            read.iter().map(|(v, r, o)| (v.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), *r, *o)).collect::<Vec<_>>()
+        };
+        let windows = [((40, 90), (51, 101), 1), ((10, 50), (20, 61), 4), ((280, 320), (190, 230), 1)];
+        let strips = Arc::new(cog::example_strips(300, 200, 2));
+        serve_strips(strips, Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let url = "https://strips-cog.invalid/callback.tif";
+        let info = super::window_info_until(url, &never).unwrap();
+        assert!(info.layout.strips);
+        for (cols, rows, step) in windows {
+            let blocking = super::read_bands_stepped_blocking(&info, url, 0, &[0], cols, rows, step, wait, &never).unwrap();
+            let called = by_callback(&info, url, cols, rows, step).unwrap();
+            assert_eq!(bits(&called), bits(&blocking), "strips: {cols:?} {rows:?} step {step}");
+        }
+        super::forget_file(url);
+        let tiled = Arc::new(cog::example(512, 128));
+        serve_strips(tiled, Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let url = "https://tiled-cog.invalid/callback.tif";
+        let info = super::info_until(url, &never).unwrap();
+        assert!(!info.layout.strips);
+        for (cols, rows, step) in [((3, 300), (5, 250), 1), ((3, 300), (5, 250), 5), ((480, 540), (0, 64), 1)] {
+            let blocking = super::read_bands_stepped_blocking(&info, url, 0, &[0], cols, rows, step, wait, &never).unwrap();
+            let called = by_callback(&info, url, cols, rows, step).unwrap();
+            assert_eq!(bits(&called), bits(&blocking), "tiled: {cols:?} {rows:?} step {step}");
+        }
+        // Stopped before it starts: nothing asked for, and said so.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        super::read_bands_stepped(&info, url, 0, &[0], (0, 64), (0, 64), 1, stop, Box::new(move |r| tx.send(r).unwrap_or_default()));
+        let e = rx.recv_timeout(wait).unwrap().unwrap_err();
+        assert!(e.contains(super::STOPPED), "{e}");
         crate::cache::clear_fetcher();
         super::forget_file(url);
     }
