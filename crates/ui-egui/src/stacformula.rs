@@ -50,18 +50,75 @@ pub(crate) fn saved(app: &mut RustGisApp) -> Result<Vec<(String, String)>, Strin
 #[cfg(not(target_arch = "wasm32"))]
 fn read(pref: Option<&str>) -> Result<Vec<(String, String)>, String> {
     let Some(text) = pref else { return Ok(Vec::new()) };
-    let unread = || tl!("The saved formulas can't be read (damaged, or from a newer RustGIS), so they are kept as they are").to_string();
     let value: serde_json::Value = serde_json::from_str(text).map_err(|_| unread())?;
     let map = value.as_object().ok_or_else(unread)?;
     map.iter().map(|(name, f)| f.as_str().map(|f| (name.clone(), f.to_string())).ok_or_else(unread)).collect()
 }
 
-/// Keeps the saved formulas: in the app, and in the preference.
 #[cfg(not(target_arch = "wasm32"))]
-fn store(app: &mut RustGisApp, formulas: Vec<(String, String)>) {
+fn unread() -> String {
+    tl!("The saved formulas can't be read (damaged, or from a newer RustGIS), so they are kept as they are").to_string()
+}
+
+/// The preference's text for a list of formulas.
+#[cfg(not(target_arch = "wasm32"))]
+fn text_of(formulas: &[(String, String)]) -> String {
     let object: serde_json::Map<String, serde_json::Value> = formulas.iter().map(|(n, f)| (n.clone(), json!(f))).collect();
-    app.save_pref(PREF, &serde_json::Value::Object(object).to_string());
-    app.ui.stac.formulas = Some(Ok(formulas));
+    serde_json::Value::Object(object).to_string()
+}
+
+/// Changes the saved formulas and keeps them, in the app and in the preference. Where the app has
+/// `Services::update_pref` the change is made on what is stored at that moment, under its lock, so
+/// another copy's formulas aren't written over; what is stored but can't be read (damaged, or a
+/// newer RustGIS's) is never written over, and is the error. Without it the change is made on the
+/// list read once, and saved with `save_pref`.
+#[cfg(not(target_arch = "wasm32"))]
+fn change(app: &mut RustGisApp, apply: &dyn Fn(&mut Vec<(String, String)>)) -> Result<(), String> {
+    let too_many = || i18n::fmt("At most {n} formulas are kept", &[("n", &MAX_SAVED.to_string())]);
+    let Some(update) = &app.services.update_pref else {
+        let mut list = saved(app)?;
+        apply(&mut list);
+        list.sort();
+        if list.len() > MAX_SAVED {
+            return Err(too_many());
+        }
+        app.save_pref(PREF, &text_of(&list));
+        app.ui.stac.formulas = Some(Ok(list));
+        return Ok(());
+    };
+    let (mut refused, mut kept) = (None::<String>, None::<Vec<(String, String)>>);
+    let outcome = update(PREF, &mut |held| {
+        let mut list = match read(held) {
+            Ok(list) => list,
+            Err(e) => {
+                refused = Some(e);
+                return None;
+            }
+        };
+        apply(&mut list);
+        list.sort();
+        if list.len() > MAX_SAVED {
+            refused = Some(too_many());
+            return None;
+        }
+        let text = text_of(&list);
+        kept = Some(list);
+        Some(text)
+    });
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    match outcome {
+        crate::PrefUpdate::Saved | crate::PrefUpdate::Unchanged => {
+            if let Some(list) = kept {
+                app.ui.stac.formulas = Some(Ok(list));
+            }
+            Ok(())
+        }
+        crate::PrefUpdate::Busy => Err(tl!("The settings are busy: try again in a moment").to_string()),
+        crate::PrefUpdate::Failed => Err(tl!("The settings could not be saved").to_string()),
+        crate::PrefUpdate::Refused => Err(unread()),
+    }
 }
 
 /// The saved formulas an item's bands can make, as (name, formula), for its Index menu.
@@ -180,26 +237,19 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
             });
         });
     if let Some(name) = delete
-        && let Ok(mut list) = saved.clone()
+        && let Err(e) = change(app, &|list| list.retain(|(n, _)| *n != name))
     {
-        list.retain(|(n, _)| *n != name);
-        store(app, list);
+        app.ui.stac.error = Some(i18n::fmt("The formula was not forgotten: {why}", &[("why", &e)]));
     }
     if added {
         let (name, text) = (d.name.trim().to_string(), d.text.trim().to_string());
-        match saved {
-            Ok(mut list) => {
-                list.retain(|(n, _)| *n != name);
-                list.push((name.clone(), text.clone()));
-                list.sort();
-                if list.len() > MAX_SAVED {
-                    app.ui.stac.error =
-                        Some(i18n::fmt("The formula was added but not remembered: at most {n} are kept", &[("n", &MAX_SAVED.to_string())]));
-                } else {
-                    store(app, list);
-                }
-            }
-            Err(e) => app.ui.stac.error = Some(i18n::fmt("The formula was added but not remembered: {why}", &[("why", &e)])),
+        let put = |list: &mut Vec<(String, String)>| {
+            list.retain(|(n, _)| *n != name);
+            list.push((name.clone(), text.clone()));
+            list.sort();
+        };
+        if let Err(e) = change(app, &put) {
+            app.ui.stac.error = Some(i18n::fmt("The formula was added but not remembered: {why}", &[("why", &e)]));
         }
         add(app, &item, &name, &text);
         app.ui.stac.formula = None;
@@ -262,10 +312,43 @@ mod tests {
         let keep = saved_prefs.clone();
         app.services.save_pref = Some(Box::new(move |k: &str, v: &str| keep.lock().unwrap().push((k.to_string(), v.to_string()))));
         let list = vec![("Green ratio".to_string(), "green / red".to_string())];
-        store(&mut app, list.clone());
+        change(&mut app, &|l| l.push(("Green ratio".to_string(), "green / red".to_string()))).unwrap();
         assert_eq!(saved(&mut app).unwrap(), list);
         let prefs = saved_prefs.lock().unwrap().clone();
         assert_eq!(prefs, [(PREF.to_string(), r#"{"Green ratio":"green / red"}"#.to_string())]);
         assert_eq!(read(Some(&prefs[0].1)).unwrap(), list, "what is kept reads back");
+    }
+
+    /// Where `update_pref` is there the change is made on what is stored now (another copy's
+    /// formulas stay), and what can't be read is refused and left as it is.
+    #[test]
+    fn a_change_is_made_on_what_is_stored_and_an_unreadable_value_is_never_written_over() {
+        use std::sync::{Arc, Mutex};
+        let stored = Arc::new(Mutex::new(Some(r#"{"Other copy":"nir / red"}"#.to_string())));
+        let held = stored.clone();
+        let services = crate::Services {
+            update_pref: Some(Box::new(move |_, f| {
+                let mut value = held.lock().unwrap();
+                match f(value.as_deref()) {
+                    Some(next) => {
+                        *value = Some(next);
+                        crate::PrefUpdate::Saved
+                    }
+                    None => crate::PrefUpdate::Unchanged,
+                }
+            })),
+            ..Default::default()
+        };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        change(&mut app, &|l| l.push(("Mine".to_string(), "green / red".to_string()))).unwrap();
+        let now = read(stored.lock().unwrap().as_deref()).unwrap();
+        assert_eq!(now.len(), 2, "{now:?}");
+        assert_eq!(saved(&mut app).unwrap(), now);
+
+        *stored.lock().unwrap() = Some(r#"{"a": {"formula": "nir"}}"#.to_string());
+        let before = stored.lock().unwrap().clone();
+        let err = change(&mut app, &|l| l.push(("Mine".to_string(), "green / red".to_string()))).unwrap_err();
+        assert!(err.contains("kept as they are"), "{err}");
+        assert_eq!(*stored.lock().unwrap(), before);
     }
 }

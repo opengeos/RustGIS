@@ -702,6 +702,10 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                     }
                     st.details = None;
                     st.json = None;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        st.formula = None;
+                    }
                     st.counted = true;
                     st.chosen = items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
                     st.items = items;
@@ -837,6 +841,11 @@ fn poll_walk(app: &mut RustGisApp, ctx: &egui::Context) {
     });
     st.details = None;
     st.json = None;
+    // A Custom formula dialog belongs to a card of the list that was replaced.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        st.formula = None;
+    }
     st.counted = true;
     let items = walk.into_items();
     st.chosen = items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
@@ -1090,6 +1099,10 @@ fn landed_link(app: &mut RustGisApp, requested_url: &str, r: Result<cache::Fetch
                 app.ui.stac.items = vec![item.clone()];
                 app.ui.stac.details = None;
                 app.ui.stac.json = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    app.ui.stac.formula = None;
+                }
                 app.ui.stac.searched_area = None;
                 let found = api.is_some();
                 if let Some(api) = api {
@@ -1289,6 +1302,10 @@ fn drop_listing(st: &mut State) {
     st.items.clear();
     // The open inspector belongs to a card of the list, and so does a read still going for it.
     (st.details, st.json) = (None, None);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        st.formula = None;
+    }
     st.collection.clear();
     (st.node, st.node_title, st.node_reach) = (String::new(), String::new(), None);
     st.trail.clear();
