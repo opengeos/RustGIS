@@ -226,3 +226,19 @@ fn the_notice_gives_both_reasons_an_element_is_left_out() {
         "{many}"
     );
 }
+
+#[test]
+fn what_reads_a_picture_or_a_table_judges_an_anchored_one_where_it_is_drawn() {
+    let picture = json!({"Picture": {"image": "not an image", "source": null}});
+    let mut l = page(Some((0.0, 0.0)));
+    l.element_mut(2).unwrap().kind = serde_json::from_value(picture).unwrap();
+    // Stored off the page, drawn on it: the grey box it draws is said.
+    l.element_mut(2).unwrap().x = 400.0;
+    assert_eq!(pictures_not_drawn(&l, &maps()).len(), 1, "an anchored picture drawn on the page");
+    l.element_mut(2).unwrap().anchor = None;
+    assert!(pictures_not_drawn(&l, &maps()).is_empty(), "the same box, unanchored, is off the page");
+    // Stored on the page, left out where the frame doesn't show its place: nothing is drawn to say.
+    let mut l = page(Some((120.0, 0.0)));
+    l.element_mut(2).unwrap().kind = serde_json::from_value(json!({"Picture": {"image": "not an image", "source": null}})).unwrap();
+    assert!(pictures_not_drawn(&l, &maps()).is_empty(), "left out, not drawn grey");
+}

@@ -38,8 +38,8 @@ mod swatch;
 mod table;
 mod textbox;
 
-pub use anchor::with_anchors;
 pub use anchor::{Anchored, anchored_at, anchored_hidden, anchored_hidden_notice};
+pub use anchor::{anchored_page, with_anchors};
 pub use chart::*;
 pub use colorbar::*;
 pub use coverage::*;

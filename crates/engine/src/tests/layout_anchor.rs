@@ -129,6 +129,7 @@ fn removing_the_frame_unanchors_the_element_keeps_its_box_and_says_so() {
     assert_eq!(element(&s, second).anchor, None);
     let told: Vec<_> = s.notices.iter().filter(|n| n.text.contains("no longer anchored")).collect();
     assert_eq!(told.len(), 1, "{:?}", s.notices);
+    assert_eq!(told[0].loss(), Some(rustgis_data::loss::LossCode::DroppedAnchorUnlinked));
     assert!(told[0].text.contains(&format!("({text})")) && told[0].text.contains("\"Other\""), "{}", told[0].text);
     // A frame nothing follows says nothing.
     s.notices.clear();

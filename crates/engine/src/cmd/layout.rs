@@ -484,7 +484,8 @@ pub fn commands() -> Vec<C> {
                 let shown = unanchored.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
                 let more = unanchored.len().saturating_sub(10);
                 let rest = if more > 0 { format!(" and {more} more") } else { String::new() };
-                s.warn(format!("Delete Element: {shown}{rest} followed the frame, and now keep the place they were set at, no longer anchored"));
+                let note = format!("Delete Element: {shown}{rest} followed the frame, and now keep the place they were set at, no longer anchored");
+                s.notify_loss(rustgis_data::loss::LossCode::DroppedAnchorUnlinked, note.into());
             }
             say_map_texts(s, &named);
             Ok(Value::Null)

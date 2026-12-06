@@ -104,7 +104,7 @@ pub(super) fn layout_page(
     if let Some(r) = region {
         gaps.retain(|g, _| shown.element(g.frame).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
     }
-    let mut grey = rustgis_render::layout::pictures_not_drawn(&layout);
+    let mut grey = rustgis_render::layout::pictures_not_drawn(&layout, &s.project.maps);
     if let Some(r) = region {
         grey.retain(|g| shown.element(g.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
     }
@@ -158,11 +158,12 @@ pub(super) fn layout_page(
         s.warn(note);
     }
     // A region has a budget of its own: of it, only what it draws a turned element below.
+    let drawn_page = rustgis_render::layout::anchored_page(&layout, &s.project.maps);
     say_page_scale(
         s,
         match region {
-            None => rustgis_render::layout::page_scale_notice(&layout, dpi, "PNG"),
-            Some(at) => rustgis_render::layout::region_scale_notice(&layout, dpi, at, "PNG"),
+            None => rustgis_render::layout::page_scale_notice(&drawn_page, dpi, "PNG"),
+            Some(at) => rustgis_render::layout::region_scale_notice(&drawn_page, dpi, at, "PNG"),
         },
     );
     Ok(img)
@@ -279,6 +280,9 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     let mut clipped = BTreeMap::new();
     // The anchored elements a page leaves out, each once, whichever pages.
     let mut anchored_out = Vec::<String>::new();
+    // And the pictures that don't draw, each once, whichever pages (an anchored one is on the pages
+    // whose frame shows its place).
+    let mut grey_pages = Vec::<rustgis_render::layout::PictureGap>::new();
     // And those it draws past the page's edge, as each page's frame places them.
     let mut anchored_off = Vec::<rustgis_render::layout::OffPage>::new();
     let mut gaps = SectionGaps::new();
@@ -310,6 +314,11 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
             for off in rustgis_render::layout::elements_off_page_placed(layout, &s.project.maps) {
                 if !anchored_off.iter().any(|o| o.id == off.id) && layout.element(off.id).is_some_and(|e| e.anchor.is_some()) {
                     anchored_off.push(off);
+                }
+            }
+            for gap in rustgis_render::layout::pictures_not_drawn(layout, &s.project.maps) {
+                if !grey_pages.iter().any(|g| g.id == gap.id) {
+                    grey_pages.push(gap);
                 }
             }
             for named in rustgis_render::layout::anchored_hidden(layout, &s.project.maps) {
@@ -411,7 +420,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         s.warn(note);
     }
     // A series' pages move its frame only: its pictures are the same on every page.
-    say_pictures_not_drawn(s, &rustgis_render::layout::pictures_not_drawn(&saved), "");
+    say_pictures_not_drawn(s, &grey_pages, "");
     for note in rustgis_render::layout::profiles_notice(&profiles, pages.len()) {
         s.warn(note);
     }
@@ -426,7 +435,8 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         s.warn(note);
     }
     pictured_notices(s, &frames_pictured, &pages_pictured);
-    say_page_scale(s, rustgis_render::layout::page_scale_notice(&saved, dpi, if pdf { "PDF" } else { "PNG" }));
+    let drawn_page = rustgis_render::layout::anchored_page(&saved, &s.project.maps);
+    say_page_scale(s, rustgis_render::layout::page_scale_notice(&drawn_page, dpi, if pdf { "PDF" } else { "PNG" }));
     georeference_notices(s, &left_out, &by_corners, pages.len());
     if !pdf {
         return png.ok_or_else(|| "nothing to draw".to_string());
@@ -682,9 +692,9 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     let note = rustgis_render::layout::clipped_text_notice(layout, &clipped);
     let off = rustgis_render::layout::elements_off_page_placed(layout, &s.project.maps);
     let hidden = rustgis_render::layout::anchored_hidden(layout, &s.project.maps);
-    let scale = rustgis_render::layout::page_scale_notice(layout, dpi, "SVG");
+    let scale = rustgis_render::layout::page_scale_notice(&rustgis_render::layout::anchored_page(layout, &s.project.maps), dpi, "SVG");
     let gaps = rustgis_render::layout::sections_not_drawn(layout, &s.project.maps).into_iter().map(|g| (g, 1)).collect();
-    let grey = rustgis_render::layout::pictures_not_drawn(layout);
+    let grey = rustgis_render::layout::pictures_not_drawn(layout, &s.project.maps);
     let profiles: ProfileNotes = rustgis_render::layout::profiles_not_drawn(layout, &s.project.maps).into_iter().map(|n| (n, 1)).collect();
     let ((((drawn, said), unfitted), charts), credits) = rustgis_render::layout::cut_credits(|| {
         rustgis_render::layout::drawn_charts(|| {

@@ -40,6 +40,15 @@ pub fn anchored_at(layout: &Layout, maps: &[Map], e: &Element) -> Option<Anchore
     })
 }
 
+/// [`with_anchors`] borrowing `layout` when none is anchored: the page as it is drawn, for what
+/// reads a box's place on it (#3925).
+pub fn anchored_page<'a>(layout: &'a Layout, maps: &[Map]) -> std::borrow::Cow<'a, Layout> {
+    match with_anchors(layout, maps) {
+        Some(placed) => std::borrow::Cow::Owned(placed),
+        None => std::borrow::Cow::Borrowed(layout),
+    }
+}
+
 /// `layout` with every anchored element where its frame shows its place, and not drawn where it
 /// doesn't, and without their anchors; `None` when none is anchored, so a page without one is drawn as it is.
 pub fn with_anchors(layout: &Layout, maps: &[Map]) -> Option<Layout> {
