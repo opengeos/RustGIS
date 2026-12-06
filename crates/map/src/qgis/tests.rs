@@ -4432,6 +4432,15 @@ fn a_heat_map_renderer_is_a_heat_map() {
     assert_eq!((h.radius, h.weight.as_deref(), h.ramp.clone()), (0.1 * 96.0 / 25.4, Some("$area"), HeatMap::default().ramp));
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("radius in unit `Pixel`, taken as millimetres")), "{t:?}");
+    // A radius that doesn't read: QGIS's 50 mm, said.
+    let mut report = Report::default();
+    let s3 = read_style(&qml(r#"radius="abc""#, ""), "p", &mut report).unwrap();
+    assert!((s3.heat.unwrap().radius - 50.0 * 96.0 / 25.4).abs() < 1e-9);
+    assert!(
+        texts(&report).iter().any(|t| t.contains("its heat map radius `abc`, which doesn't read: taken as 50 mm")),
+        "{:?}",
+        report.notes
+    );
     assert_eq!(t.iter().filter(|t| t.contains("Inferno")).count(), 1, "{t:?}");
     assert!(t.iter().any(|t| t.contains("its heat map cpt-city colour ramp, which isn't read: drawn with Inferno")), "{t:?}");
     let mut l = points_in(Crs::Epsg(2056));

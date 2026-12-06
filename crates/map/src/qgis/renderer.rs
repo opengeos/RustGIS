@@ -248,7 +248,14 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     let mut heat = crate::effects::HeatMap::default();
     // QGIS's default radius: 50 millimetres. Its unit by number (`Qgis::RenderUnit`); QGIS reads
     // anything else (a unit's name) as millimetres, as here, noted.
-    let radius = num("radius").unwrap_or(50.0);
+    let radius = match r.attribute("radius").map(str::trim) {
+        None => 50.0,
+        Some(v) => num("radius").unwrap_or_else(|| {
+            let shown: String = v.chars().take(40).collect();
+            note(NoteKind::Approximated, format!("its heat map radius `{shown}`, which doesn't read: taken as 50 mm"));
+            50.0
+        }),
+    };
     let mm = radius * 96.0 / 25.4;
     (heat.radius, heat.metres) = match r.attribute("radius_unit").map(str::trim).unwrap_or("0") {
         "0" => (mm, false),
@@ -279,6 +286,7 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     // Kept as written: a field of its name is looked up before it is read as an expression, once
     // the layer's fields are known ([`super::Style::check_heat`]).
     heat.weight = r.attribute("weight_expression").map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
+    // QGIS takes a maximum that doesn't read, or isn't above 0, as none: the densest place.
     heat.max = num("max_value").filter(|m| *m > 0.0);
     match child(r, "colorramp").and_then(|c| heat_ramp(c, &mut note)) {
         Some((ramp, first)) => {
