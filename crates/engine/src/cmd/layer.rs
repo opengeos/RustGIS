@@ -2250,18 +2250,18 @@ pub(crate) fn takes_dbf_encoding(name: &str) -> bool {
     ["shp", "dbf", "zip"].iter().any(|format| ext.eq_ignore_ascii_case(format))
 }
 
-/// Adds a file ([`add_data_file`]) and applies the QGIS style beside it, a `.qml` of its base name
-/// (`roads.qml` beside `roads.shp`), to each layer it made, as QGIS applies it when it opens the
-/// file (#882 piece 15); `"qgisStyle": false` leaves it unapplied. Undo removes the layers and
-/// their style together. In the desktop app the style is read on a read thread, after the file's
-/// own read where it has one ([`with_style_beside_ahead`]); in the browser a picked file has no
-/// folder to look in, so nothing is applied there.
 /// Whether a raster added by `p` has its bands' scales and offsets applied (`"scaled"`, true unless
 /// `false`): its values in the units the file says they mean, or as stored.
 pub(crate) fn scaled(p: &Value) -> bool {
     b(p, "scaled") != Some(false)
 }
 
+/// Adds a file ([`add_data_file`]) and applies the QGIS style beside it, a `.qml` of its base name
+/// (`roads.qml` beside `roads.shp`), to each layer it made, as QGIS applies it when it opens the
+/// file (#882 piece 15); `"qgisStyle": false` leaves it unapplied. Undo removes the layers and
+/// their style together. In the desktop app the style is read on a read thread, after the file's
+/// own read where it has one ([`with_style_beside_ahead`]); in the browser a picked file has no
+/// folder to look in, so nothing is applied there.
 fn add_data(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
     {
@@ -3176,18 +3176,18 @@ pub(crate) fn add_data_ahead(p: &Value) -> Option<super::reads::ReadWork> {
             let key = super::raster::pdf_key(&path, page.as_deref());
             return Some(ahead(NAME, key, move || super::raster::read_pdf(&path, page.as_deref())));
         }
-        let scaled = scaled(p);
-        let key = super::raster::read_key(&path, page.as_deref(), scan, scaled);
-        return Some(ahead(NAME, key, move || super::raster::read_raster_as(&path, page.as_deref(), scan, scaled)));
+        let physical = scaled(p);
+        let key = super::raster::read_key(&path, page.as_deref(), scan, physical);
+        return Some(ahead(NAME, key, move || super::raster::read_raster_as(&path, page.as_deref(), scan, physical)));
     }
     if rustgis_data::raster::zarr::is_store(Path::new(&path)) {
         return None;
     }
     if rustgis_data::raster::gdal::is_gdal_raster_name(&path) {
         let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
-        let scaled = scaled(p);
-        let (key, layer, crs) = (super::raster::gdal_key(&path, scaled), text("layer"), text("crs"));
-        return Some(ahead(NAME, key, move || super::raster::read_gdal(&path, layer.as_deref(), crs.as_deref(), scaled)));
+        let physical = scaled(p);
+        let (key, layer, crs) = (super::raster::gdal_key(&path, physical), text("layer"), text("crs"));
+        return Some(ahead(NAME, key, move || super::raster::read_gdal(&path, layer.as_deref(), crs.as_deref(), physical)));
     }
     if rustgis_data::dxf::is_dxf_name(&path) {
         let (key, q) = (whole_key(&path), p.clone());

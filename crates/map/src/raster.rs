@@ -525,14 +525,14 @@ impl RasterLayer {
         RasterLayer { in_place: true, ..RasterLayer::from_path(raster, address) }
     }
 
-    /// A large tiled GeoTIFF on this computer read in place ([`RasterLayer::tiled`]), its overview
-    /// `raster` read.
     /// The layer, marked as one whose bands' scales and offsets are applied when it is read again
     /// ([`RasterLayer::scaled`]), as its pixels were when it was added.
     pub fn with_scaled(self, scaled: bool) -> RasterLayer {
         RasterLayer { scaled, ..self }
     }
 
+    /// A large tiled GeoTIFF on this computer read in place ([`RasterLayer::tiled`]), its overview
+    /// `raster` read.
     pub fn tiled_file(raster: Raster, path: impl Into<String>) -> RasterLayer {
         RasterLayer { tiled: true, ..RasterLayer::from_path(raster, path) }
     }

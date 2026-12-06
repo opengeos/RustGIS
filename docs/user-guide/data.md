@@ -1715,7 +1715,8 @@ table's indexes, every band of a raster with an alpha band, and a scale of 0 or 
 number keep their stored values, and that is said. `"scaled": false` on Add Data and
 `layer.addUrl` keeps the stored values. A cloud-optimised GeoTIFF read in place keeps them too (its
 tiles are drawn as stored), and says so; a window of one (`"bbox"`) is scaled. A raster in a project
-saved before RustGIS applied scales opens as it was, with its stored values.
+saved before RustGIS applied scales opens as it was, with its stored values. A Zarr store's CF
+`scale_factor` and `add_offset` are applied as it is read, as before, whatever `"scaled"` says.
 Exporting a raster opened from an overview writes that overview; the results of adding and of
 exporting it (`layer.addData`, `share.exportRaster`) give the full size as `overviewOf`, so scripts
 and the MCP server see it too. A GeoTIFF read in place that is added before its overview is in
