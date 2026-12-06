@@ -764,6 +764,9 @@ pub struct Tile {
     /// (32- and 64-bit whole numbers and 64-bit floats, by the rule the whole-file reader counts
     /// with): empty when none is.
     pub rounded: Vec<Vec<u64>>,
+    /// How many valid samples scaling ([`decode_tile_as`]) put on the no-data value, which are
+    /// then no data (NaN), for the caller to say as [`crate::loss::LossCode::DroppedValue`].
+    pub landed: u64,
 }
 
 impl Tile {
@@ -775,7 +778,7 @@ impl Tile {
 
 impl From<Vec<Vec<f32>>> for Tile {
     fn from(bands: Vec<Vec<f32>>) -> Tile {
-        Tile { bands, rounded: Vec::new() }
+        Tile { bands, rounded: Vec::new(), landed: 0 }
     }
 }
 
@@ -795,30 +798,46 @@ pub fn decode_tile(header: &Sparse, layout: &Layout, level: usize, index: u32, b
 
 /// [`decode_tile`], with the samples `f32` rounded marked ([`Tile::rounded`]).
 pub fn decode_tile_counted(header: &Sparse, layout: &Layout, level: usize, index: u32, bytes: Vec<u8>) -> Result<Tile> {
-    decode_tile_as(header, layout, level, index, bytes, false)
+    decode_tile_as(header, layout, level, index, bytes, &[])
 }
 
 /// The scale and offset each band of the file is read with when its values are put in physical
 /// units, by band from 0, as [`super::Raster::to_physical`] decides for a raster read from it:
-/// `None` for a band without one, or whose values are indexes (a palette image's, a band whose
-/// classes are named), the alpha band, and one whose scale is 0 or not finite.
-pub fn tile_scalings(layout: &Layout) -> Vec<Option<super::pam::Scaling>> {
-    let Some(described) = &layout.described else { return Vec::new() };
-    let alpha = layout.color.alpha(layout.bands).map(|(a, _)| a);
+/// the file's own (its GDAL metadata tag), or a `sidecar`'s (`.aux.xml`) for a band it gives one,
+/// which replaces the file's (a scale of 1 with an offset of 0 included). `None` for a band
+/// without one, or whose values are indexes (a palette image's, a band whose classes are named),
+/// every band of a file with an alpha band, and one whose scale is 0 or not finite.
+pub fn tile_scalings(layout: &Layout, sidecar: Option<&super::pam::Pam>) -> Vec<Option<super::pam::Scaling>> {
+    let own = layout.described.as_ref();
+    if own.is_none() && sidecar.is_none() {
+        return Vec::new();
+    }
+    let alpha = layout.color.alpha(layout.bands).is_some();
     (0..layout.bands)
         .map(|i| {
-            let band = described.band(i + 1)?;
-            let indexed = layout.palette.is_some() || !band.categories.is_empty() || alpha == Some(i);
-            band.scaling().filter(|s| !indexed && s.refused().is_none())
+            let (mine, theirs) = (own.and_then(|p| p.band(i + 1)), sidecar.and_then(|p| p.band(i + 1)));
+            let given = theirs.filter(|b| b.gives_scale()).or(mine.filter(|b| b.gives_scale()))?;
+            // Class names from either document make the values classes, as reading them does.
+            let named = [mine, theirs].into_iter().flatten().any(|b| !b.categories.is_empty());
+            let indexed = layout.palette.is_some() || named || alpha;
+            given.scaling().filter(|s| !indexed && s.refused().is_none())
         })
         .collect()
 }
 
-/// [`decode_tile_counted`], with each band's values scaled by its scale and offset when `scaled`
-/// ([`tile_scalings`]), as [`super::Raster::to_physical`] scales a raster read from the file: a
-/// value that lands on the no-data value becomes no-data (NaN), and one `f32` doesn't hold once
-/// scaled is marked rounded.
-pub fn decode_tile_as(header: &Sparse, layout: &Layout, level: usize, index: u32, bytes: Vec<u8>, scaled: bool) -> Result<Tile> {
+/// [`decode_tile_counted`], with each band's values scaled by `scalings` (by band of the file,
+/// from 0, [`tile_scalings`]; empty for the values as stored), as
+/// [`super::Raster::to_physical`] scales a raster read from the file: a value that lands on the
+/// no-data value becomes no-data (NaN) and is counted in [`Tile::landed`], and one `f32` doesn't
+/// hold once scaled is marked rounded.
+pub fn decode_tile_as(
+    header: &Sparse,
+    layout: &Layout,
+    level: usize,
+    index: u32,
+    bytes: Vec<u8>,
+    scalings: &[Option<super::pam::Scaling>],
+) -> Result<Tile> {
     let l = layout.levels.get(level).ok_or_else(|| err("no such level"))?;
     let at = *l.offsets.get(index as usize).ok_or_else(|| err("no such tile"))?;
     let r = header.clone().with(at, bytes).reader();
@@ -826,6 +845,9 @@ pub fn decode_tile_as(header: &Sparse, layout: &Layout, level: usize, index: u32
     dec.seek_to_image(l.ifd).map_err(err)?;
     let (buf, gaps) = super::geotiff::read_chunk(&mut dec, index, &mut super::lerc::Table::default())?;
     let changed = super::geotiff::rounded_bits(&buf, super::Uncounted::new(layout.nodata_exact, None));
+    // Whether this level's samples are whole numbers, by its own sample format (an overview's
+    // may differ from the full image's).
+    let whole = !matches!(buf, DecodingResult::F16(_) | DecodingResult::F32(_) | DecodingResult::F64(_));
     let mut values = match buf {
         DecodingResult::U8(v) => v.into_iter().map(f32::from).collect::<Vec<f32>>(),
         DecodingResult::I8(v) => v.into_iter().map(f32::from).collect(),
@@ -880,9 +902,8 @@ pub fn decode_tile_as(header: &Sparse, layout: &Layout, level: usize, index: u32
             }
         }
     }
-    let scalings = if scaled { tile_scalings(layout) } else { Vec::new() };
+    let mut landed = 0u64;
     if scalings.iter().any(Option::is_some) {
-        let whole = !layout.data_type.starts_with("Float");
         let nd = layout.nodata.map(|v| v as f32);
         for (b, band) in out.iter_mut().enumerate() {
             // A band's chunk, stored apart, is a tile of its plane.
@@ -890,6 +911,7 @@ pub fn decode_tile_as(header: &Sparse, layout: &Layout, level: usize, index: u32
             let Some(s) = scalings.get(file_band).copied().flatten() else { continue };
             for (i, v) in band.iter_mut().enumerate().filter(|(_, v)| v.is_finite()) {
                 let (f, held) = s.apply(*v, whole);
+                landed += u64::from(nd == Some(f));
                 *v = if nd == Some(f) { f32::NAN } else { f };
                 if !held {
                     if rounded.is_empty() {
@@ -902,7 +924,7 @@ pub fn decode_tile_as(header: &Sparse, layout: &Layout, level: usize, index: u32
             }
         }
     }
-    Ok(Tile { bands: out, rounded })
+    Ok(Tile { bands: out, rounded, landed })
 }
 
 /// A small cloud-optimised GeoTIFF, for tests and examples: tiled, uncompressed, single-band
@@ -1814,29 +1836,38 @@ pub(crate) mod tests {
     }
 
     /// A tile decoded in physical units is scaled as a raster read from the file is: by its
-    /// band's pair, NaN where the file has no data, and not at all for a palette image or when
-    /// not asked.
+    /// band's pair (a sidecar's over the file's own), NaN and counted where it lands on the no-data
+    /// value, and not at all for a palette image, a file with alpha, or when not asked.
     #[test]
     fn a_tile_is_scaled_as_the_raster_is() {
-        use super::super::pam::{Pam, PamBand};
+        use super::super::pam::{Pam, PamBand, Scaling};
         let file = example_with(&Example { size: 32, tile: 16, no_overviews: true, ..Example::default() });
         let s = Sparse::default().with(0, file.clone());
         let Ok(Parse::Done(mut l)) = layout(&s) else { panic!("not a COG") };
         let (at, n) = (l.levels[0].offsets[0] as usize, l.levels[0].counts[0] as usize);
-        let stored = decode_tile_as(&s, &l, 0, 0, file[at..at + n].to_vec(), true).unwrap();
-        l.described =
-            Some(Pam { bands: vec![PamBand { band: 1, scale: Some(0.5), offset: Some(1.0), ..PamBand::default() }], ..Pam::default() });
-        assert_eq!(decode_tile_as(&s, &l, 0, 0, file[at..at + n].to_vec(), false).unwrap(), stored);
-        let scaled = decode_tile_as(&s, &l, 0, 0, file[at..at + n].to_vec(), true).unwrap();
+        let tile = |l: &Layout, scalings: &[Option<Scaling>]| decode_tile_as(&s, l, 0, 0, file[at..at + n].to_vec(), scalings).unwrap();
+        let stored = tile(&l, &[]);
+        assert!(tile_scalings(&l, None).is_empty());
+        let pair = |scale, offset| Pam { bands: vec![PamBand { band: 1, scale, offset, ..PamBand::default() }], ..Pam::default() };
+        l.described = Some(pair(Some(0.5), Some(1.0)));
+        assert_eq!(decode_tile_counted(&s, &l, 0, 0, file[at..at + n].to_vec()).unwrap(), stored);
+        let scalings = tile_scalings(&l, None);
+        assert_eq!(scalings, [Some(Scaling { scale: 0.5, offset: 1.0 })]);
+        let scaled = tile(&l, &scalings);
         let expected: Vec<f32> = stored.bands[0].iter().map(|v| v * 0.5 + 1.0).collect();
         assert_eq!(scaled.bands[0], expected);
-        assert!(scaled.rounded.is_empty());
-        // Its cell (3, 0) holds 3: with no-data 2.5, 3 × 0.5 + 1 lands on it, and is no data.
+        assert!(scaled.rounded.is_empty() && scaled.landed == 0);
+        // A sidecar's pair replaces the file's, a scale of 1 included.
+        assert_eq!(tile_scalings(&l, Some(&pair(Some(2.0), None))), [Some(Scaling { scale: 2.0, offset: 0.0 })]);
+        assert_eq!(tile_scalings(&l, Some(&pair(Some(1.0), None))), [None]);
+        // Its cell (3, 0) holds 3 (as do the 3 others where x + y is 3): with no-data 2.5, 3 × 0.5 + 1
+        // lands on it, and is no data, counted.
         l.nodata = Some(2.5);
-        let landed = decode_tile_as(&s, &l, 0, 0, file[at..at + n].to_vec(), true).unwrap();
+        let landed = tile(&l, &scalings);
         assert!(landed.bands[0][3].is_nan() && landed.bands[0][4] == 3.0, "{:?}", &landed.bands[0][..5]);
+        assert_eq!(landed.landed, 4);
         l.nodata = None;
         l.palette = Some(vec![[0, 0, 0, 255]; 256]);
-        assert_eq!(decode_tile_as(&s, &l, 0, 0, file[at..at + n].to_vec(), true).unwrap(), stored);
+        assert_eq!(tile_scalings(&l, None), [None]);
     }
 }

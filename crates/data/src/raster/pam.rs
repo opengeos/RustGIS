@@ -70,6 +70,14 @@ pub struct PamBand {
 }
 
 impl PamBand {
+    /// Whether the band gives a scale or an offset at all, even one that changes nothing: a later
+    /// document's (a sidecar's) replaces an earlier one's (the file's tag) for the band, as GDAL's
+    /// sidecar overrides the file, and a scale of 1 with an offset of 0 says the values are as
+    /// stored.
+    pub fn gives_scale(&self) -> bool {
+        self.scale.is_some() || self.offset.is_some()
+    }
+
     /// The band's scale and offset, when it gives one that changes its values (not a scale of 1
     /// with an offset of 0). A missing scale is 1, a missing offset 0.
     pub fn scaling(&self) -> Option<Scaling> {
@@ -464,7 +472,10 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         pam.lost.push(format!("{twice} band record(s) given again left out (the first is kept)"));
     }
     if unscaled > 0 {
-        pam.lost.push(format!("{unscaled} scale or offset(s) that aren't numbers left out: those values are as stored"));
+        pam.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedScale,
+            format!("{unscaled} scale or offset(s) that aren't numbers left out: those values are as stored"),
+        ));
     }
     if units > 0 {
         pam.lost.push(format!("{units} band unit(s) not read: left out"));
@@ -731,12 +742,18 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
     let (odd_wavelengths, other_wavelengths, units_again) = read_wavelengths(root, &mut pam);
     let (odd_scales, scales_again) = read_scales(root, &mut pam);
     if odd_scales > 0 {
-        pam.lost.push(format!(
-            "{odd_scales} scale or offset item(s) that aren't numbers, or for no band from 1 to {MAX_BANDS}, left out: those values are as stored"
+        pam.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedScale,
+            format!(
+                "{odd_scales} scale or offset item(s) that aren't numbers, or for no band from 1 to {MAX_BANDS}, left out: those values are as stored"
+            ),
         ));
     }
     if scales_again > 0 {
-        pam.lost.push(format!("{scales_again} other scale or offset item(s) for a band that has one left out (the first is kept)"));
+        pam.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedScale,
+            format!("{scales_again} other scale or offset item(s) for a band that has one left out (the first is kept)"),
+        ));
     }
     // Class names, by value: dataset items (no band, no role) named CLASS_ and a whole number. One
     // given for a band or a role isn't read, and is counted.
@@ -1034,8 +1051,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(odd.band(1).and_then(|b| b.scale), Some(0.1));
+        assert!(odd.lost.iter().all(|l| l.loss == Some(crate::loss::LossCode::DroppedScale)), "{:?}", odd.lost);
         assert_eq!(
-            odd.lost,
+            odd.lost.texts().collect::<Vec<_>>(),
             [
                 format!(
                     "2 scale or offset item(s) that aren't numbers, or for no band from 1 to {MAX_BANDS}, left out: those values are as stored"
@@ -1155,8 +1173,13 @@ mod tests {
         assert_eq!((odd.band(3).unwrap().nodata, odd.band(4).unwrap().nodata), (None, None));
         assert_eq!(odd.band(1).and_then(PamBand::scaling), Some(Scaling { scale: 0.01, offset: -5.0 }));
         assert_eq!((odd.band(2).and_then(PamBand::scaling), odd.band(4).and_then(PamBand::scaling)), (None, None));
+        // The scale is said with its code; the others aren't codes' (yet).
+        let scale_noted = |lost: &crate::loss::Notes| {
+            lost.iter().filter(|l| l.text.contains("scale or offset")).all(|l| l.loss == Some(crate::loss::LossCode::DroppedScale))
+        };
+        assert!(scale_noted(&odd.lost), "{:?}", odd.lost);
         assert_eq!(
-            odd.lost,
+            odd.lost.texts().collect::<Vec<_>>(),
             [
                 format!("1 band record(s) for no band from 1 to {MAX_BANDS} left out"),
                 "1 band record(s) given again left out (the first is kept)".to_string(),
