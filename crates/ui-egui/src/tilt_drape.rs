@@ -180,8 +180,8 @@ impl TiltDrape {
     fn start_with(&mut self, ctx: &egui::Context, key: DrapeKey, work: impl FnOnce() -> (Drawn, Map) + Send + 'static) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
-        let display_scale = ctx.pixels_per_point();
-        let work = move || render::rustgis_tiles::template::with_display_scale(display_scale, work);
+        let detail = render::rustgis_tiles::template::detail(ctx.pixels_per_point());
+        let work = move || render::rustgis_tiles::template::with_optional_detail(Some(detail), work);
         let work = std::panic::AssertUnwindSafe(work);
         let diagnostics = rustgis_engine::data::diagnostics::Capture::current();
         let spawned = std::thread::Builder::new().name("rustgis-tilt-drape".into()).spawn(move || {
@@ -707,6 +707,39 @@ mod tests {
         let mut m = Map::new("m");
         m.camera = Camera { center: lonlat_to_merc(Coord::new(10.0, 48.0)), res: 2_000.0, bearing: 20.0, pitch };
         m
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_worker_keeps_captured_detail_when_sharp_tiles_change() {
+        if crate::isolate_account_test("tilt_drape::tests::a_worker_keeps_captured_detail_when_sharp_tiles_change") {
+            return;
+        }
+        use render::rustgis_tiles::template;
+        template::set_sharp(true);
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.0);
+        let mut output = ctx.run_ui(input, |_| {});
+        output.textures_delta.clear();
+        assert_eq!(ctx.pixels_per_point(), 2.0);
+        let map = tilted(45.0);
+        let camera = map.camera;
+        let mut d = TiltDrape::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        template::with_display_scale(2.0, || {
+            let key = DrapeKey::new(0, 0);
+            assert_eq!(template::detail(1.0), 2.0);
+            template::set_sharp(false);
+            assert!(d.start_with(&ctx, key, move || {
+                tx.send(template::detail(1.0)).unwrap();
+                (nothing(key, camera), map)
+            }));
+        });
+        let (_, work) = d.job.take().unwrap();
+        let _done = work.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        template::set_sharp(true);
+        assert_eq!(rx.recv().unwrap(), 2.0, "the worker must retain its captured source detail");
     }
 
     #[test]

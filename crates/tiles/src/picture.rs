@@ -232,6 +232,19 @@ pub(crate) fn cover(
     error: &mut Option<String>,
     absent: &mut Option<String>,
 ) -> Option<Vec<Item>> {
+    let detail = template::detail(frame.ppp);
+    template::with_optional_detail(Some(detail), || cover_at_detail(r, frame, view, reach, pending, error, absent))
+}
+
+fn cover_at_detail(
+    r: &Arc<Resolved>,
+    frame: &Frame,
+    view: &Extent,
+    reach: Option<&Extent>,
+    pending: &mut bool,
+    error: &mut Option<String>,
+    absent: &mut Option<String>,
+) -> Option<Vec<Item>> {
     let ppp = frame.ppp;
     if !(ppp.is_finite() && ppp > 0.0 && frame.m_per_px.is_finite() && frame.m_per_px > 0.0) || view.width() > template::HALF_WORLD {
         return None;
@@ -502,8 +515,8 @@ fn draw_all(
 
 /// Draws the pictures of all of `squares` (see [`draw_all`]).
 fn draw_some(r: &Resolved, squares: &[Placed], side: u32, m_per_px: f64, ppp: f32, reach: f64) -> Vec<Option<DrawnPicture>> {
-    let display_scale = template::display_scale().unwrap_or(ppp);
-    let one = |p: &Placed| template::with_display_scale(display_scale, || draw_one(r, p, side, m_per_px, ppp, reach));
+    let detail = template::detail(ppp);
+    let one = |p: &Placed| template::with_optional_detail(Some(detail), || draw_one(r, p, side, m_per_px, ppp, reach));
     #[cfg(not(target_arch = "wasm32"))]
     {
         let threads = rustgis_data::threads::for_items(squares.len());

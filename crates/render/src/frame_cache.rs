@@ -592,12 +592,19 @@ mod tests {
                 crate::render_complete(&mut map, &view).unwrap();
             });
         }
-        for step in 0..4 {
-            let layer = map.layer_mut(above).unwrap();
-            layer.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(30, 40, 100 + step), ..layer.symbol(0) });
-            draw(&mut map, &view);
+        let mut started = None;
+        for drag in 0..50u8 {
+            let before = rustgis_tiles::cache::generation();
+            for step in 0..4u8 {
+                let layer = map.layer_mut(above).unwrap();
+                layer.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(drag, 40, 100 + step), ..layer.symbol(0) });
+                started = draw(&mut map, &view);
+            }
+            if rustgis_tiles::cache::generation() == before {
+                break;
+            }
         }
-        assert_eq!(draw(&mut map, &view), Some(1), "the unscoped checkpoint is ready");
+        assert_eq!(started, Some(1), "could not establish an unscoped checkpoint while the tile cache was changing");
         let center = |map: &mut Map| {
             let output = render(map, &view).unwrap();
             let p = output.pixmap.pixel(1100, 20).unwrap();

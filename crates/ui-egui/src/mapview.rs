@@ -479,7 +479,7 @@ pub struct MapView {
     snap: Option<([f64; 5], Option<Coord>)>,
     /// The side-by-side map's last render (texture and labels) and what it was drawn for, so it
     /// redraws only when that map, the project or the view changes.
-    split: Option<([f64; 11], egui::TextureHandle, Vec<PlacedLabel>)>,
+    split: Option<([f64; 12], egui::TextureHandle, Vec<PlacedLabel>)>,
     /// The picture an identified feature carries (a photo's thumbnail, a `data:image/…` value):
     /// a hash of the value, and its texture (or why it couldn't be read).
     picture: Option<(u64, Result<egui::TextureHandle, String>)>,
@@ -529,7 +529,7 @@ pub struct MapView {
     pub(crate) gpu_target: std::sync::Arc<std::sync::Mutex<Option<crate::mapgpu::SceneTarget>>>,
     /// The last side-by-side map's GPU scene (its key, buffers and labels), when the second
     /// map rendered on the GPU.
-    pub(crate) split_gpu: Option<([f64; 11], std::sync::Arc<crate::mapgpu::SceneBuffers>, Vec<PlacedLabel>)>,
+    pub(crate) split_gpu: Option<([f64; 12], std::sync::Arc<crate::mapgpu::SceneBuffers>, Vec<PlacedLabel>)>,
     /// The split map's offscreen MSAA target (its own slot — main and split differ in size).
     pub(crate) gpu_target_split: std::sync::Arc<std::sync::Mutex<Option<crate::mapgpu::SceneTarget>>>,
     pub(crate) render_state: Option<egui_wgpu::RenderState>,
@@ -1065,6 +1065,11 @@ fn animate(app: &mut RustGisApp, ui: &mut Ui) {
 
 /// The second map of a side-by-side view: drawn read-only at its own (or the linked) camera.
 fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &Tokens) {
+    let ppp = ui.ctx().pixels_per_point();
+    rustgis_engine::render::rustgis_tiles::template::with_display_scale(ppp, || paint_split_view(app, ui, other, rect, t));
+}
+
+fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &Tokens) {
     let (w, h) = (rect.width() as f64, rect.height() as f64);
     if w < 4.0 || h < 4.0 {
         return;
@@ -1090,6 +1095,7 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
         w,
         h,
         f64::from(ppp),
+        f64::from(rustgis_engine::render::rustgis_tiles::template::detail(ppp)),
     ];
     let gpu_ok = app.map.gpu_enabled
         && !m.projection.is_globe()
@@ -6077,6 +6083,64 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_split_map_uses_display_detail_and_refreshes_when_it_changes() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::isolate_account_test("mapview::tests::the_split_map_uses_display_detail_and_refreshes_when_it_changes") {
+            return;
+        }
+        use rustgis_engine::render::rustgis_tiles::{cache, template};
+        let _turn = crate::fetching::turn();
+        cache::set_fetcher(|url, done| {
+            let mut image = image::RgbaImage::from_pixel(256, 256, image::Rgba([220, 40, 40, 255]));
+            if url.starts_with("https://split-detail.test/19/") {
+                image = image::RgbaImage::from_pixel(256, 256, image::Rgba([40, 40, 220, 255]));
+            }
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            done(Ok(bytes.into_inner()));
+        });
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.map.gpu_enabled = false;
+        app.run("ui.sharpTiles", json!({"on": true})).unwrap();
+        let map = app.session.map_mut();
+        map.basemap = rustgis_engine::map::Basemap::Blank;
+        map.graticule = false;
+        map.set_projection(Projection::Custom("EPSG:32638".into()));
+        map.camera.center = map.to_map(Coord::new(45.0, 0.0)).unwrap();
+        map.camera.res = 0.75;
+        let mut tiles = rustgis_engine::map::TileLayer::new(
+            "Detail",
+            rustgis_engine::map::TileKind::Raster,
+            "https://split-detail.test/{z}/{x}/{y}.png",
+        );
+        tiles.max_zoom = 19;
+        map.tiles.push(tiles);
+        let view = View { width: 1100.0, height: 20.0, pixels_per_point: 2.0, camera: map.camera, sky: true };
+        for display in [1.0, 2.0] {
+            template::with_display_scale(display, || {
+                rustgis_engine::render::render(map, &view).unwrap();
+                cache::wait(std::time::Duration::from_secs(2));
+                rustgis_engine::render::render(map, &view).unwrap();
+            });
+        }
+        let ctx = egui::Context::default();
+        for sharp in [true, false, true] {
+            app.run("ui.sharpTiles", json!({"on": sharp})).unwrap();
+            let mut input = egui::RawInput { max_texture_side: Some(4096), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.0);
+            let mut output = ctx.run_ui(input, |ui| {
+                split_view(&mut app, ui, 0, Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 20.0)), &Tokens::light());
+            });
+            let texture = &app.map.split.as_ref().unwrap().1;
+            let deltas = output.textures_delta.set.get(&texture.id()).expect("the split map redraws when detail changes");
+            let egui::ImageData::Color(image) = &deltas.last().unwrap().image;
+            let expected = if sharp { Color32::from_rgb(40, 40, 220) } else { Color32::from_rgb(220, 40, 40) };
+            assert_eq!(image[(1100, 20)], expected, "the split map must match display source detail");
+            output.textures_delta.clear();
+        }
+    }
 
     /// #3750: a cheaper pan preview must not swap the basemap's source imagery.
     #[test]
