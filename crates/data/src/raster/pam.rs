@@ -359,6 +359,11 @@ pub struct Revision([Option<super::FileRevision>; 2]);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Revision {
+    /// The expected snapshot for pixels made from embedded metadata alone, such as a new TIFF.
+    pub fn embedded_only() -> Self {
+        Self([None, None])
+    }
+
     pub fn of(path: &Path) -> std::io::Result<Self> {
         fn candidate(path: &Path) -> std::io::Result<Option<super::FileRevision>> {
             match std::fs::metadata(path) {
@@ -388,7 +393,8 @@ impl Revision {
         }
     }
 
-    pub(crate) fn check(&self, path: &Path) -> Result<(), String> {
+    /// Verifies the sidecars at the live image path against the recorded snapshot.
+    pub fn check(&self, path: &Path) -> Result<(), String> {
         if self.current(path) {
             Ok(())
         } else {
@@ -456,6 +462,8 @@ pub fn parse(text: &str) -> Option<Pam> {
 
 /// [`parse`], with why a document isn't read as the error.
 fn parse_sidecar(text: &str) -> Result<Pam, String> {
+    use crate::loss::{LossCode, Note};
+
     let opts = ParsingOptions { allow_dtd: false, nodes_limit: crate::io::XML_NODES, ..ParsingOptions::default() };
     let doc = crate::xml::parse(text, opts).map_err(|e| format!("it doesn't read as XML ({e})"))?;
     let root = doc.root_element();
@@ -464,10 +472,20 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         return Err(format!("it is a <{name}> document, not GDAL's <PAMDataset>"));
     }
     let mut pam = Pam::default();
-    use crate::loss::{LossCode, Note};
     if let Some(srs) = root.children().find(|n| n.has_tag_name("SRS")) {
-        match super::Crs::parse(srs.text().unwrap_or_default()).and_then(|crs| crs.transformer().map(|_| crs)) {
-            Ok(crs) => pam.crs = Some(crs),
+        let text = srs.text().unwrap_or_default();
+        let parsed = if text.contains('[') { super::wkt::read_wkt(text) } else { super::Crs::parse(text).map(|crs| (crs, None)) };
+        match parsed.and_then(|(crs, note)| crs.transformer().map(|_| (crs, note))) {
+            Ok((crs, note)) => {
+                pam.crs = Some(crs);
+                pam.lost.extend(note.map(|text| {
+                    if text.contains("positions may be off") || text.contains("bound coordinate system has no transformation") {
+                        Note::loss(LossCode::ApproximatedDatum, text)
+                    } else {
+                        Note::plain(text)
+                    }
+                }));
+            }
             Err(error) => pam.lost.push(Note::loss(LossCode::DroppedCrsName, format!("its coordinate system cannot be read ({error})"))),
         }
     }
@@ -490,6 +508,15 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         .count();
     if unsupported > 0 {
         pam.lost.push(Note::loss(LossCode::DroppedValue, format!("{unsupported} dataset record(s) could not be read")));
+    }
+    let unread_metadata = root
+        .children()
+        .filter(|n| n.has_tag_name("Metadata"))
+        .flat_map(|n| n.children())
+        .filter(|n| n.is_element() && !(n.has_tag_name("MDI") && n.attribute("key").is_some_and(is_wavelength_item)))
+        .count();
+    if unread_metadata > 0 {
+        pam.lost.push(Note::loss(LossCode::DroppedValue, format!("{unread_metadata} dataset metadata item(s) left out")));
     }
     let mut masks = 0;
     // Names cut to `MAX_NAME` characters, class names past `MAX_CATEGORIES`, records for no band
@@ -1239,6 +1266,30 @@ mod tests {
             broken.lost.iter().map(|note| note.loss).collect::<Vec<_>>(),
             [Some(LossCode::DroppedCrsName), Some(LossCode::DroppedValue), Some(LossCode::DroppedValue)]
         );
+    }
+
+    #[test]
+    fn pam_reports_unapplied_wkt_grid_shift() {
+        let wkt = super::super::wkt::tests::BOUND_BY_A_GRID;
+        let pam = parse(&format!("<PAMDataset><SRS>{wkt}</SRS></PAMDataset>")).unwrap();
+        assert!(pam.crs.is_some());
+        assert_eq!(pam.lost.len(), 1);
+        assert_eq!(pam.lost[0].loss, Some(crate::loss::LossCode::ApproximatedDatum));
+        assert!(pam.lost[0].contains("conus"));
+        let clean = parse("<PAMDataset><SRS>EPSG:4326</SRS></PAMDataset>").unwrap();
+        assert!(clean.lost.is_empty());
+    }
+
+    #[test]
+    fn pam_reports_unread_dataset_metadata() {
+        let units = r#"<Metadata><MDI key="wavelength_units">nm</MDI></Metadata>"#;
+        let clean = parse(&format!("<PAMDataset>{units}</PAMDataset>")).unwrap();
+        assert!(clean.lost.is_empty());
+        let raw = format!(
+            r#"<PAMDataset>{units}<Metadata domain="RPC"><MDI key="LINE_OFF">123</MDI></Metadata><Metadata><MDI key="SOURCE">test</MDI></Metadata></PAMDataset>"#
+        );
+        let pam = parse(&raw).unwrap();
+        assert_eq!(pam.lost, [crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, "2 dataset metadata item(s) left out")]);
     }
 
     #[test]

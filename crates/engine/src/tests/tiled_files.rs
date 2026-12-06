@@ -855,6 +855,35 @@ fn chained_band_math_says_cells_past_the_range_once_and_bounds_block_counts() {
     assert!(bounded[0].contains("at most") && bounded[0].contains("repeated intermediate tile margins"), "{bounded:?}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn streamed_raster_rejects_an_added_pam_sidecar_until_reopened() {
+    use crate::render::rustgis_tiles::cog;
+    use std::io::Write;
+
+    let dir = dir("streamed-pam");
+    let bytes = rustgis_data::raster::cog::example(32, 16);
+    let overview = rustgis_data::raster::geotiff::read(std::io::Cursor::new(&bytes), "streamed").unwrap();
+    let (path, file, ()) = crate::cmd::in_blocks::write_new(&dir, "streamed", |output| {
+        output.write_all(&bytes)?;
+        Ok(())
+    })
+    .unwrap();
+    let made = crate::cmd::in_blocks::file_layer("streamed".into(), &path, file, Some(overview), "streamed", Vec::new()).unwrap();
+    let mut session = Session::new(Project::default());
+    crate::cmd::workflows::add_made(&mut session, made).unwrap();
+    let layer = raster(&session, "streamed");
+    let held = layer.data.as_deref().unwrap();
+    held.original_file_revision().unwrap().check_file(&path).unwrap();
+    let address = path.to_str().unwrap();
+    let header = cog::area::info_blocking(address).unwrap();
+    header.check_displayed(held).unwrap();
+    std::fs::write(path.with_extension("tif.aux.xml"), "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>").unwrap();
+    let changed = cog::area::info_blocking(address).unwrap();
+    assert!(changed.check_displayed(held).unwrap_err().contains(".aux.xml"));
+    cog::forget_local_file(address);
+}
+
 /// The other commands that work cell by cell, or over a cell's neighbours, run a block at a time
 /// over a file too large to read whole too (#2865), each making the raster it makes of the file
 /// held whole, held or written to the results folder: Raster Functions by cell and over a cell's

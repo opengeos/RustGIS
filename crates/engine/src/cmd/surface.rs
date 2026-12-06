@@ -60,7 +60,7 @@ struct Prepared {
     samples: Samples,
     paste: Option<super::clipboard_source::Pasted>,
     #[cfg(not(target_arch = "wasm32"))]
-    file: Option<(String, rustgis_data::raster::FileRevision)>,
+    file: Option<(String, rustgis_data::raster::FileRevision, rustgis_data::raster::pam::Revision)>,
 }
 impl Prepared {
     fn check_source(&self) -> Result<(), String> {
@@ -68,8 +68,10 @@ impl Prepared {
             version.check()?;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((path, revision)) = &self.file {
-            revision.check_file(std::path::Path::new(path))?;
+        if let Some((path, revision, pam)) = &self.file {
+            let path = std::path::Path::new(path);
+            revision.check_file(path)?;
+            pam.check(path)?;
         }
         Ok(())
     }
@@ -286,7 +288,11 @@ impl Plan {
             let file = if version.is_some() {
                 self.check_file()?;
                 if cog::is_local_file(&self.path) {
-                    Some((self.path.clone(), self.original()?.original_file_revision()?.clone()))
+                    let original = self.original()?;
+                    let pam = original
+                        .original_pam_revision()
+                        .ok_or("the elevation surface has no verified .aux.xml snapshot. Use Reload Data")?;
+                    Some((self.path.clone(), original.original_file_revision()?.clone(), pam.clone()))
                 } else {
                     None
                 }
@@ -614,8 +620,8 @@ mod tests {
     }
 
     #[test]
-    fn local_replacement_after_worker_is_refused_before_landing() {
-        for paste in [false, true] {
+    fn local_replacement_or_pam_edit_after_worker_is_refused_before_landing() {
+        for (paste, sidecar_only) in [(false, false), (true, false), (false, true), (true, true)] {
             let (mut s, raster, _file) = crate::cmd::select::point_fixture().unwrap();
             let path = std::path::PathBuf::from(s.map().layer(raster).unwrap().raster.as_ref().unwrap().path.as_ref().unwrap());
             s.run("layer.template", &json!({"template":"points","name":"Survey"})).unwrap();
@@ -628,20 +634,32 @@ mod tests {
             let params = if paste { json!({"layer":target}) } else { json!({"layer":target,"x":10.025,"y":45.995}) };
             let read =
                 super::super::reads::read_ahead(&mut s, command, &params).unwrap().run(&crate::analysis::control::Control::new()).unwrap();
-            let replacement = path.with_extension("replacement.tif");
-            std::fs::copy(&path, &replacement).unwrap();
-            let modified = std::fs::metadata(&path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
-            std::fs::File::options()
-                .write(true)
-                .open(&replacement)
-                .unwrap()
-                .set_times(std::fs::FileTimes::new().set_modified(modified))
-                .unwrap();
-            std::fs::remove_file(&path).unwrap();
-            std::fs::rename(&replacement, &path).unwrap();
+            let sidecar = if sidecar_only {
+                let sidecar = rustgis_data::raster::pam::sidecar_paths(&path).remove(usize::from(paste));
+                std::fs::write(&sidecar, "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>").unwrap();
+                Some(sidecar)
+            } else {
+                let replacement = path.with_extension("replacement.tif");
+                std::fs::copy(&path, &replacement).unwrap();
+                let modified = std::fs::metadata(&path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&replacement)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+                std::fs::remove_file(&path).unwrap();
+                std::fs::rename(&replacement, &path).unwrap();
+                None
+            };
             let undo = s.undo_depth();
-            let error = super::super::reads::read_land(&mut s, read).unwrap_err();
+            let result = super::super::reads::read_land(&mut s, read);
+            if let Some(sidecar) = sidecar {
+                std::fs::remove_file(sidecar).unwrap();
+            }
+            let error = result.unwrap_err();
             assert!(error.contains("Reload Data"), "{error}");
+            assert_eq!(error.contains(".aux.xml"), sidecar_only, "{error}");
             assert!(s.map().layer(target).unwrap().dataset.features.is_empty());
             assert!(s.map().layer(target).unwrap().dataset.field_index("z").is_none());
             assert_eq!(s.undo_depth(), undo);

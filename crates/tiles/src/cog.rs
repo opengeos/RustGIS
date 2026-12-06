@@ -346,15 +346,14 @@ pub struct Info {
 impl Info {
     /// Verifies that a displayed native hold belongs to this header's metadata snapshot.
     /// Callers that draw use the already verified header and do no extra filesystem I/O here.
-    pub fn check_displayed(&self, raster: &rustgis_data::raster::Raster) -> Result<(), String> {
+    pub fn check_displayed(&self, _raster: &rustgis_data::raster::Raster) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(revision) = self.revision.get()
-            && (!raster.matches_pam_revision(&revision.pam)
-                || raster.original_file_revision().is_ok_and(|original| original != &revision.file))
+            && (!_raster.matches_pam_revision(&revision.pam)
+                || !_raster.original_file_revision().is_ok_and(|original| original == &revision.file))
         {
             return Err(LOCAL_CHANGED.into());
         }
-        let _ = raster;
         Ok(())
     }
 
@@ -1996,6 +1995,8 @@ fn get_tile_at(
             let r = r
                 .and_then(|b| cog::decode_tile_counted(&info.header, &info.layout, level, idx, b).map_err(|e| e.to_string()))
                 .map(Arc::new);
+            // Tiles enter the shared cache independently, including draws with no enclosing
+            // scan. A revision check when opening the header cannot cover later chunk reads.
             #[cfg(not(target_arch = "wasm32"))]
             let r = if info.revision.get().is_some_and(|revision| !revision.current(&key.0)) {
                 retire_local(&key.0, &info);

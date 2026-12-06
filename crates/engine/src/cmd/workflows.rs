@@ -499,7 +499,9 @@ fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rus
     if layer.tiled
         && let (Some(revision), Some(held)) = (rustgis_data::raster::FileRevision::of(dest), layer.data.as_mut())
     {
-        std::sync::Arc::make_mut(held).set_source_revision(revision);
+        // The writer made the overview from its own pixels and embedded metadata. A sidecar
+        // at the destination, even one predating this output, must not reinterpret its tiles.
+        std::sync::Arc::make_mut(held).set_embedded_source_revision(revision);
     }
     layer
 }

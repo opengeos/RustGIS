@@ -1251,13 +1251,13 @@ impl Raster {
         if beyond > 0 {
             self.lost.push(Note::loss(
                 LossCode::DroppedValue,
-                format!("{from}: names or wavelengths for {beyond} band(s) it doesn't have (it has {}) left out", self.bands.len(),),
+                format!("{from}: names or wavelengths for {beyond} band(s) it doesn't have (it has {}) left out", self.bands.len()),
             ));
         }
         let scales_beyond = outside_bands().filter(|b| b.scaling().is_some()).count();
         if scales_beyond > 0 {
-            self.lost.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedScale,
+            self.lost.push(Note::loss(
+                LossCode::DroppedScale,
                 format!("{from}: a scale or offset for {scales_beyond} band(s) it doesn't have (it has {}) left out", self.bands.len()),
             ));
         }
@@ -1266,7 +1266,7 @@ impl Raster {
         if outside > 0 {
             self.lost.push(Note::loss(
                 LossCode::DroppedValue,
-                format!("{from}: a no-data value for {outside} band(s) it doesn't have (it has {}) left out", self.bands.len(),),
+                format!("{from}: a no-data value for {outside} band(s) it doesn't have (it has {}) left out", self.bands.len()),
             ));
         }
         let mut recompute = false;
@@ -1291,8 +1291,8 @@ impl Raster {
                 let values: Vec<String> = given.iter().take(4).map(|v| v.to_string()).collect();
                 let more = if given.len() > 4 { ", …" } else { "" };
                 let description = if given.len() == 1 { String::new() } else { format!(" ({}{more})", values.join(", ")) };
-                self.lost.push(crate::loss::Note::loss(
-                    crate::loss::LossCode::DroppedValue,
+                self.lost.push(Note::loss(
+                    LossCode::DroppedValue,
                     format!(
                         "{from}: its bands give different no-data values{description}: none is applied, so those pixels are read as values"
                     ),
@@ -1312,8 +1312,8 @@ impl Raster {
             if !other.is_empty() {
                 let values: Vec<String> = other.iter().take(4).map(|v| v.to_string()).collect();
                 let more = if other.len() > 4 { ", …" } else { "" };
-                self.lost.push(crate::loss::Note::loss(
-                    crate::loss::LossCode::DroppedValue,
+                self.lost.push(Note::loss(
+                    LossCode::DroppedValue,
                     format!("{from}: its no-data value ({}{more}) isn't the file's own ({own}), which is kept", values.join(", ")),
                 ));
             }
@@ -1876,7 +1876,7 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     // The `.aux.xml` sidecar, read first: a no-data value it gives (for a file that has none) keeps
     // those pixels out of the rounded count as they are read.
     #[cfg(not(target_arch = "wasm32"))]
-    let pam_revision = matches!(ext.as_str(), "tif" | "tiff").then(|| pam::Revision::of(path).ok()).flatten();
+    let pam_revision = matches!(ext.as_str(), "tif" | "tiff").then(|| pam::Revision::of(path));
     let pam = pam::read(path);
     let sidecar_nodata = pam.as_ref().and_then(pam::Pam::nodata);
     let mut r = match ext.as_str() {
@@ -1941,8 +1941,15 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(revision) = pam_revision {
-        revision.check(path).map_err(DataError::Format)?;
-        r.set_pam_revision(revision);
+        match revision {
+            Ok(revision) => {
+                revision.check(path).map_err(DataError::Format)?;
+                r.set_pam_revision(revision);
+            }
+            Err(error) => r.lost.push(format!(
+                "the .aux.xml sidecar revision could not be verified ({error}). Use Reload Data before reading parts of the TIFF"
+            )),
+        }
     }
     if let Some(p) = &pam {
         if matches!(ext.as_str(), "tif" | "tiff") {
@@ -2070,17 +2077,15 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
         return Ok(None);
     }
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
-    let revision = pam::Revision::of(path).ok();
+    let Ok(revision) = pam::Revision::of(path) else { return Ok(None) };
     if let Some(original) = same_as
-        && !revision.as_ref().is_some_and(|current| original.matches_pam_revision(current))
+        && !original.matches_pam_revision(&revision)
     {
         return Ok(None);
     }
     let pam = pam::read(path);
     let Some(mut read) = geotiff::read_file_part(path, &name, pam.as_ref(), part, max, same_as)? else { return Ok(None) };
-    if let Some(revision) = revision {
-        revision.check(path).map_err(DataError::Format)?;
-    }
+    revision.check(path).map_err(DataError::Format)?;
     if let Some(p) = &pam {
         read.raster.apply_tiff_pam(p);
     }
@@ -3168,12 +3173,29 @@ pub(crate) mod tests {
         assert_eq!(layout.nodata, held.nodata);
         assert_eq!(held.value(0, 0, 0), None);
         assert_eq!(held.transform, layout.transform);
-        assert!(held.lost.is_empty());
+        assert_eq!(held.lost, [crate::loss::Note::plain("its .aux.xml sidecar's transform overrides the GeoTIFF's embedded transform")]);
         let reader = geotiff::reader(std::io::Cursor::new(bytes)).unwrap();
         let overview = geotiff::read_limited_with_pam(reader, "rgb", 16 * 16 * 3, None, Some(&pam), None).unwrap();
         assert_eq!(overview.width, 16);
         assert_eq!(overview.transform, layout.transform_of(&layout.levels[1]));
         assert_eq!((overview.transform.pixel_width, overview.transform.pixel_height), (0.2, -0.2));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_unverified_pam_snapshot_cannot_be_paired_with_a_partial_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.tif");
+        std::fs::write(&path, cog::example(32, 16)).unwrap();
+        let part = Part::pixels((0, 8), (0, 8), (32, 32)).unwrap();
+        let verified = read_path(&path).unwrap();
+        assert!(read_path_part(&path, part, 1024, Some(&verified)).unwrap().is_some());
+        let unverified = geotiff::read_file(&path, "sample").unwrap();
+        std::fs::write(path.with_extension("tif.aux.xml"), "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>")
+            .unwrap();
+        assert!(read_path_part(&path, part, 1024, Some(&unverified)).unwrap().is_none());
+        let revised = read_path(&path).unwrap();
+        assert!(read_path_part(&path, part, 1024, Some(&revised)).unwrap().is_some());
     }
 
     #[test]

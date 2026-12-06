@@ -203,7 +203,7 @@ pub(crate) mod tests {
         )
         .map_err(|e| e.to_string())?;
         overview.overview = Some((full.width, full.height));
-        overview.set_source_revision(rustgis_data::raster::FileRevision::of(&file.0).ok_or("no source revision")?);
+        overview.set_embedded_source_revision(rustgis_data::raster::FileRevision::of(&file.0).ok_or("no source revision")?);
         let mut layer = RasterLayer::from_path(overview, file.0.display().to_string());
         layer.in_place = true;
         let mut s = Session::new(crate::Project::default());
