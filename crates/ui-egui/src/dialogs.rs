@@ -404,6 +404,7 @@ fn is_source_target_error(error: &str) -> bool {
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     // From the app's first frame, so a dialog's first frame has the focus it began with.
     record_focus_at_pass_start(ctx);
+    crate::crsexplorer::show(ctx);
     let Some(which) = app.dialogs.open else { return };
     if which == "calculateGeometry" {
         crate::geometrycalc::show(app, ctx);
@@ -3342,7 +3343,7 @@ fn coordinate_system(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> boo
             );
             let r = r.labelled_by(input_label.id);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, tl!("Search by name or code")));
-            enter_applies = taken && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            enter_applies = taken && ui.input(|i| i.key_pressed(egui::Key::Enter)) && enter_is_the_dialogs(ui);
             // Words being typed to search are no system yet: the selection stays until they are one.
             // A code or a definition (`3035`, `EPSG:3035`, `albers +lat_1=…`) is what was asked for,
             // its error shown and Apply off when it can't be drawn.
@@ -4616,6 +4617,38 @@ mod tests {
         h.run_steps(3);
         assert_eq!(h.state().session.map().projection.code(), "EPSG:3035");
         assert_eq!(h.state().dialogs.open, None);
+    }
+
+    /// **Use** in the coordinate systems window only fills the map dialog's box: Enter on the
+    /// focused button is its click, not the dialog's Apply.
+    #[test]
+    fn use_by_the_keyboard_in_the_window_does_not_apply_the_map_dialog() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.dialog", json!({"name": "coordinateSystem"})).unwrap();
+        let before = app.session.map().projection.code().to_string();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_label("Browse coordinate systems").click();
+        h.run_steps(4);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").type_text("3035");
+        h.run_steps(3);
+        h.get_by_label_contains("LAEA Europe").click();
+        h.run_steps(3);
+        h.get_by_label("Use EPSG:3035").focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        assert_eq!(h.state().session.map().projection.code(), before, "the map is not reprojected by Use");
+        assert_eq!(h.state().dialogs.open, Some("coordinateSystem"), "the dialog stays open");
+        assert!(h.state().dialogs.text.contains("3035"), "the box holds what was used: {}", h.state().dialogs.text);
     }
 
     /// A bare number in a box is read as `Crs::parse` reads it: EPSG's, or ESRI's for one EPSG lacks.
