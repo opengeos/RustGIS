@@ -344,11 +344,38 @@ fn mdi_text<'a>(node: roxmltree::Node<'a, '_>, key: &str) -> Option<&'a str> {
         .find(|t| !t.trim().is_empty())
 }
 
+/// Which adjacent name supplied the metadata for a displayed TIFF.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Candidate {
+    Appended,
+    Replaced,
+}
+
+impl Candidate {
+    const ORDER: [Self; 2] = [Self::Appended, Self::Replaced];
+
+    fn path(self, image: &Path) -> PathBuf {
+        match self {
+            Self::Appended => {
+                let mut name = image.as_os_str().to_owned();
+                name.push(".aux.xml");
+                PathBuf::from(name)
+            }
+            Self::Replaced => image.with_extension("aux.xml"),
+        }
+    }
+}
+
 /// The sidecars GDAL would read for `path`: `x.tif.aux.xml`, then `x.aux.xml`.
 pub fn sidecar_paths(path: &Path) -> Vec<PathBuf> {
-    let mut long = path.as_os_str().to_owned();
-    long.push(".aux.xml");
-    vec![PathBuf::from(long), path.with_extension("aux.xml")]
+    Candidate::ORDER.into_iter().map(|candidate| candidate.path(path)).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(super) struct Source {
+    pub(super) revision: Revision,
+    pub(super) candidate: Option<Candidate>,
 }
 
 /// The two adjacent names are checked in precedence order. The absence of each candidate
@@ -408,38 +435,38 @@ impl Revision {
 /// each one's reason, named, when both are there; when the first doesn't and the other does, the
 /// other is read and says the first was left out.
 pub fn read(path: &Path) -> Option<Pam> {
-    read_adjacent(path, false).unwrap_or_else(|error| Some(Pam::losing(error)))
+    read_with_candidate(path).0
 }
 
-/// An exact grid must not switch to embedded metadata or another sidecar after an I/O failure.
+/// An exact grid must reopen only the sidecar selected by the display read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn read_for_grid(path: &Path) -> Result<Option<Pam>, String> {
-    read_adjacent(path, true)
+pub(super) fn read_for_grid(image: &Path, candidate: Candidate) -> Result<Pam, String> {
+    let path = candidate.path(image);
+    let read = || {
+        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("it is no longer a regular file".into());
+        }
+        read_candidate(&path, meta.len())
+    };
+    read().map_err(|e| format!("Could not read {} ({e}). Check sidecar access, then use Reload Data and retry.", path.display()))
 }
 
-fn read_adjacent(path: &Path, fail_on_io: bool) -> Result<Option<Pam>, String> {
+/// Also records which sidecar successfully parsed, if any.
+pub(super) fn read_with_candidate(path: &Path) -> (Option<Pam>, Option<Candidate>) {
     let mut whys: Vec<(String, String)> = Vec::new();
-    for p in sidecar_paths(path) {
+    for candidate in Candidate::ORDER {
+        let p = candidate.path(path);
         let read = match std::fs::metadata(&p) {
             // No sidecar by that name (or none can be, the name being too long).
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => continue,
-            Err(e) => Err(e),
+            Err(e) => Err(format!("it can't be read ({e})")),
             Ok(meta) if !meta.is_file() => continue,
-            Ok(meta) if meta.len() > MAX_BYTES => Ok(Err(format!("it is over {} MiB", MAX_BYTES >> 20))),
-            Ok(_) => {
-                let mut bytes = Vec::new();
-                crate::provenance::open(&p).and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes)).map(|len| {
-                    if len as u64 > MAX_BYTES {
-                        return Err(format!("it is over {} MiB", MAX_BYTES >> 20));
-                    }
-                    let text = std::str::from_utf8(&bytes).map_err(|e| format!("it isn't UTF-8 text ({e})"))?;
-                    parse_sidecar(text)
-                })
-            }
+            Ok(meta) => read_candidate(&p, meta.len()),
         };
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match read {
-            Ok(Ok(mut pam)) => {
+            Ok(mut pam) => {
                 if let Some((skipped, e)) = whys.first() {
                     pam.lost.insert(
                         0,
@@ -449,21 +476,33 @@ fn read_adjacent(path: &Path, fail_on_io: bool) -> Result<Option<Pam>, String> {
                         ),
                     );
                 }
-                return Ok(Some(pam));
+                return (Some(pam), Some(candidate));
             }
-            Ok(Err(e)) => whys.push((name, e)),
-            Err(e) if fail_on_io => {
-                return Err(format!("Could not read {name} ({e}). Check sidecar access, then use Reload Data and retry."));
-            }
-            Err(e) => whys.push((name, format!("it can't be read ({e})"))),
+            Err(e) => whys.push((name, e)),
         }
     }
     let reason = match whys.as_slice() {
-        [] => return Ok(None),
+        [] => return (None, None),
         [(_, e)] => e.clone(),
         all => all.iter().map(|(name, e)| format!("{name}: {e}")).collect::<Vec<_>>().join("; "),
     };
-    Ok(Some(Pam::losing(format!("{reason}: its statistics, no-data, band names and wavelengths are left out"))))
+    (Some(Pam::losing(format!("{reason}: its statistics, no-data, band names and wavelengths are left out"))), None)
+}
+
+fn read_candidate(path: &Path, size: u64) -> Result<Pam, String> {
+    let too_large = || format!("it is over {} MiB", MAX_BYTES >> 20);
+    if size > MAX_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    let size = crate::provenance::open(path)
+        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("it can't be read ({e})"))?;
+    if size as u64 > MAX_BYTES {
+        return Err(too_large());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|e| format!("it isn't UTF-8 text ({e})"))?;
+    parse_sidecar(text)
 }
 
 /// Parses a sidecar's text. One that doesn't read as XML, or isn't a PAM document, names nothing:

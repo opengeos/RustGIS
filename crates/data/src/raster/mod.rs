@@ -968,8 +968,9 @@ pub struct Raster {
     /// The original local GeoTIFF's revision or capture failure, retained with these pixels and never serialized.
     #[cfg(not(target_arch = "wasm32"))]
     source_file: Option<std::result::Result<file_revision::FileRevision, String>>,
+    /// The adjacent PAM revision and selection retained for paired reads.
     #[cfg(not(target_arch = "wasm32"))]
-    source_pam: Option<pam::Revision>,
+    source_pam: Option<pam::Source>,
     /// Whether the pixels come from a reduced-resolution overview: the size, in the file's pixels,
     /// of what was read (the file's, or a part's, [`read_path_part`]).
     pub overview: Option<(u32, u32)>,
@@ -1881,6 +1882,9 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     // those pixels out of the rounded count as they are read.
     #[cfg(not(target_arch = "wasm32"))]
     let pam_revision = matches!(ext.as_str(), "tif" | "tiff").then(|| pam::Revision::of(path));
+    #[cfg(not(target_arch = "wasm32"))]
+    let (pam, pam_candidate) = pam::read_with_candidate(path);
+    #[cfg(target_arch = "wasm32")]
     let pam = pam::read(path);
     let sidecar_nodata = pam.as_ref().and_then(pam::Pam::nodata);
     let mut r = match ext.as_str() {
@@ -1948,11 +1952,14 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
         match revision {
             Ok(revision) => {
                 revision.check(path).map_err(DataError::Format)?;
-                r.set_pam_revision(revision);
+                r.set_pam_source(revision, pam_candidate);
             }
-            Err(error) => r.lost.push(format!(
-                "the .aux.xml sidecar revision could not be verified ({error}). Use Reload Data before reading parts of the TIFF"
-            )),
+            Err(error) => {
+                // A missing revision prevents later paired reads. The PAM reader reports any metadata loss separately.
+                r.lost.push(format!(
+                    "the .aux.xml sidecar revision could not be verified ({error}). Use Reload Data before reading parts of the TIFF"
+                ));
+            }
         }
     }
     if let Some(p) = &pam {
@@ -2066,7 +2073,7 @@ pub fn chunk_size(path: &Path) -> Option<(u32, u32)> {
 /// one [`geotiff`] can't read by part (rotated, skewed or without coordinates), or, with
 /// `same_as`, no longer the revision of the file that raster was read from, which the part was
 /// found on. Read the whole file then. A part read at a coarser level says it with `overview`,
-/// the part's size in the file's pixels.
+/// the part's size in the file's pixels. Failure to capture the sidecar revision is an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Raster>) -> Result<Option<PartRead>> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -2081,7 +2088,11 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
         return Ok(None);
     }
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
-    let Ok(revision) = pam::Revision::of(path) else { return Ok(None) };
+    let revision = pam::Revision::of(path).map_err(|error| {
+        DataError::Format(format!(
+            "the .aux.xml sidecar revision could not be verified ({error}). Check sidecar access, then use Reload Data and retry"
+        ))
+    })?;
     if let Some(original) = same_as
         && !original.matches_pam_revision(&revision)
     {
@@ -3207,6 +3218,26 @@ pub(crate) mod tests {
         assert!(read_path_part(&path, part, 1024, Some(&unverified)).unwrap().is_none());
         let revised = read_path(&path).unwrap();
         assert!(read_path_part(&path, part, 1024, Some(&revised)).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pam_revision_errors_are_not_an_invitation_to_read_the_whole_tiff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.tif");
+        std::fs::write(&path, cog::example(32, 16)).unwrap();
+        let part = Part::pixels((0, 8), (0, 8), (32, 32)).unwrap();
+        let original = read_path(&path).unwrap();
+        assert!(read_path_part(&path, part, 1024, Some(&original)).unwrap().is_some());
+
+        let sidecar = path.with_extension("tif.aux.xml");
+        std::os::unix::fs::symlink(&sidecar, &sidecar).unwrap();
+        let error = read_path_part(&path, part, 1024, Some(&original)).err().expect("an I/O failure must stop the partial read");
+        assert!(error.to_string().contains(".aux.xml") && error.to_string().contains("Reload Data"), "{error}");
+
+        let whole = read_path(&path).unwrap();
+        assert!(whole.lost.iter().any(|note| note.loss.is_none() && note.text.contains("revision could not be verified")));
+        assert!(whole.lost.iter().any(|note| note.loss == Some(crate::loss::LossCode::DroppedValue) && note.text.contains("are left out")));
     }
 
     #[test]

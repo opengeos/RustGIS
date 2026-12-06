@@ -109,17 +109,14 @@ pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&su
         let (width, height) = dec.dimensions().map_err(err)?;
         let pam_transform = pam.is_some_and(|pam| pam.transform.is_some());
         let pam_crs = pam.is_some_and(|pam| pam.crs.is_some());
-        let mut geo = if pam_transform && pam_crs {
-            geo_tags(&mut dec, pam)?
-        } else {
-            let keys = image_grid_keys(&mut dec, !pam_crs)?;
-            if !pam_transform {
-                check_image_grid_transform(&mut dec)?;
-            }
-            geo_tags_with_keys(&mut dec, &keys, pam)?
-        };
+        // With a PAM CRS, interpret any embedded pixel registration the same way as the display.
+        let keys = if pam_crs { read_geo_keys(&mut dec) } else { image_grid_keys(&mut dec)? };
+        if !pam_transform {
+            check_image_grid_transform(&mut dec)?;
+        }
+        let mut geo = geo_tags_with_keys(&mut dec, &keys, pam)?;
         // The display read already reported any metadata replaced by PAM.
-        let _ = geo.apply_pam_grid(pam);
+        drop(geo.apply_pam_grid(pam));
         if !geo.referenced {
             return Err(err("image grid requires a pixel transform from the GeoTIFF or its .aux.xml sidecar"));
         }
@@ -136,11 +133,13 @@ pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&su
 
 /// The exact-grid API refuses malformed georeferencing rather than taking a partial matrix,
 /// falling back to another tag, or interpreting inconsistent ground-control points as affine.
-fn image_grid_keys<R: Read + Seek>(dec: &mut Decoder<R>, required: bool) -> Result<Vec<u16>> {
-    let Some(keys) = dec.find_tag(Tag::GeoKeyDirectoryTag).map_err(err)? else {
-        return if required { Err(err("image grid requires embedded GeoTIFF keys")) } else { Ok(Vec::new()) };
-    };
-    let mut keys = keys.into_u16_vec().map_err(err)?;
+fn image_grid_keys<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Vec<u16>> {
+    let mut keys = dec
+        .find_tag(Tag::GeoKeyDirectoryTag)
+        .map_err(err)?
+        .ok_or_else(|| err("image grid requires embedded GeoTIFF keys"))?
+        .into_u16_vec()
+        .map_err(err)?;
     let Some(&[version, revision, minor, count]) = keys.first_chunk::<4>() else {
         return Err(err("image grid has an incomplete GeoKey directory"));
     };
@@ -175,7 +174,7 @@ fn image_grid_keys<R: Read + Seek>(dec: &mut Decoder<R>, required: bool) -> Resu
         if matches!(key, 2048 | 3072) && (location != 0 || count != 1) {
             return Err(err("image grid has an invalid coordinate system GeoKey"));
         }
-        if required && key == 1024 && !matches!(value, 1 | 2) {
+        if key == 1024 && !matches!(value, 1 | 2) {
             return Err(err("image grid requires a projected or geographic coordinate system (GTModelTypeGeoKey 1 or 2)"));
         }
         if key == 1025 && (location != 0 || count != 1 || !matches!(value, 1 | 2)) {
@@ -232,12 +231,16 @@ pub(super) fn multiband_color<R: Read + Seek>(dec: &mut Decoder<R>, n: u16) -> C
     if n >= 2 && extra_alpha(dec) { ColorHint::GrayAlpha } else { ColorHint::Gray }
 }
 
+fn read_geo_keys<R: Read + Seek>(dec: &mut Decoder<R>) -> Vec<u16> {
+    dec.find_tag(Tag::GeoKeyDirectoryTag).ok().flatten().and_then(|v| v.into_u16_vec().ok()).unwrap_or_default()
+}
+
 fn geo_tags<R: Read + Seek>(dec: &mut Decoder<R>, pam: Option<&super::pam::Pam>) -> Result<Geo> {
-    let keys: Vec<u16> = dec.find_tag(Tag::GeoKeyDirectoryTag).ok().flatten().and_then(|v| v.into_u16_vec().ok()).unwrap_or_default();
+    let keys = read_geo_keys(dec);
     geo_tags_with_keys(dec, &keys, pam)
 }
 
-/// Ordinary readers pass their legacy whole directory; exact grids pass validated declared keys.
+/// Exact grids validate the declared keys when they rely on the embedded CRS.
 fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16], pam: Option<&super::pam::Pam>) -> Result<Geo> {
     let pam_crs = pam.is_some_and(|pam| pam.crs.is_some());
     let pam_transform = pam.is_some_and(|pam| pam.transform.is_some());
@@ -481,8 +484,8 @@ enum KeyValue {
     Ascii(String),
 }
 
-/// Preserve ordinary readers' legacy scan when a file misstates its key count. The exact-grid
-/// API passes only the declared entries, validated separately, so it cannot scan parameter tails.
+/// Preserve ordinary readers' legacy scan when a file misstates its key count. Exact grids that
+/// rely on the embedded CRS pass only the validated, declared entries.
 fn key_entries(keys: &[u16]) -> Option<&[[u16; 4]]> {
     Some(keys.get(4..)?.as_chunks::<4>().0)
 }
@@ -6790,6 +6793,18 @@ mod tests {
         let input = ReadOnce { file: Cursor::new(bytes), matrix_offset: offset, sought_matrix: false };
         let error = read_image_grid_with_pam(input, srs.as_ref()).unwrap_err().to_string();
         assert!(error.contains("requires a pixel transform"), "{error}");
+    }
+
+    #[test]
+    fn pam_crs_can_place_an_image_with_a_malformed_embedded_key_directory() {
+        let file = placed_tiff((100., 200.), 2., Some(&[1, 1, 0]));
+        let pam = super::super::pam::parse("<PAMDataset><SRS>EPSG:3857</SRS></PAMDataset>");
+        let raster = read_with_pam(std::io::Cursor::new(&file), "image", pam.as_ref()).unwrap();
+        assert_eq!(raster.crs, Crs::WebMercator);
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref()).unwrap();
+        assert_eq!((grid.crs(), grid.affine()), (Crs::WebMercator, [100., 2., 0., 200., 0., -2.]));
+        let error = read_image_grid(std::io::Cursor::new(&file)).unwrap_err().to_string();
+        assert!(error.contains("incomplete GeoKey directory"), "{error}");
     }
 
     #[test]

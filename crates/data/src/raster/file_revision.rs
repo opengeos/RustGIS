@@ -89,12 +89,16 @@ impl super::Raster {
 
     /// Records the adjacent metadata used by the in-place decoder.
     pub fn set_pam_revision(&mut self, revision: super::pam::Revision) {
-        self.source_pam = Some(revision);
+        self.set_pam_source(revision, None);
+    }
+
+    pub(super) fn set_pam_source(&mut self, revision: super::pam::Revision, candidate: Option<super::pam::Candidate>) {
+        self.source_pam = Some(super::pam::Source { revision, candidate });
     }
 
     /// The verified adjacent metadata paired with the raster, if it was captured.
     pub fn original_pam_revision(&self) -> Option<&super::pam::Revision> {
-        self.source_pam.as_ref()
+        self.source_pam.as_ref().map(|source| &source.revision)
     }
 
     /// Compares the stored revisions without I/O. A missing snapshot cannot verify a match.
@@ -120,7 +124,8 @@ impl super::Raster {
     pub fn read_original_image_grid(&self, file: &std::fs::File, path: &Path) -> std::result::Result<super::ImageGrid, String> {
         self.check_original_file(path)?;
         self.check_original_handle(file)?;
-        let pam = super::pam::read_for_grid(path)?;
+        let candidate = self.source_pam.as_ref().and_then(|source| source.candidate);
+        let pam = candidate.map(|candidate| super::pam::read_for_grid(path, candidate)).transpose()?;
         let grid = super::geotiff::read_image_grid_with_pam(file, pam.as_ref());
         if !matches!(grid, Err(crate::DataError::Cancelled)) {
             self.check_original_handle(file)?;
@@ -132,6 +137,37 @@ impl super::Raster {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn pam_grid_reopens_the_sidecar_the_display_selected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("image.tif");
+        let primary = path.with_extension("tif.aux.xml");
+        let secondary = path.with_extension("aux.xml");
+        let bytes = super::super::geotiff::write(&super::super::tests::small(), 0).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(&primary, "<PAMDataset><GeoTransform>500,10,0,800,0,-10</GeoTransform></PAMDataset>").unwrap();
+        std::fs::write(&secondary, "<PAMDataset><GeoTransform>300,2,0,600,0,-2</GeoTransform></PAMDataset>").unwrap();
+        std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&primary).is_ok() {
+            return; // A privileged test user can read the file anyway.
+        }
+        let mut raster = super::super::read_path(&path).unwrap();
+        assert_eq!(raster.transform.origin_x, 300.);
+        assert!(raster.original_pam_revision().is_some());
+        let image = std::fs::File::open(&path).unwrap();
+        assert_eq!(raster.read_original_image_grid(&image, &path).unwrap().affine(), [300., 2., 0., 600., 0., -2.]);
+        std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&secondary, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Isolate the selected file's I/O failure from the permission changes' ctime changes.
+        raster.source_pam.as_mut().unwrap().revision = super::super::pam::Revision::of(&path).unwrap();
+        let image = std::fs::File::open(&path).unwrap();
+        let error = raster.read_original_image_grid(&image, &path).unwrap_err();
+        assert!(error.contains("image.aux.xml") && error.contains("Reload Data"), "{error}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn pam_grid_propagates_sidecar_io_failure_without_a_revision_mismatch() {
@@ -151,7 +187,7 @@ mod tests {
             return; // A privileged test user can read the file anyway.
         }
         // Isolate the I/O failure from the permission change's ctime change.
-        raster.set_pam_revision(super::super::pam::Revision::of(&path).unwrap());
+        raster.source_pam.as_mut().unwrap().revision = super::super::pam::Revision::of(&path).unwrap();
         raster.check_original_file(&path).unwrap();
         let original = std::fs::File::open(&path).unwrap();
         let error = raster.read_original_image_grid(&original, &path).unwrap_err();
