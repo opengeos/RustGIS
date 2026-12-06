@@ -26,7 +26,8 @@ const HIDDEN: f32 = 1e-6;
 const MORE: char = '…';
 
 /// The lines of `script` wider than `wrap`, but for the `open` ones; `width` is a character's.
-/// A line is read only as far as one row, however long it is.
+/// A line is read only until it overflows its row; one of characters that take no width never does,
+/// and is read to its end.
 pub(crate) fn collapse(script: &str, wrap: f32, open: &[RangeInclusive<usize>], mut width: impl FnMut(char) -> f32) -> Collapsed {
     let mut out = Collapsed::default();
     let more = width(MORE);
