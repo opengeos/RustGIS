@@ -80,6 +80,11 @@ fn a_grids_labels_go_outside_and_back_each_one_undo_step() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(svg(&mut s), usual);
     assert!(!requires_outside(&s));
+    // And by choosing inside again.
+    update(&mut s, id, json!({"labelPosition": "outside"})).unwrap();
+    update(&mut s, id, json!({"labelPosition": "inside"})).unwrap();
+    assert_eq!(svg(&mut s), usual);
+    assert!(grid(&s, id)["label_position"].is_null() && !requires_outside(&s));
 }
 
 /// On a map frame, `layout.update` takes it among the grid's options, and says so.
