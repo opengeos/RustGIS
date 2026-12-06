@@ -61,12 +61,12 @@ fn resolve(s: &Session, p: &Value) -> Result<Target, String> {
         return Err(format!("{}: load all its features first (Layers › Load All Features), so the chart covers them all", l.name));
     }
     let named = |key: &str| ps(p, key).filter(|f| !f.trim().is_empty());
-    // The name as given first, so that " region " beside "region" is the field it names.
+    // The name as given first, so that " region " beside "region" is the field it names; looked
+    // up as the chart reads it (`field_index`), so the field it says is the one it read.
     let field_of = |name: &str| {
-        ds.fields
-            .iter()
-            .find(|f| f.name == name)
-            .or_else(|| ds.field_index(name.trim()).and_then(|i| ds.fields.get(i)))
+        ds.field_index(name)
+            .or_else(|| ds.field_index(name.trim()))
+            .and_then(|i| ds.fields.get(i))
             .ok_or_else(|| format!("{}: no field named '{}'", l.name, name.trim()))
     };
     let group = field_of(named("group").ok_or("give the field to group by (\"group\")")?)?.name.clone();

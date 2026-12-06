@@ -71,6 +71,17 @@ fn a_chart_groups_by_the_field_named_as_given_beside_one_named_without_its_space
 }
 
 #[test]
+fn a_chart_says_the_field_it_read_of_two_whose_names_differ_only_by_case() {
+    let mut s = world();
+    let mut ds =
+        Dataset::new("Pads", GeometryType::Point, vec![Field::new("Region", FieldType::Text), Field::new("region", FieldType::Text)]);
+    ds.push(Some(Geometry::Point(rustgis_data::Coord::new(0.0, 0.0))), vec![Data::Text("first".into()), Data::Text("second".into())]);
+    s.map_mut().add_dataset(ds);
+    let answer = s.run("info.chart", &json!({"layer": "Pads", "group": "region"})).unwrap();
+    assert_eq!((answer["group"].as_str(), bars(&answer)), (Some("Region"), vec![bar("first", 1.0)]));
+}
+
+#[test]
 fn a_chart_scoped_to_the_view_reads_only_the_features_in_view() {
     let mut s = shops();
     s.run("map.zoomToExtent", &json!({"extent": [-1, -1, 1, 1]})).unwrap();
