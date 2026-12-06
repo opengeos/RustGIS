@@ -2423,13 +2423,15 @@ pub(crate) fn flush_acc(pm: &mut Pixmap, cmds: &mut Vec<gpu_scene::DrawCmd>, dir
 
 /// Draws layer `name`'s drop shadow, if it has one, under what `target` holds of it (its features,
 /// bins or heat map, extrusions, shore band); when the pictures it needs can't be allocated, the
-/// layer is left without it, and that is said.
-fn cast_shadow(target: &mut Canvas, shadow: Option<&rustgis_map::effects::DropShadow>, name: &str, ppp: f32) {
+/// layer is left without it, that is said, and it gives `false`.
+fn cast_shadow(target: &mut Canvas, shadow: Option<&rustgis_map::effects::DropShadow>, name: &str, ppp: f32) -> bool {
     if let Some(s) = shadow
         && !shadow::under(target, s, ppp)
     {
         approximations::shadow_left_out(name);
+        return false;
     }
+    true
 }
 
 /// Places a see-through layer's own picture over what is drawn so far, at its `opacity`
@@ -5583,6 +5585,9 @@ fn render_frame(
     let alone_at = cached.as_ref().and_then(|p| p.alone_at);
     let mut drawn_alone: Option<(usize, std::sync::Arc<Pixmap>)> = None;
     let mut captured_alone: Option<(usize, frame_cache::Alone)> = None;
+    // A layer drawn without its drop shadow, as the pictures it needs couldn't be had: the frame
+    // isn't kept, so the next one draws the layer again, with its shadow once they can be.
+    let mut shadow_left_out = false;
     // The label candidates each layer drawn gives the frame, kept for the next (see `frame_cache`).
     let mut layer_labels: frame_cache::LayerLabels = Vec::new();
     // What they take ([`Candidate::bytes`]).
@@ -6252,6 +6257,7 @@ fn render_frame(
         let reserved = if shadow_only { crate::shadow::try_pixmap(w, h) } else { None };
         if shadow_only && reserved.is_none() {
             approximations::shadow_left_out(&layer.name);
+            shadow_left_out = true;
             (offscreen, gpu_own, drop_shadow) = (false, false, None);
         }
         let mut target = match (offscreen, pm.is_recording() && mask.is_none(), reserved) {
@@ -6797,7 +6803,7 @@ fn render_frame(
                     layer_drew = true;
                 }
                 if !direct {
-                    cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
+                    shadow_left_out |= !cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
                     if target.is_recording() {
                         if let Some(empty) = Canvas::new(1, 1) {
                             pm.place(std::mem::replace(&mut target, empty), Transform::identity(), opacity, layer_blend, None);
@@ -8571,7 +8577,7 @@ fn render_frame(
                 layer_drew = true;
             }
             if !direct {
-                cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
+                shadow_left_out |= !cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
                 if target.is_recording() {
                     pm.place(target, Transform::identity(), opacity, layer_blend, None);
                 } else if gpu_own {
@@ -8616,8 +8622,10 @@ fn render_frame(
             return None;
         }
     }
-    // Kept once the frame is done: not a GPU scene that the CPU draws whole instead.
-    let keep = cached.take().map(|plan| move || frame_cache::keep(plan, captured, captured_alone, layer_labels));
+    // Kept once the frame is done: not a GPU scene that the CPU draws whole instead, nor a frame
+    // that left a layer's shadow out.
+    let keep =
+        cached.take().filter(|_| !shadow_left_out).map(|plan| move || frame_cache::keep(plan, captured, captured_alone, layer_labels));
     // A band of a tilted view: the sun's glint on the terrain's water, over the water's own fill.
     if matches!(labels_to, Labels::Tilted(..) | Labels::Shared)
         && let Some(g) = TILT_GLINT.with(|g| g.borrow().clone())

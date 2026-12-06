@@ -153,7 +153,7 @@ fn grid_limit() -> usize {
 #[cfg(test)]
 thread_local! {
     /// The cells a shadow's grid may hold, set for a test.
-    static GRID_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(crate) static GRID_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// A transparent `w` × `h` picture, reserved without aborting; `None` when it can't be.
