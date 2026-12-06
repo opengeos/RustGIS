@@ -4368,6 +4368,39 @@ fn a_heat_map_renderer_is_a_heat_map() {
     in_project.check_heat(&mut l, "points", &mut report);
     assert!((heat(&l).radius - 100.0).abs() < 1e-6, "{}", heat(&l).radius);
     assert!(texts(&report).iter().any(|t| t.contains("Web Mercator metres, as ground metres at 60° latitude")), "{:?}", report.notes);
+    // Web Mercator given by its PROJ definition (a project CRS without a code) is Web Mercator.
+    for proj in [
+        "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +no_defs",
+        "+proj=webmerc +datum=WGS84 +units=m +no_defs",
+    ] {
+        let mut by_proj = in_project.clone();
+        by_proj.heat_units = Some(proj.into());
+        let mut l = points_in(Crs::LonLat);
+        l.dataset.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(10.0, 60.0))), vec![rustgis_data::Value::Null; 2]);
+        by_proj.apply(&mut l);
+        let mut report = Report::default();
+        by_proj.check_heat(&mut l, "points", &mut report);
+        assert!((heat(&l).radius - 100.0).abs() < 1e-6, "{proj}: {} {:?}", heat(&l).radius, report.notes);
+        assert!(
+            texts(&report).iter().any(|t| t.contains("Web Mercator metres, as ground metres at 60° latitude")),
+            "{proj}: {:?}",
+            report.notes
+        );
+    }
+    // A radius too large to hold once converted (here 1e308 degrees) is held to the most, said.
+    let mut huge = in_project.clone();
+    huge.heat_units = Some("EPSG:4326".into());
+    huge.heat.as_mut().unwrap().radius = 1e308;
+    let mut l = points_in(Crs::LonLat);
+    huge.apply(&mut l);
+    let mut report = Report::default();
+    huge.check_heat(&mut l, "points", &mut report);
+    assert_eq!(heat(&l).radius, crate::effects::HEAT_RADIUS_METRES.1);
+    assert!(
+        texts(&report).iter().any(|t| t.contains("its heat map radius, too large to hold, held to RustGIS's 0.01 to 1000000 m")),
+        "{:?}",
+        report.notes
+    );
     // With no place to scale at (no points), taken as ground metres, noted.
     let mut l = points_in(Crs::LonLat);
     in_project.apply(&mut l);

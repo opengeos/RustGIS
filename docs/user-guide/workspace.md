@@ -360,8 +360,8 @@ Each layer keeps its look:
   radius in millimetres, points, pixels or inches as points, in map units converted to metres by
   the QGIS project's coordinate system as QGIS draws it (a style imported on its own by the
   layer's, noted; a source not yet open taken as metres, a degree as 111,320 m and Web Mercator
-  metres as ground metres at the latitude of the middle of the layer's extent, one factor for
-  every point, each noted) and held to the heat map's range
+  (or another Mercator's) metres as ground metres at the latitude of the middle of the layer's
+  extent, one factor for every point, each noted) and held to the heat map's range
   (noted); its weight expression, each point counted as QGIS counts it (a field named on its own as
   it is, its empty values counting nothing and text that isn't a number 1; an expression, the
   field's name in quotes too, that gives no number counting 1; a weight that
@@ -374,7 +374,7 @@ Each layer keeps its look:
   shows the layer's point symbol in the legend, not a colour bar: each noted. A negative weight
   adds nothing in RustGIS, where QGIS takes it off (noted for a heat map with a weight). A layer
   that isn't of points, or a raster, takes no heat map, noted, and a style with another renderer
-  takes a heat map's place.
+  takes a heat map's place, noted.
 - **Symbols**: simple fills, lines and markers with their colours, widths in any unit, offsets,
   caps, joins, dashes and the symbol's opacity; a line's simple lines as stacked strokes, its
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed

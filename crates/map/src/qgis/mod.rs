@@ -670,10 +670,10 @@ impl Style {
         };
         // Where its points are, for a radius in Web Mercator metres only (a layer held in another
         // system than lon/lat converts every point for it).
-        let middle = (units == Some(rustgis_data::raster::crs::Crs::WebMercator)).then(|| layer.extent());
+        let mercator = units.and_then(mercator);
+        let middle = mercator.map(|_| layer.extent());
         let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut()) else { return };
         if self.heat_in_map_units {
-            use rustgis_data::raster::crs::Crs;
             match units {
                 None => report.approximated(
                     name,
@@ -685,32 +685,33 @@ impl Style {
                 }
                 // Web Mercator stretches the ground by 1 / cos(latitude): ground metres where the
                 // layer's points are.
-                Some(Crs::WebMercator) => {
+                Some(_) if let Some(m) = mercator => {
                     let lat = middle.map_or(f64::NAN, |m| (m.min_y + m.max_y) / 2.0);
                     if lat.is_finite() && lat.abs() < 85.06 {
                         h.radius *= lat.to_radians().cos();
                         report.approximated(
                             name,
-                            format!("its heat map radius in Web Mercator metres, as ground metres at {}° latitude", two_places(lat)),
+                            format!("its heat map radius in {m} metres, as ground metres at {}° latitude", two_places(lat)),
                         );
                     } else {
                         report.approximated(
                             name,
-                            "its heat map radius in Web Mercator metres, taken as ground metres (the layer has no place inside Web Mercator's latitudes to scale it at)",
+                            format!("its heat map radius in {m} metres, taken as ground metres (the layer has no place inside its latitudes to scale it at)"),
                         );
                     }
                 }
                 Some(c) => h.radius *= c.metres_per_unit(),
             }
         }
-        let drawn = h.drawn_radius();
+        let (unit, (lo, hi)) =
+            if h.metres { ("m", crate::effects::HEAT_RADIUS_METRES) } else { ("points", crate::effects::HEAT_RADIUS_POINTS) };
+        // A radius too large to hold (overflowing once converted) is held to the most, as any too
+        // large one is.
+        let drawn = if h.radius.is_nan() { h.drawn_radius() } else { h.radius.clamp(lo, hi) };
         if drawn.to_bits() != h.radius.to_bits() {
-            let (unit, (lo, hi)) =
-                if h.metres { ("m", crate::effects::HEAT_RADIUS_METRES) } else { ("points", crate::effects::HEAT_RADIUS_POINTS) };
-            report.approximated(
-                name,
-                format!("its heat map radius of {} {unit}, held to RustGIS's {lo} to {hi} {unit}", two_places(h.radius)),
-            );
+            let was =
+                if h.radius.is_finite() { format!(" of {} {unit},", two_places(h.radius)) } else { ", too large to hold,".to_string() };
+            report.approximated(name, format!("its heat map radius{was} held to RustGIS's {lo} to {hi} {unit}"));
             h.radius = drawn;
         }
         if let Some(w) = h.weight.take() {
@@ -742,6 +743,13 @@ impl Style {
                 Err(e) => report.skipped(name, said(&e)),
             }
         }
+    }
+
+    /// Whether a style applied to `layer` takes a heat map it has away: another renderer takes a
+    /// heat map's place, as in QGIS ([`Style::apply`]). Asked before applying, so it can be said.
+    pub fn replaces_heat(&self, layer: &crate::Layer) -> bool {
+        let heated = layer.aggregation.as_ref().is_some_and(|a| a.heat.is_some());
+        heated && self.renderer.is_some() && !(self.heat.is_some() && layer.geometry_type() == rustgis_data::GeometryType::Point)
     }
 
     /// Checks an applied 2.5D extrusion against the layer it went on: its height field must be
@@ -1792,6 +1800,20 @@ fn qgis_weight(w: &str, ds: &rustgis_data::Dataset) -> String {
 }
 
 /// `v` to two decimals, without trailing zeros: `12.5`, `70`.
+/// What a Mercator system's metres are called, where its map units stretch the ground by
+/// 1 / cos(latitude): Web Mercator, by its code or by its PROJ definition (a project's CRS
+/// without a code: spherical, or `webmerc` read on WGS 84), or another Mercator (EPSG:3395) on
+/// its equator, with no scale of its own. `None` for any other system.
+fn mercator(crs: rustgis_data::raster::crs::Crs) -> Option<&'static str> {
+    use rustgis_data::raster::crs::Crs;
+    if crs == Crs::WebMercator {
+        return Some("Web Mercator");
+    }
+    let t = crs.transformer().ok()?;
+    let p = t.params().filter(|p| p.method == "merc" && p.k_0 == 1.0 && p.lat_0 == 0.0)?;
+    Some(if p.a == 6_378_137.0 && (p.b == p.a || p.b == 6_356_752.314245179) { "Web Mercator" } else { "Mercator" })
+}
+
 pub(super) fn two_places(v: f64) -> String {
     let r = (v * 100.0).round() / 100.0;
     if r.fract() == 0.0 { format!("{r:.0}") } else { format!("{r}") }

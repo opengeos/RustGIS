@@ -70522,6 +70522,13 @@ fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
     // Saved, it needs the heat map capability.
     let saved = serde_json::to_value(&s.project).unwrap();
     assert!(saved["requires"].as_array().is_some_and(|r| r.iter().any(|c| c == "heat-map")), "{}", saved["requires"]);
+    // A style with another renderer takes the heat map's place, as in QGIS: said.
+    let r = s.run("style.importQgis", &json!({"layer": "shops", "text": style("renderer-singleSymbol.qml")})).unwrap();
+    assert!(heat(&s).is_none(), "{r}");
+    assert!(r["notes"].to_string().contains("the layer's heat map, which its renderer takes the place of"), "{r}");
+    let r =
+        s.run("style.importQgis", &json!({"layer": "shops", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")})).unwrap();
+    assert!(!r["notes"].to_string().contains("takes the place of"), "{r}");
     // Polygons take none, and aren't said to be drawn otherwise than QGIS draws a heat map.
     let r = s
         .run("style.importQgis", &json!({"layer": "Countries", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")}))

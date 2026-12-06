@@ -3388,6 +3388,13 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
         // Its symbols' own fills are drawn, as with Apply Style; a style without symbols leaves
         // No Fill on.
         let no_fill_dropped = style.renderer.as_ref().and_then(|_| super::layer::end_no_fill_for_new_renderer(l));
+        // Its renderer takes the layer's heat map away, as in QGIS: said.
+        if style.replaces_heat(l) {
+            report.approximated(
+                name,
+                "the layer's heat map, which its renderer takes the place of: its points drawn with the style's symbols",
+            );
+        }
         style.apply(l);
         check_fields(l, name, &style.rules, style.categories_by.as_ref(), &style.bool_classes, report);
         if style.diagram.is_some() {
