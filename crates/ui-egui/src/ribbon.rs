@@ -4923,9 +4923,6 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
     }
 }
 
-/// A heat map's settings on layer `id` (#882 piece 8b): its radius and unit, the weight field,
-/// the maximum (automatic or fixed) and the colour ramp, each sent to `layer.aggregation` as it
-/// changes (a drag when it is let go).
 /// A feature layer's drop shadow (#3734): on or off, then its offset, blur, opacity and colour,
 /// each change one `layer.shadow` step. A shadow saved out of range (edited by hand) shows as drawn.
 fn shadow_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, current: Option<rustgis_engine::map::effects::DropShadow>) {
@@ -4969,6 +4966,9 @@ fn shadow_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, current: Option<r
     }
 }
 
+/// A heat map's settings on layer `id` (#882 piece 8b): its radius and unit, the weight field,
+/// the maximum (automatic or fixed) and the colour ramp, each sent to `layer.aggregation` as it
+/// changes (a drag when it is let go).
 fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_engine::map::effects::HeatMap, fields: &[String]) {
     use rustgis_engine::map::effects::{HEAT_RADIUS_METRES, HEAT_RADIUS_POINTS};
     let set = |app: &mut RustGisApp, mut p: serde_json::Value| {
