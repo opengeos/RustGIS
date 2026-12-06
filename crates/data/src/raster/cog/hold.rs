@@ -12,6 +12,7 @@ use crate::raster::{FileRevision, Raster};
 
 const DESKTOP_SAMPLES: usize = 64 << 20;
 const PARALLEL_SAMPLES: usize = 1 << 20;
+const UNKNOWN_MEMORY_SAMPLES: usize = 1 << 20;
 // The same bound as one tile range in the drawing cache.
 const MAX_COMPRESSED: usize = 16 << 20;
 
@@ -22,6 +23,8 @@ pub struct HeldLevel {
     pub height: u32,
     pub bands: Vec<Vec<f32>>,
     rounded: Vec<u64>,
+    // Count the output while it is decoded and while into_raster measures it.
+    _memory: crate::memory::Holding,
 }
 
 impl HeldLevel {
@@ -67,8 +70,26 @@ impl HeldLevel {
 /// chunk count is the pixel-read step of the read-ahead's progress.
 pub fn hold_local_level(path: &Path, revision: &FileRevision, header: &Sparse, layout: &Layout, level: usize) -> Result<HeldLevel> {
     let ceiling = if crate::memory::on_phone() { super::super::BROWSER_SAMPLES } else { DESKTOP_SAMPLES };
-    let budget = crate::memory::planned(PARALLEL_SAMPLES, ceiling, 4);
-    hold(path, revision, header, layout, level, budget, crate::threads::max())
+    hold(path, revision, header, layout, level, crate::threads::max(), |l, bands| {
+        crate::memory::Holding::plan(UNKNOWN_MEMORY_SAMPLES, ceiling, 4, |budget| grid(l, bands, budget))
+    })
+}
+
+/// The biggest centre-nearest grid along the powers-of-two steps that fits the budget.
+fn grid(l: &Level, bands: usize, budget: usize) -> Option<(usize, (u32, u32))> {
+    if budget < bands {
+        return None;
+    }
+    let mut step = 1u32;
+    loop {
+        let (w, h) = (l.width.div_ceil(step), l.height.div_ceil(step));
+        let samples = (w as usize).checked_mul(h as usize).and_then(|cells| cells.checked_mul(bands));
+        if let Some(samples) = samples.filter(|n| *n <= budget) {
+            return Some((samples, (w, h)));
+        }
+        // The last step covers a u32-sized axis with one sample.
+        step = step.saturating_mul(2);
+    }
 }
 
 fn hold(
@@ -77,14 +98,14 @@ fn hold(
     header: &Sparse,
     layout: &Layout,
     level: usize,
-    budget: usize,
     threads: usize,
+    plan: impl FnOnce(&Level, usize) -> Option<(crate::memory::Holding, (u32, u32))>,
 ) -> Result<HeldLevel> {
     use crate::{memory, progress};
     let l = layout.levels.get(level).ok_or_else(|| err("no such overview"))?;
     let bands = layout.bands;
     let per_chunk = layout.chunk_bands();
-    if bands == 0 || l.width == 0 || l.height == 0 || l.tile_width == 0 || l.tile_height == 0 || budget < bands {
+    if bands == 0 || l.width == 0 || l.height == 0 || l.tile_width == 0 || l.tile_height == 0 {
         return Err(err("the overview doesn't fit the hold memory limit"));
     }
     let n = (l.tiles() as usize)
@@ -96,14 +117,7 @@ fn hold(
     if compressed > MAX_COMPRESSED as u64 {
         return Err(err("a compressed overview chunk exceeds the tile read limit"));
     }
-    let mut step = 1u32;
-    let (width, height) = loop {
-        let (w, h) = (l.width.div_ceil(step), l.height.div_ceil(step));
-        if (w as usize).saturating_mul(h as usize).saturating_mul(bands) <= budget {
-            break (w, h);
-        }
-        step = step.saturating_mul(2);
-    };
+    let (reservation, (width, height)) = plan(l, bands).ok_or_else(|| err("the overview doesn't fit the hold memory limit"))?;
     let cells = width as usize * height as usize;
     let chunk_samples = (l.tile_width as usize).saturating_mul(l.tile_height as usize).saturating_mul(per_chunk);
     if chunk_samples > super::MAX_TILE_BYTES / 4 {
@@ -123,9 +137,8 @@ fn hold(
     progress::begin(n);
     progress::check()?;
     // Walker work is bounded by the number of retained and skipped IFDs in the layout scan.
-    let metadata_ranges = crate::raster::geotiff::metadata_ranges(header.reader(), l.ifd, MAX_LEVELS + MAX_SKIPPED)?;
+    let metadata_ranges = crate::raster::geotiff::metadata_ranges(header.reader(), MAX_LEVELS + MAX_SKIPPED)?;
     crate::provenance::path(path);
-    let _memory = memory::Holding::of((cells as u64).saturating_mul(bands as u64).saturating_mul(4));
     let data = (0..bands)
         .map(|_| {
             let mut values = crate::raster::room(cells, width as usize, height as usize)?;
@@ -133,7 +146,7 @@ fn hold(
             Ok(values)
         })
         .collect::<Result<Vec<_>>>()?;
-    let out = Mutex::new(HeldLevel { width, height, bands: data, rounded: vec![0; bands] });
+    let out = Mutex::new(HeldLevel { width, height, bands: data, rounded: vec![0; bands], _memory: reservation });
     let failure = Mutex::new(None);
     let stop = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
@@ -267,7 +280,7 @@ impl HeldLevel {
         for (band, values) in tile.bands.iter().enumerate() {
             let out = self.bands.get_mut(plane + band).ok_or_else(invalid)?;
             let mut rounded = 0;
-            let count = tile.rounded.get(band).is_some();
+            let has_rounding = tile.rounded.get(band).is_some();
             for y in ys.clone() {
                 let sy = (nearest(y, level.height, self.height) - y0) as usize * tw;
                 let dy = y as usize * width;
@@ -276,14 +289,14 @@ impl HeldLevel {
                     let a = (xs.start - x0) as usize;
                     let b = (xs.end - x0) as usize;
                     dst.copy_from_slice(values.get(sy + a..sy + b).ok_or_else(invalid)?);
-                    if count {
+                    if has_rounding {
                         rounded += (a..b).filter(|x| tile.rounded_at(band, sy + x)).count() as u64;
                     }
                 } else {
                     for (x, dst) in xs.clone().zip(dst) {
                         let at = sy + (nearest(x, level.width, self.width) - x0) as usize;
                         *dst = *values.get(at).ok_or_else(invalid)?;
-                        rounded += u64::from(count && tile.rounded_at(band, at));
+                        rounded += u64::from(has_rounding && tile.rounded_at(band, at));
                     }
                 }
             }
@@ -308,12 +321,27 @@ mod tests {
         (path, revision, header, layout)
     }
 
+    fn hold_with_budget(
+        path: &Path,
+        revision: &FileRevision,
+        header: &Sparse,
+        layout: &Layout,
+        level: usize,
+        budget: usize,
+        threads: usize,
+    ) -> Result<HeldLevel> {
+        hold(path, revision, header, layout, level, threads, |l, bands| {
+            let (samples, size) = grid(l, bands, budget)?;
+            Some((crate::memory::Holding::of(samples as u64 * 4), size))
+        })
+    }
+
     #[test]
     fn holds_the_stored_lzw_overview_and_decimates_only_over_budget() {
         let folder = tempfile::tempdir().unwrap();
         let bytes = include_bytes!("../../../tests/data/overview/dense-pyramid.tif").to_vec();
         let (path, revision, header, layout) = fixture(folder.path(), bytes);
-        let load = |budget| hold(&path, &revision, &header, &layout, 1, budget, 1).unwrap();
+        let load = |budget| hold_with_budget(&path, &revision, &header, &layout, 1, budget, 1).unwrap();
         let exact = load(17 * 16 * 4);
         assert_eq!((exact.width, exact.height, exact.bands.len()), (17, 16, 4));
         for (band, first, last, sum) in [
@@ -358,8 +386,93 @@ mod tests {
         // enough bytes for its declared tile count, and the same header parses.
         entries.iter_mut().find(|entry| tag(entry) == 324).unwrap()[8..12].copy_from_slice(&tiepoint);
         let (path, revision, header, layout) = fixture(folder.path(), bytes);
-        let result = hold(&path, &revision, &header, &layout, 0, 16 * 16, 1);
+        let result = hold_with_budget(&path, &revision, &header, &layout, 0, 16 * 16, 1);
         assert!(result.is_err_and(|error| error.to_string().contains("overlaps TIFF metadata")));
+    }
+
+    #[test]
+    fn refuses_a_hold_when_metadata_scan_stops_at_a_later_directory() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut bytes = super::super::example(32, 16);
+        let u16_at = |bytes: &[u8], at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+        let u32_at = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let first = u32_at(&bytes, 4);
+        let end = first + 2 + 12 * usize::from(u16_at(&bytes, first));
+        let second = u32_at(&bytes, end);
+        let second_count = u16_at(&bytes, second);
+        let entries = bytes[second + 2..second + 2 + 12 * usize::from(second_count)].to_vec();
+        let offsets = bytes[first + 2..end].as_chunks::<12>().0.iter().find(|entry| u16_at(*entry, 0) == 324).unwrap();
+        let offsets = u32_at(offsets, 8);
+        // A later IFD with every tag needed by the layout and more than the metadata walk can
+        // verify. Point the first tile of the held image at this directory.
+        let later = (bytes.len() as u32).to_le_bytes();
+        bytes[end..end + 4].copy_from_slice(&later);
+        bytes[offsets..offsets + 4].copy_from_slice(&later);
+        bytes.extend_from_slice(&4097u16.to_le_bytes());
+        bytes.extend_from_slice(&entries);
+        let unknown_short = [0xfd, 0xff, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        for _ in second_count..4097 {
+            bytes.extend_from_slice(&unknown_short);
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let (path, revision, header, layout) = fixture(folder.path(), bytes);
+        assert!(layout.scan_complete);
+        assert_eq!(layout.levels.len(), 2);
+        let result = hold_with_budget(&path, &revision, &header, &layout, 0, 32 * 32, 1);
+        assert!(result.is_err_and(|error| error.to_string().contains("could not verify the complete TIFF metadata scan")));
+    }
+
+    #[test]
+    fn concurrent_holds_share_a_tight_memory_budget() {
+        const CHILD: &str = "RUSTGIS_TEST_CONCURRENT_HOLDS";
+        const PHYSICAL: u64 = 64 << 20;
+        if std::env::var_os(CHILD).is_none() {
+            // Both the physical-memory override and the held-byte count are process-wide.
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "raster::cog::hold::tests::concurrent_holds_share_a_tight_memory_budget"])
+                .env(CHILD, "1")
+                .env(crate::memory::OVERRIDE, PHYSICAL.to_string())
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+            return;
+        }
+
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        struct Pause(Sender<()>, Mutex<Receiver<()>>);
+        impl crate::progress::Probe for Pause {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin(&self, _: u64) {
+                self.0.send(()).unwrap();
+                let _ = self.1.lock().unwrap().recv();
+            }
+            fn advance(&self, _: u64) {}
+        }
+
+        let existing = crate::memory::Holding::of(48 * (1 << 20) - 1500);
+        let folder = tempfile::tempdir().unwrap();
+        let (path, revision, header, layout) = fixture(folder.path(), super::super::example(16, 16));
+        let load = || hold_local_level(&path, &revision, &header, &layout, 0);
+        let (started, start) = channel();
+        let (resume, paused) = channel();
+        let (first, second) = std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    let _probe = crate::progress::install(Some(Arc::new(Pause(started, Mutex::new(paused)))));
+                    load()
+                })
+                .unwrap();
+            let second = start.recv().map(|()| load());
+            drop(resume);
+            (worker.join().unwrap().unwrap(), second.unwrap().unwrap())
+        });
+        assert_eq!((first.width, first.height), (16, 16));
+        assert_eq!((second.width, second.height), (8, 8));
+        assert_eq!(crate::memory::held(), existing.bytes() + 1280);
+        drop((first, second));
+        assert_eq!(crate::memory::held(), existing.bytes());
     }
 
     #[test]
@@ -376,7 +489,7 @@ mod tests {
             ..Default::default()
         });
         let (path, revision, header, layout) = fixture(folder.path(), bytes);
-        let load = |threads| hold(&path, &revision, &header, &layout, 0, 513 * 513 * 4, threads);
+        let load = |threads| hold_with_budget(&path, &revision, &header, &layout, 0, 513 * 513 * 4, threads);
         {
             let probe = crate::progress::tests::Counted::cancelling_after(2);
             let _installed = crate::progress::install(Some(probe.clone()));

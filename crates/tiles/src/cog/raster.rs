@@ -99,23 +99,27 @@ fn local_overview(path: String, done: Box<dyn FnOnce(Result<Raster, String>) + S
     }
     let still = crate::cache::current_still();
     let probe = progress::current();
-    let done = crate::cache::caller_callback(done);
     let done = Arc::new(Mutex::new(Some(done)));
     let worker = done.clone();
     let started = std::thread::Builder::new().name("TIFF overview".into()).spawn(move || {
-        let _probe = progress::install(probe);
-        let answer = crate::cache::with_optional_still(still, || {
-            let info = super::area::info_blocking(&path).and_then(|info| super::drawn(info, false))?;
-            local_overview_blocking(&path, info)
+        crate::cache::with_optional_still(still, || {
+            let _probe = progress::install(probe);
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let answer = super::area::info_blocking(&path)
+                    .and_then(|info| super::drawn(info, false))
+                    .and_then(|info| local_overview_blocking(&path, info));
+                crate::cache::check_still(&crate::cache::current_still()).and(answer)
+            }))
+            .unwrap_or_else(|_| Err(format!("{path}: reading the TIFF overview panicked")));
+            if let Some(done) = worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                done(answer);
+            }
         });
-        if let Some(done) = worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            done(answer);
-        }
     });
     if let Err(error) = started
         && let Some(done) = done.lock().unwrap_or_else(|e| e.into_inner()).take()
     {
-        done(Err(format!("could not start reading the TIFF overview: {error}")));
+        crate::cache::caller_callback(done)(Err(format!("could not start reading the TIFF overview: {error}")));
     }
 }
 
@@ -684,6 +688,33 @@ mod tests {
         read_overview(Arc::new(info), "scan-limited.tif".to_string(), Box::new(move |r| tx.send(r).unwrap()));
         let error = rx.try_recv().unwrap().unwrap_err();
         assert!(error.contains(STOPPED), "{error}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn local_overview_reports_a_panicking_read_to_its_caller() {
+        use rustgis_data::progress::{Probe, install};
+        let _turn = crate::cache::turn();
+        struct PanicOnRead;
+        impl Probe for PanicOnRead {
+            fn cancelled(&self) -> bool {
+                panic!("test overview worker panic")
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+
+        let path = std::env::temp_dir().join(format!("rustgis-cog-overview-panic-{}.tif", std::process::id()));
+        std::fs::write(&path, rustgis_data::raster::cog::example(16, 16)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = install(Some(Arc::new(PanicOnRead)));
+        overview(path.to_str().unwrap(), Box::new(move |answer| tx.send(answer).unwrap()));
+        drop(probe);
+        // test-wait: allow the background read to report its terminal result.
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(10));
+        super::super::forget_local_file(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(answer.unwrap().unwrap_err().contains("reading the TIFF overview panicked"));
     }
 
     /// A project file may ask a window for any band number (its layer's renderer): the one past

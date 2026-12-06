@@ -938,19 +938,20 @@ const MAX_IFDS: usize = 64;
 const MAX_ENTRIES: u64 = 4096;
 
 struct TiffMetadataRanges {
-    scanned: usize,
+    complete: bool,
     bytes: Vec<std::ops::Range<u64>>,
 }
 
 /// The byte ranges the local overview decoder must never read as pixel chunks.
 /// The parser's cached ranges can include valid pixels. Only TIFF framing, directories,
-/// and out-of-line tag storage count here.
+/// and out-of-line tag storage count here. Require the whole IFD chain, including directories
+/// beyond the level being held.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn metadata_ranges(mut r: impl Read + Seek, through: usize, max_ifds: usize) -> Result<Vec<std::ops::Range<u64>>> {
-    let mut metadata = TiffMetadataRanges { scanned: 0, bytes: Vec::new() };
+pub(super) fn metadata_ranges(mut r: impl Read + Seek, max_ifds: usize) -> Result<Vec<std::ops::Range<u64>>> {
+    let mut metadata = TiffMetadataRanges { complete: false, bytes: Vec::new() };
     scan_tiff_header(&mut r, max_ifds, Some(&mut metadata));
-    if metadata.scanned <= through {
-        return Err(err("could not verify TIFF metadata ranges through the held level"));
+    if !metadata.complete {
+        return Err(err("could not verify the complete TIFF metadata scan"));
     }
     // Sort with cumulative ends to permit one binary search even for shared or nested tags.
     metadata.bytes.sort_unstable_by_key(|range| range.start);
@@ -1049,7 +1050,6 @@ fn scan_tiff_header<R: Read + Seek>(
                 let mut next = [0u8; 8];
                 r.read_exact(&mut next[..next_len]).ok()?;
                 ifd = if big { u64_(&next)? } else { u64::from(u32_(&next)?) };
-                metadata.scanned = k + 1;
                 continue;
             }
             // The SHORT 1: grey as a PhotometricInterpretation, unsigned as a SampleFormat.
@@ -1113,6 +1113,9 @@ fn scan_tiff_header<R: Read + Seek>(
                     }
                 }
             }
+        }
+        if let Some(metadata) = &mut metadata {
+            metadata.complete = ifd == 0;
         }
         Some(())
     };

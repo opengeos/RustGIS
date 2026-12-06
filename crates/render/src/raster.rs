@@ -435,6 +435,12 @@ fn draw_in_place_region(
         whole(pm);
         return Ok(false);
     };
+    // This is measured in the held grid's own pixels. It can match the view even when
+    // the hold budget made the grid smaller than every stored level.
+    if want.per_px >= 0.8 {
+        whole(pm);
+        return Ok(false);
+    }
     let whole_view = want;
     // Generalised relief retains the whole read window: its smoothing lattice,
     // block size and read stride depend on that window and the whole sampling grid.
@@ -2201,51 +2207,59 @@ mod tests {
         std::fs::write(&path, tiff).unwrap();
         let info = rustgis_tiles::cog::area::info_blocking(address).unwrap();
         let layout = &info.layout;
-        let held = &layout.levels[1];
-        let mut raster = Raster::new(
-            "held",
-            held.width,
-            held.height,
-            vec![vec![23.; 2049 * 2049]],
-            layout.transform_of(held),
-            layout.crs,
-            None,
-            ColorHint::Gray,
-            "UInt8",
-        )
-        .unwrap();
-        raster.overview = Some((4097, 4097));
-        assert!(!rustgis_tiles::cog::raster::fits(address, 1, (0, 2049), (0, 2049), &[0]));
+        // The exact stored overview and a held grid decimated below it.
+        for width in [2049, 1025] {
+            let held = &layout.levels[1];
+            let mut transform = layout.transform_of(held);
+            let scale = f64::from(held.width) / f64::from(width);
+            transform.pixel_width *= scale;
+            transform.pixel_height *= scale;
+            let mut raster = Raster::new(
+                "held",
+                width,
+                width,
+                vec![vec![23.; width as usize * width as usize]],
+                transform,
+                layout.crs,
+                None,
+                ColorHint::Gray,
+                "UInt8",
+            )
+            .unwrap();
+            raster.overview = Some((4097, 4097));
+            assert!(!rustgis_tiles::cog::raster::fits(address, 1, (0, 2049), (0, 2049), &[0]));
 
-        let nw = lonlat_to_merc(Coord::new(10., 46.));
-        let se = lonlat_to_merc(Coord::new(11., 45.));
-        let res = ((se.x - nw.x) / 2480.).max((nw.y - se.y) / 3508.);
-        let camera = Camera::new(Coord::new((nw.x + se.x) / 2., (nw.y + se.y) / 2.), res);
-        let view = View { width: 2480., height: 3508., pixels_per_point: 1., camera, sky: false };
-        let style = RasterStyle::default_for(&raster);
-        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
-        let mut pm = Pixmap::new(2480, 3508).unwrap();
-        let draw =
-            |pm: &mut Pixmap, view: &View| draw_in_place(pm, address, &raster, &style, None, view, 1., true, place, Lights::default());
-        assert!(!draw(&mut pm, &view).unwrap());
-        assert!(pm.pixel(1240, 1754).is_some_and(|px| px.alpha() == 255));
-        let held_pixel = pm.pixel(1240, 1754);
-        pm.fill(tiny_skia::Color::TRANSPARENT);
-        let band = OutputBand { rows: (1750, 1760), origin: None, samples: None };
-        assert!(
-            !draw_in_place_region(&mut pm, address, &raster, &style, None, &view, 1., true, place, Lights::default(), Some(&band)).unwrap()
-        );
-        assert_eq!(pm.pixel(1240, 1754), held_pixel);
-        for y in [1749, 1760] {
-            assert!(pm.pixel(1240, y).is_some_and(|px| px.alpha() == 0));
+            let nw = lonlat_to_merc(Coord::new(10., 46.));
+            let se = lonlat_to_merc(Coord::new(11., 45.));
+            let res = ((se.x - nw.x) / 2480.).max((nw.y - se.y) / 3508.) * scale;
+            let camera = Camera::new(Coord::new((nw.x + se.x) / 2., (nw.y + se.y) / 2.), res);
+            let view = View { width: 2480., height: 3508., pixels_per_point: 1., camera, sky: false };
+            let style = RasterStyle::default_for(&raster);
+            let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+            let mut pm = Pixmap::new(2480, 3508).unwrap();
+            let draw =
+                |pm: &mut Pixmap, view: &View| draw_in_place(pm, address, &raster, &style, None, view, 1., true, place, Lights::default());
+            assert!(!draw(&mut pm, &view).unwrap(), "held {width} pixels");
+            assert!(pm.pixel(1240, 1754).is_some_and(|px| px.alpha() == 255));
+            let held_pixel = pm.pixel(1240, 1754);
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            let band = OutputBand { rows: (1750, 1760), origin: None, samples: None };
+            assert!(
+                !draw_in_place_region(&mut pm, address, &raster, &style, None, &view, 1., true, place, Lights::default(), Some(&band))
+                    .unwrap()
+            );
+            assert_eq!(pm.pixel(1240, 1754), held_pixel);
+            for y in [1749, 1760] {
+                assert!(pm.pixel(1240, y).is_some_and(|px| px.alpha() == 0));
+            }
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            assert!(!export_in_place(&mut pm, address, &raster, &style, None, &view, 1., place, Lights::default()).unwrap());
+            for y in [1749, 1754, 1760] {
+                assert_eq!(pm.pixel(1240, y), held_pixel);
+            }
+            let fine = View { camera: Camera::new(camera.center, res * 0.85), ..view };
+            assert_eq!(draw(&mut pm, &fine).unwrap_err(), TOO_LARGE);
         }
-        pm.fill(tiny_skia::Color::TRANSPARENT);
-        assert!(!export_in_place(&mut pm, address, &raster, &style, None, &view, 1., place, Lights::default()).unwrap());
-        for y in [1749, 1754, 1760] {
-            assert_eq!(pm.pixel(1240, y), held_pixel);
-        }
-        let fine = View { camera: Camera::new(camera.center, res * 0.85), ..view };
-        assert_eq!(draw(&mut pm, &fine).unwrap_err(), TOO_LARGE);
         assert_eq!(rustgis_tiles::cog::raster::asked(address, 0) + rustgis_tiles::cog::raster::asked(address, 1), 0);
         rustgis_tiles::cog::forget_local_file(address);
     }

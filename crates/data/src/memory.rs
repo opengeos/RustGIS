@@ -248,12 +248,18 @@ fn within(share: Option<u64>, floor: usize, ceiling: usize, bytes: u64) -> usize
 /// session for its layers, tables, rasters and Undo history, and for copies still being made.
 // Keep the sum wider than any one contribution, so clamping what readers see still
 // lets a holder take back its full contribution without losing anyone else's.
-static HELD: Mutex<u128> = Mutex::new(0);
+static HELD: Mutex<Accounting> = Mutex::new(Accounting { held: 0, reserved: 0 });
+
+struct Accounting {
+    held: u128,
+    /// Output reserved by active jobs, which may not yet appear in the system's free-memory reading.
+    reserved: u128,
+}
 
 /// The memory the process holds now: what every live [`Holding`] says.
 pub fn held() -> u64 {
     let total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    u64::try_from(*total).unwrap_or(u64::MAX)
+    u64::try_from(total.held).unwrap_or(u64::MAX)
 }
 
 /// One holder's part of [`held`]: what it sets is counted until it sets another amount or is
@@ -261,6 +267,7 @@ pub fn held() -> u64 {
 #[derive(Debug, Default)]
 pub struct Holding {
     bytes: u64,
+    reserved: bool,
 }
 
 impl Holding {
@@ -271,12 +278,42 @@ impl Holding {
         holding
     }
 
+    /// Choose the output and charge its exact size in one operation. The selector returns the
+    /// number of units actually used, and must do only bounded arithmetic while this lock is held.
+    /// With known memory there is no minimum allocation. Use `fallback` only if memory is unknown.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn plan<T>(
+        fallback: usize,
+        ceiling: usize,
+        bytes_per_unit: u64,
+        choose: impl FnOnce(usize) -> Option<(usize, T)>,
+    ) -> Option<(Self, T)> {
+        let memory = physical();
+        let free = available();
+        let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = u64::try_from(total.held).unwrap_or(u64::MAX);
+        let reserved = u64::try_from(total.reserved).unwrap_or(u64::MAX);
+        let free = free.map(|free| free.saturating_sub(reserved));
+        let limit = share(memory, held, free).map_or(fallback.min(ceiling), |share| within(Some(share), 0, ceiling, bytes_per_unit));
+        let (units, value) = choose(limit)?;
+        if units > limit {
+            return None;
+        }
+        let bytes = (units as u64).checked_mul(bytes_per_unit)?;
+        replace_held(&mut total.held, 0, bytes);
+        replace_held(&mut total.reserved, 0, bytes);
+        Some((Self { bytes, reserved: true }, value))
+    }
+
     /// Counts `bytes` in place of what this holding counted before.
     pub fn set(&mut self, bytes: u64) {
         if bytes != self.bytes {
             let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let was = std::mem::replace(&mut self.bytes, bytes);
-            replace_held(&mut total, was, bytes);
+            replace_held(&mut total.held, was, bytes);
+            if self.reserved {
+                replace_held(&mut total.reserved, was, bytes);
+            }
         }
     }
 
@@ -349,10 +386,20 @@ mod tests {
         assert_eq!(total, 32);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn holdings_add_up_and_take_their_part_back() {
-        // Only sessions (in the engine) hold, so nothing else here changes the sum; small amounts,
-        // so the limits other tests read at the same time don't move.
+        // Other tests can hold memory while decoding rasters. Read exact totals in their own process.
+        const CHILD: &str = "RUSTGIS_TEST_MEMORY_HOLDINGS";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "memory::tests::holdings_add_up_and_take_their_part_back"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+            return;
+        }
         let base = held();
         let first = Holding::of(3);
         let mut second = Holding::of(5);
