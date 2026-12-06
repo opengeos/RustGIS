@@ -8096,7 +8096,8 @@ fn render_frame(
                                     if won_place >= each {
                                         let form = won_place / each;
                                         if reshapes && form < forms.count() {
-                                            // (At most 8 forms: it always fits.)
+                                            // (Fits: `form < forms.count()`, at most 2 * (1 + SHRINK_STEPS); the `const _` assertion by
+                                            // `SHRINK_STEPS` keeps a lock's place number within a `u8` for all of them.)
                                             lock_form = u8::try_from(form).unwrap_or(0);
                                             won_place %= each;
                                         } else if may_stack && !is_point {
