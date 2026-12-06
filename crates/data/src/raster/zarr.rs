@@ -961,6 +961,10 @@ fn v2_name(d: DType) -> String {
 /// step to half precision (the scale and offset too); other stores divide in `f64`. The result is
 /// rounded to the nearest `out` without a notice: that is the precision the array's own float
 /// type states (as numcodecs and zarr-python give it), as for any `float32` or `float16` array.
+/// The array's values are those `out` values, not the `f64` arithmetic before them, so nothing
+/// the store holds is lost here. That differs from a plain `float64` array read into the `f32`
+/// raster, where `assemble` counts what `f32` can't hold of the type the array states; here
+/// that type is `out` (`float64` too, then counted there the same way).
 /// A finite stored value that decodes past `out`'s range, or a nonzero one that becomes 0 in it
 /// (or a nonzero quotient the store's type makes 0 when the offset adds nothing in that type), is
 /// an error, not an infinity or a 0 made up. A stage that isn't whole values is an error too.
