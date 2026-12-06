@@ -408,3 +408,30 @@ fn an_anchor_alone_that_moves_a_text_past_the_edge_is_told_and_one_on_the_page_i
     update(&mut s, wide, json!({"anchor": {"frame": frame, "lon": 0, "lat": 0}})).unwrap();
     assert!(told(&s, mark, wide), "{:?}", s.notices);
 }
+
+#[test]
+fn moving_a_frame_says_where_the_elements_anchored_to_it_end_up() {
+    let (mut s, frame, _) = with_rectangle();
+    s.run("layout.update", &json!({"element": frame, "center": [0, 0], "scale": 1_000_000})).unwrap();
+    let text =
+        s.run("layout.addElement", &json!({"kind": "text", "text": "A label", "w": 40, "h": 10})).unwrap()["element"].as_u64().unwrap();
+    let rect = with_anchor(&mut s, frame, "rectangle");
+    update(&mut s, text, json!({"anchor": {"frame": frame, "lon": 0, "lat": 0}})).unwrap();
+    let told = |s: &Session, mark: u64, id: u64| s.notices_since(mark).iter().any(|n| n.text.contains(&format!("({id})")));
+    // A frame change that moves nothing they show is no news.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "name": "Main"})).unwrap();
+    assert!(!told(&s, mark, text) && !told(&s, mark, rect), "{:?}", s.notices);
+    // Moved to the page's right edge, the frame takes them past it: both are said.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "x": 280})).unwrap();
+    assert!(told(&s, mark, text), "the text: {:?}", s.notices);
+    assert!(told(&s, mark, rect), "the rectangle: {:?}", s.notices);
+}
+
+/// An element of `kind`, 10 mm square, anchored to the middle of `frame`; its id.
+fn with_anchor(s: &mut Session, frame: u32, kind: &str) -> u64 {
+    let id = s.run("layout.addElement", &json!({"kind": kind, "w": 10, "h": 10})).unwrap()["element"].as_u64().unwrap();
+    update(s, id, json!({"anchor": {"frame": frame, "lon": 0, "lat": 0}})).unwrap();
+    id
+}

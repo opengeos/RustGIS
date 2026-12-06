@@ -253,3 +253,16 @@ fn a_frame_centred_past_the_views_reach_picks_the_copy_its_camera_shows() {
     let Some(Anchored::At(x, y)) = anchored_at(&l, &maps(), marker(&l)) else { panic!("hidden") };
     assert!((x - 65.0).abs() < 0.01 && (y - 45.0).abs() < 0.01, "{x}, {y}");
 }
+
+#[test]
+fn a_latitude_web_mercator_cannot_place_is_left_out() {
+    // The frame is centred on the north (frames keep 85 degrees there); a pole is no place on the map.
+    for lat in [90.0, 89.5, -90.0] {
+        let mut l = page(Some((0.0, lat)));
+        if let ElementKind::MapFrame { center, .. } = &mut l.element_mut(1).unwrap().kind {
+            *center = Coord::new(0.0, lat.signum() * 85.0);
+        }
+        let at = anchored_at(&l, &maps(), marker(&l));
+        assert_eq!(at, Some(Anchored::Hidden), "latitude {lat}: {at:?}");
+    }
+}

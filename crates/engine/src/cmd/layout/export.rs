@@ -280,6 +280,9 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     let mut clipped = BTreeMap::new();
     // The anchored elements a page leaves out, each once, whichever pages.
     let mut anchored_out = Vec::<String>::new();
+    // What each page says of the resolution it is drawn at, each once: a turned element anchored to
+    // the frame is on the pages whose frame shows its place.
+    let mut scale_notes = Vec::<String>::new();
     // And the pictures that don't draw, each once, whichever pages (an anchored one is on the pages
     // whose frame shows its place).
     let mut grey_pages = Vec::<rustgis_render::layout::PictureGap>::new();
@@ -315,6 +318,12 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
                 if !anchored_off.iter().any(|o| o.id == off.id) && layout.element(off.id).is_some_and(|e| e.anchor.is_some()) {
                     anchored_off.push(off);
                 }
+            }
+            let drawn_page = rustgis_render::layout::anchored_page(layout, &s.project.maps);
+            if let Some(note) = rustgis_render::layout::page_scale_notice(&drawn_page, dpi, if pdf { "PDF" } else { "PNG" })
+                && !scale_notes.contains(&note)
+            {
+                scale_notes.push(note);
             }
             for gap in rustgis_render::layout::pictures_not_drawn(layout, &s.project.maps) {
                 if !grey_pages.iter().any(|g| g.id == gap.id) {
@@ -435,8 +444,9 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         s.warn(note);
     }
     pictured_notices(s, &frames_pictured, &pages_pictured);
-    let drawn_page = rustgis_render::layout::anchored_page(&saved, &s.project.maps);
-    say_page_scale(s, rustgis_render::layout::page_scale_notice(&drawn_page, dpi, if pdf { "PDF" } else { "PNG" }));
+    for note in scale_notes {
+        say_page_scale(s, Some(note));
+    }
     georeference_notices(s, &left_out, &by_corners, pages.len());
     if !pdf {
         return png.ok_or_else(|| "nothing to draw".to_string());

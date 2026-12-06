@@ -239,6 +239,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     // shown again is told, and a colour picked step by step isn't told again.
     let off_before = off_page(s, li, id);
     let profiles_before: Vec<_> = frame_profiles(s, li, id).into_iter().map(|pid| (pid, off_page(s, li, pid))).collect();
+    // The elements anchored to this frame are drawn where it shows their place, so a frame that
+    // moves or changes its view moves them (#3925).
+    let anchored_before: Vec<_> = frame_anchored(s, li, id).into_iter().map(|eid| (eid, off_page(s, li, eid))).collect();
     // What a publication's scale bar box was measured from, before this change.
     let basis = scale_box_basis(s, li);
     // Locked, it takes no change but being unlocked, which may come with other changes.
@@ -1220,6 +1223,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         let before = profiles_before.iter().find(|(p, _)| *p == pid).and_then(|(_, o)| o.as_ref());
         say_off_page_changed(s, li, pid, before);
     }
+    if given(&["x", "y", "w", "h", "center", "scale", "bearing", "pitch", "map"]) {
+        for (eid, before) in &anchored_before {
+            say_off_page_changed(s, li, *eid, before.as_ref());
+            say_text_fit(s, li, *eid, false);
+        }
+    }
     say_held(s, "Element Properties", held);
     if let Some(w) = font_told {
         return Ok(json!({"warning": w}));
@@ -1342,6 +1351,14 @@ pub(in crate::cmd::layout) fn checked_update(
             _ => None,
         }
     })
+}
+
+/// The elements anchored to the frame `id` of the layout `li` (#3925): none when it isn't a frame.
+fn frame_anchored(s: &Session, li: usize, id: u32) -> Vec<u32> {
+    s.project
+        .layouts
+        .get(li)
+        .map_or_else(Vec::new, |l| l.elements.iter().filter(|e| e.anchor.is_some_and(|a| a.frame == id)).map(|e| e.id).collect())
 }
 
 /// The profiles that follow the frame `id` of the layout `li` (#2863): none when it isn't a frame.

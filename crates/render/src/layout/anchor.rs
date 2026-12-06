@@ -34,7 +34,14 @@ pub fn anchored_at(layout: &Layout, maps: &[Map], e: &Element) -> Option<Anchore
     // camera's, which folds a longitude past 270 into the view (`frame_camera`).
     let mid = m.to_lonlat(camera.center).map_or(center.x, |c| c.x);
     let lon = if m.projection.is_globe() { anchor.lon } else { anchor.lon + 360.0 * ((mid - anchor.lon) / 360.0).round() };
-    let shown = place_lonlat(m, &view, Coord::new(lon, anchor.lat), &ring, m.projection.is_globe())
+    let at = Coord::new(lon, anchor.lat);
+    // A latitude the projection can't hold is no place on its map: Web Mercator keeps the ones past
+    // 85 degrees at its edge, which would draw the element there. The place has to come back from the
+    // map as it went.
+    let held =
+        m.projection.is_globe() || m.to_map(at).and_then(|mc| m.to_lonlat(mc)).is_some_and(|back| (back.y - anchor.lat).abs() < 1e-3);
+    let shown = place_lonlat(m, &view, at, &ring, m.projection.is_globe())
+        .filter(|_| held)
         .filter(|&(px, py)| (0.0..=fw).contains(&f64::from(px)) && (0.0..=fh).contains(&f64::from(py)));
     Some(match shown {
         Some((px, py)) => Anchored::At(frame.x + f64::from(px) / PT_PER_MM - e.w / 2.0, frame.y + f64::from(py) / PT_PER_MM - e.h / 2.0),
