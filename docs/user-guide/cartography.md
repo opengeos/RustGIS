@@ -769,9 +769,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   fill (a border it shares with a neighbour is the neighbour's too, so it keeps off that), nor, for
   a point's label, a point in the same place on the screen in any layer (an annotation goes over
   the point it came from); it keeps off the other features, of its layer too. Only the features
-  drawn count (a clustered or heat map layer draws none), whether or not their layer's labels are
-  on; vector tile labels keep off them too. Features that show nothing (a wholly transparent layer,
-  symbol or stroke) are none. Obstacles in one point of the screen count as one, so a dense layer
+  drawn count (a binned or heat map layer draws none; a clustered layer only its points alone),
+  whether or not their layer's labels are on; vector tile labels keep off them too. Features that
+  show nothing (a wholly transparent layer, symbol or stroke) are none. Obstacles in one point of the screen count as one, so a dense layer
   takes room as the view does, not as its rows do, and a marker or a stroke counts as no more than
   32 points from its centre. A frame holds only as many obstacles as memory allows (never fewer
   than 250,000), and walks no more than 8 million samples of its lines and outlines and cells of
@@ -1095,7 +1095,8 @@ the Layers pane, it changes what that pane shows, not the layer, so it isn't a s
 
 On the **Style** tab, **Masking** shows a layer only inside another layer's polygons;
 **Display Filters** show different features at different scales (a SQL condition per scale
-range); **Aggregation** draws points as hexagon or square bins coloured by count, or as a heat map.
+range); **Aggregation** draws points as hexagon or square bins coloured by count, as a heat map, or
+near points as clusters.
 **Extrusion** raises polygons by a constant height or numeric field (in metres), multiplied by
 **Factor**, with **Face Culling**, **Lighting** and **Cast Shadow** controls. It draws in an
 oblique view on an untilted flat map and in perspective on a tilted map; the globe draws the
@@ -1139,6 +1140,38 @@ map key with `"shape": "none"` or no `shape`) is refused unless it is `null`; `s
 `"none"` is ignored, as before heat maps. A
 project, map or layer file with a heat map lists the `heat-map` capability, so a RustGIS from
 before it refuses the file instead of drawing bins.
+
+**Aggregation › Clusters** draws points that lie near one another on the page as one circle with
+the number of them written on it, as QGIS's point cluster renderer does. In the layer's order, a
+point joins the cluster whose first point lies within the distance of it across and down (the one
+whose middle is nearest, if more than one does), else it starts one; a cluster's circle is drawn at
+the middle of its points. A point with no other near it is drawn as the layer draws it, with its
+own symbol, label and diagram; the points in a cluster aren't, nor are their labels. The clusters
+are worked out again for every view, so they follow the zoom, in the window, exports and layouts
+alike. Identify and selection reach the points themselves, and a cluster holding a selected point
+is ringed in the selection's colour. A layer read from its source in parts (a large file kept in
+place) groups each part's points with the clusters before it, so a point alone in its part that a
+later part's point joins is drawn under its cluster's circle. The **Clusters** menu beside
+**Aggregation** sets:
+
+- **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
+- **Symbol size**, the circle's diameter in points (11.3 by default, QGIS's 4 mm; 4 to 100);
+- **Show count**, the number written in white;
+- **Points' colour**: on, each circle takes its points' colour where they share one, else the
+  layer's first symbol's; off, the colour you pick.
+
+```text
+layer.aggregation={"layer":"Museums","shape":"cluster"}
+layer.aggregation={"layer":"Museums","shape":"cluster","distance":20,"symbolSize":16,"fill":"#2850C8"}
+layer.aggregation={"layer":"Museums","shape":"cluster","outline":"#FFFFFF","count":"#000000"}
+```
+
+The command's `outline` is the circle's outline (dark grey by default) and `count` the number's
+colour, or `false` for none. A cluster key left out keeps the layer's setting, and a distance or
+size saved out of range (a file edited by hand) draws, and is saved at its next change, held to its
+range. Bins or a heat map in the clusters' place keep none of their settings. A project, map or
+layer file with clusters lists the `point-clusters` capability, so a RustGIS from before it refuses
+the file instead of drawing bins.
 
 An extrusion can stand on a **base**: its walls rise from the base to the base plus the height,
 so a balcony or a bridge floats above the ground. The base is a numeric field's value (such as the

@@ -1,0 +1,99 @@
+//! A point layer drawn as clusters (#882 piece 8c): which points become one symbol, where it is
+//! drawn, and that a point alone keeps the layer's own symbol.
+
+use super::*;
+use rustgis_data::{Dataset, Field, FieldType, Value};
+use rustgis_map::effects::{Aggregation, Cluster};
+
+/// Degrees of longitude for `px` pixels at 10 m a pixel on the equator.
+fn east(px: f64) -> f64 {
+    px * 10.0 / 111_319.49
+}
+
+/// A map of points `px` pixels east of (0, 0) at 10 m a pixel, drawn as `cluster`.
+fn points(px: &[f64], cluster: Cluster) -> Map {
+    let mut m = Map::new("Map");
+    m.basemap = rustgis_map::Basemap::Blank;
+    let mut d = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for (i, x) in px.iter().enumerate() {
+        d.push(Some(Geometry::Point(Coord::new(east(*x), 0.0))), vec![Value::Int(i as i64)]);
+    }
+    let id = m.add_dataset(d);
+    if let Some(l) = m.layer_mut(id) {
+        l.aggregation = Some(Aggregation { cluster: Some(cluster), ..Aggregation::bins(true, 24.0) });
+    }
+    m
+}
+
+fn view(res: f64) -> View {
+    View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), res), sky: false }
+}
+
+/// The colour at `x` pixels right of the centre, on the centre's row.
+fn at(r: &Rendered, x: i32) -> tiny_skia::PremultipliedColorU8 {
+    r.pixmap.pixels()[(100 * 200 + 100 + x) as usize]
+}
+
+fn blank(c: tiny_skia::PremultipliedColorU8) -> bool {
+    c.alpha() == 0 || (c.red() > 250 && c.green() > 250 && c.blue() > 250)
+}
+
+#[test]
+fn near_points_draw_as_one_symbol_at_their_middle() {
+    // Two points 30 px apart within 40 points of each other, and one 80 px off, alone.
+    let red = Rgba::rgb(220, 20, 20);
+    let c = Cluster { distance: 40.0, size: 10.0, fill: Some(red), count: None, ..Cluster::default() };
+    let mut m = points(&[-15.0, 15.0, 80.0], c);
+    let own = m.layers[0].symbol(0).fill;
+    let r = render(&mut m, &view(10.0)).unwrap();
+    // The cluster's circle at their middle, in its fill.
+    let mid = at(&r, 0);
+    assert!(mid.red() > 200 && mid.green() < 40 && mid.blue() < 40, "{mid:?}");
+    // The two points themselves aren't drawn: their places are blank.
+    assert!(blank(at(&r, -15)) && blank(at(&r, 15)), "{:?} {:?}", at(&r, -15), at(&r, 15));
+    // The point alone keeps the layer's symbol.
+    let alone = at(&r, 80);
+    assert!(
+        alone.red().abs_diff(own.r()) < 8 && alone.green().abs_diff(own.g()) < 8 && alone.blue().abs_diff(own.b()) < 8,
+        "{alone:?} {own:?}"
+    );
+}
+
+#[test]
+fn zoomed_out_the_points_join() {
+    // 80 px apart at 10 m a pixel stays apart; at 40 m a pixel they are 20 px apart and join.
+    let c = Cluster { distance: 40.0, size: 10.0, fill: Some(Rgba::rgb(220, 20, 20)), count: None, ..Cluster::default() };
+    let mut m = points(&[0.0, 80.0], c);
+    let near = render(&mut m, &view(10.0)).unwrap();
+    assert!(at(&near, 0).red() < 200 || at(&near, 0).green() > 40, "drawn alone: {:?}", at(&near, 0));
+    let far = render(&mut m, &view(40.0)).unwrap();
+    let mid = at(&far, 10);
+    assert!(mid.red() > 200 && mid.green() < 40, "{mid:?}");
+}
+
+#[test]
+fn a_cluster_takes_its_points_colour_and_writes_their_number() {
+    let c = Cluster { distance: 40.0, size: 20.0, ..Cluster::default() };
+    let mut m = points(&[-5.0, 5.0], c.clone());
+    let own = m.layers[0].symbol(0).fill;
+    let r = render(&mut m, &view(10.0)).unwrap();
+    // At the circle's left edge, clear of the number: the points' own colour.
+    let edge = at(&r, -8);
+    assert!(edge.red().abs_diff(own.r()) < 8 && edge.green().abs_diff(own.g()) < 8, "{edge:?} {own:?}");
+    // The number is written over its middle: without it, the picture differs.
+    let mut quiet = points(&[-5.0, 5.0], Cluster { count: None, ..c });
+    let q = render(&mut quiet, &view(10.0)).unwrap();
+    assert_ne!(r.pixmap.pixels(), q.pixmap.pixels());
+}
+
+#[test]
+fn a_selected_point_rings_its_cluster() {
+    let c = Cluster { distance: 40.0, size: 10.0, count: None, ..Cluster::default() };
+    let mut m = points(&[-15.0, 15.0], c);
+    let plain = render(&mut m, &view(10.0)).unwrap();
+    m.layers[0].selection = vec![1];
+    let picked = render(&mut m, &view(10.0)).unwrap();
+    // Just outside the circle (radius 5): the selection's ring.
+    let ring = at(&picked, 6);
+    assert!(blank(at(&plain, 7)) && ring.blue() > 200 && ring.green() > 200 && ring.red() < 120, "{ring:?}");
+}

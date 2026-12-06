@@ -6234,6 +6234,10 @@ fn render_frame(
         // A heat map's densities, made at the first batch that has points to add.
         let mut heat_grid: Option<effects::HeatGrid> = None;
         let mut aggregate_symbol = None;
+        // Its clusters (#882 piece 8c), gathered over all its parts, and the colour of its first
+        // symbol, which a cluster of points of more than one colour takes.
+        let mut clusters = effects::ClusterGroups::default();
+        let mut cluster_base: Option<Rgba> = None;
         // Only selected geometry is retained; paint directly after the whole layer to avoid
         // a second full-size canvas and transparent-intermediate rounding differences.
         let selected_order: std::collections::HashMap<u64, usize> = if complete_source {
@@ -6394,6 +6398,16 @@ fn render_frame(
             } else {
                 layer.projected_extents()
             };
+            // A point that joins others in a cluster is drawn as its cluster once all the layer's
+            // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
+            if let Some(c) = layer.clusters() {
+                let (distance, size) = c.drawn();
+                let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
+                let fill = |r: usize| styler.symbol(r).fill;
+                clusters
+                    .add((w, h), ctx, &geoms, &mut rows, distance as f32 * ctx.ppp, size as f32 * ctx.ppp, fill, |r| picked.contains(&r));
+                cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
+            }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
             // aggregation, extrusion or per-row graphics (an inert aggregation/extrusion on the
             // "wrong" geometry type still falls back — conservative and correct).
@@ -6757,6 +6771,11 @@ fn render_frame(
             if !complete_source {
                 if let (Some(a), Some(base)) = (&layer.aggregation, aggregate_symbol) {
                     draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
+                }
+                if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
+                    clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base);
+                    cpu_dirty = true;
+                    layer_drew = true;
                 }
                 // The water layer's shore band, over its fill and with its opacity, mask and blend.
                 if let Some((water, darkness)) = &shore {
@@ -8530,6 +8549,11 @@ fn render_frame(
         if complete_source {
             if let (Some(a), Some(base)) = (&layer.aggregation, aggregate_symbol) {
                 draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
+            }
+            if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
+                clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base);
+                cpu_dirty = true;
+                layer_drew = true;
             }
             // The water layer's shore band, over its fill and with its opacity, mask and blend.
             if let Some((water, darkness)) = &shore {
@@ -20358,6 +20382,9 @@ mod stream_tests;
 
 #[cfg(test)]
 mod heat_tests;
+
+#[cfg(test)]
+mod cluster_tests;
 
 #[cfg(test)]
 mod budget_tests;

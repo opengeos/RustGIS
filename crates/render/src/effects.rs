@@ -2,7 +2,7 @@
 //! map, and polygons extruded with lit walls and cast shadows: in an oblique 2.5D view on a flat
 //! map, in perspective on a tilted one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::Canvas;
 use rustgis_data::{Dataset, Geometry};
@@ -88,6 +88,155 @@ impl AggregationBins {
             if let Some(p) = pb.finish() {
                 pm.fill_path(&p, &paint(fill, 1.0), FillRule::Winding, Transform::identity(), None);
                 pm.stroke_path(&p, &paint(base.stroke.with_alpha(160), 1.0), &stroke, Transform::identity(), None);
+            }
+        }
+    }
+}
+
+/// A layer's points grouped into clusters as they are drawn (#882 piece 8c), as QGIS's point
+/// cluster renderer groups them: in the layer's order, a point joins the cluster whose first point
+/// lies within the distance of it across and down, the one whose middle is nearest when more do,
+/// else it starts one. The clusters of more than one point are drawn when all the layer's points
+/// are in; a point alone is drawn by the layer itself, with its own symbol and label.
+#[derive(Default)]
+pub(crate) struct ClusterGroups {
+    groups: Vec<ClusterGroup>,
+    /// The clusters by the cell of their first point, cells `distance` across.
+    cells: HashMap<(i64, i64), Vec<usize>>,
+}
+
+struct ClusterGroup {
+    /// Its first point and the sum of its points, in pixels.
+    first: (f32, f32),
+    sum: (f64, f64),
+    count: u32,
+    /// Its points' colour while they share one.
+    fill: Option<Rgba>,
+    shared: bool,
+    /// Whether any of its points is selected.
+    selected: bool,
+}
+
+impl ClusterGroups {
+    /// Groups a chunk's drawn points (`rows`) at `distance_px`: each point that joins another
+    /// is left out of `rows`, so the layer draws only those alone. `fill` gives a row's colour,
+    /// `selected` whether it is selected. A point off the picture by more than the distance and
+    /// `reach_px` joins none, and is left to the layer.
+    ///
+    /// A layer read in parts groups each part's points with the clusters before it: a point
+    /// alone in its part that a later part's point joins is drawn under its cluster's symbol.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add(
+        &mut self,
+        size: (u32, u32),
+        ctx: &Ctx,
+        geoms: &[Option<&Geometry>],
+        rows: &mut [bool],
+        distance_px: f32,
+        reach_px: f32,
+        fill: impl Fn(usize) -> Rgba,
+        selected: impl Fn(usize) -> bool,
+    ) {
+        let d = distance_px.max(0.5);
+        let margin = d + reach_px;
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        // The cluster each of the chunk's points went to, to leave out those not alone.
+        let mut joined: Vec<(usize, usize)> = Vec::new();
+        for (row, g) in geoms.iter().enumerate() {
+            let Some(g) = g else { continue };
+            if rows.get(row) != Some(&true) {
+                continue;
+            }
+            let c = match g {
+                Geometry::Point(c) => *c,
+                Geometry::MultiPoint(v) if !v.is_empty() => {
+                    let n = v.len() as f64;
+                    rustgis_geom::Coord { x: v.iter().map(|c| c.x).sum::<f64>() / n, y: v.iter().map(|c| c.y).sum::<f64>() / n }
+                }
+                _ => continue,
+            };
+            let (x, y) = ctx.px(c);
+            if !(x.is_finite() && y.is_finite()) || x < -margin || y < -margin || x > w + margin || y > h + margin {
+                continue;
+            }
+            let cell = ((x / d).floor() as i64, (y / d).floor() as i64);
+            // The clusters whose first point is within the distance across and down; of them, the
+            // one whose middle is nearest.
+            let mut best: Option<(f64, usize)> = None;
+            for i in cell.0 - 1..=cell.0 + 1 {
+                for j in cell.1 - 1..=cell.1 + 1 {
+                    for &k in self.cells.get(&(i, j)).into_iter().flatten() {
+                        let gr = &self.groups[k];
+                        if (gr.first.0 - x).abs() > d || (gr.first.1 - y).abs() > d {
+                            continue;
+                        }
+                        let n = gr.count as f64;
+                        let (mx, my) = (gr.sum.0 / n, gr.sum.1 / n);
+                        let dist = (mx - x as f64).powi(2) + (my - y as f64).powi(2);
+                        if best.is_none_or(|(b, _)| dist < b) {
+                            best = Some((dist, k));
+                        }
+                    }
+                }
+            }
+            let colour = fill(row);
+            let k = match best {
+                Some((_, k)) => {
+                    let gr = &mut self.groups[k];
+                    gr.sum = (gr.sum.0 + x as f64, gr.sum.1 + y as f64);
+                    gr.count = gr.count.saturating_add(1);
+                    if gr.fill != Some(colour) {
+                        gr.shared = false;
+                    }
+                    k
+                }
+                None => {
+                    self.groups.push(ClusterGroup {
+                        first: (x, y),
+                        sum: (x as f64, y as f64),
+                        count: 1,
+                        fill: Some(colour),
+                        shared: true,
+                        selected: false,
+                    });
+                    self.cells.entry(cell).or_default().push(self.groups.len() - 1);
+                    self.groups.len() - 1
+                }
+            };
+            self.groups[k].selected |= selected(row);
+            joined.push((row, k));
+        }
+        for (row, k) in joined {
+            if self.groups[k].count > 1 {
+                rows[row] = false;
+            }
+        }
+    }
+
+    /// Draws the clusters of more than one point: `c`'s circle at the middle of their points,
+    /// filled with their shared colour (else `c`'s fill, else `base`'s), ringed in the
+    /// selection's colour when one of its points is selected, the number of them written on it.
+    pub fn draw(&self, pm: &mut Canvas, ctx: &Ctx, c: &rustgis_map::effects::Cluster, base: Rgba) {
+        let (_, size) = c.drawn();
+        for gr in self.groups.iter().filter(|g| g.count > 1) {
+            let n = gr.count as f64;
+            let (x, y) = ((gr.sum.0 / n) as f32, (gr.sum.1 / n) as f32);
+            let fill = c.fill.or(gr.fill.filter(|_| gr.shared)).unwrap_or(base);
+            let s = Symbol { fill, stroke: c.outline, stroke_width: 0.5, size: size as f32, marker: rustgis_map::Marker::Circle };
+            let _ = crate::draw_marker(pm, x, y, &s, 1.0, gr.selected.then_some(crate::SELECTION), ctx.ppp);
+            if let Some(colour) = c.count {
+                let text = gr.count.to_string();
+                crate::text::text_at(
+                    pm,
+                    &text,
+                    x,
+                    y,
+                    (0.8 * size) as f32 * 1.33 * ctx.ppp,
+                    colour,
+                    false,
+                    crate::text::Align::Center,
+                    false,
+                );
             }
         }
     }

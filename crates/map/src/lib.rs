@@ -1440,15 +1440,23 @@ impl Layer {
         kind != GeometryType::None && (self.geometry_type() == kind || self.geometry_kinds.contains(&self.dataset.features, kind))
     }
 
-    /// Whether the layer is drawn as clusters or a heat map in place of its points: only a point
-    /// layer is, whatever else carries the setting.
+    /// Whether the layer is drawn as bins or a heat map in place of its points: only a point
+    /// layer is, whatever else carries the setting. Clusters ([`Self::clusters`]) aren't: they
+    /// draw a point with no other near it.
     pub fn bins_points(&self) -> bool {
-        self.aggregation.is_some() && self.geometry_type() == GeometryType::Point
+        self.aggregation.as_ref().is_some_and(effects::Aggregation::hides_points) && self.geometry_type() == GeometryType::Point
+    }
+
+    /// The layer's clusters, if its points are drawn as clusters (#882 piece 8c): only a point
+    /// layer's, and not under a heat map.
+    pub fn clusters(&self) -> Option<&effects::Cluster> {
+        let a = self.aggregation.as_ref().filter(|a| a.heat.is_none())?;
+        a.cluster.as_ref().filter(|_| self.geometry_type() == GeometryType::Point)
     }
 
     /// Whether the layer's points, lines or polygons can be obstacles for labels (#3526, #3613,
     /// #3675): it has some and draws them (not a graphics layer, nor a point layer drawn as
-    /// clusters or a heat map, [`Self::bins_points`]), so an obstacle weight above 0 means something.
+    /// bins or a heat map, [`Self::bins_points`]), so an obstacle weight above 0 means something.
     /// The one rule for `labels.placement`'s `obstacleWeight` and the Labeling pane's row.
     pub fn takes_obstacle_weight(&self) -> bool {
         !self.graphics
@@ -2076,7 +2084,7 @@ impl Layer {
         let sized = self.size_by.as_ref().filter(|s| {
             symbol_by::SizeBy::applies_to(self)
                 // Only points are binned: lines keep their widths under an aggregation setting.
-                && !(self.aggregation.is_some() && self.geometry_type() == GeometryType::Point)
+                && !self.bins_points()
                 && self.dataset.field_index(&s.field).is_some()
                 // Only one that draws: an expression that doesn't parse is ignored on the map.
                 && if widths { !self.symbol_by.draws_stroke_width(&self.dataset) } else { !self.symbol_by.draws_size(&self.dataset) }

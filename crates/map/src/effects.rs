@@ -130,12 +130,93 @@ pub struct Aggregation {
     /// `size` takes 24 points. A project saving one requires `heat-map`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heat: Option<HeatMap>,
+    /// Drawn as clusters in place of bins (#882 piece 8c), when there is no heat map. `hexagons`
+    /// and `size` are kept as for a heat map. A project saving one requires `point-clusters`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<Cluster>,
 }
 
 impl Aggregation {
     /// Hexagon or square bins `size` points across.
     pub fn bins(hexagons: bool, size: f64) -> Self {
-        Aggregation { hexagons, size, heat: None }
+        Aggregation { hexagons, size, heat: None, cluster: None }
+    }
+
+    /// Whether the points are drawn as bins or a heat map, none of them on its own: clusters
+    /// draw the points that have no other near them.
+    pub fn hides_points(&self) -> bool {
+        self.heat.is_some() || self.cluster.is_none()
+    }
+}
+
+/// The nearest and farthest a cluster's points lie apart, and its symbol's smallest and largest
+/// size, in points on the page.
+pub const CLUSTER_DISTANCE_POINTS: (f64, f64) = (1.0, 200.0);
+pub const CLUSTER_SIZE_POINTS: (f64, f64) = (4.0, 100.0);
+
+/// Points drawn near one another on the page as one symbol, the number of them written on it, as
+/// QGIS's point cluster renderer draws them: in the layer's order, a point joins the cluster
+/// whose first point lies within `distance` of it across and down (the nearest by the cluster's
+/// middle, if more than one does), else it starts one. A cluster of one point draws that point
+/// with the layer's own symbol, its label and diagram; a cluster of more draws its symbol at the
+/// middle of its points. They are worked out again for every frame, so they follow the zoom.
+/// Identify and selection reach the points themselves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cluster {
+    /// How far apart, in points on the page ([`CLUSTER_DISTANCE_POINTS`]).
+    pub distance: f64,
+    /// The symbol's size, a circle's diameter in points ([`CLUSTER_SIZE_POINTS`]).
+    pub size: f64,
+    /// The symbol's fill; None: its points' own colour where they all have one, else the
+    /// layer's first symbol's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<crate::Rgba>,
+    /// Its outline, half a point wide.
+    #[serde(default = "cluster_outline")]
+    pub outline: crate::Rgba,
+    /// The colour the number of its points is written in, at four fifths of its size; None: no
+    /// number.
+    #[serde(default = "cluster_count")]
+    pub count: Option<crate::Rgba>,
+}
+
+fn cluster_outline() -> crate::Rgba {
+    crate::Rgba::rgb(35, 35, 35)
+}
+
+fn cluster_count() -> Option<crate::Rgba> {
+    Some(crate::Rgba::rgb(255, 255, 255))
+}
+
+impl Default for Cluster {
+    /// QGIS 4.4.0's: 3 millimetres apart; a circle of 4 millimetres, outlined dark grey, its
+    /// number in white.
+    fn default() -> Self {
+        Cluster { distance: 3.0 * 72.0 / 25.4, size: 4.0 * 72.0 / 25.4, fill: None, outline: cluster_outline(), count: cluster_count() }
+    }
+}
+
+impl Cluster {
+    /// Why the settings can't be drawn, if they can't: a distance or a size outside its range.
+    pub fn check(&self) -> Result<(), String> {
+        let within = |v: f64, (lo, hi): (f64, f64)| v.is_finite() && (lo..=hi).contains(&v);
+        if !within(self.distance, CLUSTER_DISTANCE_POINTS) {
+            let (lo, hi) = CLUSTER_DISTANCE_POINTS;
+            return Err(format!("distance is {lo} to {hi} points"));
+        }
+        if !within(self.size, CLUSTER_SIZE_POINTS) {
+            let (lo, hi) = CLUSTER_SIZE_POINTS;
+            return Err(format!("size is {lo} to {hi} points"));
+        }
+        Ok(())
+    }
+
+    /// The distance and size drawn: the saved ones held to their ranges (a file edited by hand
+    /// may hold any number; not a number: the default).
+    pub fn drawn(&self) -> (f64, f64) {
+        let d = Cluster::default();
+        let hold = |v: f64, (lo, hi): (f64, f64), or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        (hold(self.distance, CLUSTER_DISTANCE_POINTS, d.distance), hold(self.size, CLUSTER_SIZE_POINTS, d.size))
     }
 }
 
