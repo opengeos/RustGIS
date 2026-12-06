@@ -79,11 +79,11 @@ impl Asked {
 struct Key {
     /// The rows read, by their allocation: an edit to a value, or a row added or deleted, stops
     /// it matching ([`rustgis_engine::data::Features::allocation_key`]).
-    rows: std::sync::Weak<Vec<rustgis_engine::data::Feature>>,
+    rows: std::sync::Weak<rustgis_engine::data::Table>,
     fields: Vec<rustgis_engine::data::Field>,
     query: Option<String>,
     /// The view, for a chart of the features in view: the camera and the view's size.
-    view: Option<[f64; 5]>,
+    view: Option<[f64; 7]>,
 }
 
 impl Key {
@@ -106,15 +106,15 @@ impl Key {
 }
 
 /// The view a chart of the features in view reads; none for a chart of the whole layer.
-fn view_of(app: &RustGisApp, asked: &Asked) -> Option<[f64; 5]> {
+fn view_of(app: &RustGisApp, asked: &Asked) -> Option<[f64; 7]> {
     asked.in_view.then(|| view(app))
 }
 
-/// The view: the camera and the view's size.
-fn view(app: &RustGisApp) -> [f64; 5] {
+/// The view: the camera, turned and tilted as it is, and the view's size.
+fn view(app: &RustGisApp) -> [f64; 7] {
     let cam = app.session.map().camera;
     let (w, h) = app.session.view_size;
-    [cam.center.x, cam.center.y, cam.res, w, h]
+    [cam.center.x, cam.center.y, cam.res, cam.bearing, cam.pitch, w, h]
 }
 
 /// Whether the pane is asking `info.chart` now, so that what the command answers is a chart's
@@ -153,7 +153,7 @@ pub struct InfoCharts {
     asking: bool,
     /// The view as last seen and when (the frame's time, in seconds): a chart of the view is read
     /// once the view has stood still for [`STILL`], not at each step of a zoom or a flight.
-    view: Option<([f64; 5], f64)>,
+    view: Option<([f64; 7], f64)>,
     /// The project the charts are of: another one starts with none, as its layers' ids start again.
     opened: u64,
 }
@@ -349,13 +349,11 @@ fn body(app: &RustGisApp, ui: &mut Ui, t: &Tokens, chart: &Chart) -> bool {
             ui.label(egui::RichText::new(format!("{} ({value})", b["label"].as_str().unwrap_or(""))).small());
         });
     }
-    for (key, text) in [
-        ("noNumber", "{n} features with no number in the field are left out."),
-        ("outOfRange", "{n} bars past a number's range are left out."),
-    ] {
-        if let Some(n) = answer[key].as_u64().filter(|n| *n > 0) {
-            dim(ui, crate::i18n::fmt(text, &[("n", &n.to_string())]));
-        }
+    if let Some(n) = answer["noNumber"].as_u64().filter(|n| *n > 0) {
+        dim(ui, crate::i18n::fmt("{n} features with no number in the field are left out.", &[("n", &n.to_string())]));
+    }
+    if let Some(n) = answer["outOfRange"].as_u64().filter(|n| *n > 0) {
+        dim(ui, crate::i18n::fmt("{n} bars past a number's range are left out.", &[("n", &n.to_string())]));
     }
     false
 }
@@ -604,6 +602,21 @@ mod tests {
         h.run_steps(8);
         assert_eq!(h.state().session.revision, revision, "no command ran");
         assert!(h.state().ws.charts.reading.is_none());
+    }
+
+    /// Turning the map changes what is in view without moving its center or zoom.
+    #[test]
+    fn a_chart_of_the_view_is_read_again_when_the_map_turns() {
+        let mut h = window();
+        click(&mut h, "Chart this layer…");
+        click(&mut h, "In view");
+        click(&mut h, "Add chart");
+        assert!(features(&h, 0).is_some(), "read once");
+        h.state_mut().session.run("map.setBearing", &json!({"bearing": 45})).unwrap();
+        let revision = h.state().session.revision;
+        h.run_steps(8);
+        assert!(h.state().session.revision > revision, "read again for the turned view");
+        assert!(features(&h, 0).is_some());
     }
 
     #[test]

@@ -60,9 +60,15 @@ fn resolve(s: &Session, p: &Value) -> Result<Target, String> {
     if ds.windowed {
         return Err(format!("{}: load all its features first (Layers › Load All Features), so the chart covers them all", l.name));
     }
-    let named = |key: &str| ps(p, key).map(str::trim).filter(|f| !f.is_empty());
-    let field_of =
-        |name: &str| ds.field_index(name).and_then(|i| ds.fields.get(i)).ok_or_else(|| format!("{}: no field named '{name}'", l.name));
+    let named = |key: &str| ps(p, key).filter(|f| !f.trim().is_empty());
+    // The name as given first, so that " region " beside "region" is the field it names.
+    let field_of = |name: &str| {
+        ds.fields
+            .iter()
+            .find(|f| f.name == name)
+            .or_else(|| ds.field_index(name.trim()).and_then(|i| ds.fields.get(i)))
+            .ok_or_else(|| format!("{}: no field named '{}'", l.name, name.trim()))
+    };
     let group = field_of(named("group").ok_or("give the field to group by (\"group\")")?)?.name.clone();
     let statistic = match p.get("statistic").filter(|v| !v.is_null()) {
         None => StatKind::Count,
@@ -230,7 +236,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> CmdResult {
         use crate::notice_text::NoticeText;
         let detail = NoticeText::format("{layer}: {error}", [("layer", target.layer.into()), ("error", error.into())]);
         if let Some(notice) = NoticeText::unreadable_queries(1, vec![detail]) {
-            s.notify_text(notice, false);
+            s.notify_loss(LossCode::AssumedNoQuery, notice);
         }
     }
     Ok(done.answer)

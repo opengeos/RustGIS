@@ -786,10 +786,11 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 - **Infographics** (Home tab) summarise what's in view: counts, totals and top categories.
   **Chart this layer…** on a layer's card makes a bar chart of that layer: a bar per value of a
   field, counting its features or taking the sum, mean, minimum or maximum of a numeric field,
-  over the **Whole layer** or only the features **In view**. Charts stay in the pane's Charts
-  section while the map moves, until their own close button removes them; **Edit chart** changes
-  one. They last for the session and aren't saved with the project (`info.chart` reads one chart's
-  bars).
+  over the **Whole layer** or only the features **In view**. A chart shows up to ten bars, the
+  largest; the values past them share one last **Other** bar. Charts stay in the pane's Charts
+  section while the map moves, until their own close button removes them or another project
+  opens; **Edit chart** changes one. They aren't saved with the project (`info.chart` reads one
+  chart's bars).
 - **Offline**: Download Map takes the data in view into an offline area; open it to edit, then
   Sync sends changed, new and deleted features back and refreshes it. A feature changed in the
   map since the last sync and also edited or deleted offline takes the offline version, with a
