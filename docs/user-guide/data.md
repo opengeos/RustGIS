@@ -1485,6 +1485,9 @@ unchanged and reported.
 A plain `http://` address sends the login unencrypted, so the form asks for confirmation
 and the command needs `"allowInsecure": true`. Error messages, notices, the preferences,
 projects, History and what the [AI Assistant](assistant.md) sees never hold the password or key.
+On the desktop and the command line, when a server refuses a request that carried a login, the
+error says what it answered after the status, as for any other refused download, unless the answer repeats the login's key, token or
+password: then it says the answer was left out (see [Privacy](../privacy.md)).
 On the desktop, a failed HEAD request that carried a web-service login records the HTTP status
 without response headers, including after logout or a redirect to another origin: a server could
 echo credentials in those headers. HEAD requests that never carried a login keep their selected

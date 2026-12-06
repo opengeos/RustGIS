@@ -128,7 +128,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
 
 /// An error with what it usually means.
 fn why(e: &str) -> String {
-    if e.contains("403") {
+    if rustgis_engine::render::rustgis_tiles::cache::without_answer(e).contains("403") {
         i18n::fmt("{e}: access denied (check the connection's keys, region and the bucket's name)", &[("e", e)])
     } else {
         e.to_string()

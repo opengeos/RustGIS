@@ -1569,7 +1569,9 @@ fn fetch_tile(url: String, host: String, want: Want, omit: &'static [u16], epoch
                 // The browser's decoder may answer after the initiating owner was retired.
                 Err(e) if !keep_failure(&e, &still) => return,
                 Err(e) => {
-                    log::debug!("{}", crate::logins::scrub_error(&rustgis_data::diagnostics::message_with_address(&answer.key, &e)));
+                    // The log keeps no server's answer (#3892).
+                    let logged = rustgis_data::diagnostics::message_with_address(&answer.key, &without_answer(&e));
+                    log::debug!("{}", crate::logins::scrub_error(&logged));
                     // Refused until a time its server gave: the map draws again then.
                     if let Some(wait) = retry_after(&e) {
                         notify_at(Instant::now() + wait);
@@ -1651,6 +1653,17 @@ pub fn split_range(url: &str) -> (&str, Option<(u64, u64)>) {
 /// Marks an address asking for the file's last bytes, `#rustgis-tail=<n>` (`Range: bytes=-n`),
 /// where its length isn't known (a GeoParquet's footer). A shorter answer is the whole file.
 pub const TAIL: &str = "#rustgis-tail=";
+
+/// Whether a worker's read of `url` says what a refusing server answered (#3892): a file's first
+/// read (a data download, its tail, or a range from its start: a COG's or PMTiles archive's
+/// header) and a connection's test tile.
+#[cfg(not(target_arch = "wasm32"))]
+fn reads_answer(url: &str) -> bool {
+    let (plain, limit) = split_download_limit(url);
+    let (plain, tail) = split_tail(plain);
+    let range = split_range(plain).1;
+    (limit.is_some() || tail.is_some() || range.is_some()) && range.is_none_or(|(a, _)| a == 0)
+}
 
 /// Splits an address into the address to fetch and how many of its last bytes it asks for, if any.
 pub fn split_tail(url: &str) -> (&str, Option<u64>) {
@@ -1845,10 +1858,30 @@ impl<'a> RequestDiagnostics<'a> {
 pub fn http_status(error: &str) -> Option<u16> {
     let e = error.trim();
     let rest = e.strip_prefix("http status: ").or_else(|| e.strip_prefix("HTTP "))?;
-    // The status, and nothing after it but how long to wait (see [`retry_after`]).
+    // The status, and nothing after it but how long to wait (see [`retry_after`]) or, after a
+    // colon, what the server answered ([`Failure::text`], #3892).
     let (code, after) = rest.split_at_checked(3)?;
-    let known = after.is_empty() || (after.starts_with(" (retry after ") && retry_after(after).is_some());
+    let known = after.is_empty() || after.starts_with(": ") || (after.starts_with(" (retry after ") && retry_after(after).is_some());
     (known && code.bytes().all(|b| b.is_ascii_digit())).then(|| code.parse().ok()).flatten()
+}
+
+/// `error` without what a refusing server answered ([`Failure::text`], #3892): its status and the
+/// rest of its text, as the error was before the answer was added. Code that tells errors apart
+/// by their words reads this, so a server's words (`timeout must be under 60`, a request id with
+/// `429` in it) can't pass for a timeout, a size limit or a busy server. The answer follows
+/// `http status: NNN: ` and holds no parenthesis, so it ends at the text's next ` (` (the wait the
+/// server asked for, a hint added after it) or at its end.
+pub fn without_answer(error: &str) -> std::borrow::Cow<'_, str> {
+    const STATUS: &str = "http status: ";
+    let Some(at) = error.find(STATUS).map(|i| i + STATUS.len()) else { return std::borrow::Cow::Borrowed(error) };
+    let start = at + 3;
+    let said = error.get(at..start).is_some_and(|code| code.bytes().all(|b| b.is_ascii_digit()))
+        && error.get(start..).is_some_and(|rest| rest.starts_with(": "));
+    if !said {
+        return std::borrow::Cow::Borrowed(error);
+    }
+    let end = error[start..].find(" (").map_or(error.len(), |i| start + i);
+    std::borrow::Cow::Owned(format!("{}{}", &error[..start], &error[end..]))
 }
 
 /// Downloads a file the user named (data added by its web address): up to [`MAX_DOWNLOAD`]
@@ -1866,13 +1899,13 @@ pub fn download_limited(url: &str, max: usize, done: Done) {
 /// Like [`download_limited`], but a status in `omit` is an expected answer: its failure isn't
 /// recorded, only noted once per server (a file that may not be there, which the caller handles).
 pub fn download_limited_omitting(url: &str, max: usize, omit: &'static [u16], done: Done) {
-    download_detailed_within(url, max, DOWNLOAD_TIMEOUT, omit, Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_detailed_within(url, max, DOWNLOAD_TIMEOUT, omit, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Like [`download_limited`], giving up after `timeout` natively (the browser's fetch keeps its
 /// own): a small answer that mustn't hold a thread for long (an ArcGIS layer's description).
 pub fn download_within(url: &str, max: usize, timeout: std::time::Duration, done: Done) {
-    download_detailed_within(url, max, timeout, &[], Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_detailed_within(url, max, timeout, &[], Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// How long a download off the frame may take natively.
@@ -1895,7 +1928,7 @@ pub fn download_detailed_with_origin(url: &str, max: usize, done: DoneFetchedDet
 /// Like [`download_within`], preserving the final post-redirect [`crate::address::Origin`] and
 /// observed network reach alongside the bytes.
 pub fn download_within_with_origin(url: &str, max: usize, timeout: std::time::Duration, done: FetchedDone) {
-    download_fetched_reaching(url, max, timeout, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_fetched_reaching(url, max, timeout, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Like [`download_limited`], connecting no wider than `ceiling` and giving up after `timeout`
@@ -1912,26 +1945,19 @@ pub fn download_limited_reaching_with_origin(
 ) {
     let reaching = if ceiling == crate::address::Reach::Public { Reaching::Public } else { Reaching::Any };
     let timeout = timeout.unwrap_or(DOWNLOAD_TIMEOUT);
-    download_fetched_reaching(url, max, timeout, &[], reaching, Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_fetched_reaching(url, max, timeout, &[], reaching, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Like [`download`], preserving the final post-redirect [`crate::address::Origin`] and observed
 /// network reach alongside the downloaded bytes.
 pub fn download_with_origin(url: &str, done: FetchedDone) {
-    download_fetched_reaching(url, MAX_DOWNLOAD, DOWNLOAD_TIMEOUT, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_fetched_reaching(url, MAX_DOWNLOAD, DOWNLOAD_TIMEOUT, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Like [`download_public`], preserving the final post-redirect [`crate::address::Origin`] and
 /// observed network reach alongside the downloaded bytes.
 pub fn download_public_with_origin(url: &str, done: FetchedDone) {
-    download_fetched_reaching(
-        url,
-        MAX_DOWNLOAD,
-        DOWNLOAD_TIMEOUT,
-        &[],
-        Reaching::Public,
-        Box::new(move |r| done(r.map_err(|f| f.message))),
-    );
+    download_fetched_reaching(url, MAX_DOWNLOAD, DOWNLOAD_TIMEOUT, &[], Reaching::Public, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Like [`download`], connecting only to public internet addresses: for data or catalog documents
@@ -1951,7 +1977,7 @@ pub fn download_public_limited(url: &str, max: usize, done: Done) {
 
 /// Like [`download_public_limited`], with expected HTTP statuses omitted from failure diagnostics.
 pub fn download_public_limited_omitting(url: &str, max: usize, omit: &'static [u16], done: Done) {
-    download_reaching(url, max, DOWNLOAD_TIMEOUT, omit, Reaching::Public, Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_reaching(url, max, DOWNLOAD_TIMEOUT, omit, Reaching::Public, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Which addresses a native download may connect to.
@@ -2060,7 +2086,8 @@ pub fn download_blocking_omitting_at(url: &str, omit: &'static [u16], ceiling: c
 /// A waited-for download's error, with where a large file goes instead when it timed out.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn large_file_hint(e: String) -> String {
-    if e.contains("timeout") || e.contains("timed out") {
+    let told = without_answer(&e);
+    if told.contains("timeout") || told.contains("timed out") {
         format!("{e} (a large file: add it with Home › Add › Add Data › From URL, which downloads in the background)")
     } else {
         e
@@ -2104,7 +2131,8 @@ pub fn download_blocking_with_origin_within(
     let ceiling = ceiling.min(ceiling_for(url));
     crate::address::check_reach(url, ceiling)?;
     let agent = if ceiling == crate::address::Reach::Public { native::public_agent(timeout) } else { native::download_agent(timeout) };
-    native::fetch_answer(&agent, &download_address(url, max), ceiling, false, omit).map_err(|f| f.message)
+    // A refusal says what the server answered (#3892).
+    native::fetch_answer(&agent, &download_address(url, max), ceiling, true, omit).map_err(|f| f.text())
 }
 
 /// Like [`download_blocking`], keeping the final post-redirect [`crate::address::Origin`] and
@@ -3284,6 +3312,10 @@ mod native {
             let first_origin = crate::logins::origin(&at);
             let mut same_origin = true;
             let mut ceiling = initial;
+            // The credentials of the address asked for and of each hop it led to (#3892).
+            let (mut sent, mut keys) = (address_password(url), address_keys(url));
+            remember(&mut sent, address_password(&at));
+            remember(&mut keys, address_keys(&at));
             for redirects in 0..=5 {
                 // The login goes to its own origin only: once a redirect leaves it, never again.
                 let bound = crate::logins::inherit(url, &at);
@@ -3319,6 +3351,9 @@ mod native {
                         return Err(rustgis_data::diagnostics::message_with_address(&next, DOWNGRADE_REDIRECT).into());
                     }
                     same_origin &= crate::logins::origin(&next) == first_origin;
+                    // Every hop's own credentials are looked for in a later refusal (#3892).
+                    remember(&mut sent, address_password(&next));
+                    remember(&mut keys, address_keys(&next));
                     at = next;
                     continue;
                 }
@@ -3337,7 +3372,9 @@ mod native {
                         .filter(|(k, _)| crate::failure::KEPT_HEADERS.contains(&k.as_str()))
                         .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
                         .collect();
-                    return Err(Failure::answered("", resp.status().as_u16(), &headers, &[]));
+                    // A kept header that repeats any hop's own credential is left out, as for a
+                    // GET (#3892).
+                    return Err(Failure::answered("", resp.status().as_u16(), &headers, &[]).without_echo(&[], &sent, &keys));
                 }
                 crate::logins::check(url).map_err(str::to_string)?;
                 return Ok(super::Head {
@@ -3519,9 +3556,18 @@ mod native {
                 }
             };
             let _scope = capture.enter();
+            ON_WORKER.set(true);
             let result = super::with_optional_still(still.clone(), || {
                 super::check_current()?;
-                fetch_answer(worker_agent(&url, ceiling), &url, ceiling, false, omit).map_err(|f| f.message)
+                // A file's first read (a data download, its tail, or a range from its start: a
+                // COG's or PMTiles archive's header) and a connection's test tile say what a
+                // refusing server answered (#3892): a refusal there is the file's. A later range
+                // (a file's tiles) and a tile service's map tile keep the status alone and don't
+                // wait for the answer, as many are read at once and a server that holds its
+                // answer back would keep the workers.
+                let detail = super::reads_answer(&url);
+                fetch_answer(worker_agent(&url, ceiling), &url, ceiling, detail, omit)
+                    .map_err(|f| if detail { f.text() } else { f.message })
             });
             {
                 let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -3653,8 +3699,11 @@ mod native {
         resp.headers().get("retry-after").and_then(|v| v.to_str().ok())
     }
 
-    /// An answer with an error status (#509): its kept headers and the start of its body.
-    fn refused(resp: &mut ureq::http::Response<ureq::Body>) -> Failure {
+    /// An answer with an error status (#509): its kept headers and the start of its body, the
+    /// excerpt left out when the answer repeats any of `secrets`, the credentials the request
+    /// sent (#3892). A request that carried a `login` keeps no headers, as before: diagnostics
+    /// record them, and a header may repeat the login.
+    fn refused(resp: &mut ureq::http::Response<ureq::Body>, sent: &[String], keys: &[String], login: bool) -> Failure {
         use std::io::Read;
         let headers: Vec<(String, String)> = resp
             .headers()
@@ -3662,9 +3711,116 @@ mod native {
             .filter(|(k, _)| crate::failure::KEPT_HEADERS.contains(&k.as_str()))
             .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
             .collect();
-        let mut body = Vec::new();
-        let _ = resp.body_mut().as_reader().take(crate::failure::MAX_BODY).read_to_end(&mut body);
-        Failure::answered("", resp.status().as_u16(), &headers, &body).sent_as(USER_AGENT)
+        // A body that fails part way (the request's timeout, a Cancel) or isn't in by the
+        // deadline is left out whole: a cut answer isn't shown as the server's reply.
+        let body = if ON_WORKER.get() {
+            // A shared worker reads in the request's own time, keeping its host slot, and gives
+            // up once the request is no longer wanted (a Cancel), as its other reads do. Only a
+            // file's first read gets here (`reads_answer`).
+            let mut body = Vec::new();
+            match Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body) {
+                Ok(_) => Ok(body),
+                Err(_) => Err(crate::failure::CUT),
+            }
+        } else {
+            answer_within(std::mem::replace(resp.body_mut(), ureq::Body::builder().data(Vec::<u8>::new())))
+        };
+        let read = body.as_deref().unwrap_or_default();
+        let mut failure = Failure::answered("", resp.status().as_u16(), &headers, read).sent_as(USER_AGENT).without_echo(read, sent, keys);
+        // An answer not read says so, not as if the status were all the server said.
+        if let (Err(note), Some(answer)) = (&body, failure.answer.as_mut())
+            && answer.withheld.is_none()
+        {
+            answer.withheld = Some(note);
+        }
+        if let Some(answer) = failure.answer.as_mut().filter(|_| login) {
+            answer.headers.clear();
+        }
+        failure
+    }
+
+    thread_local! {
+        /// Whether this thread is one of the shared fetch workers (`work`).
+        static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// How long a command's refused download waits for the server's answer (#3892): one that
+    /// sends its status and holds the body back costs the command this, not the download's
+    /// timeout.
+    const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// How many refusal answers may be read aside at once: a server that holds them back can't
+    /// grow the thread count with its refusals.
+    const ANSWER_READERS: usize = 4;
+
+    /// Answers being read aside now.
+    static READING_ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A refusal's `body`, the first [`crate::failure::MAX_BODY`] of it, if it all came within
+    /// [`ANSWER_WAIT`] (#3892); otherwise what the error says instead ([`crate::failure::LATE`],
+    /// [`crate::failure::CUT`]). It is read on a thread of its own, which ends when the body does
+    /// or the download's timeout closes it; at most [`ANSWER_READERS`] at once, past which (or
+    /// when the system refuses a thread) the body isn't read ([`crate::failure::UNREAD`]).
+    fn answer_within(body: ureq::Body) -> Result<Vec<u8>, &'static str> {
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+        if READING_ANSWERS.fetch_add(1, Ordering::SeqCst) >= ANSWER_READERS {
+            READING_ANSWERS.fetch_sub(1, Ordering::SeqCst);
+            return Err(crate::failure::UNREAD);
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, &'static str>>();
+        let reading = std::thread::Builder::new().name("rustgis-refusal-answer".into()).spawn(move || {
+            let mut read = Vec::new();
+            let whole = body.into_reader().take(crate::failure::MAX_BODY).read_to_end(&mut read).is_ok();
+            READING_ANSWERS.fetch_sub(1, Ordering::SeqCst);
+            let _ = tx.send(if whole { Ok(read) } else { Err(crate::failure::CUT) });
+        });
+        if reading.is_err() {
+            READING_ANSWERS.fetch_sub(1, Ordering::SeqCst);
+            return Err(crate::failure::UNREAD);
+        }
+        rx.recv_timeout(ANSWER_WAIT).unwrap_or(Err(crate::failure::LATE))
+    }
+
+    /// The password of an address's user, which goes with its request (#3892).
+    fn address_password(url: &str) -> Vec<String> {
+        let address = url.split_once('#').map_or(url, |(a, _)| a);
+        let mut out = Vec::new();
+        if let Some((_, rest)) = address.split_once("://")
+            && let Some((user, _)) = rest.split(['/', '?']).next().unwrap_or_default().rsplit_once('@')
+            && let Some((_, password)) = user.split_once(':')
+            && !password.is_empty()
+        {
+            out.push(rustgis_data::address::percent_decode(password));
+        }
+        out
+    }
+
+    /// The values of an address's query parameters named as credentials are, or that can't be
+    /// told (#3892): a `pageToken` is named as one too, so these are looked for in an answer but
+    /// aren't known to be logins.
+    fn address_keys(url: &str) -> Vec<String> {
+        let address = url.split_once('#').map_or(url, |(a, _)| a);
+        let mut out = Vec::new();
+        if let Some((_, query)) = address.split_once('?') {
+            // Named in the query's own context: an OAuth `code` is one beside a `state`.
+            let context = rustgis_data::address::QueryNames::of(query);
+            for (name, value) in query.split(['&', ';']).filter_map(|pair| pair.split_once('=')) {
+                if !value.is_empty() && rustgis_data::address::name_class(name, &context) != rustgis_data::address::NameClass::Plain {
+                    out.push(rustgis_data::address::form_decode(value));
+                }
+            }
+        }
+        out
+    }
+
+    /// `forms` added to the credentials a request sent, once each.
+    fn remember(secrets: &mut Vec<String>, forms: impl IntoIterator<Item = String>) {
+        for form in forms {
+            if !form.is_empty() && !secrets.contains(&form) {
+                secrets.push(form);
+            }
+        }
     }
 
     /// [`get`], telling what is known of a failure.
@@ -3778,6 +3934,11 @@ mod native {
         // Kept over the tries of a dropped range: once any try carried a login, what comes back is
         // scrubbed, as after a single try that did.
         let mut carried_login = false;
+        // The credentials any try sent, as it sent them: a refusal that repeats one leaves out the
+        // server's answer (#3892), even once the login is revoked.
+        let mut sent: Vec<String> = Vec::new();
+        // And the address's credential-named query values, which aren't known to be logins.
+        let mut keys: Vec<String> = Vec::new();
         // Local file failures are not network traffic.
         let local = crate::mbtiles::is_tile(url) || url.starts_with(LOCAL);
         let mut diagnostics = super::RequestDiagnostics::new(url, "GET");
@@ -3828,6 +3989,11 @@ mod native {
                 let bound = crate::logins::inherit(url, &at);
                 let login = if !bare && same_origin { crate::logins::apply(&bound)? } else { None };
                 carried_login |= login.is_some();
+                remember(&mut sent, address_password(&at));
+                remember(&mut keys, address_keys(&at));
+                if let Some(applied) = &login {
+                    remember(&mut sent, applied.carried.iter().cloned());
+                }
                 let sending = if ceiling == Reach::Public && initial != Reach::Public { public } else { agent };
                 let mut req = sending.get(login.as_ref().map_or(at.as_str(), |a| a.url.as_str()));
                 if let Some((name, value)) = login.as_ref().and_then(|a| a.header.as_ref()) {
@@ -3848,9 +4014,10 @@ mod native {
                         req = req.header(k.as_str(), v.as_str());
                     }
                 }
-                // `echo`: the token may come back in a refusal, which is then status-only.
+                // `echo`: the token may come back in a refusal, whose headers are then left out.
                 for (name, auth, echo) in sign_ins(bare, login.as_ref(), &at) {
                     carried_login |= echo;
+                    remember(&mut sent, crate::logins::credential_forms(&auth));
                     req = req.header(name, &auth);
                 }
                 diagnostics.sending();
@@ -3903,10 +4070,13 @@ mod native {
                     }
                 }
                 if status >= 400 {
-                    // A signed request or any hop carrying a login makes the refusal status-only:
-                    // a server may echo credentials even after a cross-origin redirect or revocation.
-                    return Err(if detail && !prepared.signed && !carried_login {
-                        refused(&mut resp)
+                    // A signed request's refusal is status-only. Any other keeps what the server
+                    // answered, unless it repeats a credential any hop sent (#3892): a server may
+                    // echo one even after a cross-origin redirect or revocation.
+                    // A status the caller expects (an optional part that isn't there) is an
+                    // answer, not a refusal to explain: its body isn't waited for.
+                    return Err(if detail && !prepared.signed && !omit.contains(&status) {
+                        refused(&mut resp, &sent, &keys, carried_login)
                     } else {
                         Failure::without_answer(
                             "",
@@ -4054,6 +4224,9 @@ mod native {
             if carried_login {
                 f.message = crate::logins::scrub_error(&f.message);
                 f.url = crate::logins::scrub_error(&f.url);
+                if let Some(answer) = f.answer.as_mut() {
+                    answer.excerpt = answer.excerpt.as_deref().map(crate::logins::scrub);
+                }
             }
             f
         })
@@ -4825,6 +4998,64 @@ mod tests {
         assert!(!details.contains("private-realm"), "{details:?}");
     }
 
+    /// An anonymous HEAD's refusal keeps no header that repeats the address's own key (#3892).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_head_keeps_no_header_repeating_the_address_key() {
+        let _turn = turn();
+        let history = rustgis_data::diagnostics::History::default();
+        let _scope = history.enter();
+        let base = serve(vec![
+            "HTTP/1.1 403 Forbidden\r\nRetry-After: 30\r\nX-Request-Id: for HEADKEY77881122\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ]);
+        let url = format!("{base}/refused?api_key=headkey77881122");
+        native::head_with(&native::agent(), &url).unwrap_err();
+        // The record's address has its query values redacted: every network record is this one.
+        let records: Vec<_> = history.records().into_iter().filter(|r| r.network.is_some()).collect();
+        assert_eq!(records.len(), 1);
+        let details = &records[0].details;
+        assert!(details.contains("retry-after: 30"), "{details:?}");
+        assert!(!details.to_lowercase().contains("headkey77881122"), "{details:?}");
+    }
+
+    /// A HEAD that a redirect led through a hop with its own key keeps no header repeating that
+    /// key, at a later hop's refusal (#3892).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_head_keeps_no_header_repeating_a_hops_key() {
+        let _turn = turn();
+        let history = rustgis_data::diagnostics::History::default();
+        let _scope = history.enter();
+        let base = serve(vec![
+            "HTTP/1.1 302 Found
+Location: /middle?api_key=midkey55667788
+Content-Length: 0
+Connection: close
+
+"
+            .into(),
+            "HTTP/1.1 302 Found
+Location: /final
+Content-Length: 0
+Connection: close
+
+"
+            .into(),
+            "HTTP/1.1 403 Forbidden
+Retry-After: 30
+X-Request-Id: for MIDKEY55667788
+Content-Length: 0
+Connection: close
+
+"
+            .into(),
+        ]);
+        native::head_with(&native::agent(), &format!("{base}/start")).unwrap_err();
+        let details: String = history.records().into_iter().filter(|r| r.network.is_some()).map(|r| r.details).collect();
+        assert!(details.contains("retry-after: 30"), "{details:?}");
+        assert!(!details.to_lowercase().contains("midkey55667788"), "{details:?}");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn network_diagnostics_skip_routine_tile_404s_and_keep_other_statuses() {
@@ -5167,6 +5398,15 @@ mod tests {
         assert_eq!(fetched.validators.etag.as_deref(), Some("\"\u{80}\u{ff}\""));
     }
 
+    /// The large-file hint reads the error without the server's answer (#3892): a refusal that
+    /// says `timeout` gets none.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_large_file_hint_reads_no_answer() {
+        assert!(!large_file_hint("http status: 400: timeout must be under 60".into()).contains("a large file"));
+        assert!(large_file_hint("timeout: global".into()).contains("a large file"));
+    }
+
     #[test]
     fn http_statuses_from_whole_messages() {
         assert_eq!(http_status("http status: 404"), Some(404));
@@ -5180,6 +5420,20 @@ mod tests {
         assert_eq!(http_status("http status: 503 (retry after 30 s)"), Some(503));
         assert_eq!(http_status("HTTP 429 (retry after 2 s)"), Some(429));
         assert_eq!(http_status("HTTP 429 (something else)"), None);
+        // With what the server answered (#3892), before the wait.
+        assert_eq!(http_status("http status: 400: code: bad; description: no"), Some(400));
+        assert_eq!(http_status("http status: 503: busy [retry after 9 s] (retry after 30 s)"), Some(503));
+        assert_eq!(retry_after("http status: 503: busy [retry after 9 s] (retry after 30 s)"), Some(Duration::from_secs(30)));
+        assert_eq!(http_status("http status: 400:no space"), None);
+        // What tells errors apart reads them without the server's answer.
+        assert_eq!(without_answer("http status: 400: timeout must be under 60"), "http status: 400");
+        assert_eq!(
+            without_answer("https://x.org/a: http status: 503: id 429 [x] (retry after 30 s) (a large file: …)"),
+            "https://x.org/a: http status: 503 (retry after 30 s) (a large file: …)"
+        );
+        for kept in ["timed out", "http status: 404", "http status: 500 (retry after 3 s)", "http status: 5x0: a", "HTTP 400"] {
+            assert_eq!(without_answer(kept), kept);
+        }
         assert_eq!(retry_after("http status: 503 (retry after 30 s)"), Some(Duration::from_secs(30)));
         assert_eq!(retry_after("http status: 503"), None);
         assert_eq!(retry_after("x (retry after 18446744073709551615 s)"), Some(Duration::from_secs(3600)), "bounded, never overflowing");
@@ -5651,9 +5905,14 @@ Connection: close
         assert!(followed.starts_with("get /copy.tif http/1.1\r\n"), "{followed}");
         assert!(!followed.contains("authorization") && !followed.contains("synthetic-cdse"), "{followed}");
 
-        // A detailed download's refusal keeps no header or body from a hop that carried the token.
+        // A detailed download's refusal keeps no header from a hop that carried the token, and
+        // leaves out an answer that repeats it (#3892).
         let failure = native::get_detailed(&agent, &format!("{data}/echo")).unwrap_err();
-        assert!(failure.answer.is_none(), "{failure:?}");
+        assert!(
+            failure.answer.as_ref().is_some_and(|a| a.headers.is_empty() && a.excerpt.is_none() && a.withheld.is_some()),
+            "{failure:?}"
+        );
+        assert_eq!(failure.text(), format!("http status: 403: {}", crate::failure::WITHHELD));
         assert!(!format!("{failure:?}").contains("synthetic-cdse"), "{failure:?}");
 
         copernicus::TEST_HOSTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| *h != data);
@@ -6269,7 +6528,9 @@ Connection: close
             release_tx.send(()).unwrap();
             let failure = worker.join().unwrap().unwrap_err();
             server.join().unwrap();
-            assert!(failure.answer.is_none(), "{failure:?}");
+            // No header kept from a request that carried a login, and an answer repeating the
+            // login left out (#3892).
+            assert!(failure.answer.as_ref().is_none_or(|a| a.headers.is_empty() && a.excerpt.is_none()), "{failure:?}");
             if revoke {
                 assert!(failure.message.contains("no longer active"), "{failure:?}");
             } else {
@@ -8407,5 +8668,162 @@ Connection: close
             let err = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap_err();
             assert!(err.contains("overflows"), "{err}");
         }
+    }
+
+    /// An expected status (an optional part that isn't there) isn't waited on for its answer
+    /// (#3892): a server that sends the headers and holds the body back doesn't take the time a
+    /// download's later parts need.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_expected_status_is_not_waited_on() {
+        #![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\n\r\nnot").unwrap();
+            // test-wait: the body is held back until the download has answered (or the deadline).
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
+        });
+        let asked = Instant::now();
+        assert_eq!(download_blocking_omitting(&format!("{base}/a.prj"), &[404]).unwrap_err(), "http status: 404");
+        assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// A command's refused download waits seconds for the server's answer, not its timeout
+    /// (#3892): one cut short, or held back past the wait, is left out whole, not shown as the
+    /// server's reply.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cut_answer_is_left_out() {
+        #![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\n\r\nBad window").unwrap();
+            // test-wait: the rest of the body is held back until the read has answered (or the deadline).
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
+        });
+        // The download's own timeout is a minute: the answer's wait is seconds.
+        let asked = Instant::now();
+        assert_eq!(download_blocking(&format!("{base}/a.zip")).unwrap_err(), format!("http status: 400: {}", crate::failure::LATE));
+        assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// Which worker reads say what a refusing server answered (#3892): a file's first read and a
+    /// test tile, not its later ranges or a tile service's tiles.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_files_first_read_says_the_answer() {
+        for (url, said) in [
+            ("https://x.org/a.tif#rustgis-range=0-16383", true),
+            ("https://x.org/a.tif#rustgis-range=16384-32767", false),
+            ("rustgis-download:https://x.org/a.fgb#rustgis-range=0-7", true),
+            ("rustgis-download:https://x.org/a.fgb#rustgis-range=8-99", false),
+            ("rustgis-download:https://x.org/a.zip", true),
+            ("https://x.org/a.parquet#rustgis-tail=65536", true),
+            ("rustgis-tile-sample:https://x.org/1/2/3.png", true),
+            ("https://x.org/1/2/3.png", false),
+        ] {
+            assert_eq!(reads_answer(url), said, "{url}");
+        }
+    }
+
+    /// A refused download says what the server answered (#3892): anonymous, and with a login the
+    /// answer doesn't repeat. An answer that repeats the login, in any spelling, or the address's
+    /// own key, is left out whole, and the text says so. Diagnostics keep no answer, and with a
+    /// login no header either.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_download_says_what_the_server_answered() {
+        use crate::failure::WITHHELD;
+        use crate::logins::{self, Method};
+        use rustgis_data::diagnostics::{Filter, History};
+        // Revoking a login clears the shared cache, which other fixtures hold this turn to use.
+        let _turn = turn();
+        let answer = |status: &str, headers: &str, body: &str| {
+            format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+        };
+        let reason = r#"{"code":"harmony.RequestValidationError","description":"Error: average=time is not supported"}"#;
+        let said = "code: harmony.RequestValidationError; description: Error: average=time is not supported";
+        let history = History::default();
+        let _scope = history.enter();
+
+        // Anonymous: the answer after the status, which still reads back.
+        let base = serve_bytes(vec![answer("400 Bad Request", "Content-Type: application/json\r\n", reason)]);
+        let e = download_blocking(&format!("{base}/rangeset?average=time")).unwrap_err();
+        assert_eq!(e, format!("http status: 400: {said}"));
+        assert_eq!(http_status(&e), Some(400));
+        let report = history.report(Filter::All);
+        assert!(report.contains("http status: 400") && !report.contains("RequestValidationError"), "{report}");
+
+        // With a login, as a header and in the address.
+        let token = concat!("synthetic-", "harmony-token-4417");
+        let echoes = [
+            (reason.to_string(), true),
+            (format!(r#"{{"description":"bad token s{}"}}"#, &token[1..]), false),
+            (format!("token {} refused", token.replace('-', "%2D")), false),
+            (format!("token {} refused", &token[3..15]), false),
+        ];
+        for method in [Method::Header("Authorization".into()), Method::Query("api_key".into())] {
+            for (body, kept) in &echoes {
+                let refusal = answer("400 Bad Request", &format!("x-request-id: {token}\r\n"), body);
+                let base = serve_bytes(vec![refusal.clone(), refusal]);
+                let value = if matches!(method, Method::Header(_)) { format!("Bearer {token}") } else { token.to_string() };
+                let binding = logins::activate(&base, "refusal-excerpt/service", method.clone(), &value, true).unwrap();
+                let plain = format!("{base}/rangeset");
+                let url = logins::bind(&binding, &plain).unwrap();
+                let said = if *kept { said } else { WITHHELD };
+                let e = download_blocking(&url).unwrap_err();
+                assert_eq!(e, format!("http status: 400: {said}"), "{method:?} {body}");
+                let failure = native::get_detailed(&native::agent(), &url).unwrap_err();
+                assert_eq!(failure.text(), e);
+                assert!(failure.answer.as_ref().is_some_and(|a| a.headers.is_empty()), "{failure:?}");
+                let records = network_records(&history, &plain);
+                assert_eq!(records.len(), 2, "{records:?}");
+                let kept = format!("{failure:?}\n{records:?}\n{}", history.report(Filter::All));
+                assert!(!kept.contains("harmony-token") && !kept.contains("x-request-id"), "{kept}");
+                assert!(logins::deactivate(&binding));
+            }
+        }
+
+        // A query login's value is the credential whole: an answer with one of its words keeps
+        // its excerpt.
+        let base = serve_bytes(vec![answer("503 Service Unavailable", "", "Service offline")]);
+        let binding = logins::activate(&base, "refusal-excerpt/words", Method::Query("acct".into()), "acct offline", true).unwrap();
+        assert_eq!(download_blocking(&logins::bind(&binding, &base).unwrap()).unwrap_err(), "http status: 503: Service offline");
+        assert!(logins::deactivate(&binding));
+
+        // An OAuth `code` beside a `state` is a credential of the address.
+        let base = serve_bytes(vec![answer("400 Bad Request", "", "code example-code-4417 was used")]);
+        let e = download_blocking(&format!("{base}/cb?state=pending&code=example-code-4417")).unwrap_err();
+        assert_eq!(e, format!("http status: 400: {WITHHELD}"));
+
+        // The address's own key, repeated.
+        let base = serve_bytes(vec![answer("403 Forbidden", "", "key abcdef123456 refused")]);
+        assert_eq!(download_blocking(&format!("{base}/x?api_key=abcdef123456")).unwrap_err(), format!("http status: 403: {WITHHELD}"));
+
+        // A long answer, past what is read of it: an excerpt, the login past the excerpt (and
+        // within what is read) still found.
+        let long = format!("{}{token} {}", "word ".repeat(1000), "word ".repeat(6000));
+        assert!(long.len() as u64 > crate::failure::MAX_BODY);
+        let base = serve_bytes(vec![answer("500 Internal Server Error", "", &long), answer("500 Internal Server Error", "", &long)]);
+        let e = download_blocking(&base).unwrap_err();
+        assert!(e.starts_with("http status: 500: word word") && e.chars().count() < 240, "{e}");
+        let binding = logins::activate(&base, "refusal-excerpt/long", Method::Header("X-Key".into()), token, true).unwrap();
+        let e = download_blocking(&logins::bind(&binding, &base).unwrap()).unwrap_err();
+        assert_eq!(e, format!("http status: 500: {WITHHELD}"));
+        assert!(logins::deactivate(&binding));
     }
 }

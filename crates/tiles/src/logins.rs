@@ -279,6 +279,34 @@ fn add_redactions(redactions: &mut Vec<Redaction>, value: &str) {
     }
 }
 
+/// A credential header's `value` and the forms a server may repeat it in (#3892): the value as sent; after
+/// an authorization scheme (`Bearer `, `Basic `), the token alone; and a Basic header's decoded
+/// `user:password` and password. Its escaped spellings are read where it is looked for
+/// ([`crate::failure::echoes`]).
+pub fn credential_forms(value: &str) -> Vec<String> {
+    let mut forms = vec![value.to_string()];
+    if let Some((scheme, token)) = value.split_once(' ')
+        && !scheme.is_empty()
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !token.trim().is_empty()
+    {
+        let token = token.trim();
+        forms.push(token.to_string());
+        if scheme.eq_ignore_ascii_case("basic")
+            && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(token)
+            && let Ok(decoded) = String::from_utf8(decoded)
+        {
+            if let Some((_, password)) = decoded.split_once(':')
+                && !password.is_empty()
+            {
+                forms.push(password.to_string());
+            }
+            forms.push(decoded);
+        }
+    }
+    forms
+}
+
 /// Revokes exactly one login generation; another session's bindings are untouched.
 pub fn deactivate(binding: &str) -> bool {
     let removed = entries().remove(binding).is_some();
@@ -370,6 +398,10 @@ pub struct Applied {
     /// The login is an explicit ArcGIS token (already in `url`): the portal sign-in's own token
     /// is not added to this request, nor renewed for it.
     pub arcgis: bool,
+    /// The credential as the request carries it and the forms a server may repeat it in
+    /// ([`credential_forms`]), kept for the request: a refusal that repeats one leaves out the
+    /// server's answer (#3892), even when the login is revoked while the request waits.
+    pub carried: Vec<String>,
 }
 
 impl fmt::Debug for Applied {
@@ -392,13 +424,25 @@ fn apply_at(address: &str, now: Option<i64>) -> Result<Option<Applied>, &'static
         return Err("The service login does not cover this address.");
     }
     let applied = match &entry.method {
-        Method::Header(name) => {
-            Applied { url: b.url.to_string(), header: Some((name.clone(), entry.value.expose().to_string())), arcgis: false }
-        }
-        Method::Query(name) => Applied { url: set_query_parameter(b.url, name, Some(entry.value.expose())), header: None, arcgis: false },
-        Method::Arcgis { .. } => {
-            Applied { url: set_query_parameter(b.url, "token", Some(entry.value.expose())), header: None, arcgis: true }
-        }
+        Method::Header(name) => Applied {
+            url: b.url.to_string(),
+            header: Some((name.clone(), entry.value.expose().to_string())),
+            arcgis: false,
+            carried: credential_forms(entry.value.expose()),
+        },
+        Method::Query(name) => Applied {
+            url: set_query_parameter(b.url, name, Some(entry.value.expose())),
+            header: None,
+            arcgis: false,
+            // A query's value is the credential whole: no scheme to split it by.
+            carried: vec![entry.value.expose().to_string()],
+        },
+        Method::Arcgis { .. } => Applied {
+            url: set_query_parameter(b.url, "token", Some(entry.value.expose())),
+            header: None,
+            arcgis: true,
+            carried: vec![entry.value.expose().to_string()],
+        },
     };
     Ok(Some(applied))
 }

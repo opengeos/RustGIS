@@ -1805,7 +1805,9 @@ fn features_area(s: &Session, p: &Value) -> Result<Option<[f64; 4]>, String> {
 /// for instead, unless one was (`area_given`).
 #[cfg(not(target_arch = "wasm32"))]
 fn slow_whole_layer(e: String, area_given: bool) -> String {
-    if !area_given && (e.contains("timeout") || e.contains("timed out")) {
+    // By the error's own words, not a refusing server's (#3892).
+    let told = crate::render::rustgis_tiles::cache::without_answer(&e);
+    if !area_given && (told.contains("timeout") || told.contains("timed out")) {
         format!("{e}; or ask for the features in an area only, with \"bbox\": [west, south, east, north] or \"view\"")
     } else {
         e

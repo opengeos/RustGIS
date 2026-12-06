@@ -36,13 +36,15 @@ pub fn install() {
 /// Why a fetch failed, from the fetcher's error: its exact message, never a word found inside
 /// another (an address can hold "416" or "dropped").
 fn failed(e: &str) -> Failed {
+    // Told apart by the error's own words, not a refusing server's (#3892); kept whole.
+    let told = crate::cache::without_answer(e);
     if e == DROPPED {
         Failed::Dropped
     } else if crate::cache::http_status(e) == Some(416) {
         Failed::PastEnd
-    } else if e.ends_with(&format!(": {NO_RANGES}")) {
+    } else if told.ends_with(&format!(": {NO_RANGES}")) {
         Failed::NoRanges
-    } else if is_larger_than(e) {
+    } else if is_larger_than(&told) {
         Failed::TooLarge(e.to_string())
     } else {
         Failed::Other(e.to_string())
@@ -72,7 +74,15 @@ mod tests {
         for e in ["larger than 8388608 bytes", "https://x.org/query?f=pbf: larger than 3 bytes"] {
             assert_eq!(failed(e), Failed::TooLarge(e.into()), "{e}");
         }
-        for e in ["larger than many bytes", "https://x.org/larger than 3 bytes/a.fgb: timed out", "larger than  bytes"] {
+        // A refusing server's words are not the error's (#3892).
+        let said = format!("http status: 400: note: {NO_RANGES}");
+        for e in [
+            "http status: 400: window: larger than 3 bytes",
+            said.as_str(),
+            "larger than many bytes",
+            "https://x.org/larger than 3 bytes/a.fgb: timed out",
+            "larger than  bytes",
+        ] {
             assert_eq!(failed(e), Failed::Other(e.into()), "{e}");
         }
         // Words inside an address or another message are not the error.

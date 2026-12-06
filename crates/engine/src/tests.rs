@@ -65339,6 +65339,9 @@ fn reload_failure_guidance_distinguishes_editable_geopackages_from_linked_files(
 #[cfg(not(target_arch = "wasm32"))]
 mod archive_render_revision;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod refused_answer;
+
 /// `gp.threads` sets the shared count every place that starts threads for CPU work takes (#1562),
 /// says it, the default's and the cores, refuses what it can't take, and `null` goes back to the
 /// default. No undo step and no change to the project: it is the process's, not the project's.

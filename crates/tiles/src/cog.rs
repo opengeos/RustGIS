@@ -2275,6 +2275,8 @@ fn bleed(rgba: &mut [u8], spots: &[Option<(u32, usize)>]) {
 
 /// Whether a failure says the file is a GeoTIFF to read whole rather than in place.
 fn read_whole(e: &str) -> bool {
+    // By the error's own words, not a refusing server's (#3892).
+    let e = crate::cache::without_answer(e);
     e.contains(NOT_COG) || e.contains("not a GeoTIFF")
 }
 

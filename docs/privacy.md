@@ -52,6 +52,47 @@ when the next word looks like base64: it has a digit or punctuation (a sentence-
 `.,!?;:)` at its end doesn't count), has 16 characters or more, or has 8 or more with a capital
 after the first letter. So a very short Basic credential such as `YTpi` is kept.
 
+On the desktop and the command line, a download a command waits for or leaves to the app (a
+file added by its address, a service's document, a plugin's `host.fetch`) says what a refusing
+server answered after its status: `http status: 400: <excerpt>`, the excerpt being the answer's
+page title or its first 200 characters as plain text (a JSON answer as its names and values), read
+from at most its first 16 KiB. So does the first read of a file read in place (a cloud-optimized
+GeoTIFF's or a PMTiles archive's header). Its later ranges, such as its tiles, and a tile
+service's map tiles keep the status alone, without waiting for the answer. A signed S3 request keeps the
+status alone. Any other request, with a login or a sign-in's token or not, keeps the excerpt
+unless the answer repeats a credential the request sent: a service login's key, token or
+password (a Basic login's decoded password too), an Earthdata, Copernicus Data Space or ArcGIS
+token, or the password and credential-named query values of the address itself (and of each
+address a redirect led through). The first 16 KiB read and the excerpt are both looked at, with
+their percent, JSON and HTML escapes decoded, by their ASCII letters and digits alone (case
+aside, other characters set aside, named HTML references both set aside and kept as written),
+for the credential as sent and as its base64 and hex; any run of 10 of its letters and digits
+counts, and a shorter credential counts whole. The match is by these spellings: an answer that
+repeats a credential in another encoding (encrypted, or hashed, say) isn't recognized. Then the
+error says `the server's answer is left out, as it repeats a credential this request sent`
+instead: the answer is left out whole, never partly hidden.
+
+A login, sign-in token or password with fewer than 10 letters and digits can't be told apart
+from ordinary words, so its request's answer is left out and the error says `the server's answer
+is left out, as a credential this request sent is too short to look for in it`; a kept header
+that holds it goes too. A credential-named query value isn't known to be a login (`pageToken`
+is named as one): one with fewer than 4 letters and digits isn't looked for.
+
+An Earthdata or Copernicus Data Space data host that refuses a signed-in request with 401 gets a
+sign-in explanation instead of its answer. A credential elsewhere in the address, such as a key
+in its path, isn't looked for. A refusal of a request that carried a service login or a
+Copernicus Data Space token keeps none of the server's headers; of any other, a kept header that
+repeats a credential is left out. The network diagnostic record holds no answer's excerpt, only
+the status (and, for a request without a login, the few headers that say who refused, such as
+`Server`, `Content-Type` and `Retry-After`, for a read that says the answer and for a HEAD
+request); the command's error, and the notice that shows it, do hold it.
+
+An answer not read whole is left out, and the error says why: `the server's answer was cut short
+and is left out` (the request's timeout, or a Cancel), `the server's answer didn't come within 3
+s and is left out` (a command's download waits three seconds at most for it; a map's file read
+waits in its own time), or `the server's answer isn't read, as too many others are being read
+now`.
+
 Notices and request errors redact a known address before attaching its failure reason, so a
 token or signature does not hide the HTTP status or other explanation. The complete query and
 fragment are omitted, including values with unescaped spaces. For an unknown URL embedded in

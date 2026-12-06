@@ -8820,6 +8820,10 @@ mod tests {
             ("envelope", vec![8, 4, 2, 1]),
             ("HTTP 403", vec![8]),
             ("http status: 503 (retry after 30 s)", vec![8]),
+            // With what the server answered (#3892): the status and the wait read as before.
+            ("http status: 503: code: busy; description: try later", vec![8, 4, 2, 1]),
+            ("http status: 503: busy [retry after 9 s] (retry after 30 s)", vec![8]),
+            ("http status: 400: code: bad; description: no such field", vec![8]),
             ("cancelled while it was read", vec![8]),
             ("the pages timed out", vec![8]),
             ("the pages are larger than RustGIS downloads", vec![8]),

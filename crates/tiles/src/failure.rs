@@ -63,7 +63,30 @@ pub struct Answer {
     pub excerpt: Option<String>,
     /// The `User-Agent` the request went with (this app's).
     pub user_agent: Option<String>,
+    /// Why the excerpt was left out ([`Failure::without_echo`]): [`WITHHELD`] or [`TOO_SHORT`],
+    /// said in its place.
+    pub withheld: Option<&'static str>,
 }
+
+/// What a refusal's text says in place of the server's answer when the answer repeated a
+/// credential the request sent (#3892).
+pub const WITHHELD: &str = "the server's answer is left out, as it repeats a credential this request sent";
+
+/// What a refusal's text says when the server's answer was cut short (the request's timeout,
+/// a Cancel) and so left out (#3892).
+pub const CUT: &str = "the server's answer was cut short and is left out";
+
+/// What a refusal's text says when the server's answer didn't come within the wait a command
+/// gives it (#3892).
+pub const LATE: &str = "the server's answer didn't come within 3 s and is left out";
+
+/// What a refusal's text says when the server's answer wasn't read, as too many others were
+/// being read at the time, or the system refused a thread to read it on (#3892).
+pub const UNREAD: &str = "the server's answer isn't read, as too many others are being read now";
+
+/// What a refusal's text says in place of the server's answer when a credential the request
+/// sent has too few letters and digits to tell whether the answer repeats it (#3892).
+pub const TOO_SHORT: &str = "the server's answer is left out, as a credential this request sent is too short to look for in it";
 
 impl Failure {
     /// A failure known only by its text: its status is read back from it (`http status: 403`,
@@ -103,7 +126,77 @@ impl Failure {
             // As ureq has always said it, so text that reads the status back still finds it.
             message: with_retry_after(format!("http status: {status}"), status, wait),
             reason: Reason::Status(status),
-            answer: Some(Box::new(Answer { headers: kept, excerpt: excerpt(body, html), user_agent: None })),
+            answer: Some(Box::new(Answer { headers: kept, excerpt: excerpt(body, html), user_agent: None, withheld: None })),
+        }
+    }
+
+    /// The failure with its excerpt left out when the answer repeats any of the credentials its
+    /// request sent (#3892): `sent`, the login, sign-in tokens and password that went with it,
+    /// and `keys`, the values of the address's credential-named query parameters. Looked for in
+    /// the first [`MAX_BODY`] of the `body` and in the excerpt, raw or written with percent, JSON
+    /// or HTML escapes, or with other characters around its letters and digits ([`echoes`]).
+    /// Dropped whole rather than masked: a server that echoes a credential may echo it in a form
+    /// no pattern matches. A kept header that repeats one is left out too.
+    pub fn without_echo(mut self, body: &[u8], sent: &[String], keys: &[String]) -> Self {
+        let secrets: Vec<String> = sent.iter().chain(keys).cloned().collect();
+        let secrets = secrets.as_slice();
+        // A sent credential of fewer than [`ECHO_RUN`] letters and digits, in any of its
+        // decodings, would be found in almost any text: the answer is left out, saying why, and
+        // a header that holds it (case aside) goes. An address's key isn't known to be one (a
+        // `pageToken` is named as one): one that short is looked for whole, or not at all
+        // ([`echoes`]).
+        let short: Vec<String> = sent
+            .iter()
+            .filter(|s| !s.is_empty())
+            .flat_map(|s| decodings(s))
+            .filter(|d| skeleton(d).len().min(letters(d).len()) < ECHO_RUN)
+            .map(|d| d.to_lowercase())
+            .collect();
+        if !short.is_empty() {
+            if let Some(answer) = self.answer.as_mut() {
+                answer.headers.retain(|(_, value)| {
+                    let value = value.to_lowercase();
+                    !short.iter().any(|s| value.contains(s.as_str())) && !echoes(&[&value], secrets)
+                });
+                if answer.excerpt.take().is_some() {
+                    answer.withheld = Some(TOO_SHORT);
+                }
+            }
+            return self;
+        }
+        if let Some(answer) = self.answer.as_mut() {
+            answer.headers.retain(|(_, value)| !echoes(&[value], secrets));
+        }
+        if let Some(answer) = self.answer.as_mut()
+            && answer.excerpt.is_some()
+        {
+            let body = String::from_utf8_lossy(body.get(..usize::try_from(MAX_BODY).unwrap_or(usize::MAX)).unwrap_or(body));
+            if echoes(&[&body, answer.excerpt.as_deref().unwrap_or_default()], secrets) {
+                answer.excerpt = None;
+                answer.withheld = Some(WITHHELD);
+            }
+        }
+        self
+    }
+
+    /// The error as a command gives it (#3892): [`Failure::message`] with what the server
+    /// answered after the status (`http status: 400: <excerpt>`), before how long it asked to be
+    /// left (`… (retry after 30 s)`), or [`WITHHELD`] when the answer repeated a credential. The
+    /// excerpt's parentheses become brackets, so its words can't read as a wait or a dropped
+    /// connection ([`crate::cache::retry_after`]). [`Failure::message`] stays the status alone:
+    /// it is what diagnostics record, and they keep no server's answer.
+    pub fn text(&self) -> String {
+        let said = match self.answer.as_deref() {
+            Some(Answer { withheld: Some(why), .. }) => why.to_string(),
+            Some(Answer { excerpt: Some(excerpt), .. }) => excerpt.replace('(', "[").replace(')', "]"),
+            _ => return self.message.clone(),
+        };
+        if crate::cache::http_status(&self.message).is_none() {
+            return self.message.clone();
+        }
+        match self.message.find(" (retry after ") {
+            Some(at) => format!("{}: {said}{}", &self.message[..at], &self.message[at..]),
+            None => format!("{}: {said}", self.message),
         }
     }
 
@@ -279,9 +372,115 @@ fn excerpt(body: &[u8], html: bool) -> Option<String> {
             None => plain(&entities(&without_tags(&text))),
         }
     } else {
-        plain(&text)
+        plain(&json_said(&text).unwrap_or_else(|| text.into_owned()))
     };
     (!line.is_empty()).then_some(line)
+}
+
+/// A JSON answer as plain words (#3892): each value with the names that lead to it
+/// (`code: harmony.RequestValidationError; description: …`). Error text
+/// leaves structured content out, so an answer kept as JSON would say nothing there. `None` for
+/// what isn't JSON (or is cut short).
+fn json_said(text: &str) -> Option<String> {
+    let text = text.trim_start();
+    if !text.starts_with(['{', '[']) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut said = String::new();
+    leaves(&value, "", &mut said);
+    (!said.is_empty()).then_some(said)
+}
+
+/// `text` without its markup tags (`<b>`, `</p>`, `<br/>`): a `<` that opens no tag (`x < y`)
+/// stays, with what follows it. A tag that breaks a line or a block (`<br/>`, `<p>`, `<li>`)
+/// leaves a space, so the words either side stay apart; an inline one (`<b>`) leaves nothing.
+fn tags_out(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let name = after.strip_prefix('/').unwrap_or(after);
+        let opens = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '!');
+        match after.find('>').filter(|_| opens) {
+            Some(end) if !after[..end].contains('<') => {
+                let name: String = name.chars().take_while(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+                if BREAKS.contains(&name.as_str()) && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('<');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Tags that break a line or a block: removed, they leave a space.
+const BREAKS: &[&str] = &[
+    "br",
+    "p",
+    "div",
+    "li",
+    "ul",
+    "ol",
+    "tr",
+    "td",
+    "th",
+    "table",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "pre",
+    "blockquote",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "dd",
+    "dt",
+    "dl",
+];
+
+/// The values under `value`, each after its `path`, joined with `; `, until there is more than
+/// an excerpt holds.
+fn leaves(value: &serde_json::Value, path: &str, said: &mut String) {
+    use serde_json::Value;
+    if said.chars().count() > MAX_TEXT {
+        return;
+    }
+    let mut say = |text: &str| {
+        if !said.is_empty() {
+            said.push_str("; ");
+        }
+        if !path.is_empty() {
+            said.push_str(path);
+            said.push_str(": ");
+        }
+        said.push_str(text);
+    };
+    match value {
+        Value::Null => {}
+        Value::Bool(b) => say(&b.to_string()),
+        Value::Number(n) => say(&n.to_string()),
+        Value::String(s) => say(&tags_out(s)),
+        Value::Array(items) => items.iter().for_each(|v| leaves(v, path, said)),
+        Value::Object(fields) => {
+            for (k, v) in fields {
+                let path = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                leaves(v, &path, said);
+            }
+        }
+    }
 }
 
 /// The text from `open` to `close`, case aside (the first of each).
@@ -338,6 +537,169 @@ fn entities(s: &str) -> String {
         .replace("&nbsp;", " ")
         .replace("&#8212;", "—")
         .replace("&mdash;", "—")
+        // The one named reference that stands for ASCII letters.
+        .replace("&fjlig;", "fj")
+}
+
+/// The run of a long credential's letters and digits that, found in an answer, counts as the
+/// credential echoed: a server that repeats only part of a token, or an excerpt cut in the middle
+/// of one, still shows that much of it.
+const ECHO_RUN: usize = 10;
+
+/// The fewest letters and digits a credential has for [`echoes`] to look for it, whole.
+const MIN_LOOKED: usize = 4;
+
+/// Whether any of `texts` repeats any of `secrets` (#3892). Each is read with its percent
+/// (`%2F`), JSON (`A`, `\/`) and HTML (`&#65;`, `&amp;`) escapes decoded, a few times over, then
+/// compared by its ASCII letters and digits alone, case aside, any other named reference
+/// (`&eacute;`) set aside: a credential spelled with other separators, escapes, spaces or brackets
+/// around its characters is still found. Each credential is also looked for as its base64 and its
+/// hex. A credential longer than
+/// [`ECHO_RUN`] letters and digits is found by any run of that many of them; a shorter one only
+/// whole. Each is compared at every stage of decoding, as written included, as a later pass can
+/// eat a credential's start (`%abKey42` read as `%ab` and `Key42`, also when it came as
+/// `%25%61%62…`). Over-matching only leaves out an answer that didn't need to be.
+pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
+    use std::collections::{BTreeMap, HashSet};
+    // Each credential at each stage of decoding, as written and as its base64 and hex, by its
+    // runs of letters and digits, gathered once for all, by run length (a short one's is its
+    // whole length). One with fewer than [`MIN_LOOKED`] isn't looked for: it would be found in
+    // almost any answer ([`Failure::without_echo`] leaves the answer out for a sent one).
+    let mut runs: BTreeMap<usize, HashSet<Vec<char>>> = BTreeMap::new();
+    for decoded in secrets.iter().filter(|s| !s.is_empty()).flat_map(|s| decodings(s)) {
+        if skeleton(&decoded).len().max(letters(&decoded).len()) < MIN_LOOKED {
+            continue;
+        }
+        for spelled in spellings(&decoded) {
+            for seen in [skeleton(&spelled), letters(&spelled)].into_iter().filter(|l| l.len() >= MIN_LOOKED) {
+                let run = seen.len().min(ECHO_RUN);
+                runs.entry(run).or_default().extend(seen.windows(run).map(<[char]>::to_vec));
+            }
+        }
+    }
+    if runs.is_empty() {
+        return false;
+    }
+    // Each stage of each text is walked once per run length, its windows looked up.
+    texts.iter().flat_map(|text| decodings(text)).any(|text| {
+        // Named references set aside, and kept as written: `&Z9q7X6p5K4n3;` is no reference.
+        [skeleton(&text), letters(&text)].iter().any(|seen| runs.iter().any(|(&run, set)| seen.windows(run).any(|w| set.contains(w))))
+    })
+}
+
+/// A text's ASCII letters and digits, lowercased, once its named character references (`&eacute;`)
+/// are taken out (#3892). Any spelling that keeps a credential's ASCII letters and digits in
+/// order, whatever it does to the rest (a named or unknown escape for an accented letter,
+/// separators, case), reads the same on both sides.
+fn skeleton(text: &str) -> Vec<char> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.extend(rest[..at].chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()));
+        let after = &rest[at + 1..];
+        let name = after.bytes().take(32).take_while(u8::is_ascii_alphanumeric).count();
+        rest = if name > 0 && after.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && after.as_bytes().get(name) == Some(&b';') {
+            &after[name + 1..]
+        } else {
+            after
+        };
+    }
+    out.extend(rest.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()));
+    out
+}
+
+/// A text's ASCII letters and digits, lowercased, all of them.
+fn letters(text: &str) -> Vec<char> {
+    text.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// A credential and the encodings of it a server may repeat that keep none of its letters in
+/// order (#3892): its base64 (the standard and URL-safe alphabets read the same once their
+/// punctuation is set aside) and its hex.
+fn spellings(secret: &str) -> [String; 3] {
+    use base64::Engine;
+    let hex: String = secret.bytes().map(|b| format!("{b:02x}")).collect();
+    [secret.to_string(), base64::engine::general_purpose::STANDARD.encode(secret), hex]
+}
+
+/// `text` as written, then after each pass that decodes its percent, JSON and HTML escapes, until
+/// nothing more decodes (at most a few passes: an escape escaped again is still read).
+fn decodings(text: &str) -> Vec<String> {
+    let mut stages = vec![text.to_string()];
+    for _ in 0..4 {
+        let next = entities(&unescaped(&stages[stages.len() - 1]));
+        if stages.contains(&next) {
+            break;
+        }
+        stages.push(next);
+    }
+    stages
+}
+
+/// `text` with `%XX`, JSON's `\uXXXX` (a surrogate pair as one character), `\/`, `\"` and `\\`,
+/// and `&#N;`/`&#xN;` read.
+/// What isn't a whole escape stays as it is.
+fn unescaped(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let hex = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|s| u32::from_str_radix(s, 16).ok());
+    let push = |out: &mut Vec<u8>, c: char| out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(n) = b.get(i + 1..i + 3).filter(|h| h.iter().all(u8::is_ascii_hexdigit)).and_then(hex)
+        {
+            out.push(n as u8);
+            i += 3;
+            continue;
+        }
+        if b[i] == b'\\'
+            && b.get(i + 1) == Some(&b'u')
+            && let Some(n) = b.get(i + 2..i + 6).filter(|h| h.iter().all(u8::is_ascii_hexdigit)).and_then(hex)
+        {
+            let low = (0xD800..0xDC00)
+                .contains(&n)
+                .then(|| b.get(i + 6..i + 12))
+                .flatten()
+                .and_then(|l| (l.starts_with(b"\\u") && l[2..].iter().all(u8::is_ascii_hexdigit)).then(|| hex(&l[2..])).flatten());
+            match low.filter(|l| (0xDC00..0xE000).contains(l)) {
+                Some(l) => {
+                    push(&mut out, char::from_u32(0x10000 + ((n - 0xD800) << 10) + (l - 0xDC00)).unwrap_or('\u{fffd}'));
+                    i += 12;
+                }
+                None => {
+                    push(&mut out, char::from_u32(n).unwrap_or('\u{fffd}'));
+                    i += 6;
+                }
+            }
+            continue;
+        }
+        if b[i] == b'\\'
+            && let Some(&c) = b.get(i + 1).filter(|c| matches!(c, b'/' | b'"' | b'\\'))
+        {
+            out.push(c);
+            i += 2;
+            continue;
+        }
+        if b[i] == b'&'
+            && b.get(i + 1) == Some(&b'#')
+            && let Some(end) = b.get(i + 2..).and_then(|r| r.iter().take(10).position(|&c| c == b';'))
+        {
+            let digits = &b[i + 2..i + 2 + end];
+            let n = match digits.first() {
+                Some(b'x' | b'X') => hex(&digits[1..]),
+                _ => std::str::from_utf8(digits).ok().and_then(|s| s.parse().ok()),
+            };
+            if let Some(c) = n.and_then(char::from_u32) {
+                push(&mut out, c);
+                i += end + 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -469,5 +831,156 @@ mod tests {
         // A refused answer's own header.
         let headers = vec![("Retry-After".to_string(), "12".to_string())];
         assert_eq!(Failure::answered("u", 429, &headers, b"").message, "http status: 429 (retry after 12 s)");
+    }
+
+    /// A credential too short to look for leaves the answer out, saying so (#3892), and a header
+    /// that holds it goes; a long one is looked for, its clean answer kept.
+    #[test]
+    fn a_short_credential_leaves_the_answer_out() {
+        let refusal = |secret: &str| {
+            Failure::answered(
+                "https://x.org/a",
+                403,
+                &[("x-request-id".into(), "R-77 for PIN1".into()), ("retry-after".into(), "30".into())],
+                b"Access denied for 1 user",
+            )
+            .without_echo(b"Access denied for 1 user", &[secret.to_string()], &[])
+        };
+        for short in ["1", "pin1", "+", "%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F"] {
+            let f = refusal(short);
+            assert_eq!(f.text(), format!("http status: 403: {TOO_SHORT}"), "{short}");
+        }
+        let f = refusal("pin1");
+        let headers = &f.answer.as_ref().unwrap().headers;
+        assert_eq!(headers, &[("retry-after".to_string(), "30".to_string())]);
+        assert_eq!(refusal("a-long-token-998877").text(), "http status: 403: Access denied for 1 user");
+        // An address's key that short isn't known to be a login (a `pageToken=2`): not looked
+        // for under 4 letters and digits, and only whole from 4; the answer and headers stay.
+        let keyed = |key: &str, body: &[u8]| {
+            Failure::answered("https://x.org/a", 403, &[("x-request-id".into(), "R-77 for PIN1".into())], body).without_echo(
+                body,
+                &[],
+                &[key.to_string()],
+            )
+        };
+        let f = keyed("2", b"Access denied for 2 users");
+        assert_eq!((f.text().as_str(), f.header("x-request-id")), ("http status: 403: Access denied for 2 users", Some("R-77 for PIN1")));
+        assert_eq!(keyed("pin7", b"Access denied").text(), "http status: 403: Access denied");
+        assert_eq!(keyed("pin7", b"Bad pin7").text(), format!("http status: 403: {WITHHELD}"));
+    }
+
+    fn secrets(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A refusal's text says what the server answered after its status, and the status and the
+    /// wait still read back from it (#3892).
+    #[test]
+    fn text_adds_the_answer_after_the_status() {
+        let body = br#"{"code":"harmony.RequestValidationError","description":"Error: average=time is not supported"}"#;
+        let f = Failure::answered("", 400, &h(&[("content-type", "application/json")]), body);
+        assert_eq!(f.message, "http status: 400", "the message, which diagnostics record, stays the status");
+        let text = f.text();
+        assert_eq!(text, "http status: 400: code: harmony.RequestValidationError; description: Error: average=time is not supported");
+        assert_eq!(crate::cache::http_status(&text), Some(400));
+        // A page says its title; no body, the status alone.
+        let page = Failure::answered("", 403, &h(&[("content-type", "text/html")]), b"<html><title>Access denied</title><p>x</p>");
+        assert_eq!(page.text(), "http status: 403: Access denied");
+        assert_eq!(Failure::answered("", 404, &[], b"").text(), "http status: 404");
+        assert_eq!(Failure::new("", "http status: 500").text(), "http status: 500");
+        // A JSON value's markup goes, written or escaped; a `<` that opens no tag stays.
+        let tagged = |body: &[u8]| Failure::answered("", 403, &[], body).excerpt().map(str::to_string);
+        assert_eq!(tagged(br#"{"message":"<b>Access denied</b>"}"#).as_deref(), Some("message: Access denied"));
+        assert_eq!(tagged(br#"{"message":"<b>Access</b> denied"}"#).as_deref(), Some("message: Access denied"));
+        assert_eq!(tagged(br#"{"message":"x < y and y > z"}"#).as_deref(), Some("message: x < y and y > z"));
+        assert_eq!(tagged(br#"{"message":"a <b"}"#).as_deref(), Some("message: a <b"));
+        // A line or block break leaves a space: two scopes stay two words.
+        assert_eq!(
+            tagged(br#"{"message":"Required scopes:<br/>read<BR>download<p>more</p>"}"#).as_deref(),
+            Some("message: Required scopes: read download more")
+        );
+        // JSON as words, nested names joined; JSON cut short as it came.
+        let nested = Failure::answered("", 400, &[], br#"[{"error":{"code":7,"ok":false,"why":null,"msgs":["a","b"]}}]"#);
+        assert_eq!(nested.excerpt(), Some("error.code: 7; error.msgs: a; error.msgs: b; error.ok: false"));
+        assert_eq!(Failure::answered("", 400, &[], br#"{"error": "cut"#).excerpt(), Some(r#"{"error": "cut"#));
+        // The wait the server asked for stays last; words in the answer can't ask for one, nor
+        // say the connection dropped.
+        let _turn = crate::cache::turn();
+        for said in ["busy (retry after 9 s)", "busy (the connection dropped, tries: 3)"] {
+            let busy = Failure::answered("", 503, &h(&[("retry-after", "30")]), said.as_bytes());
+            let text = busy.text();
+            assert!(text.starts_with("http status: 503: busy [") && text.ends_with("] (retry after 30 s)"), "{text}");
+            assert_eq!(crate::cache::http_status(&text), Some(503));
+            assert_eq!(crate::cache::retry_after(&text), Some(std::time::Duration::from_secs(30)));
+            assert!(!crate::cache::connection_dropped(&text), "{text}");
+            let unasked = Failure::answered("", 500, &[], said.as_bytes()).text();
+            assert_eq!(crate::cache::retry_after(&unasked), None, "{unasked}");
+            assert!(!crate::cache::connection_dropped(&unasked), "{unasked}");
+        }
+    }
+
+    /// An answer that repeats a credential the request sent, in any spelling, is left out whole
+    /// and the text says so; one that doesn't keeps its excerpt (#3892).
+    #[test]
+    fn an_answer_repeating_a_credential_is_left_out() {
+        let sent = secrets(&["Bearer ab/cd-7788-token", "ab/cd-7788-token"]);
+        for echoed in [
+            "bad token ab/cd-7788-token",
+            "bad token ab%2Fcd-7788-token",
+            "bad token ab%2fcd-7788-token",
+            "bad token ab%252Fcd-7788-token",
+            r#"{"t":"ab\/cd-7788-token"}"#,
+            "<p>ab&#47;cd&#x2d;7788&amp;token</p>",
+            "bad token AB CD 7788 TOKEN",
+            "bad token (ab)/(cd)-7788-tok…",
+            "starts bcd-7788-toke",
+        ] {
+            let f = Failure::answered("", 401, &[], echoed.as_bytes()).without_echo(echoed.as_bytes(), &sent, &[]);
+            assert!(f.excerpt().is_none(), "{echoed}");
+            assert_eq!(f.text(), format!("http status: 401: {WITHHELD}"), "{echoed}");
+        }
+        for clean in ["the token has expired", "bad token ab/cd", r"%41%zz \u12 &#;"] {
+            let f = Failure::answered("", 401, &[], clean.as_bytes()).without_echo(clean.as_bytes(), &sent, &[]);
+            assert_eq!(f.excerpt(), Some(clean), "{clean}");
+        }
+        // A header that repeats it goes; the others stay.
+        let headers = h(&[("server", "nginx"), ("x-request-id", "ab%2Fcd-7788-token")]);
+        let f = Failure::answered("", 401, &headers, b"expired").without_echo(b"expired", &sent, &[]);
+        assert_eq!((f.header("server"), f.header("x-request-id"), f.excerpt()), (Some("nginx"), None, Some("expired")));
+        // Past the excerpt, in the body read: still left out.
+        let long = format!("{} ab/cd-7788-token", "x ".repeat(300));
+        assert!(Failure::answered("", 400, &[], long.as_bytes()).without_echo(long.as_bytes(), &sent, &[]).excerpt().is_none());
+        // A named reference for a letter the credential has: its ASCII letters and digits are
+        // still in order. A refusal that doesn't repeat it keeps its answer.
+        let cafe = secrets(&[&rustgis_data::address::percent_decode("caf%C3%A942")]);
+        assert!(echoes(&[r#"{"message":"Invalid key: caf&eacute;42"}"#], &cafe));
+        assert!(!echoes(&[r#"{"message":"Invalid key"}"#], &cafe));
+        // Reference-shaped text that is the credential itself is compared as written too.
+        let shaped = secrets(&["Z9q7X6p5K4n3"]);
+        assert!(echoes(&["Invalid key &Z9q7X6p5K4n3;"], &shaped));
+        assert!(!echoes(&["Invalid key &amp; try again"], &shaped));
+        // Its base64 (either alphabet, padded or not) and its hex.
+        let token = secrets(&["tok-3f9a1c77e2b4"]);
+        assert!(echoes(&["key dG9rLTNmOWExYzc3ZTJiNA== rejected"], &token));
+        assert!(echoes(&["key dG9rLTNmOWExYzc3ZTJiNA rejected"], &token));
+        assert!(echoes(&["key 746f6b2d33663961316337376532623 rejected"], &token));
+        assert!(!echoes(&["key rejected: try again later"], &token));
+        // As written too: decoding `%ab` mustn't hide `abKey42`.
+        assert!(echoes(&["bad key %abKey42"], &secrets(&["abKey42"])));
+        // Each stage between: `%25%61%62…` reads as `%abKey42` before `%ab` is read again.
+        assert!(echoes(&["bad key %25%61%62%4B%65%79%34%32"], &secrets(&["abKey42"])));
+        // The one named reference that stands for ASCII letters is read.
+        assert!(echoes(&["seed&fjlig;42xyz0123"], &secrets(&["seedfj42xyz0123"])));
+        assert!(!echoes(&["seed&eacute;42 later"], &secrets(&["seedfj42xyz0123"])));
+        // From 4 letters and digits, whole; a letter as a JSON escape is read.
+        assert!(echoes(&["key abcd"], &secrets(&["abcd"])));
+        assert!(!echoes(&["key abc"], &secrets(&["abcd"])));
+        assert!(echoes(&["said \\u0061bcd"], &secrets(&["abcd"])));
+        assert!(!echoes(&["said \\u0061bc"], &secrets(&["abcd"])));
+        // Fewer, or punctuation alone, isn't looked for here ([`Failure::without_echo`] leaves
+        // the answer out for a sent one).
+        assert!(!echoes(&["said !!!"], &secrets(&["!!!"])));
+        assert!(!echoes(&["page 2"], &secrets(&["2"])));
+        assert!(!echoes(&["anything"], &[]));
     }
 }
