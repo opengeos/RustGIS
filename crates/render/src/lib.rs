@@ -8078,11 +8078,15 @@ fn render_frame(
                                     // A place past those as built is one of them again, in the
                                     // same order, in a later form. A polygon's that no longer stacks
                                     // (turned by an expression, or on a course, since) keeps that
-                                    // place, on one line.
+                                    // place, on one line. So does a point's whose form this size has
+                                    // no more (an expression lowered it, or its text no longer
+                                    // stacks): the place it took, as built; one with no other forms
+                                    // at all (no minimum or stacking any more) goes back to its own.
                                     let each = slots.len() + 1;
                                     if won_place >= each {
                                         let form = won_place / each;
                                         if reshapes && form < forms.count() {
+                                            // (At most 8 forms: it always fits.)
                                             lock_form = u8::try_from(form).unwrap_or(0);
                                             won_place %= each;
                                         } else if may_stack && !is_point {

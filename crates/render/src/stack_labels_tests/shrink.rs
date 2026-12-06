@@ -5,7 +5,7 @@ use super::*;
 
 const SIZE: f32 = 12.0;
 const LEAST: f32 = 6.0;
-/// The sizes tried between `SIZE` and `LEAST`.
+/// The three sizes tried below `SIZE`, `LEAST` last.
 const SMALLER: [f32; 3] = [10.0, 8.0, LEAST];
 
 /// A map with one town of size `SIZE` whose label shrinks down to `LEAST`.
@@ -150,6 +150,30 @@ fn a_lock_names_the_place_and_the_size_it_took() {
         assert!((l.size - size).abs() < 0.01, "form {form}: {}", l.size);
         assert!(l.center_x() < own.center_x() - 10.0, "form {form}, to the left of its own place: {l:?} {own:?}");
     }
+}
+
+/// A lock that took the smallest size, replayed once an expression has lowered the label's size so
+/// that this form is gone (7 down to 6 has one step): the place it took, as built, not its own.
+#[test]
+fn a_lock_whose_form_is_gone_keeps_its_place_as_built() {
+    let (mut m, id) = shrinking(NAME, false);
+    class(&mut m, id).other_positions = true;
+    class(&mut m, id).by.size = Some("12".into());
+    let v = view();
+    m.label_display.locked = true;
+    placed(&mut m, &v, NAME);
+    for (_, w) in m.label_lock.as_mut().unwrap() {
+        w.place = 3 * 9 + 2;
+    }
+    let taken = placed(&mut m.clone(), &v, NAME).unwrap();
+    assert!((taken.size - 6.0).abs() < 0.01, "the third step down: {}", taken.size);
+    class(&mut m, id).by.size = Some("7".into());
+    let l = placed(&mut m, &v, NAME).unwrap();
+    assert!((l.size - 7.0).abs() < 0.01, "as built: {}", l.size);
+    let mut own = m.clone();
+    (own.label_display.locked, own.label_lock) = (false, None);
+    let own = placed(&mut own, &v, NAME).unwrap();
+    assert!(l.center_x() < own.center_x() - 10.0, "still round the point, to the left of its own place: {l:?} {own:?}");
 }
 
 #[test]

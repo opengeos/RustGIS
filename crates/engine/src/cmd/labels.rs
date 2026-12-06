@@ -286,7 +286,7 @@ pub fn commands() -> Vec<C> {
                 Some(_) => return Err("stack must be true or false".into()),
             };
             // A point's label that fits nowhere at its size tries smaller ones down to this (#3898):
-            // null off.
+            // null off. (None: not given; Some(None): null; Some(Some(size)): a size.)
             let min_size = match p.get("minSize") {
                 None => None,
                 Some(Value::Null) => Some(None),
