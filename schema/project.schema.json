@@ -1372,6 +1372,7 @@
           "shaded-relief-adapt",
           "heat-map",
           "raster-relief-preset",
+          "point-clusters",
           "layout-element-anchor"
         ],
         "type": "string"
@@ -1556,6 +1557,7 @@
     "shaded-relief-adapt",
     "heat-map",
     "raster-relief-preset",
+    "point-clusters",
     "layout-element-anchor"
   ],
   "x-rustgis-reads-format": 2,
