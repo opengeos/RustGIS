@@ -6505,4 +6505,107 @@ mod tests {
         assert_eq!((r.bands[0].stats.count, r.bands[0].stats.min, r.bands[0].stats.max), (94_898_176, 0.0, 0.0));
         assert_eq!(r.bands[0].stats.categories.as_deref(), Some(&[0.0][..]));
     }
+
+    /// A 2 × 2 Int16 GeoTIFF of `values`, no-data -9999, with `xml` in its GDAL metadata tag.
+    fn int16_tiff(values: &[i16; 4], xml: Option<&str>) -> Vec<u8> {
+        use tiff::encoder::{TiffEncoder, colortype};
+        let mut out = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut out).unwrap();
+            let mut img = enc.new_image::<colortype::GrayI16>(2, 2).unwrap();
+            let e = img.encoder();
+            e.write_tag(Tag::ModelPixelScaleTag, &[0.5f64, 0.5, 0.0][..]).unwrap();
+            e.write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 10.0, 50.0, 0.0][..]).unwrap();
+            e.write_tag(Tag::GeoKeyDirectoryTag, &[1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326][..]).unwrap();
+            e.write_tag(Tag::Unknown(42113), "-9999").unwrap();
+            if let Some(xml) = xml {
+                e.write_tag(Tag::Unknown(42112), xml).unwrap();
+            }
+            img.write_data(values).unwrap();
+        }
+        out.into_inner()
+    }
+
+    /// A band's scale and offset in the file's GDAL metadata (WaPOR's 0.1) are kept, said as not
+    /// applied, and applied by `to_physical`: 28 is 2.8, no-data stays -9999, and the raster is
+    /// Float32 with its statistics in those units. A file without one says nothing and changes
+    /// nothing.
+    #[test]
+    fn a_bands_scale_puts_its_values_in_physical_units() {
+        let xml = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="OFFSET" sample="0" role="offset">0</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[28, -9999, 46, 3], Some(xml))), "aeti").unwrap();
+        assert_eq!((r.data_type.as_str(), r.bands[0].data.as_slice()), ("Int16", &[28.0, -9999.0, 46.0, 3.0][..]));
+        assert_eq!(r.lost, ["its GDAL metadata: 1 scale or offset(s) not applied: the values are as stored"]);
+        let said = r.to_physical();
+        assert_eq!(said, ["band 1 scaled by 0.1 (GDAL metadata), values in physical units, Float32"]);
+        assert!(r.lost.is_empty() && r.rounded.is_empty() && r.pending_scales().is_empty(), "{:?}", r.lost);
+        assert_eq!((r.data_type.as_str(), r.nodata), ("Float32", Some(-9999.0)));
+        assert_eq!(r.bands[0].data, [2.8f32, -9999.0, 4.6, 0.3]);
+        let st = &r.bands[0].stats;
+        assert_eq!((st.count, st.min, st.max), (3, f64::from(0.3f32), f64::from(4.6f32)));
+        // Applied once: a second call changes nothing.
+        assert!(r.to_physical().is_empty());
+        assert_eq!(r.bands[0].data[0], 2.8);
+        let mut plain = read(std::io::Cursor::new(int16_tiff(&[28, -9999, 46, 3], None)), "plain").unwrap();
+        assert!(plain.lost.is_empty() && plain.to_physical().is_empty());
+        assert_eq!((plain.data_type.as_str(), plain.bands[0].data[0]), ("Int16", 28.0));
+    }
+
+    /// The pair in a `.aux.xml` sidecar is read as the tag's, and replaces the tag's for its band; one
+    /// for a band the raster hasn't is said.
+    #[test]
+    fn a_sidecars_scale_is_applied_as_the_files_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("twi.tif");
+        let tag = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.5</Item></GDALMetadata>"#;
+        std::fs::write(&path, int16_tiff(&[524, -9999, 2230, 0], Some(tag))).unwrap();
+        std::fs::write(
+            dir.path().join("twi.tif.aux.xml"),
+            r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.01</Scale></PAMRasterBand><PAMRasterBand band="2"><Scale>2</Scale></PAMRasterBand></PAMDataset>"#,
+        )
+        .unwrap();
+        let mut r = super::super::read_path(&path).unwrap();
+        assert_eq!(r.lost.len(), 3, "{:?}", r.lost);
+        assert_eq!(r.to_physical(), ["band 1 scaled by 0.01 (.aux.xml sidecar), values in physical units, Float32"]);
+        // A band the raster hasn't has nowhere to take its scale, and that stays said.
+        assert_eq!(r.lost, ["its .aux.xml sidecar: a scale or offset for 1 band(s) it doesn't have (it has 1) left out"]);
+        assert_eq!(r.bands[0].data, [5.24f32, -9999.0, 22.3, 0.0]);
+    }
+
+    /// A band whose values are classes, and a scale of 0 or that isn't finite, stay as stored, and
+    /// say which band and why; a valid value scaled onto the no-data value is no-data, counted with
+    /// its code, and one `f32` doesn't hold once scaled is counted as rounded.
+    #[test]
+    fn a_scale_that_cant_apply_is_said_and_one_that_loses_values_counts_them() {
+        let classes =
+            r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="CLASS_3">Forest</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[3, 3, 3, 3], Some(classes))), "classes").unwrap();
+        assert!(r.to_physical().is_empty());
+        assert_eq!(
+            r.lost,
+            [
+                "its GDAL metadata: band 1 isn't scaled (scaled by 0.1), as its values are classes, which are named: its values are as stored"
+            ]
+        );
+        assert_eq!((r.data_type.as_str(), r.bands[0].data[0]), ("Int16", 3.0));
+        for (scale, why) in [("0", "its scale is 0"), ("NaN", "isn't a finite number")] {
+            let xml = format!(r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">{scale}</Item></GDALMetadata>"#);
+            let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 2, 3, 4], Some(&xml))), "odd").unwrap();
+            assert!(r.to_physical().is_empty());
+            assert!(r.lost.len() == 1 && r.lost[0].text.contains("band 1 isn't scaled") && r.lost[0].text.contains(why), "{:?}", r.lost);
+            assert_eq!(r.bands[0].data, [1.0, 2.0, 3.0, 4.0]);
+        }
+        // 1 - 10000 lands on -9999.
+        let onto = r#"<GDALMetadata><Item name="OFFSET" sample="0" role="offset">-10000</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 2, -9999, 4], Some(onto))), "onto").unwrap();
+        assert_eq!(r.to_physical().len(), 1);
+        assert_eq!(r.bands[0].data, [-9999.0, -9998.0, -9999.0, -9996.0]);
+        assert_eq!(r.bands[0].stats.count, 2);
+        assert!(r.lost.iter().any(|l| l.loss == Some(crate::loss::LossCode::DroppedValue) && l.text.starts_with("1 value(s) scaled onto")));
+        // A scale past f32's range: the values that overflow are counted.
+        let huge = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">1e300</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 0, -9999, 2], Some(huge))), "huge").unwrap();
+        r.to_physical();
+        assert_eq!(r.rounded, [2]);
+    }
 }

@@ -795,6 +795,30 @@ pub fn decode_tile(header: &Sparse, layout: &Layout, level: usize, index: u32, b
 
 /// [`decode_tile`], with the samples `f32` rounded marked ([`Tile::rounded`]).
 pub fn decode_tile_counted(header: &Sparse, layout: &Layout, level: usize, index: u32, bytes: Vec<u8>) -> Result<Tile> {
+    decode_tile_as(header, layout, level, index, bytes, false)
+}
+
+/// The scale and offset each band of the file is read with when its values are put in physical
+/// units, by band from 0, as [`super::Raster::to_physical`] decides for a raster read from it:
+/// `None` for a band without one, or whose values are indexes (a palette image's, a band whose
+/// classes are named), the alpha band, and one whose scale is 0 or not finite.
+pub fn tile_scalings(layout: &Layout) -> Vec<Option<super::pam::Scaling>> {
+    let Some(described) = &layout.described else { return Vec::new() };
+    let alpha = layout.color.alpha(layout.bands).map(|(a, _)| a);
+    (0..layout.bands)
+        .map(|i| {
+            let band = described.band(i + 1)?;
+            let indexed = layout.palette.is_some() || !band.categories.is_empty() || alpha == Some(i);
+            band.scaling().filter(|s| !indexed && s.refused().is_none())
+        })
+        .collect()
+}
+
+/// [`decode_tile_counted`], with each band's values scaled by its scale and offset when `scaled`
+/// ([`tile_scalings`]), as [`super::Raster::to_physical`] scales a raster read from the file: a
+/// value that lands on the no-data value becomes no-data (NaN), and one `f32` doesn't hold once
+/// scaled is marked rounded.
+pub fn decode_tile_as(header: &Sparse, layout: &Layout, level: usize, index: u32, bytes: Vec<u8>, scaled: bool) -> Result<Tile> {
     let l = layout.levels.get(level).ok_or_else(|| err("no such level"))?;
     let at = *l.offsets.get(index as usize).ok_or_else(|| err("no such tile"))?;
     let r = header.clone().with(at, bytes).reader();
@@ -853,6 +877,28 @@ pub fn decode_tile_counted(header: &Sparse, layout: &Layout, level: usize, index
         for band in &mut out {
             for v in band.iter_mut().filter(|v| **v == nd) {
                 *v = f32::NAN;
+            }
+        }
+    }
+    let scalings = if scaled { tile_scalings(layout) } else { Vec::new() };
+    if scalings.iter().any(Option::is_some) {
+        let whole = !layout.data_type.starts_with("Float");
+        let nd = layout.nodata.map(|v| v as f32);
+        for (b, band) in out.iter_mut().enumerate() {
+            // A band's chunk, stored apart, is a tile of its plane.
+            let file_band = if layout.planar { (index / l.tiles().max(1)) as usize } else { b };
+            let Some(s) = scalings.get(file_band).copied().flatten() else { continue };
+            for (i, v) in band.iter_mut().enumerate().filter(|(_, v)| v.is_finite()) {
+                let (f, held) = s.apply(*v, whole);
+                *v = if nd == Some(f) { f32::NAN } else { f };
+                if !held {
+                    if rounded.is_empty() {
+                        rounded = vec![vec![0u64; (tw * th).div_ceil(64)]; nb];
+                    }
+                    if let Some(w) = rounded.get_mut(b).and_then(|bits| bits.get_mut(i / 64)) {
+                        *w |= 1 << (i % 64);
+                    }
+                }
             }
         }
     }
@@ -1765,5 +1811,32 @@ pub(crate) mod tests {
             })
             .collect();
         (l, values)
+    }
+
+    /// A tile decoded in physical units is scaled as a raster read from the file is: by its
+    /// band's pair, NaN where the file has no data, and not at all for a palette image or when
+    /// not asked.
+    #[test]
+    fn a_tile_is_scaled_as_the_raster_is() {
+        use super::super::pam::{Pam, PamBand};
+        let file = example_with(&Example { size: 32, tile: 16, no_overviews: true, ..Example::default() });
+        let s = Sparse::default().with(0, file.clone());
+        let Ok(Parse::Done(mut l)) = layout(&s) else { panic!("not a COG") };
+        let (at, n) = (l.levels[0].offsets[0] as usize, l.levels[0].counts[0] as usize);
+        let stored = decode_tile_as(&s, &l, 0, 0, file[at..at + n].to_vec(), true).unwrap();
+        l.described =
+            Some(Pam { bands: vec![PamBand { band: 1, scale: Some(0.5), offset: Some(1.0), ..PamBand::default() }], ..Pam::default() });
+        assert_eq!(decode_tile_as(&s, &l, 0, 0, file[at..at + n].to_vec(), false).unwrap(), stored);
+        let scaled = decode_tile_as(&s, &l, 0, 0, file[at..at + n].to_vec(), true).unwrap();
+        let expected: Vec<f32> = stored.bands[0].iter().map(|v| v * 0.5 + 1.0).collect();
+        assert_eq!(scaled.bands[0], expected);
+        assert!(scaled.rounded.is_empty());
+        // Its cell (3, 0) holds 3: with no-data 2.5, 3 × 0.5 + 1 lands on it, and is no data.
+        l.nodata = Some(2.5);
+        let landed = decode_tile_as(&s, &l, 0, 0, file[at..at + n].to_vec(), true).unwrap();
+        assert!(landed.bands[0][3].is_nan() && landed.bands[0][4] == 3.0, "{:?}", &landed.bands[0][..5]);
+        l.nodata = None;
+        l.palette = Some(vec![[0, 0, 0, 255]; 256]);
+        assert_eq!(decode_tile_as(&s, &l, 0, 0, file[at..at + n].to_vec(), true).unwrap(), stored);
     }
 }
