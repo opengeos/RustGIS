@@ -251,8 +251,10 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     // Per field, what converting the pasted values cut, and the values that aren't null but that
     // the field can't hold.
     let mut unfit = vec![(Cuts::default(), 0usize); l.dataset.fields.len()];
+    let mut wrong_shape = 0usize;
     for (_, geometry, values) in src.features.into_iter().map(Feature::into_parts) {
         if geometry.as_ref().is_some_and(|g| want != GeometryType::None && g.kind() != want) {
+            wrong_shape += 1;
             continue;
         }
         next = next.saturating_add(1);
@@ -281,11 +283,13 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     let features = |n: usize| if n == 1 { "1 feature".to_string() } else { format!("{n} features") };
     use rustgis_data::loss::{LossCode, Note};
     let mut notices = Vec::new();
-    if unplaced > 0 {
-        let (have, they) = if unplaced == 1 { ("has", "it wasn't") } else { ("have", "they weren't") };
+    let dropped = unplaced.saturating_add(wrong_shape);
+    if dropped > 0 {
+        let what = if wrong_shape == 0 { "a place" } else { "a geometry type or place" };
+        let (have, they) = if dropped == 1 { ("has", "it wasn't") } else { ("have", "they weren't") };
         notices.push(Note::loss(
             LossCode::DroppedFeature,
-            format!("Paste: {} {have} a place that layer {name} ({}) can't hold, so {they} pasted", features(unplaced), own.label()),
+            format!("Paste: {} {have} {what} that layer {name} ({}) can't hold, so {they} pasted", features(dropped), own.label()),
         ));
     }
     for (f, (cuts, n)) in l.dataset.fields.iter().zip(unfit) {
@@ -346,6 +350,46 @@ fn copy_path(s: &mut Session, p: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_shape_paste_reports_skipped_rows() {
+        use rustgis_data::{Geometry, loss::LossCode};
+        use rustgis_geom::Coord;
+        for surface in [false, true] {
+            for lossy in [false, true] {
+                let (mut s, _, _file) = crate::cmd::select::point_fixture().unwrap();
+                s.run("layer.template", &json!({"template":"points","name":"Target"})).unwrap();
+                let target = s.active_layer.unwrap();
+                if surface {
+                    s.run("edit.elevation", &json!({"mode":"surface","surface":"image"})).unwrap();
+                }
+                let mut data = Dataset::new("mixed", GeometryType::None, Vec::new());
+                data.push(Some(Geometry::Point(Coord::new(10.015, 45.995))), Vec::new());
+                if lossy {
+                    data.push(Some(Geometry::Line(vec![vec![Coord::new(10., 46.), Coord::new(10.01, 45.99)]])), Vec::new());
+                }
+                s.clipboard = Some(Clipboard { data });
+                let mark = s.notice_mark();
+                let params = json!({"layer":target});
+                let out = if surface {
+                    let read = super::super::reads::read_ahead(&mut s, "edit.paste", &params)
+                        .unwrap()
+                        .run(&crate::analysis::control::Control::new())
+                        .unwrap();
+                    super::super::reads::read_land(&mut s, read).unwrap()
+                } else {
+                    s.run("edit.paste", &params).unwrap()
+                };
+                assert_eq!(out["pasted"], 1);
+                let losses: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss().is_some()).collect();
+                assert_eq!(losses.len(), usize::from(lossy), "{:?}", s.notices_since(mark));
+                if lossy {
+                    assert_eq!(losses[0].loss(), Some(LossCode::DroppedFeature));
+                    assert!(losses[0].text.contains("1 feature") && losses[0].text.contains("Target"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn sparse_geojson_is_bounded_for_ordinary_paste_and_paste_special() {
