@@ -1288,6 +1288,10 @@ impl ReadPlaces {
             None if !c.is_finite() => {}
             None => ok = false,
         });
+        self.record(e, ok);
+    }
+
+    pub(crate) fn record(&mut self, e: Extent, ok: bool) {
         if ok {
             self.placed += 1;
             self.beyond += usize::from(e.beyond_lonlat());
