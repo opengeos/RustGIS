@@ -373,3 +373,39 @@ fn the_ellipsis_is_not_clipped_away() {
     assert_eq!(marks.len(), 1, "{marks:?}");
     assert!(marks[0].1.contains_rect(marks[0].0), "drawn at {:?}, clipped to {:?}", marks[0].0, marks[0].1);
 }
+
+/// A click below an open long line closes it as the button comes up: the box follows the cursor.
+#[test]
+fn the_cursor_stays_in_view_when_a_click_closes_the_line_above_it() {
+    let line = format!("map.zoomFull {{\"x\":\"{}\"}}", "y".repeat(3000));
+    let mut h = pane(&format!("# a\n{line}\n{}", "# b\n".repeat(60)));
+    turn_on(&mut h);
+    let end = 4 + line.chars().count();
+    select(&mut h, end, end);
+    h.key_press(egui::Key::ArrowLeft);
+    h.run();
+    // Down past the line's end, so short lines show below it.
+    let over = h.get_by_label("Run").rect().top() - 150.0;
+    h.event(egui::Event::PointerMoved(egui::pos2(100.0, over)));
+    h.step();
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -200.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Default::default(),
+    });
+    h.run();
+    let below = egui::pos2(60.0, h.get_by_label("Run").rect().top() - 80.0);
+    h.event(egui::Event::PointerMoved(below));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: below, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.step();
+    }
+    h.run();
+    let at = crate::widgets::cursor_range(&h.ctx, box_id()).map(|r| r.primary.index.0);
+    assert!(at.is_some_and(|i| i > end), "the click was below the long line: {at:?}");
+    let (seen, what) = cursor_in_view(&h);
+    assert!(seen, "{what}");
+}

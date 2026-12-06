@@ -157,6 +157,13 @@ pub(crate) fn open_lines(
     if let Some(found) = find.current_match(script, typing) {
         open.push(lines_of(script, found));
     }
+    // A line that opens or closes moves the cursor's place (a paste ending on a long line, the down
+    // arrow out of an open one, a click released below one), so with the box typed in [`follow`]
+    // then brings the cursor into view.
+    let changed = ctx.data(|d| d.get_temp::<Vec<RangeInclusive<usize>>>(key)).is_some_and(|kept| kept != open);
+    if changed && ctx.memory(|m| m.has_focus(box_id)) {
+        ctx.data_mut(|d| d.insert_temp(follow_key(box_id), true));
+    }
     ctx.data_mut(|d| d.insert_temp(key, open.clone()));
     open
 }
@@ -174,9 +181,7 @@ fn lines_of(script: &str, chars: Range<usize>) -> RangeInclusive<usize> {
 }
 
 /// After the box and its bar: another frame when this frame's keys and clicks changed the lines
-/// `laid` out open. A line that opens or closes moves the cursor's place (a paste ending on a long
-/// line, the down arrow out of an open one), so with the box typed in [`follow`] then brings the
-/// cursor into view.
+/// `laid` out open.
 pub(crate) fn settle(
     ctx: &egui::Context,
     box_id: egui::Id,
@@ -185,9 +190,6 @@ pub(crate) fn settle(
     laid: &[RangeInclusive<usize>],
 ) {
     if open_lines(ctx, box_id, script, find) != laid {
-        if ctx.memory(|m| m.has_focus(box_id)) {
-            ctx.data_mut(|d| d.insert_temp(follow_key(box_id), true));
-        }
         ctx.request_repaint();
     }
 }
@@ -221,7 +223,7 @@ pub(crate) fn beside(ui: &egui::Ui, box_id: egui::Id, out: &TextEditOutput, coll
     }
 }
 
-/// Inside the box's scroll: the cursor brought into view, once asked ([`settle`]).
+/// Inside the box's scroll: the cursor brought into view, once asked ([`open_lines`]).
 pub(crate) fn follow(ui: &egui::Ui, box_id: egui::Id, out: &TextEditOutput) {
     if ui.data_mut(|d| d.remove_temp::<bool>(follow_key(box_id))).is_some()
         && let Some(range) = out.cursor_range
