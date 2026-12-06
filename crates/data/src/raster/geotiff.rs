@@ -6551,6 +6551,26 @@ mod tests {
         assert_eq!((plain.data_type.as_str(), plain.bands[0].data[0]), ("Int16", 28.0));
     }
 
+    /// A strip decoded in place in physical units holds the values the whole file read and put in
+    /// physical units does, no-data included; asked for stored values, it holds those.
+    #[test]
+    fn a_scaled_tile_agrees_with_the_scaled_read() {
+        use super::super::cog::{Parse, decode_tile_as, layout};
+        let xml = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="OFFSET" sample="0" role="offset">5</Item></GDALMetadata>"#;
+        let file = int16_tiff(&[28, -9999, 46, 3], Some(xml));
+        let mut r = read(std::io::Cursor::new(file.clone()), "aeti").unwrap();
+        let stored = r.bands[0].data.clone();
+        r.to_physical();
+        let header = Sparse::default().with(0, file.clone());
+        let Ok(Parse::Done(l)) = layout(&header) else { panic!("not read a strip at a time") };
+        let (at, n) = (l.levels[0].offsets[0] as usize, l.levels[0].counts[0] as usize);
+        let tile = |scaled: bool| decode_tile_as(&header, &l, 0, 0, file[at..at + n].to_vec(), scaled).unwrap().bands[0].clone();
+        // The tile holds no data as NaN where the raster keeps the no-data value.
+        let as_tile = |v: &[f32]| v.iter().map(|v| if *v == -9999.0 { f32::NAN } else { *v }).map(f32::to_bits).collect::<Vec<_>>();
+        assert_eq!(tile(true).iter().take(4).map(|v| v.to_bits()).collect::<Vec<_>>(), as_tile(&r.bands[0].data));
+        assert_eq!(tile(false).iter().take(4).map(|v| v.to_bits()).collect::<Vec<_>>(), as_tile(&stored));
+    }
+
     /// The pair in a `.aux.xml` sidecar is read as the tag's, and replaces the tag's for its band; one
     /// for a band the raster hasn't is said.
     #[test]
