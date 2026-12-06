@@ -616,6 +616,9 @@ impl Style {
         if let Some(h) = self.heat.as_ref().filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Point) {
             let mut a = layer.aggregation.take().unwrap_or_else(|| crate::effects::Aggregation::bins(true, 24.0));
             a.heat = Some(h.clone());
+            // A heat map takes the clusters' place, keeping none of their settings, as
+            // `layer.aggregation` does.
+            a.cluster = None;
             layer.aggregation = Some(a);
         } else if self.renderer.is_some() && layer.aggregation.as_ref().is_some_and(|a| a.heat.is_some() || a.cluster.is_some()) {
             // Clusters too: in QGIS a point cluster renderer is the layer's renderer.

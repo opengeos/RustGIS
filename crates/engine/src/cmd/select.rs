@@ -155,15 +155,14 @@ fn apply(s: &mut Session, id: u32, rows: Vec<usize>, m: Mode) {
     let rows: Vec<usize> = rows.into_iter().filter(|r| *r < n).collect();
     match m {
         Mode::New => l.selection = rows,
-        Mode::Add => {
-            for r in rows {
-                if !l.selection.contains(&r) {
-                    l.selection.push(r);
-                }
-            }
+        // Kept sorted and without repeats below, so a large set of rows (a cluster, a rectangle)
+        // costs no search of the selection for each.
+        Mode::Add => l.selection.extend(rows),
+        Mode::Remove | Mode::Subset => {
+            let rows: std::collections::HashSet<usize> = rows.into_iter().collect();
+            let keep = m == Mode::Subset;
+            l.selection.retain(|r| rows.contains(r) == keep);
         }
-        Mode::Remove => l.selection.retain(|r| !rows.contains(r)),
-        Mode::Subset => l.selection.retain(|r| rows.contains(r)),
     }
     l.normalize_selection();
 }

@@ -64,8 +64,13 @@ fn zoomed_out_the_points_join() {
     // 80 px apart at 10 m a pixel stays apart; at 40 m a pixel they are 20 px apart and join.
     let c = Cluster { distance: 40.0, size: 10.0, fill: Some(Rgba::rgb(220, 20, 20)), count: None, ..Cluster::default() };
     let mut m = points(&[0.0, 80.0], c);
+    let own = m.layers[0].symbol(0).fill;
     let near = render(&mut m, &view(10.0)).unwrap();
-    assert!(at(&near, 0).red() < 200 || at(&near, 0).green() > 40, "drawn alone: {:?}", at(&near, 0));
+    // Each drawn alone, in the layer's own symbol, not the cluster's red.
+    for x in [0, 80] {
+        let p = at(&near, x);
+        assert!(p.red().abs_diff(own.r()) < 8 && p.green().abs_diff(own.g()) < 8 && p.blue().abs_diff(own.b()) < 8, "{x}: {p:?} {own:?}");
+    }
     let far = render(&mut m, &view(40.0)).unwrap();
     let mid = at(&far, 10);
     assert!(mid.red() > 200 && mid.green() < 40, "{mid:?}");

@@ -4055,7 +4055,7 @@ impl Map {
         limit: usize,
         first_cluster: &mut Option<Vec<usize>>,
     ) -> Vec<(u32, usize)> {
-        let (flat, key, res) = (self.flat(), self.projection.code(), self.camera.res);
+        let (flat, key, res, clip) = (self.flat(), self.projection.code(), self.camera.res, self.view_clip());
         let mut out = Vec::new();
         // Top first, as drawn: a higher depth priority is above whatever the order.
         let mut order: Vec<usize> = (0..self.layers.len()).collect();
@@ -4075,7 +4075,7 @@ impl Map {
             l.projected_in(&flat, &key);
             // Clusters are drawn over the layer's points alone: a click on one reaches all its
             // points, which aren't drawn themselves.
-            let (clustered, in_clusters) = drawn_clusters(l, &rows, res, scale);
+            let (clustered, in_clusters) = drawn_clusters(l, &rows, res, scale, clip);
             for (middle, radius, members) in clustered.iter().rev() {
                 if out.len() >= limit {
                     break;
@@ -4108,11 +4108,17 @@ impl Map {
     /// `scale` (#882 piece 8c), which [`Map::hits_at`] and [`Map::hits_in`] reach by their
     /// clusters' circles; none for a layer not drawn as clusters.
     pub fn clustered_rows(&mut self, id: u32, scale: f64) -> std::collections::HashSet<usize> {
-        let (flat, key, res) = (self.flat(), self.projection.code(), self.camera.res);
+        let (flat, key, res, clip) = (self.flat(), self.projection.code(), self.camera.res, self.view_clip());
         let Some(l) = self.layer_mut(id).filter(|l| l.clusters().is_some()) else { return Default::default() };
         let rows = l.drawn_rows(scale);
         l.projected_in(&flat, &key);
-        drawn_clusters(l, &rows, res, scale).1
+        drawn_clusters(l, &rows, res, scale, clip).1
+    }
+
+    /// View Clipping's centre (longitude/latitude) and distance in metres, when it is on: the
+    /// renderer draws nothing entirely beyond it ([`within_view_distance`]).
+    fn view_clip(&self) -> Option<(Coord, f64)> {
+        self.view.clip_distance.and_then(|d| Some((self.to_lonlat(self.camera.center)?, d)))
     }
 
     /// Layers eligible for map selection, including the visibility and scale of their groups.
@@ -4124,7 +4130,7 @@ impl Map {
     /// Rows of each selectable, visible layer inside a rectangle in the camera's coordinates. A
     /// shape whose kept box ([`Layer::projected_extents`]) misses it isn't read.
     pub fn hits_in(&mut self, e: &Extent, scale: f64) -> Vec<(u32, Vec<usize>)> {
-        let (flat, key, res) = (self.flat(), self.projection.code(), self.camera.res);
+        let (flat, key, res, clip) = (self.flat(), self.projection.code(), self.camera.res, self.view_clip());
         let mut out = Vec::new();
         for l in self.selectable_layers(scale) {
             // Only features drawn: the definition query and the display filters let them through.
@@ -4132,7 +4138,7 @@ impl Map {
             let id = l.id;
             l.projected_in(&flat, &key);
             // A cluster the rectangle reaches brings all its points (#882 piece 8c).
-            let (clustered, in_clusters) = drawn_clusters(l, &rows, res, scale);
+            let (clustered, in_clusters) = drawn_clusters(l, &rows, res, scale, clip);
             let mut hits: Vec<usize> = clustered
                 .iter()
                 // (An empty rectangle, one the projection can't show, reaches none.)
@@ -4162,6 +4168,28 @@ impl Map {
     }
 }
 
+/// Leaves out of `rows` the features of `dataset` entirely beyond `d` metres of `centre` (the
+/// map's view distance, lon/lat): one reaching into it (its box's nearest point within the
+/// distance) is kept, one with no geometry isn't.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "View Clipping's draw distance, tested for each feature every frame: a cut-off, not a measurement, within 0.6% of the ellipsoid's at its edge; the renderer, the map's hit tests and the map view test it alike"
+)]
+pub fn within_view_distance(rows: &mut [bool], dataset: &rustgis_data::Dataset, centre: Coord, d: f64) {
+    // Each box in longitude/latitude, from the dataset's own coordinates: none is drawn when they
+    // can't be converted, as `Layer::projected_in` draws none.
+    let to = dataset.lonlat_conversion().ok();
+    for (r, keep) in rows.iter_mut().enumerate() {
+        if *keep {
+            let e = dataset.features.geometry(r).and_then(|g| to.as_ref().map(|t| t.feature_extent(&g.extent()))).filter(|e| !e.is_empty());
+            *keep = e.is_some_and(|e| {
+                let near = Coord::new(centre.x.clamp(e.min_x, e.max_x), centre.y.clamp(e.min_y, e.max_y));
+                rustgis_geom::haversine_m(centre, near) <= d
+            });
+        }
+    }
+}
+
 /// A layer's clusters of more than one point as the map draws them at `res` map units a pixel
 /// (#882 piece 8c), grouped from its `rows` drawn in its projected copy (made first): each with its
 /// middle, its circle's radius (grown or shrunk with the map at `scale` under a reference scale,
@@ -4173,9 +4201,21 @@ fn drawn_clusters(
     rows: &[bool],
     res: f64,
     scale: f64,
+    clip: Option<(Coord, f64)>,
 ) -> (Vec<((f64, f64), f64, Vec<usize>)>, std::collections::HashSet<usize>) {
     let Some(c) = l.clusters() else { return Default::default() };
     let (distance, size) = c.drawn();
+    // View Clipping leaves out what the renderer leaves out before grouping.
+    let clipped;
+    let rows = match clip {
+        Some((centre, d)) => {
+            let mut r = rows.to_vec();
+            within_view_distance(&mut r, &l.dataset, centre, d);
+            clipped = r;
+            &clipped[..]
+        }
+        None => rows,
+    };
     let mut grouping = effects::ClusterGrouping::new(distance * res);
     let mut went: Vec<(usize, usize)> = Vec::new();
     for (row, g) in l.projected_cache().iter().enumerate() {
@@ -4190,8 +4230,10 @@ fn drawn_clusters(
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
     let mut all = std::collections::HashSet::new();
     for (row, k) in went {
-        if groups[k].count > 1 {
-            members[k].push(row);
+        if let (Some(g), Some(m)) = (groups.get(k), members.get_mut(k))
+            && g.count > 1
+        {
+            m.push(row);
             all.insert(row);
         }
     }
@@ -6082,6 +6124,26 @@ mod tests {
         // Zoomed in until they part, each is its own again.
         m.camera.res = 1.0;
         assert_eq!(m.hit(Coord::new(150.0, 0.0), 5.0, 1e4, |_| true), Some((id, 1)));
+    }
+
+    /// View Clipping leaves out of the clusters what the renderer leaves out: a point drawn
+    /// alone, its neighbour beyond the distance, is hit alone.
+    #[test]
+    fn a_clipped_point_joins_no_cluster() {
+        let mut m = Map::new("Map");
+        m.camera.res = 10.0;
+        let mut d = Dataset::new("towns", GeometryType::Point, vec![]);
+        for x in [900.0, 1100.0] {
+            d.push(Some(Geometry::Point(rustgis_geom::merc_to_lonlat(Coord::new(x, 0.0)))), vec![]);
+        }
+        let id = m.add_dataset(d);
+        let cluster = effects::Cluster { distance: 40.0, size: 10.0, ..effects::Cluster::default() };
+        m.layer_mut(id).unwrap().aggregation =
+            Some(effects::Aggregation { cluster: Some(cluster), ..effects::Aggregation::bins(true, 24.0) });
+        assert_eq!(m.hit_rows(Coord::new(1000.0, 0.0), 5.0, 1e5, |_| true).map(|(_, _, r)| r), Some(vec![0, 1]));
+        m.view.clip_distance = Some(1000.0);
+        assert_eq!(m.hit_rows(Coord::new(900.0, 0.0), 5.0, 1e5, |_| true), Some((id, 0, vec![0])));
+        assert_eq!(m.hit(Coord::new(1000.0, 0.0), 5.0, 1e5, |_| true), None);
     }
 
     #[test]

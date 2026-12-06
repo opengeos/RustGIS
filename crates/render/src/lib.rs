@@ -5311,27 +5311,7 @@ impl Drop for TiltGlint {
     }
 }
 
-/// Leaves out of `rows` the features of `dataset` entirely beyond `d` metres of `centre` (the
-/// map's view distance, lon/lat): one reaching into it (its box's nearest point within the
-/// distance) is kept, one with no geometry isn't.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "View Clipping's draw distance, tested for each feature every frame: a cut-off, not a measurement, within 0.6% of the ellipsoid's at its edge; the renderer and the map view test it alike"
-)]
-pub(crate) fn within_view_distance(rows: &mut [bool], dataset: &rustgis_data::Dataset, centre: Coord, d: f64) {
-    // Each box in longitude/latitude, from the dataset's own coordinates: none is drawn when they
-    // can't be converted, as `Layer::projected_in` draws none.
-    let to = dataset.lonlat_conversion().ok();
-    for (r, keep) in rows.iter_mut().enumerate() {
-        if *keep {
-            let e = dataset.features.geometry(r).and_then(|g| to.as_ref().map(|t| t.feature_extent(&g.extent()))).filter(|e| !e.is_empty());
-            *keep = e.is_some_and(|e| {
-                let near = Coord::new(centre.x.clamp(e.min_x, e.max_x), centre.y.clamp(e.min_y, e.max_y));
-                rustgis_geom::haversine_m(centre, near) <= d
-            });
-        }
-    }
-}
+pub(crate) use rustgis_map::within_view_distance;
 
 /// The terrain's water a frame's Shaded Relief layers draw flat at its level with the even light
 /// of flat ground (#1915), and whether shore tiles it was read from are still on their way (see
