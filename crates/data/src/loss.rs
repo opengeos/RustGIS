@@ -329,6 +329,12 @@ loss_codes! {
         "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).",
         "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8."
     ),
+    AssumedNoQuery => (
+        "assumed.no-query",
+        Assumed,
+        "A layer's definition query could not be read, so RustGIS read every feature of the layer, as if it had no query.",
+        "Fix or clear the layer's definition query (Data › Definition Query)."
+    ),
 }
 
 /// The guide's page of loss codes, which has an entry for each, anchored by its identifier.

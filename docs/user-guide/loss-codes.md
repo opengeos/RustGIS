@@ -398,3 +398,11 @@ The file does not name its text encoding, or names one RustGIS does not read, so
 **Where you see it:** reading a Shapefile or dBASE file without a usable .cpg file, or a DXF drawing without a known code page.
 
 **What to do:** For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8.
+
+### `assumed.no-query` { #assumed.no-query }
+
+A layer's definition query could not be read, so RustGIS read every feature of the layer, as if it had no query.
+
+**Where you see it:** a chart in the Infographics pane (Chart a Layer), Validate Topology, Route, Neighborhood and Simulate Points, when a layer's saved query names a field it no longer has or does not parse.
+
+**What to do:** Fix or clear the layer's definition query (Data › Definition Query).
