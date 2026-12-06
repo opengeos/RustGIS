@@ -75,7 +75,18 @@ impl super::Raster {
 
     /// Checks fresh metadata at the live path when a read starts or its prepared result lands.
     pub fn check_original_file(&self, path: &Path) -> std::result::Result<(), String> {
-        self.original_file_revision()?.check_file(path)
+        self.original_file_revision()?.check_file(path)?;
+        self.source_pam.as_ref().map_or(Ok(()), |revision| revision.check(path))
+    }
+
+    /// Records the adjacent metadata used by the in-place decoder.
+    pub fn set_pam_revision(&mut self, revision: super::pam::Revision) {
+        self.source_pam = Some(revision);
+    }
+
+    /// Compares the stored revisions without any I/O.
+    pub fn matches_pam_revision(&self, revision: &super::pam::Revision) -> bool {
+        self.source_pam.as_ref().is_none_or(|original| original == revision)
     }
 
     /// Whether this raster's pixels came from the file at `revision`, as it was then.

@@ -249,10 +249,9 @@ fn a_tool_reads_a_tiled_file_at_its_full_size() {
     assert_eq!(out.value(0, count), &rustgis_data::Value::Int(1024 * 1024), "every pixel of the file, not of its overview: {names:?}");
 }
 
-/// Held whole as before: a file that fits, and one too large with an `.aux.xml` beside it, which
-/// the in-place reader wouldn't apply.
+/// A file that fits is held whole. A larger file can read its PAM metadata in place.
 #[test]
-fn a_file_that_fits_or_has_a_sidecar_is_held_whole() {
+fn a_file_that_fits_is_held_whole_and_a_larger_file_can_use_pam_in_place() {
     let d = dir("whole");
     let path = checkerboard(&d);
     let mut s = Session::new(Project::default());
@@ -260,11 +259,17 @@ fn a_file_that_fits_or_has_a_sidecar_is_held_whole() {
     s.run("layer.addData", &json!({"path": path})).unwrap();
     assert!(!raster(&s, "checks").tiled);
     assert!(!said(&s, mark).iter().any(|n| n.contains("read in place")), "{:?}", said(&s, mark));
-    std::fs::write(format!("{path}.aux.xml"), "<PAMDataset></PAMDataset>").unwrap();
+    std::fs::write(
+        format!("{path}.aux.xml"),
+        r#"<PAMDataset><PAMRasterBand band="1"><Description>Checks</Description></PAMRasterBand></PAMDataset>"#,
+    )
+    .unwrap();
     let _held = HeldWhole::at(1_000_000);
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": path})).unwrap();
-    assert!(!raster(&s, "checks").tiled, "a sidecar keeps it whole");
+    let layer = raster(&s, "checks");
+    assert!(layer.tiled);
+    assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Checks");
 }
 
 /// A large tiled file whose header reports a loss (here a geographic system without an EPSG

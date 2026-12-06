@@ -308,10 +308,12 @@ impl Plan {
     fn operation(&self, info: &cog::Info) -> Result<rustgis_data::raster::Reprojection, String> {
         #[cfg(not(target_arch = "wasm32"))]
         self.check_file()?;
-        if info.layout.crs != self.original()?.crs {
+        let original = self.original()?;
+        info.check_displayed(original)?;
+        if info.layout.crs != original.crs {
             return Err("the elevation source coordinate system changed; reload it".into());
         }
-        self.prepared.crs.to(self.original()?.crs)
+        self.prepared.crs.to(original.crs)
     }
     fn accept(&mut self, point: Option<cog::Point>) {
         self.prepared.samples.rounded += usize::from(point.as_ref().and_then(|p| p.rounded.first()).copied().unwrap_or(false));

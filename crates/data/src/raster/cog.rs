@@ -242,6 +242,7 @@ pub struct Layout {
     pub nodata: Option<f64>,
     /// The no-data value as the file writes it, whose samples aren't counted as rounded.
     pub(crate) nodata_exact: Option<super::Exact>,
+    sidecar: Option<super::pam::Pam>,
     pub bands: usize,
     pub color: ColorHint,
     pub data_type: &'static str,
@@ -333,6 +334,9 @@ pub fn describe_overview(raster: &mut super::Raster, source: &str, layout: &Layo
     if let Some(described) = &layout.described {
         raster.apply_pam(described, super::pam::GDAL_METADATA);
     }
+    if let Some(sidecar) = &layout.sidecar {
+        raster.apply_tiff_pam(sidecar);
+    }
     raster.source = Some(source.to_string());
 }
 
@@ -382,9 +386,14 @@ fn take_tiles(allowance: &mut usize, n: usize) -> Result<()> {
 
 /// The layout of a tiled GeoTIFF, or of one in strips, from the bytes read so far.
 pub fn layout(bytes: &Sparse) -> Result<Parse> {
+    layout_with_pam(bytes, None)
+}
+
+/// Parse using the adjacent metadata captured before the original-grid reader starts.
+pub fn layout_with_pam(bytes: &Sparse, pam: Option<&super::pam::Pam>) -> Result<Parse> {
     let r = bytes.reader();
     let watch = r.clone();
-    match read_layout(r) {
+    match read_layout(r, pam) {
         Ok(p) => Ok(p),
         Err(e) => match watch.missing() {
             Some((a, b)) => Ok(Parse::Need(a, b)),
@@ -395,7 +404,7 @@ pub fn layout(bytes: &Sparse) -> Result<Parse> {
 
 /// Read the full image header without fetching its pixels, retaining the file metadata that
 /// whole-file and windowed reads need to choose the same default appearance.
-fn read_layout(r: Sparse) -> Result<Parse> {
+fn read_layout(r: Sparse, pam: Option<&super::pam::Pam>) -> Result<Parse> {
     // The same bytes, to tell a tag not read yet from one that is broken.
     let seen = r.clone();
     let rd = super::geotiff::reader(r).map_err(err)?;
@@ -408,7 +417,10 @@ fn read_layout(r: Sparse) -> Result<Parse> {
     let wide_rgb = rd.first_is_wide_rgb();
     let white_is_zero = rd.first_white_is_zero();
     let mut dec = Decoder::new(rd).map_err(err)?.with_limits(limits());
-    let Some(geo) = super::geotiff::cog_geo(&mut dec)? else {
+    if let Some(detail) = pam.and_then(|pam| pam.lost.texts().next()) {
+        return Err(err(format!("its .aux.xml sidecar: {detail}")));
+    }
+    let Some(geo) = super::geotiff::cog_geo(&mut dec, pam)? else {
         return Ok(Parse::NotTiled("a rotated image, or one without coordinates, is read whole".into()));
     };
     let ct = dec.colortype().map_err(err)?;
@@ -750,14 +762,24 @@ fn read_layout(r: Sparse) -> Result<Parse> {
     if levels.is_empty() {
         return Ok(Parse::NotTiled("no image".into()));
     }
+    if let Some(pam) = pam
+        && !geo.2.is_some_and(|value| value.wide().is_finite())
+    {
+        let given = pam.nodata_bands_within(bands);
+        if given > 0 && (given != bands || pam.exact_nodata_within(bands).is_none()) {
+            return Err(err("its .aux.xml sidecar gives different no-data settings across bands. Use a GeoTIFF with one no-data value"));
+        }
+    }
+    let nodata_exact = super::pam::Pam::tiff_nodata(pam, geo.2, bands);
     Ok(Parse::Done(Box::new(Layout {
         levels,
         scan_complete,
         discarded_overviews: mismatched_count != 0 || same_count != 0,
         crs: geo.0,
         transform: geo.1,
-        nodata: geo.2.map(super::Exact::wide),
-        nodata_exact: geo.2,
+        nodata: nodata_exact.map(super::Exact::wide),
+        nodata_exact,
+        sidecar: pam.cloned(),
         bands,
         color,
         data_type,

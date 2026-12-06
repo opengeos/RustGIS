@@ -33,13 +33,29 @@ struct Geo {
     /// An EPSG code that was named but isn't known.
     unknown_epsg: Option<u32>,
     geographic_model: bool,
-    nodata: Option<f64>,
     /// The no-data value exactly as the tag writes it (a whole number past 2^53 stays whole).
     nodata_exact: Option<Exact>,
     /// Why the file's own projection couldn't be read, if it has one.
     custom_error: Option<String>,
     /// `false` for a TIFF with no GeoTIFF tags at all: `transform` is then a stand-in.
     referenced: bool,
+}
+
+impl Geo {
+    fn apply_pam_grid(&mut self, pam: Option<&super::pam::Pam>) {
+        if let Some(pam) = pam {
+            if let Some(grid) = pam.transform {
+                self.transform = grid;
+                self.affine = None;
+                self.referenced = true;
+            }
+            if let Some(crs) = pam.crs {
+                self.crs = Some(crs);
+                self.custom_error = None;
+                self.unknown_epsg = None;
+            }
+        }
+    }
 }
 
 /// Reads the first image's original dimensions, CRS and full affine grid without decoding
@@ -299,14 +315,12 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16]) -> Res
         .flatten()
         .and_then(|v| v.into_string().ok())
         .and_then(|s| Exact::parse(s.trim_matches(|c: char| c == '\0' || c.is_whitespace())));
-    let nodata = nodata_exact.map(Exact::wide);
     Ok(Geo {
         transform,
         affine,
         crs,
         unknown_epsg: code.filter(|_| crs.is_none()),
         geographic_model,
-        nodata,
         nodata_exact,
         custom_error,
         referenced,
@@ -316,8 +330,12 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16]) -> Res
 /// A cloud-optimised GeoTIFF's coordinate system, georeferencing and no-data value, from its first
 /// image (as [`read`] finds them); `None` for a rotated or skewed image, or one with no GeoTIFF
 /// tags (a scan), which is read whole.
-pub(crate) fn cog_geo<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Option<(Crs, GeoTransform, Option<Exact>, bool)>> {
-    let geo = geo_tags(dec)?;
+pub(crate) fn cog_geo<R: Read + Seek>(
+    dec: &mut Decoder<R>,
+    pam: Option<&super::pam::Pam>,
+) -> Result<Option<(Crs, GeoTransform, Option<Exact>, bool)>> {
+    let mut geo = geo_tags(dec)?;
+    geo.apply_pam_grid(pam);
     if geo.affine.is_some() || !geo.referenced {
         return Ok(None);
     }
@@ -1761,19 +1779,25 @@ fn decimate_parallel(
 /// fits, when the file has overviews; otherwise an overview is made as the image is read, a strip
 /// or tile at a time (a regular, not cloud-optimised, file).
 pub fn read<R: Read + Seek>(r: R, name: &str) -> Result<Raster> {
-    read_with_nodata(r, name, None)
+    read_with_pam(r, name, None)
 }
 
-/// [`read`], with the no-data value a sidecar gives (see [`read_limited_with_nodata`]).
-pub(super) fn read_with_nodata<R: Read + Seek>(r: R, name: &str, sidecar_nodata: Option<f64>) -> Result<Raster> {
-    read_limited_with_nodata(reader(r).map_err(err)?, name, max_samples(), None, sidecar_nodata, None)
+/// [`read`] with the TIFF's adjacent metadata.
+pub(super) fn read_with_pam<R: Read + Seek>(r: R, name: &str, pam: Option<&super::pam::Pam>) -> Result<Raster> {
+    read_limited_with_pam(reader(r).map_err(err)?, name, max_samples(), None, pam, None)
+}
+
+#[cfg(test)]
+pub(super) fn read_with_nodata<R: Read + Seek>(r: R, name: &str, nodata: Option<f64>) -> Result<Raster> {
+    let pam = super::pam::Pam { bands: vec![super::pam::PamBand { band: 1, nodata, ..Default::default() }], ..Default::default() };
+    read_with_pam(r, name, Some(&pam))
 }
 
 /// [`read`] of a file asked for in `asked` (a WCS coverage requested in its own system, #2032):
 /// a file that doesn't say its coordinate system, and whose coordinates aren't degrees, is read in
 /// `asked`, and said. One that names a system is read in it, as [`read`] reads it.
 pub fn read_asked_in<R: Read + Seek>(r: R, name: &str, asked: Crs) -> Result<Raster> {
-    read_limited_with_nodata(reader(r).map_err(err)?, name, max_samples(), None, None, Some(asked))
+    read_limited_with_pam(reader(r).map_err(err)?, name, max_samples(), None, None, Some(asked))
 }
 
 /// A single-band `UInt32` GeoTIFF of packed colour, each pixel `0xAABBGGRR` (alpha, blue, green
@@ -1897,18 +1921,18 @@ fn read_sparse_limited(parts: &Sparse, name: &str, max: usize) -> Result<Partial
 /// [`read`] from a file, decoding its strips or tiles on several threads.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_file(path: &std::path::Path, name: &str) -> Result<Raster> {
-    read_file_with_nodata(path, name, None)
+    read_file_with_pam(path, name, None)
 }
 
-/// [`read_file`], with the no-data value a sidecar gives (see [`read_limited_with_nodata`]).
+/// [`read_file`], with the no-data value a sidecar gives (see [`read_limited_with_pam`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn read_file_with_nodata(path: &std::path::Path, name: &str, sidecar_nodata: Option<f64>) -> Result<Raster> {
+pub(super) fn read_file_with_pam(path: &std::path::Path, name: &str, pam: Option<&super::pam::Pam>) -> Result<Raster> {
     let file = crate::provenance::open(path).map_err(err)?;
     let revision = file.metadata().and_then(|metadata| super::file_revision::FileRevision::capture(&metadata));
-    read_file_with_revision(path, name, sidecar_nodata, file, revision)
+    read_file_with_revision(path, name, pam, file, revision)
 }
 
-/// [`read_file_with_nodata`] of `part` of the image only, at the finest level whose part of it
+/// [`read_file_with_pam`] of `part` of the image only, at the finest level whose part of it
 /// fits `max` samples, decoding only the chunks that hold it (see [`read_part`]): `Ok(None)` when
 /// the file can't be read by part, or isn't the revision `same_as` was read from. The raster's
 /// pixels aren't the file's whole grid, so it keeps no revision of the file to pair later reads of
@@ -1917,7 +1941,7 @@ pub(super) fn read_file_with_nodata(path: &std::path::Path, name: &str, sidecar_
 pub(super) fn read_file_part(
     path: &std::path::Path,
     name: &str,
-    sidecar_nodata: Option<f64>,
+    pam: Option<&super::pam::Pam>,
     part: super::Part,
     max: usize,
     same_as: Option<&Raster>,
@@ -1931,7 +1955,7 @@ pub(super) fn read_file_part(
     {
         return Ok(None);
     }
-    read_file_revision_part(path, name, sidecar_nodata, file, revision, Some(part), max)
+    read_file_revision_part(path, name, pam, file, revision, Some(part), max)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1945,11 +1969,11 @@ fn load_revision_error(reason: impl std::fmt::Display) -> String {
 fn read_file_with_revision(
     path: &std::path::Path,
     name: &str,
-    sidecar_nodata: Option<f64>,
+    pam: Option<&super::pam::Pam>,
     file: std::fs::File,
     revision: std::io::Result<super::file_revision::FileRevision>,
 ) -> Result<Raster> {
-    read_file_revision_part(path, name, sidecar_nodata, file, revision, None, max_samples())?
+    read_file_revision_part(path, name, pam, file, revision, None, max_samples())?
         .map(|p| p.raster)
         .ok_or_else(|| err("the image couldn't be read"))
 }
@@ -1960,7 +1984,7 @@ fn read_file_with_revision(
 fn read_file_revision_part(
     path: &std::path::Path,
     name: &str,
-    sidecar_nodata: Option<f64>,
+    pam: Option<&super::pam::Pam>,
     file: std::fs::File,
     revision: std::io::Result<super::file_revision::FileRevision>,
     part: Option<super::Part>,
@@ -1980,8 +2004,7 @@ fn read_file_revision_part(
         }
         reader(std::io::BufReader::new(file))
     };
-    let decoded =
-        reader(std::io::BufReader::new(file)).map_err(err).and_then(|r| read_image(r, name, max, Some(&open), sidecar_nodata, None, part));
+    let decoded = reader(std::io::BufReader::new(file)).map_err(err).and_then(|r| read_image(r, name, max, Some(&open), pam, None, part));
     // A file cut short while it is read fails to decode: the revision says whether that was a
     // change to wait out (Cancel is said as itself).
     if let Ok(original) = &revision
@@ -2005,24 +2028,24 @@ fn read_file_revision_part(
 /// [`read`], holding at most `max` samples (the tests' small limit exercises the overviews), with
 /// `open` making more readers of the same file for decoding it on several threads.
 pub(super) fn read_limited(r: Reader<'_>, name: &str, max: usize, open: Option<Opener<'_>>) -> Result<Raster> {
-    read_limited_with_nodata(r, name, max, open, None, None)
+    read_limited_with_pam(r, name, max, open, None, None)
 }
 
 /// [`read_limited`], with the no-data value a sidecar gives (`.aux.xml`, applied after reading by
 /// [`Raster::apply_pam`]): when the file has none of its own, its pixels aren't counted as rounded.
-pub(super) fn read_limited_with_nodata(
+pub(super) fn read_limited_with_pam(
     r: Reader<'_>,
     name: &str,
     max: usize,
     open: Option<Opener<'_>>,
-    sidecar_nodata: Option<f64>,
+    pam: Option<&super::pam::Pam>,
     asked: Option<Crs>,
 ) -> Result<Raster> {
     // Only a part is ever not read.
-    read_image(r, name, max, open, sidecar_nodata, asked, None)?.map(|p| p.raster).ok_or_else(|| err("the image couldn't be read"))
+    read_image(r, name, max, open, pam, asked, None)?.map(|p| p.raster).ok_or_else(|| err("the image couldn't be read"))
 }
 
-/// [`read_limited_with_nodata`] of `part` of the image only: the finest level (the full image, an
+/// [`read_limited_with_pam`] of `part` of the image only: the finest level (the full image, an
 /// overview, or every `k`-th pixel of the full image when it has none fine enough) whose part
 /// fits `max`, its part read out to whole pixels, decoding only the strips or tiles that hold it.
 /// Its transparency mask is read for the part alike. `Ok(None)` when the image can't be read by
@@ -2035,13 +2058,13 @@ pub(super) fn read_part(r: Reader<'_>, name: &str, max: usize, part: super::Part
     read_image(r, name, max, None, None, None, Some(part))
 }
 
-/// [`read_limited_with_nodata`], or of `part` of the image only ([`read_part`]).
+/// [`read_limited_with_pam`], or of `part` of the image only ([`read_part`]).
 fn read_image(
     r: Reader<'_>,
     name: &str,
     max: usize,
     open: Option<Opener<'_>>,
-    sidecar_nodata: Option<f64>,
+    pam: Option<&super::pam::Pam>,
     asked: Option<Crs>,
     part: Option<super::Part>,
 ) -> Result<Option<super::PartRead>> {
@@ -2055,14 +2078,13 @@ fn read_image(
     let mut dec = Decoder::new(r).map_err(err)?.with_limits(limits.clone());
     let sample_bits = u8::try_from(bits(&mut dec)).ok().filter(|b| matches!(b, 1 | 2 | 4));
     let (full_w, full_h) = dec.dimensions().map_err(err)?;
-    let geo = geo_tags(&mut dec)?;
+    let mut geo = geo_tags(&mut dec)?;
+    geo.apply_pam_grid(pam);
     // A turned image is resampled north up whole, and one without coordinates may be placed by a
     // world file: neither is read by part.
     if part.is_some() && (geo.affine.is_some() || !geo.referenced) {
         return Ok(None);
     }
-    // The no-data value whose pixels aren't counted as rounded.
-    let uncounted = Uncounted::new(geo.nodata_exact, sidecar_nodata);
     // The bands' descriptions GDAL keeps in the file (an `.aux.xml` sidecar's are applied after).
     // A tag that doesn't decode is left out, and said (`Raster::lost`).
     let described = match dec.find_tag(Tag::Unknown(42112)) {
@@ -2219,6 +2241,9 @@ fn read_image(
         ColorType::Multiband { num_samples, .. } => (num_samples.max(1) as usize, multiband_color(&mut dec, num_samples)),
         other => return Err(err(format!("{other:?} images aren't supported"))),
     };
+    let nodata_exact = super::pam::Pam::tiff_nodata(pam, geo.nodata_exact, nbands);
+    let uncounted = Uncounted::new(nodata_exact, None);
+    let nodata = nodata_exact.map(Exact::wide);
     let planar = dec.find_tag_unsigned::<u16>(Tag::PlanarConfiguration).ok().flatten() == Some(2);
     // The image's extent in the grid's pixels: every k-th pixel's grid passes its edge when k
     // doesn't divide its size.
@@ -2315,7 +2340,7 @@ fn read_image(
         // What the chunks the file leaves out (a sparse file's) hold, as GDAL reads them: the
         // no-data value, the file's or its sidecar's, else 0.
         // A JPEG's YCbCr is turned into colours after: its fill is that value's grey in YCbCr.
-        let fill = geo.nodata.or(sidecar_nodata).map_or(0.0, |v| v as f32);
+        let fill = nodata.map_or(0.0, |v| v as f32);
         let fill = if ycbcr { vec![fill, 128.0, 128.0] } else { vec![fill] };
         // Already one vector per band.
         decimate(&mut dec, iw, ih, nbands, planar, decimate_by, span, uncounted, &fill, open)?
@@ -2348,7 +2373,7 @@ fn read_image(
     let mask_lost = mask_lost.map(|why| format!("its transparency mask isn't applied ({why}): masked pixels draw as stored"));
     // A scan keeps a stand-in transform, sized to the pixels read.
     if !geo.referenced {
-        let mut r = Raster::new(name, w, h, bands, super::unreferenced(w, h), Crs::LonLat, geo.nodata, color, data_type)?;
+        let mut r = Raster::new(name, w, h, bands, super::unreferenced(w, h), Crs::LonLat, nodata, color, data_type)?;
         r.georeferenced = false;
         r.white_is_zero = white_is_zero;
         r.sample_bits = sample_bits;
@@ -2445,7 +2470,7 @@ fn read_image(
         }
         None => (w, h, overview),
     };
-    let mut r = Raster::new(name, w, h, bands, transform, crs, geo.nodata, color, data_type)?;
+    let mut r = Raster::new(name, w, h, bands, transform, crs, nodata, color, data_type)?;
     r.white_is_zero = white_is_zero;
     r.sample_bits = sample_bits;
     r.overview = overview;
@@ -6170,12 +6195,18 @@ mod tests {
         assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(0.0); 3]);
         // A no-data value no byte can hold stays itself through the colours: no data, not 0.
         let jpeg = sparse(ycbcr_jpeg_tiff(&[(64, 64, 32)], colors, true), &[1]);
-        let r = read_with_nodata(std::io::Cursor::new(&jpeg), "jpeg", Some(-9999.0)).unwrap();
-        assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(-9999.0); 3]);
-        // A no-data value its .aux.xml sidecar gives counts too: they hold it, which makes them no
-        // data once the sidecar is applied to the raster.
+        let pam = super::super::pam::Pam {
+            bands: (1..=3).map(|band| super::super::pam::PamBand { band, nodata: Some(-9999.0), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let r = read_with_pam(std::io::Cursor::new(&jpeg), "jpeg", Some(&pam)).unwrap();
+        assert_eq!(r.nodata, Some(-9999.0));
+        assert_eq!((0..3).map(|b| r.bands[b].data[40 * 64 + 10]).collect::<Vec<_>>(), [-9999.0; 3]);
+        assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [None; 3]);
+        // The sidecar's no-data marker is in effect when the sparse strip is decoded.
         let r = read_with_nodata(std::io::Cursor::new(&sparse(grey8(40, 16, &data, None), &[3])), "sidecar", Some(5.0)).unwrap();
-        assert_eq!((r.value(0, 0, 0), r.value(0, 39, 15)), (Some(f32::from(data[0])), Some(5.0)));
+        assert_eq!(r.bands[0].data[15 * 40 + 39], 5.0);
+        assert_eq!((r.value(0, 0, 0), r.value(0, 39, 15)), (Some(f32::from(data[0])), None));
         // Every strip gone: all no-data, still bytes.
         let r = read(std::io::Cursor::new(&sparse(grey8(40, 16, &data, None), &[0, 1, 2, 3])), "none").unwrap();
         assert_eq!((r.data_type.as_str(), r.value(0, 0, 0)), ("UInt8", Some(0.0)));
