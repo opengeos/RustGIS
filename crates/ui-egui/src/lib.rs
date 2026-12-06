@@ -1382,9 +1382,11 @@ pub struct UiState {
     /// an agent or a script, which skips [`RustGisApp::reset_replaced_project`], retires them too.
     pub reads_opened: u64,
     /// Windows of cloud-optimised GeoTIFFs (`"bbox"`), and the rows of a box of GRIB records
-    /// (`"bytes"` with `"bbox"`, #3055), being read on threads: the session's download id, the
-    /// address, the parameters to add it with, where the read lands, whether its project was
-    /// closed, and how far a GRIB record's requests have come (a window's tiles aren't counted).
+    /// (`"bytes"` with `"bbox"`, #3055, on the desktop), being read off the frame, on threads on
+    /// the desktop and with callbacks in the browser (`read_cog_window_async`, #3881): the
+    /// session's download id, the address, the parameters to add it with, where the read lands,
+    /// whether its project was closed, and how far a GRIB record's requests have come (a window's
+    /// tiles aren't counted).
     pub window_reads: Vec<WindowRead>,
     /// PDF downloads whose page is being drawn on a thread before it is added (#2336): the
     /// download, where its bytes and page land, and whether it was cancelled (or its project
