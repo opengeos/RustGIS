@@ -1204,10 +1204,11 @@ with a renderer of its own, or a heat map, imported onto the layer takes the dis
 - **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
 - **Gap**, more room between the middle and the ring, or between a grid's places, in points (0 by
   default; up to 100);
-- **Ring width** (1.1 points by default, QGIS's 0.4 mm; up to 20) and **Show ring** with its colour
-  (grey by default), which on a grid are its lines;
-- **Center size** (5.7 points by default, QGIS's 2 mm; up to 100) and **Show center** with its
-  colour (red by default), a circle at the group's middle.
+- **Ring width** (1.1 points by default, QGIS's 0.4 mm; up to 20) and **Show ring**, which on a
+  grid are its lines;
+- **Center size** (5.7 points by default, QGIS's 2 mm; up to 100) and **Show center**, a circle at
+  the group's middle;
+- **Ring color** (grey by default) or **Center color** (red by default), picked one at a time.
 
 ```text
 layer.aggregation={"layer":"Museums","shape":"displacement"}

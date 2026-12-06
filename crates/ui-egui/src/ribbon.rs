@@ -5136,7 +5136,14 @@ fn displacement_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, d: &rustgis
             let mut v = shown;
             let drag = Dragged::lend(ui, egui::Id::unique(("displacement", key, id)), &mut v);
             let resp = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(lo..=hi).speed(shown.max(1.0) * 0.02).suffix(" pt"))
+                .add(
+                    egui::DragValue::new(&mut v)
+                        .update_while_editing(false)
+                        .range(lo..=hi)
+                        .speed(shown.max(1.0) * 0.02)
+                        .max_decimals(2)
+                        .suffix(" pt"),
+                )
                 .labelled_by(input_label.id)
                 .on_hover_text(tl!(tip));
             if drag.settled(ui, &resp, &mut v) && v != shown {
@@ -5144,23 +5151,42 @@ fn displacement_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, d: &rustgis
             }
         });
     }
-    let mut ring = d.ring.is_some();
-    if ui.checkbox(&mut ring, tl!("Show ring")).on_hover_text(tl!("Draw the ring, or a grid's lines, joining the points.")).changed() {
-        set(app, json!({"ring": ring}));
+    // Whether each shows, and one picker for the colour of the one chosen (two would make the
+    // menu too tall; a colour button's popup doesn't open within a menu).
+    for (label, key, current, tip) in [
+        ("Show ring", "ring", d.ring, "Draw the ring, or a grid's lines, joining the points."),
+        ("Show center", "center", d.centre, "Draw a circle at the points' middle."),
+    ] {
+        let mut on = current.is_some();
+        if ui.checkbox(&mut on, tl!(label)).on_hover_text(tl!(tip)).changed() {
+            set(app, json!({key: on}));
+        }
     }
-    if let Some(colour) = d.ring
-        && let Some(picked) = opaque_picker(ui, app, colour)
-    {
-        set(app, json!({"ring": picked.hex()}));
+    let which = egui::Id::unique(("displacement_colour", id));
+    let mut centre_colour = ui.data(|m| m.get_temp::<bool>(which)).unwrap_or(false);
+    let shown: Vec<(&str, &str, rustgis_engine::map::Rgba, bool)> =
+        [("Ring color", "ring", d.ring, false), ("Center color", "center", d.centre, true)]
+            .into_iter()
+            .filter_map(|(label, key, c, is_centre)| c.map(|c| (label, key, c, is_centre)))
+            .collect();
+    if shown.len() > 1 {
+        ui.horizontal(|ui| {
+            for (label, _, _, is_centre) in &shown {
+                if ui.selectable_label(centre_colour == *is_centre, tl!(*label)).clicked() {
+                    centre_colour = *is_centre;
+                }
+            }
+        });
+        ui.data_mut(|m| m.insert_temp(which, centre_colour));
     }
-    let mut centre_on = d.centre.is_some();
-    if ui.checkbox(&mut centre_on, tl!("Show center")).on_hover_text(tl!("Draw a circle at the points' middle.")).changed() {
-        set(app, json!({"center": centre_on}));
-    }
-    if let Some(colour) = d.centre
-        && let Some(picked) = opaque_picker(ui, app, colour)
-    {
-        set(app, json!({"center": picked.hex()}));
+    let picked = shown.iter().find(|(.., is_centre)| *is_centre == centre_colour).or(shown.first());
+    if let Some((_, key, colour, _)) = picked {
+        if shown.len() == 1 {
+            ui.label(tl!(shown[0].0));
+        }
+        if let Some(c) = opaque_picker(ui, app, *colour) {
+            set(app, json!({*key: c.hex()}));
+        }
     }
 }
 
