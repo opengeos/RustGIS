@@ -26,8 +26,8 @@ and its limits are listed in `user-guide/data-formats.md`.
   geometry of a PostgreSQL/PostGIS connection (`postgres:host=… dbname=…`), a MySQL or MariaDB
   address (`mysql://user@host:3306/database`) or a `.duckdb` file; `info.databaseTables` lists
   them first. Desktop only.
-  A SQL Server enterprise geodatabase is read-only, with its own rules for naming a feature class:
-  `read_doc` `{"page": "user-guide/data.md", "section": "Enterprise geodatabases (SDE)"}`.
+  A SQL Server enterprise geodatabase (a `.sde` file, read with `connection.readSde`) is read-only, with its
+  own rules for naming a feature class: `read_doc` `{"page": "user-guide/data.md", "section": "Enterprise geodatabases (SDE)"}`.
 - **Catalogs:** STAC, Overture Maps, Source Cooperative, OpenStreetMap and open-data portals are
   described in `user-guide/data.md`; find their commands with `search_commands` ("stac", "overture",
   "openstreetmap").

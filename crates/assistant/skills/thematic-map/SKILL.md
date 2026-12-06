@@ -14,12 +14,12 @@ description: Style a layer by its data (graduated colours, categories, proportio
    - Where the field is yours to choose, shade areas by a rate or a density (per person, per km²), so a big
      area doesn't read as "more"; a field the user names is the one to use. `"field"` takes a field, not an
      expression, so write the rate first: `edit.addField` (`"type": "double"`), then `edit.calculateField`
-     (e.g. `"expression": "population / area('km2')"`), and style that field. `edit.calculateField` fills only
-     the selected features, so if the layer has a selection, run `select.clear` first unless the user asked
-     about those features (it clears every layer's selection, so say so). Name the new field in your reply,
-     and ask first when the request doesn't make clear which rate. A count or a size suits `"type":
+     (e.g. `"expression": "population / area('km2')"`), and style that field. Name the new field in your
+     reply, and ask first when the request doesn't make clear which rate. A count or a size suits `"type":
      "proportional"`, which needs points (for areas, `featureToPoint` first); `"minSize"` and `"maxSize"`
-     (points, 4 and 28 by default) keep crowded markers apart.
+     (points, 4 and 28 by default) keep crowded markers apart. `edit.calculateField` and `featureToPoint` work
+     on only the selected features when the layer has a selection: for a map of the whole layer, clear that
+     layer's first with `select.rows` `{"layer": L, "rows": []}`.
    - Categories: `{"layer": L, "type": "unique", "field": F}`. More than about 12 categories is hard to read, so
      suggest grouping first.
    - Colours: `layer.ramp` changes the ramp afterwards (`search_commands` "color scheme" for the names).
