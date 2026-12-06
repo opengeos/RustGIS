@@ -15,8 +15,8 @@ description: Style a layer by its data (graduated colours, categories, proportio
      area doesn't read as "more"; a field the user names is the one to use. `"field"` takes a field, not an
      expression, so write the rate first: `edit.addField` (`"type": "double"`), then `edit.calculateField`
      (e.g. `"expression": "population / area('km2')"`), and style that field. `edit.calculateField` fills only
-     the selected features when there is a selection, so run `select.clear` first unless the user asked about
-     those features. Name the new field in your reply, and ask first when the request doesn't make clear which
+     the selected features, so if the layer has a selection, run `select.clear` first unless the user asked
+     about those features. Name the new field in your reply, and ask first when the request doesn't make clear which
      rate. A count or a size suits `"type": "proportional"`, which needs points (for areas, `featureToPoint`
      first); `"minSize"` and `"maxSize"` (points, 4 and 28 by default) keep crowded markers apart.
    - Categories: `{"layer": L, "type": "unique", "field": F}`. More than about 12 categories is hard to read, so
