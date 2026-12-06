@@ -153,7 +153,8 @@ fn a_lock_names_the_place_and_the_size_it_took() {
 }
 
 /// A lock that took the smallest size, replayed once an expression has lowered the label's size so
-/// that this form is gone (7 down to 6 has one step): the place it took, as built, not its own.
+/// that this form is gone (7 down to 6 has one step; at 6 or 5 there is none): the place it took,
+/// as built, not its own.
 #[test]
 fn a_lock_whose_form_is_gone_keeps_its_place_as_built() {
     let (mut m, id) = shrinking(NAME, false);
@@ -167,13 +168,16 @@ fn a_lock_whose_form_is_gone_keeps_its_place_as_built() {
     }
     let taken = placed(&mut m.clone(), &v, NAME).unwrap();
     assert!((taken.size - 6.0).abs() < 0.01, "the third step down: {}", taken.size);
-    class(&mut m, id).by.size = Some("7".into());
-    let l = placed(&mut m, &v, NAME).unwrap();
-    assert!((l.size - 7.0).abs() < 0.01, "as built: {}", l.size);
-    let mut own = m.clone();
-    (own.label_display.locked, own.label_lock) = (false, None);
-    let own = placed(&mut own, &v, NAME).unwrap();
-    assert!(l.center_x() < own.center_x() - 10.0, "still round the point, to the left of its own place: {l:?} {own:?}");
+    for size in ["7", "6", "5"] {
+        class(&mut m, id).by.size = Some(size.into());
+        let l = placed(&mut m, &v, NAME).unwrap();
+        let wanted: f32 = size.parse().unwrap();
+        assert!((l.size - wanted).abs() < 0.01, "size {size}, as built: {}", l.size);
+        let mut own = m.clone();
+        (own.label_display.locked, own.label_lock) = (false, None);
+        let own = placed(&mut own, &v, NAME).unwrap();
+        assert!(l.center_x() < own.center_x() - 10.0, "size {size}, round the point, left of its own place: {l:?} {own:?}");
+    }
 }
 
 #[test]
@@ -315,9 +319,10 @@ fn a_label_tries_only_the_sizes_it_has_below_its_own() {
             let lines = 1 + usize::from(two);
             assert_eq!(forms.available(), (1 + below) * lines, "size {size}, two {two}");
             assert_eq!((0..forms.count()).filter(|&i| forms.get(i).is_some()).count(), forms.available(), "size {size}, two {two}");
-            assert_eq!(forms.count(), if below == 0 { lines } else { 4 * lines }, "size {size}, two {two}");
+            // A lock's numbers count by the run of four sizes however small the label is.
+            assert_eq!(forms.count(), 4 * lines, "size {size}, two {two}");
         }
     }
-    assert_eq!(Forms::new(true, 12.0, None).available(), 2);
+    assert_eq!((Forms::new(true, 12.0, None).count(), Forms::new(true, 12.0, None).available()), (2, 2));
     assert_eq!(Forms::default().available(), 1);
 }

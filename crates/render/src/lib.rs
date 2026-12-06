@@ -2976,15 +2976,17 @@ struct Forms {
     /// On two lines too (#3779, #3849).
     two: bool,
     /// At smaller sizes too (#3898): the smallest as a share of its size, and how many sizes there
-    /// are down to it (none for a label already that small: it has no smaller form).
+    /// are down to it (none for a label already that small). Whether a label has a minimum at all
+    /// is what numbers its forms, not its size: a lock keeps its form number whatever size an
+    /// expression gives the label later.
     smaller: Option<(f32, u8)>,
 }
 
 impl Forms {
     /// A label of `size` points that stacks as `two` says and shrinks down to `least`.
     fn new(two: bool, size: f32, least: Option<f32>) -> Forms {
-        let smaller =
-            least.filter(|&least| size > least).map(|least| (least / size, (size - least).ceil().min(f32::from(SHRINK_STEPS)) as u8));
+        let smaller = least
+            .map(|least| if size > least { (least / size, (size - least).ceil().min(f32::from(SHRINK_STEPS)) as u8) } else { (1.0, 0) });
         Forms { two, smaller }
     }
 
@@ -2995,8 +2997,8 @@ impl Forms {
     }
 
     /// How many of the [`count`](Forms::count) forms this label has: the sizes below its own there
-    /// are down to its minimum (a label 1 point above it has one), on one line and, where it
-    /// stacks, on two. The search stops there; a lock's numbers count by `count`.
+    /// are down to its minimum (a label 1 point above it has one, one at or under it none), on one
+    /// line and, where it stacks, on two. The search stops there; a lock's numbers count by `count`.
     fn available(self) -> usize {
         let sizes = self.smaller.map_or(1, |(_, steps)| 1 + usize::from(steps));
         sizes * (1 + usize::from(self.two))
@@ -10186,7 +10188,7 @@ fn place_labels_with_previews(
             // A label that may take another form tries its places again in each after them all as
             // built: where each of those is, and which way it lies (none: not that one). Any place
             // may, whether or not its own does.
-            let may_reshape = lock_form == 0 && forms.count() > 1 && (way.is_some() || alternatives.iter().any(|p| p.way.is_some()));
+            let may_reshape = lock_form == 0 && forms.available() > 1 && (way.is_some() || alternatives.iter().any(|p| p.way.is_some()));
             let bases: Option<Vec<_>> = may_reshape.then(|| {
                 std::iter::once((l.x, l.y, l.angle, way)).chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way))).collect()
             });
