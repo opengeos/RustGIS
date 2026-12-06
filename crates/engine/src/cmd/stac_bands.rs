@@ -585,7 +585,7 @@ mod desktop {
     /// are worked one after another on this thread (about 4 million cell transforms a band at the
     /// default window, which is brief), looking at Cancel and counting progress on each.
     pub(super) fn stack(name: &str, channels: &[String], sources: &[(&Raster, &sb::Band)]) -> Result<(Raster, Vec<Note>), String> {
-        let (Some((first, _)), true) = (sources.first(), sources.len() >= 2) else { return Err("a stack needs at least two bands".into()) };
+        let Some((first, _)) = sources.first() else { return Err("a stack needs at least one band".into()) };
         if sources.iter().any(|(r, _)| r.crs != first.crs) {
             return Err("the bands are in different coordinate systems: they can't be put on one grid".into());
         }
@@ -594,7 +594,7 @@ mod desktop {
             .iter()
             .map(|(r, _)| *r)
             .min_by(|x, y| x.transform.pixel_width.abs().total_cmp(&y.transform.pixel_width.abs()))
-            .ok_or("a stack needs at least two bands")?;
+            .ok_or("a stack needs at least one band")?;
         let (w, h) = (finest.width as usize, finest.height as usize);
         let mut bands: Vec<Vec<f32>> = Vec::with_capacity(3);
         // Progress counts the rows of every band; each row looks at Cancel.
@@ -829,8 +829,16 @@ mod tests {
         assert_eq!(expr, "2.5 * (b1 - b2) / (b1 + 6 * b2 - 7.5 * b3 + 1)");
         let v = rustgis_analysis::rasterops::band_math(&stacked, &expr).unwrap();
         assert!(v.iter().all(|x| (x - 0.5797).abs() < 1e-3), "EVI of 0.5, 0.1, 0.05: {v:?}");
-        // One band is not a stack; an unknown index is refused.
-        assert!(stack("s", &names[..1], &[(&nir, &band(1.0, 0.0))]).is_err());
+        // One band is a stack of one (a formula over a single band, such as nir * 2); none is not; an unknown index is refused.
+        let (one, _) = stack("s", &names[..1], &[(&nir, &band(1.0, 0.0))]).unwrap();
+        assert_eq!(one.bands.len(), 1);
+        let doubled = rustgis_analysis::rasterops::band_math(
+            &one,
+            &crate::render::rustgis_tiles::stac::bands::formula("nir * 2").unwrap().expression,
+        )
+        .unwrap();
+        assert!(doubled.iter().all(|x| (x - 10000.0).abs() < 1e-3), "twice nir (5000 raw): {doubled:?}");
+        assert!(stack("s", &names[..0], &[]).is_err());
         assert!(crate::cmd::imagery::index_expression("nope", 1, 1, 1, 1, 1).is_err());
     }
 
