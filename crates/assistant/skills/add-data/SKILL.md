@@ -1,6 +1,6 @@
 ---
 name: add-data
-description: Add data to the map with the right coordinate system: files, web addresses, DuckDB SQL queries, databases, STAC catalogs and Overture Maps. Use for "open", "load", "add", "import", "show this file/URL".
+description: Add data to the map with the right coordinate system: files (vector, raster, GRIB, LiDAR), web addresses, DuckDB SQL queries, databases, STAC catalogs and Overture Maps. Use for "open", "load", "add", "import", "show this file/URL".
 ---
 
 # Adding data

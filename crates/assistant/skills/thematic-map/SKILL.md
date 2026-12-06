@@ -12,7 +12,9 @@ description: Style a layer by its data (graduated colours, categories, proportio
      optional `"ramp"`. `headTailBreaks` suits a few very large values among many small ones, and `"breaks": [upper
      bounds]` sets the classes by hand; `search_commands` lists the other methods.
    - Where the field is yours to choose, shade areas by a rate or a density (per person, per km²), so a big area
-     doesn't read as "more"; a field the user names is the one to use. A count or a size suits
+     doesn't read as "more"; a field the user names is the one to use. `"field"` takes a field, not an
+     expression, so write the rate first: `edit.addField` (`"type": "double"`), then `edit.calculateField`
+     (e.g. `"expression": "population / area('km2')"`), and style that field. A count or a size suits
      `"type": "proportional"`; `"minSize"` and `"maxSize"` (points, 4 and 28 by default) keep
      crowded markers apart.
    - Categories: `{"layer": L, "type": "unique", "field": F}`. More than about 12 categories is hard to read, so
