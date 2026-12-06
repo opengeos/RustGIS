@@ -1,8 +1,8 @@
 # Data loss codes
 
 RustGIS never drops or changes data silently. A notice says what happened, how much and where.
-A notice that reports a loss with a code carries one of the codes on this page. Each such notice
-links to its entry here, which says what the code means and what to do about it.
+This page lists every loss code. A coded notice links to the entry that explains what changed
+and what to do about it.
 
 A code is never translated, renamed or reused, so a script can match on it.
 [`rustgis-cli run --strict`](../cli.md#strict-runs) stops at a code that no `--allow` accepts,
@@ -124,7 +124,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read or are not supported.
 
-**Where you see it:** reading GeoRSS, OpenStreetMap, spreadsheet, GRIB or point-cloud (LAS and LAZ) files, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density.
+**Where you see it:** reading GeoRSS, OpenStreetMap, spreadsheet, GRIB or point-cloud (LAS and LAZ) files, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -143,6 +143,14 @@ A layer's mask was cleared because the destination map has no compatible mask la
 **Where you see it:** Paste Layers and Add Layer File.
 
 **What to do:** Copy or add the mask layer with the layer it masks.
+
+### `dropped.transparency-mask` { #dropped.transparency-mask }
+
+A TIFF's internal transparency mask was left out, so masked pixels show their stored values.
+
+**Where you see it:** reading tiles from a GeoTIFF in place.
+
+**What to do:** Read the TIFF whole if it fits, or make a smaller copy that retains its transparency mask.
 
 ### `dropped.photo-position` { #dropped.photo-position }
 
@@ -185,6 +193,22 @@ before any export, without a code.
 
 **What to do:** Move or resize the element so it lies inside the page, or make the page larger.
 
+### `dropped.curve` { #dropped.curve }
+
+A curves file held curves a raster layer's tone curve has no channel for, or more than one curve for the same channel, and those were not read: curves past the fourth in a file that lists them in order (often a CMYK or Lab file's), in a slot past blue in a version 1 file whose header is a bitmap of channels, or in a slot past blue of its Crv extension, when they change tones; and a curve its Crv extension replaces with another for the same channel. A curves file doesn't record its colour mode: curves listed in order are read as composite, red, green and blue, a bitmap header's go to the channels its bits name, and an extension's to the channels it names.
+
+**Where you see it:** reading a Photoshop curves file (`.acv`) into a raster layer's tone curve
+(`raster.curve`). A curve past the fourth, or past blue, that leaves every tone as it is isn't a
+loss and isn't counted, nor is an extension's curve that repeats the one its channel already has.
+
+**What to do:** Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.
+
+### `dropped.shapefile-companion` { #dropped.shapefile-companion }
+
+A Shapefile had several spellings of a companion file and was read with just one of them.
+
+**What to do:** Keep only the intended companion file beside the Shapefile before reading it again.
+
 ### `dropped.source-details` { #dropped.source-details }
 
 Unsupported details of a saved data source were left out when this session replaced its configuration.
@@ -226,7 +250,8 @@ its boxes no room. A box too small for its text isn't a loss: the key under the 
 
 A value a file held that RustGIS can't use, such as a size out of range, a repeated id or a reference to something that isn't there, was changed or cleared.
 
-**Where you see it:** opening a project or importing a layout file whose elements, page or grid labels had to be changed.
+**Where you see it:** opening a project or importing a layout file whose elements, page, grid
+labels or map frames needed a repair.
 
 **What to do:** Check what the notice names, and correct it in the file or set it again.
 

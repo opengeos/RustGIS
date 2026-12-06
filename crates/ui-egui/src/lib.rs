@@ -122,6 +122,7 @@ mod reportpane;
 mod ribbon;
 mod s3ui;
 mod saveprompt;
+mod scriptcollapse;
 mod scriptcolor;
 mod scriptcomplete;
 mod scriptfind;
@@ -340,6 +341,7 @@ pub const ITEM_EXTS: &[&str] = &[
     "json",
     "rgistool",
     "rgislayout",
+    "acv",
 ];
 
 /// Whether lower-cased file name `lower` names a QGIS project (`.qgs` or `.qgz`), which an
@@ -367,6 +369,8 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
     ("dlPackage", "dl.import", &["rgisdlpk"], "RustGIS deep learning package", "item"),
     // A field package sent back from a phone: its edits, to the area it came from.
     ("fieldPackage", "offline.bringBack", &["rgisfield"], "RustGIS field package", "item"),
+    // A tone curve (#3148), into the active raster layer.
+    ("toneCurve", "raster.curve", &["acv"], "Photoshop curves", "item"),
 ];
 
 /// The largest script file the Script pane's Load… reads, as the assistant's command file; the
@@ -3165,6 +3169,7 @@ impl RustGisApp {
             (".rgisdlpk", "dl.import"),
             (".model.json", "model.import"),
             (".rgistool", "model.import"),
+            (".acv", "raster.curve"),
         ]
         .iter()
         .find(|(e, _)| lower.ends_with(e))
@@ -4315,9 +4320,9 @@ impl RustGisApp {
             Some((task.steps.len(), at.map(|s| (s.title.clone(), s.instructions.clone(), s.command.clone()))))
         };
         let steps_before = (matches!(id, "edit.undo" | "edit.redo") && self.ws.task_edit.is_some()).then(|| task_steps(self)).flatten();
-        // Element ids are per layout: a selection made in one layout must not reach an element
-        // of another, so it ends when the open layout changes (or layouts come and go).
-        let open_layout = |app: &Self| (app.session.active_layout, app.session.project.layouts.len());
+        // Element ids are per layout: keep the selection while the same layout is open.
+        let open_layout =
+            |app: &Self| app.session.active_layout.and_then(|at| app.session.project.layouts.get(at)).map(|layout| layout.instance_id());
         let layout_before = open_layout(self);
         let notice_mark = self.session.notice_mark();
         // A plugin's command that adds data by address doesn't freeze the app: the download is
@@ -10507,7 +10512,7 @@ mod record_tests {
         use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as V};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
         for i in 0..3u64 {
-            ds.features.push(Feature { id: i + 1, geometry: None, attrs: vec![V::Int(i as i64), V::Text("x".into())] });
+            ds.features.push_row(Feature { id: i + 1, geometry: None, attrs: vec![V::Int(i as i64), V::Text("x".into())] });
         }
         let bytes = rustgis_engine::data::source::parquet::write(&ds).unwrap();
         let mut app = RustGisApp::with_sample();
@@ -10956,7 +10961,7 @@ mod record_tests {
         use rustgis_engine::render::rustgis_tiles::cache;
         use std::io::{Read, Write};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
-        ds.features.push(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7), Cell::Text("x".into())] });
+        ds.features.push_row(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7), Cell::Text("x".into())] });
         let body = rustgis_engine::data::source::parquet::write(&ds).unwrap();
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", server.local_addr().unwrap());
@@ -11006,7 +11011,7 @@ mod record_tests {
                     char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(seed >> 58) as usize])
                 })
                 .collect();
-            ds.features.push(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(b)] });
+            ds.features.push_row(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(b)] });
         }
         let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&ds).unwrap());
         let mut app = RustGisApp::with_sample();
@@ -11056,13 +11061,15 @@ mod record_tests {
             _ => None,
         };
         assert_eq!(rows, Some(8_000));
-        // From here the server holds every request: the table is added as it was read.
+        // The worker may have reached the server while it was held at startup. Count only
+        // requests held after the decoded table is ready for the frame to add.
+        let held_before_landing = slow.held.load(Ordering::Relaxed);
         slow.open.store(false, Ordering::Relaxed);
         app.poll_data_downloads();
         let table = app.session.project.tables.iter().find(|t| t.name == "ranged").expect("the table");
         let names: Vec<&str> = table.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!((names, table.features.len()), (vec!["a"], 8_000));
-        assert_eq!(slow.held.load(Ordering::Relaxed), 0, "nothing more is asked of the server");
+        assert_eq!(slow.held.load(Ordering::Relaxed), held_before_landing, "nothing more is asked of the server");
         assert!(app.ui.downloads.is_empty() && app.ui.table_reads.is_empty() && app.downloads_under_way().is_empty());
         // Read by range, as asked: no word of downloading it whole.
         assert!(app.session.notices.iter().all(|n| !n.text.contains("downloading the whole file")), "{:?}", app.session.notices);
@@ -11246,7 +11253,7 @@ mod record_tests {
         use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as Cell};
         let _turn = crate::fetching::turn();
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer)]);
-        ds.features.push(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7)] });
+        ds.features.push_row(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7)] });
         let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&ds).unwrap());
         // Held: nothing lands while what was started is looked at.
         slow.open.store(false, std::sync::atomic::Ordering::Relaxed);
