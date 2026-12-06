@@ -126,9 +126,6 @@ fn judge_weight(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Da
     if any || rows > WEIGHT_EXPRESSION_ROWS || filled() { nothing(quoted(text), WEIGHT_EXPRESSION_ROWS) } else { Weighing::Weighs }
 }
 
-/// The heat map `layer.aggregation` sets on layer `id`: `heat` (the layer's current one, else
-/// the default) with the keys `p` gives; and the weight, quoted, when it couldn't be checked
-/// against the whole layer ([`Weighing::Unchecked`]).
 /// A cluster setting from `layer.aggregation`'s keys, each left out keeping `c`'s (#882 piece 8c).
 fn cluster(p: &Value, mut c: Cluster) -> Result<Cluster, String> {
     // Opened out of range (edited by hand): it starts from what it draws with.
@@ -164,6 +161,9 @@ fn cluster(p: &Value, mut c: Cluster) -> Result<Cluster, String> {
     Ok(c)
 }
 
+/// The heat map `layer.aggregation` sets on layer `id`: `heat` (the layer's current one, else
+/// the default) with the keys `p` gives; and the weight, quoted, when it couldn't be checked
+/// against the whole layer ([`Weighing::Unchecked`]).
 fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<(HeatMap, Option<(String, usize)>), String> {
     let mut unchecked = None;
     // A heat map opened out of range (edited by hand) starts from what it draws with, so changing

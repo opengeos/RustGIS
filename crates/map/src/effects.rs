@@ -206,7 +206,7 @@ impl Cluster {
         }
         if !within(self.size, CLUSTER_SIZE_POINTS) {
             let (lo, hi) = CLUSTER_SIZE_POINTS;
-            return Err(format!("size is {lo} to {hi} points"));
+            return Err(format!("symbolSize is {lo} to {hi} points"));
         }
         Ok(())
     }

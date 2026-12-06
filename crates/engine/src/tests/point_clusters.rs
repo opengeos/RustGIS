@@ -38,7 +38,7 @@ fn a_point_layer_draws_as_clusters() {
         (json!({"distance": 0}), "distance is 1 to 200 points"),
         (json!({"distance": 500}), "distance is 1 to 200 points"),
         (json!({"distance": "near"}), "distance is a number"),
-        (json!({"symbolSize": 2}), "size is 4 to 100 points"),
+        (json!({"symbolSize": 2}), "symbolSize is 4 to 100 points"),
         (json!({"fill": "blue"}), "fill must be #RRGGBB"),
         (json!({"outline": 3}), "outline must be #RRGGBB"),
         (json!({"count": "yes"}), "count is a colour"),

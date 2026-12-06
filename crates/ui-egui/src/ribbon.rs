@@ -4841,10 +4841,10 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
             });
         }
         if let Some(cluster) = cluster {
-            let id = layer.id;
+            let (id, own) = (layer.id, layer.symbol(0).fill);
             col(ui, |ui| {
                 small_form_menu(ui, app, "count", "Clusters", "How near points join, and the clusters' symbol.", move |ui, app| {
-                    cluster_controls(app, ui, id, &cluster)
+                    cluster_controls(app, ui, id, &cluster, own)
                 });
             });
         }
@@ -5041,9 +5041,9 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
 }
 
 /// Clusters' settings on layer `id` (#882 piece 8c): how near points join, the symbol's size, its
-/// fill (its points' own colour, or one of its own) and whether it shows their number, each sent
-/// to `layer.aggregation` as it changes (a drag when it is let go).
-fn cluster_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, c: &rustgis_engine::map::effects::Cluster) {
+/// fill (its points' own colour, or one of its own, starting from the layer's `own`) and whether
+/// it shows their number, each sent to `layer.aggregation` as it changes (a drag when it is let go).
+fn cluster_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, c: &rustgis_engine::map::effects::Cluster, own: rustgis_engine::map::Rgba) {
     use rustgis_engine::map::effects::{CLUSTER_DISTANCE_POINTS, CLUSTER_SIZE_POINTS};
     let set = |app: &mut RustGisApp, mut p: serde_json::Value| {
         p["layer"] = json!(id);
@@ -5073,13 +5073,13 @@ fn cluster_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, c: &rustgis_engi
     if ui.checkbox(&mut count, tl!("Show count")).on_hover_text(tl!("Write the number of points on each cluster.")).changed() {
         set(app, json!({"count": count}));
     }
-    let mut own = c.fill.is_none();
+    let mut points = c.fill.is_none();
     if ui
-        .checkbox(&mut own, tl!("Points' colour"))
+        .checkbox(&mut points, tl!("Points' colour"))
         .on_hover_text(tl!("Fill each cluster with its points' colour where they share one, else the layer's first symbol's."))
         .changed()
     {
-        set(app, json!({"fill": if own { json!(null) } else { json!("#F54B50") }}));
+        set(app, json!({"fill": if points { json!(null) } else { json!(own.with_alpha(255).hex()) }}));
     }
     if let Some(fill) = c.fill
         && let Some(picked) = opaque_picker(ui, app, fill)

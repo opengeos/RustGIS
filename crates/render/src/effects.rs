@@ -124,8 +124,12 @@ impl ClusterGroups {
     /// `reach_px` joins none, and is left to the layer.
     ///
     /// A layer read in parts groups each part's points with the clusters before it: a point
-    /// alone in its part that a later part's point joins is drawn under its cluster's symbol.
-    #[allow(clippy::too_many_arguments)]
+    /// alone in its part, drawn with it, that a later part's point joins stays drawn, under its
+    /// cluster's symbol (the user guide says so).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the picture, the chunk's points and rows, the distance and the colour and selection of each"
+    )]
     pub fn add(
         &mut self,
         size: (u32, u32),

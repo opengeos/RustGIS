@@ -771,9 +771,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   the point it came from); it keeps off the other features, of its layer too. Only the features
   drawn count (a binned or heat map layer draws none; a clustered layer only its points alone),
   whether or not their layer's labels are on; vector tile labels keep off them too. Features that
-  show nothing (a wholly transparent layer, symbol or stroke) are none. Obstacles in one point of the screen count as one, so a dense layer
-  takes room as the view does, not as its rows do, and a marker or a stroke counts as no more than
-  32 points from its centre. A frame holds only as many obstacles as memory allows (never fewer
+  show nothing (a wholly transparent layer, symbol or stroke) are none. Obstacles in one point of
+  the screen count as one, so a dense layer takes room as the view does, not as its rows do, and a
+  marker or a stroke counts as no more than 32 points from its centre. A frame holds only as many obstacles as memory allows (never fewer
   than 250,000), and walks no more than 8 million samples of its lines and outlines and cells of
   its fills: past either, the layer's remaining features aren't kept off, and a notice says how
   many. Points a layer mask hides still count; the stretches of a line or outline, and the parts of
@@ -1146,7 +1146,8 @@ the number of them written on it, as QGIS's point cluster renderer does. In the 
 point joins the cluster whose first point lies within the distance of it across and down (the one
 whose middle is nearest, if more than one does), else it starts one; a cluster's circle is drawn at
 the middle of its points. A point with no other near it is drawn as the layer draws it, with its
-own symbol, label and diagram; the points in a cluster aren't, nor are their labels. The clusters
+own symbol, label and diagram; the points in a cluster aren't, nor are their labels (but see a
+layer read in parts, below). The clusters
 are worked out again for every view, so they follow the zoom, in the window, exports and layouts
 alike. Identify and selection reach the points themselves, and a cluster holding a selected point
 is ringed in the selection's colour. A layer read from its source in parts (a large file kept in
