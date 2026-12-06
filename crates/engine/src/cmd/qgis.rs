@@ -917,8 +917,9 @@ fn tiles_not_features(name: &str, layer: &qgis::ProjectLayer, service_filter: Op
     for q in layer.definition_query.iter().map(String::as_str).chain(service_filter) {
         report.skipped(name, format!("its filter `{q}`: the service gives the layer as tiles, which take none"));
     }
-    // A style of its own (a renderer QGIS saved), not drawn: said; none, nothing to say.
-    if layer.style.renderer.is_some() {
+    // A style of its own (a renderer QGIS saved, a heat map's too), not drawn: said; none,
+    // nothing to say.
+    if layer.style.renderer.is_some() || layer.style.heat.is_some() {
         report.approximated(name, "its style: the service gives the layer as tiles, drawn in RustGIS's colours");
     }
 }
@@ -3420,6 +3421,29 @@ mod tests {
         assert_eq!(first_names(&names[..2]), "t1, t2");
         assert_eq!(first_names(&names[..5]), "t1, t2, t3, t4, t5");
         assert_eq!(first_names(&names), "t1, t2, t3, t4, t5 and 2 more");
+    }
+
+    /// A heat map style on a layer a service gives as tiles isn't drawn: said, as any style is.
+    #[test]
+    fn a_heat_map_on_a_tiled_service_layer_is_said() {
+        let layer = qgis::ProjectLayer {
+            id: "l".into(),
+            name: "spots".into(),
+            provider: "WFS".into(),
+            source: qgis::Source::File { path: String::new(), layer: None, subset: None, ignored: Vec::new() },
+            crs: None,
+            kind: "vector".into(),
+            vector: true,
+            visible: true,
+            group: None,
+            checked: true,
+            definition_query: None,
+            style: qgis::Style { heat: Some(rustgis_map::effects::HeatMap::default()), ..Default::default() },
+            annotations: Vec::new(),
+        };
+        let mut report = Report::default();
+        tiles_not_features("spots", &layer, None, &mut report);
+        assert!(report.notes.iter().any(|n| n.text.contains("its style: the service gives the layer as tiles")), "{:?}", report.notes);
     }
 
     /// A layout picture read is held by its element, not kept again for the import: each use
