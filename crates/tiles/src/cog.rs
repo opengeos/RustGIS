@@ -2644,9 +2644,42 @@ fn plan_bands(info: &Arc<Info>, level: usize, bands: &[usize], cols: (u32, u32),
     if count > MAX_VALUE_TILES as u64 {
         return Err(format!("{count} tiles of the file for one read; at most {MAX_VALUE_TILES}: take a coarser level or a smaller area"));
     }
+    // Every tile is held decoded until the read copies them out: refused before any is asked for
+    // when they would take more than the read may hold (a narrow window across large tiles).
+    let chunks = if info.layout.planar {
+        let mut distinct = bands.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        count.saturating_mul(distinct.len() as u64)
+    } else {
+        count
+    };
+    let decoded = chunks
+        .saturating_mul(u64::from(tw))
+        .saturating_mul(u64::from(th))
+        .saturating_mul(info.layout.chunk_bands() as u64)
+        .saturating_mul(std::mem::size_of::<f32>() as u64);
+    let budget = decoded_budget();
+    if decoded > budget {
+        return Err(format!(
+            "its {count} tiles of {tw} × {th} take {} MB decoded at once, more than the {} MB one read may hold: take a smaller box or a larger cellSize",
+            decoded.div_ceil(1 << 20),
+            budget >> 20
+        ));
+    }
     let tiles: Vec<u32> =
         (r0..=r1).flat_map(|ty| (c0..=c1).filter_map(move |tx| ty.checked_mul(across).and_then(|t| t.checked_add(tx)))).collect();
     Ok(Planned::Tiles { window, outs, tiles, across, tw, th })
+}
+
+/// The most bytes the decoded tiles of one read of values may take at once (#3928): what the
+/// computer can spare now ([`rustgis_data::memory::planned`]), from 1 GiB up to 16 GiB, on the
+/// desktop; 1 GiB in the browser, whose memory a page shares with the whole app.
+fn decoded_budget() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    return 1 << 30;
+    #[cfg(not(target_arch = "wasm32"))]
+    return (rustgis_data::memory::planned(1 << 10, 16 << 10, 1 << 20) as u64).saturating_mul(1 << 20);
 }
 
 /// Where a read's values go: the window's part inside the file (columns `x`, rows `y` of the
@@ -4282,9 +4315,15 @@ mod tests {
     /// asking without end: within eight drops a tile (64 at least).
     /// A header for the joint read's tests ([`super::fetch_all_with`]), whose tiles a stand-in gets.
     fn gather_info() -> std::sync::Arc<super::Info> {
+        info_of(|_| {})
+    }
+
+    /// The header of a small tiled file, its layout changed by `change`, read from nowhere.
+    fn info_of(change: impl FnOnce(&mut rustgis_data::raster::cog::Layout)) -> std::sync::Arc<super::Info> {
         use rustgis_data::raster::cog::{Parse, Sparse, example, layout};
         use std::sync::{Arc, Mutex};
-        let Ok(Parse::Done(layout)) = layout(&Sparse::default().with(0, example(64, 16))) else { panic!("not a COG") };
+        let Ok(Parse::Done(mut layout)) = layout(&Sparse::default().with(0, example(64, 16))) else { panic!("not a COG") };
+        change(&mut layout);
         let transformer = layout.crs.transformer().unwrap();
         Arc::new(super::Info {
             id: next_header(),
@@ -4306,6 +4345,45 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             kept_for_local_layer: Default::default(),
         })
+    }
+
+    /// A window narrow enough for the limits on values and tiles, across tiles too large to hold
+    /// decoded at once, is refused before anything is asked for, saying what to do (#3928).
+    #[test]
+    fn a_window_whose_tiles_wont_fit_decoded_is_refused_first() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let side = 32768;
+        let info = info_of(|l| {
+            if let Some(level) = l.levels.get_mut(0) {
+                *level = rustgis_data::raster::cog::Level {
+                    ifd: level.ifd,
+                    width: 3 * side,
+                    height: 2 * side,
+                    tile_width: side,
+                    tile_height: side,
+                    offsets: vec![8; 6],
+                    counts: vec![1; 6],
+                };
+            }
+        });
+        // 20 rows and 32,780 columns, across six tiles of 32,768 × 32,768: 24 GiB decoded.
+        let (cols, rows) = ((side - 8, 2 * side + 4), (side - 8, side + 12));
+        let r = Arc::new(Mutex::new(None));
+        let put = r.clone();
+        super::read_bands_stepped(
+            &info,
+            "test://huge-tiles.tif",
+            0,
+            &[0],
+            cols,
+            rows,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Box::new(move |read| *put.lock().unwrap() = Some(read.map(|_| ()))),
+        );
+        let e = r.lock().unwrap().take().expect("refused at once, before anything is asked for").unwrap_err();
+        assert!(e.contains("6 tiles of 32768 × 32768") && e.contains("take a smaller box or a larger cellSize"), "{e}");
     }
 
     #[test]

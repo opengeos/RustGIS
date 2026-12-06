@@ -232,7 +232,10 @@ tile), without a STAC catalogue:
 - A window holds 64 million values at most, all bands together (256 MB), and 4,096 of the file's
   tiles a band. A window over the first limit is refused, naming the cell size that fits when an
   overview does, or asking for a smaller box; one over the second asks for a coarser level or a
-  smaller box. The header and then each band's tiles are waited for up to two minutes each. No
+  smaller box. The tiles a window crosses are held decoded while it is read, so a window whose
+  tiles would take more than the read may hold (what the computer can spare, from 1 GiB to
+  16 GiB, on the desktop; 1 GiB in the web app), such as a narrow strip across very large tiles,
+  is refused before anything is read, asking for a smaller box or a larger `"cellSize"`. The header and then each band's tiles are waited for up to two minutes each. No
   band is started after five minutes in all, the header's read counted (the last one started
   may take two minutes more): past that the window is given up, saying how many bands were read.
   A read of more than 1 MiB (a large tile) is no longer cut at the 30 seconds of a map tile, but the
