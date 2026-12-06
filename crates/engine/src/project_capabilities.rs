@@ -105,7 +105,7 @@ impl Project {
                         .any(|cell| cell.kind == crate::cmd::notebook::CellKind::Code && script_uses(&cell.source, ordered))
             })
         {
-            // A step that requires everything has named it already.
+            // The walk over opened documents may have added it already.
             if !required.contains(&"table-export-order") {
                 required.push("table-export-order");
             }
@@ -2237,8 +2237,8 @@ fn created_script(step: &Value) -> Option<&str> {
 
 /// What the steps a command creates use ([`created_steps`]). They are read leniently: a step the
 /// command would refuse for another reason, such as a missing `title`, may require more than
-/// needed. A `model.run` with its graph and a `script.run` with its lines are read into. One naming
-/// a `task.*` command needs nothing, as a task doesn't run it.
+/// needed. A `model.run` with its graph and a `script.run` with its lines are read into. One that
+/// creates task steps in turn isn't read as a step ([`read_as_task_step`]), as in a saved task.
 ///
 /// One level only: the steps that a created step's script creates in turn aren't read here.
 /// [`collect_opened_project`] requires every capability for them instead
@@ -2251,7 +2251,7 @@ fn created_task_steps_use(id: &str, params: &Value, uses: &impl Fn(&str, &Value)
         Some(script) => script_lines_use(script, |id, params| own_command_uses(uses, id, params)),
         None => {
             let (command, params) = created_step(step);
-            command != "script.run" && !command.starts_with("task.") && own_command_uses(uses, command, params)
+            command != "script.run" && read_as_task_step(command) && own_command_uses(uses, command, params)
         }
     })
 }
@@ -3694,11 +3694,12 @@ mod tests {
                 json!({"title": "E", "command": "share.exportTable", "params": {"path": "a.csv", "sort": "name"}}),
                 Some("table-export-order"),
             ),
-            // A task doesn't run a task command, so what one would create or import isn't read.
+            // A task doesn't run a task command, so what a created `task.new` would create isn't read;
+            // a created `task.import` is read as a saved one is (#3476).
             (json!({"title": "N", "command": "task.new", "params": {"steps": [weigh(9)]}}), None),
             (
                 json!({"title": "I", "command": "task.import", "params": {"text": json!({"name": "T", "steps": [weigh(9)]}).to_string()}}),
-                None,
+                Some("label-weight"),
             ),
         ] {
             for (command, params) in [("task.new", json!({"steps": [step]})), ("task.addStep", step.clone())] {
