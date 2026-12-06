@@ -137,6 +137,8 @@ pub(super) fn layout_page(
         off.retain(|o| shown.element(o.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
     }
     say_off_page_elements(s, &off);
+    // Not filtered by the region, unlike the notices above: an element the frame doesn't show has no
+    // place on the page, so no region holds it, and it is left out of every one.
     say_anchored_hidden(s, &rustgis_render::layout::anchored_hidden(&layout, &s.project.maps));
     say_unfitted_legends(s, &unfitted);
     for note in rustgis_render::layout::table_notices(&cut) {
