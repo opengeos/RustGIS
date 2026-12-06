@@ -2197,19 +2197,21 @@ impl SourceLayer {
             self.error = Some(error);
             copy.shared = (self.history(), self.error.clone());
         }
+        // A recovery of the copy's, by a read or by a whole-source draw that reads no window. Not
+        // of a failure the layer had since: the copy says nothing of that.
+        if copy.error.is_none() && self.error.is_some() && (self.history(), &self.error) == (copy.shared.0, &copy.shared.1) {
+            self.clear_error();
+        }
         if !copy.take_display_window() {
             return false;
         }
-        match &copy.error {
-            // Not one the layer had since: the copy's read says nothing of it.
-            None if self.error.is_some() && (self.history(), &self.error) == (copy.shared.0, &copy.shared.1) => self.clear_error(),
-            // A copy kept across redraws can fail as it did before, after this layer got over it.
-            Some(error) if self.error.is_none() => {
-                self.error = Some(error.clone());
-                self.schema_refused = copy.schema_refused;
-                copy.shared = (self.history(), self.error.clone());
-            }
-            _ => {}
+        // A copy kept across redraws can fail as it did before, after this layer got over it.
+        if let Some(error) = &copy.error
+            && self.error.is_none()
+        {
+            self.error = Some(error.clone());
+            self.schema_refused = copy.schema_refused;
+            copy.shared = (self.history(), self.error.clone());
         }
         let Some(read) = copy.window.as_ref().map(WindowKey::from) else { return false };
         // Only a read that counted ambiguous areas shows any: asked of the read itself, as the
@@ -2860,6 +2862,17 @@ mod tests {
         (copy.error, copy.reads) = (None, copy.reads + 1);
         live.take_noted(&mut copy, false);
         assert_eq!(live.error.as_deref(), Some("gone"));
+    }
+
+    /// A recovery by a whole-source draw reads no window, and still clears the failure shared.
+    #[test]
+    fn a_copys_whole_draw_recovery_clears_the_failure_it_shared() {
+        let mut live = super::SourceLayer { error: Some("gone".into()), ..Default::default() };
+        let mut copy = live.clone();
+        copy.leave_unsaid();
+        copy.clear_whole_draw_error();
+        live.take_noted(&mut copy, false);
+        assert_eq!(live.error, None);
     }
 
     /// Text read as null or not UTF-8, and other read notes, go back from a copy once.
