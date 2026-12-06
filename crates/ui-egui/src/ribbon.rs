@@ -4934,7 +4934,10 @@ fn shadow_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, current: Option<r
     };
     let mut on = current.is_some();
     if ui.checkbox(&mut on, tl!("Drop shadow")).changed() {
+        // Alone this frame: a value being typed, left as the box is clicked, isn't sent after it
+        // (it would turn the shadow back on).
         set(app, "off", json!(!on));
+        return;
     }
     let Some(sh) = current.map(|s| s.drawn()) else { return };
     let lim = SHADOW_OFFSET_POINTS;

@@ -2206,6 +2206,9 @@ impl Project {
         };
         p.read_notices =
             label_losses::notices_for_maps(text, &p, map_limit.is_some())?.into_iter().map(|(part, text)| (part, text.into())).collect();
+        // Drop shadows not drawn as saved (#3734), each a loss.
+        let shadows = label_losses::shadow_notices(p.maps.iter().flat_map(|m| &m.layers));
+        p.read_notices.extend(shadows.into_iter().map(|(code, text)| (ReadPart::Maps, ReadNotice::loss(code, text))));
         p.read_notices.extend(repair_notices);
         // What `gp.env` refuses, which only a hand-edited file holds, is left out, and said: a system
         // in degrees or geocentric (its cell size would be read in the wrong units) or one this

@@ -3,60 +3,60 @@
 //! together. Labels are drawn apart from the layer, and cast none.
 //!
 //! On pixels the shadow goes under the layer's pixels. On a recording (a vector PDF or SVG) the
-//! layer's drawing is drawn back onto pixels to cast it, and the shadow is kept as a picture
-//! beneath the layer's vectors, which stay vectors, at the canvas's resolution.
+//! layer's drawing is drawn back onto the canvas's own pixels (empty once placed) to cast it, and
+//! the shadow is kept as one picture beneath the layer's vectors, which stay vectors.
 //!
-//! Memory: the shadow is a picture the size of the frame, and the blur works on the alpha of the
-//! part of it the shadow reaches (4 bytes a pixel); a recording adds the picture its drawing is
-//! drawn back onto. So a layer with a shadow holds up to about three frame-sized pictures more
-//! while it is drawn, freed once it is placed.
+//! Memory: the shadow is worked out over what the layer drew, moved and grown by the blur, as far
+//! as the blur reaches past the canvas: an `f32` alpha grid (4 bytes a pixel) and the shadow's
+//! picture, cut to the canvas (4 more). For a layer covering the whole frame that is about two
+//! frame-sized pictures, held while the layer is drawn; each is reserved without aborting.
 
-use rustgis_map::effects::{Blend, DropShadow};
-use tiny_skia::{BlendMode, FilterQuality, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
+use rustgis_map::effects::DropShadow;
+use tiny_skia::{BlendMode, IntSize, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
 
 use crate::canvas::Canvas;
 
 /// Draws `s`'s shadow under what `target` holds, `ppp` pixels to a point. False when the
 /// pictures it needs can't be allocated (the layer is then left without it); true otherwise,
-/// a shadow that wouldn't show (nothing drawn, no opacity) included.
+/// a shadow that wouldn't show (nothing drawn, no opacity, all of it off the canvas) included.
 pub(crate) fn under(target: &mut Canvas, s: &DropShadow, ppp: f32) -> bool {
-    if !target.is_recording() {
-        let shadow = match cast(target.pixels(), s, ppp) {
-            Cast::Shadow(p) => p,
-            Cast::Nothing => return true,
-            Cast::NoMemory => return false,
-        };
-        let beneath = PixmapPaint { blend_mode: BlendMode::DestinationOver, ..PixmapPaint::default() };
-        target.pixels().draw_pixmap(0, 0, shadow.as_ref(), &beneath, Transform::identity(), None);
-        return true;
-    }
-    let Some(drawn) = target.replayed() else { return false };
-    let shadow = match cast(&drawn, s, ppp) {
-        Cast::Shadow(p) => p,
+    let cast = if target.is_recording() {
+        target.with_replayed(|drawn| cast(drawn, s, ppp)).unwrap_or(Cast::Nothing)
+    } else {
+        cast(target.pixels(), s, ppp)
+    };
+    let (shadow, x, y) = match cast {
+        Cast::Shadow { pixmap, x, y } => (pixmap, x, y),
         Cast::Nothing => return true,
         Cast::NoMemory => return false,
     };
-    drop(drawn);
-    let Some(mut both) = Canvas::recording(target.width(), target.height()) else { return false };
-    // Kept as a picture cropped to the shadow, before the layer's vectors.
-    *both.pixels() = shadow;
-    let layer = std::mem::replace(target, both);
-    target.place(layer, Transform::identity(), 1.0, Blend::Normal, None);
+    if target.is_recording() {
+        target.keep_beneath(shadow.as_ref(), x, y);
+    } else {
+        let beneath = PixmapPaint { blend_mode: BlendMode::DestinationOver, ..PixmapPaint::default() };
+        target.pixels().draw_pixmap(x, y, shadow.as_ref(), &beneath, Transform::identity(), None);
+    }
     true
 }
 
 /// What [`cast`] makes.
 pub(crate) enum Cast {
-    Shadow(Pixmap),
-    /// Nothing drawn, or a shadow with no opacity.
+    /// The shadow's picture, to be drawn with its top left at (`x`, `y`) on the canvas.
+    Shadow {
+        pixmap: Pixmap,
+        x: i32,
+        y: i32,
+    },
+    /// Nothing drawn, a shadow with no opacity, or one wholly off the canvas.
     Nothing,
     NoMemory,
 }
 
-/// The shadow `drawn` (a layer's picture) casts, on a transparent picture of its size: its alpha
-/// moved by the offset, blurred over the blur and painted in the shadow's colour at its opacity,
-/// `ppp` pixels to a point. Settings out of range (a file edited by hand) are drawn held to it
-/// ([`DropShadow::drawn`]).
+/// The shadow `drawn` (a layer's picture) casts: its alpha moved by the offset, blurred over the
+/// blur and painted in the shadow's colour at its opacity, `ppp` pixels to a point, on a picture
+/// cut to where it falls on the canvas. It is blurred before being cut, so a shadow moved off the
+/// canvas still spreads back onto it. Settings out of range (a file edited by hand) are drawn held
+/// to it ([`DropShadow::drawn`]).
 pub(crate) fn cast(drawn: &Pixmap, s: &DropShadow, ppp: f32) -> Cast {
     let s = s.drawn();
     let [r, g, b, a] = s.color.0;
@@ -64,27 +64,49 @@ pub(crate) fn cast(drawn: &Pixmap, s: &DropShadow, ppp: f32) -> Cast {
     if strength <= 0.0 {
         return Cast::Nothing;
     }
-    let Some(mut out) = Pixmap::new(drawn.width(), drawn.height()) else { return Cast::NoMemory };
-    let moved = Transform::from_translate(s.dx as f32 * ppp, s.dy as f32 * ppp);
-    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
-    out.draw_pixmap(0, 0, drawn.as_ref(), &paint, moved, None);
-    let Some((x0, y0, x1, y1)) = drawn_bounds(&out) else { return Cast::Nothing };
+    let Some((x0, y0, x1, y1)) = drawn_bounds(drawn) else { return Cast::Nothing };
+    let (dx, dy) = (s.dx as f32 * ppp, s.dy as f32 * ppp);
     // The blur's three box passes spread 3 × (radius / 3, at least 1) cells each way (see
-    // `gradient_fill::blur`): the alpha is worked on that far past what was drawn, the rest
-    // staying clear.
+    // `gradient_fill::blur`).
     let radius = (s.blur as f32 * ppp).round().max(0.0) as usize;
-    let spread = if radius > 0 { 3 * (radius / 3).max(1) + 1 } else { 0 };
-    let w = out.width() as usize;
-    let (x0, y0) = (x0.saturating_sub(spread), y0.saturating_sub(spread));
-    let x1 = x1.saturating_add(spread).min(w - 1);
-    let y1 = y1.saturating_add(spread).min(out.height() as usize - 1);
-    let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+    let spread = if radius > 0 { 3 * (radius / 3).max(1) + 1 } else { 0 } as i64;
+    let (w, h) = (i64::from(drawn.width()), i64::from(drawn.height()));
+    // The grid it is worked out on: what was drawn, moved (a pixel more each way for the step
+    // between pixels) and grown by the spread, and no further past the canvas than the spread,
+    // beyond which nothing blurs back onto it.
+    let lo = |v: usize, d: f32| (v as f32 + d).floor() as i64 - 1 - spread;
+    let hi = |v: usize, d: f32| (v as f32 + d).ceil() as i64 + 1 + spread;
+    let (gx0, gy0) = (lo(x0, dx).max(-spread), lo(y0, dy).max(-spread));
+    let (gx1, gy1) = (hi(x1, dx).min(w - 1 + spread), hi(y1, dy).min(h - 1 + spread));
+    // Where it falls on the canvas.
+    let (ox0, oy0, ox1, oy1) = (gx0.max(0), gy0.max(0), gx1.min(w - 1), gy1.min(h - 1));
+    if ox0 > ox1 || oy0 > oy1 {
+        return Cast::Nothing;
+    }
+    let (bw, bh) = ((gx1 - gx0 + 1) as usize, (gy1 - gy0 + 1) as usize);
     let mut alpha: Vec<f32> = Vec::new();
     if bw.checked_mul(bh).is_none_or(|n| alpha.try_reserve_exact(n).is_err()) {
         return Cast::NoMemory;
     }
-    for row in out.pixels().chunks_exact(w).skip(y0).take(bh) {
-        alpha.extend(row.get(x0..=x1).unwrap_or_default().iter().map(|p| f32::from(p.alpha()) / 255.0));
+    // Each cell takes the drawn alpha the offset brings there, between the four pixels nearest.
+    let px = drawn.pixels();
+    let at = |x: i64, y: i64| {
+        if (0..w).contains(&x) && (0..h).contains(&y) {
+            px.get((y * w + x) as usize).map_or(0.0, |p| f32::from(p.alpha()) / 255.0)
+        } else {
+            0.0
+        }
+    };
+    for gy in gy0..=gy1 {
+        let sy = gy as f32 - dy;
+        let (iy, fy) = (sy.floor() as i64, sy - sy.floor());
+        for gx in gx0..=gx1 {
+            let sx = gx as f32 - dx;
+            let (ix, fx) = (sx.floor() as i64, sx - sx.floor());
+            let top = at(ix, iy) * (1.0 - fx) + at(ix + 1, iy) * fx;
+            let bottom = at(ix, iy + 1) * (1.0 - fx) + at(ix + 1, iy + 1) * fx;
+            alpha.push(top * (1.0 - fy) + bottom * fy);
+        }
     }
     // A frame stopped meanwhile is no frame (see `cancel`): the blur isn't worth working out.
     if crate::cancel::requested() {
@@ -93,14 +115,33 @@ pub(crate) fn cast(drawn: &Pixmap, s: &DropShadow, ppp: f32) -> Cast {
     if radius > 0 {
         crate::gradient_fill::blur(&mut alpha, bw, bh, radius);
     }
-    for (row, line) in out.pixels_mut().chunks_exact_mut(w).skip(y0).zip(alpha.chunks_exact(bw)) {
-        for (p, v) in row.get_mut(x0..=x1).unwrap_or_default().iter_mut().zip(line) {
+    // Cut further to the cells that show (an alpha that rounds above 0).
+    let shows = |gx: i64, gy: i64| alpha.get(((gy - gy0) as usize) * bw + (gx - gx0) as usize).is_some_and(|v| v * strength * 255.0 >= 0.5);
+    let rows: Vec<i64> = (oy0..=oy1).filter(|&y| (ox0..=ox1).any(|x| shows(x, y))).collect();
+    let (Some(&oy0), Some(&oy1)) = (rows.first(), rows.last()) else { return Cast::Nothing };
+    let cols = |x: i64| (oy0..=oy1).any(|y| shows(x, y));
+    let (Some(ox0), Some(ox1)) = ((ox0..=ox1).find(|&x| cols(x)), (ox0..=ox1).rev().find(|&x| cols(x))) else { return Cast::Nothing };
+    let (ow, oh) = ((ox1 - ox0 + 1) as u32, (oy1 - oy0 + 1) as u32);
+    let Some(mut out) = try_pixmap(ow, oh) else { return Cast::NoMemory };
+    let (skip_x, skip_y) = ((ox0 - gx0) as usize, (oy0 - gy0) as usize);
+    for (row, line) in out.pixels_mut().chunks_exact_mut(ow as usize).zip(alpha.chunks_exact(bw).skip(skip_y)) {
+        for (p, v) in row.iter_mut().zip(line.iter().skip(skip_x)) {
             let k = (v * strength).clamp(0.0, 1.0);
             let c = |ch: u8| (f32::from(ch) * k).round() as u8;
             *p = PremultipliedColorU8::from_rgba(c(r), c(g), c(b), (k * 255.0).round() as u8).unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
     }
-    Cast::Shadow(out)
+    Cast::Shadow { pixmap: out, x: ox0 as i32, y: oy0 as i32 }
+}
+
+/// A transparent `w` × `h` picture, reserved without aborting; `None` when it can't be.
+fn try_pixmap(w: u32, h: u32) -> Option<Pixmap> {
+    let size = IntSize::from_wh(w, h)?;
+    let n = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(n).ok()?;
+    data.resize(n, 0);
+    Pixmap::from_vec(data, size)
 }
 
 /// The first and last column and row where `pm` isn't transparent; `None` if it is all clear.
@@ -120,6 +161,25 @@ fn drawn_bounds(pm: &Pixmap) -> Option<(usize, usize, usize, usize)> {
 mod tests {
     use super::*;
     use tiny_skia::{Color, Paint, PathBuilder, Rect};
+
+    /// A shadow moved wholly off the canvas still blurs back onto it; a hard one moved off draws
+    /// nothing.
+    #[test]
+    fn a_shadow_moved_off_the_canvas_blurs_back_onto_it() {
+        let mut c = Canvas::new(60, 60).unwrap();
+        let mut paint = Paint::default();
+        paint.set_color(Color::BLACK);
+        let edge = PathBuilder::from_rect(Rect::from_xywh(58.0, 20.0, 2.0, 20.0).unwrap());
+        c.fill_path(&edge, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        let soft = DropShadow { dx: 4.0, dy: 0.0, blur: 6.0, opacity: 1.0, ..DropShadow::default() };
+        let pm = cast(c.pixels(), &soft, 1.0);
+        let Cast::Shadow { pixmap, x, y } = pm else { panic!("a shadow spread back onto the canvas") };
+        assert!((x, y) > (40, 0) && x + pixmap.width() as i32 == 60, "cut to the canvas: {x}, {y}");
+        let on_canvas_left_of_the_bar = pixmap.pixel(57 - x as u32, 30 - y as u32).map_or(0, |p| p.alpha());
+        assert!(on_canvas_left_of_the_bar > 0, "the blur spreads it back");
+        let hard = DropShadow { blur: 0.0, ..soft };
+        assert!(matches!(cast(c.pixels(), &hard, 1.0), Cast::Nothing));
+    }
 
     /// A 60 × 60 canvas with a black 20 × 20 square at (20, 20).
     fn square_on(mut c: Canvas) -> Canvas {
@@ -204,8 +264,7 @@ mod tests {
         assert!(under(&mut c, &hard(), 1.0));
         let (_, _, items) = c.into_drawing().unwrap().finish();
         use crate::vector::Item;
-        let [Item::Image(pic), Item::Group(layer)] = items.as_slice() else { panic!("a picture, then the layer") };
-        assert!(matches!(layer.items.as_slice(), [Item::Fill { .. }]), "the square stays a path");
+        let [Item::Image(pic), Item::Fill { .. }] = items.as_slice() else { panic!("a picture, then the square as a path") };
         // Cropped to the shadow: the square moved by 4 px, 20 px across.
         assert_eq!((pic.pixels.width, pic.pixels.height), (20, 20));
     }

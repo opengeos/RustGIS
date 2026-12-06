@@ -197,18 +197,19 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<(HeatM
 const SHADOW_KEYS: [&str; 5] = ["dx", "dy", "blur", "color", "opacity"];
 
 /// `layer.shadow` (#3734): sets, changes or removes a vector layer's drop shadow. A value out of
-/// range or of the wrong type is refused, changing nothing.
+/// range or of the wrong type is refused, changing nothing. A raster layer takes only `"off":
+/// true`, which clears a shadow saved with it (one it doesn't draw).
 fn drop_shadow(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let layer = s.map().layer(id).ok_or("no such layer")?;
-    if layer.is_raster() {
-        return Err("a drop shadow is cast by feature layers, not rasters".into());
-    }
     let off = match p.get("off") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("off is true or false".into()),
     };
+    if layer.is_raster() && !off {
+        return Err("a drop shadow is cast by feature layers, not rasters (\"off\": true clears one saved with a raster)".into());
+    }
     if off {
         let given: Vec<&str> = SHADOW_KEYS.into_iter().filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).collect();
         if !given.is_empty() {
@@ -255,9 +256,9 @@ pub fn commands() -> Vec<C> {
         C::new("layer.shadow", "Drop Shadow", "Style › Effects", drop_shadow)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
-            .when(need_feature_layer)
+            .when(need_layer)
             .params(
-                r##"{"layer"?, "dx"?: points across, -100 to 100 (default 1), "dy"?: points down, -100 to 100 (default 1.5), "blur"?: points the edge spreads, 0 to 50 (default 2; 0: a hard edge), "color"?: "#RRGGBB" (default black), "opacity"?: 0 to 1 (default 0.5), "off"?: bool} (a soft shadow drawn under a vector layer, cast by its features, not its labels; a key left out or null keeps the layer's shadow's value, or the default when it has none; "off": true removes the shadow and takes no other key)"##,
+                r##"{"layer"?, "dx"?: points across, -100 to 100 (default 1), "dy"?: points down, -100 to 100 (default 1.5), "blur"?: points the edge spreads, 0 to 50 (default 2; 0: a hard edge), "color"?: "#RRGGBB" (default black), "opacity"?: 0 to 1 (default 0.5), "off"?: bool} (a soft shadow drawn under a vector layer, cast by its features, not its labels; a key left out or null keeps the layer's shadow's value, or the default when it has none; "off": true removes the shadow and takes no other key; a raster layer takes only that)"##,
             ),
         C::new("layer.mask", "Masking", "Style › Drawing", |s, p| {
             let id = s.layer_id(p)?;

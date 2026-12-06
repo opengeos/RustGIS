@@ -1,5 +1,6 @@
 //! `layer.shadow`: a vector layer's drop shadow (#3734).
 
+use rustgis_data::loss::LossCode;
 use rustgis_map::effects::DropShadow;
 use serde_json::json;
 
@@ -58,12 +59,15 @@ fn a_shadow_that_cant_be_drawn_is_refused_and_changes_nothing() {
         assert!(err.contains(says), "{bad}: {err}");
     }
     assert_eq!((shadow(&s, "Countries"), s.undo_depth()), (before, depth), "nothing changed");
-    // A raster casts none.
+    // A raster casts none, but "off" clears one saved with it.
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": super::dem_b64()})).unwrap();
-    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
-    let err = s.run("layer.shadow", &json!({"layer": dem})).unwrap_err();
-    assert!(err.contains("works on feature layers, not rasters"), "{err}");
-    assert_eq!(s.map().layer_by_name(&dem).unwrap().shadow, None);
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().id;
+    let err = s.run("layer.shadow", &json!({"layer": dem, "dx": 2})).unwrap_err();
+    assert!(err.contains("a drop shadow is cast by feature layers, not rasters"), "{err}");
+    assert_eq!(s.map().layer(dem).unwrap().shadow, None);
+    s.map_mut().layer_mut(dem).unwrap().shadow = Some(DropShadow::default());
+    s.run("layer.shadow", &json!({"layer": dem, "off": true})).unwrap();
+    assert_eq!(s.map().layer(dem).unwrap().shadow, None);
 }
 
 /// The fixture opens with its shadow; one edited by hand out of range is said on open and kept as
@@ -79,9 +83,10 @@ fn a_saved_shadow_opens_and_one_out_of_range_is_said() {
     let mut text: serde_json::Value = serde_json::from_str(text).unwrap();
     text["maps"][0]["layers"][0]["shadow"]["blur"] = json!(80.0);
     let mut p = Project::from_json(&text.to_string()).unwrap();
-    let said: Vec<String> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+    let said: Vec<_> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| (n.loss, n.text.english())).collect();
     let want = "1 layer(s) ('Huts'): the drop shadow's offset, blur or opacity is out of range, so it is drawn held to its range (the next change to the shadow keeps that)";
-    assert_eq!(said.iter().filter(|t| t.contains("shadow")).collect::<Vec<_>>(), [want], "{said:?}");
+    let shadows: Vec<_> = said.iter().filter(|(_, t)| t.contains("shadow")).collect();
+    assert_eq!(shadows, [&(Some(LossCode::ChangedRepaired), want.to_string())], "{said:?}");
     let saved = p.maps[0].layers[0].shadow.unwrap();
     assert_eq!((saved.blur, saved.drawn().blur), (80.0, 50.0));
     // The next change keeps what it draws with.
@@ -100,7 +105,10 @@ fn a_raster_layers_saved_shadow_is_said() {
     let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().id;
     s.map_mut().layer_mut(dem).unwrap().shadow = Some(DropShadow::default());
     let name = s.map().layer(dem).unwrap().name.clone();
-    let said: Vec<String> = crate::project::label_losses::hidden(s.map().layers.iter()).into_iter().map(|(_, m)| m).collect();
-    let want = format!("1 layer(s) ('{name}'): a raster layer casts no drop shadow, so the one saved with it isn't drawn");
-    assert_eq!(said.iter().filter(|t| t.contains("shadow")).collect::<Vec<_>>(), [&want], "{said:?}");
+    let said: Vec<_> =
+        crate::project::label_losses::shadow_notices(s.map().layers.iter()).into_iter().map(|(code, t)| (code, t.english())).collect();
+    let want = format!(
+        "1 layer(s) ('{name}'): a raster layer casts no drop shadow, so the one saved with it isn't drawn (layer.shadow with \"off\": true clears it)"
+    );
+    assert_eq!(said, [(LossCode::ChangedRepaired, want)]);
 }

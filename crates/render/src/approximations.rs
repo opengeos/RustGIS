@@ -474,6 +474,12 @@ pub(crate) fn shadow_left_out(name: &str) {
     );
 }
 
+/// Layer `name`'s extrusions, stood up in a tilted view apart from its flat drawing, cast none of
+/// its drop shadow (#3734).
+pub(crate) fn shadow_not_stood_up(name: &str) {
+    note(format!("{name} shadow tilted"), format!("{name}: its extrusions cast no drop shadow in a tilted view; the flat map draws it"));
+}
+
 /// What a block diagram's walls drew of walls layer `name`: `n` of the polygons along them fill
 /// with a gradient or shapeburst, which walls don't draw.
 pub(crate) fn walls_left_plain(name: &str, n: usize) {
