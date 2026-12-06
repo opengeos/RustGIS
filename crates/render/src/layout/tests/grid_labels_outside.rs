@@ -154,3 +154,14 @@ fn a_frame_on_the_page_keeps_its_outside_labels_in_the_svg() {
     let (labelled, bare) = (svg(outside()), svg(Grid { labels: false, ..outside() }));
     assert!(labelled.len() > bare.len() + 1000, "{} {}", labelled.len(), bare.len());
 }
+
+/// A frame partly on the page is drawn in a picture that holds its outside labels too, past its box.
+#[test]
+fn a_frame_straddling_the_page_edge_is_pictured_with_its_outside_labels() {
+    let (mut l, _) = page(outside(), FrameShape::Rectangle);
+    l.elements[0].x = -10.0;
+    let id = l.elements[0].id;
+    let (b, k, _) = element_bounds(&l, id, 254.0).unwrap().unwrap();
+    // Its box starts 10 mm off the page and runs to 40 mm; the labels on its right reach past that.
+    assert!(f64::from(b.x() + b.width() as i32) > 40.0 * k + 40.0, "{b:?} {k}");
+}

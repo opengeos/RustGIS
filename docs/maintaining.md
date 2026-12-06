@@ -425,8 +425,9 @@ Projects with a map frame whose grid writes its labels outside the frame (`label
 written only then, and required even with the grid's labels off) require
 `layout-grid-labels-outside`, so an older reader refuses them instead
 of drawing the labels inside and saving the grid again without. A saved `layout.addElement` for a
-grid, and a saved `layout.update` with a `"grid"` object, require it when they give
-`"labelPosition": "outside"`.
+grid (unless it turns the grid off), a saved `layout.update` with a `"grid"` object, and a saved
+`layout.import`, `report.existingTemplate` or script that holds such a grid, require it when they
+give `"labelPosition": "outside"`.
 
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the

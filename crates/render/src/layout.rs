@@ -676,9 +676,9 @@ fn element_bounds(layout: &Layout, id: u32, dpi: f64) -> Option<Option<(tiny_ski
         let mm = [f64::from(b.x()) / k, f64::from(b.y()) / k, f64::from(b.width()) / k, f64::from(b.height()) / k];
         return Some(Some((b, k, mm)));
     }
-    // A frame off the page whose outside labels may reach onto it is drawn, as in the page's
-    // picture (#3847).
-    let grow = if has_outside_labels(e) && !meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) { frame_reach(e) } else { 0.0 };
+    // A frame's outside labels may reach onto the page past its box, whether the frame is on it or
+    // off it, so its picture holds them (#3847).
+    let grow = if has_outside_labels(e) { frame_reach(e) } else { 0.0 };
     let x0 = ((e.x - grow) * k).floor().clamp(0.0, f64::from(w));
     let y0 = ((e.y - grow) * k).floor().clamp(0.0, f64::from(h));
     let x1 = ((e.x + e.w + grow) * k).ceil().clamp(0.0, f64::from(w));
@@ -986,7 +986,8 @@ fn draw_page(
                     && let Some(plan) = plan_grid(size, map, &View { pixels_per_point: ppp, ..view }, g, comma)
                 {
                     let push = if border_color.0[3] > 0 { (border_width.max(0.0) * ppp / 2.0) as f32 } else { 0.0 };
-                    // On the page's pixels, whatever part of it this canvas holds.
+                    // The frame's top left on the page's pixels (`x0` and `y0` are on this canvas,
+                    // which holds a part of the page that starts at `bounds`).
                     let at = (x0 + bounds.x() as f32, y0 + bounds.y() as f32);
                     let page = ((layout.width * k) as f32, (layout.height * k) as f32);
                     if plan.outside_reach(at, push).is_some_and(|[l, t, r, b]| l < -0.5 || t < -0.5 || r > page.0 + 0.5 || b > page.1 + 0.5)
