@@ -93,11 +93,11 @@ impl Reader {
             Box::new(move |answer| {
                 done(answer.and_then(|picked| {
                     #[cfg(not(target_arch = "wasm32"))]
-                    if let Some((path, before)) = revision {
-                        let now = rustgis_data::raster::FileRevision::of(std::path::Path::new(&path));
-                        if before.is_none() || before != now {
-                            return Err("the file changed while its area was read; run the query again".into());
-                        }
+                    if let Some((path, before)) = revision
+                        && before.is_none_or(|before| !before.current(&path))
+                    {
+                        retire_local(&path, &grid);
+                        return Err(LOCAL_CHANGED.into());
                     }
                     decoded(&grid, index, picked)
                 }));

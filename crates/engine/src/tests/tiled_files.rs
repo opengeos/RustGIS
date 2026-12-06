@@ -249,10 +249,9 @@ fn a_tool_reads_a_tiled_file_at_its_full_size() {
     assert_eq!(out.value(0, count), &rustgis_data::Value::Int(1024 * 1024), "every pixel of the file, not of its overview: {names:?}");
 }
 
-/// Held whole as before: a file that fits, and one too large with an `.aux.xml` beside it, which
-/// the in-place reader wouldn't apply.
+/// A file that fits is held whole. A larger file can read its PAM metadata in place.
 #[test]
-fn a_file_that_fits_or_has_a_sidecar_is_held_whole() {
+fn a_file_that_fits_is_held_whole_and_a_larger_file_can_use_pam_in_place() {
     let d = dir("whole");
     let path = checkerboard(&d);
     let mut s = Session::new(Project::default());
@@ -260,11 +259,17 @@ fn a_file_that_fits_or_has_a_sidecar_is_held_whole() {
     s.run("layer.addData", &json!({"path": path})).unwrap();
     assert!(!raster(&s, "checks").tiled);
     assert!(!said(&s, mark).iter().any(|n| n.contains("read in place")), "{:?}", said(&s, mark));
-    std::fs::write(format!("{path}.aux.xml"), "<PAMDataset></PAMDataset>").unwrap();
+    std::fs::write(
+        format!("{path}.aux.xml"),
+        r#"<PAMDataset><PAMRasterBand band="1"><Description>Checks</Description></PAMRasterBand></PAMDataset>"#,
+    )
+    .unwrap();
     let _held = HeldWhole::at(1_000_000);
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": path})).unwrap();
-    assert!(!raster(&s, "checks").tiled, "a sidecar keeps it whole");
+    let layer = raster(&s, "checks");
+    assert!(layer.tiled);
+    assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Checks");
 }
 
 /// A large tiled file whose header reports a loss (here a geographic system without an EPSG
@@ -848,6 +853,35 @@ fn chained_band_math_says_cells_past_the_range_once_and_bounds_block_counts() {
     let bounded: Vec<_> = said(&blocked, mark).into_iter().filter(|n| n.contains("32-bit floats")).collect();
     assert_eq!(bounded.len(), 1, "{bounded:?}");
     assert!(bounded[0].contains("at most") && bounded[0].contains("repeated intermediate tile margins"), "{bounded:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn streamed_raster_rejects_an_added_pam_sidecar_until_reopened() {
+    use crate::render::rustgis_tiles::cog;
+    use std::io::Write;
+
+    let dir = dir("streamed-pam");
+    let bytes = rustgis_data::raster::cog::example(32, 16);
+    let overview = rustgis_data::raster::geotiff::read(std::io::Cursor::new(&bytes), "streamed").unwrap();
+    let (path, file, ()) = crate::cmd::in_blocks::write_new(&dir, "streamed", |output| {
+        output.write_all(&bytes)?;
+        Ok(())
+    })
+    .unwrap();
+    let made = crate::cmd::in_blocks::file_layer("streamed".into(), &path, file, Some(overview), "streamed", Vec::new()).unwrap();
+    let mut session = Session::new(Project::default());
+    crate::cmd::workflows::add_made(&mut session, made).unwrap();
+    let layer = raster(&session, "streamed");
+    let held = layer.data.as_deref().unwrap();
+    held.original_file_revision().unwrap().check_file(&path).unwrap();
+    let address = path.to_str().unwrap();
+    let header = cog::area::info_blocking(address).unwrap();
+    header.check_displayed(held).unwrap();
+    std::fs::write(path.with_extension("tif.aux.xml"), "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>").unwrap();
+    let changed = cog::area::info_blocking(address).unwrap();
+    assert!(changed.check_displayed(held).unwrap_err().contains(".aux.xml"));
+    cog::forget_local_file(address);
 }
 
 /// The other commands that work cell by cell, or over a cell's neighbours, run a block at a time

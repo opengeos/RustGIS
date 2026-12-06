@@ -196,8 +196,30 @@ enum Validated {
 }
 type ValidatedThen = Box<dyn FnOnce(Result<Validated, String>) + Send>;
 type InfoThen = Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>;
+const LOCAL_CHANGED: &str = "the file changed while it was read (the TIFF or its .aux.xml sidecar). Use Reload Data, then retry";
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalRevision {
+    file: rustgis_data::raster::FileRevision,
+    pam: rustgis_data::raster::pam::Revision,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalRevision {
+    fn of(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = rustgis_data::raster::FileRevision::capture(&std::fs::metadata(path)?)?;
+        let pam = rustgis_data::raster::pam::Revision::of(path)?;
+        Ok(Self { file, pam })
+    }
+
+    fn current(&self, path: &str) -> bool {
+        Self::of(std::path::Path::new(path)).is_ok_and(|current| current == *self)
+    }
+}
+
 fn revision_changed(error: &str) -> bool {
-    error.ends_with(REMOTE_CHANGED)
+    error.ends_with(REMOTE_CHANGED) || error.ends_with(LOCAL_CHANGED)
 }
 
 fn refused(error: &str) -> bool {
@@ -315,13 +337,26 @@ pub struct Info {
     /// before it was read. The header is kept only while the file is that revision, and what is
     /// read with it is checked against it.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) revision: OnceLock<rustgis_data::raster::FileRevision>,
+    pub(crate) revision: OnceLock<LocalRevision>,
     /// An in-place layer refers to this local header by path, even when no draw holds its Arc.
     #[cfg(not(target_arch = "wasm32"))]
     kept_for_local_layer: std::sync::atomic::AtomicBool,
 }
 
 impl Info {
+    /// Verifies that a displayed native hold belongs to this header's metadata snapshot.
+    /// Callers that draw use the already verified header and do no extra filesystem I/O here.
+    pub fn check_displayed(&self, _raster: &rustgis_data::raster::Raster) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(revision) = self.revision.get()
+            && (!_raster.matches_pam_revision(&revision.pam)
+                || !_raster.original_file_revision().is_ok_and(|original| original == &revision.file))
+        {
+            return Err(LOCAL_CHANGED.into());
+        }
+        Ok(())
+    }
+
     /// Retains only the retirement token, without retaining the header's tile tables.
     pub fn version(&self) -> Version {
         Version(self.remote.version().clone())
@@ -543,16 +578,23 @@ fn forget_file_in(t: &mut Tiles, url: &str) {
 
 /// Forgets the tiles kept (not those loading) from `t` of every file `of` picks.
 fn forget_files_in(t: &mut Tiles, of: impl Fn(&str) -> bool) {
+    remove_ready_tiles(t, |(url, _, _), _| of(url));
+}
+
+fn remove_ready_tiles(t: &mut Tiles, of: impl Fn(&(String, usize, u32), u64) -> bool) {
     let mut freed = 0;
-    t.map.retain(|(u, _, _), s| match s {
-        TileState::Ready(_, n, _, _, _) if of(u) => {
-            freed += *n;
+    t.map.retain(|key, state| {
+        if let TileState::Ready(_, samples, at, _, header) = state
+            && of(key, *header)
+        {
+            freed += *samples;
+            t.order.remove(at);
             false
+        } else {
+            true
         }
-        _ => true,
     });
     t.samples = t.samples.saturating_sub(freed);
-    t.order.retain(|_, (u, _, _)| !of(u));
 }
 
 /// A file's info: `Ok(None)` while it is being read (asking for it starts the read).
@@ -640,25 +682,30 @@ fn forget_if_rewritten(url: &str) {
     if !is_local_file(url) {
         return;
     }
-    let (id, kept) = match infos().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
-        Some(State::Ready(info, _)) => (info.id, info.revision.get().cloned()),
+    let kept = match infos().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
+        Some(State::Ready(info, _)) => info.clone(),
         _ => return,
     };
-    if let Some(kept) = kept
-        && Some(kept) != rustgis_data::raster::FileRevision::of(std::path::Path::new(url))
-    {
-        crate::cache::retire_cog(url, || {
-            let mut all = infos().lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(all.get(url), Some(State::Ready(info, _)) if info.id == id) {
-                // Raw tiles and their failures are keyed by header ID and bounded by
-                // their own caches. A late rewrite check never clears the replacement.
-                all.remove(url);
-                true
-            } else {
-                false
-            }
-        });
+    if kept.revision.get().is_some_and(|revision| !revision.current(url)) {
+        retire_local(url, &kept);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn retire_local(url: &str, info: &Info) {
+    info.remote.retire(LOCAL_CHANGED);
+    crate::cache::retire_cog(url, || {
+        let mut all = infos().lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(all.get(url), Some(State::Ready(kept, _)) if kept.id == info.id) {
+            all.remove(url);
+            true
+        } else {
+            false
+        }
+    });
+    // Keep loading slots until they notify their waiters, and keep any replacement tiles.
+    let mut tiles = tiles().lock().unwrap_or_else(|e| e.into_inner());
+    remove_ready_tiles(&mut tiles, |(file, _, _), header| file == url && header == info.id);
 }
 
 /// Shares parsed headers and loading waiters, retaining retry delays only for resource failures.
@@ -1018,12 +1065,17 @@ fn load(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result
         // The revision the header is read at, taken before it is read, kept with the header.
         #[cfg(not(target_arch = "wasm32"))]
         let done: Box<dyn FnOnce(Result<Info, String>) + Send> = {
-            let revision = rustgis_data::raster::FileRevision::of(std::path::Path::new(&url));
+            let revision = LocalRevision::of(std::path::Path::new(&url));
+            let path = url.clone();
             Box::new(move |r: Result<Info, String>| {
-                if let (Ok(info), Some(revision)) = (&r, revision) {
-                    let _ = info.revision.set(revision);
-                }
-                done(r);
+                let result = match revision {
+                    Ok(revision) if !revision.current(&path) => Err(message_with_address(&path, LOCAL_CHANGED)),
+                    Ok(revision) => r.inspect(|info| {
+                        let _ = info.revision.set(revision);
+                    }),
+                    Err(error) => r.and(Err(message_with_address(&path, &error.to_string()))),
+                };
+                done(result);
             })
         };
         return read_header(url, HEAD, ceiling, done);
@@ -1080,7 +1132,13 @@ fn read_header(url: String, len: u64, ceiling: crate::address::Reach, done: Box<
         ceiling,
         revision,
         Box::new(move |r| match r {
-            Ok(b) if cog::is_tiff(&b) => step(u, Sparse::default().with(0, b), 0, ceiling, remote, done),
+            Ok(b) if cog::is_tiff(&b) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let pam = is_local_file(&u).then(|| rustgis_data::raster::pam::read(std::path::Path::new(&u))).flatten();
+                #[cfg(target_arch = "wasm32")]
+                let pam = None;
+                step(u, Sparse::default().with(0, b), 0, ceiling, remote, pam, done);
+            }
             Ok(_) => done(Err(message_with_address(&u, "not a GeoTIFF"))),
             Err(e) => done(Err(message_with_address(&u, &e))),
         }),
@@ -1093,9 +1151,10 @@ fn step(
     rounds: usize,
     ceiling: crate::address::Reach,
     remote: Arc<RemoteRevision>,
+    pam: Option<rustgis_data::raster::pam::Pam>,
     done: Box<dyn FnOnce(Result<Info, String>) + Send>,
 ) {
-    match cog::layout(&have) {
+    match cog::layout_with_pam(&have, pam.as_ref()) {
         Ok(Parse::Done(layout)) => stats(url, have, *layout, ceiling, remote, done),
         Ok(Parse::NotTiled(why)) => done(Err(format!("{NOT_COG}: {why}"))),
         Ok(Parse::Need(a, b)) => {
@@ -1115,9 +1174,9 @@ fn step(
                     // tag that points past the end (an optional one, GDAL's metadata or a colour
                     // table) is left out and said, as the whole-file read does; one the image needs
                     // fails to decode. Once only: a file whose length is known isn't asked past it.
-                    Ok(more) if more.is_empty() && !have.len_known() => step(u, have.with_len(a), rounds + 1, ceiling, remote, done),
+                    Ok(more) if more.is_empty() && !have.len_known() => step(u, have.with_len(a), rounds + 1, ceiling, remote, pam, done),
                     Ok(more) if more.is_empty() => done(Err(message_with_address(&u, "the GeoTIFF is cut short"))),
-                    Ok(more) => step(u, have.with(a, more), rounds + 1, ceiling, remote, done),
+                    Ok(more) => step(u, have.with(a, more), rounds + 1, ceiling, remote, pam, done),
                     Err(e) => done(Err(message_with_address(&u, &e))),
                 }),
             );
@@ -1531,7 +1590,7 @@ fn read_world_bands(
     let index = (row % th) as usize * tw as usize + (col % tw) as usize;
     let nodata = info.layout.nodata.map(|v| v as f32);
     #[cfg(not(target_arch = "wasm32"))]
-    let revision = is_local_file(split(&file).0).then(|| (split(&file).0.to_string(), info.revision.get().cloned()));
+    let local = is_local_file(split(&file).0).then(|| (split(&file).0.to_string(), info.clone()));
     fetch_bands(
         info,
         split(&file).0.to_string(),
@@ -1541,17 +1600,11 @@ fn read_world_bands(
         Box::new(move |answer| {
             then(answer.and_then(|picked| {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some((path, before)) = revision {
-                    let now = rustgis_data::raster::FileRevision::of(std::path::Path::new(&path));
-                    match (before, now) {
-                        (Some(before), Some(now)) if before == now => {}
-                        (Some(_), Some(_)) => return Err(format!("{path}: the file changed while its pixel was read: identify again")),
-                        _ => {
-                            return Err(format!(
-                                "{path}: its modification details can't be read, so its pixel can't be checked: identify again"
-                            ));
-                        }
-                    }
+                if let Some((path, info)) = local
+                    && info.revision.get().is_none_or(|revision| !revision.current(&path))
+                {
+                    retire_local(&path, &info);
+                    return Err(message_with_address(&path, LOCAL_CHANGED));
                 }
                 let picked = picked.first().ok_or("the point's tile was not read")?;
                 let mut values = Vec::with_capacity(picked.len());
@@ -1576,6 +1629,14 @@ fn read_world_bands(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn point_from_file_blocking(file: String, lonlat: Coord) -> Result<Option<Point>, String> {
     wait_for_point(|done| point_from_file(file, lonlat, done))
+}
+
+/// Reads the original pixel with the same metadata snapshot as the displayed raster.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn point_from_displayed_blocking(file: String, lonlat: Coord, raster: &rustgis_data::raster::Raster) -> Result<Option<Point>, String> {
+    let info = area::info_blocking(&file)?;
+    info.check_displayed(raster)?;
+    read_point_blocking(info, file, lonlat)
 }
 
 /// Waits for [`read_point`] on a worker. Cancel is checked while waiting; a single chunk's
@@ -1934,18 +1995,25 @@ fn get_tile_at(
             let r = r
                 .and_then(|b| cog::decode_tile_counted(&info.header, &info.layout, level, idx, b).map_err(|e| e.to_string()))
                 .map(Arc::new);
+            // Tiles enter the shared cache independently, including draws with no enclosing
+            // scan. A revision check when opening the header cannot cover later chunk reads.
+            #[cfg(not(target_arch = "wasm32"))]
+            let r = if info.revision.get().is_some_and(|revision| !revision.current(&key.0)) {
+                retire_local(&key.0, &info);
+                Err(LOCAL_CHANGED.into())
+            } else {
+                r
+            };
             let r = crate::cache::check_still(&crate::cache::current_still()).and(r);
             let r = crate::logins::check(&key.0).map_err(str::to_string).and(r);
             let mut r = r;
             let waiting = {
                 let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
-                // A local file's tile decoded with a header since forgotten (the file written
-                // again while it was read) is handed on, not kept: the next draw reads it with the
-                // new one. Looked at under the tiles' lock: a header is forgotten before its tiles
-                // are, under this lock, so a tile kept here goes with them.
-                let superseded = info.remote.check().is_err()
-                    || is_local_file(&key.0)
-                        && !matches!(infos().lock().unwrap_or_else(|e| e.into_inner()).get(&key.0), Some(State::Ready(i, _)) if Arc::ptr_eq(i, &info));
+                // A changed source retires its token before removing the header and then
+                // its tiles. Recheck under the tiles' lock before publishing this result.
+                r = info.remote.check().and(r);
+                let superseded = is_local_file(&key.0)
+                    && !matches!(infos().lock().unwrap_or_else(|e| e.into_inner()).get(&key.0), Some(State::Ready(i, _)) if Arc::ptr_eq(i, &info));
                 if started_reach > crate::cache::ceiling_for(&key.0) {
                     r = Err(REACH_CHANGED.into());
                 }
@@ -4702,6 +4770,88 @@ mod tests {
             }
             forget_file(&url);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pam_revision_retires_old_headers_tiles_and_area_readers() {
+        let _turn = crate::cache::turn();
+        let dir = std::env::temp_dir().join(format!("rustgis-cog-pam-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("image.tif");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, cog::example_with(&cog::Example { size: 32, tile: 16, sparse: true, wide: true, ..cog::Example::default() }))
+            .unwrap();
+        let plain = area::info_blocking(file).unwrap();
+        let revision = plain.version();
+        let area = area::Reader::new(plain.clone(), file.into()).unwrap();
+        assert_eq!(area.tile_blocking(0).unwrap().raster.value(0, 0, 0), Some(0.));
+        let key = (file.to_string(), 0, 0);
+        assert!(tiles().lock().unwrap().map.contains_key(&key));
+
+        let xml = dir.join("image.tif.aux.xml");
+        std::fs::write(
+            &xml,
+            r#"<PAMDataset>
+            <SRS>EPSG:3857</SRS><GeoTransform>100, 10, 0, 200, 0, -10</GeoTransform>
+            <PAMRasterBand band="1"><Description>Height</Description><NoDataValue>16777232</NoDataValue></PAMRasterBand>
+        </PAMDataset>"#,
+        )
+        .unwrap();
+        // Even a tile from the ready cache was decoded under the old no-data value.
+        assert!(area.tile_blocking(0).err().unwrap().contains(".aux.xml"));
+        assert!(revision.check().is_err());
+        assert!(!tiles().lock().unwrap().map.contains_key(&key));
+
+        let with_pam = area::info_blocking(file).unwrap();
+        assert!(!Arc::ptr_eq(&plain, &with_pam));
+        assert_eq!(with_pam.layout.transform.to_world(0., 0.), Coord::new(100., 200.));
+        assert_eq!(with_pam.layout.nodata, Some(16_777_232.));
+        let hold = raster::local_overview_blocking(file, with_pam.clone()).unwrap();
+        assert_eq!(hold.bands[0].name, "Height");
+        assert_eq!(hold.crs, with_pam.layout.crs);
+        assert_eq!(hold.nodata, with_pam.layout.nodata);
+        let area = area::Reader::new(with_pam.clone(), file.into()).unwrap();
+        assert_eq!(area.tile_blocking(0).unwrap().raster.value(0, 0, 0), None);
+        let tile = area.tile_blocking(1).unwrap();
+        assert_eq!(tile.raster.value(0, 0, 0), None, "an exact no-data sample");
+        assert!(!tile.rounded_at(0, 0));
+        assert_eq!(tile.raster.value(0, 1, 0), None, "a different sample rounded onto the marker");
+        assert!(tile.rounded_at(0, 1));
+        let at = with_pam.transformer.to_lonlat(with_pam.layout.transform.to_world(18.5, 0.5)).unwrap();
+        assert_eq!(point_from_displayed_blocking(file.into(), at, &hold).unwrap().unwrap().values, vec![Some(16_777_234.)]);
+
+        struct ReplacePam {
+            path: std::path::PathBuf,
+            done: std::sync::atomic::AtomicBool,
+        }
+        impl rustgis_data::progress::Probe for ReplacePam {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {
+                if !self.done.swap(true, Ordering::Relaxed) {
+                    std::fs::write(&self.path, "<PAMDataset/>").unwrap();
+                }
+            }
+        }
+        {
+            let _probe = rustgis_data::progress::install(Some(Arc::new(ReplacePam { path: xml.clone(), done: Default::default() })));
+            let error = raster::local_overview_blocking(file, with_pam.clone()).unwrap_err();
+            assert!(error.contains(".aux.xml"), "{error}");
+        }
+        assert!(with_pam.version().check().is_err());
+        let edited = area::info_blocking(file).unwrap();
+        assert_eq!(edited.layout.nodata, None);
+        std::fs::remove_file(&xml).unwrap();
+        let reopened = area::info_blocking(file).unwrap();
+        assert!(edited.version().check().is_err());
+        assert!(reopened.check_displayed(&hold).unwrap_err().contains(".aux.xml"));
+        let tile = area::Reader::new(reopened, file.into()).unwrap().tile_blocking(1).unwrap();
+        assert_eq!(tile.raster.value(0, 0, 0), Some(16_777_232.), "the old decoded tile cannot land in the new cache");
+        forget_file(file);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A GeoTIFF on this computer is read in place from its file, by its full path (#2761): its

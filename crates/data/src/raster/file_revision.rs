@@ -62,6 +62,12 @@ impl super::Raster {
         self.source_file = Some(Ok(revision));
     }
 
+    /// Records the revision of pixels made with the GeoTIFF's embedded metadata alone.
+    pub fn set_embedded_source_revision(&mut self, revision: FileRevision) {
+        self.set_source_revision(revision);
+        self.set_pam_revision(super::pam::Revision::embedded_only());
+    }
+
     /// Verified metadata of the original file that supplied these pixels, without reading it.
     pub fn original_file_revision(&self) -> std::result::Result<&FileRevision, String> {
         match &self.source_file {
@@ -75,7 +81,23 @@ impl super::Raster {
 
     /// Checks fresh metadata at the live path when a read starts or its prepared result lands.
     pub fn check_original_file(&self, path: &Path) -> std::result::Result<(), String> {
-        self.original_file_revision()?.check_file(path)
+        self.original_file_revision()?.check_file(path)?;
+        self.source_pam.as_ref().map_or(Ok(()), |revision| revision.check(path))
+    }
+
+    /// Records the adjacent metadata used by the in-place decoder.
+    pub fn set_pam_revision(&mut self, revision: super::pam::Revision) {
+        self.source_pam = Some(revision);
+    }
+
+    /// The verified adjacent metadata paired with the raster, if it was captured.
+    pub fn original_pam_revision(&self) -> Option<&super::pam::Revision> {
+        self.source_pam.as_ref()
+    }
+
+    /// Compares the stored revisions without I/O. A missing snapshot cannot verify a match.
+    pub fn matches_pam_revision(&self, revision: &super::pam::Revision) -> bool {
+        self.original_pam_revision().is_some_and(|original| original == revision)
     }
 
     /// Whether this raster's pixels came from the file at `revision`, as it was then.
