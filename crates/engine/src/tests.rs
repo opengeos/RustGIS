@@ -39770,6 +39770,38 @@ fn a_project_saved_before_scales_opens_with_stored_values() {
     assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedScale)));
 }
 
+/// A project with a raster in physical units requires `raster-scaled`, so an older RustGIS, which
+/// would read its stored values under a stretch in physical units and save it without `scaled`,
+/// refuses it; one in stored values (and one saved before scales were applied) doesn't. This
+/// version opens the fixture, with its values scaled (#3882).
+#[test]
+fn a_scaled_raster_requires_raster_scaled() {
+    use base64::Engine;
+    use rustgis_data::raster::cog::{Example, example_with};
+    let requires =
+        |s: &Session| serde_json::to_value(&s.project).unwrap()["requires"].as_array().is_some_and(|r| r.contains(&json!("raster-scaled")));
+    let bytes = example_with(&Example { size: 32, tile: 16, no_overviews: true, scaled: true, ..Example::default() });
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataBytes", &json!({"fileName": "kept.tif", "data": data, "scaled": false})).unwrap();
+    assert!(!requires(&s));
+    s.run("layer.addDataBytes", &json!({"fileName": "cube.tif", "data": data})).unwrap();
+    assert!(requires(&s));
+    let mut before = Session::new(Project::default());
+    before.run("project.openText", &json!({"text": include_str!("../../../schema/fixtures/raster_scale_stored.rgis")})).unwrap();
+    assert!(!requires(&before));
+    let text = include_str!("../../../schema/fixtures/raster_scaled.rgis");
+    let p = Project::from_json(text).unwrap();
+    assert_eq!(serde_json::to_value(&p).unwrap()["requires"], json!(["raster-scaled"]));
+    let mut again = Session::new(Project::default());
+    again.run("project.openText", &json!({"text": text})).unwrap();
+    let r = again.map().layer_by_name("aeti").unwrap().raster.as_ref().unwrap();
+    let d = r.data.clone().unwrap();
+    // Pixel (x, y) is (x + y) % 256, scaled by 0.1.
+    assert!(r.scaled && d.data_type == "Float32" && d.bands[0].data[3] == 0.3, "{:?}", &d.bands[0].data[..4]);
+    assert!(requires(&again));
+}
+
 /// A file's contents (the browser's upload) have their scale applied as a file read by path does.
 #[test]
 fn a_raster_uploaded_is_in_physical_units() {
