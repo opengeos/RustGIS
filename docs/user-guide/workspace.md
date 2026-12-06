@@ -355,7 +355,27 @@ Each layer keeps its look:
   layer read in place said without a count; another expression, a layer in degrees or a missing
   field lies flat, and an extrusion the layer had is taken off), walls shaded when its wall
   shading is on and a cast shadow when its shadow is. The roofs rise straight up RustGIS's
-  oblique view, not at QGIS's angle, and the walls take the roofs' colour shaded: both noted.
+  oblique view, not at QGIS's angle, and the walls take the roofs' colour shaded: both noted. The
+  heat map renderer becomes a [heat map](cartography.md#layer-effects) on a point layer: its
+  radius in millimetres, points, pixels or inches as points, in map units converted to metres by
+  the QGIS project's coordinate system as QGIS draws it (a style imported on its own by the
+  layer's, noted; a source not yet open taken as metres, a degree as 111,320 m and a Mercator's
+  units (Web Mercator's or another's, its own unit and scale) as ground metres at the latitude of
+  the middle of the layer's extent, one factor for every point, or by the system's metres per unit
+  where the layer has no place to scale at, each noted) and held to the heat map's range (noted);
+  its weight expression, each point counted as QGIS counts it (a field named on its own as it
+  is, its empty values counting nothing and text that isn't a number 1; an expression, the field's name in quotes too, that gives no number counting 1; a weight that
+  doesn't read on the layer, or measures geometry, is left out, each point counting 1, noted);
+  its fixed maximum, or none for the densest place in the view; and its colour ramp, a gradient
+  with its stops or a preset ramp's colours, each over an equal share of the densities as in
+  QGIS. RustGIS fades the lowest densities to transparent where QGIS paints its ramp's first
+  colour over the whole view, picks its own render quality (noted where QGIS's isn't its
+  default), draws no diagram over a heat map and
+  shows the layer's point symbol in the legend, not a colour bar: each noted. A negative weight
+  adds nothing in RustGIS, where QGIS takes it off (noted for a heat map with a weight). A layer
+  that isn't of points, or a raster, takes no heat map, noted, and a style with another renderer
+  takes a heat map's place, noted, as does a heat map style replacing a layer's own heat map
+  settings with different ones.
 - **Symbols**: simple fills, lines and markers with their colours, widths in any unit, offsets,
   caps, joins, dashes and the symbol's opacity; a line's simple lines as stacked strokes, its
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed
@@ -450,10 +470,15 @@ their fill, outline and rounded corners; and lines and polygons as straight line
 edges, with arrowheads. Scale bars, north arrows and map overviews show the frame of the map item
 they follow, on their page: a scale bar in RustGIS's nearest style (a single box, ticks or a
 stepped line), with its label placement and, within what RustGIS takes, its units (metres,
-kilometres, feet or miles; others RustGIS's choice, with its own abbreviation), divisions, text
-size and unit label, each change noted; its division values chosen anew to fit its box, noted; a
-numeric scale bar as a text printing `{scale}`, the scale of the layout's first map (noted when it
-follows another); a north arrow (QGIS's is a picture) as RustGIS's arrow, noted; an overview as an
+kilometres, feet or miles; others RustGIS's choice, with its own abbreviation), divisions (several
+before zero, which QGIS splits one division into, drawn each whole), text size and unit label, each
+change noted; its fixed division length kept in a length unit RustGIS
+reads (in metres where RustGIS chooses the units; a bar this makes longer than its box drawn past
+its right edge, noted), and other division values (a bar QGIS fits to
+its width, one in degrees, map units, inches or another unit RustGIS doesn't convert, or a length
+missing, zero or out of range) chosen anew to fit its box, noted; a numeric scale bar as a text
+printing `{scale}`, the scale of the layout's first map (noted when it follows another); a north
+arrow (QGIS's is a picture) as RustGIS's arrow, noted; an overview as an
 extent indicator in its outline's colour, its fill noted. A legend lists the project's layers with
 every class, or, filtered by its map, what the map draws, or its own list of layers in its order
 (the project's others left out) under its own names for them; it takes its rows' text size and
@@ -467,7 +492,7 @@ degrees a graticule, else a measured grid in its coordinate system, with its ste
 millimetres or centimetres on the page as map units at the map's scale when the grid is in its
 map's coordinate system, else RustGIS's own), lines, ticks inside the map and their length, line
 colour and width, and its annotations' sides (following a map turned a quarter), direction, format
-and size. A grid with no step across or up, unless fitted to the page, draws no lines in QGIS and
+and size. A grid with no step in either direction, unless fitted to the page, draws no lines in QGIS and
 isn't read (a zebra, line border or nautical frame it has, which QGIS still draws, is noted): the
 next grid shown is taken instead. Further grids, zebra, line border and nautical frames, crosses
 and markers (drawn as lines), ticks or annotations outside the map (drawn inside), offsets,
@@ -808,6 +833,9 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   more cores a higher setting lets the work use them. It is remembered for the next start and
   isn't saved with a project (`ui.threads={"threads": 8}`, `null` for Automatic; the same as
   [`gp.threads`](analysis.md#analysis-workflows)). The web app runs on one thread.
+  **Whole-Read Memory** beside it sets the memory cap for a streamed feature layer
+  [read whole a chunk at a time](data.md#large-files), on desktop and in the web app. A layer
+  read whole in one piece isn't covered by it.
 - **Start-up**: **Settings › Start-up** sets what RustGIS opens with: **Start With** the World Atlas
   sample or a blank map, or, in the desktop app, **Last Project** (the `.rgis` project last opened
   or saved) or **Choose Project…** (one you pick once), the **Projection** the map opens in (a

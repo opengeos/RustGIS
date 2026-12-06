@@ -117,6 +117,9 @@ pub(crate) struct Lights<'a> {
     /// Its texture shading, as a light grid ([`rustgis_map::raster::RasterLayer::texture_light`]).
     pub texture: Option<&'a [u8]>,
     pub water: Option<&'a Water>,
+    /// How the light turns on each cell toward the major landforms (#3149, see
+    /// [`rustgis_map::adapt::byte_turn`]).
+    pub turns: Option<&'a [u8]>,
 }
 
 /// Draws a raster layer onto `pm` at `opacity`. `stats` are the renderer bands' statistics
@@ -322,6 +325,7 @@ fn export_bands(
 /// Screen points a side sampled to find the part of a raster read in place that is in view, and
 /// how finely.
 const WINDOW_GRID: usize = 17;
+const LEVEL_TOLERANCE: f64 = 1.25;
 /// Why a part in view was drawn from a coarser level than it needs.
 const TOO_LARGE: &str = "the view is too large a part of the image to read at the resolution it needs";
 /// Why a generalised relief's part in view was read with less of its reach than it smooths.
@@ -401,7 +405,7 @@ fn draw_in_place_region(
         )
     };
     let full = r.overview.unwrap_or((r.width, r.height));
-    if full.0 <= r.width {
+    if full.0 <= r.width && full.1 <= r.height {
         whole(pm);
         return Ok(false);
     }
@@ -410,7 +414,7 @@ fn draw_in_place_region(
     // less than the view needs: said, and refused by exports.
     if turned(style.rotation) {
         whole(pm);
-        let zoomed_in = in_view(r, view, place, pm.width(), pm.height(), full_res).is_some_and(|w| w.per_px < 0.8);
+        let zoomed_in = in_view(r, view, place, pm.width(), pm.height(), full_res).is_some_and(|w| !w.held_resolves_view());
         return if zoomed_in { Err(TURNED.into()) } else { Ok(false) };
     }
     let info = match rustgis_tiles::cog::info(address) {
@@ -432,6 +436,12 @@ fn draw_in_place_region(
         whole(pm);
         return Ok(false);
     };
+    // This is measured in the held grid's own pixels. It can match the view even when
+    // the hold budget made the grid smaller than every stored level.
+    if want.held_resolves_view() {
+        whole(pm);
+        return Ok(false);
+    }
     let whole_view = want;
     // Generalised relief retains the whole read window: its smoothing lattice,
     // block size and read stride depend on that window and the whole sampling grid.
@@ -454,14 +464,17 @@ fn draw_in_place_region(
             }
             whole_view
         };
-        // Pick the level with the whole view; only its read window is clipped.
-        want = InView { per_px: want.per_px, ..clipped };
+        want = clipped;
     }
-    // The coarsest level at least as fine as the view (within a quarter); zoomed in past the full
-    // image, the full image.
+    // Use the whole view to pick the coarsest level within the resolution tolerance.
+    // Zoomed in past the full image, use the full image.
     let levels = &info.layout.levels;
-    let full_px = want.per_px * f64::from(full.0) / f64::from(r.width.max(1));
-    let fine_enough = |l: &rustgis_data::raster::cog::Level| f64::from(full.0) / f64::from(l.width.max(1)) <= full_px * 1.25;
+    let fine_enough = |l: &rustgis_data::raster::cog::Level| {
+        f64::from(r.width) / f64::from(l.width.max(1)) <= whole_view.per_px * LEVEL_TOLERANCE
+            && whole_view
+                .vertical_per_px
+                .is_none_or(|vertical| f64::from(r.height) / f64::from(l.height.max(1)) <= vertical * LEVEL_TOLERANCE)
+    };
     let mut level = levels.iter().rposition(fine_enough).unwrap_or(0);
     let needed = level;
     // The renderer's bands, then the image's alpha band (again, when a colour draws it too), read
@@ -495,6 +508,12 @@ fn draw_in_place_region(
     };
     let (mut window, mut cut) = (None, false);
     while let Some(l) = levels.get(level) {
+        // Pixels at this resolution already live in the layer. The tile window's
+        // cache budget only applies to finer levels we would have to read.
+        if l.width <= r.width && l.height <= r.height {
+            whole(pm);
+            return Err(TOO_LARGE.into());
+        }
         // The part in view, in the level's pixels, `pad` past each side, when it fits.
         let (sx, sy) = (f64::from(l.width) / f64::from(r.width.max(1)), f64::from(l.height) / f64::from(r.height.max(1)));
         let edge = |v: f64, k: f64, max: u32| ((v * k).floor() as i64).clamp(0, i64::from(max)) as u32;
@@ -551,13 +570,6 @@ fn draw_in_place_region(
         }
         return Err(TOO_LARGE.into());
     };
-    // The image at the overview's level is the overview: reached from a finer level the view
-    // needs (too large a part for the tiles kept), it is drawn but refused, as a coarser level is
-    // below.
-    if levels.get(level).is_some_and(|l| l.width <= r.width) {
-        whole(pm);
-        return if level > needed { Err(TOO_LARGE.into()) } else { Ok(false) };
-    }
     let color = match (&style.renderer, &r.color) {
         (_, ColorHint::Palette(p)) => ColorHint::Palette(p.clone()),
         (RasterRenderer::Rgb { .. }, _) => ColorHint::Rgb { alpha: alpha.is_some() },
@@ -742,6 +754,13 @@ struct InView {
     cols2: Option<(f64, f64)>,
     rows: (f64, f64),
     per_px: f64,
+    vertical_per_px: Option<f64>,
+}
+
+impl InView {
+    fn held_resolves_view(self) -> bool {
+        self.per_px >= 1.0 / LEVEL_TOLERANCE && self.vertical_per_px.is_some_and(|step| step >= 1.0 / LEVEL_TOLERANCE)
+    }
 }
 
 /// [`InView`] of a raster drawn into a `width × height` pixmap, from a grid of screen points;
@@ -790,22 +809,27 @@ fn in_view_rows(r: &Raster, view: &View, place: Place, width: u32, height: u32, 
     if !(c0 < c1 && r0 < r1) {
         return None;
     }
-    // The raster's pixels a screen pixel spans: the smallest step between neighbouring points,
-    // where the view is finest (a tilted or curved view is finer near its centre).
-    let step = (vw / (n - 1) as f64).max(1.0);
-    let mut per_px = f64::INFINITY;
-    for j in 0..n {
-        for i in 0..n - 1 {
-            if let (Some(Some(a)), Some(Some(b))) = (grid.get(j * n + i), grid.get(j * n + i + 1)) {
-                let d = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / step;
-                if d > 0.0 {
-                    per_px = per_px.min(d);
+    // The smallest step between neighbouring screen samples, where the view is finest.
+    // A work pixel is `k` device pixels.
+    let pixels_per_step = |line_stride: usize, sample_stride: usize, pixels: f64| -> Option<f64> {
+        let step = (pixels / (n - 1) as f64).max(1.0);
+        let mut per_px = f64::INFINITY;
+        for line in 0..n {
+            for sample in 0..n - 1 {
+                let idx = line * line_stride + sample * sample_stride;
+                if let (Some(Some(a)), Some(Some(b))) = (grid.get(idx), grid.get(idx + sample_stride)) {
+                    let d = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / step;
+                    if d > 0.0 {
+                        per_px = per_px.min(d);
+                    }
                 }
             }
         }
-    }
-    // In the pixels drawn (a work pixel is `k` device pixels).
-    per_px.is_finite().then_some(InView { cols: (c0, c1), cols2, rows: (r0, r1), per_px })
+        per_px.is_finite().then_some(per_px)
+    };
+    let per_px = pixels_per_step(n, 1, vw)?;
+    let vertical_per_px = pixels_per_step(1, n, vh);
+    Some(InView { cols: (c0, c1), cols2, rows: (r0, r1), per_px, vertical_per_px })
 }
 
 /// [`draw`], its rows spread over `threads` threads.
@@ -1002,6 +1026,7 @@ fn draw_region(
         relief,
         shadow,
         sky,
+        turns: light.turns.filter(|g| relief.is_some() && g.len() == cells),
         texture,
         fill,
         rock,
@@ -1582,6 +1607,9 @@ struct Pass1<'a> {
     sky: Option<(&'a [u8], f64)>,
     /// The texture's light on each cell (#3146), and how much it darkens the direct light (0 to 1).
     texture: Option<(&'a [u8], f64)>,
+    /// How the light turns on each cell toward the major landforms (#3149): its sun and fill light
+    /// come from the azimuth turned.
+    turns: Option<&'a [u8]>,
     /// The fill light's strength (0 to 1; 0, none), see [`FILL_ALTITUDE`].
     fill: f64,
     /// Shaded Relief's rock on steep slopes, when it has one.
@@ -1821,6 +1849,8 @@ impl Pass1<'_> {
             z[k] = height(ci + dx, ri + dy).unwrap_or(mid);
         }
         let at = ri as usize * r.width as usize + ci as usize;
+        // Adapted to the landforms (#3149), the sun (and the fill light opposite it) turns here.
+        let az = self.turns.and_then(|t| t.get(at)).map_or(az, |b| (az + rustgis_map::adapt::byte_turn(*b)).rem_euclid(360.0));
         // What a grid of 0 (none) to 255 (all) leaves of a light, at `strength`.
         let left = |grid: Option<(&[u8], f64)>| {
             grid.and_then(|(grid, strength)| grid.get(at).map(|v| 1.0 - strength * (1.0 - f64::from(*v) / 255.0)))
@@ -2156,6 +2186,148 @@ mod tests {
         rustgis_tiles::cog::forget_local_file(address);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn already_held_overview_does_not_need_a_tile_window() {
+        use rustgis_data::raster::cog::{self, Example};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.tif");
+        let address = path.to_str().unwrap();
+        // Keep a very small header fixture. Its first two IFDs have the same chunk counts
+        // as 4097 and 2049 square levels in 1024 tiles. No test reads their payloads.
+        let mut tiff = cog::example_with(&Example { size: 65, tile: 16, bands: 4, ..Example::default() });
+        let u32_at = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let mut ifd = u32_at(&tiff, 4) as usize;
+        for (level, size) in [(0, 4097u32), (1, 2049)] {
+            let count = u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap()) as usize;
+            let end = ifd + 2 + 12 * count;
+            let mut scale = None;
+            for tag in tiff[ifd + 2..end].as_chunks_mut::<12>().0 {
+                match u16::from_le_bytes(tag[..2].try_into().unwrap()) {
+                    256 | 257 => tag[8..12].copy_from_slice(&size.to_le_bytes()),
+                    322 | 323 => tag[8..12].copy_from_slice(&1024u32.to_le_bytes()),
+                    33550 => scale = Some(u32_at(tag, 8) as usize),
+                    _ => {}
+                }
+            }
+            if let Some(at) = scale {
+                let pixel = (1.0 / f64::from(size)).to_le_bytes();
+                tiff[at..at + 8].copy_from_slice(&pixel);
+                tiff[at + 8..at + 16].copy_from_slice(&pixel);
+            }
+            if level == 1 {
+                tiff[end..end + 4].fill(0);
+            }
+            ifd = u32_at(&tiff, end) as usize;
+        }
+        std::fs::write(&path, tiff).unwrap();
+        let info = rustgis_tiles::cog::area::info_blocking(address).unwrap();
+        let layout = &info.layout;
+        // The exact stored overview and a held grid decimated below it.
+        for width in [2049, 1025] {
+            let held = &layout.levels[1];
+            let mut transform = layout.transform_of(held);
+            let scale = f64::from(held.width) / f64::from(width);
+            transform.pixel_width *= scale;
+            transform.pixel_height *= scale;
+            let mut raster = Raster::new(
+                "held",
+                width,
+                width,
+                vec![vec![23.; width as usize * width as usize]],
+                transform,
+                layout.crs,
+                None,
+                ColorHint::Gray,
+                "UInt8",
+            )
+            .unwrap();
+            raster.overview = Some((4097, 4097));
+            assert!(!rustgis_tiles::cog::raster::fits(address, 1, (0, 2049), (0, 2049), &[0]));
+
+            let nw = lonlat_to_merc(Coord::new(10., 46.));
+            let se = lonlat_to_merc(Coord::new(11., 45.));
+            let res = ((se.x - nw.x) / 2480.).max((nw.y - se.y) / 3508.) * scale * 1.5;
+            let camera = Camera::new(Coord::new((nw.x + se.x) / 2., (nw.y + se.y) / 2.), res);
+            let view = View { width: 2480., height: 3508., pixels_per_point: 1., camera, sky: false };
+            let style = RasterStyle::default_for(&raster);
+            let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+            let mut pm = Pixmap::new(2480, 3508).unwrap();
+            let draw =
+                |pm: &mut Pixmap, view: &View| draw_in_place(pm, address, &raster, &style, None, view, 1., true, place, Lights::default());
+            assert!(!draw(&mut pm, &view).unwrap(), "held {width} pixels");
+            assert!(pm.pixel(1240, 1754).is_some_and(|px| px.alpha() == 255));
+            let held_pixel = pm.pixel(1240, 1754);
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            let band = OutputBand { rows: (1750, 1760), origin: None, samples: None };
+            assert!(
+                !draw_in_place_region(&mut pm, address, &raster, &style, None, &view, 1., true, place, Lights::default(), Some(&band))
+                    .unwrap()
+            );
+            assert_eq!(pm.pixel(1240, 1754), held_pixel);
+            for y in [1749, 1760] {
+                assert!(pm.pixel(1240, y).is_some_and(|px| px.alpha() == 0));
+            }
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            assert!(!export_in_place(&mut pm, address, &raster, &style, None, &view, 1., place, Lights::default()).unwrap());
+            for y in [1749, 1754, 1760] {
+                assert_eq!(pm.pixel(1240, y), held_pixel);
+            }
+            let fine = View { camera: Camera::new(camera.center, res * 0.85), ..view };
+            assert_eq!(draw(&mut pm, &fine).unwrap_err(), TOO_LARGE);
+        }
+        assert_eq!(rustgis_tiles::cog::raster::asked(address, 0) + rustgis_tiles::cog::raster::asked(address, 1), 0);
+        rustgis_tiles::cog::forget_local_file(address);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_height_only_decimated_hold_reads_finer_tiles() {
+        use rustgis_data::raster::cog::{self, Example};
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("held-rows.tif");
+        let address = path.to_str().unwrap();
+        let mut bytes = cog::example_with(&Example { size: 64, tile: 16, no_overviews: true, ..Example::default() });
+        let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let count = usize::from(u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()));
+        let entries = bytes[ifd + 2..ifd + 2 + 12 * count].as_chunks_mut::<12>().0;
+        for entry in entries.iter_mut() {
+            match u16::from_le_bytes(entry[..2].try_into().unwrap()) {
+                256 => entry[8..12].copy_from_slice(&1u32.to_le_bytes()),
+                // The narrower full image covers one tile across and four down.
+                324 | 325 => entry[4..8].copy_from_slice(&4u32.to_le_bytes()),
+                _ => {}
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let info = rustgis_tiles::cog::area::info_blocking(address).unwrap();
+        let full = &info.layout.levels[0];
+        assert_eq!((full.width, full.height), (1, 64));
+        let mut transform = info.layout.transform_of(full);
+        let west = lonlat_to_merc(transform.to_world(0.0, 32.0));
+        let east = lonlat_to_merc(transform.to_world(1.0, 32.0));
+        let center = lonlat_to_merc(transform.to_world(0.5, 32.0));
+        let res = east.x - west.x;
+        transform.pixel_height *= 16.0;
+        let mut raster =
+            Raster::new("held", 1, 4, vec![vec![23.0; 4]], transform, info.layout.crs, None, ColorHint::Gray, "UInt8").unwrap();
+        raster.overview = Some((1, 64));
+        let style = RasterStyle::default_for(&raster);
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        let view = View { width: 33.0, height: 65.0, pixels_per_point: 1.0, camera: Camera::new(center, res), sky: false };
+        let coarse = View { camera: Camera::new(center, res * 32.0), ..view };
+        let mut pm = Pixmap::new(33, 65).unwrap();
+        let mut draw = |view| draw_in_place(&mut pm, address, &raster, &style, None, view, 1.0, true, place, Lights::default());
+
+        assert_eq!(draw(&coarse), Ok(false));
+        assert_eq!(rustgis_tiles::cog::raster::asked(address, 0), 0);
+        assert!(draw(&view).is_ok());
+        assert!(rustgis_tiles::cog::raster::asked(address, 0) > 0);
+        rustgis_tiles::cog::forget_local_file(address);
+    }
+
     /// More decoded samples than one window allows, even though the output is
     /// small. Interleaved unused bands count against the same tile budget.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2465,6 +2637,9 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         }
     }
 
@@ -2567,6 +2742,9 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
+                adapt: 0.0,
             };
             style.resampling = Resampling::Nearest;
             let mut pm = Pixmap::new(1, 1).unwrap();
@@ -2679,7 +2857,7 @@ mod tests {
                 1.0,
                 false,
                 Place::Flat(&Flat::Mercator, "mercator"),
-                Lights { shadow: light, sky: None, texture: None, water: None },
+                Lights { shadow: light, sky: None, texture: None, water: None, turns: None },
             );
             let p = pm.pixel(0, 0).unwrap();
             let want = |shade: u8| Colorizer::new(&style, &r, None).color(&[0.0], Some(shade)).unwrap();
@@ -2728,7 +2906,7 @@ mod tests {
             }
             style.resampling = Resampling::Nearest;
             let mut pm = Pixmap::new(1, 1).unwrap();
-            let light = Lights { shadow, sky: None, texture, water: None };
+            let light = Lights { shadow, sky: None, texture, water: None, turns: None };
             draw(&mut pm, &r, &style, None, &view, 1.0, false, Place::Flat(&Flat::Mercator, "mercator"), light);
             let p = pm.pixel(0, 0).unwrap();
             let want = Colorizer::new(&style, &r, None).color(&[0.0], Some((lit * kept).round() as u8)).unwrap();
@@ -2782,7 +2960,7 @@ mod tests {
             [p.red(), p.green(), p.blue(), p.alpha()]
         };
         let today = drawn(0.0, 0.0, Lights::default());
-        let hidden = Lights { shadow: None, sky: Some(&none), texture: None, water: None };
+        let hidden = Lights { shadow: None, sky: Some(&none), texture: None, water: None, turns: None };
         assert_eq!(drawn(0.0, 0.0, hidden), today, "a sky of 0");
         assert_eq!(drawn(0.0, 1.0, Lights::default()), today, "no grid");
         // No sky at all: the direct light alone.
@@ -2795,7 +2973,7 @@ mod tests {
         // sky by its strength.
         let half_seen = vec![128u8; 4 * 18];
         for (sky, grid, want) in [(1.0, &dark, 0), (0.5, &dark, 32), (1.0, &half_seen, 32), (0.0, &dark, 64)] {
-            let light = Lights { shadow: Some(&dark), sky: Some(grid.as_slice()), texture: None, water: None };
+            let light = Lights { shadow: Some(&dark), sky: Some(grid.as_slice()), texture: None, water: None, turns: None };
             assert_eq!(drawn(1.0, sky, light), [want, want, want, 255], "sky {sky}, seen {}", grid[0]);
         }
     }
@@ -2831,6 +3009,9 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
+                adapt: 0.0,
             };
             style.resampling = Resampling::Nearest;
             let view = View {
@@ -2893,6 +3074,9 @@ mod tests {
                 terrain_type,
                 flats: None,
                 generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
+                adapt: 0.0,
             };
             style.resampling = Resampling::Nearest;
             let view = View {
@@ -3264,6 +3448,9 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         };
         style.resampling = resampling;
         let view = View {
@@ -3943,16 +4130,46 @@ mod tests {
         }
     }
 
+    /// A relief adapting its light to the landforms (#3149) lights each cell from the sun's azimuth
+    /// turned by its grid: no turn draws as one light, a turn away from a slope's face darkens it.
+    #[test]
+    fn a_reliefs_light_turns_by_its_grid() {
+        let one = relief_row(Resampling::Nearest, None, &[], Lights::default(), false);
+        let none = vec![rustgis_map::adapt::NO_TURN; 18];
+        let still = relief_row(Resampling::Nearest, None, &[], Lights { turns: Some(&none), ..Lights::default() }, false);
+        assert_eq!(still, one, "no turn: one light");
+        // Lit from the west, the slopes rising east face it; turned 45° they are lit at an angle.
+        let turned = vec![rustgis_map::adapt::turn_byte(45.0); 18];
+        let at_angle = relief_row(Resampling::Nearest, None, &[], Lights { turns: Some(&turned), ..Lights::default() }, false);
+        for x in [249, 349, 449] {
+            assert!(at_angle[x] < one[x], "{x}: {:?} {:?}", at_angle[x], one[x]);
+        }
+        assert_eq!(at_angle[49], one[49], "flat ground is lit the same from any azimuth");
+        // A grid of another size than the raster's is not read.
+        let short = vec![rustgis_map::adapt::turn_byte(45.0); 3];
+        assert_eq!(relief_row(Resampling::Nearest, None, &[], Lights { turns: Some(&short), ..Lights::default() }, false), one);
+    }
+
     /// The light cast shadows leave is blended with the hillshade: from a lit cell to a shadowed
     /// one, Bilinear dims gradually where Nearest steps.
     #[test]
     fn bilinear_relief_blends_the_cast_shadows_too() {
         // Cell 2 in full shadow in every row, the others lit.
         let light: Vec<u8> = [255, 255, 0, 255, 255, 255].repeat(3);
-        let nearest =
-            relief_row(Resampling::Nearest, None, &[], Lights { shadow: Some(&light), sky: None, texture: None, water: None }, false);
-        let bilinear =
-            relief_row(Resampling::Bilinear, None, &[], Lights { shadow: Some(&light), sky: None, texture: None, water: None }, false);
+        let nearest = relief_row(
+            Resampling::Nearest,
+            None,
+            &[],
+            Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None },
+            false,
+        );
+        let bilinear = relief_row(
+            Resampling::Bilinear,
+            None,
+            &[],
+            Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None },
+            false,
+        );
         let (lit, dark) = (nearest[149].unwrap(), nearest[249].unwrap());
         assert!(dark < lit && nearest[198] == Some(lit) && nearest[199] == Some(dark), "{lit} {dark}");
         assert_eq!((bilinear[149], bilinear[249]), (Some(lit), Some(dark)));
@@ -3966,7 +4183,7 @@ mod tests {
     fn bilinear_relief_blends_the_sky_too() {
         // Cell 2 sees no sky in every row, the others all of it.
         let sky: Vec<u8> = [255, 255, 0, 255, 255, 255].repeat(3);
-        let light = Lights { shadow: None, sky: Some(&sky), texture: None, water: None };
+        let light = Lights { shadow: None, sky: Some(&sky), texture: None, water: None, turns: None };
         let nearest = relief_row(Resampling::Nearest, None, &[], light, false);
         let bilinear = relief_row(Resampling::Bilinear, None, &[], light, false);
         let (open, hidden) = (nearest[149].unwrap(), nearest[249].unwrap());
@@ -4038,7 +4255,7 @@ mod tests {
                 1.0,
                 false,
                 Place::Flat(&Flat::Mercator, "mercator"),
-                Lights { shadow: Some(&light), sky: None, texture: None, water: None },
+                Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None },
             );
             (0..80).map(|x| pm.pixel(x, 0).unwrap().red()).collect::<Vec<_>>()
         };

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use web_time::Instant;
 
 use crate::color::{Ramp, Rgba};
+use crate::curve::ToneCurve;
 use crate::symbology::{ClassMethod, class_breaks, fmt_num};
 
 /// A raster layer's data source and style.
@@ -114,6 +115,9 @@ pub struct RasterLayer {
     /// what the pixels lost.
     #[serde(skip)]
     look_lost: Option<String>,
+    /// A Colormap fallback awaiting its one typed loss notice.
+    #[serde(skip)]
+    palette_lost: bool,
     /// Whether its style has been checked by [`RasterLayer::say_stored_values`] since the layer was
     /// opened with a project (one made this session has nothing to check).
     #[serde(skip)]
@@ -376,6 +380,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            palette_lost: self.palette_lost,
             // One opened with its file missing is checked now, with the file found.
             values_checked: self.values_checked,
             dropped: Vec::new(),
@@ -436,6 +441,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            palette_lost: false,
             values_checked: true,
             dropped: Vec::new(),
             written: None,
@@ -497,6 +503,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            palette_lost: false,
             values_checked: true,
             dropped: Vec::new(),
             written: None,
@@ -546,6 +553,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            palette_lost: false,
             values_checked: true,
             dropped: Vec::new(),
             written: None,
@@ -802,7 +810,7 @@ impl RasterLayer {
         match r {
             Ok(r) => {
                 self.forget_ignored_options();
-                self.style.repair(&r);
+                self.repair_style(&r);
                 self.say_stored_values(&r);
                 self.data = Some(Arc::new(r));
                 self.pixels_said = false;
@@ -870,19 +878,32 @@ impl RasterLayer {
         std::mem::take(&mut self.dropped)
     }
 
-    /// What reading its pixels left out (`Raster::lost`), the first time it is asked for after
-    /// they landed, so it is said once: as the layer is added, as its project opens, or when they
-    /// land later (the browser).
+    /// What reading its pixels left out (`Raster::lost`) or repairing its style changed, the
+    /// first time it is asked for after they landed, so it is said once: as the layer is added,
+    /// as its project opens, or when they land later (the browser).
     pub fn lost_unsaid(&mut self) -> rustgis_data::loss::Notes {
-        if self.lost_said {
-            // A look applied after the pixels' losses were said: what it asked for that the file
-            // hasn't, on its own, not the pixels' losses again.
-            return self.look_lost.take().into_iter().collect();
-        }
-        let mut lost = self.data.as_ref().map(|d| d.lost.clone()).unwrap_or_default();
+        use rustgis_data::loss::{LossCode, Note, Notes};
+        let mut lost = if self.lost_said {
+            Notes::new()
+        } else {
+            self.lost_said = self.data.is_some();
+            self.data.as_ref().map(|d| d.lost.clone()).unwrap_or_default()
+        };
+        // A look or repair can change after the pixels' losses were already said.
         lost.extend(self.look_lost.take());
-        self.lost_said = self.data.is_some();
+        if std::mem::take(&mut self.palette_lost) {
+            lost.push(Note::loss(
+                LossCode::ChangedRepaired,
+                "its source has no colour table: Colormap was replaced with the source's default renderer; the other symbology settings were kept",
+            ));
+        }
         lost
+    }
+
+    /// Repair without changing the shared pixels, keeping the fallback notice until consumed.
+    fn repair_style(&mut self, r: &Raster) {
+        self.palette_lost |= matches!(self.style.renderer, RasterRenderer::Colormap) && !matches!(r.color, ColorHint::Palette(_));
+        self.style.repair(r);
     }
 
     /// Leaves a notice, as a saved layer's pixels are read, when its style names values of a file
@@ -937,7 +958,7 @@ impl RasterLayer {
                     let look = look.and_then(|look| RasterStyle::for_look(&raster, &look));
                     self.style = look.unwrap_or_else(|| RasterStyle::default_for(&raster));
                 } else {
-                    self.style.repair(&raster);
+                    self.repair_style(&raster);
                 }
                 self.say_stored_values(&raster);
                 self.data = Some(raster);
@@ -1018,6 +1039,7 @@ impl RasterLayer {
             failures: _,
             lost_said: _,
             look_lost: _,
+            palette_lost: _,
             values_checked: _,
             dropped: _,
             written: _,
@@ -1043,7 +1065,7 @@ impl RasterLayer {
     /// shadow, a sky or a texture above 0): its frames are drawn again as they land (see
     /// [`RasterLayer::cast_shadows`]).
     pub fn casts_shadows(&self) -> bool {
-        matches!(self.style.renderer, RasterRenderer::ShadedRelief { shadow, sky, texture, .. } if shadow > 0.0 || sky > 0.0 || texture > 0.0)
+        matches!(self.style.renderer, RasterRenderer::ShadedRelief { shadow, sky, texture, adapt, .. } if shadow > 0.0 || sky > 0.0 || texture > 0.0 || adapt > 0.0)
     }
 
     /// How many wait for its cast shadows, sky or texture now (exports), its copies' too: for tests of what
@@ -1105,8 +1127,21 @@ impl RasterLayer {
         self.light_grid(Grid::Texture { alpha: ALPHA, low: LOW_PERCENT, high: HIGH_PERCENT }, texture > 0.0, wait, owner, landed)
     }
 
-    /// The `grid` of [`RasterLayer::cast_shadows`], [`RasterLayer::sky_view`] or
-    /// [`RasterLayer::texture_light`], when `on`.
+    /// How the light turns on each cell toward the major landforms (see [`crate::adapt::turns`] and
+    /// [`crate::adapt::byte_turn`]), when it is drawn as Shaded Relief adapting its light (#3149):
+    /// worked out once per pixels, band, mask, sun azimuth and `adapt`, then kept, waited for and
+    /// said as [`RasterLayer::cast_shadows`] has its light.
+    pub fn light_turns(&self, wait: bool, owner: (u64, u64), landed: impl FnOnce() + Send + 'static) -> CastShadows {
+        let RasterRenderer::ShadedRelief { azimuth, adapt, .. } = self.style.renderer else {
+            return CastShadows::None;
+        };
+        // Not a number is none, as everywhere else.
+        let adapt = if adapt.is_finite() { adapt.clamp(0.0, crate::adapt::ADAPT_MAX) } else { 0.0 };
+        self.light_grid(Grid::Turns { azimuth, adapt }, adapt > 0.0 && azimuth.is_finite(), wait, owner, landed)
+    }
+
+    /// The `grid` of [`RasterLayer::cast_shadows`], [`RasterLayer::sky_view`],
+    /// [`RasterLayer::texture_light`] or [`RasterLayer::light_turns`], when `on`.
     fn light_grid(&self, grid: Grid, on: bool, wait: bool, owner: (u64, u64), landed: impl FnOnce() + Send + 'static) -> CastShadows {
         let RasterRenderer::ShadedRelief { band, z_factor, .. } = self.style.renderer else {
             return CastShadows::None;
@@ -1131,7 +1166,17 @@ impl RasterLayer {
             RasterRenderer::ShadedRelief { generalize, .. } if generalize > 0.0 && !texture => generalize.min(GENERALIZE_MAX),
             _ => 0.0,
         };
-        let (mask, z_factor) = if texture { (RasterMask::default(), 1.0) } else { (self.style.mask.clone(), z_factor) };
+        // The light's turns read the landforms from heights generalised their own way, without the
+        // Z factor: grids of other settings share them (the mask still counts).
+        let turns = matches!(grid, Grid::Turns { .. });
+        let generalize = if turns { 0.0 } else { generalize };
+        let (mask, z_factor) = if texture {
+            (RasterMask::default(), 1.0)
+        } else if turns {
+            (self.style.mask.clone(), 1.0)
+        } else {
+            (self.style.mask.clone(), z_factor)
+        };
         let key = LightKey { band, grid, z_factor, mask, generalize };
         // A generalised relief's shadows and sky, both asked for, each trace its smoothed heights,
         // at once: their memory is planned for both.
@@ -1247,7 +1292,8 @@ struct LightKey {
     generalize: f64,
 }
 
-/// Which grid: the light cast shadows leave for a sun, the sky seen, or the texture.
+/// Which grid: the light cast shadows leave for a sun, the sky seen, the texture, or the light's
+/// turns toward the landforms (#3149).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Grid {
     Shadows {
@@ -1262,6 +1308,10 @@ enum Grid {
         low: f64,
         high: f64,
     },
+    Turns {
+        azimuth: f64,
+        adapt: f64,
+    },
 }
 
 impl Grid {
@@ -1271,6 +1321,7 @@ impl Grid {
             Grid::Shadows { .. } => "its cast shadows aren't drawn",
             Grid::Sky => "its sky visibility isn't drawn",
             Grid::Texture { .. } => "its texture isn't drawn",
+            Grid::Turns { .. } => "its light isn't adapted to the landforms",
         }
     }
 
@@ -1280,6 +1331,7 @@ impl Grid {
             Grid::Shadows { .. } => "its cast shadows were stopped",
             Grid::Sky => "its sky visibility was stopped",
             Grid::Texture { .. } => "its texture was stopped",
+            Grid::Turns { .. } => "its light's adapting to the landforms was stopped",
         }
     }
 }
@@ -1333,6 +1385,11 @@ fn unlit_said(not_drawn: &str, e: crate::shadow::Unlit) -> String {
         Unlit::Failed => format!("{not_drawn}: working it out failed"),
         Unlit::TooLarge { bytes, limit } => format!(
             "{not_drawn}: smoothing its heights for its generalisation needs {} MiB, more than the {} MiB planned for it: {clip}",
+            bytes >> 20,
+            limit >> 20
+        ),
+        Unlit::TurnsTooLarge { bytes, limit } => format!(
+            "{not_drawn}: reading its landforms needs {} MiB, more than the {} MiB planned for it: {clip}",
             bytes >> 20,
             limit >> 20
         ),
@@ -1610,6 +1667,7 @@ fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>, together: us
                 }
                 Grid::Sky => crate::shadow::sky(heights, band, mask, key.z_factor, threads, &work.stop),
                 Grid::Texture { alpha, low, high } => crate::texture_light::grid(heights, band, (alpha, low, high), threads, &work.stop),
+                Grid::Turns { azimuth, adapt } => crate::adapt::turns(heights, band, mask, azimuth, adapt, threads, &work.stop),
             }
         }));
         // Let go before it is done: a grid refused beside it is tried again once nothing reads them.
@@ -2223,7 +2281,34 @@ pub enum RasterRenderer {
         flats: Option<Flats>,
         #[serde(default, skip_serializing_if = "is_no_light")]
         generalize: f64,
+        /// The sun's colour (#3772): the direct light's hue, scaled to unit luminance so it changes
+        /// the hue, not the brightness, of a grey relief (see [`light_tint`] and `within_white`); none,
+        /// white.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sun_color: Option<Rgba>,
+        /// The shadow's colour (#3772): the hue of the light from the sky, the ambient light and the
+        /// fill light, scaled likewise; none, white.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow_color: Option<Rgba>,
+        /// How far, at most, the light turns toward the major landforms' faces, in degrees (#3149,
+        /// see [`crate::adapt`]); 0, the default, lights everything from `azimuth`.
+        #[serde(default, skip_serializing_if = "is_no_light")]
+        adapt: f64,
     },
+}
+
+/// A light's colour as the factor of each channel (red, green, blue), scaled to unit luminance
+/// with Rec. 709's weights, so it tints a light without changing its brightness (#3772): white,
+/// none or a colour without luminance (black) gives 1 for each.
+pub fn light_tint(color: Option<Rgba>) -> [f64; 3] {
+    let Some(c) = color else { return [1.0; 3] };
+    // A grey has no hue: exactly white light, not 1 plus a rounding error, so it draws as none.
+    if c.r() == c.g() && c.g() == c.b() {
+        return [1.0; 3];
+    }
+    let k = [c.r(), c.g(), c.b()].map(|v| f64::from(v) / 255.0);
+    let luminance = 0.2126 * k[0] + 0.7152 * k[1] + 0.0722 * k[2];
+    if luminance > 0.0 { k.map(|v| v / luminance) } else { [1.0; 3] }
 }
 
 impl RasterRenderer {
@@ -2345,6 +2430,10 @@ pub struct RasterStyle {
     /// Pixel values drawn as no data, on top of the file's own.
     #[serde(default, skip_serializing_if = "RasterMask::is_empty")]
     pub mask: RasterMask,
+    /// A tone curve over the drawn colours (#3148), after the symbology and brightness, contrast
+    /// and gamma. Stored only when it changes a tone.
+    #[serde(default, skip_serializing_if = "ToneCurve::is_identity")]
+    pub curve: ToneCurve,
 }
 
 /// Pixel values hidden from view without changing the data: values to treat as no data (a
@@ -2552,6 +2641,7 @@ impl RasterStyle {
             gamma: 1.0,
             rotation: 0.0,
             mask: RasterMask::default(),
+            curve: ToneCurve::default(),
         }
     }
 
@@ -2608,6 +2698,7 @@ impl RasterStyle {
             gamma: 1.0,
             rotation: 0.0,
             mask: RasterMask::default(),
+            curve: ToneCurve::default(),
         }
     }
 
@@ -2638,7 +2729,8 @@ impl RasterStyle {
         }
     }
 
-    /// Keeps band numbers inside the raster (after it changes on disk).
+    /// Keeps band numbers inside the raster and replaces an unavailable Colormap renderer
+    /// (after the source changes), preserving the other symbology settings.
     pub fn repair(&mut self, r: &Raster) {
         let last = r.band_count().saturating_sub(1);
         match &mut self.renderer {
@@ -2653,7 +2745,7 @@ impl RasterStyle {
             }
             RasterRenderer::Colormap => {
                 if !matches!(r.color, ColorHint::Palette(_)) {
-                    *self = RasterStyle::default_for(r);
+                    self.renderer = RasterStyle::default_for(r).renderer;
                 }
             }
         }
@@ -2807,10 +2899,15 @@ pub struct Colorizer<'a> {
     norms: Vec<Normalizer>,
     /// Each band's byte for the whole values 0–255 (8-bit images), looked up instead of computed.
     bytes: Vec<[u8; 256]>,
-    lut: [u8; 256],
+    /// Each output channel's (red, green, blue) brightness, contrast and gamma, then its tone
+    /// curve (#3148).
+    lut: [[u8; 256]; 3],
     plain: bool,
     ramp_lut: Vec<[u8; 4]>,
     palette: &'a [[u8; 4]],
+    /// A Shaded Relief's coloured light (#3772): the sun's tint and the sky's ([`light_tint`]), when
+    /// either is set. None draws as white light, today's pixels.
+    tint: Option<([f64; 3], [f64; 3])>,
 }
 
 impl<'a> Colorizer<'a> {
@@ -2841,9 +2938,17 @@ impl<'a> Colorizer<'a> {
             ColorHint::Palette(p) => p,
             _ => &[],
         };
-        let plain = style.brightness == 0.0 && style.contrast == 0.0 && (style.gamma - 1.0).abs() < 1e-9;
+        let plain = style.brightness == 0.0 && style.contrast == 0.0 && (style.gamma - 1.0).abs() < 1e-9 && style.curve.is_identity();
         let bytes = norms.iter().map(|n| std::array::from_fn(|i| Self::normalize(n, i as f32))).collect();
-        Colorizer { style, norms, bytes, lut: enhancement_lut(style.brightness, style.contrast, style.gamma), plain, ramp_lut, palette }
+        let tint = match &style.renderer {
+            // White light, set or not, takes the plain arithmetic: `#FFFFFF` draws as `null` does.
+            RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } => {
+                Some((light_tint(*sun_color), light_tint(*shadow_color))).filter(|(sun, sky)| *sun != [1.0; 3] || *sky != [1.0; 3])
+            }
+            _ => None,
+        };
+        let lut = style.drawn_luts();
+        Colorizer { style, norms, bytes, lut, plain, ramp_lut, palette, tint }
     }
 
     fn normalize(n: &Normalizer, v: f32) -> u8 {
@@ -2864,8 +2969,8 @@ impl<'a> Colorizer<'a> {
         if self.plain {
             return c;
         }
-        let l = |x: u8| self.lut[x as usize];
-        [l(c[0]), l(c[1]), l(c[2]), c[3]]
+        let l = |k: usize, x: u8| self.lut.get(k).and_then(|t| t.get(x as usize)).copied().unwrap_or(x);
+        [l(0, c[0]), l(1, c[1]), l(2, c[2]), c[3]]
     }
 
     /// The colour of a pixel from its renderer band values (`NaN` = no data), or `None` for
@@ -2972,6 +3077,22 @@ impl<'a> Colorizer<'a> {
                 // Aerial perspective (#3141): low ground's light is pulled toward flat ground's,
                 // which lowers its contrast, and its colour mixed toward a light haze.
                 let k = aerial_share(*aerial, f64::from(self.byte(0, v0)) / 255.0);
+                // Coloured light (#3772): the direct light (all of the light above the ambient,
+                // after the balanced light's cap and the aerial pull) tinted by the sun, the ambient
+                // and fill light by the sky. White light takes the plain arithmetic below.
+                if let Some((sun_tint, sky_tint)) = self.tint {
+                    let lit = if k > 0.0 && pull { lit + (light(flat / 255.0) - lit) * AERIAL_LIGHT * k } else { lit };
+                    let (ambient, direct) = (a, lit - a);
+                    let haze = if k > 0.0 { AERIAL_MIX * k } else { 0.0 };
+                    let lit = |i: usize| {
+                        let (to_sun, to_sky) = (sun_tint.get(i).copied().unwrap_or(1.0), sky_tint.get(i).copied().unwrap_or(1.0));
+                        let c = f64::from(base.get(i).copied().unwrap_or(255));
+                        (c * (ambient * to_sky + direct * to_sun + f * to_sky)).max(0.0)
+                    };
+                    let v = within_white([lit(0), lit(1), lit(2)]);
+                    let m = |v: f64| (v + (AERIAL_HAZE - v) * haze).round().clamp(0.0, 255.0) as u8;
+                    return Some(self.enhance([m(v[0]), m(v[1]), m(v[2]), 255]));
+                }
                 if k > 0.0 {
                     let lit = if pull { lit + (light(flat / 255.0) - lit) * AERIAL_LIGHT * k } else { lit };
                     let haze = AERIAL_MIX * k;
@@ -2987,6 +3108,119 @@ impl<'a> Colorizer<'a> {
             }
         };
         (c[3] > 0).then(|| self.enhance(c))
+    }
+}
+
+/// A colour lit past white on some channel (a saturated light's factor is well above 1: blue's for
+/// `#0000FF` is about 14) brought within 0 to 255 by pulling it toward the grey of its own Rec. 709
+/// luminance, as far as needed and no further, so it keeps its brightness where clipping each
+/// channel would lose it (#3772). A colour brighter than white is white, as white light clips it:
+/// where the light is brightest, a strongly coloured sun washes out to white, since brightness is
+/// kept before hue (`#0000FF` in full sun on a white relief is white, at hillshade 200 a pale blue).
+fn within_white(v: [f64; 3]) -> [f64; 3] {
+    let most = v[0].max(v[1]).max(v[2]);
+    if most <= 255.0 {
+        return v;
+    }
+    let y = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    if y >= 255.0 {
+        return [255.0; 3];
+    }
+    let t = (255.0 - y) / (most - y);
+    v.map(|c| (y + (c - y) * t).clamp(0.0, 255.0))
+}
+
+/// Most cells [`RasterStyle::tone_histogram`] reads (128 × 128).
+const TONE_HISTOGRAM_CELLS: u64 = 1 << 14;
+
+impl RasterStyle {
+    /// What brightness, contrast, gamma and then the tone curve make of each red, green and blue
+    /// value, as the map draws it.
+    pub fn drawn_luts(&self) -> [[u8; 256]; 3] {
+        let enhanced = enhancement_lut(self.brightness, self.contrast, self.gamma);
+        self.curve.luts().map(|curve| enhanced.map(|x| curve.get(x as usize).copied().unwrap_or(x)))
+    }
+
+    /// A colour as the map draws it after [`RasterStyle::drawn_luts`]: a legend's class swatch.
+    pub fn drawn_color(luts: &[[u8; 256]; 3], c: Rgba) -> Rgba {
+        let l = |k: usize, x: u8| luts.get(k).and_then(|t| t.get(x as usize)).copied().unwrap_or(x);
+        Rgba([l(0, c.0[0]), l(1, c.0[1]), l(2, c.0[2]), c.0[3]])
+    }
+
+    /// The tones the layer draws before its tone curve (#3148), counted over at most about 16,000
+    /// cells spread evenly over `r`: for [`Channel::All`] each colour's luma (Rec. 601), otherwise
+    /// the channel's own value. A Shaded Relief is lit here by its sun alone, without cast shadows,
+    /// sky, fill light or its other effects, so its histogram is close to the drawn one, not equal.
+    /// Cells drawn see-through are left out. The composite's tones are those after the red, green
+    /// and blue curves, which it is applied after.
+    ///
+    /// `stats` are the renderer bands' statistics without the masked pixels, as the map is drawn
+    /// with ([`RasterLayer::masked_stats`]). With dynamic range adjustment the map stretches the
+    /// pixels in view, which this, reading the whole raster, doesn't.
+    pub fn tone_histogram(&self, r: &Raster, stats: Option<&[BandStats]>, channel: crate::curve::Channel) -> [u32; 256] {
+        let mut counts = [0u32; 256];
+        // The input to the curve shown: the composite gets each colour after the channels' own
+        // curves, which stay; a channel's curve gets the colour before any.
+        let curve = match channel {
+            crate::curve::Channel::All => ToneCurve { all: Vec::new(), ..self.curve.clone() },
+            _ => ToneCurve::default(),
+        };
+        let style = RasterStyle { curve, ..self.clone() };
+        let colorizer = Colorizer::new(&style, r, stats);
+        let (w, h) = (u64::from(r.width), u64::from(r.height));
+        if w == 0 || h == 0 {
+            return counts;
+        }
+        // A step each way, so at most 128 × 128 cells are read whatever the raster's shape.
+        let side = (TONE_HISTOGRAM_CELLS as f64).sqrt();
+        let (step_x, step_y) = ((w as f64 / side).ceil().max(1.0) as i64, (h as f64 / side).ceil().max(1.0) as i64);
+        let bands = style.renderer.bands();
+        // Cells the map draws see-through (an alpha band's), left out as its statistics leave them.
+        let hidden = bands.first().and_then(|&b| r.see_through_cells(b));
+        let mut vals = vec![f32::NAN; bands.len()];
+        let (cx, cy) = r.cell_size_m();
+        let relief = match &style.renderer {
+            RasterRenderer::ShadedRelief { band, azimuth, altitude, z_factor, .. } => Some((*band, *azimuth, *altitude, *z_factor)),
+            _ => None,
+        };
+        let mut row = 0i64;
+        while row < h as i64 {
+            let mut col = 0i64;
+            while col < w as i64 {
+                if hidden.as_ref().is_some_and(|see_through| see_through(row as usize * w as usize + col as usize)) {
+                    col += step_x;
+                    continue;
+                }
+                for (v, &b) in vals.iter_mut().zip(&bands) {
+                    *v = r.value(b, col, row).unwrap_or(f32::NAN);
+                }
+                let shade = relief.and_then(|(b, az, alt, zf)| {
+                    let mut z = [0.0f64; 9];
+                    let centre = r.value(b, col, row)?;
+                    for (k, v) in z.iter_mut().enumerate() {
+                        let (dc, dr) = (k as i64 % 3 - 1, k as i64 / 3 - 1);
+                        *v = f64::from(r.value(b, col + dc, row + dr).unwrap_or(centre));
+                    }
+                    Some(hillshade(&z, cx, cy, az, alt, zf))
+                });
+                if let Some(c) = colorizer.color(&vals, shade).filter(|c| c[3] > 0) {
+                    let tone = match channel {
+                        crate::curve::Channel::All => {
+                            ((u32::from(c[0]) * 299 + u32::from(c[1]) * 587 + u32::from(c[2]) * 114 + 500) / 1000).min(255) as usize
+                        }
+                        crate::curve::Channel::Red => usize::from(c[0]),
+                        crate::curve::Channel::Green => usize::from(c[1]),
+                        crate::curve::Channel::Blue => usize::from(c[2]),
+                    };
+                    if let Some(n) = counts.get_mut(tone) {
+                        *n = n.saturating_add(1);
+                    }
+                }
+                col += step_x;
+            }
+            row += step_y;
+        }
+        counts
     }
 }
 
@@ -3038,6 +3272,9 @@ impl RasterLayer {
         let masked = self.masked_stats();
         let stats = |band: usize| masked.as_ref().and_then(|m| m.first()).or_else(|| r.bands.get(band).map(|b| &b.stats));
         let mask = &self.style.mask;
+        // A class's swatch as the map draws it: through brightness, contrast, gamma and the curve.
+        let luts = self.style.drawn_luts();
+        let drawn = |c: Rgba| RasterStyle::drawn_color(&luts, c);
         match &self.style.renderer {
             RasterRenderer::Stretch { band, ramp, invert } => {
                 let n = stats(*band).map(|s| Normalizer::drawn(&self.style, r, 0, s));
@@ -3064,14 +3301,14 @@ impl RasterLayer {
                     .map(|(i, b)| {
                         let label = format!("{} – {}", fmt_num(lo), fmt_num(*b));
                         lo = *b;
-                        RasterLegend::Class { color: ramp.pick(i, breaks.len()), label }
+                        RasterLegend::Class { color: drawn(ramp.pick(i, breaks.len())), label }
                     })
                     .collect()
             }
             RasterRenderer::UniqueValues { band, values, .. } => values
                 .iter()
                 .filter(|(v, _)| !mask.hides(*v as f32))
-                .map(|(v, c)| RasterLegend::Class { color: *c, label: class_label(*band, *v) })
+                .map(|(v, c)| RasterLegend::Class { color: drawn(*c), label: class_label(*band, *v) })
                 .collect(),
             RasterRenderer::Colormap => {
                 let ColorHint::Palette(p) = &r.color else { return Vec::new() };
@@ -3081,7 +3318,9 @@ impl RasterLayer {
                 cats.iter()
                     .filter(|v| **v >= 0.0 && !mask.hides(**v as f32))
                     .filter_map(|v| {
-                        p.get(*v as usize).filter(|c| c[3] > 0).map(|c| RasterLegend::Class { color: Rgba(*c), label: class_label(0, *v) })
+                        p.get(*v as usize)
+                            .filter(|c| c[3] > 0)
+                            .map(|c| RasterLegend::Class { color: drawn(Rgba(*c)), label: class_label(0, *v) })
                     })
                     .collect()
             }
@@ -3193,7 +3432,9 @@ impl RasterLayer {
                     (ColorHint::Palette(p), Some(left)) if !own => {
                         let label = |v: f64| r.bands.first().and_then(|b| b.class_name(v)).map_or_else(|| fmt_num(v), str::to_owned);
                         let shown = left.iter().filter(|v| **v >= 0.0 && !self.style.mask.hides(**v as f32));
-                        Some(shown.filter_map(|v| p.get(*v as usize).filter(|c| c[3] > 0).map(|c| (Rgba(*c), label(*v)))).collect())
+                        let luts = self.style.drawn_luts();
+                        let colour = |c: &[u8; 4]| RasterStyle::drawn_color(&luts, Rgba(*c));
+                        Some(shown.filter_map(|v| p.get(*v as usize).filter(|c| c[3] > 0).map(|c| (colour(c), label(*v)))).collect())
                     }
                     _ => Some(classes().collect()),
                 }
@@ -3270,6 +3511,7 @@ impl RasterLayer {
             failures: _,
             lost_said: _,
             look_lost: _,
+            palette_lost: _,
             values_checked: _,
             dropped: _,
             written: _,
@@ -3371,6 +3613,9 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         }
     }
 
@@ -3531,6 +3776,47 @@ mod tests {
         assert_eq!(rl.legend().len(), 2, "the Layers pane alike");
     }
 
+    /// The composite's histogram shows the colours after the red, green and blue curves, which
+    /// it is applied after; a channel's shows the colours before any curve (#3148).
+    #[test]
+    fn the_composite_histogram_follows_the_channel_curves() {
+        use crate::curve::Channel;
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.01, pixel_height: -0.01 };
+        let r = Raster::new("grey", 2, 1, vec![vec![0.0, 255.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        let mut style = RasterStyle::default_for(&r);
+        let top = |h: [u32; 256]| h.iter().rposition(|n| *n > 0);
+        let luma = |c: [u8; 4]| ((u32::from(c[0]) * 299 + u32::from(c[1]) * 587 + u32::from(c[2]) * 114 + 500) / 1000) as usize;
+        let drawn = |style: &RasterStyle| Colorizer::new(style, &r, None).color(&[255.0], None).unwrap_or_default();
+        let plain = drawn(&style);
+        assert_eq!(top(style.tone_histogram(&r, None, Channel::All)), Some(luma(plain)));
+        style.curve.set(Channel::Red, vec![[0, 0], [255, 128]]);
+        let after_red = drawn(&style);
+        assert_ne!(after_red, plain, "the red curve changes the colour");
+        style.curve.set(Channel::All, vec![[0, 40], [255, 200]]);
+        // The brightest colour after the red curve, its luma, the composite left out.
+        assert_eq!(top(style.tone_histogram(&r, None, Channel::All)), Some(luma(after_red)));
+        assert_eq!(top(style.tone_histogram(&r, None, Channel::Red)), Some(usize::from(plain[0])), "before the red curve");
+        assert_eq!(style.tone_histogram(&r, None, Channel::All).iter().sum::<u32>(), 2);
+    }
+
+    /// A legend's class swatches are the colours the map draws: through the tone curve (#3148).
+    #[test]
+    fn legend_swatches_go_through_the_curve() {
+        use crate::curve::Channel;
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.01, pixel_height: -0.01 };
+        let r = Raster::new("lc", 2, 1, vec![vec![1.0, 2.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        let mut rl = RasterLayer::from_path(r, "lc.tif");
+        let values = vec![(1.0, Rgba::rgb(255, 255, 255)), (2.0, Rgba::rgb(0, 100, 200))];
+        rl.style.renderer = RasterRenderer::UniqueValues { band: 0, ramp: Ramp::Harbour, values };
+        let swatches = |rl: &RasterLayer| rl.legend_classes(true).unwrap_or_default().into_iter().map(|(c, _)| c).collect::<Vec<_>>();
+        assert_eq!(swatches(&rl), [Rgba::rgb(255, 255, 255), Rgba::rgb(0, 100, 200)]);
+        rl.style.curve.set(Channel::Red, vec![[0, 0], [255, 128]]);
+        let drawn = swatches(&rl);
+        assert_eq!(drawn.first(), Some(&Rgba::rgb(128, 255, 255)), "white, its red halved as the map draws it");
+        let c = Colorizer::new(&rl.style, rl.data.as_deref().unwrap(), None);
+        assert_eq!(drawn.get(1).map(|c| c.0), c.color(&[2.0], None), "the swatch is the pixel's colour");
+    }
+
     /// A mask decides what a legend lists (#1679): one hiding every pixel leaves no Unique Values
     /// class, unless every class is asked for; a colour table over 300 values that a mask brings
     /// down to five lists those five; a mask over more cells than its statistics read is a sample.
@@ -3653,6 +3939,112 @@ mod tests {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
         let data: Vec<f32> = (0..16).map(|i| (i % 4 + i / 4) as f32).collect();
         Raster::new("dem", 4, 4, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap()
+    }
+
+    fn palette_layer_with_adjustments() -> RasterLayer {
+        let mut r = dem();
+        r.color = ColorHint::Palette(vec![[90, 120, 180, 255]; 7]);
+        let mut layer = RasterLayer::from_path(r, "palette.tif");
+        layer.style.stretch = Stretch::custom(0.0, 6.0);
+        layer.style.dra = true;
+        layer.style.resampling = Resampling::Bilinear;
+        layer.style.brightness = 0.2;
+        layer.style.contrast = 0.3;
+        layer.style.gamma = 1.4;
+        layer.style.rotation = 17.0;
+        layer.style.mask = RasterMask { values: vec![3.0], min: Some(0.0), max: Some(8.0), inside: false };
+        layer.style.curve.all = vec![[0, 0], [128, 64], [255, 255]];
+        layer
+    }
+
+    #[test]
+    fn palette_loss_repairs_only_the_renderer() {
+        let r = dem();
+        let mut style = palette_layer_with_adjustments().style;
+        let mut expected = style.clone();
+        expected.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::gray(), invert: false };
+        style.repair(&r);
+        assert_eq!(style, expected);
+    }
+
+    #[test]
+    fn palette_loss_landing_keeps_adjustments_and_shared_pixels() {
+        let mut layer = palette_layer_with_adjustments();
+        let mut expected = layer.style.clone();
+        expected.renderer = RasterStyle::default_for(&dem()).renderer;
+        let pixels = Arc::new(dem());
+        layer.land(Ok(pixels.clone()));
+        assert_eq!(layer.style, expected);
+        assert!(Arc::ptr_eq(layer.data.as_ref().unwrap(), &pixels), "repair must not copy the raster's pixels");
+    }
+
+    #[test]
+    fn palette_loss_is_reported_once_even_after_pixel_notices_were_consumed() {
+        use rustgis_data::loss::LossCode;
+        let mut layer = palette_layer_with_adjustments();
+        assert!(layer.lost_unsaid().is_empty());
+        layer.land(Ok(Arc::new(dem())));
+        // Another read before the notice is consumed must not clear the pending repair.
+        layer.land(Ok(Arc::new(dem())));
+        let lost = layer.lost_unsaid();
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert_eq!(lost[0].loss, Some(LossCode::ChangedRepaired));
+        assert!(lost[0].text.contains("Colormap") && lost[0].text.contains("colour table"));
+        assert!(layer.lost_unsaid().is_empty());
+        layer.land(Ok(Arc::new(dem())));
+        assert!(layer.lost_unsaid().is_empty(), "the fallback already happened, so don't warn again");
+    }
+
+    #[test]
+    fn palette_loss_reload_keeps_adjustments_and_reports_once() {
+        use rustgis_data::loss::LossCode;
+        // As an embedded source whose pixels changed before the project reopened.
+        let bytes = rustgis_data::raster::geotiff::write(&dem(), 0).unwrap();
+        let mut layer = palette_layer_with_adjustments();
+        layer.embedded = Some(Arc::new(bytes));
+        layer.file_name = Some("changed.tif".into());
+        layer.path = None;
+        let saved = serde_json::to_string(&layer).unwrap();
+        let mut restored: RasterLayer = serde_json::from_str(&saved).unwrap();
+        let mut expected = layer.style;
+        expected.renderer = RasterStyle::default_for(&dem()).renderer;
+        restored.reload().unwrap();
+        assert_eq!(restored.style, expected);
+        assert_eq!(restored.lost_unsaid().iter().filter(|n| n.loss == Some(LossCode::ChangedRepaired)).count(), 1);
+        restored.reload().unwrap();
+        assert!(restored.lost_unsaid().is_empty());
+    }
+
+    #[test]
+    fn palette_loss_unchanged_palette_keeps_style_without_a_notice() {
+        let mut layer = palette_layer_with_adjustments();
+        let original = layer.style.clone();
+        let pixels = layer.data.as_ref().unwrap().clone();
+        layer.land(Ok(pixels));
+        assert_eq!(layer.style, original);
+        assert!(layer.lost_unsaid().is_empty());
+    }
+
+    #[test]
+    fn palette_loss_path_reload_keeps_style_but_explicit_relink_still_refuses_it() {
+        struct File(std::path::PathBuf);
+        impl Drop for File {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let file = File(std::env::temp_dir().join(format!("rustgis-3894-reload-{}.tif", std::process::id())));
+        std::fs::write(&file.0, rustgis_data::raster::geotiff::write(&dem(), 0).unwrap()).unwrap();
+        let mut layer = palette_layer_with_adjustments();
+        let original = layer.style.clone();
+        assert!(layer.relinked(file.0.to_str().unwrap(), None).unwrap_err().contains("no color palette"));
+        assert_eq!(layer.style, original, "refused source repair leaves the original style intact");
+        layer.path = Some(file.0.to_str().unwrap().into());
+        layer.reload().unwrap();
+        let mut expected = original;
+        expected.renderer = RasterStyle::default_for(&dem()).renderer;
+        assert_eq!(layer.style, expected);
+        assert_eq!(layer.lost_unsaid().iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::ChangedRepaired)).count(), 1);
     }
 
     /// A layer sharing another's file gets that file back when read, though two layers have one id
@@ -4204,6 +4596,9 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         };
         let (mut rocky, mut plain) = (RasterStyle::default_for(&r), RasterStyle::default_for(&r));
         (rocky.renderer, plain.renderer) = (relief(Some(rock)), relief(None));
@@ -4265,6 +4660,9 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         };
         let relief = |altitude, ambient, balanced| tinted_relief(None, altitude, ambient, balanced);
         // Grey relief: white shaded, so a channel is 255 times the light.
@@ -4357,7 +4755,81 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         }
+    }
+
+    /// Coloured light (#3772): each colour is scaled to unit luminance; with none (or both null)
+    /// the relief is painted exactly as before; with a warm sun and a cool shadow, a grey relief's
+    /// light keeps about its brightness, its shaded slopes turn bluer and its lit slopes warmer.
+    #[test]
+    fn coloured_light_tints_without_changing_brightness() {
+        let luma = |t: [f64; 3]| 0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2];
+        for c in [Rgba::rgb(0xFF, 0xFB, 0xF3), Rgba::rgb(0x95, 0xA7, 0xBB), Rgba::rgb(10, 200, 30)] {
+            assert!((luma(light_tint(Some(c))) - 1.0).abs() < 1e-12, "{c:?}");
+        }
+        assert_eq!(light_tint(None), [1.0; 3]);
+        assert_eq!(light_tint(Some(Rgba::rgb(0, 0, 0))), [1.0; 3], "no hue to scale: white");
+        let (r, mut style) = heights_relief(lit_relief(None, 40.0, Some(0.45), true, None, 0.0));
+        let plain = Colorizer::new(&style, &r, None);
+        let paint = |c: &Colorizer, h: u8| c.color_lit(&[50.0], Some(h), Some(200), Some(30), None).unwrap();
+        let white: Vec<_> = (0..=255).map(|h| paint(&plain, h)).collect();
+        if let RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } = &mut style.renderer {
+            (*sun_color, *shadow_color) = (Some(Rgba::rgb(0xFF, 0xFB, 0xF3)), Some(Rgba::rgb(0x95, 0xA7, 0xBB)));
+        }
+        let tinted = Colorizer::new(&style, &r, None);
+        let grey = |c: [u8; 4]| 0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2]);
+        for h in [0u8, 40, 120, 200, 255] {
+            let (w, t) = (white[h as usize], paint(&tinted, h));
+            assert!((grey(w) - grey(t)).abs() <= 2.0, "{h}: {w:?} {t:?}: the brightness kept");
+        }
+        // Saturated colours keep the brightness too: a channel past white is brought back toward
+        // the colour's grey, not clipped alone (#0000FF's blue factor is about 14).
+        for (sun_c, sky_c) in [(Rgba::rgb(0, 0, 255), None), (Rgba::rgb(255, 0, 0), Some(Rgba::rgb(0, 0, 255)))] {
+            let mut strong = style.clone();
+            if let RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } = &mut strong.renderer {
+                (*sun_color, *shadow_color) = (Some(sun_c), sky_c);
+            }
+            let strong = Colorizer::new(&strong, &r, None);
+            for h in [0u8, 40, 120, 200, 255] {
+                let (w, t) = (white[h as usize], paint(&strong, h));
+                assert!((grey(w) - grey(t)).abs() <= 2.0, "{sun_c:?} {h}: {w:?} {t:?}: the brightness kept");
+            }
+        }
+        let pulled = within_white([0.0, 0.0, 3000.0]);
+        assert!((luma(pulled) - 0.0722 * 3000.0).abs() < 1e-9 && (pulled[2] - 255.0).abs() < 1e-9, "{pulled:?}");
+        assert!(pulled[0] > 200.0 && pulled[0] == pulled[1], "toward its grey: {pulled:?}");
+        assert_eq!(within_white([10.0, 20.0, 255.0]), [10.0, 20.0, 255.0], "within white, as it is");
+        assert_eq!(within_white([400.0, 400.0, 400.0]), [255.0; 3], "brighter than white: white");
+        // In shadow (only the sky's light), blue over red; in the sun, less so.
+        let shade = paint(&tinted, 0);
+        let sun = paint(&tinted, 255);
+        assert!(i32::from(shade[2]) - i32::from(shade[0]) > 20, "{shade:?}");
+        assert!(i32::from(sun[2]) - i32::from(sun[0]) < i32::from(shade[2]) - i32::from(shade[0]), "{sun:?} {shade:?}");
+        // Null colours draw today's pixels.
+        if let RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } = &mut style.renderer {
+            (*sun_color, *shadow_color) = (None, None);
+        }
+        let again = Colorizer::new(&style, &r, None);
+        assert!((0..=255).all(|h| paint(&again, h) == white[h as usize]));
+        // Explicit white draws exactly as none does, on a coloured ramp too.
+        let (ramped, mut set) = heights_relief(lit_relief(Some(Ramp::Terrain), 40.0, Some(0.45), true, None, 0.0));
+        let none = Colorizer::new(&set, &ramped, None);
+        let before: Vec<_> = (0..=255).map(|h| paint(&none, h)).collect();
+        if let RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } = &mut set.renderer {
+            (*sun_color, *shadow_color) = (Some(Rgba::rgb(255, 255, 255)), Some(Rgba::rgb(255, 255, 255)));
+        }
+        let explicit = Colorizer::new(&set, &ramped, None);
+        assert!((0..=255).all(|h| paint(&explicit, h) == before[h as usize]));
+        // Any grey too: #050505 is no hue, exactly white light, not 1 plus a rounding error.
+        assert_eq!(light_tint(Some(Rgba::rgb(5, 5, 5))), [1.0; 3]);
+        if let RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } = &mut set.renderer {
+            (*sun_color, *shadow_color) = (Some(Rgba::rgb(5, 5, 5)), Some(Rgba::rgb(128, 128, 128)));
+        }
+        let greys = Colorizer::new(&set, &ramped, None);
+        assert!((0..=255).all(|h| paint(&greys, h) == before[h as usize]));
     }
 
     /// Without aerial perspective (#3141), its default, a Shaded Relief is painted exactly as before

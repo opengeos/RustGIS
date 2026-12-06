@@ -876,9 +876,9 @@ dependencies = [
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "byteorder-lite"
@@ -2014,9 +2014,9 @@ dependencies = [
 
 [[package]]
 name = "flatgeobuf"
-version = "6.0.1"
+version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "440aaa920020917f3d52b61d82f871d945d9707cbec6c33a5c55a2d85b385121"
+checksum = "e8a890820d268483f3c53ebaa5fa74e7c3481300c18b81986e7611125a5b2762"
 dependencies = [
  "byteorder",
  "fallible-streaming-iterator",
@@ -5224,7 +5224,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "eframe",
  "egui",
@@ -5235,6 +5235,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "rustgis-assistant",
+ "rustgis-data",
  "rustgis-engine",
  "rustgis-keychain",
  "rustgis-ui-egui",
@@ -5245,7 +5246,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-analysis"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "a5",
  "geo",
@@ -5261,13 +5262,14 @@ dependencies = [
 
 [[package]]
 name = "rustgis-assistant"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
  "image",
  "log",
  "ring",
+ "rustgis-data",
  "rustgis-engine",
  "rustix 1.1.6",
  "serde_json",
@@ -5280,9 +5282,10 @@ dependencies = [
 
 [[package]]
 name = "rustgis-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "rustgis-assistant",
+ "rustgis-data",
  "rustgis-engine",
  "rustgis-keychain",
  "serde_json",
@@ -5291,7 +5294,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-data"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5322,6 +5325,7 @@ dependencies = [
  "roxmltree",
  "rusqlite",
  "rustfft",
+ "rustgis-data",
  "rustgis-geom",
  "rustix 1.1.6",
  "rustls",
@@ -5352,7 +5356,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-engine"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -5384,7 +5388,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-geolibre"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "flate2",
  "log",
@@ -5401,7 +5405,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-geom"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "geographiclib-rs",
  "proptest",
@@ -5411,7 +5415,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-keychain"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "apple-native-keyring-store",
  "keyring-core",
@@ -5422,7 +5426,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-map"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "roxmltree",
@@ -5436,7 +5440,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-mobile"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "android_logger",
  "base64 0.23.1",
@@ -5451,6 +5455,7 @@ dependencies = [
  "objc2-ui-kit 0.3.2",
  "objc2-uniform-type-identifiers 0.3.2",
  "png",
+ "rustgis-data",
  "rustgis-engine",
  "rustgis-plugins",
  "rustgis-ui-egui",
@@ -5462,7 +5467,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-plugins"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "log",
@@ -5481,10 +5486,11 @@ dependencies = [
 
 [[package]]
 name = "rustgis-python"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "pyo3",
  "pyo3-build-config",
+ "rustgis-data",
  "rustgis-engine",
  "rustgis-keychain",
  "serde_json",
@@ -5492,7 +5498,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-render"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ab_glyph",
  "base64 0.23.1",
@@ -5521,7 +5527,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-tiles"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "brotli 9.0.0",
@@ -5544,7 +5550,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-ui-egui"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "bytemuck",
@@ -5557,6 +5563,7 @@ dependencies = [
  "pollster",
  "rfd",
  "rustgis-assistant",
+ "rustgis-data",
  "rustgis-engine",
  "rustgis-plugins",
  "rustgis-tiles",
@@ -5571,10 +5578,11 @@ dependencies = [
 
 [[package]]
 name = "rustgis-ui-touch"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "egui",
  "egui_kittest",
+ "rustgis-data",
  "rustgis-ui-egui",
  "serde_json",
  "web-time",
@@ -5582,13 +5590,14 @@ dependencies = [
 
 [[package]]
 name = "rustgis-web"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "eframe",
  "egui",
  "js-sys",
  "log",
  "rfd",
+ "rustgis-data",
  "rustgis-engine",
  "rustgis-ui-egui",
  "serde_json",
@@ -8187,7 +8196,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "serde_json",
 ]

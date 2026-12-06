@@ -937,13 +937,43 @@ pub(crate) struct Unpaletted<R> {
 const MAX_IFDS: usize = 64;
 const MAX_ENTRIES: u64 = 4096;
 
+struct TiffMetadataRanges {
+    complete: bool,
+    bytes: Vec<std::ops::Range<u64>>,
+}
+
+/// The byte ranges the local overview decoder must never read as pixel chunks.
+/// The parser's cached ranges can include valid pixels. Only TIFF framing, directories,
+/// and out-of-line tag storage count here. Require the whole IFD chain, including directories
+/// beyond the level being held.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn metadata_ranges(mut r: impl Read + Seek, max_ifds: usize) -> Result<Vec<std::ops::Range<u64>>> {
+    let mut metadata = TiffMetadataRanges { complete: false, bytes: Vec::new() };
+    scan_tiff_header(&mut r, max_ifds, Some(&mut metadata));
+    if !metadata.complete {
+        return Err(err("could not verify the complete TIFF metadata scan"));
+    }
+    // Sort with cumulative ends to permit one binary search even for shared or nested tags.
+    metadata.bytes.sort_unstable_by_key(|range| range.start);
+    let mut end = 0;
+    for range in &mut metadata.bytes {
+        end = end.max(range.end);
+        range.end = end;
+    }
+    Ok(metadata.bytes)
+}
+
 /// Where the palette images' PhotometricInterpretation values are, and those of RGB images with
 /// samples past the colour ones (which the decoder would leave out, or refuse), walking the IFD
 /// chain (classic and BigTIFF). A file it can't walk has none: the decoder reports what's wrong.
 /// Each SampleFormat value of 4 (undefined) is patched to 1 too, in the entry or in the array it
 /// points to (#2593). Returns the patches, whether the first image is a palette image, whether it is
 /// such an RGB image, and whether it is grey with 0 as white.
-fn palette_patches<R: Read + Seek>(r: &mut R) -> (Vec<(u64, [u8; 2])>, bool, bool, bool) {
+fn scan_tiff_header<R: Read + Seek>(
+    r: &mut R,
+    max_ifds: usize,
+    mut metadata: Option<&mut TiffMetadataRanges>,
+) -> (Vec<(u64, [u8; 2])>, bool, bool, bool) {
     use std::io::SeekFrom;
     let mut patches = Vec::new();
     // Whether the first image is one of them, and whether it is an RGB image with more samples.
@@ -981,7 +1011,10 @@ fn palette_patches<R: Read + Seek>(r: &mut R) -> (Vec<(u64, [u8; 2])>, bool, boo
             u64::from(u32_(head.get(4..)?)?)
         };
         let (count_len, entry_len, next_len) = if big { (8u64, 20u64, 8usize) } else { (2, 12, 4) };
-        for k in 0..MAX_IFDS {
+        if let Some(metadata) = &mut metadata {
+            metadata.bytes.push(0..if big { 16 } else { 8 });
+        }
+        for k in 0..max_ifds {
             if ifd == 0 {
                 break;
             }
@@ -995,6 +1028,30 @@ fn palette_patches<R: Read + Seek>(r: &mut R) -> (Vec<(u64, [u8; 2])>, bool, boo
             let mut entries = vec![0u8; usize::try_from(n * entry_len).ok()?];
             r.read_exact(&mut entries).ok()?;
             let value_at = if big { 12 } else { 8 };
+            if let Some(metadata) = &mut metadata {
+                metadata.bytes.push(ifd..ifd.checked_add(count_len + n * entry_len + next_len as u64)?);
+                let inline = if big { 8 } else { 4 };
+                for entry in entries.chunks_exact(entry_len as usize) {
+                    // TIFF field sizes, including the two words that store a rational.
+                    let width = match u16_(entry.get(2..)?)? {
+                        1 | 2 | 6 | 7 => 1,
+                        3 | 8 => 2,
+                        4 | 9 | 11 | 13 => 4,
+                        5 | 10 | 12 | 16..=18 => 8,
+                        _ => continue,
+                    };
+                    let count = if big { u64_(entry.get(4..)?)? } else { u64::from(u32_(entry.get(4..)?)?) };
+                    let len = count.checked_mul(width)?;
+                    if len > inline {
+                        let start = if big { u64_(entry.get(value_at..)?)? } else { u64::from(u32_(entry.get(value_at..)?)?) };
+                        metadata.bytes.push(start..start.checked_add(len)?);
+                    }
+                }
+                let mut next = [0u8; 8];
+                r.read_exact(&mut next[..next_len]).ok()?;
+                ifd = if big { u64_(&next)? } else { u64::from(u32_(&next)?) };
+                continue;
+            }
             // The SHORT 1: grey as a PhotometricInterpretation, unsigned as a SampleFormat.
             let one = if little { [1, 0] } else { [0, 1] };
             // PhotometricInterpretation (262): where its value is, and the value; SamplesPerPixel
@@ -1057,6 +1114,9 @@ fn palette_patches<R: Read + Seek>(r: &mut R) -> (Vec<(u64, [u8; 2])>, bool, boo
                 }
             }
         }
+        if let Some(metadata) = &mut metadata {
+            metadata.complete = ifd == 0;
+        }
         Some(())
     };
     let _ = walk();
@@ -1097,7 +1157,7 @@ impl<R> Unpaletted<R> {
 
 impl<R: Read + Seek> Unpaletted<R> {
     fn new(mut inner: R) -> std::io::Result<Self> {
-        let (patches, first_palette, first_wide_rgb, first_white_is_zero) = palette_patches(&mut inner);
+        let (patches, first_palette, first_wide_rgb, first_white_is_zero) = scan_tiff_header(&mut inner, MAX_IFDS, None);
         inner.seek(std::io::SeekFrom::Start(0))?;
         Ok(Unpaletted { inner, patches, first_palette, first_wide_rgb, first_white_is_zero, pos: 0 })
     }
@@ -4370,9 +4430,26 @@ mod tests {
         pixel: impl Fn(u32, u32, u32) -> u16,
         opaque: impl Fn(u32, u32, u32) -> bool,
     ) -> Vec<u8> {
+        rgb_images(images, bits, predictor, pixel, opaque, false, None)
+    }
+
+    fn rgb_images(
+        images: &[(u32, u32, u16, u32)],
+        bits: u16,
+        predictor: u16,
+        pixel: impl Fn(u32, u32, u32) -> u16,
+        opaque: impl Fn(u32, u32, u32) -> bool,
+        big: bool,
+        strip_ifd: Option<usize>,
+    ) -> Vec<u8> {
         let full = images.first().map_or(1, |i| i.0);
-        let mut out = vec![b'I', b'I', 42, 0, 0, 0, 0, 0];
-        let mut next_link = 4;
+        let wide = |value: usize| {
+            if big { (value as u64).to_le_bytes().to_vec() } else { (value as u32).to_le_bytes().to_vec() }
+        };
+        let (offset_size, count_size) = if big { (8, 8) } else { (4, 2) };
+        let mut out = if big { vec![b'I', b'I', 43, 0, 8, 0, 0, 0] } else { vec![b'I', b'I', 42, 0] };
+        let mut next_link = out.len();
+        out.resize(next_link + offset_size, 0);
         for (i, &(size, tile, samples, subfile)) in images.iter().enumerate() {
             let k = full / size;
             let (mask, deflated) = (subfile & 4 != 0, predictor != 1);
@@ -4430,6 +4507,13 @@ mod tests {
                 (324, 4, offsets.len() as u32, longs(&offsets)),
                 (325, 4, counts.len() as u32, longs(&counts)),
             ];
+            if strip_ifd == Some(i) {
+                // A one-tile image can use its same pixels as one strip.
+                assert_eq!(size, tile);
+                e.retain(|(tag, _, _, _)| !(322..=325).contains(tag));
+                e.extend([(273, 4, 1, longs(&offsets)), (278, 4, 1, longs(&[size])), (279, 4, 1, longs(&counts))]);
+                e.sort_by_key(|(tag, _, _, _)| *tag);
+            }
             if samples == 4 {
                 e.push((338, 3, 1, shorts(&[0])));
             }
@@ -4441,24 +4525,24 @@ mod tests {
             let mut values: Vec<u8> = Vec::new();
             let ifd_at = out.len() + out.len() % 2;
             out.resize(ifd_at, 0);
-            let values_at = ifd_at + 2 + 12 * e.len() + 4;
-            let mut dir = (e.len() as u16).to_le_bytes().to_vec();
+            let values_at = ifd_at + count_size + (4 + 2 * offset_size) * e.len() + offset_size;
+            let mut dir = if big { wide(e.len()) } else { (e.len() as u16).to_le_bytes().to_vec() };
             for (tag, ty, count, bytes) in &mut e {
                 dir.extend(tag.to_le_bytes());
                 dir.extend(ty.to_le_bytes());
-                dir.extend(count.to_le_bytes());
-                if bytes.len() <= 4 {
-                    bytes.resize(4, 0);
+                dir.extend(wide(*count as usize));
+                if bytes.len() <= offset_size {
+                    bytes.resize(offset_size, 0);
                     dir.extend(bytes.iter());
                 } else {
-                    dir.extend(((values_at + values.len()) as u32).to_le_bytes());
+                    dir.extend(wide(values_at + values.len()));
                     values.extend(bytes.iter());
                 }
             }
-            out[next_link..next_link + 4].copy_from_slice(&(ifd_at as u32).to_le_bytes());
+            out[next_link..next_link + offset_size].copy_from_slice(&wide(ifd_at));
             next_link = ifd_at + dir.len();
             out.extend(dir);
-            out.extend([0; 4]);
+            out.resize(out.len() + offset_size, 0);
             out.extend(values);
         }
         out
@@ -4737,20 +4821,37 @@ mod tests {
     fn cog_says_when_it_stops_at_its_most_levels() {
         use super::super::cog::{self, Parse, Sparse};
         const STOPPED: &str = "the scan for overviews stopped at 32 levels";
-        for (images, cut) in [(32u32, false), (33, true)] {
-            // The full image 64 wide, its overviews 63, 62, … wide, smallest last.
-            let sizes: Vec<(u32, u32, u16)> = (0..images).map(|k| (64 - k, 16, 3)).collect();
-            let bytes = rgb_tiled_samples(&sizes, 8, 1, |b, x, y| (b + x + y) as u16);
+        // The full image and 31 overviews, then a mask behind the retained-level limit.
+        let mut images: Vec<_> = (0..32).map(|k| (64 - k, 16, 3, u32::from(k > 0))).collect();
+        for complete in [true, false] {
+            if !complete {
+                images.push((64, 16, 1, 4));
+            }
+            let bytes = rgb_images(&images, 8, 1, |b, x, y| (b + x + y) as u16, |_, _, _| true, true, None);
             let whole = Sparse::default().with_len(bytes.len() as u64).with(0, bytes);
             let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
-            assert_eq!(layout.levels.len(), 32.min(images as usize));
-            assert_eq!(layout.lost.iter().any(|n| n.contains(STOPPED)), cut, "{:?}", layout.lost);
+            assert_eq!(layout.levels.len(), 32);
+            assert_eq!(layout.scan_complete, complete);
+            assert_eq!(layout.lost.iter().any(|n| n.contains(STOPPED)), !complete, "{:?}", layout.lost);
         }
+    }
+
+    #[test]
+    fn cog_overview_scan_stops_at_strips_before_a_later_mask() {
+        use super::super::cog::{self, Parse, Sparse};
+        let images = [(64, 16, 3, 0), (32, 16, 3, 1), (16, 16, 3, 1), (64, 16, 1, 4)];
+        let bytes = rgb_images(&images, 8, 1, |_, _, _| 7, |_, _, _| true, true, Some(2));
+        let whole = Sparse::default().with_len(bytes.len() as u64).with(0, bytes);
+        let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
+        assert_eq!(layout.levels.iter().map(|l| l.width).collect::<Vec<_>>(), [64, 32]);
+        assert!(!layout.scan_complete);
+        assert!(layout.lost.iter().any(|n| n.contains("changes between tiles and strips") && n.loss.is_some()), "{:?}", layout.lost);
     }
 
     #[test]
     fn cog_overviews_require_matching_sample_counts() {
         use super::super::cog::{self, Parse, Sparse};
+        use crate::loss::LossCode;
         for full in [3, 4] {
             for overview in [3, 4] {
                 let bytes = rgb_tiled_samples(&[(40, 16, full), (20, 16, overview)], 8, 1, |b, x, y| (b * 10 + x + y) as u16);
@@ -4759,15 +4860,19 @@ mod tests {
                     let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
                     assert_eq!(layout.levels.len(), 2);
                     assert_eq!(layout.bands, usize::from(full));
-                    assert!(layout.lost.iter().all(|n| !n.contains("overview(s)")), "{:?}", layout.lost);
+                    assert!(!layout.discarded_overviews);
+                    assert!(layout.lost.is_empty(), "{:?}", layout.lost);
                 } else {
                     // The overview is left out, and said; the full image is still read.
                     let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
                     assert_eq!((layout.levels.len(), layout.bands), (1, usize::from(full)));
+                    assert!(layout.discarded_overviews);
                     assert!(
-                        layout.lost.iter().any(|n| n.contains(&format!(
-                            "1 overview(s) with samples per pixel or an alpha sample other than the full image's ({full})"
-                        )) && n.contains(&format!("image 1 ({overview})"))),
+                        layout.lost.iter().any(|n| n.loss == Some(LossCode::DroppedFeature)
+                            && n.contains(&format!(
+                                "1 overview(s) with samples per pixel or an alpha sample other than the full image's ({full})"
+                            ))
+                            && n.contains(&format!("image 1 ({overview})"))),
                         "{:?}",
                         layout.lost
                     );
@@ -4796,20 +4901,26 @@ mod tests {
         let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
         assert_eq!(layout.levels.iter().map(|l| l.width).collect::<Vec<_>>(), [40, 20]);
         assert!(
-            layout.lost.iter().any(|n| n.contains("1 image(s) not smaller than the full image") && n.contains("image 1 (40 × 40)")),
+            layout.lost.iter().any(|n| n.loss == Some(LossCode::DroppedFeature)
+                && n.contains("1 image(s) not smaller than the full image")
+                && n.contains("image 1 (40 × 40)")),
             "{:?}",
             layout.lost
         );
+        assert!(layout.scan_complete, "passing over an incompatible image does not stop the scan");
         // Each size is one level: an overview as wide as one kept is passed over, and said.
         let bytes = rgb_tiled_samples(&[(40, 16, 4), (20, 16, 4), (20, 16, 4)], 8, 1, |b, x, y| (b * 10 + x + y) as u16);
         let whole = Sparse::default().with_len(bytes.len() as u64).with(0, bytes);
         let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
         assert_eq!(layout.levels.iter().map(|l| l.width).collect::<Vec<_>>(), [40, 20]);
         assert!(
-            layout.lost.iter().any(|n| n.contains("1 overview(s) as wide as one already kept") && n.contains("image 2 (20 × 20)")),
+            layout.lost.iter().any(|n| n.loss == Some(LossCode::DroppedFeature)
+                && n.contains("1 overview(s) as wide as one already kept")
+                && n.contains("image 2 (20 × 20)")),
             "{:?}",
             layout.lost
         );
+        assert!(layout.scan_complete, "a duplicate final overview still ends the chain");
         // A left-out overview's tiles, too large to be a level's, don't fail the file: the next
         // overview with the full image's samples is still a level.
         let bytes = rgb_tiled_samples(&[(40, 16, 4), (20, 1200, 3), (10, 16, 4)], 8, 1, |b, x, y| (b * 10 + x + y) as u16);
@@ -4831,6 +4942,7 @@ mod tests {
         let whole = Sparse::default().with_len(bytes.len() as u64).with(0, bytes);
         let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
         assert_eq!(layout.levels.iter().map(|l| l.width).collect::<Vec<_>>(), [32]);
+        assert!(!layout.scan_complete);
         assert!(layout.lost.iter().any(|n| n.contains("stopped after 64 skipped images")), "{:?}", layout.lost);
     }
 
@@ -4846,8 +4958,9 @@ mod tests {
         let whole = Sparse::default().with_len(bytes.len() as u64).with(0, bytes);
         let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
         assert_eq!(layout.levels.iter().map(|l| l.width).collect::<Vec<_>>(), [32]);
+        assert!(!layout.scan_complete);
         assert!(layout.lost.iter().any(|n| n.contains("stopped after 64 skipped images")), "{:?}", layout.lost);
-        // Fewer masks: the overview is read, and nothing is said.
+        // Fewer masks: the end is reached and the masks are reported.
         let mut images = vec![(32, 16, 4, 0)];
         images.extend(vec![(32, 16, 4, 4); 3]);
         images.push((16, 16, 4, 1));
@@ -4855,6 +4968,7 @@ mod tests {
         let whole = Sparse::default().with_len(bytes.len() as u64).with(0, bytes);
         let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
         assert_eq!(layout.levels.iter().map(|l| (l.width, l.ifd)).collect::<Vec<_>>(), [(32, 0), (16, 4)]);
+        assert!(layout.scan_complete);
         assert!(layout.lost.iter().all(|n| !n.contains("scan for overviews stopped")), "{:?}", layout.lost);
     }
 
@@ -4994,7 +5108,9 @@ mod tests {
             layout
         };
         let l = layout(masked_rgb(1));
-        assert_eq!(l.lost, ["1 transparency mask(s) aren't applied when tiles are read in place: masked pixels draw as stored"]);
+        assert_eq!(l.lost.len(), 1, "{:?}", l.lost);
+        assert!(l.lost[0].contains("1 transparency mask(s) aren't applied"), "{:?}", l.lost);
+        assert_eq!(l.lost[0].loss, Some(crate::loss::LossCode::DroppedTransparencyMask));
         let plain = layout(rgb_tiled_samples(&[(32, 16, 3)], 8, 1, |b, _, _| b as u16));
         assert!(plain.lost.is_empty(), "{:?}", plain.lost);
     }
@@ -6448,5 +6564,259 @@ mod tests {
         assert_eq!((r.width, r.height, r.data_type.as_str()), (11_862_272, 8, "UInt32"));
         assert_eq!((r.bands[0].stats.count, r.bands[0].stats.min, r.bands[0].stats.max), (94_898_176, 0.0, 0.0));
         assert_eq!(r.bands[0].stats.categories.as_deref(), Some(&[0.0][..]));
+    }
+
+    /// A 2 × 2 Int16 GeoTIFF of `values`, no-data -9999, with `xml` in its GDAL metadata tag.
+    fn int16_tiff(values: &[i16; 4], xml: Option<&str>) -> Vec<u8> {
+        use tiff::encoder::{TiffEncoder, colortype};
+        let mut out = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut out).unwrap();
+            let mut img = enc.new_image::<colortype::GrayI16>(2, 2).unwrap();
+            let e = img.encoder();
+            e.write_tag(Tag::ModelPixelScaleTag, &[0.5f64, 0.5, 0.0][..]).unwrap();
+            e.write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 10.0, 50.0, 0.0][..]).unwrap();
+            e.write_tag(Tag::GeoKeyDirectoryTag, &[1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326][..]).unwrap();
+            e.write_tag(Tag::Unknown(42113), "-9999").unwrap();
+            if let Some(xml) = xml {
+                e.write_tag(Tag::Unknown(42112), xml).unwrap();
+            }
+            img.write_data(values).unwrap();
+        }
+        out.into_inner()
+    }
+
+    /// A band's scale and offset in the file's GDAL metadata (WaPOR's 0.1) are kept, said as not
+    /// applied, and applied by `to_physical`: 28 is 2.8, no-data stays -9999, and the raster is
+    /// Float32 with its statistics in those units. A file without one says nothing and changes
+    /// nothing.
+    #[test]
+    fn a_bands_scale_puts_its_values_in_physical_units() {
+        let xml = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="OFFSET" sample="0" role="offset">0</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[28, -9999, 46, 3], Some(xml))), "aeti").unwrap();
+        assert_eq!((r.data_type.as_str(), r.bands[0].data.as_slice()), ("Int16", &[28.0, -9999.0, 46.0, 3.0][..]));
+        let scale = crate::loss::LossCode::DroppedScale;
+        assert_eq!(
+            r.lost.iter().map(|l| (l.loss, l.text.as_str())).collect::<Vec<_>>(),
+            [(Some(scale), "its GDAL metadata: 1 scale or offset(s) not applied: the values are as stored")]
+        );
+        let said = r.to_physical();
+        assert_eq!(said, ["band 1 scaled by 0.1 (GDAL metadata), values in physical units, Float32"]);
+        assert!(r.lost.is_empty() && r.rounded.is_empty() && r.pending_scales().is_empty(), "{:?}", r.lost);
+        assert_eq!((r.data_type.as_str(), r.nodata), ("Float32", Some(-9999.0)));
+        assert_eq!(r.bands[0].data, [2.8f32, -9999.0, 4.6, 0.3]);
+        let st = &r.bands[0].stats;
+        assert_eq!((st.count, st.min, st.max), (3, f64::from(0.3f32), f64::from(4.6f32)));
+        // Applied once: a second call changes nothing.
+        assert!(r.to_physical().is_empty());
+        assert_eq!(r.bands[0].data[0], 2.8);
+        let mut plain = read(std::io::Cursor::new(int16_tiff(&[28, -9999, 46, 3], None)), "plain").unwrap();
+        assert!(plain.lost.is_empty() && plain.to_physical().is_empty());
+        assert_eq!((plain.data_type.as_str(), plain.bands[0].data[0]), ("Int16", 28.0));
+    }
+
+    /// A strip decoded in place in physical units holds the values the whole file read and put in
+    /// physical units does, no-data included; asked for stored values, it holds those.
+    #[test]
+    fn a_scaled_tile_agrees_with_the_scaled_read() {
+        use super::super::cog::{Parse, decode_tile_as, layout, tile_scalings};
+        let xml = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="OFFSET" sample="0" role="offset">5</Item></GDALMetadata>"#;
+        let file = int16_tiff(&[28, -9999, 46, 3], Some(xml));
+        let mut r = read(std::io::Cursor::new(file.clone()), "aeti").unwrap();
+        let stored = r.bands[0].data.clone();
+        r.to_physical();
+        let header = Sparse::default().with(0, file.clone());
+        let Ok(Parse::Done(l)) = layout(&header) else { panic!("not read a strip at a time") };
+        let (at, n) = (l.levels[0].offsets[0] as usize, l.levels[0].counts[0] as usize);
+        let scalings = tile_scalings(&l, None);
+        let tile = |scaled: bool| {
+            let scalings = if scaled { &scalings[..] } else { &[] };
+            decode_tile_as(&header, &l, 0, 0, file[at..at + n].to_vec(), scalings).unwrap().bands[0].clone()
+        };
+        // The tile holds no data as NaN where the raster keeps the no-data value.
+        let as_tile = |v: &[f32]| v.iter().map(|v| if *v == -9999.0 { f32::NAN } else { *v }).map(f32::to_bits).collect::<Vec<_>>();
+        assert_eq!(tile(true).iter().take(4).map(|v| v.to_bits()).collect::<Vec<_>>(), as_tile(&r.bands[0].data));
+        assert_eq!(tile(false).iter().take(4).map(|v| v.to_bits()).collect::<Vec<_>>(), as_tile(&stored));
+    }
+
+    /// The pair in a `.aux.xml` sidecar is read as the tag's, and replaces the tag's for its band; one
+    /// for a band the raster hasn't is said.
+    #[test]
+    fn a_sidecars_scale_is_applied_as_the_files_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("twi.tif");
+        let tag = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.5</Item></GDALMetadata>"#;
+        std::fs::write(&path, int16_tiff(&[524, -9999, 2230, 0], Some(tag))).unwrap();
+        std::fs::write(
+            dir.path().join("twi.tif.aux.xml"),
+            r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.01</Scale></PAMRasterBand><PAMRasterBand band="2"><Scale>2</Scale></PAMRasterBand></PAMDataset>"#,
+        )
+        .unwrap();
+        let mut r = super::super::read_path(&path).unwrap();
+        // The tag's pair was replaced, so only the sidecar's is said as not applied.
+        let texts = |r: &Raster| r.lost.iter().map(|l| (l.loss, l.text.clone())).collect::<Vec<_>>();
+        let scale = Some(crate::loss::LossCode::DroppedScale);
+        let beyond = "its .aux.xml sidecar: a scale or offset for 1 band(s) it doesn't have (it has 1) left out".to_string();
+        assert_eq!(
+            texts(&r),
+            [(scale, beyond.clone()), (scale, "its .aux.xml sidecar: 1 scale or offset(s) not applied: the values are as stored".into())]
+        );
+        assert_eq!(r.to_physical(), ["band 1 scaled by 0.01 (.aux.xml sidecar), values in physical units, Float32"]);
+        // A band the raster hasn't has nowhere to take its scale, and that stays said.
+        assert_eq!(texts(&r), [(scale, beyond)]);
+        assert_eq!(r.bands[0].data, [5.24f32, -9999.0, 22.3, 0.0]);
+    }
+
+    /// A band whose values are classes, and a scale of 0 or that isn't finite, stay as stored, and
+    /// say which band and why; a valid value scaled onto the no-data value is no-data, counted with
+    /// its code, and one `f32` doesn't hold once scaled is counted as rounded.
+    #[test]
+    fn a_scale_that_cant_apply_is_said_and_one_that_loses_values_counts_them() {
+        let classes =
+            r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="CLASS_3">Forest</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[3, 3, 3, 3], Some(classes))), "classes").unwrap();
+        assert!(r.to_physical().is_empty());
+        assert_eq!(
+            r.lost.iter().map(|l| (l.loss, l.text.as_str())).collect::<Vec<_>>(),
+            [(
+                Some(crate::loss::LossCode::DroppedScale),
+                "its GDAL metadata: band 1 isn't scaled (scaled by 0.1), as its values are classes, which are named: its values are as stored"
+            )]
+        );
+        assert_eq!((r.data_type.as_str(), r.bands[0].data[0]), ("Int16", 3.0));
+        for (scale, why) in [("0", "its scale is 0"), ("NaN", "isn't a finite number")] {
+            let xml = format!(r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">{scale}</Item></GDALMetadata>"#);
+            let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 2, 3, 4], Some(&xml))), "odd").unwrap();
+            assert!(r.to_physical().is_empty());
+            assert!(r.lost.len() == 1 && r.lost[0].text.contains("band 1 isn't scaled") && r.lost[0].text.contains(why), "{:?}", r.lost);
+            assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::DroppedScale));
+            assert_eq!(r.bands[0].data, [1.0, 2.0, 3.0, 4.0]);
+        }
+        // 1 - 10000 lands on -9999.
+        let onto = r#"<GDALMetadata><Item name="OFFSET" sample="0" role="offset">-10000</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 2, -9999, 4], Some(onto))), "onto").unwrap();
+        assert_eq!(r.to_physical().len(), 1);
+        assert_eq!(r.bands[0].data, [-9999.0, -9998.0, -9999.0, -9996.0]);
+        assert_eq!(r.bands[0].stats.count, 2);
+        assert!(r.lost.iter().any(|l| l.loss == Some(crate::loss::LossCode::DroppedValue) && l.text.starts_with("1 value(s) scaled onto")));
+        // A scale past f32's range: the values that overflow are counted.
+        let huge = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">1e300</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 0, -9999, 2], Some(huge))), "huge").unwrap();
+        r.to_physical();
+        assert_eq!(r.rounded, [2]);
+    }
+
+    /// A sidecar's scale of 1 and offset of 0 replace the file's own pair: the values are as
+    /// stored, and nothing is said as not applied.
+    #[test]
+    fn a_sidecars_identity_pair_cancels_the_files_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.tif");
+        let tag = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.5</Item></GDALMetadata>"#;
+        std::fs::write(&path, int16_tiff(&[10, -9999, 20, 30], Some(tag))).unwrap();
+        std::fs::write(
+            dir.path().join("plain.tif.aux.xml"),
+            r#"<PAMDataset><PAMRasterBand band="1"><Scale>1</Scale><Offset>0</Offset></PAMRasterBand></PAMDataset>"#,
+        )
+        .unwrap();
+        let mut r = super::super::read_path(&path).unwrap();
+        assert!(r.lost.is_empty() && r.pending_scales().is_empty(), "{:?}", r.lost);
+        assert!(r.to_physical().is_empty());
+        assert_eq!((r.data_type.as_str(), r.bands[0].data[0]), ("Int16", 10.0));
+    }
+
+    /// A raster with an alpha band isn't scaled: its alpha's range follows the stored type, which
+    /// `Float32` would change. Each band given a pair says so, with its code.
+    #[test]
+    fn a_raster_with_alpha_is_not_scaled() {
+        use super::super::pam::{Pam, PamBand};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let mut r = Raster::new(
+            "ga",
+            2,
+            1,
+            vec![vec![100.0, 200.0], vec![65535.0, 32768.0]],
+            gt,
+            Crs::LonLat,
+            None,
+            ColorHint::GrayAlpha,
+            "UInt16",
+        )
+        .unwrap();
+        r.apply_pam(
+            &Pam { bands: vec![PamBand { band: 1, scale: Some(0.01), ..PamBand::default() }], ..Pam::default() },
+            "its GDAL metadata",
+        );
+        assert!(r.to_physical().is_empty());
+        assert_eq!((r.data_type.as_str(), r.bands[0].data[0]), ("UInt16", 100.0));
+        assert!(
+            r.lost.len() == 1
+                && r.lost[0].loss == Some(crate::loss::LossCode::DroppedScale)
+                && r.lost[0].text.contains("band 1 isn't scaled")
+                && r.lost[0].text.contains("alpha band"),
+            "{:?}",
+            r.lost
+        );
+    }
+
+    /// A band whose values were rounded as they were read and rounded again by scaling is marked
+    /// as holding some, not counted twice; an overview whose values scaling takes away works out
+    /// its statistics from what is left, not its whole band's scaled.
+    #[test]
+    fn scaling_counts_rounding_once_and_keeps_statistics_true() {
+        use super::super::pam::{Pam, PamBand};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let huge = Pam { bands: vec![PamBand { band: 1, scale: Some(1e300), ..PamBand::default() }], ..Pam::default() };
+        let mut r = Raster::new("ids", 2, 1, vec![vec![16_777_216.0, 1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Int32").unwrap();
+        r.rounded = vec![1];
+        r.apply_pam(&huge, "its GDAL metadata");
+        r.to_physical();
+        assert!(r.band_rounded(0) && r.rounded.is_empty() && r.rounded_some == [true], "{:?} {:?}", r.rounded, r.rounded_some);
+        // Without rounding on reading, scaling's is counted.
+        let mut r = Raster::new("ids", 2, 1, vec![vec![3.0, 1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Int32").unwrap();
+        r.apply_pam(&huge, "its GDAL metadata");
+        r.to_physical();
+        assert_eq!((r.rounded.as_slice(), r.rounded_some.as_slice()), (&[2][..], &[][..]));
+        // An overview: 5 + 5 lands on no-data 10, so only 20 + 5 is left.
+        let mut r = Raster::new("ov", 2, 1, vec![vec![5.0, 20.0]], gt, Crs::LonLat, Some(10.0), ColorHint::Gray, "Int16").unwrap();
+        r.overview = Some((4, 2));
+        let offset = Pam { bands: vec![PamBand { band: 1, offset: Some(5.0), ..PamBand::default() }], ..Pam::default() };
+        r.apply_pam(&offset, "its GDAL metadata");
+        r.to_physical();
+        let st = &r.bands[0].stats;
+        assert_eq!((st.count, st.min, st.max, st.mean), (1, 25.0, 25.0, 25.0));
+    }
+
+    /// A file turned by its world file keeps its bands' scales, still not applied until asked.
+    #[test]
+    fn a_turned_raster_keeps_its_scales() {
+        use super::super::pam::{Pam, PamBand};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let mut r = Raster::new("t", 2, 2, vec![vec![10.0, 20.0, 30.0, 40.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Int16").unwrap();
+        r.georeferenced = false;
+        r.apply_pam(
+            &Pam { bands: vec![PamBand { band: 1, scale: Some(0.5), ..PamBand::default() }], ..Pam::default() },
+            "its GDAL metadata",
+        );
+        let wf = super::super::world::WorldFile::parse("0\n-1\n-1\n0\n11.5\n49.5\n").unwrap();
+        let mut t = r.placed_by_world_file(&wf, Crs::LonLat).map_err(|(_, e)| e).unwrap();
+        assert_eq!(t.pending_scales().iter().flatten().count(), 1);
+        assert!(t.lost.iter().any(|l| l.text.contains("not applied")), "{:?}", t.lost);
+        assert_eq!(t.to_physical().len(), 1);
+        assert!(t.lost.is_empty() && t.bands[0].data.iter().all(|v| [5.0, 10.0, 15.0, 20.0].contains(v)), "{:?}", t.bands[0].data);
+    }
+
+    /// Clean input says nothing about scales; a scaled one's notices all carry their code, and
+    /// putting it in physical units leaves none.
+    #[test]
+    fn scale_notices_carry_their_code_and_clean_input_has_none() {
+        let mut clean = read(std::io::Cursor::new(int16_tiff(&[1, 2, 3, 4], None)), "clean").unwrap();
+        assert!(clean.lost.is_empty() && clean.to_physical().is_empty());
+        let xml = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="SCALE" sample="3" role="scale">x</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 2, 3, 4], Some(xml))), "coded").unwrap();
+        assert!(r.lost.len() == 2 && r.lost.iter().all(|l| l.loss == Some(crate::loss::LossCode::DroppedScale)), "{:?}", r.lost);
+        r.to_physical();
+        // What wasn't a number stays said; the scale applied isn't a loss.
+        assert!(r.lost.len() == 1 && r.lost[0].text.contains("aren't numbers"), "{:?}", r.lost);
     }
 }

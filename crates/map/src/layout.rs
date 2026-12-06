@@ -484,6 +484,10 @@ pub struct Layout {
     /// Spanish, French or German do; off, the other way round.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decimal_comma: bool,
+    /// Its texts' `{date}` reads day first, `04/12/2026`, as Portuguese and Spanish sheets write it
+    /// (#3740); off, `2026-12-04`. Left out when off, so layouts saved before keep their bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub day_first_date: bool,
     /// The page's colour, painted under every element (#2855); none, white. Always opaque: a
     /// page has nothing under it to show through, so a translucent one in a hand-edited file is
     /// read as it looks on white paper.
@@ -546,6 +550,7 @@ impl Layout {
             series: None,
             guides: Guides::default(),
             decimal_comma: false,
+            day_first_date: false,
             paper: None,
             next_id: 1,
             instance: Instance::default(),
@@ -687,6 +692,7 @@ impl Layout {
         let mut next = self.elements.iter().map(|e| e.id).filter(|id| *id <= MAX_ID).max().unwrap_or(0).saturating_add(1);
         let mut changed = Vec::with_capacity(self.elements.len());
         let mut mgrs_off = 0usize;
+        let mut label_positions_unread = 0usize;
         let mut styles_unread = 0usize;
         let mut halos_unread = 0usize;
         let mut turns_dropped = 0usize;
@@ -801,6 +807,14 @@ impl Layout {
                             GridKind::Measured => step.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
                         };
                         g.tick_length = finite_or(g.tick_length, tick_length()).clamp(0.0, MAX_TICK_MM);
+                        if g.label_position == LabelPosition::Unread {
+                            g.label_position = LabelPosition::Inside;
+                            label_positions_unread = label_positions_unread.saturating_add(1);
+                            // (Counted and said on its own: not an adjusted element too.)
+                            if let ElementKind::MapFrame { grid: Some(b), .. } = &mut before.kind {
+                                b.label_position = LabelPosition::Inside;
+                            }
+                        }
                         // MGRS labels name a WGS 84 UTM zone's squares, on a measured grid: on a
                         // graticule, or with another system named (only a hand-edited file has
                         // either), they are left off, and counted on their own.
@@ -836,6 +850,7 @@ impl Layout {
                     patch_width,
                     patch_height,
                     patch_shape,
+                    wrap_width,
                     styles,
                     ..
                 } => {
@@ -851,6 +866,9 @@ impl Layout {
                     *show_counts = show_counts.kept();
                     *sizes = sizes.kept();
                     *patch_shape = patch_shape.kept();
+                    *wrap_width = wrap_width
+                        .filter(|w| w.is_finite() && *w > 0.0)
+                        .map(|w| w.clamp(*LEGEND_WRAP_RANGE.start(), *LEGEND_WRAP_RANGE.end()));
                     cut |= class_labels.clamp();
                     *text_size = layout_text_in_range(*text_size, LEGEND_TEXT_PT);
                     // A file's unknown name or wrong kind of value is read as a marker: back to the
@@ -935,8 +953,22 @@ impl Layout {
                     *max = chart_max(*max);
                     *bar_outline = chart_outline(*bar_outline);
                 }
-                ElementKind::ScaleBar { divisions, text_size, subdivisions, divisions_before_zero, decimals, unit_label, .. } => {
+                ElementKind::ScaleBar {
+                    divisions,
+                    text_size,
+                    subdivisions,
+                    divisions_before_zero,
+                    decimals,
+                    unit_label,
+                    division_value,
+                    ..
+                } => {
                     *divisions = (*divisions).clamp(1, MAX_SCALE_DIVISIONS);
+                    // A division of no length (0 or below, only a hand-edited file has one) gives
+                    // the fit back; a longer one than any bar draws is held to the most.
+                    *division_value = division_value
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.clamp(MIN_SCALE_DIVISION_VALUE, MAX_SCALE_DIVISION_VALUE));
                     *text_size = layout_text_in_range(*text_size, SCALE_BAR_TEXT_PT);
                     // One part is the whole division: saved as none, it asks for no details.
                     *subdivisions = if *subdivisions == 1 { 0 } else { (*subdivisions).min(MAX_SCALE_SUBDIVISIONS) };
@@ -1047,6 +1079,7 @@ impl Layout {
             page_adjusted: usize::from(page_adjusted),
             series_removed: usize::from(series_removed),
             mgrs_off,
+            label_positions_unread,
             styles_unread,
             halos_unread,
             turns_dropped,
@@ -1083,6 +1116,8 @@ pub struct LayoutRepairs {
     /// Map frames whose grid had MGRS labels on a graticule or over a system other than a WGS 84
     /// UTM zone, turned off.
     pub mgrs_off: usize,
+    /// Map frames whose grid's label position couldn't be read, left inside.
+    pub label_positions_unread: usize,
     /// Elements whose font name couldn't be kept as the file had it, left without one.
     pub fonts_unread: usize,
 }
