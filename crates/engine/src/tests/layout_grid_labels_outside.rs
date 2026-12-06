@@ -94,6 +94,14 @@ fn a_label_position_outside_the_grids_options_says_where_it_goes() {
     refused(&mut s, "layout.update", json!({"element": id, "labelPosition": "outside"}), "in its \"grid\" options");
 }
 
+/// Another kind given a scale bar's detail is told only scale bars take it, a grid's `labelPosition` apart.
+#[test]
+fn the_refusal_for_other_kinds_says_a_grid_takes_label_position() {
+    let (mut s, _) = gridded(json!({}));
+    let said = "a grid takes labelPosition too";
+    refused(&mut s, "layout.addElement", json!({"kind": "legend", "labelPosition": "outside"}), said);
+}
+
 #[test]
 fn a_bad_label_position_is_refused() {
     let (mut s, id) = gridded(json!({}));
