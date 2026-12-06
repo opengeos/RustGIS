@@ -16,7 +16,8 @@ and its limits are listed in `user-guide/data-formats.md`.
 - **A web address:** `layer.addUrl` `{"url": U}` for GeoJSON, CSV, GeoParquet, FlatGeobuf,
   GeoPackage, zipped Shapefiles, KML/KMZ, GPX, GeoTIFF, GRIB or a PMTiles archive. This uses the
   network, so the user is asked first.
-  One record of a large GRIB file, or a box of it: `"bytes"` and `"bbox"`, in the GRIB row of
+  One record of a large GRIB file, or a box of it: `"bytes": [first, last]` (the octets its `.inv`
+  inventory gives: the record's offset to the next one's, less one) and `"bbox"`, in the GRIB row of
   `user-guide/data-formats.md`.
 - **SQL:** `layer.addSql` `{"sql": "SELECT … FROM read_parquet('…')"}` runs one DuckDB query
   (DuckDB Spatial's `ST_` functions; PostgreSQL through `"database"`). It needs DuckDB installed on
@@ -26,7 +27,7 @@ and its limits are listed in `user-guide/data-formats.md`.
   address (`mysql://user@host:3306/database`) or a `.duckdb` file; `info.databaseTables` lists
   them first. Desktop only.
   A SQL Server enterprise geodatabase is read-only, with its own rules for naming a feature class:
-  see `user-guide/data.md` › Enterprise geodatabases (SDE).
+  `read_doc` `{"page": "user-guide/data.md", "section": "Enterprise geodatabases (SDE)"}`.
 - **Catalogs:** STAC, Overture Maps, Source Cooperative, OpenStreetMap and open-data portals are
   described in `user-guide/data.md`; find their commands with `search_commands` ("stac", "overture",
   "openstreetmap").
