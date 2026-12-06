@@ -1683,6 +1683,7 @@ fn save_shapefile(
         )));
     }
     let (mut staged, left_out) = write(&files)?;
+    crate::progress::check()?;
     // Found again before the parts are placed: a part put there under another spelling
     // meanwhile, which a reader would take instead of the one written, refuses the save.
     let again = crate::sidecar::Sidecars::shapefile(path);
