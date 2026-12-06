@@ -249,11 +249,13 @@ tile), without a STAC catalogue:
   are read one at a time, with 16 under way at most, and the next starts once the app has taken
   the last. If another project is opened meanwhile, one still waiting isn't read, and one being
   read can't be cancelled yet: it runs to its end and isn't added. Each is said in a notice.
-  In the web app every `layer.addUrl` with `"bbox"` is read this way, from a script or a plugin's
-  command alike, with callbacks on the page's later turns instead of a thread, under the same
-  limits and with the same notices. There the waits above don't apply (the browser's own request
-  limits do), and Cancel in the status bar, or another project opened, stops the read before its
-  next tile.
+  In the web app every window of a cloud-optimised GeoTIFF (`layer.addUrl` with `"bbox"`) is read
+  this way, from a script or a plugin's command alike, with callbacks on the page's later turns
+  instead of a thread, under the same limits and with the same notices; the rows of a GRIB
+  record's box (`"bytes"` with `"bbox"`) are still read on the desktop and the command line only.
+  There the waits above don't apply (the browser's own request limits do). Cancel in the status
+  bar, or another project opened, asks for no more of its tiles and starts no next batch of bands;
+  tiles already asked for may still be fetched and decoded.
 - The file's no-data, colour table (a palette file draws in its colours) and band names come
   with it, and class names given as `CLASS_<value>` items in GDAL's metadata tag, as the MapBiomas
   files on Source Cooperative give theirs. These come from the file's own tags: an `.aux.xml`

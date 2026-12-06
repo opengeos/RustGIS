@@ -7738,6 +7738,8 @@ impl RustGisApp {
         let progress = {
             let claimed = claim.and_then(|id| self.session.download_still(id));
             let stopped = left.clone();
+            // The page may have nothing else to draw: the read landing asks for the frame that takes it.
+            let wake = self.frame_ctx.clone();
             rustgis_engine::render::rustgis_tiles::cache::with_optional_still(claimed, || {
                 rustgis_engine::cmd::layer::read_cog_window_async(
                     asked,
@@ -7754,6 +7756,9 @@ impl RustGisApp {
                             }
                         });
                         *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+                        if let Some(ctx) = &wake {
+                            ctx.request_repaint();
+                        }
                     }),
                 );
             });

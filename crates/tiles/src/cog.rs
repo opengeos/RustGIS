@@ -1399,6 +1399,7 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
         coarsest,
         tiles,
         read,
+        None,
         Box::new(move |r| match r {
             Ok(picked) => {
                 let s: Vec<(f32, f32)> = (0..colour.len())
@@ -1538,6 +1539,7 @@ fn read_world_bands(
         0,
         vec![tile],
         bands,
+        None,
         Box::new(move |answer| {
             then(answer.and_then(|picked| {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1621,6 +1623,7 @@ fn fetch_bands(
     level: usize,
     tiles: Vec<u32>,
     bands: Vec<usize>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     then: Box<dyn FnOnce(Result<Vec<Picked>, String>) + Send>,
 ) {
     if let Err(e) = info.remote.check() {
@@ -1653,6 +1656,7 @@ fn fetch_bands(
         file,
         level,
         want,
+        stop,
         Box::new(move |r| {
             then(r.and_then(|got| {
                 if got.len() != chunks.len() {
@@ -1689,15 +1693,32 @@ pub(super) const AT_ONCE: usize = 256;
 /// queue dropped (other reads filled it: see [`crate::cache::DROPPED`]) is asked for again, so a
 /// drop is a delay, not a failure, until the drops pass [`drops_allowed`]: then the read fails,
 /// saying so, rather than asking without end (the layer reads again later).
-fn fetch_all(info: Arc<Info>, url: String, level: usize, wanted: Vec<u32>, then: Gathered) {
-    fetch_all_with(Arc::new(get_tile), info, url, level, wanted, then)
+/// Once `stop` is set it asks for no more tiles, and ends with [`STOPPED`] when those asked for
+/// have answered (they are kept in the cache).
+fn fetch_all(
+    info: Arc<Info>,
+    url: String,
+    level: usize,
+    wanted: Vec<u32>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    then: Gathered,
+) {
+    fetch_all_with(Arc::new(get_tile), info, url, level, wanted, stop, then)
 }
 
 /// How [`fetch_all_with`] gets a tile: [`get_tile`], or a test's stand-in.
 type GetTile = Arc<dyn Fn(Arc<Info>, String, usize, u32, Box<dyn FnOnce(Result<Bands, String>) + Send>) + Send + Sync>;
 
 /// [`fetch_all`] through `get`.
-fn fetch_all_with(get: GetTile, info: Arc<Info>, url: String, level: usize, wanted: Vec<u32>, then: Gathered) {
+fn fetch_all_with(
+    get: GetTile,
+    info: Arc<Info>,
+    url: String,
+    level: usize,
+    wanted: Vec<u32>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    then: Gathered,
+) {
     if wanted.is_empty() {
         then(Ok(Vec::new()));
         return;
@@ -1718,6 +1739,7 @@ fn fetch_all_with(get: GetTile, info: Arc<Info>, url: String, level: usize, want
         /// Tiles the fetch queue dropped so far, bounded by [`drops_allowed`].
         dropped: usize,
         failed: Option<String>,
+        stop: Option<Arc<std::sync::atomic::AtomicBool>>,
         then: Option<Gathered>,
     }
     let n = wanted.len();
@@ -1733,6 +1755,7 @@ fn fetch_all_with(get: GetTile, info: Arc<Info>, url: String, level: usize, want
         asking: false,
         dropped: 0,
         failed: None,
+        stop,
         then: Some(then),
     }));
     ask(&g);
@@ -1745,6 +1768,10 @@ fn fetch_all_with(get: GetTile, info: Arc<Info>, url: String, level: usize, want
                 let mut s = g.lock().unwrap_or_else(|e| e.into_inner());
                 if s.asking {
                     return;
+                }
+                // Stopped: nothing more is asked for, and the read ends once those asked for answer.
+                if s.failed.is_none() && !s.to_ask.is_empty() && s.stop.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    s.failed = Some(message_with_address(&s.url, STOPPED));
                 }
                 if s.in_flight == 0 && (s.to_ask.is_empty() || s.failed.is_some()) {
                     if let Some(then) = s.then.take() {
@@ -2146,6 +2173,7 @@ fn draw(info: Arc<Info>, url: String, look: &Look, stretch: &[(f32, f32)], z: u8
         level,
         wanted,
         shown,
+        None,
         Box::new(move |r| match r {
             Ok(bands) => done(paint(&pen, &spots, &w2, &bands)),
             Err(e) => done(Err(e)),
@@ -2546,6 +2574,7 @@ pub fn read_bands_stepped(
                 level,
                 tiles.clone(),
                 bands.to_vec(),
+                Some(stop.clone()),
                 Box::new(move |r| {
                     if stop.load(Ordering::Relaxed) {
                         return done(Err(message_with_address(&shown, STOPPED)));
@@ -2750,14 +2779,6 @@ impl StripRead {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Ends the read with `r`, once.
-    fn end(&self, r: Result<BandsRead, String>) {
-        let done = self.state().done.take();
-        if let Some(done) = done {
-            done(r);
-        }
-    }
-
     /// Where request `k`'s bytes start and end in the file, with its chunks.
     fn span(&self, k: usize) -> (&[u32], u64, u64) {
         let l = self.info.layout.levels.get(self.level);
@@ -2877,10 +2898,12 @@ fn make_strip_requests(read: &Arc<StripRead>) {
                 None => {
                     state.making = false;
                     let finished = state.in_flight == 0 && state.again.is_empty() && state.next >= read.runs.len();
-                    let outs = if finished { Some(std::mem::take(&mut state.outs)) } else { None };
+                    // The values and the read's end are taken together: another answer that
+                    // finds nothing under way then finds the read ended, not its values gone.
+                    let ended = if finished { state.done.take().map(|done| (done, std::mem::take(&mut state.outs))) } else { None };
                     drop(state);
-                    if let Some(outs) = outs {
-                        read.end(Ok(outs));
+                    if let Some((done, outs)) = ended {
+                        done(Ok(outs));
                     }
                     return;
                 }
@@ -2908,8 +2931,15 @@ fn make_strip_requests(read: &Arc<StripRead>) {
             }
         });
         if let Err(e) = checked {
-            read.state().making = false;
-            return read.end(Err(e));
+            let done = {
+                let mut state = read.state();
+                state.making = false;
+                state.done.take()
+            };
+            if let Some(done) = done {
+                done(Err(e));
+            }
+            return;
         }
         let answered = read.clone();
         crate::cache::with_optional_still(read.still.clone(), || {
@@ -2928,8 +2958,8 @@ fn make_strip_requests(read: &Arc<StripRead>) {
 /// Request `k` of a window of a file in strips has answered: its strips are decoded and copied
 /// out, a dropped one asked for again, and the next requests made.
 fn strip_request_answered(read: &Arc<StripRead>, k: usize, r: Result<Vec<u8>, String>) {
-    let taken = (|| -> Result<(), String> {
-        let mut state = read.state();
+    let mut state = read.state();
+    let taken = (|state: &mut StripState| -> Result<(), String> {
         if state.done.is_none() {
             return Ok(());
         }
@@ -2973,10 +3003,21 @@ fn strip_request_answered(read: &Arc<StripRead>, k: usize, r: Result<Vec<u8>, St
             }
         }
         Ok(())
-    })();
+    })(&mut state);
     match taken {
-        Ok(()) => make_strip_requests(read),
-        Err(e) => read.end(Err(e)),
+        Ok(()) => {
+            drop(state);
+            make_strip_requests(read);
+        }
+        // Ended under the lock that counted this answer: another that answers after it finds the
+        // read ended, and can't end it as read with this request's cells left empty.
+        Err(e) => {
+            let done = state.done.take();
+            drop(state);
+            if let Some(done) = done {
+                done(Err(e));
+            }
+        }
     }
 }
 
@@ -4239,14 +4280,13 @@ mod tests {
 
     /// A joint read whose tiles the fetch queue keeps dropping ends, saying so, rather than
     /// asking without end: within eight drops a tile (64 at least).
-    #[test]
-    fn a_read_the_queue_keeps_dropping_ends() {
+    /// A header for the joint read's tests ([`super::fetch_all_with`]), whose tiles a stand-in gets.
+    fn gather_info() -> std::sync::Arc<super::Info> {
         use rustgis_data::raster::cog::{Parse, Sparse, example, layout};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         let Ok(Parse::Done(layout)) = layout(&Sparse::default().with(0, example(64, 16))) else { panic!("not a COG") };
         let transformer = layout.crs.transformer().unwrap();
-        let info = Arc::new(super::Info {
+        Arc::new(super::Info {
             id: next_header(),
             remote: Arc::default(),
             layout: *layout,
@@ -4265,7 +4305,51 @@ mod tests {
             revision: OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
             kept_for_local_layer: Default::default(),
+        })
+    }
+
+    #[test]
+    fn a_stopped_joint_read_asks_for_no_more_tiles() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        type Answer = Box<dyn FnOnce(Result<super::Bands, String>) + Send>;
+        let held: Arc<Mutex<Vec<Answer>>> = Arc::default();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (h, a) = (held.clone(), asked.clone());
+        // Tiles asked for are held, unanswered, until the test answers them.
+        let get: super::GetTile = Arc::new(move |_: Arc<super::Info>, _: String, _: usize, _: u32, done: Answer| {
+            a.fetch_add(1, Ordering::Relaxed);
+            h.lock().unwrap().push(done);
         });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wanted: Vec<u32> = (0..(super::AT_ONCE as u32 + 44)).collect();
+        super::fetch_all_with(
+            get,
+            gather_info(),
+            "test://stopped.tif".into(),
+            0,
+            wanted,
+            Some(stop.clone()),
+            Box::new(move |r| tx.send(r).unwrap_or_default()),
+        );
+        assert_eq!(asked.load(Ordering::Relaxed), super::AT_ONCE, "as many as are under way at once");
+        stop.store(true, Ordering::Relaxed);
+        // Each answer frees a place, which a read not stopped would fill.
+        let answers = std::mem::take(&mut *held.lock().unwrap());
+        for answer in answers {
+            answer(Err(crate::cache::DROPPED.into()));
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), super::AT_ONCE, "nothing more asked for once stopped");
+        let e = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the read ended").map(|_| ()).unwrap_err();
+        assert!(e.contains(super::STOPPED), "{e}");
+    }
+
+    #[test]
+    fn a_read_the_queue_keeps_dropping_ends() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let info = gather_info();
         let asked = Arc::new(AtomicUsize::new(0));
         let a = asked.clone();
         let get: super::GetTile = Arc::new(
@@ -4276,7 +4360,7 @@ mod tests {
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let wanted: Vec<u32> = (0..16).collect();
-        super::fetch_all_with(get, info, "test://dropping.tif".into(), 0, wanted, Box::new(move |r| tx.send(r).unwrap_or_default()));
+        super::fetch_all_with(get, info, "test://dropping.tif".into(), 0, wanted, None, Box::new(move |r| tx.send(r).unwrap_or_default()));
         let r = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the read ended");
         let e = r.map(|_| ()).unwrap_err();
         // Eight drops a tile, then the read fails on the next; the rest of that batch isn't counted.

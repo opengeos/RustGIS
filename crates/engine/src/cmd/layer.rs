@@ -5829,7 +5829,6 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
     // Answering it changes nothing (the layer is its own undo step).
     let wanted = s.asked_for(p);
     // A window of the view is answered by the one asked in the view the command sees now.
-    #[cfg(not(target_arch = "wasm32"))]
     let wanted = match p.get("bbox") {
         Some(b) if s.leave_downloads && is_view(Some(b)) => {
             let at = ps(p, "url").map(str::trim).unwrap_or_default();
@@ -7795,8 +7794,11 @@ fn read_window_batches(w: std::sync::Arc<(WindowRun, WindowPlan)>, from: usize, 
             Box::new(move |turn| {
                 let (run, plan) = &*w;
                 let (bands, rounded, overflowed) = got;
+                // The file may have changed in the turns since its last tiles came: a header another
+                // read retired meanwhile is said as the read itself would say it.
                 done(
                     turn.and_then(|()| run.go_on())
+                        .and_then(|()| plan.info.version().check().map_err(|e| run.named(e)))
                         .and_then(|()| finish_window(&run.asked, plan, bands, rounded, overflowed))
                         .and_then(|raster| window_layer(&run.asked, raster)),
                 )
