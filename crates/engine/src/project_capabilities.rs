@@ -397,7 +397,12 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         "map.import" => (Opened::MapFile, data_else_text()),
         "task.new" | "task.addStep" => {
             if creates_steps_two_levels_down(id, params) {
-                found.borrow_mut().extend_from_slice(super::CAPABILITIES);
+                let mut found = found.borrow_mut();
+                for &name in super::CAPABILITIES {
+                    if !found.contains(&name) {
+                        found.push(name);
+                    }
+                }
             }
             return;
         }
@@ -2204,9 +2209,9 @@ fn own_command_uses(uses: &impl Fn(&str, &Value) -> bool, id: &str, params: &Val
         || (id == "model.new" && inline_steps_uses(params, uses))
 }
 
-/// Whether a saved task's step is read for what it requires: not `task.new` or `task.addStep`, as a
-/// task doesn't run a task command, so the steps it would create never exist. A saved `task.import`
-/// step doesn't run either, but still requires what its file does (#3476).
+/// Whether a saved task's step is read for what it requires. A task refuses every task command, but
+/// only `task.new` and `task.addStep` are left out: the steps they would create never exist. The
+/// others, `task.import` among them, are read as before, what their file requires (#3476).
 fn read_as_task_step(command: &str) -> bool {
     !matches!(command, "task.new" | "task.addStep")
 }
