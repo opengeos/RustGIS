@@ -388,8 +388,8 @@ fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fil
             Codec::Zstd => unzstd(&data, limit)?,
             Codec::Lz4 => numcodecs_lz4(&data, limit)?,
             Codec::Shuffle(e) => unshuffle(&data, *e),
-            // Zarr 2's bytes stay in the array's byte order (`little`): the first filter decodes
-            // to the array's type, and a later one to bytes the filter before it reads its own way.
+            // Each stage's output is in its own `dtype`'s byte order. The first filter's `dtype` is
+            // the array's (`fixed_scale_offset` checks it), so the last stage decoded is in the array's order.
             Codec::FixedScaleOffset { scale, offset, astype, out } => {
                 // The last one decoded (the first written) gives the values, as many as the
                 // chunk holds; one before it gives the next filter's bytes.
@@ -954,8 +954,10 @@ fn v2_name(d: DType) -> String {
 /// offset`, as the float type `out`, at most `max` bytes of them (more is an error). As numpy does
 /// it, a `float32` store's arithmetic is in single precision and a `float16` store's rounds each
 /// step to half precision (the scale and offset too); other stores divide in `f64`. The result is
-/// rounded to the nearest `out`, within the precision the array states. A finite stored value
-/// that decodes past `out`'s range is an error, not an infinity made up.
+/// rounded to the nearest `out` without a notice: that is the precision the array's own float
+/// type states (as numcodecs and zarr-python give it), as for any `float32` or `float16` array.
+/// A finite stored value that decodes past `out`'s range, or a nonzero one that becomes 0 in it,
+/// is an error, not an infinity or a 0 made up.
 fn unscale(d: &[u8], max: usize, scale: f64, offset: f64, astype: DType, out: DType) -> Result<Vec<u8>> {
     let values = d.chunks_exact(astype.size);
     if values.len().checked_mul(out.size).is_none_or(|n| n > max) {
@@ -980,7 +982,9 @@ fn unscale(d: &[u8], max: usize, scale: f64, offset: f64, astype: DType, out: DT
             4 => (f64::from(v as f32), u64::from((v as f32).to_bits()).to_le_bytes()),
             _ => (f16(to_half(v)), u64::from(to_half(v)).to_le_bytes()),
         };
-        if s.is_finite() && w.is_infinite() {
+        // What the value is, before the arithmetic and the type round it.
+        let exact = s / scale + offset;
+        if s.is_finite() && (w.is_infinite() || (w == 0.0 && exact != 0.0)) {
             return Err(bad(format!("its fixedscaleoffset filter decodes the stored {s} past what {} holds", v2_name(out))));
         }
         let b = le.get(..out.size).unwrap_or_default();
@@ -3520,6 +3524,9 @@ mod tests {
         // 32767 / 0.1 is past float16's 65504.
         let e = read(0.1, &[32767, 1, 0, 0]).unwrap_err();
         assert!(e.contains("v: its fixedscaleoffset filter decodes the stored 32767 past what <f2 holds"), "{e}");
+        // 1 / 1e10 is below float16's smallest value, so it would be 0.
+        let e = read(1e10, &[1, 2, 0, 0]).unwrap_err();
+        assert!(e.contains("decodes the stored 1 past what <f2 holds"), "{e}");
         assert_eq!(read(10.0, &[3, 5, 0, -3]), Ok(Vec::new()));
     }
 
