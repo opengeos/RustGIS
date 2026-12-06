@@ -261,11 +261,15 @@ pub struct SourceLayer {
     /// with the query it was read by.
     #[serde(skip)]
     noted_window: Option<(WindowKey, Option<Query>)>,
-    /// On a copy: the reads this layer had installed and the failure it held when copied or when
-    /// the copy last gave it one. A read that works on the copy clears only that failure, on a
-    /// layer that has read nothing since.
+    /// How often a failure was cleared ([`SourceLayer::clear_error`]): a recovery need not read a
+    /// window, as a whole-source draw's doesn't.
     #[serde(skip)]
-    shared: (u64, Option<String>),
+    recovered: u64,
+    /// On a copy: what had happened to this layer's reads ([`SourceLayer::history`]) and the
+    /// failure it held when copied or when the copy last gave it one. A read that works on the
+    /// copy clears only that failure, on a layer that has read and recovered nothing since.
+    #[serde(skip)]
+    shared: ((u64, u64), Option<String>),
     /// Counts computed on the read worker, including unavailable rows removed by its query.
     #[serde(skip)]
     pub(crate) area_counts: AmbiguousAreas,
@@ -963,6 +967,7 @@ impl SourceLayer {
             reads: _,
             display_read_said: _,
             noted_window: _,
+            recovered: _,
             shared: _,
             area_counts: _,
             area_features: _,
@@ -1167,6 +1172,8 @@ impl SourceLayer {
 
     /// Clears a recovered failure, retaining any unresolved window-numbering refusal.
     pub fn clear_error(&mut self) {
+        // Counted only with one to clear: a whole-source draw clears on every frame.
+        self.recovered = self.recovered.wrapping_add(u64::from(self.error.is_some()));
         self.schema_refused = false;
         self.error = self.row_order_refused.then(|| window::ROW_ORDER_REFUSAL.to_string());
         self.error_said = None;
@@ -2126,7 +2133,7 @@ impl SourceLayer {
         self.not_utf8 = Tally::default();
         self.read_notes.clear();
         self.error_said.clone_from(&self.error);
-        self.shared = (self.reads, self.error.clone());
+        self.shared = (self.history(), self.error.clone());
         self.display_read_said = self.reads;
     }
 
@@ -2188,19 +2195,19 @@ impl SourceLayer {
         // Once for each failure of the copy, which may be drawn again.
         if let Some(error) = copy.error_unsaid() {
             self.error = Some(error);
-            copy.shared = (self.reads, self.error.clone());
+            copy.shared = (self.history(), self.error.clone());
         }
         if !copy.take_display_window() {
             return false;
         }
         match &copy.error {
             // Not one the layer had since: the copy's read says nothing of it.
-            None if self.error.is_some() && (self.reads, &self.error) == (copy.shared.0, &copy.shared.1) => self.clear_error(),
+            None if self.error.is_some() && (self.history(), &self.error) == (copy.shared.0, &copy.shared.1) => self.clear_error(),
             // A copy kept across redraws can fail as it did before, after this layer got over it.
             Some(error) if self.error.is_none() => {
                 self.error = Some(error.clone());
                 self.schema_refused = copy.schema_refused;
-                copy.shared = (self.reads, self.error.clone());
+                copy.shared = (self.history(), self.error.clone());
             }
             _ => {}
         }
@@ -2218,6 +2225,11 @@ impl SourceLayer {
         // Only a window given as news: one this layer holds may still be waiting for its own check.
         self.noted_window = noted;
         true
+    }
+
+    /// The reads installed and the failures cleared: whether either moved since a copy was made.
+    fn history(&self) -> (u64, u64) {
+        (self.reads, self.recovered)
     }
 
     /// Forgets the window, so the next view reads again (after the source changes).
@@ -2635,6 +2647,7 @@ impl SourceLayer {
             reads: _,
             display_read_said: _,
             noted_window: _,
+            recovered: _,
             shared: _,
             area_counts: _,
             area_features: _,
@@ -2833,6 +2846,20 @@ mod tests {
             let mut copy = super::SourceLayer { window: Some(a_window(0.0)), reads: 1, area_counts: ambiguous(), ..Default::default() };
             assert!(live.take_noted(&mut copy, true));
         }
+    }
+
+    /// A failure back after a recovery that read no window, as a whole-source draw's, isn't the
+    /// one a copy made before it shares.
+    #[test]
+    fn a_copys_working_read_leaves_a_failure_back_after_a_whole_draw_recovered() {
+        let mut live = super::SourceLayer { error: Some("gone".into()), ..Default::default() };
+        let mut copy = live.clone();
+        copy.leave_unsaid();
+        live.clear_whole_draw_error();
+        live.error = Some("gone".into());
+        (copy.error, copy.reads) = (None, copy.reads + 1);
+        live.take_noted(&mut copy, false);
+        assert_eq!(live.error.as_deref(), Some("gone"));
     }
 
     /// Text read as null or not UTF-8, and other read notes, go back from a copy once.
