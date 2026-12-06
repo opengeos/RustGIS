@@ -181,19 +181,25 @@ fn next_page<'a>(pages: Arc<Pages<'a>>, next: Option<String>, read: Vec<String>,
 
 /// A fetch that reads each document with `read` (waiting for it) on a thread of its own, so a
 /// waiting search still reads [`AT_ONCE`] documents at once: the request context it was asked in
-/// goes with it. A thread the system refuses costs speed: its document is read in place.
+/// goes with it. A document asked for once that context is withdrawn (its wait given up,
+/// [`wait_for`]) isn't read. A thread the system refuses costs speed: its document is read in
+/// place.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn blocking_fetch(read: impl Fn(&str) -> Result<Vec<u8>, String> + Send + Sync + 'static) -> AsyncFetch<'static> {
     let read = Arc::new(read);
     Arc::new(move |url: &str, answer: Answer<'static>| {
-        let (url, read2, still) = (url.to_string(), read.clone(), crate::cache::current_still());
+        let still = crate::cache::current_still();
+        if let Err(e) = crate::cache::check_still(&still) {
+            return answer(Err(e));
+        }
+        let (url, read2) = (url.to_string(), read.clone());
         // Kept beside the thread: given back when the system refuses it, to be answered here.
         let held = Arc::new(Mutex::new(Some(answer)));
         let mine = held.clone();
         let spawned = std::thread::Builder::new().name("stac document".into()).spawn({
             let url = url.clone();
             move || {
-                let r = crate::cache::with_optional_still(still, || read2(&url));
+                let r = crate::cache::check_still(&still).and_then(|()| crate::cache::with_optional_still(still, || read2(&url)));
                 let answer = mine.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(answer) = answer {
                     answer(r);
@@ -210,15 +216,28 @@ pub fn blocking_fetch(read: impl Fn(&str) -> Result<Vec<u8>, String> + Send + Sy
 }
 
 /// Waits for a search started by `start` (given where to put what it finds), looking at the
-/// command's Cancel ([`rustgis_data::progress::check`]) while it waits.
+/// command's Cancel ([`rustgis_data::progress::check`]) while it waits. The search is asked for
+/// within a request context of its own, withdrawn once the wait gives up: the documents it would
+/// ask for after that aren't read ([`blocking_fetch`]), only those already under way end. A
+/// search that ends after the command was cancelled is cancelled all the same.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn wait_for<T: Send + 'static>(start: impl FnOnce(Box<dyn FnOnce(Result<T, String>) + Send>)) -> Result<T, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let given_up = Arc::new(AtomicBool::new(false));
+    let waited = given_up.clone();
+    let wanted: crate::cache::Still = Arc::new(move || !waited.load(Ordering::Relaxed));
     let (tx, rx) = std::sync::mpsc::channel();
-    start(Box::new(move |r| tx.send(r).unwrap_or_default()));
+    crate::cache::with_still(wanted, || start(Box::new(move |r| tx.send(r).unwrap_or_default())));
+    let cancelled = || {
+        rustgis_data::progress::check().map_err(|e| {
+            given_up.store(true, Ordering::Relaxed);
+            e.to_string()
+        })
+    };
     loop {
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        cancelled()?;
         match rx.recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok(r) => return r,
+            Ok(r) => return cancelled().and(r),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the search ended without an answer".into()),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -313,6 +332,77 @@ mod tests {
         assert_eq!(ids(&found), ["a"]);
         assert_eq!(host_of("HTTPS://Api.Example:443/x"), Some("https://api.example".to_string()));
         assert_eq!(host_of("no-scheme"), None);
+    }
+
+    /// A waiting search cancelled while its documents are under way ends at once, and asks for
+    /// none after them: the documents it would have gone on to read aren't read (#3947).
+    #[test]
+    fn a_cancelled_wait_reads_nothing_more() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _probe = rustgis_data::progress::also_stop_when(cancel.clone());
+        let (read, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (counted, held) = (read.clone(), gate.clone());
+        // Each read waits until the test lets them through.
+        let fetch = blocking_fetch(move |u| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            while !held.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: held until the wait has given up
+            }
+            Ok(u.as_bytes().to_vec())
+        });
+        let finished = Arc::new(AtomicBool::new(false));
+        let ended = finished.clone();
+        // Cancelled once the first documents are under way.
+        let (seen, stop) = (read.clone(), cancel.clone());
+        let canceller = std::thread::Builder::new()
+            .spawn(move || {
+                while seen.load(Ordering::SeqCst) < AT_ONCE {
+                    std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: until AT_ONCE reads are under way
+                }
+                stop.store(true, Ordering::SeqCst);
+            })
+            .unwrap();
+        let urls: Vec<String> = (0..30).map(|i| format!("https://x.org/{i}.json")).collect();
+        let r = wait_for(|done| {
+            read_all_async(
+                urls,
+                fetch,
+                Box::new(move |answers| {
+                    ended.store(true, Ordering::SeqCst);
+                    done(Ok(answers.len()));
+                }),
+            )
+        });
+        canceller.join().unwrap();
+        assert!(r.is_err(), "{r:?}");
+        // The reads under way end; the rest are refused without being read.
+        gate.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while !finished.load(Ordering::SeqCst) && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the reads under way answer on their threads
+        }
+        assert!(finished.load(Ordering::SeqCst), "the search ends");
+        assert_eq!(read.load(Ordering::SeqCst), AT_ONCE, "nothing read after the wait gave up");
+    }
+
+    /// A search that ends after the command was cancelled is cancelled, not its answer.
+    #[test]
+    fn a_search_ending_after_cancel_is_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _probe = rustgis_data::progress::also_stop_when(cancel.clone());
+        let r = wait_for(|done| {
+            let stop = cancel.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: while the wait waits for its answer
+                    stop.store(true, Ordering::SeqCst);
+                    done(Ok(1));
+                })
+                .unwrap();
+        });
+        assert!(r.is_err(), "a cancelled wait answers that it was cancelled: {r:?}");
     }
 
     /// Documents read a few at a time, answered out of order, come back in the order asked, and
