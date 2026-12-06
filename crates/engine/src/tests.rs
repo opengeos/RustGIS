@@ -41555,14 +41555,15 @@ fn a_trend_over_stacked_and_multiband_geotiffs() {
     let side = s.map().layer_by_name("ndvi_side").unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     assert_eq!((side.bands[0].name.as_str(), side.bands[1].name.as_str()), ("NDVI 2012-07-01", "NDVI 2014-07-01"));
     // What a sidecar leaves out is said as the file is added, and again as a project with it opens;
-    // a raster read whole says nothing either time.
+    // a raster read whole says nothing either time. Its scale is left out here by asking for the
+    // stored values (`"scaled": false`).
     let path = dir.join("ndvi_scaled.tif");
     std::fs::write(&path, multiband_tiff(4, 2, &bands, (x0, y0), px, Some(&described))).unwrap();
     let scaled = r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.0001</Scale></PAMRasterBand></PAMDataset>"#;
     std::fs::write(dir.join("ndvi_scaled.tif.aux.xml"), scaled).unwrap();
     let said = "ndvi_scaled: its .aux.xml sidecar: 1 scale or offset(s) not applied: the values are as stored";
     let mark = s.notice_mark();
-    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "scaled": false})).unwrap();
     assert!(s.notices_since(mark).iter().any(|n| n.text == said), "{:?}", s.notices_since(mark));
     let project = dir.join("scaled.rgis");
     s.run("project.saveAs", &json!({"path": project.display().to_string()})).unwrap();
@@ -41575,7 +41576,7 @@ fn a_trend_over_stacked_and_multiband_geotiffs() {
     let twin = dir.join("ndvi_twin.tif");
     std::fs::write(&twin, multiband_tiff(4, 2, &bands, (x0, y0), px, Some(&described))).unwrap();
     std::fs::write(dir.join("ndvi_twin.tif.aux.xml"), scaled).unwrap();
-    s.run("layer.addData", &json!({"path": twin.display().to_string()})).unwrap();
+    s.run("layer.addData", &json!({"path": twin.display().to_string(), "scaled": false})).unwrap();
     s.run("project.saveAs", &json!({"path": project.display().to_string()})).unwrap();
     let mark = s.notice_mark();
     s.run("project.open", &json!({"path": project.display().to_string()})).unwrap();
