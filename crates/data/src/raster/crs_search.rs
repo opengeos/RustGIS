@@ -97,7 +97,7 @@ fn entries() -> &'static [Entry] {
 
 /// Every system the pickers search, EPSG's then ESRI's, each in terrio-crs's own order, for a
 /// browser to list and filter. It holds geographic and projected systems alike: filter by `kind`,
-/// and by what a map can draw (`map_usable` in `ui-egui`'s `crspicker`) for the ones a map offers.
+/// and by what a map can draw (the picker's own check) for the ones a map offers.
 pub fn catalog() -> impl Iterator<Item = &'static Found> {
     entries().iter().map(|e| &e.found)
 }
