@@ -1132,6 +1132,7 @@ impl SourceLayer {
         self.display_read_said = self.reads;
         true
     }
+
     /// [`SourceLayer::take_display_window`] for the map's own layer: not the window a copy of it
     /// read first and gave as news ([`SourceLayer::take_noted`]), looked at already. The first
     /// window the layer looks at takes that mark: one come back to later is looked at again.
@@ -2195,6 +2196,8 @@ impl SourceLayer {
         // Once for each failure of the copy, which may be drawn again.
         if let Some(error) = copy.error_unsaid() {
             self.error = Some(error);
+            // A refusal of the layer's fields comes with its error; one the layer holds stays.
+            self.schema_refused |= copy.schema_refused;
             copy.shared = (self.history(), self.error.clone());
         }
         // A recovery of the copy's, by a read or by a whole-source draw that reads no window. Not
@@ -2210,7 +2213,7 @@ impl SourceLayer {
             && self.error.is_none()
         {
             self.error = Some(error.clone());
-            self.schema_refused = copy.schema_refused;
+            self.schema_refused |= copy.schema_refused;
             copy.shared = (self.history(), self.error.clone());
         }
         let Some(read) = copy.window.as_ref().map(WindowKey::from) else { return false };
@@ -2873,6 +2876,23 @@ mod tests {
         copy.clear_whole_draw_error();
         live.take_noted(&mut copy, false);
         assert_eq!(live.error, None);
+    }
+
+    /// A failure a copy gives with its refusal of the layer's fields carries the refusal.
+    #[test]
+    fn a_failure_a_copy_gives_brings_its_schema_refusal() {
+        let mut ds = rustgis_data::Dataset::new("p", rustgis_data::GeometryType::Point, Vec::new());
+        ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), Vec::new());
+        let dir = Dir::new("refusal");
+        let shp = dir.0.join("p.shp");
+        rustgis_data::io::write_path(&ds, &shp).unwrap();
+        let mut live = super::SourceLayer { path: Some(shp.display().to_string()), ..Default::default() };
+        live.open().unwrap();
+        let mut copy = live.clone();
+        (copy.error, copy.schema_refused) = (Some("fields differ".into()), true);
+        live.take_noted(&mut copy, false);
+        assert_eq!(live.error.as_deref(), Some("fields differ"));
+        assert!(live.schema_refused);
     }
 
     /// Text read as null or not UTF-8, and other read notes, go back from a copy once.
