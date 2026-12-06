@@ -2020,7 +2020,9 @@ The **Coloured light** check box in the Symbology pane turns it on with a sun of
 shadow of `#95A7BB`, the tones of a hand-finished relief map, and shows a colour for each. The
 aerial haze and the rock setting are unchanged, but rock is blended into the colour before the
 light, so the rock drawn is lit, and tinted, like the ground around it. A layout's colour bar draws
-the relief's flat-ground colours through the same light, so it shows them tinted too.
+its colours through the same light, so it shows them tinted too: under the balanced light it is the
+colour of flat ground, and under the plain light it is drawn in full light, so with a coloured sun
+it can be brighter, and of a different hue, than flat ground on the map.
 
 A colour left out of a `raster.symbology` call keeps its current value; `null` clears it to white,
 which is also what a relief that never set one draws: today's pixels. `#FFFFFF` draws exactly as
