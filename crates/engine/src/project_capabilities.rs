@@ -2211,8 +2211,8 @@ fn own_command_uses(uses: &impl Fn(&str, &Value) -> bool, id: &str, params: &Val
 
 /// Whether a saved task's step is read for what it requires. A task refuses every `task.` step when
 /// it runs, so the steps that `task.new` and `task.addStep` would create never exist, and those two
-/// are left out. The others, `task.import` among them, are read as their file requires, as before
-/// (#3476).
+/// are left out. Any other saved step that carries a document, `task.import` among them, requires
+/// what the document needs whether or not it runs (#3476), so it is read.
 fn read_as_task_step(command: &str) -> bool {
     !matches!(command, "task.new" | "task.addStep")
 }
@@ -2264,8 +2264,10 @@ fn created_task_steps_use(id: &str, params: &Value, uses: &impl Fn(&str, &Value)
 }
 
 /// Whether a script that a created step runs creates task steps again: a line whose steps name a
-/// command a task runs, as a created step is read ([`created_task_steps_use`]). One that can't be
-/// taken as a step, such as a bare `task.addStep`, creates nothing.
+/// command a task runs, as a created step is read ([`created_task_steps_use`]). Any such step
+/// counts, even one that needs nothing, such as `map.zoomIn`: telling them apart would mean reading
+/// the nest this avoids. One that can't be taken as a step, such as a bare `task.addStep`, creates
+/// nothing.
 fn creates_steps_two_levels_down(id: &str, params: &Value) -> bool {
     let takes_a_step = |step: &Value| {
         let (command, _) = created_step(step);
