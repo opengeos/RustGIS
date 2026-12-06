@@ -154,6 +154,7 @@ mod tilelegend;
 mod tilt_drape;
 mod tilt_settle;
 mod timebar;
+mod uicmds;
 mod update;
 mod vertexedit;
 mod webdataui;
