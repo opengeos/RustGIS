@@ -319,3 +319,24 @@ fn a_character_wider_than_the_width_has_a_line_of_its_own() {
     assert_eq!(lines, ["W", "W", "W"]);
     assert!(f64::from(text::measure("W", LEGEND_NAME_PT * 6.0, false)) > 5.0 * PT_PER_MM);
 }
+
+/// A name broken at a width can be narrower at a middle size than at the least one, whose smaller
+/// letters put more words on a line: a fit that shrinks the text finds that size.
+#[test]
+fn a_fit_finds_a_middle_size_where_broken_rows_are_narrower_than_at_the_least() {
+    let map = one("CCCC CCCC");
+    let at = |mm: f64, pt: f64| width_of(&map, LegendOptions { size: legend_size(pt), text_size: pt, ..wrapping(mm) });
+    let (mm, pt) = (50..300)
+        .flat_map(|tenth| (1..20).map(move |step| (f64::from(tenth) / 10.0, 4.0 + 0.25 * f64::from(step))))
+        .find(|&(mm, pt)| at(mm, pt) < at(mm, 4.0) - 1.0 && at(mm, pt) < at(mm, 9.0) - 1.0)
+        .expect("a width that breaks the name at a middle size and not at the least");
+    let rows = legend_rows(&map, None, &wrapping(mm));
+    let room = (at(mm, pt) + 0.5, 600.0);
+    for fit in [LegendFit::AdjustSize, LegendFit::AdjustColumnsAndSize] {
+        let fitted = fit_legend_patched(&rows, wrapping(mm).look(), (1, fit), room, (1e6, 9.0));
+        assert!(fitted.fits() && fitted.text_size >= pt, "{mm} mm, {pt} pt, {fit:?}: {fitted:?}");
+    }
+    // In a room no size is short enough for, the least size is what is left, as without a width.
+    let fitted = fit_legend_patched(&rows, wrapping(mm).look(), (1, LegendFit::AdjustSize), (room.0, 1.0), (1e6, 9.0));
+    assert!(!fitted.fits() && fitted.text_size == 4.0, "{fitted:?}");
+}

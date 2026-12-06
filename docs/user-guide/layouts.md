@@ -640,8 +640,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     name or class label wider than this is broken into lines, at spaces and inside a longer word.
     Its row grows by them, its patch beside the first one, and the legend's columns, its fit and its
     cut-off notice measure the lines; a row the box has no height for is left out whole. The lines
-    are the same in every export. A name that would take more than 200 lines stays on one. A block
-    of nested sizes and the subtitle stay as they are.
+    are the same in every export. A line can be wider than the width by up to 0.01 mm, and a single
+    character wider than the width is never split: it has a line of its own. A name that would take
+    more than 200 lines stays on one. A block of nested sizes and the subtitle stay as they are.
   - **Area patch shape** (`"patchShape"`: `"rectangle"`, `"rounded"` or `"circle"`; a rectangle
     unless set; **Area patch** in the Format pane): the shape of the patch of a polygon row, a
     classified raster's class or a layer without geometry. `"rounded"` rounds its corners by a
