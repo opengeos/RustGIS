@@ -869,15 +869,18 @@ pub fn decode_tile_as(
     let r = header.clone().with(at, bytes).reader();
     let mut dec = Decoder::new(super::geotiff::reader(r).map_err(err)?).map_err(err)?.with_limits(limits());
     dec.seek_to_image(l.ifd).map_err(err)?;
-    decode_chunk(&mut dec, layout, l, index, &mut super::lerc::Table::default())
+    decode_chunk(&mut dec, layout, l, index, &mut super::lerc::Table::default(), scalings)
 }
 
+/// Decodes chunk `index` of level `l`, scaled by `scalings` ([`decode_tile_as`]; empty for the
+/// values as stored).
 fn decode_chunk<R: Read + Seek>(
     dec: &mut Decoder<R>,
     layout: &Layout,
     l: &Level,
     index: u32,
     table: &mut super::lerc::Table,
+    scalings: &[Option<super::pam::Scaling>],
 ) -> Result<Tile> {
     let (buf, gaps) = super::geotiff::read_chunk(dec, index, table)?;
     let changed = super::geotiff::rounded_bits(&buf, super::Uncounted::new(layout.nodata_exact, None));
