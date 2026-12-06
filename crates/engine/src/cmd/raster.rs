@@ -819,7 +819,7 @@ fn add_path_read(
                 s.notify_text(message, true);
                 return Err(error);
             }
-            (RasterLayer::tiled_file(r, full), None)
+            (RasterLayer::tiled_file(r, full).with_scaled(scaled), None)
         }
     };
     // A PDF's page, kept so the project opens the same page again.
@@ -1064,9 +1064,9 @@ pub(crate) fn read_shared_pdf(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: 
 /// computer its overview, read in place. A scan is read as the file holds it, without a
 /// world file (#2075). The fallback carries the admission reason if it holds an overview.
 /// When both reads fail, the error includes what stopped the in-place overview read.
-/// When `scaled`, a raster read whole has its bands' scales and offsets applied as it is read
-/// ([`rustgis_map::raster::physical_units`]), here, off the window where the read is; one read in
-/// place keeps its values as stored.
+/// When `scaled`, the raster read (whole, or the overview of one read in place) has its bands'
+/// scales and offsets applied as it is read ([`rustgis_map::raster::physical_units`]), here, off
+/// the window where the read is.
 pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool, scaled: bool) -> RasterRead {
     #[cfg(not(target_arch = "wasm32"))]
     let refusal = if !scan && page.is_none() {
@@ -1076,6 +1076,7 @@ pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool, scaled:
             Ok(info) => match cog::raster::local_overview_blocking(&full, info.clone()) {
                 Ok(mut raster) => {
                     raster.name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
+                    rustgis_map::raster::physical_units(&mut raster, scaled);
                     return Ok(ReadRaster { raster, admission: RasterAdmission::Tiled(info) });
                 }
                 Err(error) => {
@@ -2825,6 +2826,46 @@ fn stretch_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::I
 /// Selects only the literal like raster consumed by stretch.
 fn like_name(p: &Value) -> Result<Option<&str>, String> {
     p.get("like").filter(|v| !v.is_null()).map(|v| v.as_str().ok_or_else(|| "like is a raster layer's name".to_string())).transpose()
+}
+
+/// How values read from the file of a raster read in place (a pixel identified, a spectral
+/// point or zone, an elevation sample) are put in the units of the layer's overview: each band
+/// scaled as the overview's was ([`Raster::applied_scales`]), so they agree with what the layer
+/// shows; nothing for a layer whose values are as stored. Its work grows with the values given,
+/// a point's or one tile's.
+#[derive(Clone, Default)]
+pub(crate) struct InUnits {
+    scales: Vec<Option<raster::pam::Scaling>>,
+    nodata: Option<f32>,
+}
+
+impl InUnits {
+    /// The units of `held`, a layer's overview (none: as stored).
+    pub(crate) fn of(held: Option<&Raster>) -> InUnits {
+        held.map(|r| InUnits { scales: r.applied_scales.clone(), nodata: r.nodata.map(|v| v as f32) }).unwrap_or_default()
+    }
+
+    /// `point` in these units: a band's value with none once scaled (past `f32`'s range, or on
+    /// the no-data value) left out.
+    pub(crate) fn point(&self, mut point: crate::render::rustgis_tiles::cog::Point) -> crate::render::rustgis_tiles::cog::Point {
+        for (v, s) in point.values.iter_mut().zip(&self.scales) {
+            if let (Some(x), Some(s)) = (v.as_mut(), s) {
+                let mut one = [*x];
+                raster::scale_part(&mut one, *s, false, self.nodata);
+                *v = Some(one[0]).filter(|f| f.is_finite() && self.nodata != Some(*f));
+            }
+        }
+        point
+    }
+
+    /// `part`, read from the file with all its bands, in these units.
+    pub(crate) fn raster(&self, part: &mut Raster) {
+        for (band, s) in part.bands.iter_mut().zip(&self.scales) {
+            if let Some(s) = s {
+                raster::scale_part(&mut band.data, *s, false, self.nodata);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1659,7 +1659,9 @@ pub(crate) fn tiled_inputs(
                 }
                 continue;
             }
-            let (r, count) = read_tiled(&l.name, path)?;
+            // In the units the layer holds.
+            let scaled = l.raster.as_ref().and_then(|rl| rl.data.as_ref()).is_some_and(|o| !o.applied_scales.is_empty());
+            let (r, count) = read_tiled(&l.name, path, scaled)?;
             held.push(count);
             said.push(ReadNote::of(&l.name, &r));
             read.insert(key, r);
@@ -1680,7 +1682,9 @@ pub(crate) fn tiled_inputs(
 /// from the file at the finest level whose part fits `1 / share` of what a run can hold, in its
 /// turn ([`tiled_turn`]), with its count in [`rustgis_data::memory::held`]; `None` when the file
 /// can't be read by part, or is no longer the revision `held` was read from (read it whole with
-/// [`read_tiled`]). Never kept for a batch: another item's part is another part.
+/// [`read_tiled`]). Never kept for a batch: another item's part is another part. In the units
+/// `held` is in: in physical units when the layer's overview was put in them
+/// ([`Raster::applied_scales`](rustgis_data::raster::Raster::applied_scales)).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_tiled_part(
     name: &str,
@@ -1696,7 +1700,8 @@ pub(crate) fn read_tiled_part(
     let max = PART_SAMPLES.with(std::cell::Cell::get).unwrap_or(max);
     let read =
         rustgis_data::raster::read_path_part(std::path::Path::new(path), part, max, Some(held)).map_err(|e| format!("{name}: {e}"))?;
-    let Some(read) = read else { return Ok(None) };
+    let Some(mut read) = read else { return Ok(None) };
+    rustgis_map::raster::physical_units(&mut read.raster, !held.applied_scales.is_empty());
     let bytes: usize = read.raster.bands.iter().map(|b| b.data.len().saturating_mul(4)).sum();
     Ok(Some((read, std::sync::Arc::new(rustgis_data::memory::Holding::of(bytes as u64)))))
 }
@@ -1775,15 +1780,19 @@ pub(crate) fn tiled_read_notes(read: &[ReadNote], whose: &str) -> Vec<String> {
 /// finest level the run can hold, with its count in [`rustgis_data::memory::held`]: a batch's
 /// read of it while the file is unchanged ([`BATCH_READS`]), else read now, in its turn
 /// ([`tiled_turn`]). The GeoTIFF reader looks at Cancel between its chunks through the progress
-/// probe the run installed.
+/// probe the run installed. In physical units when `scaled` (the layer's are,
+/// [`rustgis_map::raster::physical_units`]), in place on the bands read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_tiled(
     name: &str,
     path: &str,
+    scaled: bool,
 ) -> Result<(std::sync::Arc<rustgis_data::raster::Raster>, std::sync::Arc<rustgis_data::memory::Holding>), String> {
-    // A batch's read is used again only while the file is the revision it was read at.
+    // A batch's read is used again only while the file is the revision it was read at, in the
+    // same units.
     let revision = file_revisions(std::path::Path::new(path));
-    let kept = BATCH_READS.with(|b| b.borrow().as_ref().and_then(|reads| reads.get(path).cloned()));
+    let key = if scaled { format!("{path}#scaled") } else { path.to_string() };
+    let kept = BATCH_READS.with(|b| b.borrow().as_ref().and_then(|reads| reads.get(&key).cloned()));
     let (r, count) = match kept.filter(|(.., at)| revision.is_some() && *at == revision) {
         Some((r, count, _)) => (r, count),
         None => {
@@ -1797,16 +1806,16 @@ pub(crate) fn read_tiled(
                 }
             });
             let _turn = tiled_turn().map_err(|e| format!("{name}: {e}"))?;
-            let r = std::sync::Arc::new(
-                rustgis_data::raster::read_path_with(std::path::Path::new(path), None, None).map_err(|e| format!("{name}: {e}"))?,
-            );
+            let mut r = rustgis_data::raster::read_path_with(std::path::Path::new(path), None, None).map_err(|e| format!("{name}: {e}"))?;
+            rustgis_map::raster::physical_units(&mut r, scaled);
+            let r = std::sync::Arc::new(r);
             // Counted as held from before the next run's turn, for as long as anything (this
             // run, the batch) holds it.
             let bytes: usize = r.bands.iter().map(|b| b.data.len().saturating_mul(4)).sum();
             let count = std::sync::Arc::new(rustgis_data::memory::Holding::of(bytes as u64));
             BATCH_READS.with(|b| {
                 if let Some(reads) = b.borrow_mut().as_mut() {
-                    reads.insert(path.to_string(), (r.clone(), count.clone(), revision.clone()));
+                    reads.insert(key.clone(), (r.clone(), count.clone(), revision.clone()));
                 }
             });
             (r, count)

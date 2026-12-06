@@ -166,17 +166,22 @@ impl Input {
         if let Some((name, path)) = self.file()
             && RUN_READS.with(|r| r.borrow().is_some())
         {
+            // In the units the layer holds: the file's read in those units is kept for the run.
+            let scaled = !self.held.applied_scales.is_empty();
+            let key = if scaled { format!("{path}#scaled") } else { path.to_owned() };
             let kept = RUN_READS.with(|r| {
-                r.borrow().as_ref().and_then(|read| read.iter().find(|k| k.path.as_deref() == Some(path)).and_then(|k| k.kept.clone()))
+                r.borrow()
+                    .as_ref()
+                    .and_then(|read| read.iter().find(|k| k.path.as_deref() == Some(key.as_str())).and_then(|k| k.kept.clone()))
             });
             let (raster, count) = match kept {
                 Some(k) => k,
                 None => {
-                    let (raster, count) = super::gp::read_tiled(name, path)?;
+                    let (raster, count) = super::gp::read_tiled(name, path, scaled)?;
                     let note = super::gp::ReadNote::of(name, &raster);
                     RUN_READS.with(|r| {
                         if let Some(read) = r.borrow_mut().as_mut() {
-                            read.push(RunRead { path: Some(path.to_owned()), kept: Some((raster.clone(), count.clone())), note });
+                            read.push(RunRead { path: Some(key), kept: Some((raster.clone(), count.clone())), note });
                         }
                     });
                     (raster, count)
@@ -278,6 +283,7 @@ impl std::ops::Deref for Read {
 /// and what the run says of it.
 #[cfg(not(target_arch = "wasm32"))]
 struct RunRead {
+    /// The file's path, with `#scaled` for a read in physical units.
     path: Option<String>,
     kept: Option<(std::sync::Arc<Raster>, std::sync::Arc<rustgis_data::memory::Holding>)>,
     note: super::gp::ReadNote,

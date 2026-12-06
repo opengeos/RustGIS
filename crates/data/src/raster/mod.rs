@@ -647,6 +647,16 @@ fn scale_values(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32>)
     })
 }
 
+/// Scales the values of a part of a band read in place (a window drawn, a pixel identified) by
+/// `s`, as [`Raster::to_physical`] scales the band read whole ([`Raster::applied_scales`]): NaN,
+/// infinities and the no-data value `nd` stay, a value past `f32`'s range has none (NaN), and
+/// one landing on `nd` becomes it. The values are the same whether the file stores whole numbers
+/// (`whole` only decides what is counted as rounded, which a part read in place doesn't count).
+/// Its work grows with `data`, which a reader keeps to the part it needs (a view, a point).
+pub fn scale_part(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32>) {
+    scale_values(data, s, whole, nd);
+}
+
 /// `stats` of a band scaled by `s`, as whole-band statistics for [`BandStats::of_band`] (a
 /// reduced overview's stand-ins): `None` when it counted no value, or when scaling can take a
 /// value in its range off the band (past `f32`'s range, or onto the no-data value `nd`), as the
@@ -1041,6 +1051,10 @@ pub struct Raster {
     /// Whether [`Raster::to_physical`] applied a band's scale or offset: its values are in the units
     /// the file says they mean, not as stored.
     pub in_physical_units: bool,
+    /// By band, the scale and offset [`Raster::to_physical`] applied (`None` for a band left as
+    /// stored): what a reader of the same file's values in place applies to them to agree with
+    /// this raster (its tiles drawn, a pixel identified). Empty when none was applied.
+    pub applied_scales: Vec<Option<pam::Scaling>>,
     /// By band, the scale and offset the file gives it ([`Raster::apply_pam`]) and where from,
     /// not yet applied: [`Raster::to_physical`] applies them. Empty when none is given.
     scales: Vec<Option<(pam::Scaling, String)>>,
@@ -1239,6 +1253,7 @@ impl Raster {
             white_is_zero: false,
             sample_bits: None,
             in_physical_units: false,
+            applied_scales: Vec::new(),
             scales: Vec::new(),
             unscaled_said: Vec::new(),
             transformer,
@@ -1436,6 +1451,7 @@ impl Raster {
         let whole = !self.data_type.starts_with("Float");
         let nd = self.nodata.map(|v| v as f32);
         let (mut applied, mut refused) = (Vec::new(), Vec::new());
+        let mut applied_scales = vec![None; n];
         let (mut landed, mut overflowed, mut underflowed) = (0u64, 0u64, 0u64);
         let opaque = alpha_max(&self.data_type);
         for (i, given) in pending.into_iter().enumerate().take(n) {
@@ -1458,6 +1474,9 @@ impl Raster {
                 continue;
             }
             let counts = scale_values(&mut band.data, scaling, whole, nd);
+            if let Some(slot) = applied_scales.get_mut(i) {
+                *slot = Some(scaling);
+            }
             if counts.rounded > 0 {
                 let before = self.rounded.get(i).copied().unwrap_or(0);
                 self.rounded.resize(n, 0);
@@ -1513,6 +1532,7 @@ impl Raster {
         }
         self.data_type = "Float32".to_string();
         self.in_physical_units = true;
+        self.applied_scales = applied_scales;
         // Its values are no longer a few bits a sample (a 1-bit band isn't black and white now).
         self.sample_bits = None;
         applied.push("values in physical units, Float32".to_string());
@@ -1683,6 +1703,7 @@ impl Raster {
             (r.source, r.lost, r.copyright) = (self.source, self.lost, self.copyright);
             r.white_is_zero = self.white_is_zero;
             (r.sample_bits, r.in_physical_units) = (self.sample_bits, self.in_physical_units);
+            r.applied_scales = self.applied_scales;
             (r.rounded, r.rounded_some) = (self.rounded, self.rounded_some);
             // Its bands are the file's, turned: the scales they keep, and that they aren't applied.
             (r.scales, r.unscaled_said) = (self.scales, self.unscaled_said);

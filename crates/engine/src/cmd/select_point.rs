@@ -15,6 +15,8 @@ struct Pick {
     id: u32,
     path: String,
     names: Vec<String>,
+    /// How its values are put in the units of the layer's overview.
+    units: crate::cmd::raster::InUnits,
 }
 pub(super) struct Plan {
     pub(super) prepared: Prepared,
@@ -41,6 +43,7 @@ pub(super) fn prepare(s: &mut Session, p: &Value) -> Result<Plan, String> {
                 raster.path.as_deref().ok_or("the in-place raster has no source file")?,
             ),
             names: raster.data.as_ref().map(|r| r.bands.iter().map(|b| b.name.clone()).collect()).unwrap_or_default(),
+            units: crate::cmd::raster::InUnits::of(raster.data.as_deref()),
         });
         sources.push(Source::capture(s, id)?);
     }
@@ -115,7 +118,7 @@ impl Plan {
         rustgis_data::progress::begin(self.picks.len());
         for pick in &self.picks {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let answer = cog::point_from_file_blocking(pick.path.clone(), self.at);
+            let answer = cog::point_from_file_blocking(pick.path.clone(), self.at).map(|p| p.map(|p| pick.units.point(p)));
             rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
             self.prepared.answer(pick, answer);
         }
@@ -141,6 +144,7 @@ impl Plan {
             path,
             at,
             Box::new(move |answer| {
+                let answer = answer.map(|p| p.map(|p| pick.units.point(p)));
                 self.prepared.answer(&pick, answer);
                 self.read_async(done);
             }),

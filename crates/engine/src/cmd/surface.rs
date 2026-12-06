@@ -314,6 +314,8 @@ impl Plan {
         self.prepared.crs.to(self.original()?.crs)
     }
     fn accept(&mut self, point: Option<cog::Point>) {
+        // In the units of the surface's overview, as identify gives them.
+        let point = point.map(|p| crate::cmd::raster::InUnits::of(self.raster.as_deref()).point(p));
         self.prepared.samples.rounded += usize::from(point.as_ref().and_then(|p| p.rounded.first()).copied().unwrap_or(false));
         self.prepared.samples.values.push(point.and_then(|p| p.values.first().copied().flatten()).filter(|z| z.is_finite()).map(f64::from));
     }

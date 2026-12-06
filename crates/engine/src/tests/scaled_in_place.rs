@@ -1,0 +1,206 @@
+//! A raster read in place (a cloud-optimised GeoTIFF by its address, a large tiled GeoTIFF on this
+//! computer) has its bands' scale and offset applied as a raster read whole does (#3882): its
+//! overview, the map, identify and the tools reading the file all give the values in the units
+//! the file says they mean, and `"scaled": false` keeps them as stored, said.
+
+use super::*;
+use crate::cmd::raster::HELD_WHOLE;
+use rustgis_data::loss::LossCode;
+use rustgis_data::raster::cog::{Example, example_with};
+
+/// A directory of its own for one test's files, removed when it goes, whether the test passed.
+struct Dir(std::path::PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dir(name: &str) -> Dir {
+    let d = std::env::temp_dir().join(format!("rustgis-3882-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    Dir(d)
+}
+
+/// Holds files whole up to `max` samples on this thread while it lives, then as before.
+struct HeldWhole;
+
+impl HeldWhole {
+    fn at(max: usize) -> HeldWhole {
+        HELD_WHOLE.with(|c| c.set(Some(max)));
+        HeldWhole
+    }
+}
+
+impl Drop for HeldWhole {
+    fn drop(&mut self) {
+        HELD_WHOLE.with(|c| c.set(None));
+    }
+}
+
+/// A 2048-pixel cloud-optimised GeoTIFF over 10°–11° E, 45°–46° N in tiles of 512 (with its 1024
+/// and 512 overviews), its band's scale 0.1 in its GDAL metadata: pixel (x, y) stores
+/// (x + y) % 256.
+fn scaled_file(d: &Dir) -> String {
+    let path = d.0.join("aeti.tif");
+    std::fs::write(&path, example_with(&Example { size: 2048, tile: 512, scaled: true, ..Example::default() })).unwrap();
+    path.display().to_string()
+}
+
+fn raster<'a>(s: &'a Session, name: &str) -> &'a rustgis_map::raster::RasterLayer {
+    s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).unwrap()
+}
+
+/// Whether a notice since `mark` says a scale isn't applied.
+fn not_applied(s: &Session, mark: u64) -> bool {
+    s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedScale) && n.text.contains("not applied"))
+}
+
+/// Band 1's value at (`lon`, `lat`), as identify gives it.
+fn identified(s: &mut Session, lon: f64, lat: f64) -> String {
+    let v = s.run("identify", &json!({"lon": lon, "lat": lat, "mode": "visible"})).unwrap();
+    let r = v["results"].as_array().and_then(|r| r.first()).cloned().unwrap_or(v.clone());
+    r["attributes"]
+        .as_object()
+        .and_then(|a| a.iter().find(|(k, _)| k.as_str() != "Pixel"))
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_else(|| panic!("{v}"))
+}
+
+/// The map zoomed in on 80 of the file's pixels a side, drawn 320 pixels a side.
+fn zoomed_in(s: &mut Session) -> tiny_skia::Pixmap {
+    s.run("map.basemap", &json!({"name": "blank"})).unwrap();
+    let side = 80.0 / 2048.0;
+    s.run("map.zoomToExtent", &json!({"extent": [10.4, 45.4, 10.4 + side, 45.4 + side]})).unwrap();
+    let png = crate::cmd::share::map_png(s, Some(320.0), Some(320.0), None).unwrap();
+    crate::render::decode_png(&png).unwrap()
+}
+
+/// The mean difference of two drawings' red values, pixel for pixel.
+fn red_difference(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> f64 {
+    assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+    let total: u64 = a.pixels().iter().zip(b.pixels()).map(|(p, q)| u64::from(p.demultiply().red().abs_diff(q.demultiply().red()))).sum();
+    total as f64 / a.pixels().len() as f64
+}
+
+/// A local tiled file read in place agrees with the same file held whole, both in physical units:
+/// its overview (Float32, a tenth of the stored values), the map drawn zoomed in, identify, and a
+/// tool reading the file. Nothing is said as not applied; `"scaled": false` keeps the values as
+/// stored and says so.
+#[test]
+fn a_tiled_file_read_in_place_is_in_physical_units() {
+    let d = dir("tiled");
+    let path = scaled_file(&d);
+    let mut whole = Session::new(Project::default());
+    whole.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(!raster(&whole, "aeti").tiled && raster(&whole, "aeti").scaled);
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    let rl = raster(&s, "aeti");
+    assert!(rl.tiled && rl.scaled, "read in place, in physical units");
+    let o = rl.data.as_ref().unwrap();
+    assert_eq!(o.data_type, "Float32");
+    assert!(o.bands[0].stats.max <= 25.5 + 1e-3, "a tenth of the stored values: {:?}", o.bands[0].stats);
+    assert!(!not_applied(&s, mark), "{:?}", s.notices_since(mark));
+    // Drawn zoomed in, as the file held whole is, both stretched over 0–25.5 in physical units (a
+    // stretch of the values drawn would look alike whatever their units).
+    for t in [&mut s, &mut whole] {
+        t.run("raster.stretch", &json!({"layer": "aeti", "type": "custom", "min": 0, "max": 25.5})).unwrap();
+    }
+    let (a, b) = (zoomed_in(&mut s), zoomed_in(&mut whole));
+    let near = red_difference(&a, &b);
+    assert!(near < 2.0, "the map draws the same values: {near}");
+    // Identify gives the value in physical units, as for the file held whole.
+    assert_eq!(identified(&mut s, 10.3, 45.7), identified(&mut whole, 10.3, 45.7));
+    // So do a spectral profile at a point and a zone's mean (after the zone layer is added below).
+    let spectral = |s: &mut Session, p: Value| s.run("raster.spectral", &p).unwrap()["values"][0].as_f64().unwrap();
+    let at = json!({"layer": "aeti", "lon": 10.3, "lat": 45.7});
+    assert!((spectral(&mut s, at.clone()) - spectral(&mut whole, at)).abs() < 1e-4);
+    // A tool reading the file sees the same values as one reading the layer held whole.
+    let zone = d.0.join("zone.geojson");
+    std::fs::write(
+        &zone,
+        r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"id": 1},
+            "geometry": {"type": "Polygon", "coordinates": [[[10.1, 45.1], [10.6, 45.1], [10.6, 45.6], [10.1, 45.6], [10.1, 45.1]]]}}]}"#,
+    )
+    .unwrap();
+    let mean = |s: &mut Session| {
+        s.run("layer.addData", &json!({"path": zone.display().to_string(), "name": "zone"})).unwrap();
+        s.run("gp.run", &json!({"tool": "zonalStats", "params": {"raster": "aeti", "polygons": "zone", "output": "stats"}})).unwrap();
+        let out = &s.map().layer_by_name("stats").unwrap().dataset;
+        let at = out.fields.iter().position(|f| f.name.ends_with("_mean")).unwrap();
+        out.value(0, at).as_f64().unwrap()
+    };
+    let (m, w) = (mean(&mut s), mean(&mut whole));
+    assert!((m - w).abs() < 1e-3 && m < 25.6, "{m} {w}");
+    let zone = json!({"layer": "aeti", "zone": "zone"});
+    let (z, zw) = (spectral(&mut s, zone.clone()), spectral(&mut whole, zone));
+    assert!((z - zw).abs() < 1e-3 && z < 25.6, "{z} {zw}");
+    // Reloaded, it is read in place again in the same units.
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.reloadData", &json!({"layer": "aeti"})).unwrap();
+    }
+    let again = raster(&s, "aeti");
+    assert!(again.tiled && again.scaled && again.data.as_ref().unwrap().data_type == "Float32");
+    // Kept as stored when asked, and said.
+    let mark = s.notice_mark();
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path, "name": "stored", "scaled": false})).unwrap();
+    }
+    let kept = raster(&s, "stored");
+    assert!(kept.tiled && !kept.scaled);
+    assert_eq!(kept.data.as_ref().unwrap().data_type, "UInt8");
+    assert!(not_applied(&s, mark), "{:?}", s.notices_since(mark));
+}
+
+/// A cloud-optimised GeoTIFF read in place by its address is in physical units: its overview, the
+/// project it is saved in (with `scaled`, requiring `raster-scaled`), and its reopening. One saved
+/// before RustGIS scaled rasters read in place (no `scaled` key) opens with its values as stored.
+#[test]
+fn a_cog_read_in_place_by_its_address_is_in_physical_units() {
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, scaled: true, ..Example::default() }));
+    let url = format!("{base}/aeti.tif");
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addUrl", &json!({"url": url, "name": "inplace"})).unwrap();
+    let landed = |s: &Session| s.map().layer_by_name("inplace").and_then(|l| l.raster.as_ref()).is_some_and(|r| r.data.is_some());
+    draw_until(&mut s, landed);
+    let r = raster(&s, "inplace");
+    assert!(r.in_place && r.scaled);
+    let o = r.data.as_ref().unwrap();
+    assert_eq!(o.data_type, "Float32");
+    assert!(o.bands[0].data.iter().filter(|v| v.is_finite()).all(|v| (v * 10.0 - (v * 10.0).round()).abs() < 1e-3 && *v <= 25.5 + 1e-3));
+    assert!(!not_applied(&s, mark), "{:?}", s.notices_since(mark));
+    let text = serde_json::to_string(&s.project).unwrap();
+    assert!(text.contains("\"scaled\":true"), "{text}");
+    assert!(serde_json::to_value(&s.project).unwrap()["requires"].as_array().is_some_and(|r| r.contains(&json!("raster-scaled"))));
+    // Opened again: in physical units.
+    let mut again = Session::new(Project::default());
+    again.run("project.openText", &json!({"text": text})).unwrap();
+    draw_until(&mut again, landed);
+    assert_eq!(raster(&again, "inplace").data.as_ref().unwrap().data_type, "Float32");
+    // Saved before: as stored, and said.
+    let old = text.replace("\"scaled\":true,", "").replace(",\"scaled\":true", "");
+    let mut before = Session::new(Project::default());
+    let mark = before.notice_mark();
+    before.run("project.openText", &json!({"text": old})).unwrap();
+    draw_until(&mut before, landed);
+    let b = raster(&before, "inplace");
+    assert!(!b.scaled && b.data.as_ref().unwrap().data_type == "UInt8");
+    assert!(not_applied(&before, mark), "{:?}", before.notices_since(mark));
+    // `"scaled": false`: as stored, said.
+    let mark = s.notice_mark();
+    s.run("layer.addUrl", &json!({"url": url, "name": "stored", "scaled": false})).unwrap();
+    let stored = |s: &Session| s.map().layer_by_name("stored").and_then(|l| l.raster.as_ref()).is_some_and(|r| r.data.is_some());
+    draw_until(&mut s, stored);
+    assert!(!raster(&s, "stored").scaled && raster(&s, "stored").data.as_ref().unwrap().data_type == "UInt8");
+    assert!(not_applied(&s, mark), "{:?}", s.notices_since(mark));
+}

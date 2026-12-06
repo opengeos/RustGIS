@@ -283,7 +283,9 @@ impl Scan {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn answer(&mut self, tile: cog::area::Tile) -> Result<(), String> {
+    fn answer(&mut self, mut tile: cog::area::Tile) -> Result<(), String> {
+        // In the units of the layer's overview, as identify gives them.
+        crate::cmd::raster::InUnits::of(Some(&self.plan.raster)).raster(&mut tile.raster);
         let (sums, n, rounded) =
             self.setup
                 .sums_in(&tile.raster, &self.plan.rings, (&self.info.layout.transform, tile.origin), &|b, i| tile.rounded_at(b, i))?;
@@ -542,7 +544,12 @@ fn pump(shared: &Arc<Mutex<Pending>>) {
                 let scheduler = {
                     let mut state = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     match cache::check_still(&state.still).and(answer) {
-                        Ok(tile) => state.reducing = Some(Reducing::new(tile)),
+                        Ok(mut tile) => {
+                            // In the units of the layer's overview, as identify gives them.
+                            let units = crate::cmd::raster::InUnits::of(state.scan.as_ref().map(|scan| &*scan.plan.raster));
+                            units.raster(&mut tile.raster);
+                            state.reducing = Some(Reducing::new(tile));
+                        }
                         Err(error) => state.error = Some(error),
                     }
                     state.waiting = false;

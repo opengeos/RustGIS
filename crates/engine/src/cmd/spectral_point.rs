@@ -160,6 +160,8 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
 }
 impl Plan {
     fn answer(&mut self, at: Coord, point: Option<cog::Point>) -> Result<(), String> {
+        // In the units of the layer's overview, as identify gives them.
+        let point = point.map(|p| crate::cmd::raster::InUnits::of(Some(&self.raster)).point(p));
         let (pixel, values) = match point {
             Some(point) => {
                 if point.values.len() != self.raster.band_count() {
