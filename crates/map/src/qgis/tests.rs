@@ -4432,7 +4432,8 @@ fn a_heat_map_renderer_is_a_heat_map() {
     assert_eq!((h.radius, h.weight.as_deref(), h.ramp.clone()), (0.1 * 96.0 / 25.4, Some("$area"), HeatMap::default().ramp));
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("radius in unit `Pixel`, taken as millimetres")), "{t:?}");
-    assert!(t.iter().any(|t| t.contains("cpt-city colour ramp, drawn with Inferno")), "{t:?}");
+    assert_eq!(t.iter().filter(|t| t.contains("Inferno")).count(), 1, "{t:?}");
+    assert!(t.iter().any(|t| t.contains("its heat map cpt-city colour ramp, which isn't read: drawn with Inferno")), "{t:?}");
     let mut l = points_in(Crs::Epsg(2056));
     s.apply(&mut l);
     let mut report = Report::default();

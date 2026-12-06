@@ -295,7 +295,11 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
                 );
             }
         }
-        None => note(NoteKind::Approximated, "its heat map colour ramp, which isn't read: drawn with Inferno".into()),
+        None => {
+            let kind = child(r, "colorramp").and_then(|c| c.attribute("type")).filter(|k| !matches!(*k, "gradient" | "preset"));
+            let kind = kind.map(|k| format!("{} ", k.chars().take(40).collect::<String>())).unwrap_or_default();
+            note(NoteKind::Approximated, format!("its heat map {kind}colour ramp, which isn't read: drawn with Inferno"));
+        }
     }
     if r.attribute("quality").is_some_and(|q| q.trim() != "3") {
         note(NoteKind::Approximated, "its heat map render quality, which RustGIS picks for itself".into());
@@ -366,10 +370,8 @@ fn heat_ramp(c: Node, note: &mut impl FnMut(NoteKind, String)) -> Option<(Ramp, 
             let n = colors.len() as f64;
             colors.iter().enumerate().flat_map(|(k, c)| [(Some(k as f64 / n), *c), (Some((k + 1) as f64 / n), *c)]).collect()
         }
-        other => {
-            note(NoteKind::Approximated, format!("its heat map's {other} colour ramp, drawn with Inferno"));
-            return None;
-        }
+        // Another kind: said by the caller, as a ramp that isn't read.
+        _ => return None,
     };
     let first = stops.first()?.1;
     let ramp = CustomRamp::new("QGIS heat map", RampKind::Sequential, stops).ok()?;
