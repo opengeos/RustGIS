@@ -402,9 +402,11 @@ fn label_box(app: &mut RustGisApp, ui: &mut Ui, key: &DraftKey, current: &str, h
 }
 
 /// How many columns a legend's rows are drawn in, as far as its settings say: one for each class in
-/// one row (#3487), one more than its column breaks (#3445) else, its `columns` otherwise. Counted
-/// over every class a layer can list, so with some left out it is more than are drawn, and the
-/// room per column less: what the wrap starts from then breaks too much and never too little.
+/// one row (#3487, which has no limit), one more than its column breaks (#3445) else, its `columns`
+/// otherwise. Counted over every class a layer can list, so with some left out it is more than are
+/// drawn and the room per column less. A fit that adds columns (adjust columns, or columns and
+/// size) picks its own count when it is drawn, which this doesn't know: the start is then wider
+/// than the room its columns have.
 fn drawn_columns(app: &RustGisApp, li: usize, e: &Element) -> usize {
     let ElementKind::Legend { frame, exclude, one_row, column_breaks, columns, .. } = &e.kind else { return 1 };
     if *one_row {
@@ -416,7 +418,7 @@ fn drawn_columns(app: &RustGisApp, li: usize, e: &Element) -> usize {
         let left_out = |name: &str| exclude.iter().any(|x| x.eq_ignore_ascii_case(name));
         let layers = map.layers.iter().filter(|l| legend_lists(l) && !left_out(&l.name)).map(|l| class_row_labels(l).len().max(1));
         let tiles = map.tiles.iter().filter(|t| !t.legends.is_empty() && !left_out(&t.name)).map(|_| 1);
-        return layers.chain(tiles).sum::<usize>().clamp(1, MAX_LEGEND_COLUMNS);
+        return layers.chain(tiles).sum::<usize>().max(1);
     }
     if column_breaks.is_empty() { *columns } else { (column_breaks.len() + 1).min(MAX_LEGEND_COLUMNS) }
 }

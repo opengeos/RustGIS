@@ -645,7 +645,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     more than 200 lines stays on one. A block of nested sizes and the subtitle stay as they are. In
     the Format pane, the Wrap names box turns it on at the room a class label has in its column
     (the box less the patch, the label's indent and the gaps between columns), and Wrap width
-    sets it.
+    sets it. The start counts a column for each class in one row and one more than the column
+    breaks; a fit that adds columns picks its own count, which it doesn't know.
   - **Area patch shape** (`"patchShape"`: `"rectangle"`, `"rounded"` or `"circle"`; a rectangle
     unless set; **Area patch** in the Format pane): the shape of the patch of a polygon row, a
     classified raster's class or a layer without geometry. `"rounded"` rounds its corners by a

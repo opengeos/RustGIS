@@ -5267,7 +5267,7 @@ fn a_legends_wrap_starts_from_the_columns_it_is_drawn_in() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
     use rustgis_engine::map::layout::{ElementKind, MAX_LEGEND_COLUMNS};
-    use rustgis_engine::render::layout::legend_wrap_room_mm;
+    use rustgis_engine::render::layout::{class_row_labels, legend_lists, legend_wrap_room_mm};
     let (mut h, li, legend) = legend_format(vec2(1200.0, 900.0));
     let room_in = |h: &egui_kittest::Harness<'_, RustGisApp>, columns: usize| {
         let e = h.state().session.project.layouts[li].element(legend).unwrap();
@@ -5294,11 +5294,22 @@ fn a_legends_wrap_starts_from_the_columns_it_is_drawn_in() {
     h.run_steps(3);
     assert_eq!(start(&mut h), room_in(&h, 2), "one column break, two columns");
     assert!(room_in(&h, 2) < one_column);
-    // In one row each class has a column, and the sample map has more classes than a legend has columns.
+    // In one row each class has a column, with no limit: the sample map has more classes than the
+    // most columns a legend takes by its breaks or its box, and the start counts them all.
     h.state_mut().run("layout.update", json!({"element": legend, "columnBreaks": []})).unwrap();
-    h.state_mut().run("layout.update", json!({"element": legend, "oneRow": true})).unwrap();
+    // A box wide enough that the room of 6 columns and of every entry differ above the 5 mm floor.
+    h.state_mut().run("layout.update", json!({"element": legend, "oneRow": true, "x": 10, "w": 259})).unwrap();
     h.run_steps(3);
-    assert_eq!(start(&mut h), room_in(&h, MAX_LEGEND_COLUMNS), "one row, as many columns as it takes");
+    let entries: usize = h
+        .state()
+        .session
+        .project
+        .maps
+        .first()
+        .map(|m| m.layers.iter().filter(|l| legend_lists(l)).map(|l| class_row_labels(l).len().max(1)).sum())
+        .expect("the sample's map");
+    assert!(entries > MAX_LEGEND_COLUMNS, "{entries} entries: more than a legend's columns box takes");
+    assert_eq!(start(&mut h), room_in(&h, entries), "one row, a column for each entry");
 }
 
 /// The three levels of a legend's texts, as its element holds them.
