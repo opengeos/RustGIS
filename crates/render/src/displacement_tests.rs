@@ -1,0 +1,137 @@
+//! A point layer drawn displaced (#882 piece 8c): each point of a group drawn with its own symbol
+//! at its place around the group's middle, the ring and centre symbol, and the map's hit tests
+//! finding a point where its symbol is drawn.
+
+use super::*;
+use rustgis_data::{Dataset, Field, FieldType, Value};
+use rustgis_map::effects::{Aggregation, Displacement, Placement, displaced_layout};
+
+/// Degrees of longitude for `px` pixels at 10 m a pixel on the equator.
+fn east(px: f64) -> f64 {
+    px * 10.0 / 111_319.49
+}
+
+/// A map of points `px` pixels east of (0, 0) at 10 m a pixel, drawn displaced as `d`.
+fn points(px: &[f64], d: Displacement) -> Map {
+    let mut m = Map::new("Map");
+    m.basemap = rustgis_map::Basemap::Blank;
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for (i, x) in px.iter().enumerate() {
+        ds.push(Some(Geometry::Point(Coord::new(east(*x), 0.0))), vec![Value::Int(i as i64)]);
+    }
+    let id = m.add_dataset(ds);
+    if let Some(l) = m.layer_mut(id) {
+        l.aggregation = Some(Aggregation { displacement: Some(d), ..Aggregation::bins(true, 24.0) });
+    }
+    m
+}
+
+fn view(res: f64) -> View {
+    View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), res), sky: false }
+}
+
+/// The colour `(x, y)` pixels right of and below the centre.
+fn at(r: &Rendered, (x, y): (f64, f64)) -> tiny_skia::PremultipliedColorU8 {
+    let (x, y) = ((100.0 + x).floor() as usize, (100.0 + y).floor() as usize);
+    r.pixmap.pixels()[y * 200 + x]
+}
+
+fn like(c: tiny_skia::PremultipliedColorU8, o: Rgba) -> bool {
+    c.red().abs_diff(o.r()) < 10 && c.green().abs_diff(o.g()) < 10 && c.blue().abs_diff(o.b()) < 10
+}
+
+#[test]
+fn a_group_is_drawn_around_its_middle_with_its_own_symbols() {
+    let centre = Rgba::rgb(20, 20, 220);
+    // A gap of 10 points keeps the ring clear of the symbols.
+    let d = Displacement {
+        distance: 20.0,
+        centre: Some(centre),
+        centre_size: 6.0,
+        ring: Some(Rgba::rgb(0, 200, 0)),
+        gap: 10.0,
+        ..Displacement::default()
+    };
+    // Three points 2 px apart: one group, and one 80 px off, alone.
+    let mut m = points(&[-2.0, 0.0, 2.0, 80.0], d.clone());
+    let own = m.layers[0].symbol(0);
+    let r = render(&mut m, &view(10.0)).unwrap();
+    let layout = displaced_layout(3, f64::from(own.size), d.drawn_centre(), 10.0, Placement::Ring);
+    // Each point's own symbol at its place: the first below the middle, the others counter-clockwise.
+    for (i, off) in layout.offsets.iter().enumerate() {
+        assert!(like(at(&r, *off), own.fill), "{i} at {off:?}: {:?} {:?}", at(&r, *off), own.fill);
+    }
+    assert!(layout.offsets[0].1 > 0.0 && layout.offsets[1].0 > 0.0, "{layout:?}");
+    // The centre symbol at the middle, over where the points are.
+    assert!(like(at(&r, (0.0, 0.0)), centre), "{:?}", at(&r, (0.0, 0.0)));
+    // The ring between the places, at its radius (left of the middle, clear of the symbols).
+    let ring = layout.ring.unwrap();
+    let left = at(&r, (-ring, 0.0));
+    assert!(left.green() > 120 && left.red() < 100, "{left:?} at {ring}");
+    // The point alone keeps its place.
+    assert!(like(at(&r, (80.0, 0.0)), own.fill));
+}
+
+#[test]
+fn a_click_finds_a_displaced_point_where_it_is_drawn() {
+    let d = Displacement { distance: 20.0, ..Displacement::default() };
+    let mut m = points(&[-2.0, 0.0, 2.0], d.clone());
+    let v = view(10.0);
+    m.camera = v.camera;
+    let id = m.layers[0].id;
+    let size = f64::from(m.layers[0].symbol(0).size);
+    let layout = displaced_layout(3, size, d.drawn_centre(), 0.0, Placement::Ring);
+    // Each place, in map units (10 m a pixel, down the page is south).
+    for (row, (dx, dy)) in layout.offsets.iter().enumerate() {
+        let p = Coord::new(dx * 10.0, -dy * 10.0);
+        assert_eq!(m.hits_at(p, 1.0, 1e5, |_| true, false, 10), vec![(id, row)], "{row}");
+    }
+    // Not at their own place, under the centre symbol.
+    assert_eq!(m.hits_at(Coord::new(0.0, 0.0), 1.0, 1e5, |_| true, false, 10), vec![]);
+    // A rectangle over the first symbol's place selects only that point.
+    let (dx, dy) = layout.offsets[0];
+    let e = Extent::new(dx * 10.0 - 5.0, -dy * 10.0 - 5.0, dx * 10.0 + 5.0, -dy * 10.0 + 5.0);
+    assert_eq!(m.hits_in(&e, 1e5), vec![(id, vec![0])]);
+}
+
+#[test]
+fn a_selected_displaced_point_is_ringed_where_it_is_drawn() {
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 10.0, ..Displacement::default() };
+    let mut m = points(&[-2.0, 2.0], d.clone());
+    let plain = render(&mut m, &view(10.0)).unwrap();
+    m.layers[0].selection = vec![1];
+    let picked = render(&mut m, &view(10.0)).unwrap();
+    let size = f64::from(m.layers[0].symbol(0).size);
+    let layout = displaced_layout(2, size, 0.0, 10.0, Placement::Ring);
+    // Just past the second symbol's edge, on the far side from the middle: its halo.
+    let (dx, dy) = layout.offsets[1];
+    let edge = (dx, dy + (size / 2.0 + 1.0) * dy.signum());
+    assert_ne!(at(&plain, edge), at(&picked, edge), "{edge:?}");
+    // The first isn't ringed.
+    let (ax, ay) = layout.offsets[0];
+    let other = (ax, ay + (size / 2.0 + 1.0) * ay.signum());
+    assert_eq!(at(&plain, other), at(&picked, other));
+}
+
+#[test]
+fn a_grid_draws_its_lines_between_places() {
+    let d = Displacement {
+        distance: 20.0,
+        placement: Placement::Grid,
+        centre: None,
+        ring: Some(Rgba::rgb(0, 200, 0)),
+        ring_width: 2.0,
+        gap: 10.0,
+        ..Displacement::default()
+    };
+    let mut m = points(&[-2.0, -1.0, 1.0, 2.0], d.clone());
+    let size = f64::from(m.layers[0].symbol(0).size);
+    let r = render(&mut m, &view(10.0)).unwrap();
+    let layout = displaced_layout(4, size, 0.0, 10.0, Placement::Grid);
+    // Halfway between the first two places, across: the line.
+    let (a, b) = (layout.offsets[0], layout.offsets[1]);
+    let mid = at(&r, ((a.0 + b.0) / 2.0, a.1));
+    assert!(mid.green() > 120 && mid.red() < 100, "{mid:?} {layout:?}");
+    // No ring around it.
+    assert!(layout.ring.is_none());
+}

@@ -1185,6 +1185,42 @@ range. Bins or a heat map in the clusters' place keep none of their settings. A 
 layer file with clusters lists the `point-clusters` capability, so a RustGIS from before it refuses
 the file instead of drawing bins.
 
+**Aggregation › Displacement** draws points that lie near one another on the page apart, each with
+its own symbol, around the middle of their group, as QGIS's point displacement renderer does. The
+points are grouped as clusters are (above). A group's points are placed as QGIS 4.4 places them:
+on one **Ring** around the middle (the first below it, the others in turn counter-clockwise), on
+**Concentric rings** around the center symbol, each holding as many as fit, or on a **Grid** filled
+row by row, its places joined by lines. The ring is as wide as the group's largest symbol needs. A
+point with no other near it is drawn where it is. A displaced point keeps its own symbol, size,
+marks and turn; its label and diagram stay at its own place, as in QGIS. Clicking a displaced
+point's symbol identifies or selects that point, as a selection rectangle reaching it does, and a
+selected point is ringed where it is drawn; selecting by a drawn outline or a radius goes by where
+the points lie. The places are on the page, so they stay upright when the map turns, and grow with
+the layer's symbols at a reference scale. A layer read in parts groups as clusters do. A QGIS style
+with a renderer of its own, or a heat map, imported onto the layer takes the displacement's place
+(said). The **Displacement** menu beside **Aggregation** sets:
+
+- the placement (**Ring**, **Concentric rings** or **Grid**);
+- **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
+- **Gap**, more room between the middle and the ring, or between a grid's places, in points (0 by
+  default; up to 100);
+- **Ring width** (1.1 points by default, QGIS's 0.4 mm; up to 20) and **Show ring** with its colour
+  (grey by default), which on a grid are its lines;
+- **Center size** (5.7 points by default, QGIS's 2 mm; up to 100) and **Show center** with its
+  colour (red by default), a circle at the group's middle.
+
+```text
+layer.aggregation={"layer":"Museums","shape":"displacement"}
+layer.aggregation={"layer":"Museums","shape":"displacement","placement":"grid","gap":4,"ring":"#2850C8"}
+layer.aggregation={"layer":"Museums","shape":"displacement","center":false,"ringWidth":0.5}
+```
+
+A displacement key left out keeps the layer's setting; switching from clusters keeps their
+distance. `ring` and `center` take a colour, `true` for the default, or `false` for none. A number
+saved out of range (a file edited by hand) draws, and is saved at its next change, held to its
+range. A project, map or layer file with displacement lists the `point-displacement` capability, so
+a RustGIS from before it refuses the file instead of drawing bins.
+
 An extrusion can stand on a **base**: its walls rise from the base to the base plus the height,
 so a balcony or a bridge floats above the ground. The base is a numeric field's value (such as the
 `base_height` the CityGML and CityJSON readers give each part), else a constant in metres, both

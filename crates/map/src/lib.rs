@@ -1478,6 +1478,13 @@ impl Layer {
         a.cluster.as_ref().filter(|_| self.geometry_type() == GeometryType::Point)
     }
 
+    /// The layer's displacement, if its points near one another are drawn apart around their
+    /// middle (#882 piece 8c): only a point layer's, and not under a heat map or clusters.
+    pub fn displacement(&self) -> Option<&effects::Displacement> {
+        let a = self.aggregation.as_ref().filter(|a| a.heat.is_none() && a.cluster.is_none())?;
+        a.displacement.as_ref().filter(|_| self.geometry_type() == GeometryType::Point)
+    }
+
     /// Whether the layer's points, lines or polygons can be obstacles for labels (#3526, #3613,
     /// #3675): it has some and draws them (not a graphics layer, nor a point layer drawn as
     /// bins or a heat map, [`Self::bins_points`]), so an obstacle weight above 0 means something.
@@ -4079,7 +4086,7 @@ impl Map {
         limit: usize,
         first_cluster: &mut Option<Vec<usize>>,
     ) -> Vec<(u32, usize)> {
-        let (flat, key, res, clip) = (self.flat(), self.projection.code(), self.camera.res, self.view_clip());
+        let (flat, key, camera, clip) = (self.flat(), self.projection.code(), self.camera, self.view_clip());
         let mut out = Vec::new();
         // Top first, as drawn: a higher depth priority is above whatever the order.
         let mut order: Vec<usize> = (0..self.layers.len()).collect();
@@ -4098,9 +4105,18 @@ impl Map {
             let id = l.id;
             l.projected_in(&flat, &key);
             // Clusters are drawn over the layer's points alone: a click on one reaches all its
-            // points, which aren't drawn themselves.
-            let (clustered, in_clusters) = drawn_clusters(l, &rows, res, scale, clip);
-            for (middle, radius, members) in clustered.iter().rev() {
+            // points, which aren't drawn themselves. A displaced point is reached where its
+            // symbol is drawn, not at its own place.
+            let groups = drawn_groups(l, &rows, &camera, scale, clip);
+            for (row, place, radius) in groups.displaced.iter().rev() {
+                if out.len() >= limit {
+                    break;
+                }
+                if (place.x - p.x).hypot(place.y - p.y) <= radius + tol {
+                    out.push((id, *row));
+                }
+            }
+            for (middle, radius, members) in groups.clusters.iter().rev() {
                 if out.len() >= limit {
                     break;
                 }
@@ -4120,7 +4136,7 @@ impl Map {
                 .filter(|(row, g)| {
                     // A point is measured sooner than its box.
                     let near = |g: &Geometry| matches!(g, Geometry::Point(_)) || boxes.get(*row).is_none_or(|e| box_may_hit(e, p, tol));
-                    rows.get(*row) == Some(&true) && !in_clusters.contains(row) && g.as_ref().is_some_and(|g| near(g) && g.hit(p, tol))
+                    rows.get(*row) == Some(&true) && !groups.moved.contains(row) && g.as_ref().is_some_and(|g| near(g) && g.hit(p, tol))
                 })
                 .map(|(row, _)| (id, row));
             out.extend(hits.take(limit.saturating_sub(out.len())));
@@ -4128,15 +4144,18 @@ impl Map {
         out
     }
 
-    /// The rows of layer `id` drawn in its clusters of more than one point at this view and
-    /// `scale` (#882 piece 8c), which [`Map::hits_at`] and [`Map::hits_in`] reach by their
-    /// clusters' circles; none for a layer not drawn as clusters.
+    /// The rows of layer `id` not drawn at their own place at this view and `scale` (#882 piece
+    /// 8c): those in its clusters of more than one point, or displaced around their group's
+    /// middle, which [`Map::hits_at`] and [`Map::hits_in`] reach where they are drawn; none for a
+    /// layer drawn with neither.
     pub fn clustered_rows(&mut self, id: u32, scale: f64) -> std::collections::HashSet<usize> {
-        let (flat, key, res, clip) = (self.flat(), self.projection.code(), self.camera.res, self.view_clip());
-        let Some(l) = self.layer_mut(id).filter(|l| l.clusters().is_some()) else { return Default::default() };
+        let (flat, key, camera, clip) = (self.flat(), self.projection.code(), self.camera, self.view_clip());
+        let Some(l) = self.layer_mut(id).filter(|l| l.clusters().is_some() || l.displacement().is_some()) else {
+            return Default::default();
+        };
         let rows = l.drawn_rows(scale);
         l.projected_in(&flat, &key);
-        drawn_clusters(l, &rows, res, scale, clip).1
+        drawn_groups(l, &rows, &camera, scale, clip).moved
     }
 
     /// View Clipping's centre (longitude/latitude) and distance in metres, when it is on: the
@@ -4154,23 +4173,23 @@ impl Map {
     /// Rows of each selectable, visible layer inside a rectangle in the camera's coordinates. A
     /// shape whose kept box ([`Layer::projected_extents`]) misses it isn't read.
     pub fn hits_in(&mut self, e: &Extent, scale: f64) -> Vec<(u32, Vec<usize>)> {
-        let (flat, key, res, clip) = (self.flat(), self.projection.code(), self.camera.res, self.view_clip());
+        let (flat, key, camera, clip) = (self.flat(), self.projection.code(), self.camera, self.view_clip());
         let mut out = Vec::new();
         for l in self.selectable_layers(scale) {
             // Only features drawn: the definition query and the display filters let them through.
             let rows = l.drawn_rows(scale);
             let id = l.id;
             l.projected_in(&flat, &key);
-            // A cluster the rectangle reaches brings all its points (#882 piece 8c).
-            let (clustered, in_clusters) = drawn_clusters(l, &rows, res, scale, clip);
-            let mut hits: Vec<usize> = clustered
-                .iter()
-                // (An empty rectangle, one the projection can't show, reaches none.)
-                .filter(|_| !e.is_empty())
-                // The rectangle's place nearest the circle's middle lies within its radius.
-                .filter(|(m, r, _)| (m.0.clamp(e.min_x, e.max_x) - m.0).hypot(m.1.clamp(e.min_y, e.max_y) - m.1) <= *r)
-                .flat_map(|(_, _, members)| members.iter().copied())
-                .collect();
+            // A cluster the rectangle reaches brings all its points, a displaced point's symbol
+            // its point (#882 piece 8c).
+            let groups = drawn_groups(l, &rows, &camera, scale, clip);
+            // The rectangle's place nearest a circle's middle lies within its radius. (An empty
+            // rectangle, one the projection can't show, reaches none.)
+            let reaches =
+                |m: (f64, f64), r: f64| !e.is_empty() && (m.0.clamp(e.min_x, e.max_x) - m.0).hypot(m.1.clamp(e.min_y, e.max_y) - m.1) <= r;
+            let mut hits: Vec<usize> =
+                groups.clusters.iter().filter(|(m, r, _)| reaches(*m, *r)).flat_map(|(_, _, members)| members.iter().copied()).collect();
+            hits.extend(groups.displaced.iter().filter(|(_, at, r)| reaches((at.x, at.y), *r)).map(|(row, ..)| *row));
             let boxes = l.projected_extents();
             hits.extend(
                 l.projected_cache()
@@ -4178,7 +4197,7 @@ impl Map {
                     .enumerate()
                     .filter(|(r, g)| {
                         rows.get(*r) == Some(&true)
-                            && !in_clusters.contains(r)
+                            && !groups.moved.contains(r)
                             && g.as_ref().is_some_and(|g| boxes.get(*r).is_none_or(|b| b.intersects(e)) && g.intersects_extent(e))
                     })
                     .map(|(r, _)| r),
@@ -4214,21 +4233,30 @@ pub fn within_view_distance(rows: &mut [bool], dataset: &rustgis_data::Dataset, 
     }
 }
 
-/// A layer's clusters of more than one point as the map draws them at `res` map units a pixel
-/// (#882 piece 8c), grouped from its `rows` drawn in its projected copy (made first): each with its
-/// middle, its circle's radius (grown or shrunk with the map at `scale` under a reference scale,
-/// as its symbols are drawn) and its rows, in the order they were started; and all those rows.
-/// None for a layer not drawn as clusters.
-#[expect(clippy::type_complexity, reason = "each cluster's middle, radius and rows, and all their rows")]
-fn drawn_clusters(
-    l: &Layer,
-    rows: &[bool],
-    res: f64,
-    scale: f64,
-    clip: Option<(Coord, f64)>,
-) -> (Vec<((f64, f64), f64, Vec<usize>)>, std::collections::HashSet<usize>) {
-    let Some(c) = l.clusters() else { return Default::default() };
-    let (distance, size) = c.drawn();
+/// What a layer's clusters or displacement draw at a view (#882 piece 8c), grouped as the
+/// renderer groups them: in the map's coordinates at `camera`'s map units a pixel, after View
+/// Clipping.
+#[derive(Default)]
+struct DrawnGroups {
+    /// Clusters of more than one point: the circle's middle, its radius and its points.
+    clusters: Vec<((f64, f64), f64, Vec<usize>)>,
+    /// The points of displaced groups of more than one: each row, where its symbol is drawn and
+    /// the symbol's radius.
+    displaced: Vec<(usize, Coord, f64)>,
+    /// The rows not drawn at their own place: those of either.
+    moved: std::collections::HashSet<usize>,
+}
+
+fn drawn_groups(l: &Layer, rows: &[bool], camera: &camera::Camera, scale: f64, clip: Option<(Coord, f64)>) -> DrawnGroups {
+    let (distance, cluster_size) = match (l.clusters(), l.displacement()) {
+        (Some(c), _) => {
+            let (distance, size) = c.drawn();
+            (distance, Some(size))
+        }
+        (None, Some(d)) => (d.drawn().0, None),
+        (None, None) => return DrawnGroups::default(),
+    };
+    let res = camera.res;
     // View Clipping leaves out what the renderer leaves out before grouping.
     let clipped;
     let rows = match clip {
@@ -4252,18 +4280,40 @@ fn drawn_clusters(
     }
     let groups = grouping.groups();
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
-    let mut all = std::collections::HashSet::new();
+    let mut out = DrawnGroups::default();
     for (row, k) in went {
         if let (Some(g), Some(m)) = (groups.get(k), members.get_mut(k))
             && g.count > 1
         {
             m.push(row);
-            all.insert(row);
+            out.moved.insert(row);
         }
     }
-    let radius = size / 2.0 * res * f64::from(l.size_factor(scale));
-    let clusters = groups.iter().zip(members).filter(|(g, _)| g.count > 1).map(|(g, m)| (g.middle(), radius, m)).collect();
-    (clusters, all)
+    let factor = f64::from(l.size_factor(scale));
+    let grouped = groups.iter().zip(members).filter(|(g, _)| g.count > 1);
+    match (cluster_size, l.displacement()) {
+        (Some(size), _) => {
+            let radius = size / 2.0 * res * factor;
+            out.clusters = grouped.map(|(g, m)| (g.middle(), radius, m)).collect();
+        }
+        (None, Some(d)) => {
+            // Each point's symbol placed around the middle on the page, as the renderer places it.
+            let (_, _, gap, _) = d.drawn();
+            let styler = l.styler(Some(scale));
+            for (g, m) in grouped {
+                let sizes: Vec<f64> = m.iter().map(|&r| f64::from(styler.symbol(r).size).max(0.0)).collect();
+                let side = sizes.iter().copied().fold(0.0, f64::max);
+                let layout = effects::displaced_layout(m.len(), side, d.drawn_centre(), gap, d.placement);
+                let (mx, my) = g.middle();
+                let (u, v) = camera.ground_px(Coord::new(mx, my));
+                for ((row, size), (dx, dy)) in m.iter().zip(sizes).zip(layout.offsets) {
+                    out.displaced.push((*row, camera.ground_to_map(u + dx * factor, v + dy * factor), size / 2.0 * res * factor));
+                }
+            }
+        }
+        (None, None) => {}
+    }
+    out
 }
 
 /// Whether a shape with the box `e` can be within `tol` of `p` ([`Geometry::hit`]): false only

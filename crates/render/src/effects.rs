@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::Canvas;
 use rustgis_data::{Dataset, Geometry};
 use rustgis_map::effects::{Aggregation, ClusterGrouping, Extrusion, ExtrusionColumns, HeatMap};
-use rustgis_map::{Ramp, Rgba, Symbol};
+use rustgis_map::{LineStroke, Ramp, Rgba, Symbol};
 use tiny_skia::{FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, PixmapPaint, Point, SpreadMode, Stroke, Transform};
 
 use crate::{Ctx, View, paint};
@@ -192,6 +192,170 @@ impl ClusterGroups {
             if let Some(colour) = c.count {
                 let text = gr.count.to_string();
                 crate::text::text_turned_at(pm, &text, x, y, (0.8 * size) as f32 * 1.33 * ctx.ppp, colour, turn);
+            }
+        }
+    }
+}
+
+/// A layer's points drawn apart around their group's middle (#882 piece 8c), grouped with
+/// [`ClusterGrouping`] as clusters are and as the map's hit tests group them: each point of a
+/// group of more than one is drawn with its own symbol at its place in [`displaced_layout`], over
+/// the ring (or a grid's lines) and the centre symbol, once all the layer's points are in. A
+/// point alone is drawn by the layer itself.
+#[derive(Default)]
+pub(crate) struct DisplacedGroups {
+    grouping: Option<ClusterGrouping>,
+    /// As [`ClusterGroups`]' plane: the flat map's projection on the globe.
+    plane: Option<rustgis_map::projection::Flat>,
+    /// Each point grouped, in the order added: its group, its style (in `styles`) and whether it
+    /// is selected. 12 bytes a point, its style kept once for all the points that share it.
+    points: Vec<(u32, u32, bool)>,
+    /// The points' styles: symbol, marks and turn (radians).
+    styles: Vec<(Symbol, Vec<LineStroke>, f32)>,
+}
+
+/// How many of the latest styles a point's is looked for among before it is kept anew: a layer
+/// of a few classes finds its own at once, one styled point by point keeps a style a point.
+const DISPLACED_STYLE_LOOKBACK: usize = 16;
+
+impl DisplacedGroups {
+    /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates, as
+    /// [`ClusterGroups::add`] does: each point that joins another is left out of `rows`, to be
+    /// drawn displaced. `style` gives a row's symbol, marks and turn, `selected` whether it is
+    /// selected.
+    pub fn add(
+        &mut self,
+        geoms: &[Option<&Geometry>],
+        rows: &mut [bool],
+        distance: f64,
+        plane: Option<&rustgis_map::projection::Flat>,
+        style: impl Fn(usize) -> (Symbol, Vec<LineStroke>, f32),
+        selected: impl Fn(usize) -> bool,
+    ) {
+        if self.grouping.is_none() {
+            self.plane = plane.cloned();
+        }
+        let grouping = self.grouping.get_or_insert_with(|| ClusterGrouping::new(distance));
+        let mut joined: Vec<(usize, usize)> = Vec::new();
+        for (row, g) in geoms.iter().enumerate() {
+            let Some(c) = g.and_then(rustgis_map::effects::cluster_point) else { continue };
+            let Some(c) = (match &self.plane {
+                Some(f) => f.forward_checked(c),
+                None => Some(c),
+            }) else {
+                continue;
+            };
+            if rows.get(row) != Some(&true) {
+                continue;
+            }
+            let Some(k) = grouping.add(c.x, c.y) else { continue };
+            let st = style(row);
+            let from = self.styles.len().saturating_sub(DISPLACED_STYLE_LOOKBACK);
+            let at = match self.styles.iter().skip(from).position(|s| *s == st) {
+                Some(i) => from + i,
+                None => {
+                    self.styles.push(st);
+                    self.styles.len() - 1
+                }
+            };
+            let (Ok(k32), Ok(at)) = (u32::try_from(k), u32::try_from(at)) else { continue };
+            self.points.push((k32, at, selected(row)));
+            joined.push((row, k));
+        }
+        for (row, k) in joined {
+            if grouping.groups().get(k).is_some_and(|g| g.count > 1) {
+                rows[row] = false;
+            }
+        }
+    }
+
+    /// Draws the groups of more than one point as `d` sets them, on the page as QGIS draws them
+    /// (not turned with a turned view): the ring or the grid's lines, the centre symbol and each
+    /// point's own symbol at its place, ringed in the selection's colour when it is selected.
+    pub fn draw(&self, pm: &mut Canvas, ctx: &Ctx, d: &rustgis_map::effects::Displacement) {
+        let Some(grouping) = &self.grouping else { return };
+        let groups = grouping.groups();
+        // Each group's points, in the order they joined it: by group, from where its run starts.
+        let mut start: Vec<usize> = Vec::with_capacity(groups.len() + 1);
+        let mut total = 0usize;
+        for g in groups {
+            start.push(total);
+            total += if g.count > 1 { g.count as usize } else { 0 };
+        }
+        let mut filled = vec![0usize; groups.len()];
+        let mut order = vec![usize::MAX; total];
+        for (i, (k, ..)) in self.points.iter().enumerate() {
+            let k = *k as usize;
+            if groups.get(k).is_some_and(|g| g.count > 1)
+                && let (Some(s), Some(f)) = (start.get(k), filled.get_mut(k))
+                && let Some(slot) = order.get_mut(s + *f)
+            {
+                *slot = i;
+                *f += 1;
+            }
+        }
+        let (_, ring_width, gap, _) = d.drawn();
+        let centre = d.drawn_centre();
+        let ppp = ctx.ppp;
+        let (w, h) = (pm.width() as f32, pm.height() as f32);
+        for (k, g) in groups.iter().enumerate().filter(|(_, g)| g.count > 1) {
+            let members: Vec<&(u32, u32, bool)> =
+                order.get(start[k]..start[k] + g.count as usize).unwrap_or_default().iter().filter_map(|i| self.points.get(*i)).collect();
+            let style = |p: &(u32, u32, bool)| self.styles.get(p.1 as usize);
+            let side = members.iter().filter_map(|p| style(p)).map(|(s, ..)| f64::from(s.size).max(0.0)).fold(0.0, f64::max);
+            let layout = rustgis_map::effects::displaced_layout(members.len(), side, centre, gap, d.placement);
+            let (mx, my) = g.middle();
+            let m = rustgis_data::Coord::new(mx, my);
+            let Some(m) = (match &self.plane {
+                Some(f) => f.inverse(m),
+                None => Some(m),
+            }) else {
+                continue;
+            };
+            let (x, y) = ctx.px(m);
+            // Off the image by more than the group reaches: nothing to draw.
+            let far = layout.offsets.iter().map(|(a, b)| a.abs().max(b.abs())).fold(layout.ring.unwrap_or(0.0), f64::max);
+            let reach = ((far + side + ring_width) as f32 + 4.0) * ppp;
+            if !(x.is_finite() && y.is_finite()) || x < -reach || y < -reach || x > w + reach || y > h + reach {
+                continue;
+            }
+            let at = |(dx, dy): (f64, f64)| (x + dx as f32 * ppp, y + dy as f32 * ppp);
+            if let Some(colour) = d.ring.filter(|_| ring_width > 0.0) {
+                let mut pb = PathBuilder::new();
+                if let Some(r) = layout.ring {
+                    pb.push_circle(x, y, (r as f32 * ppp).max(0.01));
+                }
+                for (a, b) in &layout.lines {
+                    if let (Some(a), Some(b)) = (layout.offsets.get(*a), layout.offsets.get(*b)) {
+                        let ((ax, ay), (bx, by)) = (at(*a), at(*b));
+                        pb.move_to(ax, ay);
+                        pb.line_to(bx, by);
+                    }
+                }
+                if let Some(path) = pb.finish() {
+                    let st = Stroke { width: ring_width as f32 * ppp, ..Stroke::default() };
+                    pm.stroke_path(&path, &paint(colour, 1.0), &st, Transform::identity(), None);
+                }
+            }
+            if let Some(fill) = d.centre.filter(|_| centre > 0.0) {
+                let s = Symbol {
+                    fill,
+                    stroke: Rgba::rgb(35, 35, 35),
+                    stroke_width: 0.0,
+                    size: centre as f32,
+                    marker: rustgis_map::Marker::Circle,
+                };
+                let _ = crate::draw_marker(pm, x, y, &s, 1.0, None, ppp);
+            }
+            for (p, off) in members.iter().zip(&layout.offsets) {
+                let Some((sym, marks, turn)) = style(p) else { continue };
+                let (px, py) = at(*off);
+                let halo = p.2.then_some(crate::SELECTION);
+                if crate::point_marks::plain(marks, *turn) {
+                    let _ = crate::draw_marker(pm, px, py, sym, 1.0, halo, ppp);
+                } else {
+                    crate::point_marks::draw(pm, px, py, sym, marks, *turn, halo, ppp);
+                }
             }
         }
     }

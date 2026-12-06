@@ -6239,6 +6239,8 @@ fn render_frame(
         // Its clusters (#882 piece 8c), gathered over all its parts, and the colour of its first
         // symbol, which a cluster of points of more than one colour takes.
         let mut clusters = effects::ClusterGroups::default();
+        // Or its points displaced around their groups' middles.
+        let mut displaced = effects::DisplacedGroups::default();
         let mut cluster_base: Option<Rgba> = None;
         // Only selected geometry is retained; paint directly after the whole layer to avoid
         // a second full-size canvas and transparent-intermediate rounding differences.
@@ -6411,6 +6413,16 @@ fn render_frame(
                 let fill = |r: usize| styler.symbol(r).fill;
                 clusters.add(&geoms, &mut rows, points * view.camera.res, globe.is_some().then_some(&flat), fill, |r| picked.contains(&r));
                 cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
+            } else if let Some(d) = layer.displacement() {
+                // Grouped as clusters are; each point keeps its own symbol, marks and turn.
+                let (points, ..) = d.drawn();
+                let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
+                let style = |r: usize| {
+                    let (sym, strokes) = styler.style(r);
+                    (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r))
+                };
+                displaced
+                    .add(&geoms, &mut rows, points * view.camera.res, globe.is_some().then_some(&flat), style, |r| picked.contains(&r));
             }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
             // aggregation, extrusion or per-row graphics (an inert aggregation/extrusion on the
@@ -6778,6 +6790,11 @@ fn render_frame(
                 }
                 if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
                     clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
+                    cpu_dirty = true;
+                    layer_drew = true;
+                }
+                if let Some(d) = layer.displacement() {
+                    displaced.draw(if direct { &mut pm } else { &mut target }, ctx, d);
                     cpu_dirty = true;
                     layer_drew = true;
                 }
@@ -8581,6 +8598,11 @@ fn render_frame(
             }
             if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
                 clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
+                cpu_dirty = true;
+                layer_drew = true;
+            }
+            if let Some(d) = layer.displacement() {
+                displaced.draw(if direct { &mut pm } else { &mut target }, ctx, d);
                 cpu_dirty = true;
                 layer_drew = true;
             }
@@ -20421,6 +20443,8 @@ mod heat_tests;
 
 #[cfg(test)]
 mod cluster_tests;
+#[cfg(test)]
+mod displacement_tests;
 
 #[cfg(test)]
 mod budget_tests;

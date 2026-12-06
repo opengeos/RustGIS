@@ -4766,6 +4766,8 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
     let heat = layer.aggregation.as_ref().and_then(|a| a.heat.clone()).filter(|_| gt == GeometryType::Point);
     // Clusters' too (#882 piece 8c).
     let cluster = layer.clusters().cloned();
+    // And displacement's.
+    let displaced = layer.displacement().cloned();
     group(ui, "Drawing Effects", |ui| {
         col(ui, |ui| {
             mask_menu(ui, app, layer);
@@ -4801,7 +4803,7 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
                     app,
                     "count",
                     "Aggregation",
-                    "Draw points as bins coloured by how many fall in each, as a heat map, or near points as clusters.",
+                    "Draw points as bins coloured by how many fall in each, as a heat map, or near points as clusters or displaced apart.",
                     move |ui, app| {
                         for (label, shape) in [
                             ("None", "none"),
@@ -4809,19 +4811,23 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
                             ("Squares", "square"),
                             ("Heat Map", "heatmap"),
                             ("Clusters", "cluster"),
+                            ("Displacement", "displacement"),
                         ] {
-                            let bins = |a: &rustgis_engine::map::effects::Aggregation| a.heat.is_none() && a.cluster.is_none();
+                            let bins = |a: &rustgis_engine::map::effects::Aggregation| {
+                                a.heat.is_none() && a.cluster.is_none() && a.displacement.is_none()
+                            };
                             let on = match (shape, &cur) {
                                 ("none", c) => c.is_none(),
                                 ("heatmap", Some(a)) => a.heat.is_some(),
                                 ("cluster", Some(a)) => a.heat.is_none() && a.cluster.is_some(),
+                                ("displacement", Some(a)) => a.heat.is_none() && a.cluster.is_none() && a.displacement.is_some(),
                                 ("hexagon", Some(a)) => bins(a) && a.hexagons,
                                 ("square", Some(a)) => bins(a) && !a.hexagons,
                                 _ => false,
                             };
                             if ui.radio(on, tl!(label)).clicked() {
                                 let p = match shape {
-                                    "heatmap" | "cluster" | "none" => json!({"shape": shape}),
+                                    "heatmap" | "cluster" | "displacement" | "none" => json!({"shape": shape}),
                                     _ => json!({"shape": shape, "size": cur.as_ref().map_or(24.0, |a| a.size)}),
                                 };
                                 let _ = app.run("layer.aggregation", p);
@@ -4845,6 +4851,14 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
             col(ui, |ui| {
                 small_form_menu(ui, app, "count", "Clusters", "How near points join, and the clusters' symbol.", move |ui, app| {
                     cluster_controls(app, ui, id, &cluster, own)
+                });
+            });
+        }
+        if let Some(d) = displaced {
+            let id = layer.id;
+            col(ui, |ui| {
+                small_form_menu(ui, app, "count", "Displacement", "How near points are drawn apart, and how.", move |ui, app| {
+                    displacement_controls(app, ui, id, &d)
                 });
             });
         }
@@ -5085,6 +5099,68 @@ fn cluster_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, c: &rustgis_engi
         && let Some(picked) = opaque_picker(ui, app, fill)
     {
         set(app, json!({"fill": picked.hex()}));
+    }
+}
+
+/// Displacement's settings on layer `id` (#882 piece 8c): how near points are drawn apart, their
+/// placement, the ring (or a grid's lines) and the centre symbol, each sent to `layer.aggregation`
+/// as it changes (a drag when it is let go).
+fn displacement_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, d: &rustgis_engine::map::effects::Displacement) {
+    use rustgis_engine::map::effects::{
+        CLUSTER_DISTANCE_POINTS, DISPLACEMENT_CENTRE_POINTS, DISPLACEMENT_GAP_POINTS, DISPLACEMENT_RING_WIDTH_POINTS, Placement,
+    };
+    let set = |app: &mut RustGisApp, mut p: serde_json::Value| {
+        p["layer"] = json!(id);
+        p["shape"] = json!("displacement");
+        let _ = app.run("layer.aggregation", p);
+    };
+    for (label, placement, tip) in [
+        ("Ring", Placement::Ring, "On one ring around their middle."),
+        ("Concentric rings", Placement::Rings, "On rings around the center symbol, each holding as many as fit."),
+        ("Grid", Placement::Grid, "On a grid around their middle, joined by lines."),
+    ] {
+        if ui.radio(d.placement == placement, tl!(label)).on_hover_text(tl!(tip)).clicked() && d.placement != placement {
+            set(app, json!({"placement": placement.code()}));
+        }
+    }
+    // As drawn: a stored value out of range (edited by hand) shows as held.
+    let (distance, ring_width, gap, centre) = d.drawn();
+    for (label, key, shown, (lo, hi), tip) in [
+        ("Distance", "distance", distance, CLUSTER_DISTANCE_POINTS, "How near on the page a point must lie to be drawn apart."),
+        ("Gap", "gap", gap, (0.0, DISPLACEMENT_GAP_POINTS), "More room between the middle and the ring, or between a grid's places."),
+        ("Ring width", "ringWidth", ring_width, (0.0, DISPLACEMENT_RING_WIDTH_POINTS), "The ring's, or a grid's lines', width."),
+        ("Center size", "centerSize", centre, (0.0, DISPLACEMENT_CENTRE_POINTS), "The center symbol's diameter."),
+    ] {
+        ui.horizontal(|ui| {
+            let input_label = ui.label(tl!(label));
+            let mut v = shown;
+            let drag = Dragged::lend(ui, egui::Id::unique(("displacement", key, id)), &mut v);
+            let resp = ui
+                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(lo..=hi).speed(shown.max(1.0) * 0.02).suffix(" pt"))
+                .labelled_by(input_label.id)
+                .on_hover_text(tl!(tip));
+            if drag.settled(ui, &resp, &mut v) && v != shown {
+                set(app, json!({key: v}));
+            }
+        });
+    }
+    let mut ring = d.ring.is_some();
+    if ui.checkbox(&mut ring, tl!("Show ring")).on_hover_text(tl!("Draw the ring, or a grid's lines, joining the points.")).changed() {
+        set(app, json!({"ring": ring}));
+    }
+    if let Some(colour) = d.ring
+        && let Some(picked) = opaque_picker(ui, app, colour)
+    {
+        set(app, json!({"ring": picked.hex()}));
+    }
+    let mut centre_on = d.centre.is_some();
+    if ui.checkbox(&mut centre_on, tl!("Show center")).on_hover_text(tl!("Draw a circle at the points' middle.")).changed() {
+        set(app, json!({"center": centre_on}));
+    }
+    if let Some(colour) = d.centre
+        && let Some(picked) = opaque_picker(ui, app, colour)
+    {
+        set(app, json!({"center": picked.hex()}));
     }
 }
 
