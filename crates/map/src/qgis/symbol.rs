@@ -486,7 +486,7 @@ fn gradient(burst: bool, l: Node, p: &Props, reference: Option<f64>, layer: &str
         let stops = if gradient {
             let read = read_gradient_stops(prop(r, "stops").unwrap_or_default(), crate::fills::MAX_STOPS);
             if read.unread > 0 {
-                report.skipped(layer, "gradient fills' colour ramp stops that don't read");
+                report.skipped(layer, format!("{} of a gradient fill's colour ramp stops, which don't read", read.unread));
             }
             Stops::new(read.stops)
         } else {
@@ -575,6 +575,8 @@ pub(super) fn read_gradient_stops(stops: &str, most: usize) -> GradientStops {
     let take = |read: &mut GradientStops, s: Option<String>| {
         let Some(s) = s.filter(|s| !s.trim().is_empty()) else { return };
         match parse(&s) {
+            // Past the stops kept, only those that don't read are counted.
+            Some(_) if read.stops.len() > most => {}
             Some((stop, other)) => {
                 read.other_model += usize::from(other);
                 read.stops.push(stop);
@@ -593,9 +595,6 @@ pub(super) fn read_gradient_stops(stops: &str, most: usize) -> GradientStops {
             }
             _ => {
                 take(&mut read, current.take());
-                if read.stops.len() > most {
-                    return read;
-                }
                 current = Some(part.to_string());
             }
         }

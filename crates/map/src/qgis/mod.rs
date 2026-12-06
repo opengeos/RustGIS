@@ -1817,15 +1817,16 @@ fn mercator(crs: rustgis_data::raster::crs::Crs) -> Option<&'static str> {
 }
 
 /// Ground metres per unit of the Mercator `crs` along the parallel at `lat` (near `lon`): a
-/// thousandth of a degree east-west on WGS 84's sphere (as Web Mercator's ground is reckoned) over
+/// thousandth of a degree east-west on WGS 84's sphere, off its seam, (as Web Mercator's ground is reckoned) over
 /// the units it spans there. `None` outside its latitudes or where it doesn't convert.
 fn mercator_ground(crs: rustgis_data::raster::crs::Crs, lon: f64, lat: f64) -> Option<f64> {
     if !(lat.is_finite() && lon.is_finite() && lat.abs() < 85.06) {
         return None;
     }
     let t = crs.transformer().ok()?;
-    // Kept off the antimeridian, so the step doesn't wrap round.
-    let lon = lon.clamp(-179.99, 179.99);
+    // Kept off the system's seam, opposite its central meridian, so the step doesn't wrap round.
+    let centre = t.params().map_or(0.0, |p| p.lon_0 + p.prime_meridian);
+    let lon = centre + ((lon - centre + 180.0).rem_euclid(360.0) - 180.0).clamp(-179.99, 179.99);
     let a = t.from_lonlat(rustgis_geom::Coord::new(lon - 0.0005, lat))?;
     let b = t.from_lonlat(rustgis_geom::Coord::new(lon + 0.0005, lat))?;
     let units = (b.x - a.x).hypot(b.y - a.y);

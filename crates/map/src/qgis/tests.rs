@@ -2107,7 +2107,7 @@ fn gradient_and_shapeburst_fills_carry_over() {
     let FillPattern::Shapeburst { stops, .. } = fills[0].pattern else { panic!("{fills:?}") };
     assert!(stops.as_slice().iter().any(|s| s.at == 0.5 && s.color.0[..3] == [255, 0, 0]), "{stops:?}");
     // Those that don't read are left out, said.
-    assert!(report.notes.iter().any(|n| n.text == "gradient fills' colour ramp stops that don't read"), "{:?}", report.notes);
+    assert!(report.notes.iter().any(|n| n.text == "20 of a gradient fill's colour ramp stops, which don't read"), "{:?}", report.notes);
     // Over the whole shape; an offset, which is left out, noted.
     let whole =
         burst.replace(r#"<prop k="use_whole_shape" v="0"/>"#, r#"<prop k="use_whole_shape" v="1"/>"#).replace(r#"v="0,0""#, r#"v="1,2""#);
@@ -4394,6 +4394,15 @@ fn a_heat_map_renderer_is_a_heat_map() {
             report.notes
         );
     }
+    // Off a Mercator's seam, opposite its central meridian.
+    let mut by_proj = in_project.clone();
+    by_proj.heat_units = Some("+proj=merc +lon_0=10 +a=6378137 +b=6378137 +units=m +no_defs".into());
+    let mut l = points_in(Crs::LonLat);
+    l.dataset.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(-170.0, 60.0))), vec![rustgis_data::Value::Null; 2]);
+    by_proj.apply(&mut l);
+    let mut report = Report::default();
+    by_proj.check_heat(&mut l, "points", &mut report);
+    assert!((heat(&l).radius - 100.0).abs() < 1e-6, "{} {:?}", heat(&l).radius, report.notes);
     // At the antimeridian too.
     let mut by_proj = in_project.clone();
     by_proj.heat_units = Some("+proj=webmerc +datum=WGS84 +units=m +no_defs".into());
@@ -4554,4 +4563,12 @@ fn a_heat_map_renderer_is_a_heat_map() {
     let s = read_style(&qml(r#"radius="5""#, preset), "p", &mut report).unwrap();
     assert_eq!(s.heat.unwrap().ramp.at(0.9), Rgba::rgb(0, 0, 0));
     assert!(texts(&report).iter().any(|t| t.contains("1 of its heat map's preset colours, which don't read")), "{:?}", report.notes);
+}
+
+/// Gradient stops that don't read are counted past the stops kept too.
+#[test]
+fn gradient_stops_that_dont_read_are_counted_past_those_kept() {
+    let valid: String = (0..10).map(|i| format!("0.{i};0,0,0,255:")).collect();
+    let read = super::symbol::read_gradient_stops(&format!("{valid}0.5;not a colour:0.6;also not"), 3);
+    assert_eq!((read.stops.len(), read.unread), (4, 2));
 }

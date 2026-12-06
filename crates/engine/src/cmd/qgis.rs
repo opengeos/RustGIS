@@ -3394,7 +3394,7 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
         if style.replaces_heat(l) {
             report.approximated(
                 name,
-                "the layer's heat map, which its renderer takes the place of: its points drawn with the style's symbols",
+                "the layer's heat map, which its renderer takes the place of: its points drawn with the style's symbols (the bins kept under the heat map aren't kept)",
             );
         }
         style.apply(l);
