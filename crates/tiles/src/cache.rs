@@ -1847,21 +1847,7 @@ pub(crate) fn first_read(url: &str) -> bool {
     url.starts_with(TILE_SAMPLE) || split_range(split_download_limit(url).0).1.is_some_and(|(a, _)| a == 0)
 }
 
-/// An error's own words, without what a refusing server answered after its status
-/// (`… http status: 400: <answer>` gives `… http status: 400`): what tells errors apart reads
-/// these, so a server's words can't pass for the app's (#3938).
-pub fn own_words(error: &str) -> &str {
-    const STATUS: &str = "http status: ";
-    match error.find(STATUS).map(|i| i + STATUS.len() + 3) {
-        Some(end)
-            if error.get(end - 3..end).is_some_and(|c| c.bytes().all(|b| b.is_ascii_digit()))
-                && error.get(end..).is_some_and(|r| r.starts_with(": ")) =>
-        {
-            &error[..end]
-        }
-        _ => error,
-    }
-}
+pub use rustgis_data::source::remote::own_words;
 
 /// The HTTP status a fetch's error is, if it is one: the whole message, as the native fetcher
 /// (`http status: 404`) and the browser's (`HTTP 404`) give it — never a number found inside

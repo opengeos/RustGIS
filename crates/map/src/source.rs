@@ -1879,7 +1879,7 @@ impl SourceLayer {
             // A file that can't be read in place is downloaded whole into the same slot, by the
             // first copy to see it; the others wait on that download rather than start their own.
             let claimed = slot.lock().ok().is_some_and(|mut s| {
-                let whole = matches!(&*s, Some(Err(e)) if e.contains(rustgis_data::source::remote::READ_WHOLE));
+                let whole = matches!(&*s, Some(Err(e)) if rustgis_data::source::remote::reads_whole(e));
                 if whole {
                     *s = None;
                 }
@@ -1900,7 +1900,7 @@ impl SourceLayer {
         }
         match rustgis_data::source::open_url_now(url) {
             Ok(s) => self.opened(Ok(Arc::from(s))),
-            Err(e) if e.to_string().contains(rustgis_data::source::remote::READ_WHOLE) => self.open_whole(url, OpeningState::new()),
+            Err(e) if rustgis_data::source::remote::reads_whole(&e.to_string()) => self.open_whole(url, OpeningState::new()),
             Err(e) if e.to_string().contains(rustgis_data::source::remote::NEED) => {
                 let slot = OpeningState::new();
                 let land = slot.clone();
