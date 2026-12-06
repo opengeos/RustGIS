@@ -5151,6 +5151,16 @@ fn sample_band(v: &View, pm: &Pixmap, m: Coord) -> Option<[f32; 4]> {
     }))
 }
 
+/// How far text drawn on a frame must be turned (radians, clockwise) to read upright in the view
+/// it is shown in: a turned view's frame is drawn facing north and turned into place
+/// ([`render_turned`]). None for a frame shown as drawn.
+fn upright_turn(labels_to: &Labels, ctx: &Ctx) -> f32 {
+    match labels_to {
+        Labels::Turned(to) => (to.camera.bearing - ctx.view.camera.bearing).to_radians() as f32,
+        _ => 0.0,
+    }
+}
+
 /// A view turned to a bearing, on the CPU: the map is drawn facing north over the box around
 /// the turned view, then turned into place. Labels are placed in the turned view and drawn
 /// upright, as MapLibre keeps them.
@@ -6401,13 +6411,12 @@ fn render_frame(
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             if let Some(c) = layer.clusters() {
-                // In the map's coordinates, as the map's hit tests group them; on the globe, in
-                // the picture's pixels.
+                // In the map's coordinates at the view's map units a pixel, as the map's hit tests
+                // group them (on the globe too, so a click reaches the points of the circle drawn).
                 let (points, _) = c.drawn();
-                let distance = if globe.is_some() { points * ctx.ppp as f64 } else { points * view.camera.res };
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let fill = |r: usize| styler.symbol(r).fill;
-                clusters.add(ctx, &geoms, &mut rows, distance, globe.is_some(), fill, |r| picked.contains(&r));
+                clusters.add(&geoms, &mut rows, points * view.camera.res, fill, |r| picked.contains(&r));
                 cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
             }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
@@ -6775,7 +6784,7 @@ fn render_frame(
                     draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
                 }
                 if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
-                    clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base);
+                    clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
                     cpu_dirty = true;
                     layer_drew = true;
                 }
@@ -8553,7 +8562,7 @@ fn render_frame(
                 draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
             }
             if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
-                clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base);
+                clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
                 cpu_dirty = true;
                 layer_drew = true;
             }

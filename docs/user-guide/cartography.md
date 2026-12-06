@@ -1146,15 +1146,19 @@ before it refuses the file instead of drawing bins.
 number of them written on it, as QGIS's point cluster renderer does. In the layer's order, a point
 joins the cluster whose first point lies within the distance of it across and down (the one whose
 middle is nearest, if more than one does), else it starts one; a cluster's circle is drawn at the
-middle of its points. A point with no other near it is drawn as the layer draws it, with its own
-symbol, label and diagram; the points in a cluster aren't, nor are their labels (but see a layer
-read in parts, below). The clusters are worked out again for every view, so they follow the zoom, in
-the window, exports and layouts alike. Clicking a cluster's circle identifies or selects all its
-points, as a selection rectangle reaching it does; selecting by a drawn outline or a radius goes by
-where the points lie. A cluster holding a selected point is ringed in the selection's colour. A
-layer read from its source in parts (a large file kept in place) groups each part's points with the
-clusters before it, so a point alone in its part that a later part's point joins is drawn under its
-cluster's circle. The **Clusters** menu beside **Aggregation** sets:
+middle of its points. A multipoint of several points isn't clustered. A point with no other near it
+is drawn as the layer draws it, with its own symbol, label and diagram; the points in a cluster
+aren't, nor are their labels (but see a layer read in parts, below). The clusters are worked out
+again for every view, so they follow the zoom, in the window, exports and layouts alike. On the
+globe the distance is measured as on the flat map at the view's scale, so a click reaches the
+circle's points there too. A count stays upright when the map turns, and the circle grows with the
+layer's symbols at a reference scale. A QGIS style with a renderer of its own, imported onto the
+layer, takes the clusters' place, as in QGIS (said). Clicking a cluster's circle identifies or
+selects all its points, as a selection rectangle reaching it does; selecting by a drawn outline or a
+radius goes by where the points lie. A cluster holding a selected point is ringed in the selection's
+colour. A layer read from its source in parts (a large file kept in place) groups each part's points
+with the clusters before it, so a point alone in its part that a later part's point joins is drawn
+under its cluster's circle. The **Clusters** menu beside **Aggregation** sets:
 
 - **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
 - **Symbol size**, the circle's diameter in points (11.3 by default, QGIS's 4 mm; 4 to 100);

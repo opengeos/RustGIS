@@ -228,8 +228,37 @@ impl Cluster {
 pub struct ClusterGrouping {
     distance: f64,
     groups: Vec<ClusterAt>,
-    /// The clusters by the cell of their first point, cells `distance` across.
-    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+    /// The last cluster started in each cell (cells `distance` across, by their first point),
+    /// and by cluster the one started before it in its cell: a chain per cell, with no list of
+    /// its own to hold.
+    cells: std::collections::HashMap<(i64, i64), usize, std::hash::BuildHasherDefault<CellHasher>>,
+    before: Vec<usize>,
+}
+
+/// Hashes a cell's two indices with a multiply and a turn each, as FxHash does: grouping looks
+/// up nine cells a point, every frame, and the standard hasher, made to withstand chosen keys,
+/// takes most of that time; cells are where points lie, not keys anyone picks against it.
+#[derive(Default)]
+pub struct CellHasher(u64);
+
+impl std::hash::Hasher for CellHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b));
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_i64(&mut self, v: i64) {
+        self.write_u64(v as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// A cluster's first point, the sum of its points and how many it has.
@@ -252,7 +281,7 @@ impl ClusterGrouping {
     /// Grouping at `distance` in the plane's unit (held above 0).
     pub fn new(distance: f64) -> Self {
         let distance = if distance.is_finite() && distance > 0.0 { distance } else { f64::MIN_POSITIVE };
-        ClusterGrouping { distance, groups: Vec::new(), cells: Default::default() }
+        ClusterGrouping { distance, groups: Vec::new(), cells: Default::default(), before: Vec::new() }
     }
 
     /// Adds a point: the cluster it went to, or None for one with no place.
@@ -261,13 +290,16 @@ impl ClusterGrouping {
             return None;
         }
         let d = self.distance;
-        let cell = |v: f64| (v / d).floor().clamp(i64::MIN as f64 + 2.0, i64::MAX as f64 - 2.0) as i64;
+        // Held a step inside i64's range, so that a cell's neighbours exist (a far coordinate saturates).
+        let cell = |v: f64| ((v / d).floor() as i64).clamp(i64::MIN + 1, i64::MAX - 1);
         let (cx, cy) = (cell(x), cell(y));
         let mut best: Option<(f64, usize)> = None;
         for i in cx - 1..=cx + 1 {
             for j in cy - 1..=cy + 1 {
-                for &k in self.cells.get(&(i, j)).into_iter().flatten() {
-                    let g = &self.groups[k];
+                let mut at = self.cells.get(&(i, j)).copied();
+                while let Some(k) = at {
+                    at = self.before.get(k).copied().filter(|b| *b != usize::MAX);
+                    let Some(g) = self.groups.get(k) else { break };
                     if (g.first.0 - x).abs() > d || (g.first.1 - y).abs() > d {
                         continue;
                     }
@@ -281,15 +313,17 @@ impl ClusterGrouping {
         }
         Some(match best {
             Some((_, k)) => {
-                let g = &mut self.groups[k];
-                g.sum = (g.sum.0 + x, g.sum.1 + y);
-                g.count = g.count.saturating_add(1);
+                if let Some(g) = self.groups.get_mut(k) {
+                    g.sum = (g.sum.0 + x, g.sum.1 + y);
+                    g.count = g.count.saturating_add(1);
+                }
                 k
             }
             None => {
+                let k = self.groups.len();
                 self.groups.push(ClusterAt { first: (x, y), sum: (x, y), count: 1 });
-                self.cells.entry((cx, cy)).or_default().push(self.groups.len() - 1);
-                self.groups.len() - 1
+                self.before.push(self.cells.insert((cx, cy), k).unwrap_or(usize::MAX));
+                k
             }
         })
     }
@@ -300,15 +334,14 @@ impl ClusterGrouping {
     }
 }
 
-/// The point a feature is clustered by: a point's own, a multipoint's middle; none for another
-/// shape.
+/// The point a feature is clustered by: a point's own, or a multipoint's one point; none for a
+/// multipoint of several or another shape, which is drawn as it is.
 pub fn cluster_point(g: &rustgis_data::Geometry) -> Option<rustgis_data::Coord> {
     match g {
         rustgis_data::Geometry::Point(c) => Some(*c),
-        rustgis_data::Geometry::MultiPoint(v) if !v.is_empty() => {
-            let n = v.len() as f64;
-            Some(rustgis_data::Coord::new(v.iter().map(|c| c.x).sum::<f64>() / n, v.iter().map(|c| c.y).sum::<f64>() / n))
-        }
+        rustgis_data::Geometry::MultiPoint(v) if v.len() == 1 => Some(v[0]),
+        // A multipoint of several points is drawn as it is: one place for all would hide those
+        // apart from the others under a cluster's circle.
         _ => None,
     }
 }

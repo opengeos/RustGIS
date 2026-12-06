@@ -348,8 +348,18 @@ fn at_point(s: &mut Session, p: &Value) -> CmdResult {
     let m = mode(p);
     match hit(s, p)? {
         Some((id, row)) => {
-            set(s, id, vec![row], m);
-            Ok(json!({"layer": id, "row": row}))
+            // A click on a cluster's circle selects all its points (#882 piece 8c).
+            let scale = s.scale();
+            match s.map_mut().cluster_members(id, row, scale) {
+                Some(rows) => {
+                    set(s, id, rows.clone(), m);
+                    Ok(json!({"layer": id, "row": row, "rows": rows}))
+                }
+                None => {
+                    set(s, id, vec![row], m);
+                    Ok(json!({"layer": id, "row": row}))
+                }
+            }
         }
         None => {
             if m == Mode::New {

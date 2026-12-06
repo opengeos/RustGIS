@@ -97,3 +97,27 @@ fn a_selected_point_rings_its_cluster() {
     let ring = at(&picked, 6);
     assert!(blank(at(&plain, 7)) && ring.blue() > 200 && ring.green() > 200 && ring.red() < 120, "{ring:?}");
 }
+
+/// In a turned view, a cluster's number reads upright, as labels do, not turned with the map.
+#[test]
+fn a_clusters_number_stays_upright_when_the_map_turns() {
+    let green = Rgba::rgb(0, 255, 0);
+    let c = Cluster { distance: 40.0, size: 60.0, fill: Some(Rgba::rgb(255, 255, 255)), count: Some(green), ..Cluster::default() };
+    // Eleven points together: "11", wider than tall.
+    let px: Vec<f64> = (0..11).map(|i| i as f64 - 5.0).collect();
+    for bearing in [0.0, 90.0, 180.0] {
+        let mut m = points(&px, c.clone());
+        let mut v = view(10.0);
+        v.camera.bearing = bearing;
+        let r = render(&mut m, &v).unwrap();
+        let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        for (i, p) in r.pixmap.pixels().iter().enumerate() {
+            if p.green() > 200 && p.red() < 80 && p.blue() < 80 {
+                let (x, y) = ((i % 200) as i32, (i / 200) as i32);
+                (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+            }
+        }
+        assert!(x1 > x0 && y1 > y0, "no number drawn at {bearing}°");
+        assert!(x1 - x0 > y1 - y0, "at {bearing}°: {}×{} px, turned", x1 - x0, y1 - y0);
+    }
+}

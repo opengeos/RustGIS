@@ -122,3 +122,62 @@ fn clusters_say_nothing_of_diagrams_or_sizes() {
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|t| t.contains("diagram doesn't show")), "{said:?}");
 }
+
+/// A QGIS style with a renderer of its own takes a clustered layer's clusters away, as in QGIS,
+/// where the cluster renderer is the layer's renderer: said.
+#[test]
+fn a_qgis_renderer_replaces_the_clusters_said() {
+    let mut s = world();
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "cluster"})).unwrap();
+    let qml = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/qml/renderer-singleSymbol.qml"),
+    )
+    .unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "Cities", "text": qml})).unwrap();
+    assert_eq!(s.map().layer_by_name("Cities").unwrap().aggregation, None, "{r}");
+    assert!(r["notes"].to_string().contains("the layer's point clusters, which its renderer takes the place of"), "{r}");
+}
+
+/// A click on a cluster's circle selects all its points, a rectangle reaching it too; a click on
+/// a point alone selects it alone.
+#[test]
+fn a_click_on_a_cluster_selects_its_points() {
+    let mut s = world();
+    let geojson = r#"{"type":"FeatureCollection","features":[
+        {"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[10.0,0.0]}},
+        {"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[10.05,0.0]}},
+        {"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[40.0,0.0]}}]}"#;
+    s.run("layer.addDataText", &json!({"fileName": "wells.geojson", "text": geojson})).unwrap();
+    s.run("layer.aggregation", &json!({"layer": "wells", "shape": "cluster"})).unwrap();
+    let selected = |s: &Session| s.map().layer_by_name("wells").unwrap().selection.clone();
+    let r = s.run("select.atPoint", &json!({"lon": 10.025, "lat": 0.0})).unwrap();
+    assert_eq!(r["rows"], json!([0, 1]), "{r}");
+    assert_eq!(selected(&s), vec![0, 1]);
+    let r = s.run("select.atPoint", &json!({"lon": 40.0, "lat": 0.0})).unwrap();
+    assert_eq!((r["row"].clone(), r.get("rows")), (json!(2), None), "{r}");
+    assert_eq!(selected(&s), vec![2]);
+    s.run("select.byRect", &json!({"minLon": 9.9, "minLat": -0.5, "maxLon": 10.2, "maxLat": 0.5})).unwrap();
+    assert_eq!(selected(&s), vec![0, 1]);
+}
+
+/// Clusters edited by hand out of range open drawing, their distance and size held to their
+/// ranges, and say so; in range, nothing is said.
+#[test]
+fn hand_edited_clusters_out_of_range_are_said_on_open() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../schema/fixtures/point_clusters.rgis")).unwrap();
+    let said = |text: &serde_json::Value| -> Vec<String> {
+        let mut p = Project::from_json(&text.to_string()).unwrap();
+        p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect()
+    };
+    assert!(!said(&fixture).iter().any(|t| t.contains("clusters' distance")));
+    let mut text = fixture.clone();
+    let layer = text["maps"][0]["layers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|l| l["aggregation"]["cluster"].is_object())
+        .expect("a clustered layer in the fixture");
+    layer["aggregation"]["cluster"]["distance"] = json!(5000.0);
+    let said = said(&text);
+    assert!(said.iter().any(|t| t.contains("clusters' distance or symbol size is out of range")), "{said:?}");
+}

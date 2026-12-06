@@ -100,8 +100,6 @@ impl AggregationBins {
 #[derive(Default)]
 pub(crate) struct ClusterGroups {
     grouping: Option<ClusterGrouping>,
-    /// Whether the plane is the picture's pixels (the globe), not the map's coordinates.
-    screen: bool,
     /// By cluster: its points' colour while they share one (None once they don't), and whether
     /// any of them is selected.
     fills: Vec<Option<Rgba>>,
@@ -109,26 +107,21 @@ pub(crate) struct ClusterGroups {
 }
 
 impl ClusterGroups {
-    /// Groups a chunk's drawn points (`rows`) at `distance` in the plane of `geoms` (the map's
-    /// coordinates; with `screen`, the picture's pixels, as `ctx` places them): each point that
-    /// joins another is left out of `rows`, so the layer draws only those alone. `fill` gives a
-    /// row's colour, `selected` whether it is selected.
+    /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates (those of
+    /// `geoms`): each point that joins another is left out of `rows`, so the layer draws only
+    /// those alone. `fill` gives a row's colour, `selected` whether it is selected.
     ///
     /// A layer read in parts groups each part's points with the clusters before it: a point
     /// alone in its part, drawn with it, that a later part's point joins stays drawn, under its
     /// cluster's symbol (the user guide says so).
-    #[expect(clippy::too_many_arguments, reason = "the chunk's points and rows, the plane, and the colour and selection of each")]
     pub fn add(
         &mut self,
-        ctx: &Ctx,
         geoms: &[Option<&Geometry>],
         rows: &mut [bool],
         distance: f64,
-        screen: bool,
         fill: impl Fn(usize) -> Rgba,
         selected: impl Fn(usize) -> bool,
     ) {
-        self.screen = screen;
         let grouping = self.grouping.get_or_insert_with(|| ClusterGrouping::new(distance));
         // The cluster each of the chunk's points went to, to leave out those not alone.
         let mut joined: Vec<(usize, usize)> = Vec::new();
@@ -137,25 +130,21 @@ impl ClusterGroups {
             if rows.get(row) != Some(&true) {
                 continue;
             }
-            let (x, y) = if screen {
-                let (x, y) = ctx.px(c);
-                (x as f64, y as f64)
-            } else {
-                (c.x, c.y)
-            };
-            let Some(k) = grouping.add(x, y) else { continue };
+            let Some(k) = grouping.add(c.x, c.y) else { continue };
             let colour = fill(row);
             if k == self.fills.len() {
                 self.fills.push(Some(colour));
                 self.selected.push(false);
-            } else if self.fills[k] != Some(colour) {
-                self.fills[k] = None;
+            } else if let Some(f) = self.fills.get_mut(k).filter(|f| **f != Some(colour)) {
+                *f = None;
             }
-            self.selected[k] |= selected(row);
+            if let Some(s) = self.selected.get_mut(k) {
+                *s |= selected(row);
+            }
             joined.push((row, k));
         }
         for (row, k) in joined {
-            if grouping.groups()[k].count > 1 {
+            if grouping.groups().get(k).is_some_and(|g| g.count > 1) {
                 rows[row] = false;
             }
         }
@@ -163,34 +152,25 @@ impl ClusterGroups {
 
     /// Draws the clusters of more than one point: `c`'s circle at the middle of their points,
     /// filled with their shared colour (else `c`'s fill, else `base`'s), ringed in the
-    /// selection's colour when one of its points is selected, the number of them written on it.
-    pub fn draw(&self, pm: &mut Canvas, ctx: &Ctx, c: &rustgis_map::effects::Cluster, base: Rgba) {
+    /// selection's colour when one of its points is selected, the number of them written on it,
+    /// turned by `turn` (radians, clockwise) to read upright in a turned view.
+    pub fn draw(&self, pm: &mut Canvas, ctx: &Ctx, c: &rustgis_map::effects::Cluster, base: Rgba, turn: f32) {
         let Some(grouping) = &self.grouping else { return };
         let (_, size) = c.drawn();
         let reach = size as f32 * ctx.ppp;
         let (w, h) = (pm.width() as f32, pm.height() as f32);
         for (k, gr) in grouping.groups().iter().enumerate().filter(|(_, g)| g.count > 1) {
             let (mx, my) = gr.middle();
-            let (x, y) = if self.screen { (mx as f32, my as f32) } else { ctx.px(rustgis_data::Coord::new(mx, my)) };
+            let (x, y) = ctx.px(rustgis_data::Coord::new(mx, my));
             if !(x.is_finite() && y.is_finite()) || x < -reach || y < -reach || x > w + reach || y > h + reach {
                 continue;
             }
-            let fill = c.fill.or(self.fills[k]).unwrap_or(base);
+            let fill = c.fill.or(self.fills.get(k).copied().flatten()).unwrap_or(base);
             let s = Symbol { fill, stroke: c.outline, stroke_width: 0.5, size: size as f32, marker: rustgis_map::Marker::Circle };
-            let _ = crate::draw_marker(pm, x, y, &s, 1.0, self.selected[k].then_some(crate::SELECTION), ctx.ppp);
+            let _ = crate::draw_marker(pm, x, y, &s, 1.0, self.selected.get(k).is_some_and(|s| *s).then_some(crate::SELECTION), ctx.ppp);
             if let Some(colour) = c.count {
                 let text = gr.count.to_string();
-                crate::text::text_at(
-                    pm,
-                    &text,
-                    x,
-                    y,
-                    (0.8 * size) as f32 * 1.33 * ctx.ppp,
-                    colour,
-                    false,
-                    crate::text::Align::Center,
-                    false,
-                );
+                crate::text::text_turned_at(pm, &text, x, y, (0.8 * size) as f32 * 1.33 * ctx.ppp, colour, turn);
             }
         }
     }

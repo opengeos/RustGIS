@@ -1288,6 +1288,32 @@ pub fn text_at(pm: &mut Canvas, text: &str, x: f32, y: f32, px_size: f32, color:
     draw_text(pm, text, cx, y, px_size, color, bold, (0.0, 0.0));
 }
 
+/// Draws one line of text centred at pixel position (`x`, `y`), `px_size` pixels tall, turned by
+/// `angle` (radians, clockwise) about that place; [`text_at`] when it isn't turned.
+pub fn text_turned_at(pm: &mut Canvas, text: &str, x: f32, y: f32, px_size: f32, color: Rgba, angle: f32) {
+    if angle == 0.0 || !angle.is_finite() {
+        text_at(pm, text, x, y, px_size, color, false, Align::Center, false);
+        return;
+    }
+    if pm.is_recording() {
+        // Kept turned: the upright text's glyphs with the turn as their transform.
+        pm.with_transform(Transform::from_rotate_at(angle.to_degrees(), x, y), |c| {
+            text_at(c, text, x, y, px_size, color, false, Align::Center, false);
+        });
+        return;
+    }
+    // Drawn upright on a picture of its own, placed turned.
+    let side = (measure(text, px_size / 1.33, false).max(px_size) + 2.0 * px_size).ceil();
+    if !(side.is_finite() && side <= 4096.0) {
+        return;
+    }
+    let Some(mut pic) = Canvas::new(side as u32, side as u32) else { return };
+    text_at(&mut pic, text, side / 2.0, side / 2.0, px_size, color, false, Align::Center, false);
+    let t = Transform::from_translate(-side / 2.0, -side / 2.0).post_rotate(angle.to_degrees()).post_translate(x, y);
+    let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..tiny_skia::PixmapPaint::default() };
+    pm.draw_pixmap(0, 0, pic.pixmap().as_ref(), &paint, t, None);
+}
+
 /// A glyph [`shape`] lays out: its face, glyph, pen position and character.
 type Shaped = (&'static FontRef<'static>, GlyphId, f32, char);
 
