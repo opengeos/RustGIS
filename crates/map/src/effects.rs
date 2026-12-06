@@ -220,6 +220,99 @@ impl Cluster {
     }
 }
 
+/// Points grouped into clusters as QGIS's point cluster renderer groups them, in a plane of any
+/// unit (a map's coordinates, or a picture's pixels): in the order they are added, a point joins
+/// the cluster whose first point lies within the distance of it across and down, the one whose
+/// middle is nearest when more do, else it starts one. The drawing ([`Cluster`]) and the map's
+/// hit tests ([`crate::Map::hits_at`], [`crate::Map::hits_in`]) group with it alike.
+pub struct ClusterGrouping {
+    distance: f64,
+    groups: Vec<ClusterAt>,
+    /// The clusters by the cell of their first point, cells `distance` across.
+    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+}
+
+/// A cluster's first point, the sum of its points and how many it has.
+#[derive(Clone, Copy, Debug)]
+pub struct ClusterAt {
+    pub first: (f64, f64),
+    pub sum: (f64, f64),
+    pub count: u32,
+}
+
+impl ClusterAt {
+    /// The middle of its points, where its symbol is drawn.
+    pub fn middle(&self) -> (f64, f64) {
+        let n = self.count.max(1) as f64;
+        (self.sum.0 / n, self.sum.1 / n)
+    }
+}
+
+impl ClusterGrouping {
+    /// Grouping at `distance` in the plane's unit (held above 0).
+    pub fn new(distance: f64) -> Self {
+        let distance = if distance.is_finite() && distance > 0.0 { distance } else { f64::MIN_POSITIVE };
+        ClusterGrouping { distance, groups: Vec::new(), cells: Default::default() }
+    }
+
+    /// Adds a point: the cluster it went to, or None for one with no place.
+    pub fn add(&mut self, x: f64, y: f64) -> Option<usize> {
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        let d = self.distance;
+        let cell = |v: f64| (v / d).floor().clamp(i64::MIN as f64 + 2.0, i64::MAX as f64 - 2.0) as i64;
+        let (cx, cy) = (cell(x), cell(y));
+        let mut best: Option<(f64, usize)> = None;
+        for i in cx - 1..=cx + 1 {
+            for j in cy - 1..=cy + 1 {
+                for &k in self.cells.get(&(i, j)).into_iter().flatten() {
+                    let g = &self.groups[k];
+                    if (g.first.0 - x).abs() > d || (g.first.1 - y).abs() > d {
+                        continue;
+                    }
+                    let (mx, my) = g.middle();
+                    let dist = (mx - x).powi(2) + (my - y).powi(2);
+                    if best.is_none_or(|(b, _)| dist < b) {
+                        best = Some((dist, k));
+                    }
+                }
+            }
+        }
+        Some(match best {
+            Some((_, k)) => {
+                let g = &mut self.groups[k];
+                g.sum = (g.sum.0 + x, g.sum.1 + y);
+                g.count = g.count.saturating_add(1);
+                k
+            }
+            None => {
+                self.groups.push(ClusterAt { first: (x, y), sum: (x, y), count: 1 });
+                self.cells.entry((cx, cy)).or_default().push(self.groups.len() - 1);
+                self.groups.len() - 1
+            }
+        })
+    }
+
+    /// The clusters, in the order they were started.
+    pub fn groups(&self) -> &[ClusterAt] {
+        &self.groups
+    }
+}
+
+/// The point a feature is clustered by: a point's own, a multipoint's middle; none for another
+/// shape.
+pub fn cluster_point(g: &rustgis_data::Geometry) -> Option<rustgis_data::Coord> {
+    match g {
+        rustgis_data::Geometry::Point(c) => Some(*c),
+        rustgis_data::Geometry::MultiPoint(v) if !v.is_empty() => {
+            let n = v.len() as f64;
+            Some(rustgis_data::Coord::new(v.iter().map(|c| c.x).sum::<f64>() / n, v.iter().map(|c| c.y).sum::<f64>() / n))
+        }
+        _ => None,
+    }
+}
+
 /// The smallest and largest heat map radius in points, and in metres.
 pub const HEAT_RADIUS_POINTS: (f64, f64) = (1.0, 200.0);
 pub const HEAT_RADIUS_METRES: (f64, f64) = (0.01, 1_000_000.0);

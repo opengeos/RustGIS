@@ -206,10 +206,12 @@ fn by_rect(s: &mut Session, p: &Value) -> CmdResult {
     // that reach into the requested rectangle.
     if !matches!(s.map().flat(), rustgis_map::projection::Flat::Mercator) {
         for (id, rows) in &mut hits {
+            // A cluster's points are selected by its circle, wherever they lie (#882 piece 8c).
+            let clustered = s.map_mut().clustered_rows(*id, scale);
             if let Some(l) = s.map().layer(*id) {
                 // The rectangle in the layer's own coordinates, as its features' boxes are.
                 let own = l.dataset.extent_from_lonlat(&ll);
-                rows.retain(|r| l.dataset.features.geometry(*r).is_some_and(|g| g.extent().intersects(&own)));
+                rows.retain(|r| clustered.contains(r) || l.dataset.features.geometry(*r).is_some_and(|g| g.extent().intersects(&own)));
             }
         }
         hits.retain(|(_, rows)| !rows.is_empty());

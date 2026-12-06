@@ -6401,11 +6401,13 @@ fn render_frame(
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             if let Some(c) = layer.clusters() {
-                let (distance, size) = c.drawn();
+                // In the map's coordinates, as the map's hit tests group them; on the globe, in
+                // the picture's pixels.
+                let (points, _) = c.drawn();
+                let distance = if globe.is_some() { points * ctx.ppp as f64 } else { points * view.camera.res };
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let fill = |r: usize| styler.symbol(r).fill;
-                clusters
-                    .add((w, h), ctx, &geoms, &mut rows, distance as f32 * ctx.ppp, size as f32 * ctx.ppp, fill, |r| picked.contains(&r));
+                clusters.add(ctx, &geoms, &mut rows, distance, globe.is_some(), fill, |r| picked.contains(&r));
                 cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
             }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,

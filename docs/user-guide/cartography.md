@@ -1142,19 +1142,19 @@ map key with `"shape": "none"` or no `shape`) is refused unless it is `null`; `s
 project, map or layer file with a heat map lists the `heat-map` capability, so a RustGIS from
 before it refuses the file instead of drawing bins.
 
-**Aggregation › Clusters** draws points that lie near one another on the page as one circle with
-the number of them written on it, as QGIS's point cluster renderer does. In the layer's order, a
-point joins the cluster whose first point lies within the distance of it across and down (the one
-whose middle is nearest, if more than one does), else it starts one; a cluster's circle is drawn at
-the middle of its points. A point with no other near it is drawn as the layer draws it, with its
-own symbol, label and diagram; the points in a cluster aren't, nor are their labels (but see a
-layer read in parts, below). The clusters
-are worked out again for every view, so they follow the zoom, in the window, exports and layouts
-alike. Identify and selection reach the points themselves, and a cluster holding a selected point
-is ringed in the selection's colour. A layer read from its source in parts (a large file kept in
-place) groups each part's points with the clusters before it, so a point alone in its part that a
-later part's point joins is drawn under its cluster's circle. The **Clusters** menu beside
-**Aggregation** sets:
+**Aggregation › Clusters** draws points that lie near one another on the page as one circle with the
+number of them written on it, as QGIS's point cluster renderer does. In the layer's order, a point
+joins the cluster whose first point lies within the distance of it across and down (the one whose
+middle is nearest, if more than one does), else it starts one; a cluster's circle is drawn at the
+middle of its points. A point with no other near it is drawn as the layer draws it, with its own
+symbol, label and diagram; the points in a cluster aren't, nor are their labels (but see a layer
+read in parts, below). The clusters are worked out again for every view, so they follow the zoom, in
+the window, exports and layouts alike. Clicking a cluster's circle identifies or selects all its
+points, as a selection rectangle reaching it does; selecting by a drawn outline or a radius goes by
+where the points lie. A cluster holding a selected point is ringed in the selection's colour. A
+layer read from its source in parts (a large file kept in place) groups each part's points with the
+clusters before it, so a point alone in its part that a later part's point joins is drawn under its
+cluster's circle. The **Clusters** menu beside **Aggregation** sets:
 
 - **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
 - **Symbol size**, the circle's diameter in points (11.3 by default, QGIS's 4 mm; 4 to 100);
