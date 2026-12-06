@@ -1588,16 +1588,23 @@ fn say_report_clipped(s: &mut Session, clipped: &ClippedTexts) {
 /// layout's export says them: one `dropped.off-page` notice however many layouts have one, each
 /// element named with its layout.
 fn say_report_off_page(s: &mut Session, drawn: &std::collections::BTreeSet<usize>) {
-    let mut named = Vec::new();
+    let (mut named, mut left_out) = (Vec::new(), Vec::new());
     for li in drawn {
         let Some(layout) = s.project.layouts.get(*li) else { continue };
         let name = crate::project::short_name(&layout.name);
-        for o in rustgis_render::layout::elements_off_page(layout) {
+        for o in rustgis_render::layout::elements_off_page_placed(layout, &s.project.maps) {
             named.push(format!("\"{}\" ({}) on layout \"{name}\"", o.name, o.id));
+        }
+        // The anchored elements a page leaves out, named with their layout (#3925).
+        for e in rustgis_render::layout::anchored_hidden(layout, &s.project.maps) {
+            left_out.push(format!("{e} on layout \"{name}\""));
         }
     }
     if let Some(note) = rustgis_render::layout::named_off_page_notice(named) {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedOffPage, format!("The report: {note}").into());
+    }
+    if let Some(note) = rustgis_render::layout::anchored_hidden_notice(&left_out) {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedAnchored, format!("The report: {note}").into());
     }
 }
 

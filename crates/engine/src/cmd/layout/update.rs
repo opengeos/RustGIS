@@ -592,6 +592,17 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             BackgroundParam::Absent => None,
         }
     };
+    // Where it follows its frame's map (#3925): the keys given over those it has, or none with null.
+    let new_anchor = {
+        let l = s.project.layouts.get(li).ok_or("no layout")?;
+        let e = l.element(id).ok_or_else(|| format!("no element {id}"))?;
+        match element_anchor(p, l, e.anchor)? {
+            AnchorParam::Set(_) if !e.kind.takes_anchor() => return Err(NO_ANCHOR.into()),
+            AnchorParam::Set(a) => Some(Some(a)),
+            AnchorParam::Remove => Some(None),
+            AnchorParam::Absent => None,
+        }
+    };
     let new_columns = legend_columns_param(p)?;
     let new_names = legend_names_param(p)?;
     let new_counts = legend_counts_param(p)?;
@@ -739,6 +750,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(v) = new_background {
         e.background = v;
+    }
+    if let Some(v) = new_anchor {
+        e.anchor = v;
     }
     // A legend's, colorbar's, table's or chart's ink (#2257); null gives it the default again.
     if p.get("color").is_some()
@@ -1120,6 +1134,13 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     // Its frame drawn at another scale or width, or the text under its bar changed: a
     // publication's scale bar box measured again.
     let given = |keys: &[&str]| keys.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    // A box moved on an element that follows a place on its frame's map changes nothing it draws
+    // (#3925): said, so the move isn't taken as applied.
+    if given(&["x", "y"]) && s.project.layouts.get(li).and_then(|l| l.element(id)).is_some_and(|e| e.anchor.is_some()) {
+        s.warn(format!(
+            "layout.update: element {id} is anchored to a place on its frame's map, so \"x\" and \"y\" don't move it; change its \"anchor\", or set it to null"
+        ));
+    }
     let refit = basis.filter(|basis| {
         // Anything that changes the bar's labels or their room, a text size or unit label given
         // back (`null`) included.
