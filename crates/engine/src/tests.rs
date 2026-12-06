@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 
 use crate::{Project, Session, sample};
 
+#[path = "tests/drop_shadow.rs"]
+mod drop_shadow;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/export_own_source.rs"]
 mod export_own_source;

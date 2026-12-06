@@ -174,6 +174,7 @@ pub const CAPABILITIES: &[&str] = &[
     "label-stack",
     "label-shrink",
     "layer-raster-mask",
+    "layer-shadow",
     "layer-credit",
     "unique-keep-order",
     "tile-resampling",

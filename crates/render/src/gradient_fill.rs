@@ -513,8 +513,8 @@ fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
 }
 
 /// Blurs `s` (a `w` × `h` grid) about `radius` cells wide: three box blurs each way, close to a
-/// Gaussian.
-fn blur(s: &mut [f32], w: usize, h: usize, radius: usize) {
+/// Gaussian. Also a layer's drop shadow's ([`crate::shadow`]).
+pub(crate) fn blur(s: &mut [f32], w: usize, h: usize, radius: usize) {
     if s.len() != w * h {
         return;
     }

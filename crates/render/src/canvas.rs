@@ -155,6 +155,17 @@ impl Canvas {
         self.rec.map(|r| r.drawing)
     }
 
+    /// What a recording canvas kept, drawn back onto pixels its size (a layer's drop shadow is
+    /// cast from it, [`crate::shadow`]); `None` on one that doesn't record, or when the pixels
+    /// can't be allocated.
+    pub(crate) fn replayed(&mut self) -> Option<Pixmap> {
+        self.flush();
+        let r = self.rec.as_ref()?;
+        let mut pm = Pixmap::new(self.pm.width(), self.pm.height())?;
+        r.drawing.replay_onto(&mut pm);
+        Some(pm)
+    }
+
     /// Its width in pixels.
     pub fn width(&self) -> u32 {
         self.pm.width()

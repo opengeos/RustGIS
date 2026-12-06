@@ -542,6 +542,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-stack", command_stacks_labels),
     ("label-shrink", command_shrinks_labels),
     ("layer-raster-mask", command_masks_by_raster),
+    ("layer-shadow", command_casts_shadow),
     ("tile-resampling", command_resamples_tiles),
     ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
@@ -757,6 +758,16 @@ fn command_sets_layer_credit(id: &str, params: &Value) -> bool {
     match id {
         "layer.credit" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_layer_credit)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.shadow` step, whatever it sets (a shadow or none): an older reader has no such
+/// command, so the step would fail where it runs (#3734).
+fn command_casts_shadow(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.shadow" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_shadow)),
         _ => false,
     }
 }
@@ -2589,6 +2600,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (grib_rows(layer), "grib-rows-source"),
         // Masked by a raster's values (#3147): an older reader would draw it whole and save it so.
         (layer.raster_mask.is_some(), "layer-raster-mask"),
+        // A drop shadow (#3734): an older reader would draw the layer without it and save it so.
+        (layer.shadow.is_some(), "layer-shadow"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
@@ -2627,6 +2640,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         mut grid_color,
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
+    let mut shadow = false;
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -2700,6 +2714,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         rows |= map.layers.iter().any(grib_rows);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
+        shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
         shared |= shares_embedded_files(map);
@@ -2737,6 +2752,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (zarr, "zarr-window"),
         (rows, "grib-rows-source"),
         (raster_mask, "layer-raster-mask"),
+        (shadow, "layer-shadow"),
         (credit, "layer-credit"),
         (class_order, UNIQUE_KEEP_ORDER),
         (guided, "label-guide"),
@@ -4249,6 +4265,8 @@ mod tests {
             (&["layer-raster-mask"], "layer.mask", json!({"mask": {"raster": "Slope", "min": 25}})),
             (&[], "layer.mask", json!({"mask": "Countries"})),
             (&[], "layer.mask", json!({"mask": null})),
+            (&["layer-shadow"], "layer.shadow", json!({"dx": 2})),
+            (&["layer-shadow"], "layer.shadow", json!({"off": true})),
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),

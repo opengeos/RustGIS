@@ -1,0 +1,106 @@
+//! `layer.shadow`: a vector layer's drop shadow (#3734).
+
+use rustgis_map::effects::DropShadow;
+use serde_json::json;
+
+use crate::{Project, Session};
+
+fn shadow(s: &Session, layer: &str) -> Option<DropShadow> {
+    s.map().layer_by_name(layer).unwrap().shadow
+}
+
+#[test]
+fn layer_shadow_sets_changes_and_removes_a_shadow() {
+    let mut s = super::world();
+    let r = s.run("layer.shadow", &json!({"layer": "Countries"})).unwrap();
+    assert_eq!(shadow(&s, "Countries"), Some(DropShadow::default()), "the defaults when none is given");
+    assert_eq!(r["shadow"], json!({"dx": 1.0, "dy": 1.5, "blur": 2.0, "color": "#000000", "opacity": 0.5}));
+    // Saved, it is named for a reader that would draw the layer without it.
+    assert_eq!(serde_json::to_value(&s.project).unwrap()["requires"], json!(["layer-shadow"]));
+    // A key left out, or null, keeps the shadow's value.
+    s.run("layer.shadow", &json!({"layer": "Countries", "dx": -3, "blur": "4", "color": "#204060", "opacity": null})).unwrap();
+    let want = DropShadow { dx: -3.0, blur: 4.0, color: rustgis_map::Rgba::rgb(0x20, 0x40, 0x60), ..DropShadow::default() };
+    assert_eq!(shadow(&s, "Countries"), Some(want));
+    s.run("layer.shadow", &json!({"layer": "Countries", "off": true})).unwrap();
+    assert_eq!(shadow(&s, "Countries"), None);
+    // Left out when off: the project is saved as before.
+    assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none_or(|r| r == &json!([])));
+    let layer = serde_json::to_value(s.map().layer_by_name("Countries").unwrap()).unwrap();
+    assert!(layer.get("shadow").is_none(), "{layer}");
+    // An undo step each.
+    s.run("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_eq!(shadow(&s, "Countries"), Some(want));
+}
+
+#[test]
+fn a_shadow_that_cant_be_drawn_is_refused_and_changes_nothing() {
+    let mut s = super::world();
+    s.run("layer.shadow", &json!({"layer": "Countries", "dx": 2})).unwrap();
+    let (before, depth) = (shadow(&s, "Countries"), s.undo_depth());
+    for (bad, says) in [
+        (json!({"dx": 101}), "dx and dy are -100 to 100 points"),
+        (json!({"dy": 1e20}), "dx and dy are -100 to 100 points"),
+        (json!({"dy": -100.5}), "dx and dy are -100 to 100 points"),
+        (json!({"blur": -1}), "blur is 0 to 50 points"),
+        (json!({"blur": 51}), "blur is 0 to 50 points"),
+        (json!({"opacity": 50}), "opacity is 0 to 1"),
+        (json!({"dx": "far"}), "dx is a number"),
+        (json!({"blur": false}), "blur is a number"),
+        (json!({"opacity": [1]}), "opacity is a number"),
+        (json!({"color": "#00000080"}), "color must be \"#RRGGBB\""),
+        (json!({"color": 3}), "color must be \"#RRGGBB\" or null"),
+        (json!({"off": "yes"}), "off is true or false"),
+        (json!({"off": true, "blur": 3}), "blur can't be given with \"off\": true"),
+    ] {
+        let mut p = bad.clone();
+        p["layer"] = json!("Countries");
+        let err = s.run("layer.shadow", &p).expect_err(&bad.to_string());
+        assert!(err.contains(says), "{bad}: {err}");
+    }
+    assert_eq!((shadow(&s, "Countries"), s.undo_depth()), (before, depth), "nothing changed");
+    // A raster casts none.
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": super::dem_b64()})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
+    let err = s.run("layer.shadow", &json!({"layer": dem})).unwrap_err();
+    assert!(err.contains("works on feature layers, not rasters"), "{err}");
+    assert_eq!(s.map().layer_by_name(&dem).unwrap().shadow, None);
+}
+
+/// The fixture opens with its shadow; one edited by hand out of range is said on open and kept as
+/// saved until the shadow is next changed.
+#[test]
+fn a_saved_shadow_opens_and_one_out_of_range_is_said() {
+    let text = include_str!("../../../../schema/fixtures/layer_shadow.rgis");
+    let mut p = Project::from_json(text).unwrap();
+    assert_eq!(p.maps[0].layers[0].shadow, Some(DropShadow::default()));
+    let said: Vec<String> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+    assert!(!said.iter().any(|t| t.contains("shadow")), "{said:?}");
+
+    let mut text: serde_json::Value = serde_json::from_str(text).unwrap();
+    text["maps"][0]["layers"][0]["shadow"]["blur"] = json!(80.0);
+    let mut p = Project::from_json(&text.to_string()).unwrap();
+    let said: Vec<String> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+    let want = "1 layer(s) ('Huts'): the drop shadow's offset, blur or opacity is out of range, so it is drawn held to its range (the next change to the shadow keeps that)";
+    assert_eq!(said.iter().filter(|t| t.contains("shadow")).collect::<Vec<_>>(), [want], "{said:?}");
+    let saved = p.maps[0].layers[0].shadow.unwrap();
+    assert_eq!((saved.blur, saved.drawn().blur), (80.0, 50.0));
+    // The next change keeps what it draws with.
+    let mut s = Session::new(p);
+    s.run("layer.shadow", &json!({"layer": "Huts", "dx": 3})).unwrap();
+    assert_eq!(shadow(&s, "Huts").map(|d| (d.dx, d.blur)), Some((3.0, 50.0)));
+}
+
+/// A shadow saved with a raster layer isn't drawn, and that is said once, with the layer's name;
+/// a feature layer's shadow in range says nothing.
+#[test]
+fn a_raster_layers_saved_shadow_is_said() {
+    let mut s = super::world();
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": super::dem_b64()})).unwrap();
+    s.run("layer.shadow", &json!({"layer": "Countries"})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().id;
+    s.map_mut().layer_mut(dem).unwrap().shadow = Some(DropShadow::default());
+    let name = s.map().layer(dem).unwrap().name.clone();
+    let said: Vec<String> = crate::project::label_losses::hidden(s.map().layers.iter()).into_iter().map(|(_, m)| m).collect();
+    let want = format!("1 layer(s) ('{name}'): a raster layer casts no drop shadow, so the one saved with it isn't drawn");
+    assert_eq!(said.iter().filter(|t| t.contains("shadow")).collect::<Vec<_>>(), [&want], "{said:?}");
+}

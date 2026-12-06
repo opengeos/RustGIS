@@ -60,6 +60,7 @@ fn bare(layer: &Layer) -> Layer {
         blend,
         mask,
         raster_mask,
+        shadow,
         display_filters,
         aggregation,
         extrusion,
@@ -135,6 +136,7 @@ fn bare(layer: &Layer) -> Layer {
         blend: *blend,
         mask: mask.clone(),
         raster_mask: raster_mask.clone(),
+        shadow: *shadow,
         display_filters: display_filters.clone(),
         aggregation: aggregation.clone(),
         extrusion: extrusion.clone(),
@@ -241,6 +243,7 @@ impl LayerLook {
             blend,
             mask,
             raster_mask,
+            shadow,
             display_filters,
             aggregation,
             extrusion,
@@ -308,6 +311,7 @@ impl LayerLook {
             && *blend == layer.blend
             && *mask == layer.mask
             && *raster_mask == layer.raster_mask
+            && *shadow == layer.shadow
             && *display_filters == layer.display_filters
             && *aggregation == layer.aggregation
             && *extrusion == layer.extrusion

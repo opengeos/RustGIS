@@ -38,6 +38,7 @@ pub mod post;
 mod raster;
 pub mod raster_export;
 pub mod report;
+mod shadow;
 mod single_image;
 mod square_labels;
 mod stroke_paths;
@@ -2420,6 +2421,17 @@ pub(crate) fn flush_acc(pm: &mut Pixmap, cmds: &mut Vec<gpu_scene::DrawCmd>, dir
     Some(())
 }
 
+/// Draws layer `name`'s drop shadow, if it has one, under what `target` holds of it (its features,
+/// bins or heat map, extrusions, shore band); when the pictures it needs can't be allocated, the
+/// layer is left without it, and that is said.
+fn cast_shadow(target: &mut Canvas, shadow: Option<&rustgis_map::effects::DropShadow>, name: &str, ppp: f32) {
+    if let Some(s) = shadow
+        && !shadow::under(target, s, ppp)
+    {
+        approximations::shadow_left_out(name);
+    }
+}
+
 /// Places a see-through layer's own picture over what is drawn so far, at its `opacity`
 /// ([`GPU_ALONE`]): the accumulator flushed first, which `runs` doesn't count, as the layer would
 /// have been composited into it.
@@ -3978,8 +3990,8 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
 }
 
 /// Whether a turned or tilted `view` of `map` may be drawn on the GPU ([`gpu_turned`]): only
-/// what the GPU draws itself shows (no tiles, rasters, see-through, masked, swiped or blended
-/// layers, aggregations, graphics or stacked line strokes; no view effects; extrusions only
+/// what the GPU draws itself shows (no tiles, rasters, see-through, masked, swiped, blended or
+/// shadowed layers, aggregations, graphics or stacked line strokes; no view effects; extrusions only
 /// stand up in a tilted one; nor characters or images standing up, which the GPU has no
 /// template for). A cheap check made before any drawing; labels with icons can still decline
 /// the scene once it is drawn.
@@ -4004,6 +4016,7 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
             && l.mask.is_none()
             && l.raster_mask.is_none()
             && l.blend == rustgis_map::effects::Blend::Normal
+            && l.shadow.is_none()
             && map.swipe.is_none_or(|(id, _)| id != l.id)
             && l.aggregation.is_none()
             && !l.graphics
@@ -4339,8 +4352,8 @@ const MAX_UPRIGHT_POINTS: usize = 50_000;
 const UPRIGHT_SCALE: (f64, f64) = (0.25, 2.0);
 
 /// Whether a tilted view of `map` stands `layer`'s point markers up, facing the viewer (as
-/// MapLibre's circles do), rather than drawing them flat on the ground. A masked, swiped or
-/// blended layer, an aggregation, graphics or a diagram keep theirs on the ground.
+/// MapLibre's circles do), rather than drawing them flat on the ground. A masked, swiped,
+/// blended or shadowed layer, an aggregation, graphics or a diagram keep theirs on the ground.
 fn stands_up(map: &Map, layer: &rustgis_map::Layer) -> bool {
     // Complete sources must use their total, never the pan-dependent interaction sample.
     // An unknown total conservatively uses complete ground-marker traversal.
@@ -4355,6 +4368,7 @@ fn stands_up(map: &Map, layer: &rustgis_map::Layer) -> bool {
         && layer.mask.is_none()
         && layer.raster_mask.is_none()
         && layer.blend == rustgis_map::effects::Blend::Normal
+        && layer.shadow.is_none()
         && map.swipe.is_none_or(|(id, _)| id != layer.id)
         // Marks and turned markers stay on the ground, drawn as the flat map draws them.
         && !layer.has_strokes()
@@ -5993,8 +6007,11 @@ fn render_frame(
         let opacity = layer.opacity() * group_opacity.get(&layer.id).copied().unwrap_or(1.0);
         let mask = masks.iter().find(|(id, _)| *id == layer.id).map(|(_, m)| m);
         let (blend, layer_blend) = (blend_mode(layer.blend), layer.blend);
-        // Drawn on its own and composited when it is see-through, masked or blended.
-        let offscreen = opacity < 0.999 || mask.is_some() || layer.blend != rustgis_map::effects::Blend::Normal;
+        // A vector layer's drop shadow (#3734), cast from its own drawing.
+        let drop_shadow = layer.shadow.filter(|_| layer.raster.is_none());
+        // Drawn on its own and composited when it is see-through, masked, blended or casts a
+        // shadow.
+        let offscreen = opacity < 0.999 || mask.is_some() || layer.blend != rustgis_map::effects::Blend::Normal || drop_shadow.is_some();
         // On the GPU, a picture of its own placed at its opacity (see `GPU_ALONE`).
         let gpu_own = gpu && offscreen && mask.is_none() && layer.blend == rustgis_map::effects::Blend::Normal && gpu_alone < GPU_ALONE;
         let composite = |pm: &mut Canvas, target: &Pixmap| {
@@ -6765,6 +6782,7 @@ fn render_frame(
                     layer_drew = true;
                 }
                 if !direct {
+                    cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
                     if target.is_recording() {
                         if let Some(empty) = Canvas::new(1, 1) {
                             pm.place(std::mem::replace(&mut target, empty), Transform::identity(), opacity, layer_blend, None);
@@ -8538,6 +8556,7 @@ fn render_frame(
                 layer_drew = true;
             }
             if !direct {
+                cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
                 if target.is_recording() {
                     pm.place(target, Transform::identity(), opacity, layer_blend, None);
                 } else if gpu_own {

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use ab_glyph::{Font, FontRef, GlyphId};
 use rustgis_map::effects::Blend;
-#[cfg(test)]
 use tiny_skia::Pixmap;
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Path, PixmapRef, Transform};
 
@@ -378,6 +377,15 @@ impl Drawing {
         }
     }
 
+    /// Draws what is kept so far back onto `pm` ([`replay`]); the items of groups still open are
+    /// drawn as they are, without the group's opacity, blend or clip.
+    pub(crate) fn replay_onto(&self, pm: &mut Pixmap) {
+        replay(&self.items, pm, Transform::identity());
+        for g in &self.open {
+            replay(&g.items, pm, g.transform);
+        }
+    }
+
     /// The items, every group ended.
     pub fn finish(mut self) -> (f32, f32, Vec<Item>) {
         while !self.open.is_empty() {
@@ -514,9 +522,9 @@ pub(crate) fn without_layers(items: Vec<Item>) -> Vec<Item> {
         .collect()
 }
 
-/// Draws `items` (moved by `base`) back onto pixels with tiny-skia: for tests comparing a
-/// recording with what the renderer draws.
-#[cfg(test)]
+/// Draws `items` (moved by `base`) back onto pixels with tiny-skia: for a layer's drop shadow
+/// cast from its recording ([`crate::shadow`]), and for tests comparing a recording with what the
+/// renderer draws.
 pub(crate) fn replay(items: &[Item], pm: &mut Pixmap, base: Transform) {
     use tiny_skia::{GradientStop, Paint, PixmapPaint, Point, SpreadMode};
     let paint = |c: Color| {
