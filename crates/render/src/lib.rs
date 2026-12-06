@@ -1489,6 +1489,11 @@ impl Ctx<'_> {
     /// offset: a dense point layer otherwise fills and strokes a path for every point.
     fn stamp(&self, pm: &mut Canvas, c: Coord, s: &Symbol) {
         let (x, y) = self.px(c);
+        self.stamp_px(pm, x, y, s);
+    }
+
+    /// [`Ctx::stamp`] at a place on the picture, in its pixels.
+    pub(crate) fn stamp_px(&self, pm: &mut Canvas, x: f32, y: f32, s: &Symbol) {
         if !x.is_finite() || !y.is_finite() {
             return; // behind the globe
         }

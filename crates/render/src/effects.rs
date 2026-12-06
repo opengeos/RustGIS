@@ -298,12 +298,11 @@ impl DisplacedGroups {
         let centre = d.drawn_centre();
         let ppp = ctx.ppp;
         let (w, h) = (pm.width() as f32, pm.height() as f32);
+        // The largest symbol of all, for a group's reach before its layout is worked out.
+        let largest = self.styles.iter().map(|(s, ..)| f64::from(s.size).max(0.0)).fold(0.0, f64::max);
+        // Rings' outlines by their radius in pixels.
+        let mut rings: std::collections::HashMap<u32, Option<tiny_skia::Path>> = std::collections::HashMap::new();
         for (k, g) in groups.iter().enumerate().filter(|(_, g)| g.count > 1) {
-            let members: Vec<&(u32, u32, bool)> =
-                order.get(start[k]..start[k] + g.count as usize).unwrap_or_default().iter().filter_map(|i| self.points.get(*i)).collect();
-            let style = |p: &(u32, u32, bool)| self.styles.get(p.1 as usize);
-            let side = members.iter().filter_map(|p| style(p)).map(|(s, ..)| f64::from(s.size).max(0.0)).fold(0.0, f64::max);
-            let layout = rustgis_map::effects::displaced_layout(members.len(), side, centre, gap, d.placement);
             let (mx, my) = g.middle();
             let m = rustgis_data::Coord::new(mx, my);
             let Some(m) = (match &self.plane {
@@ -313,18 +312,33 @@ impl DisplacedGroups {
                 continue;
             };
             let (x, y) = ctx.px(m);
-            // Off the image by more than the group reaches: nothing to draw.
-            let far = layout.offsets.iter().map(|(a, b)| a.abs().max(b.abs())).fold(layout.ring.unwrap_or(0.0), f64::max);
-            let reach = ((far + side + ring_width) as f32 + 4.0) * ppp;
+            // Off the image by more than the group can reach: nothing to draw, nor to lay out.
+            let reach = (rustgis_map::effects::displaced_reach(g.count as usize, largest, centre, gap, d.placement) + ring_width) as f32
+                * ppp
+                + 4.0;
             if !(x.is_finite() && y.is_finite()) || x < -reach || y < -reach || x > w + reach || y > h + reach {
                 continue;
             }
+            let members: Vec<&(u32, u32, bool)> =
+                order.get(start[k]..start[k] + g.count as usize).unwrap_or_default().iter().filter_map(|i| self.points.get(*i)).collect();
+            let style = |p: &(u32, u32, bool)| self.styles.get(p.1 as usize);
+            let side = members.iter().filter_map(|p| style(p)).map(|(s, ..)| f64::from(s.size).max(0.0)).fold(0.0, f64::max);
+            let layout = rustgis_map::effects::displaced_layout(members.len(), side, centre, gap, d.placement);
             let at = |(dx, dy): (f64, f64)| (x + dx as f32 * ppp, y + dy as f32 * ppp);
             if let Some(colour) = d.ring.filter(|_| ring_width > 0.0) {
-                let mut pb = PathBuilder::new();
+                // A ring's outline is stroked once for its radius and filled at each group's middle:
+                // stroking it anew for each group took most of a frame of many groups.
                 if let Some(r) = layout.ring {
-                    pb.push_circle(x, y, (r as f32 * ppp).max(0.01));
+                    let px = (r as f32 * ppp).max(0.01);
+                    let outline = rings.entry(px.to_bits()).or_insert_with(|| {
+                        let circle = PathBuilder::from_circle(0.0, 0.0, px)?;
+                        circle.stroke(&Stroke { width: ring_width as f32 * ppp, ..Stroke::default() }, 1.0)
+                    });
+                    if let Some(outline) = outline {
+                        pm.fill_path(outline, &paint(colour, 1.0), FillRule::Winding, Transform::from_translate(x, y), None);
+                    }
                 }
+                let mut pb = PathBuilder::new();
                 for (a, b) in &layout.lines {
                     if let (Some(a), Some(b)) = (layout.offsets.get(*a), layout.offsets.get(*b)) {
                         let ((ax, ay), (bx, by)) = (at(*a), at(*b));
@@ -351,7 +365,10 @@ impl DisplacedGroups {
                 let Some((sym, marks, turn)) = style(p) else { continue };
                 let (px, py) = at(*off);
                 let halo = p.2.then_some(crate::SELECTION);
-                if crate::point_marks::plain(marks, *turn) {
+                if crate::point_marks::plain(marks, *turn) && halo.is_none() {
+                    // Stamped from the sprite the layer's own points use.
+                    ctx.stamp_px(pm, px, py, sym);
+                } else if crate::point_marks::plain(marks, *turn) {
                     let _ = crate::draw_marker(pm, px, py, sym, 1.0, halo, ppp);
                 } else {
                     crate::point_marks::draw(pm, px, py, sym, marks, *turn, halo, ppp);

@@ -367,6 +367,23 @@ pub struct DisplacedLayout {
     pub lines: Vec<(usize, usize)>,
 }
 
+/// How far from a group's middle, in points, any of its `n` symbols (none wider than `side`) can
+/// reach in [`displaced_layout`] by `placement`: a bound close to it, cheap enough to leave a
+/// group off the picture out before laying it out.
+pub fn displaced_reach(n: usize, side: f64, centre: f64, gap: f64, placement: Placement) -> f64 {
+    let d = side * std::f64::consts::SQRT_2;
+    let n = n as f64;
+    // Rings hold more the farther out they are, so no more than √n + 2 are needed; a grid has
+    // about √n rows and columns.
+    let steps = n.sqrt().ceil() + 2.0;
+    let far = match placement {
+        Placement::Ring => (d / 2.0).max(n * d / std::f64::consts::TAU) + gap,
+        Placement::Rings => centre + d / 2.0 + steps * (d + gap),
+        Placement::Grid => steps * (side + centre / 2.0 + gap) * std::f64::consts::SQRT_2,
+    };
+    far + d / 2.0
+}
+
 /// The layout of a group of `n` points displaced by `placement`: `side` is the largest of the
 /// group's symbols across (points), `centre` the centre symbol's size (0 when none), `gap` the
 /// points more between places. With `d` a symbol's diagonal (`side` × √2):
@@ -860,6 +877,19 @@ mod displaced_layout_tests {
         check(Placement::Rings, 0.0, &eight);
         let gapped = [(-0.5, 23.5), (20.5, 11.5), (20.5, -12.5), (-0.5, -24.5), (-20.5, -12.5), (-20.5, 11.5), (-0.5, 52.5), (-0.5, -53.5)];
         check(Placement::Rings, 2.0, &gapped);
+    }
+
+    #[test]
+    fn no_place_reaches_past_the_bound() {
+        for placement in [Placement::Ring, Placement::Rings, Placement::Grid] {
+            for n in [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 17, 25, 26, 40, 101, 500, 5000] {
+                for (side, centre, gap) in [(11.3, 5.7, 0.0), (4.0, 0.0, 20.0), (40.0, 100.0, 3.0), (0.0, 0.0, 0.0)] {
+                    let l = displaced_layout(n, side, centre, gap, placement);
+                    let far = l.offsets.iter().map(|(x, y)| x.hypot(*y)).fold(l.ring.unwrap_or(0.0), f64::max) + side / 2.0;
+                    assert!(far <= displaced_reach(n, side, centre, gap, placement), "{placement:?} {n} {side} {centre} {gap}: {far}");
+                }
+            }
+        }
     }
 
     #[test]
