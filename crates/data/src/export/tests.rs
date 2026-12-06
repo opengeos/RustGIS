@@ -235,10 +235,27 @@ fn a_streamed_export_writes_what_a_whole_export_writes() {
                 let (a, b) =
                     (d.join(format!("{format}-streamed-{}.{ext}", crs.epsg())), d.join(format!("{format}-whole-{}.{ext}", crs.epsg())));
                 let streamed = write_chunks_in(src.as_ref(), &layer, &a, crs, 2048).unwrap();
-                let left_out = crate::io::write_path_in(&whole, &b, crs).unwrap();
                 let what = format!("{format} to .{ext} in {}", crs.label());
                 if matches!(ext, "shp" | "kml" | "kmz" | "gpx") {
-                    assert_eq!((streamed.written, streamed.left_out), (whole.features.len() - left_out, left_out), "{what}");
+                    let (written, lonlat_extent) = crate::io::write_path_placed(&whole, &b, crs, &GpkgTable::default()).unwrap();
+                    let target = a.to_string_lossy();
+                    let whole_target = b.to_string_lossy();
+                    let mut format_notes =
+                        crate::io::export_losses_notes_in(&whole, ext, crate::io::name_field(&whole), &target, crs).unwrap();
+                    format_notes.extend(
+                        written.notes.into_iter().map(|note| note.map_text(|text| text.replacen(whole_target.as_ref(), &target, 1))),
+                    );
+                    let expected = Exported {
+                        written: whole.features.len() - written.left_out,
+                        left_out: written.left_out,
+                        not_utf8_in: src.text_encoding(),
+                        format_notes,
+                        lonlat_extent: Some(lonlat_extent),
+                        declaration_changes: written.declaration_changes,
+                        read_notes: src.info().notes.clone(),
+                        ..Default::default()
+                    };
+                    assert_eq!(streamed, expected, "{what}");
                     let parts: &[_] = if ext == "shp" { &["shp", "shx", "dbf", "prj", "cpg"] } else { &[ext] };
                     for part in parts {
                         let a = std::fs::read(a.with_extension(part)).unwrap();
@@ -247,6 +264,7 @@ fn a_streamed_export_writes_what_a_whole_export_writes() {
                     }
                     continue;
                 }
+                let left_out = crate::io::write_path_in(&whole, &b, crs).unwrap();
                 let unfit = streamed.unfit.clone();
                 assert!(unfit.iter().all(|n| *n == 0), "{what}: {unfit:?}");
                 let utc_dates = streamed.utc_dates.clone();
@@ -290,6 +308,46 @@ fn a_streamed_export_writes_what_a_whole_export_writes() {
             }
         }
     }
+}
+
+/// Both writers report the input's geographic extent even when projection drops a geometry.
+#[test]
+fn projected_shapefile_export_reports_the_same_extent_and_losses_in_chunks() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("places.shp");
+    let target = path.to_str().unwrap();
+    let crs = Crs::from_epsg(32631).unwrap();
+    let mut ds = Dataset::new("places", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push_next(Some(Geometry::Point(Coord::new(2.0, 48.0))), vec![Value::Text("kept".into())]);
+    ds.push_next(Some(Geometry::Point(Coord::new(3.0, 100.0))), vec![Value::Text("unplaceable".into())]);
+    let src = Runs::new(&ds, 1);
+    let streamed = write_chunks_in(&src, &ds, &path, crs, 1).unwrap();
+    let parts = ["shp", "shx", "dbf", "prj", "cpg"];
+    let bytes = parts.map(|ext| std::fs::read(path.with_extension(ext)).unwrap());
+    let (whole, extent) = crate::io::write_path_placed(&ds, &path, crs, &GpkgTable::default()).unwrap();
+    assert_eq!(extent.max_y, 100.0);
+    assert_eq!(whole.left_out, 1);
+    assert_eq!(bytes, parts.map(|ext| std::fs::read(path.with_extension(ext)).unwrap()));
+    assert_eq!(
+        streamed,
+        Exported {
+            written: ds.features.len() - whole.left_out,
+            left_out: whole.left_out,
+            unplaced: 1,
+            not_utf8_in: src.text_encoding(),
+            lonlat_extent: Some(extent),
+            ..Default::default()
+        }
+    );
+    let mut streamed_notes = crate::export_notes([(&ds, streamed.lonlat_extent.unwrap())], target, crs);
+    streamed_notes.extend(crate::io::unplaced_export_note(target, &ds.name, streamed.unplaced, crs));
+    streamed_notes.extend(streamed.format_notes);
+    let mut whole_notes = crate::export_notes([(&ds, extent)], target, crs);
+    assert!(whole_notes.texts().any(|text| text.contains("coordinates of places aren't longitude/latitude")));
+    assert_eq!(whole.notes.len(), 1);
+    assert_eq!(whole.notes[0].loss, Some(crate::loss::LossCode::DroppedGeometry));
+    whole_notes.extend(whole.notes);
+    assert_eq!(streamed_notes, whole_notes);
 }
 
 /// Row positions span chunks, even when an entire chunk is filtered out.
