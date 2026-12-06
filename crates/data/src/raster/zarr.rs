@@ -334,10 +334,16 @@ impl Array {
     /// Decodes a chunk's file into its values' bytes and their type (byte order included):
     /// value `i` is at `i * size`.
     pub fn decode_bytes(&self, bytes: &[u8]) -> Result<(Vec<u8>, DType)> {
+        self.decode_counted(bytes).map(|(data, dt, _)| (data, dt))
+    }
+
+    /// [`Array::decode_bytes`], with the values (their indexes, ascending) that a
+    /// `fixedscaleoffset` filter's conversion changed ([`unscale`]).
+    fn decode_counted(&self, bytes: &[u8]) -> Result<(Vec<u8>, DType, Vec<usize>)> {
         self.chunk_values()?;
-        let (data, little) = decode_chunk(&self.codecs, bytes, &self.chunks, self.dtype, self.fill)
+        let (data, little, changed) = decode_chunk_counted(&self.codecs, bytes, &self.chunks, self.dtype, self.fill)
             .map_err(|e| if self.path.is_empty() { e } else { read_error(&self.path, e) })?;
-        Ok((data, DType { little, ..self.dtype }))
+        Ok((data, DType { little, ..self.dtype }, changed))
     }
 }
 
@@ -359,6 +365,18 @@ fn unsupported(codecs: &[Codec]) -> Option<String> {
 /// stage can finish before its caller observes cancellation. Zstandard checks between reads
 /// of at most 64 KiB.
 fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fill: Option<f64>) -> Result<(Vec<u8>, bool)> {
+    decode_chunk_counted(codecs, bytes, shape, dtype, fill).map(|(data, little, _)| (data, little))
+}
+
+/// [`decode_chunk`], with the values (their indexes, ascending) that the `fixedscaleoffset`
+/// filter giving them (the first written) changed in converting them ([`unscale`]).
+fn decode_chunk_counted(
+    codecs: &[Codec],
+    bytes: &[u8],
+    shape: &[u64],
+    dtype: DType,
+    fill: Option<f64>,
+) -> Result<(Vec<u8>, bool, Vec<usize>)> {
     let n = shape.iter().try_fold(1u64, |a, &c| a.checked_mul(c)).ok_or_else(|| bad("a chunk too large"))?;
     let count = usize::try_from(n).map_err(|_| bad("a chunk too large"))?;
     let want = count.checked_mul(dtype.size).ok_or_else(|| bad("a chunk too large"))?;
@@ -378,6 +396,7 @@ fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fil
     }
     let mut data = bytes.to_vec();
     let mut little = dtype.little;
+    let mut changed = Vec::new();
     for (i, c) in codecs.iter().enumerate().rev() {
         let limit = if Some(i) == first_variable { known_limit } else { MAX_CHUNK_FILE as usize };
         data = match c {
@@ -391,9 +410,16 @@ fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fil
                 little = out.little;
                 // The last one decoded (the first written) gives the values, as many as the
                 // chunk holds; one before it gives the next filter's bytes.
-                let max = if i == 0 { want } else { MAX_CHUNK_FILE as usize };
-                let d = data.get(..data.len().min(if i == 0 { count.saturating_mul(astype.size) } else { data.len() })).unwrap_or_default();
-                unscale(d, max, *scale, *offset, *astype, *out)?
+                let (d, max) = if i == 0 {
+                    (data.get(..data.len().min(count.saturating_mul(astype.size))).unwrap_or_default(), want)
+                } else {
+                    (data.as_slice(), MAX_CHUNK_FILE as usize)
+                };
+                let (d, c) = unscale(d, max, *scale, *offset, *astype, *out)?;
+                if i == 0 {
+                    changed = c;
+                }
+                d
             }
             Codec::Crc32c => data.get(..data.len().saturating_sub(4)).unwrap_or_default().to_vec(),
             Codec::Bytes { little: l } => {
@@ -412,7 +438,7 @@ fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fil
         return Err(bad(format!("a chunk holds {} bytes, not {want}", data.len())));
     }
     data.truncate(want);
-    Ok((data, little))
+    Ok((data, little, changed))
 }
 
 /// A store's arrays.
@@ -781,9 +807,9 @@ fn array_v2(path: &str, z: &Value, attrs: Option<&Value>) -> Option<Array> {
     let dtype = DType::parse_v2(z.get("dtype")?.as_str()?);
     let mut codecs = Vec::new();
     for f in z.get("filters").and_then(Value::as_array).into_iter().flatten().take(8) {
-        // Only the first fixed scale and offset (in encoding order) sees the array's values;
-        // a later one sees the bytes the one before it stored.
-        let first = !codecs.iter().any(|c| matches!(c, Codec::FixedScaleOffset { .. }));
+        // Only the first filter (in encoding order) sees the array's values; a later one sees
+        // the bytes the one before it stored (a shuffle's too).
+        let first = codecs.is_empty();
         codecs.push(numcodec(path, f, dtype, first));
     }
     if let Some(c) = z.get("compressor").filter(|c| !c.is_null()) {
@@ -860,7 +886,7 @@ fn sharding(path: &str, c: &Value, shard: &[u64]) -> Codec {
 }
 
 /// A Zarr 2 (numcodecs) codec of the array at `path`, whose values are `dtype` (when read);
-/// `first` says no `fixedscaleoffset` comes before it.
+/// `first` says no filter comes before it.
 fn numcodec(path: &str, c: &Value, dtype: Option<DType>, first: bool) -> Codec {
     match c.get("id").and_then(Value::as_str).unwrap_or("") {
         "blosc" => Codec::Blosc,
@@ -877,7 +903,7 @@ fn numcodec(path: &str, c: &Value, dtype: Option<DType>, first: bool) -> Codec {
 }
 
 /// numcodecs' `FixedScaleOffset(offset, scale, dtype, astype)` filter of the array at `path`,
-/// whose values are `dtype` (when read). The `first` one (in encoding order) decodes to the
+/// whose values are `dtype` (when read). The `first` filter (in encoding order) decodes to the
 /// array's values, so its `dtype` must be the array's, byte order included, and defaults to it;
 /// a later one decodes to the bytes the one before it stored, whatever its `dtype` says. `astype`
 /// defaults to `dtype`, as in numcodecs. Booleans aren't scaled.
@@ -945,8 +971,11 @@ fn v2_name(d: DType) -> String {
 /// offset`, as `out`, at most `max` bytes of them (more is an error). As numpy does it, a
 /// `float32` store's arithmetic is in single precision and a `float16` store's rounds each step
 /// to half precision (the scale and offset too); other stores divide in `f64`. A half-precision
-/// `out` is rounded to the nearest, a whole-number one cut towards zero, as numpy's `astype` does.
-fn unscale(d: &[u8], max: usize, scale: f64, offset: f64, astype: DType, out: DType) -> Result<Vec<u8>> {
+/// `out` is rounded to the nearest, a whole-number one cut towards zero (a negative one into an
+/// unsigned type made 0), as numpy's `astype` does. With the bytes come the values (indexes,
+/// ascending) that conversion changed: as for packed whole numbers, a value is held when scaling
+/// it back gives its stored value to within half a step (NaN and infinities kept as they are).
+fn unscale(d: &[u8], max: usize, scale: f64, offset: f64, astype: DType, out: DType) -> Result<(Vec<u8>, Vec<usize>)> {
     let values = d.chunks_exact(astype.size);
     if values.len().checked_mul(out.size).is_none_or(|n| n > max) {
         return Err(bad("a chunk's decoded stage is too large"));
@@ -964,22 +993,33 @@ fn unscale(d: &[u8], max: usize, scale: f64, offset: f64, astype: DType, out: DT
         a.iter_mut().zip(b).for_each(|(a, b)| *a = *b);
         a
     };
-    for b in values {
+    let mut changed = Vec::new();
+    for (i, b) in values.enumerate() {
+        if i % 65_536 == 0 {
+            crate::progress::check()?;
+        }
         let s = astype.value(b);
         let v = match (astype.kind, astype.size) {
             (Kind::Float, 4) => f64::from(s as f32 / scale as f32 + offset as f32),
             (Kind::Float, 2) => half(f64::from(half(f64::from(s as f32 / scale_h)) as f32 + offset_h)),
             _ => s / scale + offset,
         };
-        put(match (out.kind, out.size) {
-            (Kind::Float, 8) => v.to_le_bytes(),
-            (Kind::Float, 4) => widen(&(v as f32).to_le_bytes()),
-            (Kind::Float, _) => widen(&to_half(v).to_le_bytes()),
-            (Kind::Int, _) => (v as i64).to_le_bytes(),
-            (Kind::UInt | Kind::Bool, _) => (v as u64).to_le_bytes(),
-        });
+        // The value written, and its bytes.
+        let (w, le) = match (out.kind, out.size) {
+            (Kind::Float, 8) => (v, v.to_le_bytes()),
+            (Kind::Float, 4) => (f64::from(v as f32), widen(&(v as f32).to_le_bytes())),
+            (Kind::Float, _) => (f16(to_half(v)), widen(&to_half(v).to_le_bytes())),
+            (Kind::Int, _) => ((v as i64) as f64, (v as i64).to_le_bytes()),
+            (Kind::UInt | Kind::Bool, _) => ((v as u64) as f64, (v as u64).to_le_bytes()),
+        };
+        put(le);
+        let held =
+            if s.is_finite() { w.is_finite() && ((w - offset) * scale - s).abs() < 0.5 } else { w == s || (w.is_nan() && s.is_nan()) };
+        if !held {
+            changed.push(i);
+        }
     }
-    Ok(o)
+    Ok((o, changed))
 }
 
 /// A half-precision float's bits, rounded to the nearest (ties to even), as numpy rounds.
@@ -2084,12 +2124,13 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
                 }
                 None => (a.chunk_key(&idx), None),
             };
-            let (vals, dt) = match (chunks.get(&id), inner) {
+            // With the values a `fixedscaleoffset` filter changed, counted as rounded below.
+            let (vals, dt, changed) = match (chunks.get(&id), inner) {
                 (Some(bytes), Some((i, codecs, _))) => {
                     let (d, little) = decode_chunk(codecs, bytes, i, a.dtype, a.fill).map_err(|e| read_error(&a.path, e))?;
-                    (d, DType { little, ..a.dtype })
+                    (d, DType { little, ..a.dtype }, Vec::new())
                 }
-                (Some(bytes), None) => a.decode_bytes(bytes)?,
+                (Some(bytes), None) => a.decode_counted(bytes)?,
                 // A shard not stored is left empty, as a chunk never written. In a stored shard, a
                 // chunk its index says it doesn't hold shows the fill value, as when the shard is
                 // read whole ([`unshard`]); one its index places but that wasn't read (the shard
@@ -2105,7 +2146,7 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
                         return Err(bad(format!("{}: a chunk of shard {key} wasn't read", a.path)));
                     }
                     let n = i.iter().product::<u64>() as usize;
-                    (a.dtype.encode(a.fill.unwrap_or(0.0), a.dtype.little).repeat(n), a.dtype)
+                    (a.dtype.encode(a.fill.unwrap_or(0.0), a.dtype.little).repeat(n), a.dtype, Vec::new())
                 }
                 (None, None) => continue,
             };
@@ -2168,7 +2209,8 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
                             None if dt.size <= 4 => !(f == 0.0 && x != 0.0),
                             _ => f64::from(f) == x,
                         };
-                        rounded += u64::from(!held);
+                        let filtered = usize::try_from(i).is_ok_and(|i| changed.binary_search(&i).is_ok());
+                        rounded += u64::from(!held || filtered);
                         f
                     };
                     if let Some(g) = grid.get_mut((row - win.y0) as usize * w + (col - win.x0) as usize) {
@@ -3505,6 +3547,43 @@ mod tests {
             filtered_store("<f8", filters, 8, &[2.0f64, 3.0, 4.0, 5.0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
         let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
         assert_eq!(a.decode(&chunks["v/0.0"]).unwrap(), [0.5, 0.75, 1.0, 1.25]);
+    }
+
+    /// What the filter's conversion changes is counted as rounded, as packed values are: a
+    /// fraction cut from a whole-number array, a negative value made 0 in an unsigned one, a
+    /// value past float16's range; values it gives back to within half a step are not.
+    #[test]
+    fn values_a_fixed_scale_and_offset_changes_are_counted() {
+        let rounded = |dtype: &str, astype: &str, scale: f64, stored: &[i16]| {
+            let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": scale, "offset": 0, "dtype": dtype, "astype": astype}]);
+            let (store, chunks) = filtered_store(dtype, filters, 2, &stored.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
+            let p = plan(&store, &Selection { variable: "v".into(), index: vec![], window: None }).unwrap();
+            assemble(&store, &p, &chunks, "v", None).unwrap().rounded
+        };
+        // 5 / 4 and -5 / 4 lose their quarter; 8 / 4 and 0 don't.
+        assert_eq!(rounded("<i4", "<i2", 4.0, &[5, -5, 8, 0]), vec![2]);
+        assert!(rounded("<i4", "<i2", 4.0, &[4, -8, 8, 0]).is_empty());
+        // -3 into an unsigned array is 0.
+        assert_eq!(rounded("<u2", "<i2", 1.0, &[-3, 3, 0, 1]), vec![1]);
+        // 32767 / 0.1 is past float16's range; 3 / 10 is float16's nearest, which gives back 3.
+        assert_eq!(rounded("<f2", "<i2", 0.1, &[32767, 1, 0, 0]), vec![1]);
+        assert!(rounded("<f2", "<i2", 10.0, &[3, 5, 0, -3]).is_empty());
+        // Into float32, a tenth of an int16 gives its stored value back.
+        assert!(rounded("<f4", "<i2", 10.0, &[3, 32767, -32768, 1]).is_empty());
+    }
+
+    /// A shuffle before the filter changes the bytes it gets, so the filter's `dtype` is held
+    /// to the shuffled bytes, not the array's type.
+    #[test]
+    fn a_filter_after_a_shuffle_sees_its_bytes() {
+        let filters = serde_json::json!([{"id": "shuffle", "elementsize": 2}, {"id": "fixedscaleoffset", "scale": 1, "offset": 0, "dtype": "|u1", "astype": "|u1"}]);
+        let values = [1u16, 258, 515, 772];
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let shuffled: Vec<u8> = (0..2).flat_map(|b| raw.iter().skip(b).step_by(2).copied().collect::<Vec<u8>>()).collect();
+        let (store, chunks) = filtered_store("<u2", filters, 1, &shuffled);
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        assert_eq!(a.unsupported(), None);
+        assert_eq!(a.decode(&chunks["v/0.0"]).unwrap(), values.map(f64::from));
     }
 
     /// Two filters in a row: the second sees the first's stored bytes as its own `dtype`
