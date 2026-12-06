@@ -361,10 +361,10 @@ Each layer keeps its look:
   the QGIS project's coordinate system as QGIS draws it (a style imported on its own by the
   layer's, noted; a source not yet open taken as metres, a degree as 111,320 m and a Mercator's
   units (Web Mercator's or another's, its own unit and scale) as ground metres at the latitude of
-  the middle of the layer's extent, one factor for every point, each noted) and held to the heat
-  map's range (noted); its weight expression, each point counted as QGIS counts it (a field
-  named on its own as it is, its empty values counting nothing and text that isn't a number 1; an
-  expression, the field's name in quotes too, that gives no number counting 1; a weight that
+  the middle of the layer's extent, one factor for every point, or by the system's metres per unit
+  where the layer has no place to scale at, each noted) and held to the heat map's range (noted);
+  its weight expression, each point counted as QGIS counts it (a field named on its own as it
+  is, its empty values counting nothing and text that isn't a number 1; an expression, the field's name in quotes too, that gives no number counting 1; a weight that
   doesn't read on the layer, or measures geometry, is left out, each point counting 1, noted);
   its fixed maximum, or none for the densest place in the view; and its colour ramp, a gradient
   with its stops or a preset ramp's colours, each over an equal share of the densities as in

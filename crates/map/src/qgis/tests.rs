@@ -4508,9 +4508,7 @@ fn a_heat_map_renderer_is_a_heat_map() {
     let s3 = read_style(&qml(r#"radius="abc""#, ""), "p", &mut report).unwrap();
     assert!((s3.heat.unwrap().radius - 50.0 * 96.0 / 25.4).abs() < 1e-9);
     assert!(
-        texts(&report)
-            .iter()
-            .any(|t| t.contains("its heat map radius `abc`, which doesn't read: taken as 50 in its unit (QGIS's default is 50 mm)")),
+        texts(&report).iter().any(|t| t.contains("its heat map radius `abc`, which doesn't read: taken as 50 in its unit, QGIS's default")),
         "{:?}",
         report.notes
     );

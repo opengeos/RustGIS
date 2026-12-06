@@ -246,15 +246,16 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     let mut note = |kind: NoteKind, text: String| notes.push((kind, text));
     let num = |k: &str| r.attribute(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
     let mut heat = crate::effects::HeatMap::default();
-    // QGIS's default radius: 50 millimetres. Its unit by number (`Qgis::RenderUnit`); QGIS reads
-    // anything else (a unit's name) as millimetres, as here, noted.
+    // QGIS's default radius: 50 in its unit (50 millimetres in its default unit). Its unit by
+    // number (`Qgis::RenderUnit`); QGIS reads anything else (a unit's name) as millimetres, as
+    // here, noted.
     let radius = match r.attribute("radius").map(str::trim) {
         None => 50.0,
         Some(v) => num("radius").unwrap_or_else(|| {
             let shown: String = v.chars().take(40).collect();
             note(
                 NoteKind::Approximated,
-                format!("its heat map radius `{shown}`, which doesn't read: taken as 50 in its unit (QGIS's default is 50 mm)"),
+                format!("its heat map radius `{shown}`, which doesn't read: taken as 50 in its unit, QGIS's default"),
             );
             50.0
         }),
