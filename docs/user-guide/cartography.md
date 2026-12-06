@@ -773,8 +773,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   whether or not their layer's labels are on; vector tile labels keep off them too. Features that
   show nothing (a wholly transparent layer, symbol or stroke) are none. Obstacles in one point of
   the screen count as one, so a dense layer takes room as the view does, not as its rows do, and a
-  marker or a stroke counts as no more than 32 points from its centre. A frame holds only as many obstacles as memory allows (never fewer
-  than 250,000), and walks no more than 8 million samples of its lines and outlines and cells of
+  marker or a stroke counts as no more than 32 points from its centre. A frame holds only as many
+  obstacles as memory allows (never fewer than 250,000), and walks no more than 8 million samples of its lines and outlines and cells of
   its fills: past either, the layer's remaining features aren't kept off, and a notice says how
   many. Points a layer mask hides still count; the stretches of a line or outline, and the parts of
   a fill, a mask or the swipe divider hides don't. The elements of a graphics layer are no
