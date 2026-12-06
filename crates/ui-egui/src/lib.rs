@@ -4128,6 +4128,13 @@ impl RustGisApp {
     fn retire_reads_of_replaced_project(&mut self) {
         self.ui.reads_opened = self.session.opened;
         self.retire_cog_probes();
+        // A window being read stops at once, its header or tiles not yet asked for never asked
+        // for: a window no download claims has no `Still` of its own to say its project is gone,
+        // and the next frame's look at its download may come after them. It ends, and is said,
+        // as one given up during its read.
+        for (.., left, _) in &self.ui.window_reads {
+            left.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Reports pending header reads, and Parquet tables being read by range, retired by either
@@ -11301,6 +11308,28 @@ mod record_tests {
         assert!(app.ui.table_reads.is_empty());
         let said = "https://example.com/old.parquet: its project was closed while it was read, so it wasn't added";
         assert!(app.session.notices.iter().any(|n| n.text == said), "{said:?} in {:?}", app.session.notices);
+    }
+
+    /// A window being read when its project is replaced, even one no download claims (`ui.addUrl`
+    /// with a box), stops asking for its header and tiles at once, not at the next frame (#3881).
+    #[test]
+    fn window_reads_of_a_replaced_project_stop_at_once() {
+        let mut app = RustGisApp::with_sample();
+        app.follow_project_reads();
+        let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.ui.window_reads.push((
+            0,
+            "https://example.com/old.tif".into(),
+            serde_json::Value::Null,
+            Default::default(),
+            left.clone(),
+            None,
+        ));
+        app.follow_project_reads();
+        assert!(!left.load(std::sync::atomic::Ordering::Relaxed), "read on while its project is open");
+        app.session.run("project.new", &json!({})).unwrap();
+        app.follow_project_reads();
+        assert!(left.load(std::sync::atomic::Ordering::Relaxed), "stopped as its project is replaced");
     }
 
     /// An app started on a session whose project was replaced before (as a sample's is) keeps a

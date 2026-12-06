@@ -2803,8 +2803,23 @@ struct StripState {
     dropped: usize,
     /// Whether requests are being made: one that answers at once doesn't make more itself.
     making: bool,
+    /// Why the read failed (or was stopped), once it has: no request is made after it, and the
+    /// read ends with it once those under way have answered, so a read cancelled again and again
+    /// doesn't leave requests and their values behind the place it gave back.
+    failed: Option<String>,
     /// Taken once the read ends, well or not: later answers then do nothing.
     done: Option<BandsDone>,
+}
+
+impl StripState {
+    /// Fails the read with `e` (the first failure kept), and ends it if nothing is under way.
+    fn fail(&mut self, e: String) -> Option<(BandsDone, String)> {
+        let e = self.failed.get_or_insert(e).clone();
+        if self.in_flight > 0 {
+            return None;
+        }
+        self.done.take().map(|done| (done, e))
+    }
 }
 
 impl StripRead {
@@ -2890,7 +2905,16 @@ fn read_strips(
         ceiling: info.reach.min(crate::cache::ceiling_for(url)),
         still: crate::cache::current_still(),
         stop,
-        state: Mutex::new(StripState { outs, next: 0, again: Vec::new(), in_flight: 0, dropped: 0, making: false, done: Some(done) }),
+        state: Mutex::new(StripState {
+            outs,
+            next: 0,
+            again: Vec::new(),
+            in_flight: 0,
+            dropped: 0,
+            making: false,
+            failed: None,
+            done: Some(done),
+        }),
     });
     make_strip_requests(&read);
 }
@@ -2911,6 +2935,11 @@ fn make_strip_requests(read: &Arc<StripRead>) {
         let k = {
             let mut state = read.state();
             if state.done.is_none() {
+                return;
+            }
+            // Failed: those under way end it as they answer.
+            if state.failed.is_some() {
+                state.making = false;
                 return;
             }
             let k = if state.in_flight >= STRIP_RUNS_AT_ONCE {
@@ -2964,12 +2993,14 @@ fn make_strip_requests(read: &Arc<StripRead>) {
             }
         });
         if let Err(e) = checked {
-            let done = {
+            // Never asked for: not under way. The read ends once those that are have answered.
+            let ended = {
                 let mut state = read.state();
                 state.making = false;
-                state.done.take()
+                state.in_flight = state.in_flight.saturating_sub(1);
+                state.fail(e)
             };
-            if let Some(done) = done {
+            if let Some((done, e)) = ended {
                 done(Err(e));
             }
             return;
@@ -2992,11 +3023,15 @@ fn make_strip_requests(read: &Arc<StripRead>) {
 /// out, a dropped one asked for again, and the next requests made.
 fn strip_request_answered(read: &Arc<StripRead>, k: usize, r: Result<Vec<u8>, String>) {
     let mut state = read.state();
+    if state.done.is_none() {
+        return;
+    }
+    state.in_flight = state.in_flight.saturating_sub(1);
     let taken = (|state: &mut StripState| -> Result<(), String> {
-        if state.done.is_none() {
-            return Ok(());
+        // The read failed already: this answer is only counted.
+        if let Some(e) = &state.failed {
+            return Err(e.clone());
         }
-        state.in_flight = state.in_flight.saturating_sub(1);
         // The address may reach less than when its strips were asked for: not used (#2592).
         if read.ceiling > crate::cache::ceiling_for(&read.url) {
             return Err(REACH_CHANGED.into());
@@ -3042,12 +3077,13 @@ fn strip_request_answered(read: &Arc<StripRead>, k: usize, r: Result<Vec<u8>, St
             drop(state);
             make_strip_requests(read);
         }
-        // Ended under the lock that counted this answer: another that answers after it finds the
-        // read ended, and can't end it as read with this request's cells left empty.
+        // Failed under the lock that counted this answer: another that answers after it finds the
+        // read failed, and can't end it as read with this request's cells left empty. It ends
+        // once the last request under way has answered.
         Err(e) => {
-            let done = state.done.take();
+            let ended = state.fail(e);
             drop(state);
-            if let Some(done) = done {
+            if let Some((done, e)) = ended {
                 done(Err(e));
             }
         }
@@ -4320,9 +4356,14 @@ mod tests {
 
     /// The header of a small tiled file, its layout changed by `change`, read from nowhere.
     fn info_of(change: impl FnOnce(&mut rustgis_data::raster::cog::Layout)) -> std::sync::Arc<super::Info> {
-        use rustgis_data::raster::cog::{Parse, Sparse, example, layout};
+        info_from(rustgis_data::raster::cog::example(64, 16), change)
+    }
+
+    /// The header of the file `bytes`, its layout changed by `change`, read from nowhere.
+    fn info_from(bytes: Vec<u8>, change: impl FnOnce(&mut rustgis_data::raster::cog::Layout)) -> std::sync::Arc<super::Info> {
+        use rustgis_data::raster::cog::{Parse, Sparse, layout};
         use std::sync::{Arc, Mutex};
-        let Ok(Parse::Done(mut layout)) = layout(&Sparse::default().with(0, example(64, 16))) else { panic!("not a COG") };
+        let Ok(Parse::Done(mut layout)) = layout(&Sparse::default().with(0, bytes)) else { panic!("not a COG") };
         change(&mut layout);
         let transformer = layout.crs.transformer().unwrap();
         Arc::new(super::Info {
@@ -4384,6 +4425,57 @@ mod tests {
         );
         let e = r.lock().unwrap().take().expect("refused at once, before anything is asked for").unwrap_err();
         assert!(e.contains("6 tiles of 32768 × 32768") && e.contains("take a smaller box or a larger cellSize"), "{e}");
+    }
+
+    /// A read of strips stopped (or failed) while several of its requests are under way ends once
+    /// the last of them has answered, asking for nothing more meanwhile: the place it holds isn't
+    /// given back while its requests and their values are still about (#3928).
+    #[test]
+    fn a_stopped_read_of_strips_ends_once_its_requests_have_answered() {
+        use std::sync::atomic::AtomicBool;
+        let _turn = crate::cache::turn();
+        // 64 strips of a row, each a megabyte from the next: a request each.
+        let info = info_from(cog::example_strips(16, 64, 1), |l| {
+            if let Some(level) = l.levels.get_mut(0) {
+                for (i, at) in level.offsets.iter_mut().enumerate() {
+                    *at = (i as u64 + 1) << 20;
+                }
+            }
+        });
+        let held = Arc::new(Mutex::new(Vec::<(String, Done)>::new()));
+        let hold = held.clone();
+        crate::cache::set_fetcher(move |url, done| hold.lock().unwrap().push((url, done)));
+        let answer = |(url, done): (String, Done)| {
+            let (a, b) = crate::cache::split_range(&url).1.unwrap();
+            done(Ok(vec![0; (b + 1 - a) as usize]));
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::read_bands_stepped(
+            &info,
+            "https://strips-stopped.example/rows.tif",
+            0,
+            &[0],
+            (0, 16),
+            (0, 64),
+            1,
+            stop.clone(),
+            Box::new(move |r| tx.send(r.map(|_| ())).unwrap_or_default()),
+        );
+        let asked = std::mem::take(&mut *held.lock().unwrap());
+        assert_eq!(asked.len(), super::STRIP_RUNS_AT_ONCE, "as many as are under way at once");
+        stop.store(true, Ordering::Relaxed);
+        let last = asked.len() - 1;
+        for (i, request) in asked.into_iter().enumerate() {
+            answer(request);
+            assert!(held.lock().unwrap().is_empty(), "nothing more asked for once stopped");
+            if i < last {
+                assert!(rx.try_recv().is_err(), "not ended while {} requests are under way", last - i);
+            }
+        }
+        let e = rx.try_recv().expect("ended with the last answer").unwrap_err();
+        assert!(e.contains(STOPPED), "{e}");
+        crate::cache::clear_fetcher();
     }
 
     #[test]
