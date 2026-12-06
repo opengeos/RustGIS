@@ -218,6 +218,8 @@ mod layout_legend_levels;
 mod layout_legend_patch;
 #[path = "tests/layout_legend_patch_shape.rs"]
 mod layout_legend_patch_shape;
+#[path = "tests/layout_legend_wrap.rs"]
+mod layout_legend_wrap;
 
 #[path = "tests/layout_legend_sizes.rs"]
 mod layout_legend_sizes;
@@ -295,6 +297,10 @@ mod layout_legend_halo;
 /// The halo behind a layout grid's labels.
 #[path = "tests/layout_grid_halo.rs"]
 mod layout_grid_halo;
+
+/// A layout grid's labels outside its map frame (#3847).
+#[path = "tests/layout_grid_labels_outside.rs"]
+mod layout_grid_labels_outside;
 
 /// A halo a file gives that can't be read (#3722).
 #[path = "tests/layout_halo_damage.rs"]
@@ -8711,6 +8717,129 @@ fn shaded_relief_keeps_its_shadow_softness() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-effects", "shaded-relief-shadow-softness"]));
 }
 
+/// Shaded Relief's coloured light (#3772): a sun and a shadow colour, set, kept when left out,
+/// refused by name (black, not a colour, see-through), saved only when set and required by name,
+/// back when opened; null is white again, which saves nothing new; Undo takes a change back.
+#[test]
+fn shaded_relief_keeps_its_coloured_light() {
+    let mut s = with_raster();
+    let colours = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { sun_color, shadow_color, .. }) => {
+            (sun_color.map(|c| c.hex()), shadow_color.map(|c| c.hex()))
+        }
+        other => panic!("{other:?}"),
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+    assert_eq!(colours(&s), (None, None));
+    assert!(!saved(&mut s).contains("sun_color"), "white saves nothing new");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": "#FFFBF3", "shadowColor": "#95A7BB"})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    let (sun, shade) = colours(&s);
+    assert!(
+        sun.is_some_and(|c| c.eq_ignore_ascii_case("#fffbf3")) && shade.is_some_and(|c| c.eq_ignore_ascii_case("#95a7bb")),
+        "left out, kept"
+    );
+    let before = colours(&s);
+    for refused in [json!("#000000"), json!("blue"), json!(5), json!("#FFFFFF80")] {
+        let e = s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": refused})).unwrap_err();
+        assert!(e.contains("\"sunColor\""), "{refused}: {e}");
+        assert_eq!(colours(&s), before, "{refused}: refused, nothing changed");
+    }
+    // Only pure black is refused: a saturated colour with a zero channel is taken as given.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": "#000001"})).unwrap();
+    assert!(colours(&s).0.is_some_and(|c| c.eq_ignore_ascii_case("#000001")));
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": "#FFFBF3"})).unwrap();
+    let text = saved(&mut s);
+    assert!(text.contains("sun_color") && text.contains("shaded-relief-light-color"), "saved, and required by name");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-light-colour-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("colour.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    let opened = t.run("project.open", &json!({"path": path.display().to_string()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    opened.unwrap();
+    assert_eq!(colours(&t), colours(&s), "back when opened");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": null})).unwrap();
+    assert!(colours(&s).0.is_none() && colours(&s).1.is_some(), "null is white, the other kept");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(colours(&s).0.is_some(), "undone");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": null, "shadowColor": null})).unwrap();
+    assert!(!saved(&mut s).contains("sun_color"), "white saves nothing new");
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_light_color.rgis")).unwrap();
+    assert!(colours(&Session::new(fixture.clone())).1.is_some());
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-light-color"]));
+    // A file's colour the command would refuse is made usable as it opens, as a loss: black is
+    // white (as it was drawn), a see-through colour opaque. The clean fixture says nothing.
+    let repaired =
+        |s: &Session| s.notices.iter().filter(|n| n.text.contains("light colour")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>();
+    let mut quiet = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut quiet, fixture.clone());
+    assert!(repaired(&quiet).is_empty(), "{:?}", repaired(&quiet));
+    // The fixture of a file written by hand: a black sun colour and a see-through shadow colour.
+    let text = include_str!("../../../schema/fixtures/shaded_relief_light_color_repaired.rgis");
+    let mut t = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut t, Project::from_json(text).unwrap());
+    assert_eq!(colours(&t), (None, Some("#95A7BB".into())));
+    // One colour alone is said in the singular, with its code.
+    let one = include_str!("../../../schema/fixtures/shaded_relief_light_color.rgis").replacen(
+        "\"sun_color\":[255,251,243,255]",
+        "\"sun_color\":[0,0,0,255]",
+        1,
+    );
+    let mut single = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut single, Project::from_json(&one).unwrap());
+    let said_one = repaired(&single);
+    assert!(
+        said_one.len() == 1
+            && said_one[0].0.starts_with("1 Shaded Relief light colour from a file")
+            && said_one[0].0.contains("was changed"),
+        "{said_one:?}"
+    );
+    // Opened as a custom template, the same, once: `reset_to` runs the repairs on every route.
+    let mut templated = Session::new(Project::default());
+    templated.run("project.fromTemplate", &json!({"text": text})).unwrap();
+    assert_eq!(colours(&templated), (None, Some("#95A7BB".into())));
+    assert_eq!(repaired(&templated).len(), 1, "{:?}", repaired(&templated));
+    // Opened as peer text (a paste, an embedder) it is repaired and said the same way, once.
+    let mut peer = Session::new(Project::default());
+    peer.open_peer_text(crate::Peer::Embedder, text).unwrap();
+    assert_eq!(colours(&peer), (None, Some("#95A7BB".into())));
+    assert_eq!(repaired(&peer).len(), 1, "{:?}", repaired(&peer));
+    let said = repaired(&t);
+    assert!(
+        said.len() == 1
+            && said[0].1 == Some(rustgis_data::loss::LossCode::ChangedRepaired)
+            && said[0].0.contains("sun colour black, now white")
+            && said[0].0.contains("shadow colour #95A7BB80, now opaque"),
+        "{said:?}"
+    );
+    // Given to another renderer, the light colours are passed over, and that is said.
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch", "sunColor": "#FFEDCC"})).unwrap();
+    assert!(
+        s.notices[mark..].iter().any(|n| n.text.contains("sunColor ignored: it colours only a Shaded Relief")),
+        "{:?}",
+        &s.notices[mark..]
+    );
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only a Shaded Relief's light")));
+    // A malformed colour is refused by name on another renderer too.
+    let e = s.run("raster.symbology", &json!({"type": "stretch", "sunColor": "blue"})).unwrap_err();
+    assert!(e.contains("\"sunColor\""), "{e}");
+    // A refused command says only its error, not that a colour was ignored.
+    let mark = s.notices.len();
+    assert!(s.run("raster.symbology", &json!({"type": "bogus", "sunColor": "#FFEDCC"})).is_err());
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only a Shaded Relief's light")));
+    // null clears a colour: nothing is ignored, nothing said.
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch", "sunColor": null})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only a Shaded Relief's light")));
+}
+
 /// A raster layer's tone curve (#3148): points set one channel, a curves file every channel, and
 /// reset clears; bad points and files are refused by name, changing nothing; a file's curves past
 /// the composite, red, green and blue that change tones are a counted loss; Save Curve writes the
@@ -10796,6 +10925,8 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "legend", "element": 1, "patchWidth": -1e308, "patchHeight": 1e308}),
         json!({"kind": "legend", "element": 1, "patchShape": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "patchShape": "x".repeat(5000)}),
+        json!({"kind": "legend", "element": 1, "wrapWidth": [{"x": f64::MAX}]}),
+        json!({"kind": "legend", "element": 1, "wrapWidth": 1e308}),
         json!({"kind": "legend", "element": 1, "layerOrder": vec!["x".repeat(64); 1001]}),
         json!({"kind": "legend", "element": 1, "layerOrder": [{"Countries": [null]}, f64::MAX]}),
         json!({"kind": "legend", "element": 1, "layerOrder": f64::MAX}),
@@ -16151,6 +16282,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         sizes: Default::default(),
         font: Default::default(),
         styles: Default::default(),
+        wrap: None,
     };
     let rows = legend_sizes(&mut s, frame, &asked)[0];
     let title = crate::render::layout::legend_title_mm(9.0);
@@ -16223,6 +16355,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         patch: (16.0, 9.0),
         font: Default::default(),
         styles: Default::default(),
+        wrap: None,
     };
     // A box as wide as its rows at 9 points, and half-way between their heights at 9 and at 4.
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0))[0], legend_sizes(&mut s, frame, &at(4.0))[0]);
@@ -16282,6 +16415,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         patch: (16.0, 9.0),
         font: Default::default(),
         styles: Default::default(),
+        wrap: None,
     };
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0)), legend_sizes(&mut s, frame, &at(4.0)));
     // A box less than half as tall as its rows in six columns at 4 points: no fit makes them fit.
@@ -16368,6 +16502,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         patch: (16.0, 9.0),
         font: Default::default(),
         styles: Default::default(),
+        wrap: None,
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -16440,6 +16575,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         patch: (16.0, 9.0),
         font: Default::default(),
         styles: Default::default(),
+        wrap: None,
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});

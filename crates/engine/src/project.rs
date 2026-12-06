@@ -130,6 +130,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-scale-bar-division-value",
     "layout-element-rotation",
     "layout-grid-halo",
+    "layout-grid-labels-outside",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -150,6 +151,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-subtitle",
     "layout-legend-patch-size",
     "layout-legend-patch-shape",
+    "layout-legend-wrap",
     "layout-legend-font",
     "layout-legend-level-style",
     "layout-legend-level-size",
@@ -192,6 +194,7 @@ pub const CAPABILITIES: &[&str] = &[
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
     LINE_WIDTH_BY_CAPABILITY,
+    "shaded-relief-light-color",
     "raster-tone-curve",
     "shaded-relief-adapt",
     HEAT_MAP,
@@ -3046,6 +3049,11 @@ pub(crate) fn layout_notices(
         LossCode::ChangedRepaired,
         "{name}: MGRS labels turned off on {n} map frame grid(s) that weren't measured grids in a WGS 84 UTM zone (named by its EPSG code) {when} (in {places})",
         |r| r.mgrs_off,
+    );
+    say(
+        LossCode::ChangedRepaired,
+        "{name}: {n} map frame grid(s) with a label position that couldn't be read, left inside the frame, {when} (in {places})",
+        |r| r.label_positions_unread,
     );
     say(LossCode::DroppedReference, "{name}: the map series of {n} layout(s) removed, its map frame missing, {when} (in {places})", |r| {
         r.series_removed

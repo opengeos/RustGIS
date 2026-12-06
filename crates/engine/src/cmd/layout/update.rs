@@ -486,6 +486,10 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Text { halo, .. } | ElementKind::Legend { halo, .. }) => Some(text_halo(p, *halo)?),
         _ => None,
     };
+    // A map frame has a "labelPosition" too (#3847): its grid's.
+    if matches!(kind_now, Some(ElementKind::MapFrame { .. })) && gives(p, "labelPosition") {
+        return Err("a map frame's \"labelPosition\" goes in its \"grid\" options".into());
+    }
     // "unitLabel": null too, since it means something on a scale bar.
     if !bar && (gives_scale_bar_details(p) || p.get("unitLabel").is_some() || p.get("divisionValue").is_some()) {
         return Err(ONLY_SCALE_BAR_DETAILS.into());
@@ -623,6 +627,10 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if gives(p, "patchHeight") && !is_legend {
         return Err(ONLY_LEGEND_PATCH_HEIGHT.into());
     }
+    if gives(p, "wrapWidth") && !is_legend {
+        return Err(ONLY_LEGEND_WRAP_WIDTH.into());
+    }
+    let new_wrap_width = legend_wrap_width_param(p)?;
     if gives(p, "patchShape") && !is_legend {
         return Err(ONLY_LEGEND_PATCH_SHAPE.into());
     }
@@ -828,6 +836,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             patch_width,
             patch_height,
             patch_shape,
+            wrap_width,
             font,
             font_name,
             styles,
@@ -849,6 +858,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(height) = new_patch.1 {
                 *patch_height = height;
+            }
+            if let Some(width) = new_wrap_width {
+                *wrap_width = width;
             }
             if let Some(shape) = new_patch_shape {
                 *patch_shape = shape;

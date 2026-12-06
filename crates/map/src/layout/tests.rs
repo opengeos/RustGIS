@@ -780,6 +780,8 @@ fn a_balanced_reliefs_colour_bar_is_its_flat_ground() {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
             adapt: 0.0,
         };
         let Some(ColorScale::Ramp { lo, hi, colors }) = color_scale(&rl) else { panic!("a ramp") };
@@ -1093,6 +1095,7 @@ fn hostile_layouts_are_repaired() {
             page_adjusted: 1,
             series_removed: 1,
             mgrs_off: 0,
+            label_positions_unread: 0,
             styles_unread: 0,
             halos_unread: 0,
             turns_dropped: 0,

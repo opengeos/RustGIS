@@ -137,6 +137,8 @@ saved step, where `false`, `null` and an amount of 0 are none),
 over `generalize` metres, left out at 0, or set by a saved step's `"generalize"` on a Shaded
 Relief, where 0 and `null` are none, or held by a style, layer, map or project a saved step gives
 inline),
+`shaded-relief-light-color` (a Shaded Relief's coloured light, a sun or shadow colour stored or set by a
+saved step or a recorded relief preset's settings; `null` is white),
 `raster-tone-curve` (a raster layer's tone curve, stored when it changes a tone, or a saved
 `raster.curve` or `raster.saveCurve` step, which an older reader doesn't have),
 `shaded-relief-adapt` (a Shaded Relief's light adapted to the landforms, stored as `adapt`, left out
@@ -426,6 +428,16 @@ white border and saving the grid again without. A saved `layout.addElement` for 
 saved `layout.update` or `layout.publication` with a `"grid"` object, require it when they give
 `halo`, `haloColor` or `haloWidth`.
 
+Projects with a map frame whose grid writes its labels outside the frame (`label_position`,
+written only then, and required even with the grid's labels off) require
+`layout-grid-labels-outside`, so an older reader refuses them instead
+of drawing the labels inside and saving the grid again without. A saved `layout.addElement` for a
+grid (unless it turns the grid off), a saved `layout.update` with a `"grid"` object, and a saved
+script with either, require it when they give `"labelPosition": "outside"`; a saved
+`layout.import` or `report.existingTemplate` requires it when the layout text it carries inline
+holds `"label_position": "outside"`; one that names a file by `path` isn't read, and what it
+brings in requires the capability once it is in the project.
+
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the
 sans-serif and saving the bar again without (#3468). Saved `layout.addElement` commands for a scale
@@ -502,6 +514,13 @@ and saving the legend again without the shape (#3835). Saved `layout.addElement`
 `layout.update` commands whose `patchShape` is `rounded` or `circle` require it too; `rectangle`
 and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
 legend requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose names and labels are broken at a width (`wrap_width` on a legend
+element) require `layout-legend-wrap`, so an older reader refuses them instead of drawing one line
+each and saving the legend again without the width (#3854). Saved `layout.addElement` and
+`layout.update` commands whose `wrapWidth` is a width require it too; 0 and `null` need nothing. A
+saved `layout.import` or `report.existingTemplate` carrying such a legend requires it as well, and a
+layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend whose title, layer names or class labels have a weight or a colour of their
 own (`styles` on a legend element) require `layout-legend-level-style`, so an older reader refuses

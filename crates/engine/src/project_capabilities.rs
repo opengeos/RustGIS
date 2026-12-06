@@ -88,20 +88,27 @@ impl Project {
             false
         });
         merge_opened(&mut required, opened);
-        if self.tasks.iter().any(|task| task.steps.iter().any(|step| command_uses_table_export_order(&step.command, &step.params)))
+        let export_order = &command_uses_table_export_order;
+        if self
+            .tasks
+            .iter()
+            .any(|task| task.steps.iter().any(|s| read_as_task_step(&s.command) && command_uses(export_order, &s.command, &s.params)))
             || self.gp_history.iter().any(|record| {
-                command_uses_table_export_order(&record.id, &record.params)
-                    || record.command.as_ref().is_some_and(|(id, params)| command_uses_table_export_order(id, params))
+                command_uses(export_order, &record.id, &record.params)
+                    || record.command.as_ref().is_some_and(|(id, params)| command_uses(export_order, id, params))
             })
             || self.notebooks.iter().any(|notebook| {
                 notebook.language().is_none()
                     && notebook
                         .cells
                         .iter()
-                        .any(|cell| cell.kind == crate::cmd::notebook::CellKind::Code && script_uses_table_export_order(&cell.source))
+                        .any(|cell| cell.kind == crate::cmd::notebook::CellKind::Code && script_uses(&cell.source, export_order))
             })
         {
-            required.push("table-export-order");
+            // The walk over opened documents may have added it already.
+            if !required.contains(&"table-export-order") {
+                required.push("table-export-order");
+            }
         }
         // Saved layouts as well as saved commands: an older reader keeps neither.
         for name in layout_capabilities(&self.layouts) {
@@ -117,7 +124,7 @@ impl Project {
         // A coordinate system whose PROJ definition, which an older reader reads, doesn't place
         // points as its WKT does (angles in grads, a datum transformation the definition can't
         // hold).
-        if project_needs_wkt(self) {
+        if project_needs_wkt(self) && !required.contains(&"crs-wkt") {
             required.push("crs-wkt");
         }
         required
@@ -126,7 +133,7 @@ impl Project {
     /// Apply the same capability predicate to every replayable project container.
     fn uses_commands(&self, uses: &impl Fn(&str, &Value) -> bool) -> bool {
         self.models.iter().any(|m| model_uses(&m.steps, m.graph.as_ref(), uses))
-            || self.tasks.iter().any(|t| t.steps.iter().any(|s| command_uses(uses, &s.command, &s.params)))
+            || self.tasks.iter().any(|t| t.steps.iter().any(|s| read_as_task_step(&s.command) && command_uses(uses, &s.command, &s.params)))
             || self.gp_history.iter().any(|h| {
                 command_uses(uses, if h.id.is_empty() { &h.tool } else { &h.id }, &h.params)
                     || h.command.as_ref().is_some_and(|(id, params)| command_uses(uses, id, params))
@@ -141,11 +148,12 @@ impl Project {
 /// What a task saved on its own needs: what a project saves for its tasks' steps (a `model.run`
 /// given its graph inline, and a script line, included), in the order its list has them.
 pub(crate) fn task_capabilities(steps: &[super::TaskStep]) -> Vec<&'static str> {
+    let steps: Vec<&super::TaskStep> = steps.iter().filter(|s| read_as_task_step(&s.command)).collect();
     let mut required: Vec<&'static str> = COMMAND_CAPABILITIES
         .iter()
         .filter_map(|&(name, uses)| steps.iter().any(|s| command_uses(&uses, &s.command, &s.params)).then_some(name))
         .collect();
-    if steps.iter().any(|s| command_uses_table_export_order(&s.command, &s.params)) {
+    if steps.iter().any(|s| command_uses(&command_uses_table_export_order, &s.command, &s.params)) {
         required.push("table-export-order");
     }
     let (opened, reads) = (RefCell::new(Vec::new()), OpenedReads::default());
@@ -264,7 +272,10 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
             .unwrap_or_default(),
         Opened::Task => crate::project::check_format(text, "task")
             .and_then(|()| serde_json::from_str::<super::Task>(text).map_err(|e| e.to_string()))
-            .map(|task| commands_capabilities(task.steps.into_iter().map(|step| (step.command, step.params)), depth, reads))
+            .map(|task| {
+                let steps = task.steps.into_iter().filter(|step| read_as_task_step(&step.command));
+                commands_capabilities(steps.map(|step| (step.command, step.params)), depth, reads)
+            })
             .unwrap_or_default(),
         Opened::Notebook => crate::cmd::notebook::parse(text, "Notebook")
             .ok()
@@ -325,7 +336,7 @@ fn commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth:
                 required.push(name);
             }
         }
-        if !required.contains(&"table-export-order") && command_uses_table_export_order(&id, &params) {
+        if !required.contains(&"table-export-order") && command_uses(&command_uses_table_export_order, &id, &params) {
             required.push("table-export-order");
         }
         command_uses(
@@ -356,6 +367,9 @@ fn commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth:
 /// that can't be decoded, as what a computer's limits say of it can't change what a project
 /// requires.
 ///
+/// It also adds every capability for a `task.new` or `task.addStep` that creates task steps two
+/// levels down ([`creates_steps_two_levels_down`]), which no walk reads.
+///
 /// Returns nothing: it is called from a walk over saved commands ([`command_uses`], a script's
 /// lines, a model's graph) as `|id, params| { collect_opened_project(..); false }`, so that the
 /// walk visits every command. It has no Cancel check: a walk parses at most [`OPENED_BYTES`] of
@@ -381,6 +395,17 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         "style.import" => (Opened::StyleSource, data_else_text()),
         "layer.addLayerFile" => (Opened::LayerFile, data_else_text()),
         "map.import" => (Opened::MapFile, data_else_text()),
+        "task.new" | "task.addStep" => {
+            if creates_steps_two_levels_down(id, params) {
+                let mut found = found.borrow_mut();
+                for &name in super::CAPABILITIES {
+                    if !found.contains(&name) {
+                        found.push(name);
+                    }
+                }
+            }
+            return;
+        }
         "script.run" => {
             if let Some(script) = params.get("script").and_then(Value::as_str) {
                 script_uses(script, |id, params| {
@@ -480,6 +505,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-halo", command_uses_legend_halo),
     ("layout-element-rotation", command_uses_element_rotation),
     ("layout-grid-halo", command_uses_grid_halo),
+    ("layout-grid-labels-outside", command_puts_grid_labels_outside),
     ("blank-paper", command_uses_blank_paper),
     ("blank-paper-white", command_uses_white_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
@@ -492,6 +518,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-patch-size", command_uses_legend_patch_size),
     ("layout-legend-patch-shape", command_uses_legend_patch_shape),
+    ("layout-legend-wrap", command_uses_legend_wrap),
     ("layout-legend-font", command_uses_legend_font),
     ("layout-legend-level-style", command_uses_legend_level_style),
     ("layout-legend-level-size", command_uses_legend_level_size),
@@ -527,12 +554,32 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-terrain-type", command_sets_terrain_type),
     ("shaded-relief-generalize", command_sets_generalize),
     ("shaded-relief-flats", command_sets_flats),
+    ("shaded-relief-light-color", command_colours_light),
     ("raster-tone-curve", command_sets_tone_curve),
     ("shaded-relief-adapt", command_sets_adapt),
     ("raster-relief-preset", command_uses_relief_preset),
     ("shaded-relief-texture", command_sets_texture),
     ("layout-publication-crs", command_gives_publication_crs),
 ];
+
+/// A saved `raster.symbology` that colours a Shaded Relief's light (#3772): an older reader runs it
+/// without the keys, saying nothing, so the light would be white. Read as the command reads it:
+/// `null` asks for white, which an older reader draws, a colour it refuses is never saved, and
+/// another renderer reads none. A recorded `raster.reliefPreset` step's settings are read the same way.
+fn command_colours_light(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.symbology" => {
+            crate::cmd::raster::symbology_is_relief(params)
+                && ["sunColor", "shadowColor"].iter().any(|k| crate::cmd::raster::relief_light_color(params, k).is_ok_and(|c| c.is_some()))
+        }
+        // A recorded preset step holds the preset's settings, which carry the light colours too.
+        "raster.reliefPreset" => params.get("settings").is_some_and(|settings| {
+            ["sunColor", "shadowColor"].iter().any(|k| crate::cmd::raster::relief_light_color(settings, k).is_ok_and(|c| c.is_some()))
+        }),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_colours_light)),
+        _ => false,
+    }
+}
 
 /// A saved `raster.curve` or `raster.saveCurve` step (#3148), whatever it sets: an older reader has
 /// no such command, so the step would fail where it runs.
@@ -1129,6 +1176,23 @@ fn command_uses_legend_patch_shape(id: &str, params: &Value) -> bool {
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patch_shape)),
         _ => false,
     }
+}
+
+/// A layout command that gives a legend a width to break its names and labels at (#3854): an
+/// older reader ignores `wrapWidth` and saves the legend again without it, drawing one line each. 0
+/// and `null` ask for what it draws.
+fn command_uses_legend_wrap(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => crate::cmd::layout::legend_wrap_width_param(params).is_ok_and(|w| w.flatten().is_some()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"wrap_width\""], legend_wrap_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_wrap)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend whose names and labels are broken at a width.
+fn legend_wrap_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_wrap_features()
 }
 
 /// Whether a layout element is a legend whose area patches aren't rectangles.
@@ -1984,6 +2048,30 @@ fn command_uses_grid_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+fn grids_with_labels_outside(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.grid_has_outside_position()
+}
+
+/// A layout command that puts a grid's labels outside its frame (`labelPosition`, in a grid's own
+/// keys or a `"grid"` object): an older reader draws them inside.
+fn command_puts_grid_labels_outside(id: &str, params: &Value) -> bool {
+    let outside = |p: &Value| {
+        p.get("labelPosition").and_then(Value::as_str).and_then(rustgis_map::layout::LabelPosition::from_name)
+            == Some(rustgis_map::layout::LabelPosition::Outside)
+    };
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid"))
+                && params.get("off").and_then(crate::cmd::bool_value) != Some(true)
+                && outside(params)
+        }
+        "layout.update" => params.get("grid").is_some_and(outside),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"label_position"], grids_with_labels_outside),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_puts_grid_labels_outside)),
+        _ => false,
+    }
+}
+
 /// Whether a `layout.addElement` of a `kind` element turns its halo on.
 fn adds_with_halo(params: &Value, kind: &str) -> bool {
     params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case(kind))
@@ -2153,23 +2241,105 @@ fn svg_picture(p: rustgis_map::Picture) -> bool {
 }
 
 /// Use the executor's line grammar; comments/invalid lines are not executable commands, and
-/// script_line refuses nested scripts, so this check cannot recurse through script.run.
+/// script_line refuses nested scripts, so this check cannot recurse through script.run. The one
+/// level it reads further is the steps a line creates ([`created_task_steps_use`]).
 fn script_uses(script: &str, uses: impl Fn(&str, &Value) -> bool) -> bool {
+    script_lines_use(script, |id, params| command_uses(&uses, id, params))
+}
+
+/// Whether `check` holds for any command of `script`'s lines, as many as a script takes.
+fn script_lines_use(script: &str, check: impl Fn(&str, &Value) -> bool) -> bool {
     script
         .lines()
         .take(crate::cmd::workflows::MAX_SCRIPT_LINES)
-        .any(|line| crate::script_line(line).is_some_and(|parsed| parsed.is_ok_and(|(id, params)| command_uses(&uses, &id, &params))))
+        .any(|line| crate::script_line(line).is_some_and(|parsed| parsed.is_ok_and(|(id, params)| check(&id, &params))))
 }
 
 /// `uses` on a saved command and, for a command given a model's graph inline (`model.run`,
 /// `model.new`, `model.save`), on each of the graph's tool nodes as on a saved model's steps
 /// (#2758), and for `model.new` given its `steps` inline, on each step: that graph or those steps
 /// are in no saved model, so nothing else reads them, and an older reader would replay them with
-/// the option dropped.
+/// the option dropped. For the same reason, on the steps that `task.new` and `task.addStep` create
+/// ([`created_task_steps_use`], #3657).
 fn command_uses(uses: &impl Fn(&str, &Value) -> bool, id: &str, params: &Value) -> bool {
+    own_command_uses(uses, id, params) || created_task_steps_use(id, params, uses)
+}
+
+/// [`command_uses`] without the task steps the command creates.
+fn own_command_uses(uses: &impl Fn(&str, &Value) -> bool, id: &str, params: &Value) -> bool {
     uses(id, params)
         || (matches!(id, "model.run" | "model.new" | "model.save") && inline_graph_uses(params, uses))
         || (id == "model.new" && inline_steps_uses(params, uses))
+}
+
+/// Whether a saved task's step is read for what it requires. A task refuses every `task.` step when
+/// it runs, so the steps that `task.new` and `task.addStep` would create never exist, and those two
+/// are left out. Any other saved step that carries a document, `task.import` among them, requires
+/// what the document needs whether or not it runs (#3476), so it is read.
+fn read_as_task_step(command: &str) -> bool {
+    !matches!(command, "task.new" | "task.addStep")
+}
+
+/// The task steps command `id` creates, as it takes them: `task.new`'s `steps`, an array of at most
+/// `MAX_TASK_STEPS` (more is refused there), and `task.addStep`'s own `params`.
+fn created_steps<'a>(id: &str, params: &'a Value) -> &'a [Value] {
+    match id {
+        "task.new" => params
+            .get("steps")
+            .and_then(Value::as_array)
+            .filter(|steps| steps.len() <= crate::cmd::items::MAX_TASK_STEPS)
+            .map_or(&[][..], Vec::as_slice),
+        "task.addStep" => std::slice::from_ref(params),
+        _ => &[],
+    }
+}
+
+/// A created step's command and parameters.
+fn created_step(step: &Value) -> (&str, &Value) {
+    (step.get("command").and_then(Value::as_str).unwrap_or(""), step.get("params").unwrap_or(&Value::Null))
+}
+
+/// The script a created step runs, if it is a `script.run`.
+fn created_script(step: &Value) -> Option<&str> {
+    let (command, params) = created_step(step);
+    (command == "script.run").then(|| params.get("script").and_then(Value::as_str)).flatten()
+}
+
+/// What the steps a command creates use ([`created_steps`]). They are read leniently: a step the
+/// command would refuse for another reason, such as a missing `title`, may require more than
+/// needed. A `model.run` with its graph and a `script.run` with its lines are read into. One that
+/// creates task steps in turn isn't read as a step ([`read_as_task_step`]), as in a saved task.
+///
+/// One level only: the steps that a created step's script creates in turn aren't read here.
+/// [`collect_opened_project`] requires every capability for them instead
+/// ([`creates_steps_two_levels_down`]): such lines can be nested as deep as a file cares to write
+/// (`\u` escapes keep it from doubling at each level), and every check would walk the whole nest.
+fn created_task_steps_use(id: &str, params: &Value, uses: &impl Fn(&str, &Value) -> bool) -> bool {
+    created_steps(id, params).iter().any(|step| match created_script(step) {
+        // Its lines are read here, not by the check's own `script.run` arm, which would follow
+        // what they create.
+        Some(script) => script_lines_use(script, |id, params| own_command_uses(uses, id, params)),
+        None => {
+            let (command, params) = created_step(step);
+            command != "script.run" && read_as_task_step(command) && own_command_uses(uses, command, params)
+        }
+    })
+}
+
+/// Whether a script that a created step runs creates task steps again: a line whose steps name a
+/// command a task runs, as a created step is read ([`created_task_steps_use`]). Any such step
+/// counts, even one that needs nothing, such as `map.zoomIn`: telling them apart would mean reading
+/// the nest this avoids. One that can't be taken as a step, such as a bare `task.addStep`, creates
+/// nothing.
+fn creates_steps_two_levels_down(id: &str, params: &Value) -> bool {
+    let takes_a_step = |step: &Value| {
+        let (command, _) = created_step(step);
+        !command.is_empty() && read_as_task_step(command)
+    };
+    created_steps(id, params)
+        .iter()
+        .filter_map(created_script)
+        .any(|script| script_lines_use(script, |id, params| created_steps(id, params).iter().any(takes_a_step)))
 }
 
 /// A `model.new`'s inline `steps` read as it reads them: an array of `{tool, params}`, at most
@@ -2259,6 +2429,14 @@ fn sets_terrain_type(layer: &Layer) -> bool {
 /// which draws none but is saved, with its size).
 fn sets_flats(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { flats: Some(_), .. }))
+}
+
+/// Whether a layer colours its Shaded Relief's light (#3772): an older reader would draw it white
+/// and save the layer again without the colours.
+fn colours_light(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| {
+        matches!(&r.style.renderer, RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } if sun_color.is_some() || shadow_color.is_some())
+    })
 }
 
 /// Whether a raster layer has a tone curve (#3148): an older reader would draw it without and save
@@ -2379,6 +2557,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_terrain_type(layer), "shaded-relief-terrain-type"),
         (sets_flats(layer), "shaded-relief-flats"),
         (sets_generalize(layer), "shaded-relief-generalize"),
+        (colours_light(layer), "shaded-relief-light-color"),
         (sets_tone_curve(layer), "raster-tone-curve"),
         (sets_adapt(layer), "shaded-relief-adapt"),
         (sets_texture(layer), "shaded-relief-texture"),
@@ -2435,6 +2614,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
+    let mut light_color = false;
     let mut widths = false;
     let mut tone_curve = false;
     let mut adapt = false;
@@ -2485,6 +2665,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         terrain_type |= map.layers.iter().any(sets_terrain_type);
         flats |= map.layers.iter().any(sets_flats);
         generalize |= map.layers.iter().any(sets_generalize);
+        light_color |= map.layers.iter().any(colours_light);
         tone_curve |= map.layers.iter().any(sets_tone_curve);
         adapt |= map.layers.iter().any(sets_adapt);
         texture |= map.layers.iter().any(sets_texture);
@@ -2521,6 +2702,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (terrain_type, "shaded-relief-terrain-type"),
         (flats, "shaded-relief-flats"),
         (generalize, "shaded-relief-generalize"),
+        (light_color, "shaded-relief-light-color"),
         (tone_curve, "raster-tone-curve"),
         (adapt, "shaded-relief-adapt"),
         (texture, "shaded-relief-texture"),
@@ -2703,6 +2885,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legends_with_halo), "layout-legend-halo"),
         (elements().any(turned_elements), "layout-element-rotation"),
         (elements().any(grids_with_halo), "layout-grid-halo"),
+        (elements().any(grids_with_labels_outside), "layout-grid-labels-outside"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -2713,6 +2896,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
         (elements().any(legend_patch_shape_features), "layout-legend-patch-shape"),
+        (elements().any(legend_wrap_features), "layout-legend-wrap"),
         (elements().any(legends_with_font), "layout-legend-font"),
         (elements().any(legends_with_styles), "layout-legend-level-style"),
         (elements().any(legends_with_sized_levels), "layout-legend-level-size"),
@@ -2800,17 +2984,11 @@ fn command_uses_dbf_encoding(id: &str, params: &Value) -> bool {
 fn command_uses_table_export_order(id: &str, params: &serde_json::Value) -> bool {
     match id {
         "share.exportTable" => ["sort", "limit"].iter().any(|key| params.get(key).is_some_and(|value| !value.is_null())),
-        "script.run" => params.get("script").and_then(serde_json::Value::as_str).is_some_and(script_uses_table_export_order),
+        "script.run" => {
+            params.get("script").and_then(serde_json::Value::as_str).is_some_and(|s| script_uses(s, command_uses_table_export_order))
+        }
         _ => false,
     }
-}
-
-/// Use the executor's bounded line grammar; nested script.run is refused by script_line,
-/// so inspecting script commands cannot recurse through scripts.
-fn script_uses_table_export_order(script: &str) -> bool {
-    script.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES).any(|line| {
-        crate::script_line(line).is_some_and(|parsed| parsed.is_ok_and(|(id, params)| command_uses_table_export_order(&id, &params)))
-    })
 }
 
 #[cfg(test)]
@@ -3204,6 +3382,9 @@ mod tests {
             "layout-legend-patch-shape" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "patchShape": "circle"})).unwrap();
             }
+            "layout-legend-wrap" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "legend", "wrapWidth": 30})).unwrap();
+            }
             "layout-legend-font" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "font": "serif"})).unwrap();
             }
@@ -3237,6 +3418,9 @@ mod tests {
             "layout-grid-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "grid", "halo": false})).unwrap();
             }
+            "layout-grid-labels-outside" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "grid", "labelPosition": "outside"})).unwrap();
+            }
             "label-obstacles" if wanted => {
                 let points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
                 let id = s.map_mut().add_dataset(points);
@@ -3259,6 +3443,7 @@ mod tests {
             "shaded-relief-adapt",
             "layout-legend-patch-size",
             "layout-legend-patch-shape",
+            "layout-legend-wrap",
             "layout-legend-font",
             "layout-legend-level-style",
             "layout-legend-level-size",
@@ -3271,6 +3456,7 @@ mod tests {
             "layout-legend-halo",
             "layout-element-rotation",
             "layout-grid-halo",
+            "layout-grid-labels-outside",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -3586,6 +3772,179 @@ mod tests {
         }
     }
 
+    /// The steps a saved `task.new` or `task.addStep` creates require what the same steps require
+    /// when a task holds them, wherever the command is saved (#3657). As a task's own step the
+    /// command never runs, so there it requires nothing.
+    #[test]
+    fn task_steps_a_saved_command_creates_require_what_they_use() {
+        let fixture =
+            Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap().0;
+        let weigh = |weight: u64| json!({"title": "W", "command": "labels.placement", "params": {"weight": weight}});
+        let line = format!("labels.placement {}", json!({"weight": 9}));
+        for (step, expected) in [
+            (weigh(9), Some("label-weight")),
+            (weigh(u64::from(rustgis_map::symbology::DEFAULT_LABEL_WEIGHT)), None),
+            (json!({"title": "O", "command": "project.openText", "params": {"text": fixture}}), Some("layout-extent-indicators")),
+            (
+                json!({"title": "G", "command": "model.run", "params": graph_of_one_tool("a5Grid", json!({"system": "H3"}))}),
+                Some("dggs-system"),
+            ),
+            (json!({"title": "S", "command": "script.run", "params": {"script": line}}), Some("label-weight")),
+            (
+                json!({"title": "E", "command": "share.exportTable", "params": {"path": "a.csv", "sort": "name"}}),
+                Some("table-export-order"),
+            ),
+            // A created `model.new` with inline steps, and a created script that holds a graph or isn't text.
+            (
+                json!({"title": "M", "command": "model.new", "params": {"steps": [{"tool": "a5Grid", "params": {"system": "H3"}}]}}),
+                Some("dggs-system"),
+            ),
+            (
+                json!({"title": "R", "command": "script.run", "params": {"script": format!("model.run {}", graph_of_one_tool("a5Grid", json!({"system": "H3"})))}}),
+                Some("dggs-system"),
+            ),
+            (json!({"title": "T", "command": "script.run", "params": {"script": 7}}), None),
+            // A task doesn't run a task command, so what a created `task.new` would create isn't read;
+            // a created `task.import` is read as a saved one is (#3476).
+            (json!({"title": "N", "command": "task.new", "params": {"steps": [weigh(9)]}}), None),
+            (
+                json!({"title": "I", "command": "task.import", "params": {"text": json!({"name": "T", "steps": [weigh(9)]}).to_string()}}),
+                Some("label-weight"),
+            ),
+        ] {
+            for (command, params) in [("task.new", json!({"steps": [step]})), ("task.addStep", step.clone())] {
+                let expected = expected.map(|name| json!([name]));
+                let saved = saved_requires_of_inline(command, &params);
+                assert_eq!(saved, [None, expected.clone(), expected.clone(), expected], "{command} {params}");
+            }
+        }
+    }
+
+    /// `task.new`'s `steps` are read as far as the command takes them; what it can't take as steps,
+    /// and `task.editStep`, which changes only a step's words, require nothing.
+    #[test]
+    fn task_steps_are_read_as_task_new_takes_them() {
+        let weigh = json!({"title": "W", "command": "labels.placement", "params": {"weight": 9}});
+        let plain = json!({"title": "P", "command": "map.zoomIn"});
+        let steps_with = |count: usize, at: usize| {
+            let mut steps = vec![plain.clone(); count];
+            steps[at] = weigh.clone();
+            json!({"steps": steps})
+        };
+        let most = crate::cmd::items::MAX_TASK_STEPS;
+        let needs = Some(json!(["label-weight"]));
+        for (command, params, expected) in [
+            ("task.new", steps_with(most, 0), needs.clone()),
+            ("task.new", steps_with(most, most - 1), needs.clone()),
+            ("task.new", steps_with(most + 1, 0), None),
+            ("task.new", json!({"steps": []}), None),
+            ("task.new", json!({"steps": "labels.placement"}), None),
+            ("task.new", json!({"steps": [null, 7, {"params": {"weight": 9}}]}), None),
+            ("task.addStep", json!({"title": "W", "params": {"weight": 9}}), None),
+            ("task.editStep", json!({"step": 0, "command": "labels.placement", "params": {"weight": 9}}), None),
+        ] {
+            // The task's own step (container 0) never runs the command.
+            let saved = saved_requires_of_inline(command, &params);
+            assert_eq!(saved[1..], [expected.clone(), expected.clone(), expected], "{command} {params}");
+        }
+    }
+
+    /// A script a created step runs is read, but not the steps its lines create in turn: a project
+    /// that has such a line requires every capability a release knows, so an older one refuses it.
+    #[test]
+    fn task_steps_created_two_levels_down_require_everything() {
+        let sorted = |mut names: Vec<String>| {
+            names.sort_unstable();
+            names
+        };
+        let all = sorted(crate::project::CAPABILITIES.iter().map(|name| name.to_string()).collect());
+        let needs = |saved: &Option<Value>| sorted(serde_json::from_value(saved.clone().unwrap_or_else(|| json!([]))).unwrap());
+        let owned = |names: Vec<&str>| sorted(names.into_iter().map(String::from).collect());
+        let script_step = |script: &str| json!({"title": "S", "command": "script.run", "params": {"script": script}});
+        let task_step = |step: Value| serde_json::from_value::<crate::project::TaskStep>(step).unwrap();
+        let escaped = |s: &str| format!("\"{}\"", s.replace('\\', "\\u005c").replace('"', "\\u0022"));
+        let nest = |levels: usize| {
+            let mut script = r#"labels.placement {"weight":9}"#.to_string();
+            for _ in 0..levels {
+                let text = escaped(&script);
+                script = format!(r#"task.new {{"steps":[{{"title":"S","command":"script.run","params":{{"script":{text}}}}}]}}"#);
+            }
+            script
+        };
+        assert_eq!(task_capabilities(&[task_step(script_step(&nest(1)))]), ["label-weight"]);
+        for levels in [2, 200] {
+            assert_eq!(owned(task_capabilities(&[task_step(script_step(&nest(levels)))])), all, "{levels}");
+        }
+
+        // A second creation that needs nothing itself, wherever the first one is saved.
+        let second = r#"task.addStep {"title":"A","command":"map.zoomIn"}"#;
+        let create = json!({"steps": [script_step(second)]});
+        let saved = saved_requires_of_inline("task.new", &create);
+        assert_eq!(saved[0], None, "a task's own step never runs the command");
+        for saved in &saved[1..] {
+            assert_eq!(needs(saved), all);
+        }
+        // Said once each, beside a step that needs one of them by itself.
+        let export = json!({"title": "E", "command": "share.exportTable", "params": {"path": "a.csv", "sort": "name"}});
+        let both = json!({"steps": [script_step(second), export]});
+        for saved in &saved_requires_of_inline("task.new", &both)[1..] {
+            assert_eq!(needs(saved), all);
+        }
+        let first = format!("task.new {create}");
+        let model = serde_json::from_value::<ModelStep>(json!({"tool": "script.run", "params": {"script": first}})).unwrap();
+        assert_eq!(owned(model_capabilities(&[model], None)), all);
+        let file = json!({"name": "T", "steps": [script_step(&first)]}).to_string();
+        assert!(requires("label-weight", "task.import", json!({"text": file})));
+
+        // A document that a later line opens is covered too.
+        let wkt = include_str!("../../../schema/fixtures/crs_wkt_required.rgis");
+        let wkt = Project::from_json(wkt).unwrap().saved_text(None).unwrap().0;
+        let mut document = serde_json::to_value(Project::default()).unwrap();
+        document["notebooks"] = json!([{"name": "N", "cells": [
+            {"kind": "code", "source": first},
+            {"kind": "code", "source": format!("project.openText {}", json!({"text": wkt}))},
+        ]}]);
+        let project = Project::from_json(&document.to_string()).unwrap();
+        assert_eq!(needs(&serde_json::to_value(&project).unwrap().get("requires").cloned()), all);
+        // Everything is required already, so `requires` can't show that the walk went on to the
+        // second cell: the texts it read can. The project it opened is one of them.
+        let reads = OpenedReads::default();
+        let _ = project.required_capabilities_at(0, &reads);
+        assert!(reads.read.borrow().values().any(|texts| !texts.is_empty()), "the document a later cell opens is read");
+
+        // A name that a project's own coordinate system also asks for is said once.
+        let mut own = serde_json::from_str::<Value>(include_str!("../../../schema/fixtures/crs_wkt_required.rgis")).unwrap();
+        own["notebooks"] = document["notebooks"].clone();
+        let own = Project::from_json(&own.to_string()).unwrap();
+        let said = serde_json::to_value(&own).unwrap()["requires"].as_array().unwrap().clone();
+        assert_eq!(said.iter().filter(|name| *name == "crs-wkt").count(), 1, "{said:?}");
+
+        // What a second-level `task.addStep` can't take as a step leaves nothing unread, as for `task.new`.
+        for line in [
+            "task.addStep".to_string(),
+            "task.addStep {}".to_string(),
+            r#"task.addStep {"title":"A"}"#.to_string(),
+            r#"task.addStep {"title":"A","command":"task.new"}"#.to_string(),
+        ] {
+            let nest = format!("task.new {}", json!({"steps": [script_step(&line)]}));
+            assert!(task_capabilities(&[task_step(script_step(&nest))]).is_empty(), "{line}");
+        }
+        // A second-level command that creates no step leaves nothing unread.
+        let many = json!({"steps": vec![json!({"title": "P", "command": "map.zoomIn"}); crate::cmd::items::MAX_TASK_STEPS + 1]});
+        for line in ["task.new {}".to_string(), r#"task.new {"steps":[]}"#.to_string(), format!("task.new {many}")] {
+            assert!(
+                task_capabilities(&[task_step(script_step(&format!("task.new {}", json!({"steps": [script_step(&line)]}))))]).is_empty()
+            );
+        }
+
+        // A task's own step that creates one never runs, in a saved task or an imported one.
+        let weigh = json!({"title": "W", "command": "labels.placement", "params": {"weight": 9}});
+        let own = json!({"title": "N", "command": "task.new", "params": {"steps": [weigh]}});
+        assert!(task_capabilities(&[task_step(own.clone())]).is_empty());
+        let file = json!({"name": "T", "steps": [own]}).to_string();
+        assert!(!requires("label-weight", "task.import", json!({"text": file})));
+    }
+
     /// A `model.run` command given `graph` inline, as a saved task step, a script line in a task, a
     /// notebook cell and a recorded command: what a project saves as `requires` for each (`None`:
     /// no header).
@@ -3743,6 +4102,7 @@ mod tests {
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
+            (&["layout-legend-wrap"], "layout.update", json!({"element": 1, "wrapWidth": 30})),
             (&["layout-legend-font"], "layout.addElement", json!({"kind": "legend", "font": "serif"})),
             (&["layout-legend-level-style"], "layout.update", json!({"element": 1, "labelBold": true})),
             (&["layout-legend-level-style", "layout-legend-level-size"], "layout.update", json!({"element": 1, "labelSizeFactor": 2})),
@@ -3792,6 +4152,28 @@ mod tests {
             // the default's; false, null and an amount of 0 are the none an older reader draws, and
             // a refused one is never saved.
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0.5, "size": 4}})),
+            (&["shaded-relief-light-color"], "raster.symbology", json!({"type": "shadedRelief", "sunColor": "#FFFBF3"})),
+            (&["shaded-relief-light-color"], "raster.symbology", json!({"type": "shadedRelief", "shadowColor": "#95A7BB"})),
+            // White (null), a colour refused and another renderer: what an older reader draws.
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "sunColor": null, "shadowColor": null})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "sunColor": "#000000"})),
+            (&[], "raster.symbology", json!({"type": "stretch", "sunColor": "#FFFBF3"})),
+            // Commands an older reader doesn't have, whatever they are given.
+            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "classic"})),
+            (&["raster-relief-preset"], "raster.saveReliefPreset", json!({"remove": "Mine"})),
+            // A recorded preset step whose settings colour the light needs that too; white (null)
+            // and a colour refused don't.
+            (
+                &["shaded-relief-light-color", "raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"sunColor": "#FFFBF3"}}),
+            ),
+            (
+                &["raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"sunColor": null, "shadowColor": null}}),
+            ),
+            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"shadowColor": "#000000"}})),
             // A command an older reader doesn't have, whatever it is given.
             (&["raster-tone-curve"], "raster.curve", json!({"reset": true})),
             (&["raster-tone-curve"], "raster.saveCurve", json!({"path": "c.acv"})),
@@ -3801,9 +4183,6 @@ mod tests {
             (&[], "raster.symbology", json!({"type": "shadedRelief", "adapt": "0"})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "adapt": 60})),
             (&[], "raster.symbology", json!({"type": "stretch", "adapt": 30})),
-            // Commands an older reader doesn't have, whatever they are given.
-            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "classic"})),
-            (&["raster-relief-preset"], "raster.saveReliefPreset", json!({"remove": "Mine"})),
             // A recorded preset step whose settings adapt the light needs that too; none, null or 0 don't.
             (&["shaded-relief-adapt", "raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"adapt": 30}})),
             (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"adapt": 0}})),
@@ -3863,6 +4242,7 @@ mod tests {
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
             (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
+            (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -4170,6 +4550,7 @@ mod tests {
             "layout-legend-halo",
             "layout-scale-bar-division-value",
             "layout-grid-halo",
+            "layout-grid-labels-outside",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",
@@ -6418,12 +6799,15 @@ mod tests {
             "generalize",
             "adapt",
             "texture",
+            "sun_color",
+            "shadow_color",
         ] {
             let mut value = serde_json::to_value(&clean).unwrap();
             value["raster"]["style"]["renderer"]["ShadedRelief"][field] = match field {
                 "rock" => serde_json::to_value(rustgis_map::raster::Rock::DEFAULT).unwrap(),
                 "flats" => json!({"amount": 0.0, "size": 6}),
                 "balanced" => json!(true),
+                "sun_color" | "shadow_color" => serde_json::to_value(rustgis_map::Rgba::rgb(0xFF, 0xFB, 0xF3)).unwrap(),
                 _ => json!(0.4),
             };
             let layer: Layer = serde_json::from_value(value).unwrap();
@@ -6443,6 +6827,7 @@ mod tests {
                     "generalize" => "shaded-relief-generalize",
                     "adapt" => "shaded-relief-adapt",
                     "texture" => "shaded-relief-texture",
+                    "sun_color" | "shadow_color" => "shaded-relief-light-color",
                     _ => "shaded-relief-effects",
                 };
                 assert_eq!(document["requires"], json!([needs]), "{field}: {document}");

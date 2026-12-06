@@ -1616,9 +1616,22 @@ as below.
 Geoprocessing tools, other exports and
 **Load All Features** read the whole source. A GeoPackage, FlatGeobuf or GeoParquet file, or a
 Shapefile read in place, is read a chunk at a time, with no limit on its feature count, up to
-4 GiB of features in memory (1 GiB in the web app). Other sources (a large GeoJSON read in
-place, LAS/LAZ, databases, a file by its web address) are read at once, up to 2 million features
-(500,000 in the web app; a source that doesn't report its feature count must have fewer than
+a budget for the features in memory. On the desktop, **Automatic** plans for up to a quarter of
+the computer's memory, between 256 MiB and 4 GiB, taking into account what RustGIS already holds
+and how much memory is free. If total memory is unknown, Automatic uses 4 GiB on the desktop and
+1 GiB in the web app.
+
+Use **Settings › Performance › Whole-Read Memory** to set a custom cap in MiB for subsequent
+reads. The desktop planner can still use less than the cap. When it can't determine total memory, the
+cap can lower the 4 GiB fallback. The web app allows caps up to
+1,024 MiB to leave space for the rest of the app. The preference is kept with the app's settings.
+For a command-line invocation, use `--read-budget-mib N`. In Python use
+`rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.
+The Python setting applies to the whole process. Use `mib=None` to restore Automatic, or
+`s.run("gp.readBudget")` to see the current setting and budget.
+
+Other sources (a large GeoJSON read in place, LAS/LAZ, databases, a file by its web address)
+are read at once, up to 2 million features (500,000 in the web app; a source that doesn't report its feature count must have fewer than
 that, since a read that reaches the limit is refused). A source past its limit, memory or
 count, is refused rather than processed as a sample, and these limits also apply to a file added
 without streaming (`layer.addData` with `"stream": false`) or given to a geoprocessing tool as a
@@ -1994,11 +2007,48 @@ said, and an export refuses it: a smaller size or view draws it whole. A value o
 in a file written by hand is set to the nearest and said as it opens. In a script,
 `"generalize": 90` sets it, and `null` or 0 removes it.
 
+**Coloured light**, on a Shaded Relief layer (`raster.symbology` `"sunColor"` and `"shadowColor"`,
+colours `#RRGGBB`), tints the light as the sun and the sky do: the sun's direct light by the sun
+colour, and the ambient and fill light, which come from the sky, by the shadow colour. Hand-shaded relief
+maps have long drawn lit slopes warm and shaded ones cool; the difference of temperature can make
+the volume read more strongly than brightness alone.
+
+Each colour is scaled to unit luminance (Rec. 709 weights on the sRGB values) before it is used, so
+on a grey relief (no ramp or a grey ramp colour, and no rock or a grey rock colour; the default
+rock, `#B2ACA4`, isn't grey) it changes the light's hue, not its brightness, before brightness,
+contrast, gamma and a tone curve adjust the colour after the light. Any grey light colour, including
+`#FFFFFF`, is white light and draws as none does, but is saved, so the project needs a RustGIS that
+draws coloured light. The other settings (ambient, balanced light, aerial perspective) keep setting
+how bright the relief is.
+
+A saturated colour's factor for its own channel is well above 1 (blue's for `#0000FF` is about 14):
+where a channel would be lit past white, the colour is brought back toward the grey of its own
+luminance, not clipped alone, so it keeps its brightness. Where the light is brightest, a strongly
+coloured sun washes out to white for the same reason: brightness is kept before hue. On a coloured
+ramp each channel is lit by its own factor, so a light colour far from the ramp's (a blue sun on a
+red ramp) does change its brightness. Each channel is the ramp's colour times *ambient × shadow +
+direct × sun + fill × shadow*.
+
+The **Coloured light** check box in the Symbology pane turns it on with a sun of `#FFFBF3` and a
+shadow of `#95A7BB`, the tones of a hand-finished relief map, and shows a colour for each. The
+aerial haze and the rock setting are unchanged, but rock is blended into the colour before the
+light, so the rock drawn is lit, and tinted, like the ground around it. A layout's colour bar draws
+its colours through the same light, so it shows them tinted too: under the balanced light it is the
+colour of flat ground, and under the plain light it is drawn in full light, so with a coloured sun
+it can be brighter, and of a different hue, than flat ground on the map.
+
+A colour left out of a `raster.symbology` call keeps its current value; `null` clears it to white,
+which is also what a relief that never set one draws: today's pixels. `#FFFFFF` draws exactly as
+`null` does. Black, which has no hue to scale, is refused (a colour with only some channels at 0,
+such as `#000001`, is taken as given). A black or see-through colour a project file holds is drawn
+and kept as white or opaque, said as it opens (`changed.repaired`). A project that sets one needs a
+RustGIS that draws it.
+
 **Relief presets**, at the top of a Shaded Relief layer's settings in the Symbology pane, light it
 in one click with a saved set of its light: the sun's azimuth and altitude, Z factor, cast shadows
 and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
-terrain type, flat-area detail, generalisation, texture shading, light adapted to the landforms
-and rock. A setting a preset
+terrain type, flat-area detail, generalisation, texture shading, light adapted to the landforms,
+coloured light (the sun and shadow colours) and rock. A setting a preset
 leaves out goes to its default, as does one set to `null` (an object's keys too). The colour ramp, band, stretch and
 resampling of a Shaded Relief stay: they belong to the data and the map, the light to the terrain.
 A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or grey when it has none (an
@@ -2143,7 +2193,13 @@ a few at a time, in the background.
 Stores are read in pure Rust, in the web app as well as on the desktop: Zarr 2 with consolidated
 metadata (`.zmetadata`, as xarray writes) and Zarr 3 (`zarr.json`, sharded arrays too), chunks
 compressed with blosc (LZ4, zlib or zstd, byte- or bit-shuffled), zlib, gzip, zstd or LZ4, of
-integer or float values, in C or Fortran order. A sharded array's shards are fetched whole, except in a window (below) and in a series at a point (`zarr.series`), which reads each shard's index and then only the chunk holding the cell, by range.
+integer or float values, in C or Fortran order. Zarr 2's numcodecs `shuffle` and
+`fixedscaleoffset` filters are undone (the latter as numcodecs does, `stored / scale + offset`,
+its stored type turned back into the array's float type, as NASA POWER's MERRA-2 stores use it;
+whole-number arrays, whose fractions numcodecs cuts off, aren't read). Values are rounded to the
+array's float type, the precision it states; one that would overflow it, or become 0, is an
+error naming the array. Other filters
+aren't read, and say so, naming the array. A sharded array's shards are fetched whole, except in a window (below) and in a series at a point (`zarr.series`), which reads each shard's index and then only the chunk holding the cell, by range.
 `_FillValue`, `missing_value` and a Zarr 2 array's fill value are no data; a Zarr 3 array's fill
 value isn't: chunks never written are left empty, but chunks missing from inside a shard show the
 fill value. `scale_factor` and `add_offset` are applied. The coordinates must be evenly spaced (a curvilinear grid isn't read);

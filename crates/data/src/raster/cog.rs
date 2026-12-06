@@ -19,6 +19,11 @@ use tiff::tags::Tag;
 use super::{ColorHint, Crs, GeoTransform};
 use crate::{DataError, Result};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod hold;
+#[cfg(not(target_arch = "wasm32"))]
+pub use hold::{HeldLevel, hold_local_level};
+
 /// The most images (the full one and its overviews) looked at.
 const MAX_LEVELS: usize = 32;
 /// Most images passed over while looking for overviews.
@@ -308,6 +313,27 @@ impl Layout {
             Some((tile, band))
         }
     }
+}
+
+/// Applies the layout's overview metadata without changing the held pixels or their statistics.
+pub fn describe_overview(raster: &mut super::Raster, source: &str, layout: &Layout, level: usize, rounded: Vec<u64>) {
+    if rounded.iter().any(|n| *n > 0) {
+        raster.rounded = rounded;
+    }
+    if let Some(full) = layout.levels.first().filter(|_| level > 0) {
+        raster.overview = Some((full.width, full.height));
+    }
+    if let Some(table) = &layout.palette {
+        raster.color = ColorHint::Palette(table.clone());
+    }
+    raster.lost = layout.lost.clone();
+    raster.white_is_zero = layout.white_is_zero;
+    raster.sample_bits = layout.sample_bits;
+    raster.copyright.clone_from(&layout.copyright);
+    if let Some(described) = &layout.described {
+        raster.apply_pam(described, super::pam::GDAL_METADATA);
+    }
+    raster.source = Some(source.to_string());
 }
 
 /// What reading the layout came to.
@@ -843,7 +869,17 @@ pub fn decode_tile_as(
     let r = header.clone().with(at, bytes).reader();
     let mut dec = Decoder::new(super::geotiff::reader(r).map_err(err)?).map_err(err)?.with_limits(limits());
     dec.seek_to_image(l.ifd).map_err(err)?;
-    let (buf, gaps) = super::geotiff::read_chunk(&mut dec, index, &mut super::lerc::Table::default())?;
+    decode_chunk(&mut dec, layout, l, index, &mut super::lerc::Table::default())
+}
+
+fn decode_chunk<R: Read + Seek>(
+    dec: &mut Decoder<R>,
+    layout: &Layout,
+    l: &Level,
+    index: u32,
+    table: &mut super::lerc::Table,
+) -> Result<Tile> {
+    let (buf, gaps) = super::geotiff::read_chunk(dec, index, table)?;
     let changed = super::geotiff::rounded_bits(&buf, super::Uncounted::new(layout.nodata_exact, None));
     // Whether this level's samples are whole numbers, by its own sample format (an overview's
     // may differ from the full image's).
@@ -891,7 +927,7 @@ pub fn decode_tile_as(
         }
     }
     // Each level by its own header, as the whole-file reader reads the level it picks (#2761).
-    if super::geotiff::is_ycbcr_jpeg(&mut dec) {
+    if super::geotiff::is_ycbcr_jpeg(dec) {
         super::geotiff::ycbcr_to_rgb(&mut out);
     }
     if let Some(nd) = layout.nodata {

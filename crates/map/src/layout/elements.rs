@@ -228,6 +228,10 @@ pub enum ElementKind {
         /// keep their bytes.
         #[serde(default, skip_serializing_if = "LegendPatchShape::is_rectangle")]
         patch_shape: LegendPatchShape,
+        /// The width in mm its layer names and class labels are broken to (#3854), within
+        /// [`LEGEND_WRAP_RANGE`]; left out when none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wrap_width: Option<f64>,
         /// The family of all its texts (#3639), as a text's `font`; left out when sans, so layouts
         /// saved before keep their bytes.
         #[serde(default, skip_serializing_if = "is_sans")]
@@ -816,6 +820,12 @@ impl ElementKind {
         matches!(self, ElementKind::Legend { patch_shape, .. } if !patch_shape.is_rectangle())
     }
 
+    /// Whether this is a legend whose names and labels are broken at a width: what a layout file
+    /// needs a newer reader for (#3854).
+    pub fn legend_wrap_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { wrap_width: Some(_), .. })
+    }
+
     /// Whether this is a legend with a subtitle: what a layout file needs a newer reader for.
     pub fn legend_subtitle_features(&self) -> bool {
         matches!(self, ElementKind::Legend { subtitle, .. } if !subtitle.is_empty())
@@ -1079,6 +1089,12 @@ impl ElementKind {
     /// draw its usual white border and save it again without.
     pub fn grid_uses_halo(&self) -> bool {
         matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.has_own_halo())
+    }
+
+    /// Whether this is a frame whose grid's labels are set outside it, drawn or off (#3847): an
+    /// older reader would draw them inside and save it again without.
+    pub fn grid_has_outside_position(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.label_position == LabelPosition::Outside)
     }
 
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it
