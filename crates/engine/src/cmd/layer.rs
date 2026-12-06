@@ -6012,15 +6012,20 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
                         return add_read(s, p, read, b(p, "zoom"));
                     }
                     Ok(None) => {}
-                    // A server that stops answering ranges partway: downloaded, as below.
-                    Err(e) if e.to_string().contains(rustgis_data::source::remote::READ_WHOLE) => {}
+                    // A server that stops answering ranges partway: downloaded, as below. By the
+                    // error's own words, not a refusing server's (#3938).
+                    Err(e)
+                        if crate::render::rustgis_tiles::cache::own_words(&e.to_string())
+                            .contains(rustgis_data::source::remote::READ_WHOLE) => {}
                     Err(e) => {
                         let e = e.to_string();
                         return Err(if e.starts_with(url) { e } else { format!("{url}: {e}") });
                     }
                 }
             }
-            Err(e) if e.to_string().contains(rustgis_data::source::remote::READ_WHOLE) => {}
+            // By the error's own words, not a refusing server's (#3938).
+            Err(e) if crate::render::rustgis_tiles::cache::own_words(&e.to_string()).contains(rustgis_data::source::remote::READ_WHOLE) => {
+            }
             Err(e) => {
                 let e = e.to_string();
                 return Err(if e.starts_with(url) { e } else { format!("{url}: {e}") });

@@ -3691,13 +3691,13 @@ mod native {
             .collect();
         let status = resp.status().as_u16();
         // Read as the request's other bodies are: a Cancel ends it at the next bytes, and the
-        // agent's timeout bounds it. An answer not read whole (cut short, cancelled) is left out,
-        // not shown as if it were all the server said (#3938); its kept headers (a firewall's
-        // name, a request id) stay, through the same secret check as any refusal's.
+        // agent's timeout bounds it. What came is checked for secrets either way; an answer not
+        // read whole (cut short, or no longer wanted once read) then loses its excerpt, not shown
+        // as if it were all the server said (#3938), and keeps its kept headers (a firewall's
+        // name, a request id).
         let mut body = Vec::new();
-        if Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body).is_err() {
-            body.clear();
-        }
+        let read = Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body);
+        let whole = read.is_ok() && super::check_current().is_ok();
         let text = String::from_utf8_lossy(&body);
         let echoed = |t: &str| crate::logins::scrub(t) != t || secrets.iter().any(|s| repeats(t, s));
         let answered = Failure::answered("", status, &headers, &body).sent_as(USER_AGENT);
@@ -3720,6 +3720,9 @@ mod native {
         {
             let message = crate::failure::with_retry_after(format!("http status: {status}"), status, retry_after_header(resp));
             return Failure::without_answer("", message, Reason::Status(status));
+        }
+        if !whole {
+            return Failure::answered("", status, &headers, &[]).sent_as(USER_AGENT);
         }
         answered
     }
@@ -5737,6 +5740,44 @@ mod tests {
         assert!(r.as_ref().is_err_and(|e| !e.contains("Coverage")), "{r:?}");
     }
 
+    /// A refusal whose answer ends before its length (#3938): what came is not shown as all the server
+    /// said. Its error keeps the status, and its details keep its kept headers.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_cut_short_keeps_its_headers_not_its_answer() {
+        let _turn = crate::cache::turn();
+        let cut =
+            b"HTTP/1.1 400 Bad Request\r\nX-Request-Id: req-3938\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nCoverage refused"
+                .to_vec();
+        let base = serve_bytes(vec![cut]);
+        let f = native::fetch_answer(&native::agent(), &format!("{base}/a.tif{RANGE}0-65535"), crate::address::Reach::Local, true, &[])
+            .expect_err("a refusal");
+        assert_eq!(f.text(), "http status: 400");
+        assert!(f.excerpt().is_none(), "{:?}", f.excerpt());
+        assert_eq!(f.header("x-request-id"), Some("req-3938"));
+    }
+
+    /// A refusal cut short that repeats the request's login is dropped whole, as one read whole is
+    /// (#3938): what came is checked before the excerpt is left out, and no header is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_cut_short_repeating_its_login_keeps_only_the_status() {
+        use crate::logins::{self, Method};
+        let _turn = crate::cache::turn();
+        let key = "cut-short-key-80417";
+        let cut = format!(
+            "HTTP/1.1 400 Bad Request\r\nX-Request-Id: req-3938\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nInvalid key {key}"
+        );
+        let base = serve_bytes(vec![cut.into_bytes()]);
+        let binding = logins::activate(&base, "cut-short/echo", Method::Query("api_key".into()), key, true).unwrap();
+        let bound = logins::bind(&binding, &format!("{base}/a.tif")).unwrap();
+        let got = native::fetch_answer(&native::agent(), &format!("{bound}{RANGE}0-65535"), crate::address::Reach::Local, true, &[]);
+        assert!(logins::deactivate(&binding));
+        let f = got.expect_err("a refusal");
+        assert_eq!(f.text(), "http status: 400");
+        assert!(f.excerpt().is_none() && f.header("x-request-id").is_none(), "{f:?}");
+    }
+
     /// What tells errors apart reads them without a refusing server's words (#3938).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -5745,6 +5786,9 @@ mod tests {
         for kept in ["http status: 400", "http status: 503 (retry after 3 s)", "larger than 3 bytes", "http status: 5x0: a"] {
             assert_eq!(own_words(kept), kept);
         }
+        // A server's words that read like the fallback to a download aren't taken for it.
+        let read_whole = rustgis_data::source::remote::READ_WHOLE;
+        assert!(!own_words(&format!("https://x.org/a.fgb: http status: 400: this file {read_whole}")).contains(read_whole));
         assert!(first_read(&format!("https://x.org/a.tif{RANGE}0-16383")));
         assert!(first_read(&format!("{DOWNLOAD}https://x.org/a.fgb{RANGE}0-7")));
         assert!(first_read(&format!("{TILE_SAMPLE}https://x.org/1/2/3.png")));
