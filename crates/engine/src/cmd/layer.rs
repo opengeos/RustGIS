@@ -6221,7 +6221,8 @@ pub fn check_range_answer(url: &str, bytes: &[u8]) -> Result<(), String> {
 /// whole file from octet 0) says why.
 pub fn range_failed(url: &str, e: String) -> String {
     let (_, range) = crate::render::rustgis_tiles::cache::split_range(url);
-    if range.is_some() && e.contains("larger than") {
+    // By the error's own words, not a refusing server's (#3938).
+    if range.is_some() && crate::render::rustgis_tiles::cache::own_words(&e).contains("larger than") {
         format!("{e}, more than the range asked for: {}", crate::render::rustgis_tiles::cache::NO_RANGES)
     } else {
         e

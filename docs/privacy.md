@@ -64,8 +64,12 @@ would be shown (spaces collapsed, parentheses dropped, a header as its `name: va
 character references (`&amp;`) are decoded only in the excerpt shown, not in the rest of the body. A value of
 fewer than 4 characters counts only as a word of its own (a key `abc` is repeated by `key abc` and not
 by `abcdef`), and a value another program holds, or an echo spelled any other way, isn't found. Signed S3
-requests and Copernicus Data Space tokens keep only the status. The network diagnostic record never holds
-the answer; the error notice of a refused download can hold the excerpt, as described above.
+requests and Copernicus Data Space tokens keep only the status. A file opened by its address and read
+in place (a cloud-optimized GeoTIFF, a PMTiles archive) says it for its first read, its header, as does
+a connection's test tile; its later reads and a tile service's map tiles keep only the status. An
+answer not read whole (cut short by the request's timeout, or a Cancel while it came) keeps only the
+status too. The network diagnostic record never holds the answer; the error notice of a refused
+download can hold the excerpt, as described above.
 
 Notices and request errors redact a known address before attaching its failure reason, so a
 token or signature does not hide the HTTP status or other explanation. The complete query and
