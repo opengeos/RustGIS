@@ -2596,7 +2596,8 @@ pub fn read_bands_stepped(
     }
 }
 
-/// What a window's read takes, checked before anything is asked for ([`plan_bands`]).
+/// What a window's read takes, checked from its header before any tile is asked for
+/// ([`plan_bands`]).
 enum Planned {
     /// The window lies outside the file: its values, all none.
     Empty(BandsRead),
@@ -2606,11 +2607,11 @@ enum Planned {
     Tiles { window: Window, outs: BandsRead, tiles: Vec<u32>, across: u32, tw: u32, th: u32 },
 }
 
-/// The checks and the values a window's read takes, before anything is asked for: the level and
-/// bands, the window's size (at most [`MAX_VALUES_READ`] values, reserved here so a window the
-/// machine can't hold is an error, not a crash: #1291) and, for a tiled file, its tiles (at most
-/// [`MAX_VALUE_TILES`], counted in checked arithmetic, so a hostile header can't make a long list
-/// or a wrapped index).
+/// The checks and the values a window's read takes, from its header before any tile is asked
+/// for: the level and bands, the window's size (at most [`MAX_VALUES_READ`] values, reserved here
+/// so a window the machine can't hold is an error, not a crash: #1291) and, for a tiled file, its
+/// tiles (at most [`MAX_VALUE_TILES`], counted in checked arithmetic, so a hostile header can't
+/// make a long list or a wrapped index) and what they take decoded ([`decoded_budget`]).
 fn plan_bands(info: &Arc<Info>, level: usize, bands: &[usize], cols: (u32, u32), rows: (u32, u32), step: u32) -> Result<Planned, String> {
     let l = info.layout.levels.get(level).ok_or("no such overview")?;
     if bands.iter().any(|b| *b >= info.layout.bands.max(1)) {
@@ -4390,7 +4391,7 @@ mod tests {
     }
 
     /// A window narrow enough for the limits on values and tiles, across tiles too large to hold
-    /// decoded at once, is refused before anything is asked for, saying what to do (#3928).
+    /// decoded at once, is refused before any tile is asked for, saying what to do (#3928).
     #[test]
     fn a_window_whose_tiles_wont_fit_decoded_is_refused_first() {
         use std::sync::atomic::AtomicBool;
@@ -4424,7 +4425,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Box::new(move |read| *put.lock().unwrap() = Some(read.map(|_| ()))),
         );
-        let e = r.lock().unwrap().take().expect("refused at once, before anything is asked for").unwrap_err();
+        let e = r.lock().unwrap().take().expect("refused at once, before any tile is asked for").unwrap_err();
         assert!(e.contains("6 tiles of 32768 × 32768") && e.contains("take a smaller box or a larger cellSize"), "{e}");
     }
 
