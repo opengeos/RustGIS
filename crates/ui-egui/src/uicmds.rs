@@ -1,5 +1,8 @@
 //! Metadata for the UI commands dispatched by `RustGisApp::run_ui`.
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shortcut {
     /// An existing binding can appear in the editor. Shortcut imports report the id as unknown.
@@ -209,6 +212,11 @@ pub(crate) const UI_COMMANDS: &[UiCommand] = &[
     UiCommand::new("ui.timeSlider"),
     UiCommand::new("ui.worldview"),
 ];
+
+/// The ids declared in the UI command registry, including saved aliases.
+pub fn ui_command_ids() -> impl Iterator<Item = &'static str> {
+    UI_COMMANDS.iter().map(|command| command.id)
+}
 
 pub(crate) fn ui_command(id: &str) -> Option<&'static UiCommand> {
     if !id.starts_with("ui.") {

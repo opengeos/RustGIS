@@ -84,6 +84,12 @@ impl UrlRequest {
     }
 }
 
+/// Preference key for the whole-read cap, shared by the desktop and browser.
+pub const READ_BUDGET_KEY: &str = "whole_read_budget";
+
+/// The prefix for this version's whole-read cap preference.
+pub const READ_BUDGET_VERSION: &str = "v1:";
+
 pub type CmdResult = Result<Value, String>;
 
 /// A download that landed read already: its layer, and what reading it skipped or noticed.
@@ -94,6 +100,7 @@ pub(crate) type LandedRead = Box<(rustgis_data::Dataset, rustgis_data::ReadRepor
 pub(crate) enum OffTheWindow {
     None,
     TableEdit { name: &'static str, handler: cmd::edit::TableHandler },
+    Export { name: &'static str, start: cmd::exports::Start },
 }
 
 /// A command.
@@ -171,6 +178,11 @@ impl CommandSpec {
     /// on a session containing only the input table.
     pub(crate) const fn table_edit(mut self, name: &'static str, handler: cmd::edit::TableHandler) -> Self {
         self.off_the_window = OffTheWindow::TableEdit { name, handler };
+        self
+    }
+    /// An export's progress label and the preparation function that captures its inputs.
+    pub(crate) const fn export(mut self, name: &'static str, start: cmd::exports::Start) -> Self {
+        self.off_the_window = OffTheWindow::Export { name, start };
         self
     }
     /// See [`CommandSpec::atomic`].
