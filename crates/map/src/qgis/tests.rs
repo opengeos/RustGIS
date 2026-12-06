@@ -2108,6 +2108,13 @@ fn gradient_and_shapeburst_fills_carry_over() {
     assert!(stops.as_slice().iter().any(|s| s.at == 0.5 && s.color.0[..3] == [255, 0, 0]), "{stops:?}");
     // Those that don't read are left out, said.
     assert!(report.notes.iter().any(|n| n.text == "20 of a gradient fill's colour ramp stops, which don't read"), "{:?}", report.notes);
+    // Past the stops a fill keeps, and blended in another colour model: said.
+    let many: String = (0..17).map(|i| format!("0.{:02};0,0,0,255:", i + 1)).collect();
+    let more = burst.replace(r#"<prop k="stops" v=""#, &format!(r#"<prop k="stops" v="0.5;0,255,0,255;hsv;ccw:{many}"#));
+    let (_, report) = read(&more);
+    let t: Vec<&str> = report.notes.iter().map(|n| n.text.as_str()).collect();
+    assert!(t.contains(&"gradient fills' colour ramp stops past the first 16"), "{t:?}");
+    assert!(t.contains(&"gradient fills' colour ramps, blended in RGB rather than their colour model"), "{t:?}");
     // Over the whole shape; an offset, which is left out, noted.
     let whole =
         burst.replace(r#"<prop k="use_whole_shape" v="0"/>"#, r#"<prop k="use_whole_shape" v="1"/>"#).replace(r#"v="0,0""#, r#"v="1,2""#);

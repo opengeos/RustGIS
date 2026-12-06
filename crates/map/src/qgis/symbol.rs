@@ -488,6 +488,13 @@ fn gradient(burst: bool, l: Node, p: &Props, reference: Option<f64>, layer: &str
             if read.unread > 0 {
                 report.skipped(layer, format!("{} of a gradient fill's colour ramp stops, which don't read", read.unread));
             }
+            if read.stops.len() > crate::fills::MAX_STOPS {
+                report.skipped(layer, format!("gradient fills' colour ramp stops past the first {}", crate::fills::MAX_STOPS));
+            }
+            // Its colour model, or one a stop sets for its own interval: blended in RGB.
+            if prop(r, "spec").is_some_and(|m| m.trim() != "rgb") || read.other_model > 0 {
+                report.approximated(layer, "gradient fills' colour ramps, blended in RGB rather than their colour model");
+            }
             Stops::new(read.stops)
         } else {
             Stops::default()
