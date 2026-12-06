@@ -388,6 +388,20 @@ fn a_tilted_view_keeps_a_label_with_only_a_two_line_place_in_sight() {
     assert_eq!(p.labels.get(1).map(|l| (l.text.as_str(), l.x)), Some((TWO, 350.0)));
 }
 
+/// The first place left in sight can't stack (further inside, its two lines wouldn't be): the
+/// others still do.
+#[test]
+fn a_tilted_view_stacks_the_others_when_the_first_left_cannot() {
+    let mut c = offer(&[(250.0, LabelPlacement::Center), (350.0, LabelPlacement::Center)]);
+    c.alternatives.first_mut().unwrap().way = None;
+    let c = tilt_candidate(c, &|x, y| (x > 200.0).then_some((x, y))).unwrap();
+    let w = text::measure(NAME, 10.0, false);
+    // One place taken whole; at the other, only where the end of its line reaches.
+    let beside = 350.0 + w / 2.0 + text::measure("Blocker", 10.0, false) / 2.0 - 4.0;
+    let p = place_labels(vec![c], vec![blocker(250.0), blocker(beside)], 600.0, 200.0, false);
+    assert_eq!(p.labels.get(2).map(|l| (l.text.as_str(), l.x)), Some((TWO, 350.0)));
+}
+
 /// A lock that took a place on one line replays that place and no other: out of view, nothing, not
 /// the same place on two lines reaching back in.
 #[test]

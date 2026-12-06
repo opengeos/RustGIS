@@ -2802,7 +2802,9 @@ struct Candidate {
     // own place; alternatives keep slots 1.. even when invalid (locks name these slots).
     alternatives: Vec<LabelPlace>,
     /// A point's or a polygon's label that may go on two lines where no place on one fits (#3779,
-    /// #3849): which way its own place lies from its feature. Its places on two lines are made when it is placed.
+    /// #3849): which way its own place lies from its feature, none where that one can't (another
+    /// of its [`alternatives`](Candidate::alternatives) may). Its places on two lines are made when
+    /// it is placed.
     stack: Option<LabelPlacement>,
     /// Replaying a lock that took a place on two lines: its own place is that one.
     lock_stacked: bool,
@@ -9994,10 +9996,12 @@ fn place_labels_with_previews(
                 (l.x, l.y) = (l.x + dx, l.y + dy);
                 one_line = Some(std::mem::replace(&mut l.text, two.text));
             }
-            // A label that may stack tries each of its places again on two lines after them all on
-            // one: where each of those is, and which way it lies.
-            let bases: Option<Vec<_>> = stack.filter(|_| !lock_stacked).map(|way| {
-                std::iter::once((l.x, l.y, l.angle, Some(way))).chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way))).collect()
+            // A label that may stack tries its places again on two lines after them all on one: where
+            // each of those is, and which way it lies (none: not that one). Any place may, whether
+            // or not its own does.
+            let may_stack = !lock_stacked && (stack.is_some() || alternatives.iter().any(|p| p.way.is_some()));
+            let bases: Option<Vec<_>> = may_stack.then(|| {
+                std::iter::once((l.x, l.y, l.angle, stack)).chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way))).collect()
             });
             let mut stacked = None;
             let original = LabelPlace { two_only, ..LabelPlace::take(&mut l) };
