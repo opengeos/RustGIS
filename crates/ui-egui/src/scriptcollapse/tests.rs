@@ -144,6 +144,18 @@ fn select(h: &mut Harness<'static, RustGisApp>, a: usize, b: usize) {
     h.run();
 }
 
+/// A selection that ends at a line's start holds nothing of that line: it opens only with the
+/// cursor on it.
+#[test]
+fn a_selection_up_from_a_lines_start_leaves_that_line_collapsed() {
+    let mut h = pane(&format!("# a\n# b\nmap.zoomFull {{\"x\":\"{}\"}}", "y".repeat(1200)));
+    turn_on(&mut h);
+    select(&mut h, 8, 4);
+    assert!(box_height(&h) < SHORT, "the cursor above it: {}", box_height(&h));
+    select(&mut h, 4, 8);
+    assert!(box_height(&h) > TALL, "the cursor on it: {}", box_height(&h));
+}
+
 fn blur(h: &mut Harness<'static, RustGisApp>) {
     h.ctx.memory_mut(|m| m.surrender_focus(box_id()));
     h.run();

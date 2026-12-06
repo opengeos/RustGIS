@@ -30,6 +30,7 @@ const MORE: char = '…';
 pub(crate) fn collapse(script: &str, wrap: f32, open: &[RangeInclusive<usize>], mut width: impl FnMut(char) -> f32) -> Collapsed {
     let mut out = Collapsed::default();
     let more = width(MORE);
+    let cell = width(' ');
     let mut at = 0;
     for (n, line) in script.split_inclusive('\n').enumerate() {
         let start = at;
@@ -38,6 +39,11 @@ pub(crate) fn collapse(script: &str, wrap: f32, open: &[RangeInclusive<usize>], 
             continue;
         }
         let text = line.trim_end_matches(['\n', '\r']);
+        // Printable ASCII is a cell each in the box's monospace font, so a line of it short
+        // enough fits without being walked: this runs every frame, over every line.
+        if text.len() as f32 * cell <= wrap && text.bytes().all(|b| matches!(b, b' '..=b'~')) {
+            continue;
+        }
         // The byte and the count of the characters that show beside the `…`.
         let (mut wide, mut shown) = (0.0, (0, 0));
         for (count, (byte, c)) in text.char_indices().enumerate() {
@@ -139,8 +145,12 @@ pub(crate) fn open_lines(
     let cursor = crate::widgets::cursor_range(ctx, box_id);
     let mut open = Vec::new();
     if let Some(c) = cursor.filter(|_| crate::scriptfind::here(ctx, box_id, find)) {
-        let (a, b) = (c.primary.index.0, c.secondary.index.0);
-        open.push(lines_of(script, a.min(b)..a.max(b)));
+        let (at, other) = (c.primary.index.0, c.secondary.index.0);
+        // The lines of the characters selected, and the cursor's own: a selection that ends at a
+        // line's start holds nothing of it.
+        let (a, b) = (at.min(other), at.max(other));
+        open.push(lines_of(script, a..b.saturating_sub(1).max(a)));
+        open.push(lines_of(script, at..at));
     }
     let typing = cursor.filter(|_| ctx.memory(|m| m.has_focus(box_id))).map(|c| c.primary.index.0);
     if let Some(found) = find.current_match(script, typing) {
