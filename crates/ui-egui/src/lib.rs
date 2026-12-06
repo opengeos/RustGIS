@@ -7080,7 +7080,10 @@ impl RustGisApp {
                 let slot: Slot<Result<bool, String>> = Slot::default();
                 let land = slot.clone();
                 if remote {
-                    use rustgis_engine::data::source::{parquet, remote::reads_whole};
+                    use rustgis_engine::data::source::{
+                        parquet,
+                        remote::{own_words, reads_whole},
+                    };
                     let tell = move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                     // A Parquet table: read by range once the probe lands, with only the columns
                     // asked for (#3539).
@@ -7089,7 +7092,7 @@ impl RustGisApp {
                         &address,
                         Box::new(move |r| match r {
                             Ok(_) => tell(Ok(true)),
-                            Err(e) if e.to_string().contains(parquet::TABLE_BY_ADDRESS) => {
+                            Err(e) if own_words(&e.to_string()).contains(parquet::TABLE_BY_ADDRESS) => {
                                 tables.lock().unwrap_or_else(|e| e.into_inner()).push(table);
                                 tell(Ok(true));
                             }
@@ -7574,7 +7577,10 @@ impl RustGisApp {
     /// Adds the Parquet tables read by range that landed; one the server stopped answering by
     /// range, or whose columns are more than one read takes, is downloaded whole instead.
     fn poll_table_reads(&mut self) {
-        use rustgis_engine::data::source::{parquet::OVER_BUDGET, remote::reads_whole};
+        use rustgis_engine::data::source::{
+            parquet::OVER_BUDGET,
+            remote::{own_words, reads_whole},
+        };
         // Cancelled reads that ended give their places back.
         self.ui.table_reads_ending.retain(|read| read.strong_count() > 0);
         let mut landed = Vec::new();
@@ -7596,7 +7602,7 @@ impl RustGisApp {
                     continue;
                 }
                 Ok(None) => tl_raw!("it has a geometry column"),
-                Err(e) if e.contains(OVER_BUDGET) => tl_raw!("the columns read are more than one read takes"),
+                Err(e) if own_words(&e).contains(OVER_BUDGET) => tl_raw!("the columns read are more than one read takes"),
                 Err(e) if reads_whole(&e) => tl_raw!("its server stopped answering byte ranges"),
                 Err(e) => {
                     self.landed_failed(id, &url, &params, e);

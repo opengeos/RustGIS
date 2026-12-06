@@ -6003,8 +6003,9 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
             }
             // A Parquet table: by range, only the chunks of its columns read (#3539). In the
             // browser, and in the app (which downloads what it can't read in place), downloaded.
+            // By the error's own words, not a refusing server's (#3938).
             #[cfg(not(target_arch = "wasm32"))]
-            Err(e) if e.to_string().contains(rustgis_data::source::parquet::TABLE_BY_ADDRESS) => {
+            Err(e) if rustgis_data::source::remote::own_words(&e.to_string()).contains(rustgis_data::source::parquet::TABLE_BY_ADDRESS) => {
                 let address = crate::service_logins::fetch_url(anonymous, url);
                 match rustgis_data::source::read_table_url_blocking(&address, chosen_fields(p)?) {
                     Ok(Some(read)) => {
@@ -6014,9 +6015,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
                     Ok(None) => {}
                     // A server that stops answering ranges partway: downloaded, as below. By the
                     // error's own words, not a refusing server's (#3938).
-                    Err(e)
-                        if crate::render::rustgis_tiles::cache::own_words(&e.to_string())
-                            .contains(rustgis_data::source::remote::READ_WHOLE) => {}
+                    Err(e) if rustgis_data::source::remote::reads_whole(&e.to_string()) => {}
                     Err(e) => {
                         let e = e.to_string();
                         return Err(if e.starts_with(url) { e } else { format!("{url}: {e}") });

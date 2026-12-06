@@ -1071,6 +1071,9 @@ mod tests {
         assert!(reads_whole(&format!("a FlatGeobuf without a spatial index {READ_WHOLE}")));
         assert!(!reads_whole(&format!("https://x.org/a.fgb: http status: 400: this file {READ_WHOLE}")));
         assert_eq!(own_words("https://x.org/a: http status: 400: larger than 3 bytes"), "https://x.org/a: http status: 400");
+        // The other markers read so too: a refusal saying them isn't taken for them.
+        assert!(!own_words(&format!("https://x.org/a.parquet: http status: 403: {NEED}")).contains(NEED));
+        assert!(own_words(&format!("https://x.org/a.parquet: {NEED}")).contains(NEED));
     }
 
     use super::*;

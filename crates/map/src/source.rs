@@ -1901,7 +1901,7 @@ impl SourceLayer {
         match rustgis_data::source::open_url_now(url) {
             Ok(s) => self.opened(Ok(Arc::from(s))),
             Err(e) if rustgis_data::source::remote::reads_whole(&e.to_string()) => self.open_whole(url, OpeningState::new()),
-            Err(e) if e.to_string().contains(rustgis_data::source::remote::NEED) => {
+            Err(e) if rustgis_data::source::remote::own_words(&e.to_string()).contains(rustgis_data::source::remote::NEED) => {
                 let slot = OpeningState::new();
                 let land = slot.clone();
                 self.opening = Some(slot);
@@ -2047,7 +2047,7 @@ impl SourceLayer {
         }
         let r = read(h.as_ref()).map_err(|e| e.to_string());
         match r {
-            Err(e) if e.contains(rustgis_data::source::remote::NEED) => {
+            Err(e) if rustgis_data::source::remote::own_words(&e).contains(rustgis_data::source::remote::NEED) => {
                 Err("the web app reads a file by its address a view at a time: download it to load it whole".into())
             }
             r => r,
