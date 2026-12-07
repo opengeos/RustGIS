@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rustgis_data::raster::{ColorHint, Raster};
+use rustgis_data::raster::{ColorHint, Raster, cog};
 use web_time::Instant;
 
 use super::{AT_ONCE, BUDGET, Bands, Info, RETRY, TileState, fetch_all, get_tile, split, tiles, with_info};
@@ -256,7 +256,7 @@ fn read_overview(info: Arc<Info>, url: String, done: Box<dyn FnOnce(Result<Raste
                         let mut n = 0u64;
                         for tile in 0..l.tiles() {
                             let Some((c, at)) = i.layout.chunk(l, tile, b) else { continue };
-                            let Some(t) = got.get(c as usize).filter(|t| t.rounded.get(at).is_some()) else { continue };
+                            let Some(t) = got.get(c as usize).filter(|t| t.may_round(at)) else { continue };
                             let (x0, y0) = ((tile % across).saturating_mul(tw), (tile / across).saturating_mul(th));
                             let (cols, rows) = (tw.min(w.saturating_sub(x0)), th.min(h.saturating_sub(y0)));
                             for y in 0..rows {
@@ -306,16 +306,28 @@ fn chunks_of(info: &Info, level: usize, cols: (u32, u32), rows: (u32, u32), band
 /// level.
 pub fn fits(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands: &[usize]) -> bool {
     let Ok(Some(info)) = super::info(split(url).0) else { return true };
-    fits_with_info(&info, level, cols, rows, bands)
+    fits_with_info(&info, url, level, cols, rows, bands)
 }
 
 /// Tests the view against the same header used to choose its level and read its tiles.
-pub fn fits_with_info(info: &Info, level: usize, cols: (u32, u32), rows: (u32, u32), bands: &[usize]) -> bool {
+pub fn fits_with_info(info: &Info, url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands: &[usize]) -> bool {
     let Some(l) = info.layout.levels.get(level) else { return false };
-    let per_chunk = (l.tile_width as usize) * (l.tile_height as usize) * info.layout.chunk_bands();
-    let n = chunks_of(info, level, cols, rows, bands).len();
-    ((cols.1.saturating_sub(cols.0)) as usize).saturating_mul(rows.1.saturating_sub(rows.0) as usize) <= WINDOW_SAMPLES
-        && n.saturating_mul(per_chunk) <= BUDGET / 2
+    if (cols.1.saturating_sub(cols.0) as usize).saturating_mul(rows.1.saturating_sub(rows.0) as usize) > WINDOW_SAMPLES {
+        return false;
+    }
+    let per_chunk = (l.tile_width as usize).saturating_mul(l.tile_height as usize).saturating_mul(info.layout.chunk_bands());
+    if !info.uses_stored_tiles() {
+        let half = (BUDGET / 2).min(super::tile_budget() / (2 * size_of::<f32>()));
+        return chunks_of(info, level, cols, rows, bands).len().saturating_mul(per_chunk) <= half;
+    }
+
+    // Count the in-bounds tiles before allocating any keys. A chunky tile supplies all bands.
+    let axis = |(lo, hi): (u32, u32), size: u32, step: u32| hi.min(size).div_ceil(step.max(1)).saturating_sub(lo / step.max(1)) as usize;
+    let planes = if info.layout.planar { bands.iter().collect::<HashSet<_>>().len() } else { usize::from(!bands.is_empty()) };
+    let n = axis(cols, l.width, l.tile_width).saturating_mul(axis(rows, l.height, l.tile_height)).saturating_mul(planes);
+    let decoded = cog::CachedTile::estimated_bytes(per_chunk.saturating_mul(l.native_sample_bytes));
+    let per_tile = decoded.saturating_add(super::entry_overhead(split(url).0));
+    n.saturating_mul(per_tile) <= super::tile_budget() / 2
 }
 
 /// The part of a level in view, as [`window`] has it now.
@@ -445,7 +457,9 @@ pub fn window_with_info(
     if c0 >= c1 || r0 >= r1 || bands.is_empty() {
         return Ok(Window::default());
     }
-    if ((c1 - c0) as usize).saturating_mul((r1 - r0) as usize) > WINDOW_SAMPLES {
+    if ((c1 - c0) as usize).saturating_mul((r1 - r0) as usize) > WINDOW_SAMPLES
+        || (info.uses_stored_tiles() && !fits_with_info(info, file, level, (c0, c1), (r0, r1), bands))
+    {
         return Err("the view is too large a part of the GeoTIFF to read at once".into());
     }
     if let Some(b) = bands.iter().find(|b| **b >= info.layout.bands.max(1)) {
@@ -458,6 +472,10 @@ pub fn window_with_info(
     let mut ask = Vec::new();
     {
         let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
+        info.remote.check()?;
+        if info.uses_stored_tiles() {
+            t.visible = Some(super::Visible { file: file.to_string(), header: info.id, level, chunks: chunks.clone() });
+        }
         for &c in &chunks {
             let key = (file.to_string(), level, c);
             match t.used(&key, info.reach, info.id) {
@@ -608,15 +626,14 @@ fn stand_in(
                         continue;
                     };
                     let chunk = found.entry(c).or_insert_with(|| kept(o, c));
-                    let plane = chunk.as_ref().and_then(|ch| ch.get(at));
-                    let Some(line) = plane.and_then(|p| p.get(((oy % th) * tw) as usize..)) else {
+                    let Some(chunk) = chunk else {
                         short = true;
                         continue;
                     };
                     for (v, ox) in out.iter_mut().zip(*run).filter(|(v, _)| v.is_nan()) {
-                        match line.get((ox % tw) as usize) {
+                        match chunk.value(at, ((oy % th) * tw + ox % tw) as usize) {
                             // That level's value, no data included: it is what the image has there.
-                            Some(s) => *v = *s,
+                            Some(s) => *v = s,
                             None => short = true,
                         }
                     }
@@ -662,13 +679,13 @@ fn assemble(
                     gaps.push(Gap { k, cols: (x0, x1), rows: (y0, y1) });
                     continue;
                 };
-                let (Some(plane), Some(dst)) = (data.get(at), out.get_mut(k)) else { continue };
+                let Some(dst) = out.get_mut(k) else { continue };
                 for y in y0..y1 {
                     let src = ((y - ty * th) * tw + (x0 - tx * tw)) as usize;
                     let to = (y - rows.0) as usize * ww + (x0 - cols.0) as usize;
                     let n = (x1 - x0) as usize;
-                    if let (Some(s), Some(d)) = (plane.get(src..src + n), dst.get_mut(to..to + n)) {
-                        d.copy_from_slice(s);
+                    if let Some(d) = dst.get_mut(to..to + n) {
+                        data.copy_values(at, src, d);
                     }
                 }
             }
@@ -820,10 +837,10 @@ mod tests {
         let level = |w: u32, h: u32, t: u32| Level { width: w, height: h, tile_width: t, tile_height: t, ..first.clone() };
         info.layout.levels = vec![level(157, 121, 16), level(79, 61, 16), level(40, 31, 8), level(20, 16, 8)];
         // A tile's value says its level, its number and its pixel.
+        let value = |o: usize, c: u32, i: u32| (o as u32 * 1_000_000 + c * 1_000 + i) as f32;
         let tile = |o: usize, c: u32| {
             let n = info.layout.levels[o].tile_width.pow(2);
-            let v = move |i: u32| (o as u32 * 1_000_000 + c * 1_000 + i) as f32;
-            Bands::new(vec![(0..n).map(v).collect::<Vec<f32>>()].into())
+            Bands::new(vec![(0..n).map(|i| value(o, c, i)).collect::<Vec<f32>>()].into())
         };
         for (level, cols, rows) in [(1, (3, 71), (5, 58)), (0, (40, 157), (33, 121)), (2, (0, 40), (1, 31))] {
             for seed in 0..40u32 {
@@ -841,7 +858,7 @@ mod tests {
                         let (ox, oy, t) = (at(x, l[level].width, l[o].width), at(y, l[level].height, l[o].height), l[o].tile_width);
                         let c = oy / t * l[o].across() + ox / t;
                         if want.is_nan() && has(o, c) {
-                            want = tile(o, c)[0][(oy % t * t + ox % t) as usize];
+                            want = value(o, c, oy % t * t + ox % t);
                         }
                     }
                     assert_eq!(got.to_bits(), want.to_bits(), "level {level}, seed {seed}, pixel {x}, {y}");
@@ -858,7 +875,7 @@ mod tests {
         let file = "test://stand-in.tif";
         // Level 1 (32 a side) kept: its tile 0 is level 0's pixels 0 to 32, all 7.
         let mut t = Tiles::default();
-        let _ = t.keep((file.to_string(), 1, 0), Arc::new(vec![vec![7.0; 16 * 16]].into()), 256, crate::address::Reach::Local, info.id);
+        let _ = t.keep((file.to_string(), 1, 0), Arc::new(vec![vec![7.0; 16 * 16]].into()), crate::address::Reach::Local, info.id);
         // Level 0's tile 0 here, one pixel of it no data; tile 1, right of it, not yet.
         let mut own = vec![3.0; 16 * 16];
         own[16 + 1] = f32::NAN;
@@ -1010,7 +1027,7 @@ mod tests {
         info.reach = crate::address::Reach::Public;
         let url = "https://cog-window-reload.example/a.tif";
         let key = (url.to_string(), 0, 0);
-        super::super::tiles().lock().unwrap().keep(key, Arc::new(vec![vec![99.0; 256]].into()), 256, crate::address::Reach::Local, info.id);
+        super::super::tiles().lock().unwrap().keep(key, Arc::new(vec![vec![99.0; 256]].into()), crate::address::Reach::Local, info.id);
         crate::cache::restrict_to_public("https://cog-window-reload.example/{s}.tif");
         super::super::infos()
             .lock()

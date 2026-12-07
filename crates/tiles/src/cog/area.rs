@@ -126,7 +126,7 @@ fn decoded(grid: &Info, index: u32, picked: Vec<Picked>) -> Result<Tile, String>
         for y in 0..height {
             for x in 0..width {
                 let at = y as usize * tw as usize + x as usize;
-                let v = *chunk.get(*band).and_then(|v| v.get(at)).ok_or("the area sample was not read")?;
+                let v = chunk.value(*band, at).ok_or("the area sample was not read")?;
                 if chunk.rounded_at(*band, at) {
                     let samples = width as usize * height as usize;
                     if flags.is_empty() {

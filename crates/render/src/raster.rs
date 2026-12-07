@@ -535,7 +535,9 @@ fn draw_in_place_region(
                     *cols = (cols.0.max(whole_cols.0), cols.1.min(whole_cols.1));
                 }
             }
-            cols.iter().all(|cols| rustgis_tiles::cog::raster::fits_with_info(&info, level, *cols, rows, &read)).then_some((cols, rows))
+            cols.iter()
+                .all(|cols| rustgis_tiles::cog::raster::fits_with_info(&info, address, level, *cols, rows, &read))
+                .then_some((cols, rows))
         };
         let full = pad(l);
         if let Some((cols, rows)) = part(full) {
@@ -2146,9 +2148,23 @@ mod tests {
     #[test]
     fn output_bands_do_not_enlarge_the_interactive_relief_window() {
         use rustgis_data::raster::cog::{self, Example};
+        // The byte budget follows the host. Pin it at 96 MiB in a fresh process so the
+        // twelve 60-band byte tiles fit its 48 MiB window and sixteen do not.
+        const CHILD: &str = "RUSTGIS_TEST_RELIEF_WINDOW_BUDGET";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "raster::tests::output_bands_do_not_enlarge_the_interactive_relief_window"])
+                .env(CHILD, "1")
+                .env(rustgis_data::memory::OVERRIDE, (384 << 20).to_string())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("relief-window.tif");
-        std::fs::write(&path, cog::example_with(&Example { size: 1024, tile: 256, bands: 33, ..Example::default() })).unwrap();
+        std::fs::write(&path, cog::example_with(&Example { size: 1024, tile: 256, bands: 60, ..Example::default() })).unwrap();
         let address = path.to_str().unwrap();
         let r = rustgis_tiles::cog::raster::overview_blocking(address).unwrap();
         assert!(rustgis_tiles::cog::raster::fits(address, 0, (256, 1024), (0, 1024), &[0]));
@@ -2202,13 +2218,20 @@ mod tests {
             let count = u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap()) as usize;
             let end = ifd + 2 + 12 * count;
             let mut scale = None;
+            let mut bits = None;
             for tag in tiff[ifd + 2..end].as_chunks_mut::<12>().0 {
                 match u16::from_le_bytes(tag[..2].try_into().unwrap()) {
                     256 | 257 => tag[8..12].copy_from_slice(&size.to_le_bytes()),
+                    258 => bits = Some(u32_at(tag, 8) as usize),
                     322 | 323 => tag[8..12].copy_from_slice(&1024u32.to_le_bytes()),
                     33550 => scale = Some(u32_at(tag, 8) as usize),
                     _ => {}
                 }
+            }
+            // 32 MiB per 1024-square tile in the stored format forces the same
+            // window refusal on every host. These synthetic tiles must never be read.
+            if let Some(at) = bits {
+                tiff[at..at + 8].copy_from_slice(&[64, 0, 64, 0, 64, 0, 64, 0]);
             }
             if let Some(at) = scale {
                 let pixel = (1.0 / f64::from(size)).to_le_bytes();

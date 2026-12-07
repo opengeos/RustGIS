@@ -19,6 +19,9 @@ use tiff::tags::Tag;
 use super::{ColorHint, Crs, GeoTransform};
 use crate::{DataError, Result};
 
+mod cached;
+pub use cached::CachedTile;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod hold;
 #[cfg(not(target_arch = "wasm32"))]
@@ -207,6 +210,8 @@ pub struct Level {
     pub height: u32,
     pub tile_width: u32,
     pub tile_height: u32,
+    /// Bytes per decoded stored sample, including a possible validity flag.
+    pub native_sample_bytes: usize,
     /// Where each tile is, and how many bytes it has (row by row).
     pub offsets: Vec<u64>,
     pub counts: Vec<u64>,
@@ -703,7 +708,9 @@ fn read_layout(r: Sparse, sidecar: Option<&Arc<super::pam::Pam>>) -> Result<Pars
             // Entries past the image's tiles aren't kept.
             offsets.truncate(n);
             counts.truncate(n);
-            levels.push(Level { ifd: index, width: w, height: h, tile_width: tw, tile_height: th, offsets, counts });
+            let native_sample_bytes =
+                usize::from(level_bits).div_ceil(8).next_power_of_two().clamp(1, 8) + usize::from(super::lerc::is_lerc(&mut dec));
+            levels.push(Level { ifd: index, width: w, height: h, tile_width: tw, tile_height: th, native_sample_bytes, offsets, counts });
         }
         if !dec.more_images() {
             break true;
@@ -898,11 +905,16 @@ pub fn decode_tile_as(
     scalings: &[Option<super::pam::Scaling>],
 ) -> Result<Tile> {
     let l = layout.levels.get(level).ok_or_else(|| err("no such level"))?;
+    let mut dec = chunk_decoder(header, l, index, bytes)?;
+    decode_chunk(&mut dec, layout, l, index, &mut super::lerc::Table::default(), scalings)
+}
+
+fn chunk_decoder(header: &Sparse, l: &Level, index: u32, bytes: Vec<u8>) -> Result<Decoder<impl Read + Seek>> {
     let at = *l.offsets.get(index as usize).ok_or_else(|| err("no such tile"))?;
     let r = header.clone().with(at, bytes).reader();
     let mut dec = Decoder::new(super::geotiff::reader(r).map_err(err)?).map_err(err)?.with_limits(limits());
     dec.seek_to_image(l.ifd).map_err(err)?;
-    decode_chunk(&mut dec, layout, l, index, &mut super::lerc::Table::default(), scalings)
+    Ok(dec)
 }
 
 /// Decodes chunk `index` of level `l`, scaled by `scalings` ([`decode_tile_as`]; empty for the
