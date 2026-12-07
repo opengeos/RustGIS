@@ -11,6 +11,8 @@ mod raster_palette;
 mod export_own_source;
 #[path = "tests/formats_out.rs"]
 mod formats_out;
+#[path = "tests/graphics_delete.rs"]
+mod graphics_delete;
 #[path = "tests/graphics_frames.rs"]
 mod graphics_frames;
 #[cfg(not(target_arch = "wasm32"))]
@@ -405,6 +407,28 @@ fn cached_sample_projects_have_distinct_instance_ids() {
     for (la, lb) in a.map().layers.iter().zip(&b.map().layers) {
         assert_eq!(la.id, lb.id);
         assert_ne!(la.instance_id(), lb.instance_id(), "layer {} must get a fresh instance id", la.name);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelling_the_first_world_sample_keeps_the_cached_layers() {
+    if isolate_process_test("tests::cancelling_the_first_world_sample_keeps_the_cached_layers") {
+        return;
+    }
+    {
+        let control = rustgis_analysis::control::Control::cancelled_at_look(2);
+        let _probe = rustgis_data::progress::install(Some(control));
+        rustgis_data::progress::check().unwrap();
+        // The next look would cancel the first bundled read if it inherited this probe.
+        let _ = sample::world_project();
+        assert!(matches!(rustgis_data::progress::check(), Err(rustgis_data::DataError::Cancelled)));
+    }
+    let sample = sample::world_project();
+    let map = sample.maps.first().unwrap();
+    for name in ["Countries", "Lakes", "Rivers", "Cities"] {
+        let layer = map.layer_by_name(name).unwrap_or_else(|| panic!("missing sample layer {name}"));
+        assert!(!layer.dataset.features.is_empty(), "sample layer {name} is empty");
     }
 }
 
