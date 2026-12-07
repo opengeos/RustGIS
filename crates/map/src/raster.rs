@@ -27,6 +27,12 @@ pub struct RasterLayer {
     /// in view as it draws (see [`set_in_place_reader`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_place: bool,
+    /// Its bands' scales and offsets (GDAL's metadata or a `.aux.xml` sidecar) are applied as its
+    /// pixels are read, so its values are in the units the file says they mean
+    /// ([`Raster::to_physical`]). A layer saved without it (every one saved before RustGIS read
+    /// them, and one read in place) keeps the values as stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scaled: bool,
     /// `path` is a file on this computer read in place this session, as a web address's is: a
     /// tiled GeoTIFF too large to hold whole (#2761), found so each time it is read (see
     /// [`set_tiled_probe`]). Never saved: a project keeps it as the file it is.
@@ -115,6 +121,9 @@ pub struct RasterLayer {
     /// what the pixels lost.
     #[serde(skip)]
     look_lost: Option<String>,
+    /// A Colormap fallback awaiting its one typed loss notice.
+    #[serde(skip)]
+    palette_lost: bool,
     /// Whether its style has been checked by [`RasterLayer::say_stored_values`] since the layer was
     /// opened with a project (one made this session has nothing to check).
     #[serde(skip)]
@@ -328,8 +337,9 @@ impl RasterLayer {
         let sub = subdataset.or(self.subdataset.as_deref());
         // A large tiled GeoTIFF is read in place, as when it was added (#2761): its overview,
         // waited for (a repair or reload reads ahead of the window, natively); read whole when
-        // that can't be read after all.
-        let in_place = if sub.is_none() && self.crs.is_none() && self.placement.is_none() && probed_tiled(path) {
+        // that can't be read after all. A layer in physical units is read whole, as tiles read in
+        // place aren't scaled yet.
+        let in_place = if sub.is_none() && self.crs.is_none() && self.placement.is_none() && !self.scaled && probed_tiled(path) {
             read_in_place_now(path)
         } else {
             None
@@ -340,7 +350,9 @@ impl RasterLayer {
             None => {
                 // Not read whole for a read asked to stop (a Cancel, a project replaced).
                 rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
-                self.read_placed(path, sub, false).map_err(|e| format!("{path}: {e}"))?
+                let mut whole = self.read_placed(path, sub, false).map_err(|e| format!("{path}: {e}"))?;
+                physical_units(&mut whole, self.scaled);
+                whole
             }
         };
         self.validate_replacement(&r, path)?;
@@ -352,6 +364,8 @@ impl RasterLayer {
         let mut layer = RasterLayer {
             path: Some(path.into()),
             in_place: false,
+            // Read whole, in the units the layer had; read in place, as stored (and said so).
+            scaled: self.scaled && !tiled,
             tiled,
             file_name: None,
             embedded: None,
@@ -377,6 +391,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            palette_lost: self.palette_lost,
             // One opened with its file missing is checked now, with the file found.
             values_checked: self.values_checked,
             dropped: Vec::new(),
@@ -412,6 +427,7 @@ impl RasterLayer {
         RasterLayer {
             path: Some(path.into()),
             in_place: false,
+            scaled: false,
             tiled: false,
             file_name: None,
             embedded: None,
@@ -437,6 +453,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            palette_lost: false,
             values_checked: true,
             dropped: Vec::new(),
             written: None,
@@ -473,6 +490,7 @@ impl RasterLayer {
         RasterLayer {
             path: None,
             in_place: false,
+            scaled: false,
             tiled: false,
             file_name: Some(file_name.into()),
             embedded: Some(bytes),
@@ -498,6 +516,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            palette_lost: false,
             values_checked: true,
             dropped: Vec::new(),
             written: None,
@@ -508,6 +527,12 @@ impl RasterLayer {
     /// A cloud-optimised GeoTIFF read in place by its address, its overview `raster` read.
     pub fn in_place(raster: Raster, address: impl Into<String>) -> RasterLayer {
         RasterLayer { in_place: true, ..RasterLayer::from_path(raster, address) }
+    }
+
+    /// The layer, marked as one whose bands' scales and offsets are applied when it is read again
+    /// ([`RasterLayer::scaled`]), as its pixels were when it was added.
+    pub fn with_scaled(self, scaled: bool) -> RasterLayer {
+        RasterLayer { scaled, ..self }
     }
 
     /// A large tiled GeoTIFF on this computer read in place ([`RasterLayer::tiled`]), its overview
@@ -522,6 +547,7 @@ impl RasterLayer {
         RasterLayer {
             path: Some(address.into()),
             in_place: true,
+            scaled: false,
             tiled: false,
             file_name: None,
             embedded: None,
@@ -547,6 +573,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            palette_lost: false,
             values_checked: true,
             dropped: Vec::new(),
             written: None,
@@ -713,6 +740,9 @@ impl RasterLayer {
                 && self.subdataset.is_none()
                 && self.crs.is_none()
                 && self.placement.is_none()
+                // A layer saved in physical units is read whole again, as tiles read in place
+                // aren't scaled yet: its values keep their units.
+                && !self.scaled
                 && self.path.as_deref().is_some_and(probed_tiled);
         }
         // Read in place: its overview, by the reader the app installed; waited for natively when
@@ -742,7 +772,11 @@ impl RasterLayer {
                     self.error_said = false;
                     return Err(e);
                 }
-                Ok(()) => return Ok(()),
+                // Read in place, its values are as stored (and said so).
+                Ok(()) => {
+                    self.scaled = false;
+                    return Ok(());
+                }
             }
         }
         if self.embedded.is_none()
@@ -759,6 +793,7 @@ impl RasterLayer {
                 .to_string();
             let fetch_path = self.fetch_address().unwrap_or(std::borrow::Cow::Borrowed(path)).into_owned();
             let placement = self.placement;
+            let scaled = self.scaled;
             // A PDF's page, read again from the download.
             let page = self.subdataset.clone();
             let slot = Arc::new(Mutex::new(None));
@@ -777,7 +812,10 @@ impl RasterLayer {
                         .and_then(|bytes| {
                             rustgis_data::raster::read_shared_page(&name, Arc::new(bytes), page.as_deref(), placement.is_none())
                                 .and_then(|r| placed(r, placement))
-                                .map(Arc::new)
+                                .map(|mut r| {
+                                    physical_units(&mut r, scaled);
+                                    Arc::new(r)
+                                })
                                 .map_err(|e| e.to_string())
                         });
                     *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
@@ -801,9 +839,10 @@ impl RasterLayer {
             return Err("the raster has no source".into());
         };
         match r {
-            Ok(r) => {
+            Ok(mut r) => {
+                physical_units(&mut r, self.scaled);
                 self.forget_ignored_options();
-                self.style.repair(&r);
+                self.repair_style(&r);
                 self.say_stored_values(&r);
                 self.data = Some(Arc::new(r));
                 self.pixels_said = false;
@@ -871,19 +910,32 @@ impl RasterLayer {
         std::mem::take(&mut self.dropped)
     }
 
-    /// What reading its pixels left out (`Raster::lost`), the first time it is asked for after
-    /// they landed, so it is said once: as the layer is added, as its project opens, or when they
-    /// land later (the browser).
+    /// What reading its pixels left out (`Raster::lost`) or repairing its style changed, the
+    /// first time it is asked for after they landed, so it is said once: as the layer is added,
+    /// as its project opens, or when they land later (the browser).
     pub fn lost_unsaid(&mut self) -> rustgis_data::loss::Notes {
-        if self.lost_said {
-            // A look applied after the pixels' losses were said: what it asked for that the file
-            // hasn't, on its own, not the pixels' losses again.
-            return self.look_lost.take().into_iter().collect();
-        }
-        let mut lost = self.data.as_ref().map(|d| d.lost.clone()).unwrap_or_default();
+        use rustgis_data::loss::{LossCode, Note, Notes};
+        let mut lost = if self.lost_said {
+            Notes::new()
+        } else {
+            self.lost_said = self.data.is_some();
+            self.data.as_ref().map(|d| d.lost.clone()).unwrap_or_default()
+        };
+        // A look or repair can change after the pixels' losses were already said.
         lost.extend(self.look_lost.take());
-        self.lost_said = self.data.is_some();
+        if std::mem::take(&mut self.palette_lost) {
+            lost.push(Note::loss(
+                LossCode::ChangedRepaired,
+                "its source has no colour table: Colormap was replaced with the source's default renderer; the other symbology settings were kept",
+            ));
+        }
         lost
+    }
+
+    /// Repair without changing the shared pixels, keeping the fallback notice until consumed.
+    fn repair_style(&mut self, r: &Raster) {
+        self.palette_lost |= matches!(self.style.renderer, RasterRenderer::Colormap) && !matches!(r.color, ColorHint::Palette(_));
+        self.style.repair(r);
     }
 
     /// Leaves a notice, as a saved layer's pixels are read, when its style names values of a file
@@ -938,7 +990,7 @@ impl RasterLayer {
                     let look = look.and_then(|look| RasterStyle::for_look(&raster, &look));
                     self.style = look.unwrap_or_else(|| RasterStyle::default_for(&raster));
                 } else {
-                    self.style.repair(&raster);
+                    self.repair_style(&raster);
                 }
                 self.say_stored_values(&raster);
                 self.data = Some(raster);
@@ -989,6 +1041,8 @@ impl RasterLayer {
         let RasterLayer {
             path,
             in_place,
+            // How its pixels were read, which `data` holds.
+            scaled: _,
             // Read in place too.
             tiled,
             // Read into `data`, compared itself.
@@ -1019,6 +1073,7 @@ impl RasterLayer {
             failures: _,
             lost_said: _,
             look_lost: _,
+            palette_lost: _,
             values_checked: _,
             dropped: _,
             written: _,
@@ -1728,6 +1783,16 @@ impl RasterLayer {
             self.subdataset = None;
             self.crs = None;
         }
+    }
+}
+
+/// Puts `raster`'s values in physical units when `scaled` ([`Raster::to_physical`]), saying what
+/// was applied with what reading it left out (a plain notice, not a loss): for a layer whose
+/// pixels were read whole. Done where they were read, before they are shared.
+pub fn physical_units(raster: &mut Raster, scaled: bool) {
+    if scaled {
+        let applied = raster.to_physical();
+        raster.lost.extend(applied.into_iter().map(rustgis_data::loss::Note::plain));
     }
 }
 
@@ -2708,7 +2773,8 @@ impl RasterStyle {
         }
     }
 
-    /// Keeps band numbers inside the raster (after it changes on disk).
+    /// Keeps band numbers inside the raster and replaces an unavailable Colormap renderer
+    /// (after the source changes), preserving the other symbology settings.
     pub fn repair(&mut self, r: &Raster) {
         let last = r.band_count().saturating_sub(1);
         match &mut self.renderer {
@@ -2723,7 +2789,7 @@ impl RasterStyle {
             }
             RasterRenderer::Colormap => {
                 if !matches!(r.color, ColorHint::Palette(_)) {
-                    *self = RasterStyle::default_for(r);
+                    self.renderer = RasterStyle::default_for(r).renderer;
                 }
             }
         }
@@ -3480,6 +3546,7 @@ impl RasterLayer {
             read_still: _,
             read_generation: _,
             in_place: _,
+            scaled: _,
             tiled: _,
             restyle: _,
             look: _,
@@ -3489,6 +3556,7 @@ impl RasterLayer {
             failures: _,
             lost_said: _,
             look_lost: _,
+            palette_lost: _,
             values_checked: _,
             dropped: _,
             written: _,
@@ -3916,6 +3984,112 @@ mod tests {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
         let data: Vec<f32> = (0..16).map(|i| (i % 4 + i / 4) as f32).collect();
         Raster::new("dem", 4, 4, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap()
+    }
+
+    fn palette_layer_with_adjustments() -> RasterLayer {
+        let mut r = dem();
+        r.color = ColorHint::Palette(vec![[90, 120, 180, 255]; 7]);
+        let mut layer = RasterLayer::from_path(r, "palette.tif");
+        layer.style.stretch = Stretch::custom(0.0, 6.0);
+        layer.style.dra = true;
+        layer.style.resampling = Resampling::Bilinear;
+        layer.style.brightness = 0.2;
+        layer.style.contrast = 0.3;
+        layer.style.gamma = 1.4;
+        layer.style.rotation = 17.0;
+        layer.style.mask = RasterMask { values: vec![3.0], min: Some(0.0), max: Some(8.0), inside: false };
+        layer.style.curve.all = vec![[0, 0], [128, 64], [255, 255]];
+        layer
+    }
+
+    #[test]
+    fn palette_loss_repairs_only_the_renderer() {
+        let r = dem();
+        let mut style = palette_layer_with_adjustments().style;
+        let mut expected = style.clone();
+        expected.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::gray(), invert: false };
+        style.repair(&r);
+        assert_eq!(style, expected);
+    }
+
+    #[test]
+    fn palette_loss_landing_keeps_adjustments_and_shared_pixels() {
+        let mut layer = palette_layer_with_adjustments();
+        let mut expected = layer.style.clone();
+        expected.renderer = RasterStyle::default_for(&dem()).renderer;
+        let pixels = Arc::new(dem());
+        layer.land(Ok(pixels.clone()));
+        assert_eq!(layer.style, expected);
+        assert!(Arc::ptr_eq(layer.data.as_ref().unwrap(), &pixels), "repair must not copy the raster's pixels");
+    }
+
+    #[test]
+    fn palette_loss_is_reported_once_even_after_pixel_notices_were_consumed() {
+        use rustgis_data::loss::LossCode;
+        let mut layer = palette_layer_with_adjustments();
+        assert!(layer.lost_unsaid().is_empty());
+        layer.land(Ok(Arc::new(dem())));
+        // Another read before the notice is consumed must not clear the pending repair.
+        layer.land(Ok(Arc::new(dem())));
+        let lost = layer.lost_unsaid();
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert_eq!(lost[0].loss, Some(LossCode::ChangedRepaired));
+        assert!(lost[0].text.contains("Colormap") && lost[0].text.contains("colour table"));
+        assert!(layer.lost_unsaid().is_empty());
+        layer.land(Ok(Arc::new(dem())));
+        assert!(layer.lost_unsaid().is_empty(), "the fallback already happened, so don't warn again");
+    }
+
+    #[test]
+    fn palette_loss_reload_keeps_adjustments_and_reports_once() {
+        use rustgis_data::loss::LossCode;
+        // As an embedded source whose pixels changed before the project reopened.
+        let bytes = rustgis_data::raster::geotiff::write(&dem(), 0).unwrap();
+        let mut layer = palette_layer_with_adjustments();
+        layer.embedded = Some(Arc::new(bytes));
+        layer.file_name = Some("changed.tif".into());
+        layer.path = None;
+        let saved = serde_json::to_string(&layer).unwrap();
+        let mut restored: RasterLayer = serde_json::from_str(&saved).unwrap();
+        let mut expected = layer.style;
+        expected.renderer = RasterStyle::default_for(&dem()).renderer;
+        restored.reload().unwrap();
+        assert_eq!(restored.style, expected);
+        assert_eq!(restored.lost_unsaid().iter().filter(|n| n.loss == Some(LossCode::ChangedRepaired)).count(), 1);
+        restored.reload().unwrap();
+        assert!(restored.lost_unsaid().is_empty());
+    }
+
+    #[test]
+    fn palette_loss_unchanged_palette_keeps_style_without_a_notice() {
+        let mut layer = palette_layer_with_adjustments();
+        let original = layer.style.clone();
+        let pixels = layer.data.as_ref().unwrap().clone();
+        layer.land(Ok(pixels));
+        assert_eq!(layer.style, original);
+        assert!(layer.lost_unsaid().is_empty());
+    }
+
+    #[test]
+    fn palette_loss_path_reload_keeps_style_but_explicit_relink_still_refuses_it() {
+        struct File(std::path::PathBuf);
+        impl Drop for File {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let file = File(std::env::temp_dir().join(format!("rustgis-3894-reload-{}.tif", std::process::id())));
+        std::fs::write(&file.0, rustgis_data::raster::geotiff::write(&dem(), 0).unwrap()).unwrap();
+        let mut layer = palette_layer_with_adjustments();
+        let original = layer.style.clone();
+        assert!(layer.relinked(file.0.to_str().unwrap(), None).unwrap_err().contains("no color palette"));
+        assert_eq!(layer.style, original, "refused source repair leaves the original style intact");
+        layer.path = Some(file.0.to_str().unwrap().into());
+        layer.reload().unwrap();
+        let mut expected = original;
+        expected.renderer = RasterStyle::default_for(&dem()).renderer;
+        assert_eq!(layer.style, expected);
+        assert_eq!(layer.lost_unsaid().iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::ChangedRepaired)).count(), 1);
     }
 
     /// A layer sharing another's file gets that file back when read, though two layers have one id

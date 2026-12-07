@@ -36,8 +36,8 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
 On the desktop, a command whose work grows with its input (features, cells, tiles, files,
 requests) runs off the UI thread, with progress and Cancel (#1562). The browser has one thread and
 is out of scope.
-- Use an existing background path: tools go through `gp::tool_start`; exports through
-  `exports::runs_in_background`; commands that make a raster through
+- Use an existing background path: tools go through `gp::tool_start`. Declare a background export
+  with `.export(...)` on its command spec. Commands that make a raster go through
   `workflows::runs_in_background`; models and scripts through the copy (`workflows::ahead_on_copy`),
   with the command on `ON_A_COPY` when running it twice changes nothing outside the session.
 - The work looks at Cancel between items of its long loops (`control::check`, `Pace`,
@@ -47,8 +47,8 @@ is out of scope.
 - A new background raster command or export, or a tool whose work grows with its input, goes in
   the lists in `long_commands` (`crates/engine/src/tests/cancellation.rs`), which both cancel tests
   run; the raster and export lists must match the background registries. A read-ahead command
-  goes in `reads::IN_BACKGROUND` (a table edit in `edit::TABLE_EDITS`), and `long_commands`
-  fails until it runs every one there or names why not in its exemptions.
+  goes in `reads::IN_BACKGROUND`. Declare a background table edit with `.table_edit(...)` on its
+  command spec. `long_commands` fails until it runs each one or gives a reason in its exemptions.
   `long_commands_stop_when_cancelled_while_they_run` fails one that never looks at Cancel;
   `cancelling_at_each_check_leaves_nothing_behind` cancels at every check in turn until the command
   finishes before reaching it, on small fixtures, failing if one needs 256 or more checks. It
@@ -95,8 +95,8 @@ measures.
 | apps | `rustgis`, `rustgis-cli`, `rustgis-web`, `rustgis-python`, `rustgis-mobile` | desktop, command line, browser, Python package, Android and iOS |
 
 - **Everything is a command**: a `CommandSpec` in `crates/engine/src/cmd/*.rs`. UI-only
-  commands (`ui.*`) live in `crates/ui-egui/src/lib.rs`. The ribbon, shortcuts, command search
-  and CLI dispatch by id. Commands never open dialogs.
+  commands (`ui.*`) are declared in `crates/ui-egui/src/uicmds.rs` and handled in `run_ui`.
+  The ribbon, shortcuts, command search and CLI dispatch by id. Commands never open dialogs.
 - **`.view()` leaves the layers as they are**: a command that adds, removes or reorders layers
   mutates, even when it fails part way. Declared `.view()`, it leaves no Undo step when it runs by
   itself. Only Undo, Redo (`Effect::History`) and a project replaced (`Effect::Replaces`) may.

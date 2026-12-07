@@ -537,6 +537,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-weight", command_weighs_labels),
     ("label-obstacles", command_sets_obstacles),
     (super::HEAT_MAP, command_draws_heat_map),
+    (super::POINT_CLUSTERS, command_draws_clusters),
     ("label-clearance", command_clears_labels),
     ("label-duplicates", command_removes_duplicate_labels),
     ("label-stack", command_stacks_labels),
@@ -2479,6 +2480,14 @@ fn zarr_window(layer: &Layer) -> bool {
     layer.raster.as_ref().and_then(|r| r.time_zarr.as_ref()).is_some_and(|z| z.window.is_some())
 }
 
+/// Whether a raster's values are in physical units, a band's scale applied (#3882): an older
+/// reader would read them as stored, under a style in physical units, and save it so. A raster
+/// read to scale whose file gives no scale reads the same either way, and needs nothing; one not
+/// read yet is counted, as its file may give one.
+fn raster_scaled(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.scaled && r.data.as_ref().is_none_or(|d| d.in_physical_units))
+}
+
 /// Whether a raster keeps where its rows were read from (#3055): an older reader would save it
 /// again without the address, range and box.
 fn grib_rows(layer: &Layer) -> bool {
@@ -2554,6 +2563,16 @@ fn has_dbf_encoding(layer: &Layer) -> bool {
     layer.dataset.dbf_encoding.is_some() || layer.source.as_ref().is_some_and(|s| s.dbf_encoding.is_some())
 }
 
+/// A saved `layer.aggregation` that draws clusters (#882 piece 8c): an older reader refuses the
+/// shape, so the command would fail there.
+fn command_draws_clusters(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.aggregation" => params.get("shape").and_then(Value::as_str) == Some("cluster"),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_draws_clusters)),
+        _ => false,
+    }
+}
+
 /// Whether a line layer's widths come from a field (#3684), which an older reader would keep
 /// unused. A mapping kept unused here too (a layer of graphics) draws alike in both.
 fn sizes_lines(layer: &Layer) -> bool {
@@ -2564,6 +2583,12 @@ fn sizes_lines(layer: &Layer) -> bool {
 /// apply (a layer that isn't of points), since an older reader would save it as bins.
 fn heat_map(layer: &Layer) -> bool {
     layer.aggregation.as_ref().is_some_and(|a| a.heat.is_some())
+}
+
+/// Whether a layer is set to be drawn as clusters (#882 piece 8c), kept even where it doesn't
+/// apply (a layer that isn't of points), since an older reader would save it as bins.
+fn clusters(layer: &Layer) -> bool {
+    layer.aggregation.as_ref().is_some_and(|a| a.cluster.is_some())
 }
 
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
@@ -2583,6 +2608,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (heat_map(layer), super::HEAT_MAP),
+        (clusters(layer), super::POINT_CLUSTERS),
         (layer.has_picture_markers(), "picture-markers"),
         (layer.any_picture(svg_picture), "svg-markers"),
         (zarr_window(layer), "zarr-window"),
@@ -2591,6 +2617,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.raster_mask.is_some(), "layer-raster-mask"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
+        (raster_scaled(layer), "raster-scaled"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
@@ -2627,6 +2654,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         mut grid_color,
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
+    let mut scaled = false;
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -2640,6 +2668,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut tone_curve = false;
     let mut adapt = false;
     let mut heat = false;
+    let mut clustered = false;
     let mut texture = false;
     for map in maps {
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
@@ -2694,6 +2723,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
         heat |= map.layers.iter().any(heat_map);
+        clustered |= map.layers.iter().any(clusters);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
         svg |= map.layers.iter().any(|layer| layer.any_picture(svg_picture));
         zarr |= map.layers.iter().any(zarr_window);
@@ -2701,6 +2731,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
+        scaled |= map.layers.iter().any(raster_scaled);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
@@ -2732,12 +2763,14 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (sized, super::SIZE_BY_CAPABILITY),
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
         (heat, super::HEAT_MAP),
+        (clustered, super::POINT_CLUSTERS),
         (pictures, "picture-markers"),
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
         (rows, "grib-rows-source"),
         (raster_mask, "layer-raster-mask"),
         (credit, "layer-credit"),
+        (scaled, "raster-scaled"),
         (class_order, UNIQUE_KEEP_ORDER),
         (guided, "label-guide"),
         (weighed, "label-weight"),
@@ -4139,6 +4172,7 @@ mod tests {
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
             (&["label-obstacles"], "labels.placement", json!({"obstacleWeight": 9})),
             (&[crate::project::HEAT_MAP], "layer.aggregation", json!({"shape": "heatmap"})),
+            (&[crate::project::POINT_CLUSTERS], "layer.aggregation", json!({"shape": "cluster"})),
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
