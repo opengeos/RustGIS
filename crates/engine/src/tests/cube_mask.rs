@@ -338,7 +338,7 @@ fn items_sharing_a_data_file_keep_their_own_masks() {
 }
 
 /// What a read with callbacks gives, its reads answered on their own threads.
-fn with_callbacks<T: Send + 'static>(start: impl FnOnce(Box<dyn FnOnce(Result<T, String>) + Send>)) -> Result<T, String> {
+pub(super) fn with_callbacks<T: Send + 'static>(start: impl FnOnce(Box<dyn FnOnce(Result<T, String>) + Send>)) -> Result<T, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     start(Box::new(move |r| tx.send(r).unwrap_or_default()));
     // test-wait: the files are served on threads of their own
@@ -479,4 +479,51 @@ fn a_date_whose_cells_are_all_decided_reads_no_values() {
     assert!(values.is_empty(), "no window read: {values:?}");
     let (r, _) = slice.unwrap();
     assert!(r.bands[0].data.iter().all(|v| v.is_nan()), "nothing placed");
+}
+
+/// What a cube's build said, from the session: each notice's text and whether it is a warning.
+pub(super) fn said_since(s: &Session, mark: u64) -> Vec<(String, bool)> {
+    use rustgis_data::diagnostics::Severity;
+    s.notices_since(mark).iter().map(|n| (n.text.clone(), n.severity == Severity::Warning)).collect()
+}
+
+/// A STAC cube built with callbacks, as the browser will build it (#3883), is the one waited for:
+/// the same dates, grid and slices, and the same notices (an item without a mask left out, a
+/// warning; the cell size read, a note).
+#[test]
+fn a_cube_built_with_callbacks_is_the_one_waited_for() {
+    use crate::cmd::cube::TimeCube;
+    use std::sync::Arc;
+    let (api, _) = collection();
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "mask": {"asset": "SCL", "keep": [4, 5, 6]}, "cellSize": 0.2});
+    let mark = s.notice_mark();
+    let waited = Arc::new(crate::cmd::stac::stac_cube(&mut s, &p).unwrap());
+    let said = said_since(&s, mark);
+    let mark = s.notice_mark();
+    let (called, notices) = with_callbacks(|done| crate::cmd::stac::stac_cube_with_callbacks(&mut s, &p, Arc::default(), done)).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "the build with callbacks says nothing itself");
+    assert_eq!(notices, said);
+    assert!(notices.iter().any(|(t, warn)| *warn && t.contains("1 item(s) left out") && t.contains("SCL")), "{notices:?}");
+    assert!(notices.iter().any(|(t, warn)| !*warn && t.contains("cellSize 0.2 is read as 0.125")), "{notices:?}");
+    let called = Arc::new(called);
+    assert_eq!(called.dates(), waited.dates());
+    assert_eq!(called.dates().len(), 3);
+    for i in 0..waited.dates().len() {
+        same_slice(&waited.slice_of(i, 0).unwrap(), &called.slice_of(i, 0).unwrap());
+    }
+    // Cancelled before its headers are asked for: no cube, and "cancelled".
+    let stop = Arc::new(crate::cmd::stac::Stop::default());
+    stop.cancel();
+    let e = with_callbacks(|done| crate::cmd::stac::stac_cube_with_callbacks(&mut s, &p, stop, done)).err();
+    assert_eq!(e.as_deref(), Some("cancelled"));
+    // What can't be built fails the same way both ways.
+    // An area no file covers: the cover's headers read with callbacks too.
+    let mut away = p.clone();
+    away["bbox"] = json!([20, 45, 21, 46]);
+    let waited = crate::cmd::stac::stac_cube(&mut s, &away).err();
+    let called = with_callbacks(|done| crate::cmd::stac::stac_cube_with_callbacks(&mut s, &away, Arc::default(), done)).err();
+    assert!(waited.as_deref().is_some_and(|e| e.contains("covers the area")), "{waited:?}");
+    assert_eq!(called, waited);
 }
