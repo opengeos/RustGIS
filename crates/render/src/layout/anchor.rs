@@ -76,7 +76,10 @@ pub fn anchor_at_page(layout: &Layout, maps: &[Map], frame: u32, (x, y): (f64, f
         // Over a tilted view's sky there is no ground to read.
         m.to_lonlat(camera.try_to_map(px, py, fw, fh)?)?
     };
-    (at.x.is_finite() && at.y.is_finite()).then(|| Coord::new((at.x + 180.0).rem_euclid(360.0) - 180.0, at.y.clamp(-90.0, 90.0)))
+    // A place the projection can't hold comes back from it changed (Web Mercator past 85 degrees):
+    // anchored there, the page would hide the element (see `anchored_at`).
+    let held = m.projection.is_globe() || m.to_map(at).and_then(|mc| m.to_lonlat(mc)).is_some_and(|back| (back.y - at.y).abs() < 1e-2);
+    (at.x.is_finite() && at.y.is_finite() && held).then(|| Coord::new((at.x + 180.0).rem_euclid(360.0) - 180.0, at.y.clamp(-90.0, 90.0)))
 }
 
 /// [`with_anchors`] borrowing `layout` when none is anchored: the page as it is drawn, for what

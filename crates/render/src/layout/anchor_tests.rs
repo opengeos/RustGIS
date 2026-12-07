@@ -333,3 +333,16 @@ fn a_point_in_a_tilted_frames_sky_has_no_place() {
     assert!(anchor_at_page(&l, &maps(), 1, (70.0, 10.5)).is_none(), "the top of the frame is sky");
     assert!(anchor_at_page(&l, &maps(), 1, (70.0, 85.0)).is_some(), "the bottom shows ground");
 }
+
+/// A point whose place the projection can't hold (past Web Mercator's 85 degrees) is no place to
+/// anchor to: the page would hide the element at once.
+#[test]
+fn a_point_past_what_the_projection_holds_has_no_place() {
+    let mut l = page(None);
+    let kind = json!({"MapFrame": {"map": "m", "center": {"x": 0, "y": 80}, "scale": 100_000_000.0}});
+    l.element_mut(1).unwrap().kind = serde_json::from_value(kind).unwrap();
+    let top = anchor_at_page(&l, &maps(), 1, (70.0, 10.5));
+    assert!(top.is_none(), "{top:?}: past 85 degrees north");
+    let middle = anchor_at_page(&l, &maps(), 1, (70.0, 50.0)).expect("the middle is held");
+    assert!((middle.y - 80.0).abs() < 1.0, "{middle:?}");
+}

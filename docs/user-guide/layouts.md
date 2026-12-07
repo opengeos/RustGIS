@@ -1063,7 +1063,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Longitude** and **Latitude** then say where, and **X** and **Y** only show where the page draws
   it. Drag the element to anchor it to the place it is dropped on (dropped where the frame shows no
   place, it stays), drag a handle to size it about the anchor (the pointer's change counts on both
-  sides), or use the arrow keys to nudge the anchor by the same distance on the page. Clear the box
+  sides), or use the arrow keys to nudge the anchor by the same distance on the page. Untick **Anchor to map**
   to leave the element where it is drawn. An element whose place the frame doesn't show (outside
   it, or off the Earth) isn't drawn, and the frame's **Anchored elements** section lists each of
   them as *not shown*, with a **Select** button for every anchored element. From a command:
