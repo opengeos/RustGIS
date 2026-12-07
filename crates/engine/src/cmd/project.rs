@@ -1447,7 +1447,8 @@ fn save_path(input: &impl super::InputSource, p: &Value) -> Result<PathBuf, Stri
 fn save_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::items::project_inputs(input, p)?;
     let path = save_path(input, p)?;
-    inputs.state = json!({ "path": path });
+    // A path that isn't UTF-8 is bound as its lossy text: `json!` of the path itself would panic.
+    inputs.state = json!({ "path": path.to_string_lossy() });
     inputs.file_places = saved_place(input, path);
     Ok(inputs)
 }

@@ -216,6 +216,10 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
         }
     }
     let node = asking(s, scope, root, context).unwrap_or(root);
+    // A step this caller may not run at all is refused as such: no setting of its own runs it.
+    if let Err(refused) = decide(s, scope, node, context) {
+        return refused;
+    }
     let id = node.id();
     let principal = principal(&scope.kind);
     let full = matches!(
@@ -232,22 +236,25 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
         _ => ("run it yourself in RustGIS", "the assistant's Full access runs it"),
     };
     // A save over another file asks at every level, Full access included ([`crate::cmd::project`]).
-    // A save whose file couldn't be resolved has no place either: it names no file.
+    // Only a caller at Full access, which reads files anyway, learns that the file exists; below it
+    // every save asks, so the refusal says that and nothing about the file. A save whose file
+    // couldn't be resolved names no file.
     let save = matches!(id, "project.save" | "project.saveAs") && node.file_places.is_none();
-    let replaced = crate::cmd::ps(&node.params, "path")
-        .map(|p| crate::cmd::project::saved_file(p.into()))
-        .filter(|p| std::fs::symlink_metadata(p).is_ok());
-    let why = if let Some(path) = replaced.filter(|_| save) {
-        let path = path.display();
-        if full {
-            format!("{path} already exists and isn't the open project's file; save to a new file, or {yourself}")
-        } else {
-            format!(
-                "{path} already exists and isn't the open project's file, and this caller's access level asks you first for any save ({at_full} for a new file); {yourself}"
-            )
-        }
-    } else if save && crate::cmd::ps(&node.params, "path").is_none() {
+    let path = crate::cmd::ps(&node.params, "path");
+    let why = if save && path.is_none() && !full {
+        format!(
+            "this project hasn't been saved to a file yet, and this caller's access level asks you first for any save ({at_full} for project.saveAs to a new file); {yourself}"
+        )
+    } else if save && path.is_none() {
         format!("this project hasn't been saved to a file yet; save it with project.saveAs and a path, or {yourself}")
+    } else if matches!(id, "project.save" | "project.saveAs") && !full {
+        format!(
+            "it writes a project file, and this caller's access level asks you first for any save ({at_full} for a new file or the open project's own); {yourself}"
+        )
+    } else if let Some(path) =
+        path.map(|p| crate::cmd::project::saved_file(p.into())).filter(|p| save && std::fs::symlink_metadata(p).is_ok())
+    {
+        format!("{} already exists and isn't the open project's file; save to a new file, or {yourself}", path.display())
     } else if !full {
         format!("{}, and this caller's access level asks you first ({at_full})", reason(node.effects))
     } else if id.starts_with("connection.") {
