@@ -257,8 +257,13 @@ impl HeaderSource {
     }
 }
 
+/// Whether a local TIFF read lost the file or sidecar revision it was admitted with.
+pub fn local_revision_changed(error: &str) -> bool {
+    error.ends_with(LOCAL_CHANGED)
+}
+
 fn revision_changed(error: &str) -> bool {
-    error.ends_with(REMOTE_CHANGED) || error.ends_with(LOCAL_CHANGED)
+    error.ends_with(REMOTE_CHANGED) || local_revision_changed(error)
 }
 
 fn refused(error: &str) -> bool {

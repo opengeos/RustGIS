@@ -165,9 +165,13 @@ pub fn local_overview_blocking(path: &str, info: Arc<Info>) -> Result<Raster, St
     }
     let level = local_overview_choice(&info).map_err(|reason| format!("{path}: {}", overview_error(&info, reason)))?;
     let path_on_disk = std::path::Path::new(path);
-    let hold = rustgis_data::raster::cog::hold_local_level(path_on_disk, &revision.file, &info.header, &info.layout, level)
-        .map_err(|error| format!("{path}: {error}"))?;
+    let hold = rustgis_data::raster::cog::hold_local_level(path_on_disk, &revision.file, &info.header, &info.layout, level);
     rustgis_data::progress::check().map_err(|error| error.to_string())?;
+    if hold.is_err() && !revision.current(path) {
+        super::retire_local(path, &info);
+        return Err(format!("{path}: {}", super::LOCAL_CHANGED));
+    }
+    let hold = hold.map_err(|error| format!("{path}: {error}"))?;
     let mut raster =
         hold.into_raster(&file_name(path), path, &info.layout, level, revision.file.clone()).map_err(|error| format!("{path}: {error}"))?;
     rustgis_data::progress::check().map_err(|error| error.to_string())?;

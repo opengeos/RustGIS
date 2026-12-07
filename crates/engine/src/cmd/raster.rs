@@ -1063,7 +1063,8 @@ pub(crate) fn read_shared_pdf(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: 
 /// The raster at `path` (a PDF's `page`), read whole, or for a large tiled GeoTIFF on this
 /// computer its overview, read in place. A scan is read as the file holds it, without a
 /// world file (#2075). The fallback carries the admission reason if it holds an overview.
-/// When both reads fail, the error includes what stopped the in-place overview read.
+/// A changed source stops admission. When both reads fail, the error includes what stopped
+/// the in-place overview read.
 /// When `scaled`, a raster read whole has its bands' scales and offsets applied as it is read
 /// ([`rustgis_map::raster::physical_units`]), here, off the window where the read is; one read in
 /// place keeps its values as stored.
@@ -1079,12 +1080,15 @@ pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool, scaled:
                     return Ok(ReadRaster { raster, admission: RasterAdmission::Tiled(info) });
                 }
                 Err(error) => {
-                    // An ordinary fallback is still possible, but a cancelled overview read is finished.
                     rustgis_data::progress::check().map_err(|error| error.to_string())?;
+                    if cog::local_revision_changed(&error) {
+                        return Err(error);
+                    }
                     Some(AdmissionRefusal::OverviewRead(error))
                 }
             },
             Err(AdmissionRefusal::NotLocalTiff) => None,
+            Err(AdmissionRefusal::Header(error)) if cog::local_revision_changed(&error) => return Err(error),
             Err(refusal) => Some(refusal),
         }
     } else {

@@ -199,6 +199,59 @@ fn read_ahead_does_not_land_a_retired_tiff_header() {
     assert!(raster(&s, "grid").tiled);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_data_does_not_fall_back_after_the_tiff_or_pam_changes_during_the_hold() {
+    use rustgis_data::progress::{self, Probe};
+    use std::io::Write;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct ChangeSource {
+        image: std::path::PathBuf,
+        sidecar: bool,
+        changed: AtomicBool,
+    }
+    impl Probe for ChangeSource {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {
+            if !self.changed.swap(true, Ordering::Relaxed) {
+                if self.sidecar {
+                    std::fs::write(self.image.with_extension("tif.aux.xml"), "<PAMDataset/>").unwrap();
+                } else {
+                    std::fs::OpenOptions::new().append(true).open(&self.image).unwrap().write_all(&[0]).unwrap();
+                }
+            }
+        }
+    }
+
+    let folder = dir("change-during-hold");
+    let _held = HeldWhole::at(1);
+    for (name, sidecar) in [("pam", true), ("tiff", false)] {
+        let image = folder.join(format!("{name}.tif"));
+        std::fs::write(&image, rustgis_data::raster::cog::example(32, 16)).unwrap();
+        let probe = Arc::new(ChangeSource { image: image.clone(), sidecar, changed: AtomicBool::new(false) });
+        let mut session = Session::new(Project::default());
+        let params = json!({"path":image});
+        let result = {
+            let _probe = progress::install(Some(probe.clone()));
+            session.run("layer.addData", &params)
+        };
+        assert!(probe.changed.load(Ordering::Relaxed));
+        let error = result.unwrap_err();
+        assert!(error.contains("Use Reload Data, then retry"), "{error}");
+        assert!(session.map().layers.is_empty());
+        session.run("layer.addData", &params).unwrap();
+        assert!(raster(&session, name).tiled);
+        crate::render::rustgis_tiles::cog::forget_local_file(image.to_str().unwrap());
+    }
+}
+
 /// A project keeps the file as a file (nothing says it is read in place), and reads it in place
 /// again as it opens, as long as it is still too large to hold whole.
 #[test]
