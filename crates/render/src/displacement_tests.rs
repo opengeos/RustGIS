@@ -275,3 +275,23 @@ fn a_tilted_view_with_a_reference_scale_draws_the_places_where_a_click_finds_the
         assert!(like(c, own.fill), "{i} at {off:?}, shown at {:?}: {c:?}", (sx, sy));
     }
 }
+
+#[test]
+fn on_the_globe_a_group_by_the_antimeridian_reaches_no_further_than_its_symbols() {
+    // A place of the pair lies across 180° from its symbol's edge: measured the short way round.
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
+    let mut m = Map::new("Map");
+    m.basemap = rustgis_map::Basemap::Blank;
+    m.projection = rustgis_map::Projection::Globe;
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..2 {
+        ds.push(Some(Geometry::Point(Coord::new(179.28377, 0.0))), vec![Value::Int(i)]);
+    }
+    let id = m.add_dataset(ds);
+    if let Some(l) = m.layer_mut(id) {
+        l.renderer = rustgis_map::Renderer::Single(Symbol { size: 20.0, ..l.symbol(0) });
+        l.aggregation = Some(Aggregation { displacement: Some(d), ..Aggregation::bins(true, 24.0) });
+    }
+    m.camera = Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(180.0, 0.0)), rustgis_geom::MERCATOR_R / 400.0);
+    assert_eq!(m.hits_at(rustgis_geom::lonlat_to_merc(Coord::new(120.0, 0.0)), 1.0, 1e5, |_| true, false, 10), vec![]);
+}

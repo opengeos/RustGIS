@@ -4329,7 +4329,12 @@ fn drawn_groups(
                 for ((row, size), (dx, dy)) in m.iter().zip(sizes).zip(layout.offsets) {
                     let Some(at) = place(dx, dy) else { continue };
                     let radius = match &shown {
-                        Some(_) => place(dx + size / 2.0, dy).map_or(0.0, |r| (r.x - at.x).hypot(r.y - at.y)),
+                        Some(_) => place(dx + size / 2.0, dy).map_or(0.0, |r| {
+                            // Across the antimeridian, the short way round.
+                            let world = 2.0 * std::f64::consts::PI * rustgis_geom::MERCATOR_R;
+                            let across = (r.x - at.x + world / 2.0).rem_euclid(world) - world / 2.0;
+                            across.hypot(r.y - at.y)
+                        }),
                         None => size / 2.0 * res * factor,
                     };
                     out.displaced.push((*row, at, radius));

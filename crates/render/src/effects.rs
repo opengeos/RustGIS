@@ -392,8 +392,16 @@ impl DisplacedGroups {
             for (p, off) in members.iter().zip(&layout.offsets) {
                 let Some((sym, marks, turn)) = style(p) else { continue };
                 let (px, py) = at(*off);
+                // Only one near enough the picture to reach a label, as the layer's other points:
+                // one further off keeps no label off, and would take the frame's room for obstacles
+                // from those that do.
+                let near = crate::LabelGrid::MARGIN * ctx.view.pixels_per_point as f32;
                 if let Some(list) = obstacles.as_deref_mut()
                     && let Some(reach) = crate::marker_obstacle_reach(sym, marks, ppp)
+                    && px >= -near
+                    && py >= -near
+                    && px <= w + near
+                    && py <= h + near
                 {
                     let pp = ctx.view.pixels_per_point as f32;
                     list.push((px / pp, py / pp, reach * ppp / pp));
