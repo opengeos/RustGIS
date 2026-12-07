@@ -95,7 +95,13 @@ pub(super) fn drag_landing(
     let e = layout.element(id)?;
     let d = (at.0 - start.0, at.1 - start.1);
     if let (Some(hd), true) = (handle, e.rotation() != 0.0) {
-        return Some((id, about_anchor(e, handle, turned_resize(e, hd, d)), None, None));
+        if e.anchor.is_some() {
+            // Sized in its own turned frame, about the centre it keeps.
+            let (sin, cos) = e.rotation().to_radians().sin_cos();
+            let local = resized((e.x, e.y, e.w, e.h), hd, d.0 * cos + d.1 * sin, -d.0 * sin + d.1 * cos);
+            return Some((id, about_anchor(e, handle, local), None, None));
+        }
+        return Some((id, turned_resize(e, hd, d), None, None));
     }
     let free = lv.no_snap || ui.input(|i| i.modifiers.alt);
     let lines = (!free).then(|| snap_lines(layout, id));
@@ -114,7 +120,15 @@ fn about_anchor(e: &Element, handle: Option<usize>, r: Box4) -> Box4 {
     if handle.is_none() || e.anchor.is_none() {
         return r;
     }
-    let (w, h) = ((e.w + 2.0 * (r.2 - e.w)).max(2.0), (e.h + 2.0 * (r.3 - e.h)).max(2.0));
+    // `r` has the handle's side past the opposite one turned back (`resized` takes the width's
+    // absolute value): past it, the element is as small as it goes, not growing again.
+    let hd = handle.unwrap_or_default();
+    let flipped_x =
+        if matches!(hd, 2..=4) { (r.0 - e.x).abs() > 1e-9 } else { matches!(hd, 0 | 6 | 7) && (r.0 + r.2 - e.x - e.w).abs() > 1e-9 };
+    let flipped_y =
+        if matches!(hd, 4..=6) { (r.1 - e.y).abs() > 1e-9 } else { matches!(hd, 0..=2) && (r.1 + r.3 - e.y - e.h).abs() > 1e-9 };
+    let signed = |size: f64, flipped: bool| if flipped { -size } else { size };
+    let (w, h) = ((e.w + 2.0 * (signed(r.2, flipped_x) - e.w)).max(2.0), (e.h + 2.0 * (signed(r.3, flipped_y) - e.h)).max(2.0));
     let (cx, cy) = (e.x + e.w / 2.0, e.y + e.h / 2.0);
     (cx - w / 2.0, cy - h / 2.0, w, h)
 }

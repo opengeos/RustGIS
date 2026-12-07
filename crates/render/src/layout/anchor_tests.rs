@@ -322,3 +322,14 @@ fn a_place_on_the_page_comes_back_as_the_anchor_that_puts_it_there() {
     let back = anchor_at_page(&l, &maps(), 1, (10.0 + 70.0 + 5.0, 50.0)).unwrap();
     assert!((-180.0..=180.0).contains(&back.x), "{back:?}");
 }
+
+/// A tilted frame's sky shows no place: a point there is none, not the far point the camera falls
+/// back to.
+#[test]
+fn a_point_in_a_tilted_frames_sky_has_no_place() {
+    let mut l = page(None);
+    let kind = json!({"MapFrame": {"map": "m", "center": {"x": 0, "y": 0}, "scale": 100_000_000.0, "pitch": 85.0}});
+    l.element_mut(1).unwrap().kind = serde_json::from_value(kind).unwrap();
+    assert!(anchor_at_page(&l, &maps(), 1, (70.0, 10.5)).is_none(), "the top of the frame is sky");
+    assert!(anchor_at_page(&l, &maps(), 1, (70.0, 85.0)).is_some(), "the bottom shows ground");
+}

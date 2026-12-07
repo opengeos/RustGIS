@@ -38,8 +38,13 @@ pub(super) fn anchor_rows(
     let hover = tl!("Keep it on a place of a map frame's map: it follows the place when the map moves");
     if ui.checkbox(&mut on, "").labelled_by(input_label.id).on_hover_text(hover).changed() {
         if !on {
-            // Left where it is drawn.
-            update(app, json!({"anchor": Value::Null, "x": drawn.x, "y": drawn.y}));
+            // Left where it is drawn; one the frame doesn't show isn't drawn anywhere, and keeps its box.
+            let change = if e.visible && !drawn.visible {
+                json!({"anchor": Value::Null})
+            } else {
+                json!({"anchor": Value::Null, "x": drawn.x, "y": drawn.y})
+            };
+            update(app, change);
         } else if let Some(frame) = frame_under(layout, e) {
             let at = (e.x + e.w / 2.0, e.y + e.h / 2.0);
             match rustgis_engine::render::layout::anchor_at_page(layout, &app.session.project.maps, frame, at) {

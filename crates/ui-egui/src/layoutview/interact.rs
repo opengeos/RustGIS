@@ -306,6 +306,8 @@ pub(super) fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response,
                         p["layout"] = json!(li);
                         p["element"] = json!(id);
                         let _ = app.run("layout.update", p);
+                    } else {
+                        app.session.warn(tl!("The map frame shows no place there: the element stays where it is").to_string());
                     }
                 }
             }

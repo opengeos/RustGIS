@@ -73,7 +73,8 @@ pub fn anchor_at_page(layout: &Layout, maps: &[Map], frame: u32, (x, y): (f64, f
     let at = if m.projection.is_globe() {
         rustgis_map::globe::Globe::new(&camera, fw, fh).inverse(px, py)?
     } else {
-        m.to_lonlat(camera.to_map(px, py, fw, fh))?
+        // Over a tilted view's sky there is no ground to read.
+        m.to_lonlat(camera.try_to_map(px, py, fw, fh)?)?
     };
     (at.x.is_finite() && at.y.is_finite()).then(|| Coord::new((at.x + 180.0).rem_euclid(360.0) - 180.0, at.y.clamp(-90.0, 90.0)))
 }

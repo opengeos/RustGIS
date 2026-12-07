@@ -150,6 +150,7 @@ fn resizing_an_anchored_element_keeps_its_centre_on_the_anchor() {
 fn an_arrow_key_moves_the_anchor_by_the_nudge() {
     let mut p = page(true);
     let before = p.element(p.pin);
+    let drawn_before = p.drawn();
     let mut change = {
         let app = p.h.state();
         let l = &app.session.project.layouts[p.li];
@@ -165,8 +166,8 @@ fn an_arrow_key_moves_the_anchor_by_the_nudge() {
     assert_eq!((after.x, after.y), (before.x, before.y));
     assert!(after.anchor.unwrap().lon > before.anchor.unwrap().lon, "{:?}", after.anchor);
     // Drawn 1 mm to the right, and says nothing.
-    let (was, now) = (before.anchor, p.drawn());
-    assert!(now.0 > 0.0 && was.is_some());
+    let now = p.drawn();
+    assert!((now.0 - drawn_before.0 - 1.0).abs() < 0.05 && (now.1 - drawn_before.1).abs() < 0.05, "{drawn_before:?} -> {now:?}");
     assert!(!p.h.state().session.notices.iter().any(|n| n.text.contains("anchored")), "{:?}", p.h.state().session.notices);
 }
 
@@ -227,4 +228,58 @@ fn a_frame_nothing_follows_lists_nothing() {
     p.h.state_mut().layout.selected = Some(p.frame);
     p.h.run_steps(3);
     assert!(p.h.query_by_label_contains("Anchored elements").is_none());
+}
+
+/// An element the frame doesn't show has no drawn place to leave it at: unticking Anchor to map
+/// keeps the box it was stored with, and its X and Y rows don't read the place it is kept at.
+#[test]
+fn unanchoring_an_element_the_frame_does_not_show_keeps_its_stored_box() {
+    let mut p = page(true);
+    p.h.state_mut().run("layout.update", json!({"layout": p.li, "element": p.pin, "anchor": {"lon": 150}})).unwrap();
+    p.h.run_steps(3);
+    let before = p.element(p.pin);
+    p.h.get_by_label("Anchor to map").click();
+    p.h.run_steps(3);
+    let after = p.element(p.pin);
+    assert_eq!(after.anchor, None);
+    assert_eq!((after.x, after.y), (before.x, before.y), "the box is where it was stored, not where it is kept off the page");
+}
+
+/// A click that drops an anchored element where its frame shows no place says so: the element
+/// stays, and nothing else tells why.
+#[test]
+fn dropping_an_anchored_element_outside_its_frame_says_it_stays() {
+    let mut p = page(true);
+    let before = p.element(p.pin);
+    p.h.state_mut().session.notices.clear();
+    let from = p.screen(p.drawn());
+    // Off the page's left edge, past the frame.
+    p.drag(from, vec2(-4000.0, 0.0));
+    assert_eq!(p.element(p.pin).anchor, before.anchor);
+    assert!(p.h.state().session.notices.iter().any(|n| n.text.contains("shows no place there")), "{:?}", p.h.state().session.notices);
+}
+
+/// A handle dragged past the opposite side keeps the element as small as it goes: it doesn't grow
+/// again as the pointer goes on.
+#[test]
+fn resizing_an_anchored_element_past_its_other_side_stays_small() {
+    let mut p = page(true);
+    let before = p.element(p.pin);
+    let (cx, cy) = p.drawn();
+    let right = p.screen((cx + before.w / 2.0, cy)) + vec2(-1.0, 0.0);
+    p.drag(right, vec2(-300.0, 0.0));
+    let after = p.element(p.pin);
+    assert!(after.w <= 2.01, "w {} -> {}: past its other side it is the least", before.w, after.w);
+}
+
+/// A locked map frame's list of anchored elements still selects them: selecting changes nothing of it.
+#[test]
+fn a_locked_frames_list_still_selects() {
+    let mut p = page(true);
+    p.h.state_mut().run("layout.update", json!({"layout": p.li, "element": p.frame, "locked": true})).unwrap();
+    p.h.state_mut().layout.selected = Some(p.frame);
+    p.h.run_steps(3);
+    p.h.get_by_label("Select").click();
+    p.h.run_steps(3);
+    assert_eq!(p.h.state().layout.selected, Some(p.pin));
 }

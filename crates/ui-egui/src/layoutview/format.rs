@@ -267,6 +267,10 @@ pub fn format(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let _ = app.run("layout.update", json!({"layout": li, "element": e.id, "locked": lock}));
             }
             ui.add_enabled_ui(!e.locked, |ui| properties(app, ui, &layout, li));
+            // Selecting one of them changes nothing of a locked frame.
+            if let Some(placed) = placed_layout(app, li) {
+                anchored_list(app, ui, &layout, &placed, e);
+            }
             element_actions(app, ui, &layout, li, e.id);
         }
         _ => {
@@ -354,7 +358,8 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                     // An anchored element's box is where its anchor puts it: read, not set.
                     if e.anchor.is_some() && matches!(key, "x" | "y") {
                         let shown = if key == "x" { drawn.x } else { drawn.y };
-                        ui.label(format!("{shown:.1}"));
+                        // One the frame doesn't show is drawn nowhere.
+                        ui.label(if e.visible && !drawn.visible { "–".to_string() } else { format!("{shown:.1}") });
                         ui.end_row();
                         continue;
                     }
@@ -405,7 +410,7 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                         let mut on = ink.is_some();
                         let hint = tl!("Its own colour for its text and lines; off, the default dark grey");
                         if ui.checkbox(&mut on, "").labelled_by(input_label.id).on_hover_text(hint).changed() {
-                            update(app, json!({"color": on.then(|| first_ink(layout, &e).hex())}));
+                            update(app, json!({"color": on.then(|| first_ink(&placed, &drawn).hex())}));
                         }
                         let Some(current) = ink else { return };
                         let mut c = crate::theme::c32(current);
@@ -424,7 +429,6 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
     legend_layers(app, ui, layout, li, &e, &update);
     table_columns(app, ui, layout, &e, &update);
     frame_sections(app, ui, layout, li, &e, &update);
-    anchored_list(app, ui, layout, &placed, &e);
     // Its background (#2257): a box behind its content, which a map frame, drawing its own paper,
     // doesn't take.
     if e.kind.takes_background() {

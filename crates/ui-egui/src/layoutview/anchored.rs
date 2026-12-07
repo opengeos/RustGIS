@@ -5,7 +5,7 @@
 use super::*;
 use crate::RustGisApp;
 use rustgis_engine::map::Map;
-use rustgis_engine::map::layout::Element;
+use rustgis_engine::map::layout::{Element, ElementKind};
 use rustgis_engine::render::layout::{anchor_at_page, anchored_at, with_anchors};
 use std::sync::Arc;
 
@@ -15,13 +15,18 @@ const AWAY_MM: f64 = -1.0e6;
 
 /// `layout` with each anchored element's box where its frame shows its place, and one the frame
 /// doesn't show not visible and kept [`AWAY_MM`] off the page. The anchors stay, so a drag knows
-/// what it moves. The stored layout itself when none is anchored.
+/// what it moves, and a picture's image is left out (the copy is only read for where things are,
+/// never drawn). The stored layout itself when none is anchored.
 pub(super) fn placed_copy(layout: &Arc<Layout>, maps: &[Map]) -> Arc<Layout> {
     let Some(mut placed) = with_anchors(layout, maps) else { return layout.clone() };
     for (p, e) in placed.elements.iter_mut().zip(&layout.elements) {
         p.anchor = e.anchor;
         if e.visible && !p.visible {
             (p.x, p.y) = (AWAY_MM, AWAY_MM);
+        }
+        // Nothing is drawn from this copy: a picture's bytes would be a second megabytes.
+        if let ElementKind::Picture { image, .. } = &mut p.kind {
+            *image = String::new();
         }
     }
     Arc::new(placed)
