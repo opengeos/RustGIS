@@ -187,6 +187,42 @@ fn each_with_callbacks<T: Send + 'static>(
     drive_each(&each, &stop);
 }
 
+/// A run's `pieces` pieces read with callbacks one after another (#3883): `piece(p, fold, then)`
+/// reads piece `p` into `fold` and gives it back. Taken by [`each_with_callbacks`], so a piece
+/// whose reads all answer at once (none of its files meets the area, or they are cached) doesn't
+/// start the next from within its own end, however many pieces there are. `done` gets the fold
+/// once every piece is read.
+fn pieces_with_callbacks<F: Send + 'static>(
+    pieces: usize,
+    fold: F,
+    stop: Arc<Stop>,
+    mut piece: Box<dyn FnMut(usize, F, Then<F>) + Send>,
+    done: Then<F>,
+) {
+    let held = Arc::new(std::sync::Mutex::new(Some(fold)));
+    let take = |h: &std::sync::Mutex<Option<F>>| h.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let lent = held.clone();
+    each_with_callbacks(
+        pieces,
+        stop,
+        Box::new(move |p, then: Then<()>| {
+            let Some(fold) = take(&lent) else { return then(Err("the run ended".into())) };
+            let back = lent.clone();
+            piece(
+                p,
+                fold,
+                Box::new(move |r| {
+                    then(r.map(|fold| {
+                        *back.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fold);
+                    }))
+                }),
+            );
+        }),
+        Box::new(|_, ()| Ok(())),
+        Box::new(move |r| done(r.and_then(|()| take(&held).ok_or_else(|| "the run ended".to_string())))),
+    );
+}
+
 /// [`each_with_callbacks`] under way.
 struct Each<T> {
     /// The read under way, or the next.
@@ -827,19 +863,32 @@ impl TrendRun {
     /// callbacks ([`TimeCube::with_callbacks`]) and its cells worked out once they are in, `done`
     /// given the outputs. `progress` counts as `run`'s `done` does. Once `stop` is set nothing more
     /// is asked for, and `done` gets "cancelled". A cube whose slices are had at once is run here.
-    /// Working a piece's cells out is one step, on as many threads as `run` takes (one in the
-    /// browser): Cancel is heard between its cells.
+    /// Working a piece's cells out is one step that Cancel stops between its cells, on as many
+    /// threads as `run` takes. In the browser that step is one turn on its one thread, with no
+    /// break for the page in it: [`MAX_PAIRS`]' lower cap there (50 million pairs of dates in all)
+    /// is what bounds it.
     pub fn run_with_callbacks(self: Arc<Self>, stop: Arc<Stop>, progress: Arc<AtomicUsize>, done: Then<Vec<Raster>>) {
         let Some(reads) = self.cube.clone().with_callbacks() else {
             return done(self.run(stop.flag(), &progress));
         };
-        match self.fold() {
-            Ok(fold) => self.piece_with_callbacks(reads, fold, 0, stop, progress, done),
-            Err(e) => done(Err(e)),
-        }
+        let fold = match self.fold() {
+            Ok(fold) => fold,
+            Err(e) => return done(Err(e)),
+        };
+        let (run, heard, counted) = (self.clone(), stop.clone(), progress.clone());
+        pieces_with_callbacks(
+            self.cube.pieces().max(1),
+            fold,
+            stop,
+            Box::new(move |piece, fold, then| {
+                run.clone().piece_with_callbacks(reads.clone(), fold, piece, heard.clone(), counted.clone(), then)
+            }),
+            Box::new(move |r| done(r.and_then(|fold| self.outputs(fold, &progress)))),
+        );
     }
 
-    /// Piece `piece` on, read with callbacks ([`TrendRun::run_with_callbacks`]).
+    /// Piece `piece` read with callbacks ([`TrendRun::run_with_callbacks`]), and its cells worked
+    /// out: `done` given the fold back.
     fn piece_with_callbacks(
         self: Arc<Self>,
         reads: Arc<dyn CubeCallbacks>,
@@ -847,11 +896,8 @@ impl TrendRun {
         piece: usize,
         stop: Arc<Stop>,
         progress: Arc<AtomicUsize>,
-        done: Then<Vec<Raster>>,
+        done: Then<TrendFold>,
     ) {
-        if piece >= self.cube.pieces().max(1) {
-            return done(self.outputs(fold, &progress));
-        }
         let held = Arc::new(std::sync::Mutex::new(Some((fold, PieceBlock::default()))));
         let (run, asked, heard) = (self.clone(), reads.clone(), stop.clone());
         let (placing, counted, kept) = (self.clone(), progress.clone(), held.clone());
@@ -870,10 +916,7 @@ impl TrendRun {
             Box::new(move |r| {
                 let taken = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                 let Some((mut fold, at)) = taken else { return done(Err("the run ended".into())) };
-                if let Err(e) = r.and_then(|()| self.end_piece(&mut fold, piece, at, stop.flag(), &progress)) {
-                    return done(Err(e));
-                }
-                self.piece_with_callbacks(reads, fold, piece + 1, stop, progress, done);
+                done(r.and_then(|()| self.end_piece(&mut fold, piece, at, stop.flag(), &progress)).map(|()| fold));
             }),
         );
     }
@@ -2258,7 +2301,7 @@ impl ReduceRun {
         let (run, heard, counted) = (self.clone(), stop.clone(), progress.clone());
         let ranked = reads.clone();
         let then: Then<Vec<u32>> = Box::new(move |rank| match rank {
-            Ok(rank) => run.piece_with_callbacks(ranked, ReduceFold { rank, ..fold }, 0, heard, counted, done),
+            Ok(rank) => run.pieces_with_callbacks(ranked, ReduceFold { rank, ..fold }, heard, counted, done),
             Err(e) => done(Err(e)),
         });
         if !(self.stat.picks_first() && self.order == Order::Clear) {
@@ -2289,8 +2332,31 @@ impl ReduceRun {
         );
     }
 
-    /// Piece `piece` on, read with callbacks ([`ReduceRun::run_with_callbacks`]): its dates in the
-    /// order the waiting run asks for them, one after another, each folded as it comes.
+    /// Every piece read with callbacks, one after another ([`pieces_with_callbacks`]), then the
+    /// outputs.
+    fn pieces_with_callbacks(
+        self: Arc<Self>,
+        reads: Arc<dyn CubeCallbacks>,
+        fold: ReduceFold,
+        stop: Arc<Stop>,
+        progress: Arc<AtomicUsize>,
+        done: Then<Vec<Raster>>,
+    ) {
+        let (run, heard, counted) = (self.clone(), stop.clone(), progress.clone());
+        pieces_with_callbacks(
+            self.cube.pieces().max(1),
+            fold,
+            stop,
+            Box::new(move |piece, fold, then| {
+                run.clone().piece_with_callbacks(reads.clone(), fold, piece, heard.clone(), counted.clone(), then)
+            }),
+            Box::new(move |r| done(r.and_then(|fold| self.outputs(fold, &progress)))),
+        );
+    }
+
+    /// Piece `piece` read with callbacks ([`ReduceRun::run_with_callbacks`]): its dates in the
+    /// order the waiting run asks for them, one after another, each folded as it comes; `done`
+    /// given the fold back.
     fn piece_with_callbacks(
         self: Arc<Self>,
         reads: Arc<dyn CubeCallbacks>,
@@ -2298,11 +2364,8 @@ impl ReduceRun {
         piece: usize,
         stop: Arc<Stop>,
         progress: Arc<AtomicUsize>,
-        done: Then<Vec<Raster>>,
+        done: Then<ReduceFold>,
     ) {
-        if piece >= self.cube.pieces().max(1) {
-            return done(self.outputs(fold, &progress));
-        }
         // The waiting run's waves one after another: its dates in turn.
         let order = Arc::new(self.waves(&fold).concat());
         let best = Arc::new(Best::new(fold.outputs));
@@ -2339,10 +2402,7 @@ impl ReduceRun {
             }),
             Box::new(move |r| {
                 let Some((mut fold, at)) = take(&held) else { return done(Err("the run ended".into())) };
-                if let Err(e) = r.and_then(|()| self.end_piece(&mut fold, at)) {
-                    return done(Err(e));
-                }
-                self.piece_with_callbacks(reads, fold, piece + 1, stop, progress, done);
+                done(r.and_then(|()| self.end_piece(&mut fold, at)).map(|()| fold));
             }),
         );
     }
@@ -3162,6 +3222,98 @@ mod tests {
         }
         let (r, asked, _) = run(100_000, false, None);
         assert_eq!((r, asked.len()), (Ok(()), 100_000));
+    }
+
+    /// A summary of many pieces read with callbacks, each read answered at once (cached files, or
+    /// none meeting the area), takes them one after another without nesting each piece in the one
+    /// before (#3883): the stack doesn't grow with the pieces, and every cell comes out.
+    #[test]
+    fn many_pieces_answered_at_once_are_taken_in_turn() {
+        use super::{CubeCallbacks, Order, Stat, Stop, Then};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        const DATES: [f64; 2] = [0.0, super::DAY];
+        const PIECES: usize = 20_000;
+        /// Two dates of a column of 20,000 cells, a piece a cell, its value the date's.
+        struct Tall;
+        impl Tall {
+            fn piece(i: usize, piece: usize) -> Result<Option<(Arc<super::Raster>, usize)>, String> {
+                let t = rustgis_data::raster::GeoTransform {
+                    origin_x: 0.0,
+                    origin_y: PIECES as f64 - piece as f64,
+                    pixel_width: 1.0,
+                    pixel_height: -1.0,
+                };
+                let r = super::Raster::new(
+                    "s",
+                    1,
+                    1,
+                    vec![vec![i as f32 + 1.0]],
+                    t,
+                    rustgis_data::raster::Crs::LonLat,
+                    None,
+                    super::raster::ColorHint::Gray,
+                    "Float32",
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(Some((Arc::new(r), 0)))
+            }
+        }
+        impl super::TimeCube for Tall {
+            fn dates(&self) -> &[f64] {
+                &DATES
+            }
+            fn label(&self) -> String {
+                "tall".into()
+            }
+            fn pieces(&self) -> usize {
+                PIECES
+            }
+            fn slice(&self, i: usize) -> Result<Option<(Arc<super::Raster>, usize)>, String> {
+                Tall::piece(i, 0)
+            }
+            fn slice_of(&self, i: usize, piece: usize) -> Result<Option<(Arc<super::Raster>, usize)>, String> {
+                Tall::piece(i, piece)
+            }
+            fn with_callbacks(self: Arc<Self>) -> Option<Arc<dyn CubeCallbacks>> {
+                Some(self)
+            }
+        }
+        impl CubeCallbacks for Tall {
+            fn read_slice(
+                self: Arc<Self>,
+                i: usize,
+                piece: usize,
+                _: Option<Box<dyn Fn(usize) -> bool + Send + Sync>>,
+                _: Arc<Stop>,
+                done: Then<Option<(Arc<super::Raster>, usize)>>,
+            ) {
+                done(Tall::piece(i, piece));
+            }
+            fn clear_share(self: Arc<Self>, _: usize, _: Arc<Stop>, done: Then<Option<f64>>) {
+                done(Ok(None));
+            }
+        }
+        let run = Arc::new(super::ReduceRun {
+            cube: Arc::new(Tall),
+            steps: vec![0, 1],
+            stat: Stat::Mean,
+            min_share: 0.0,
+            group_of: vec![0; 2],
+            groups: vec![("tall".into(), 2)],
+            order: Order::Date,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        // On a thread of a small stack: a piece nested in the one before would overflow it.
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || run.run_with_callbacks(Arc::default(), Arc::new(AtomicUsize::new(0)), Box::new(move |r| tx.send(r).unwrap())))
+            .unwrap()
+            .join()
+            .unwrap();
+        let out = rx.recv().unwrap().unwrap();
+        assert_eq!((out[0].width, out[0].height), (1, PIECES as u32));
+        assert!(out[0].bands[0].data.iter().all(|v| *v == 1.5), "the mean of 1 and 2 in every cell");
     }
 
     /// Frequency over a cube that knows its size refuses its classes over the whole grid past the
