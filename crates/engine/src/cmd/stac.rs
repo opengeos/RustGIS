@@ -789,6 +789,19 @@ thread_local! {
     /// For tests: the dates read at once, in place of [`STAC_READERS`], so one at a time reads
     /// them in turn.
     pub(crate) static READERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// For tests: the points a clear share takes, in place of [`SHARE_PIXELS`], so a small mask is
+    /// read in several bands of rows.
+    pub(crate) static SHARE_POINTS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The points a clear share takes ([`SHARE_PIXELS`], or a test's).
+#[cfg(not(target_arch = "wasm32"))]
+fn share_pixels() -> f64 {
+    #[cfg(test)]
+    if let Some(n) = SHARE_POINTS.with(std::cell::Cell::get) {
+        return n;
+    }
+    SHARE_PIXELS
 }
 
 /// For tests: the band files a STAC cube read the values of, by address, in the order read.
@@ -1417,6 +1430,11 @@ trait SliceReads {
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss>;
+    /// Lets go of a window read for the step under way once the step has counted it, so a step
+    /// taken again doesn't hold it (or count it twice): reads that wait hold none.
+    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        let _ = (href, level, cols, rows);
+    }
 }
 
 /// Reads waited for, as the desktop's readers wait: `stop` heard within each (a header's first
@@ -1477,6 +1495,46 @@ fn read_waiting<T: ReadSteps>(mut steps: T, stop: &std::sync::atomic::AtomicBool
 #[cfg(test)]
 type StepsDone<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 
+/// A read with callbacks' Cancel (#3883): [`Stop::cancel`] and a request being made
+/// ([`Stop::accept`]) take one lock, so each request is made before the read is cancelled or not
+/// at all. The flag also stops a window's read under way ([`read_bands_stepped`]).
+///
+/// [`read_bands_stepped`]: crate::render::rustgis_tiles::cog::read_bands_stepped
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Stop {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gate: std::sync::Mutex<()>,
+}
+
+#[cfg(test)]
+impl Stop {
+    /// Cancels the read: once this returns, no request of it is made.
+    pub(crate) fn cancel(&self) {
+        let _made = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Makes a request with `make` unless the read is cancelled: whether it was made. A request
+    /// answered at once only stores its answer (the read's steps are taken by whoever is taking
+    /// them), so no request is made from within another, and the lock isn't taken twice.
+    fn accept(&self, make: impl FnOnce()) -> bool {
+        let _made = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_stopped() {
+            return false;
+        }
+        make();
+        true
+    }
+}
+
+/// Tests: the requests reads with callbacks made, as they are made (`header:` or `values:` and
+/// the file's address).
+#[cfg(test)]
+pub(crate) static DISPATCHED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// What a read with callbacks had for the step under way.
 #[cfg(test)]
 enum Got {
@@ -1486,7 +1544,7 @@ enum Got {
 
 /// The reads had so far for the step under way: one not had yet is said ([`Miss::Need`]).
 #[cfg(test)]
-struct Stored<'a>(&'a std::collections::HashMap<Want, Result<Got, String>>);
+struct Stored<'a>(&'a mut std::collections::HashMap<Want, Result<Got, String>>);
 
 #[cfg(test)]
 impl SliceReads for Stored<'_> {
@@ -1515,12 +1573,15 @@ impl SliceReads for Stored<'_> {
             None => Err(Miss::Need(want)),
         }
     }
+    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        self.0.remove(&Want::Values(href.to_string(), level, cols, rows));
+    }
 }
 
 /// A read with callbacks under way ([`read_with_callbacks`]).
 #[cfg(test)]
 struct Stepping<T: ReadSteps> {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<Stop>,
     /// The request context it was asked in: every read is asked for within it.
     still: Option<crate::render::rustgis_tiles::cache::Still>,
     state: std::sync::Mutex<SteppingState<T>>,
@@ -1543,7 +1604,7 @@ struct SteppingState<T: ReadSteps> {
 /// taken again once it is had (#3883): the browser's reads, which can't wait. Once `stop` is set,
 /// no more is asked for (the reads under way end, for the cache) and `done` gets "cancelled".
 #[cfg(test)]
-fn read_with_callbacks<T: ReadSteps + 'static>(steps: T, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, done: StepsDone<T::Out>) {
+fn read_with_callbacks<T: ReadSteps + 'static>(steps: T, stop: std::sync::Arc<Stop>, done: StepsDone<T::Out>) {
     let run = std::sync::Arc::new(Stepping {
         stop,
         still: crate::render::rustgis_tiles::cache::current_still(),
@@ -1588,7 +1649,7 @@ fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
             return;
         }
         state.ready = false;
-        if run.stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if run.stop.is_stopped() {
             let done = state.done.take();
             state.driving = false;
             drop(state);
@@ -1603,7 +1664,9 @@ fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
             state.driving = false;
             drop(state);
             if let (Some(steps), Some(done)) = (steps, done) {
-                done(steps.finish());
+                let out = steps.finish();
+                // Cancelled while it finished: cancelled all the same.
+                done(if run.stop.is_stopped() { Err("cancelled".into()) } else { out });
             }
             return;
         }
@@ -1623,12 +1686,13 @@ fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
                 state.driving = false;
                 drop(state);
                 if let Some(done) = done {
-                    done(Err(e));
+                    // A read cut short by the Cancel (or failing after it) is said as cancelled.
+                    done(Err(if run.stop.is_stopped() { "cancelled".into() } else { e }));
                 }
                 return;
             }
             // Cancelled meanwhile (the step itself may have heard it): nothing more asked for.
-            Err(Miss::Need(_)) if run.stop.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(Miss::Need(_)) if run.stop.is_stopped() => {
                 let done = state.done.take();
                 state.driving = false;
                 drop(state);
@@ -1647,20 +1711,31 @@ fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
                     Want::Header(_) => None,
                 };
                 drop(state);
-                ask_for(run, want, info);
+                // Refused once cancelled, under the lock the Cancel takes: the read ends.
+                if !ask_for(run, want, info) {
+                    let done = {
+                        let mut state = run.state();
+                        state.driving = false;
+                        state.done.take()
+                    };
+                    if let Some(done) = done {
+                        done(Err("cancelled".into()));
+                    }
+                    return;
+                }
             }
         }
     }
 }
 
-/// Asks for `want` within the read's request context; its answer is stored and the step taken
-/// again.
+/// Asks for `want` within the read's request context, unless the read is cancelled ([`Stop::accept`]):
+/// whether it was asked for. Its answer is stored and the step taken again.
 #[cfg(test)]
 fn ask_for<T: ReadSteps + 'static>(
     run: &std::sync::Arc<Stepping<T>>,
     want: Want,
     info: Option<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>>,
-) {
+) -> bool {
     use crate::render::rustgis_tiles::{cache, cog};
     let answered = run.clone();
     let key = want.clone();
@@ -1668,26 +1743,35 @@ fn ask_for<T: ReadSteps + 'static>(
         answered.state().store.insert(key, got);
         step_on(&answered);
     };
-    cache::with_optional_still(run.still.clone(), || match want {
-        Want::Header(href) => cog::window_info(&href, Box::new(move |r| answer(r.map(Got::Header)))),
-        Want::Values(href, level, cols, rows) => match info {
-            Some(info) => cog::read_bands_stepped(
-                &info,
-                &href,
-                level,
-                &[0],
-                cols,
-                rows,
-                1,
-                run.stop.clone(),
-                Box::new(move |r| {
-                    let read = r.and_then(|mut bands| bands.pop().ok_or_else(|| "no band was read".to_string()));
-                    answer(read.map(|v| Got::Values(std::sync::Arc::new(v))));
-                }),
-            ),
-            None => answer(Err(format!("{href}: its window was asked for before its header was read"))),
-        },
-    });
+    let flag = run.stop.flag.clone();
+    run.stop.accept(|| {
+        if let Ok(mut made) = DISPATCHED.lock() {
+            made.push(match &want {
+                Want::Header(href) => format!("header:{href}"),
+                Want::Values(href, ..) => format!("values:{href}"),
+            });
+        }
+        cache::with_optional_still(run.still.clone(), || match want {
+            Want::Header(href) => cog::window_info(&href, Box::new(move |r| answer(r.map(Got::Header)))),
+            Want::Values(href, level, cols, rows) => match info {
+                Some(info) => cog::read_bands_stepped(
+                    &info,
+                    &href,
+                    level,
+                    &[0],
+                    cols,
+                    rows,
+                    1,
+                    flag,
+                    Box::new(move |r| {
+                        let read = r.and_then(|mut bands| bands.pop().ok_or_else(|| "no band was read".to_string()));
+                        answer(read.map(|v| Got::Values(std::sync::Arc::new(v))));
+                    }),
+                ),
+                None => answer(Err(format!("{href}: its window was asked for before its header was read"))),
+            },
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1700,7 +1784,7 @@ impl StacCube {
         i: usize,
         piece: usize,
         decided: Option<Decided<'static>>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::Arc<Stop>,
         done: StepsDone<Option<(std::sync::Arc<rustgis_data::raster::Raster>, usize)>>,
     ) {
         match SliceSteps::new(self.clone(), i, piece, decided) {
@@ -1713,7 +1797,7 @@ impl StacCube {
     pub(crate) fn clear_share_with_callbacks(
         self: &std::sync::Arc<Self>,
         i: usize,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::Arc<Stop>,
         done: StepsDone<Option<f64>>,
     ) {
         // The steps hear Cancel through the read's own stop, between their reads.
@@ -1722,6 +1806,69 @@ impl StacCube {
             Ok(None) => done(Ok(None)),
             Err(e) => done(Err(e)),
         }
+    }
+}
+
+/// Tests: a reader that says each read is needed ([`Miss::Need`]) before it has it, as a read
+/// with callbacks finds its reads, and counts how often each window is looked at once had.
+#[cfg(test)]
+struct Twice<'a> {
+    waiting: Waiting<'a>,
+    had: std::collections::HashMap<Want, Got>,
+    looks: std::collections::HashMap<Want, usize>,
+}
+
+#[cfg(test)]
+impl SliceReads for Twice<'_> {
+    fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
+        let want = Want::Header(href.to_string());
+        if let Some(Got::Header(info)) = self.had.get(&want) {
+            return Ok(info.clone());
+        }
+        let info = self.waiting.header(href)?;
+        self.had.insert(want.clone(), Got::Header(info));
+        Err(Miss::Need(want))
+    }
+    fn values(
+        &mut self,
+        info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
+        href: &str,
+        level: usize,
+        cols: (u32, u32),
+        rows: (u32, u32),
+    ) -> Result<std::sync::Arc<Values>, Miss> {
+        let want = Want::Values(href.to_string(), level, cols, rows);
+        if let Some(Got::Values(read)) = self.had.get(&want) {
+            *self.looks.entry(want).or_default() += 1;
+            return Ok(read.clone());
+        }
+        let read = self.waiting.values(info, href, level, cols, rows)?;
+        self.had.insert(want.clone(), Got::Values(read));
+        Err(Miss::Need(want))
+    }
+    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        self.had.remove(&Want::Values(href.to_string(), level, cols, rows));
+    }
+}
+
+#[cfg(test)]
+impl StacCube {
+    /// Tests: date `i`'s clear share taken step by step as a read with callbacks takes it, each
+    /// read needed before it is had, and the most times a window was looked at once had.
+    pub(crate) fn clear_share_needing_each_read(self: &std::sync::Arc<Self>, i: usize) -> Result<(Option<f64>, usize), String> {
+        let Some(mut steps) = ClearSteps::new(self.clone(), i, &NEVER)? else { return Ok((None, 0)) };
+        let mut reads = Twice { waiting: Waiting { stop: &NEVER }, had: Default::default(), looks: Default::default() };
+        for k in 0..steps.count() {
+            loop {
+                match steps.step(k, &mut reads) {
+                    Ok(()) => break,
+                    Err(Miss::Need(_)) => {}
+                    Err(Miss::Failed(e)) => return Err(e),
+                }
+            }
+        }
+        let most = reads.looks.values().copied().max().unwrap_or(0);
+        Ok((steps.finish()?, most))
     }
 }
 
@@ -1808,7 +1955,9 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
         if fc1 <= fc0 || fr1 <= fr0 {
             return Ok(());
         }
-        cube.met.store(true, std::sync::atomic::Ordering::Relaxed);
+        // The window meets the area: said once the step has what it reads (below), so a step
+        // taken again after a read it needed, or cancelled before it, says nothing yet.
+        let met = || cube.met.store(true, std::sync::atomic::Ordering::Relaxed);
         let cols = (fc0 as u32, fc1 as u32);
         let rows = (fr0 as u32, fr1 as u32);
         let across = (fc1 - fc0) as usize;
@@ -1833,6 +1982,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
                 _ => cube.mask.is_none(),
             }
         {
+            met();
             return Ok(());
         }
         // A masked cube's pixels go in only where the same item's mask lets them through.
@@ -1851,6 +2001,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
         {
             let lets = |i: usize| keep.as_ref().is_none_or(|k| k.get(i).copied().flatten() == Some(true));
             if !(0..pixels).any(|i| lets(i) && !decided(cell_of(i))) {
+                met();
                 return Ok(());
             }
         }
@@ -1886,6 +2037,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
             reads_of.push((read, fill, (*k, *o)));
         }
         // Every read had: from here the step changes the slice, and can't be taken again.
+        met();
         // The item's pixels with a value that the mask file doesn't cover, and those with a value
         // in only some of the bands asked for.
         let mut outside = 0u64;
@@ -1978,6 +2130,10 @@ struct ClearSteps<'a, C: std::ops::Deref<Target = StacCube>> {
     across: u32,
     down: u32,
     clear: Vec<bool>,
+    /// The mask under way and its next band of grid rows: a step taken again after a read it
+    /// needed goes on from there, each band read and counted once.
+    at: usize,
+    row: u32,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1990,13 +2146,13 @@ impl<'a, C: std::ops::Deref<Target = StacCube>> ClearSteps<'a, C> {
         let t = &cube.transform;
         let (x0, x1) = (t.origin_x, t.origin_x + f64::from(cube.width) * t.pixel_width);
         let (y1, y0) = (t.origin_y, t.origin_y + f64::from(cube.height) * t.pixel_height);
-        let size = (((x1 - x0) * (y1 - y0)).abs() / SHARE_PIXELS).sqrt().max(t.pixel_width.abs());
+        let size = (((x1 - x0) * (y1 - y0)).abs() / share_pixels()).sqrt().max(t.pixel_width.abs());
         let cells = |a: f64, b: f64| ((b - a).abs() / size).ceil().clamp(1.0, 1e5) as u32;
         let (across, down) = (cells(x0, x1), cells(y0, y1));
         // The grid fitted to the area, so every sample's centre is inside it.
         let step = ((x1 - x0) / f64::from(across), (y1 - y0).abs() / f64::from(down));
         let clear = vec![false; across as usize * down as usize];
-        Ok(Some(ClearSteps { cube, test, masks, cancel, x0, y1, size, step, across, down, clear }))
+        Ok(Some(ClearSteps { cube, test, masks, cancel, x0, y1, size, step, across, down, clear, at: usize::MAX, row: 0 }))
     }
 
     /// Cancel, said as the run's: a read it cut short says so too.
@@ -2015,7 +2171,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
         self.masks.len()
     }
     /// Mask `k`: the grid's points it lets through marked clear. Taken again after a read it
-    /// needed, it marks the same points again.
+    /// needed, it goes on from the band of rows that needed it.
     fn step(&mut self, k: usize, reads: &mut dyn SliceReads) -> Result<(), Miss> {
         use super::cube_mask::{nearest, span};
         use std::sync::atomic::Ordering::Relaxed;
@@ -2034,8 +2190,11 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
         let Some(mc) = span(&xs) else { return Ok(()) };
         // A band of grid rows reads about SHARE_PIXELS of the mask's pixels.
         let per_row = f64::from(mc.1 - mc.0) * (sy / mt.pixel_height.abs()).max(1.0);
-        let band = (SHARE_PIXELS / per_row).floor().clamp(1.0, f64::from(gh)) as u32;
-        let mut r = 0;
+        let band = (share_pixels() / per_row).floor().clamp(1.0, f64::from(gh)) as u32;
+        if self.at != k {
+            (self.at, self.row) = (k, 0);
+        }
+        let mut r = self.row;
         while r < gh {
             if self.cancel.load(Relaxed) {
                 return Err(Miss::Failed("cancelled".into()));
@@ -2059,8 +2218,11 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
                         }
                     }
                 }
+                // Counted: its window is let go, and a step taken again goes on past it.
+                reads.forget(&href, level, mc, mr);
             }
             r = next;
+            self.row = next;
         }
         Ok(())
     }
@@ -2508,6 +2670,85 @@ mod tests {
     /// A piece's rows: as many as fit, whole tiles of rows when one fits, at least one; none when
     /// a single row is too many. Piauí at ~1 km over 25 years of 16-day composites (645 × 984
     /// cells, 576 dates) takes about a sixth of the rows a piece.
+    /// Steps for the reads with callbacks' own tests: `count` steps that need nothing, and what
+    /// the last one and the finish do to the read's Cancel.
+    struct Cancelling {
+        stop: std::sync::Arc<super::Stop>,
+        count: usize,
+        /// The last step cancels, then fails as a read cut short would.
+        fail: bool,
+    }
+
+    impl super::ReadSteps for Cancelling {
+        type Out = u32;
+        fn count(&self) -> usize {
+            self.count
+        }
+        fn step(&mut self, k: usize, _: &mut dyn super::SliceReads) -> Result<(), super::Miss> {
+            if self.fail && k + 1 == self.count {
+                self.stop.cancel();
+                return Err(super::Miss::Failed("a mask in another coordinate system than its band".into()));
+            }
+            Ok(())
+        }
+        fn finish(self) -> Result<u32, String> {
+            // Cancelled as it finishes.
+            self.stop.cancel();
+            Ok(7)
+        }
+    }
+
+    fn ended(steps: Cancelling) -> Result<u32, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = steps.stop.clone();
+        super::read_with_callbacks(steps, stop, Box::new(move |r| tx.send(r).unwrap()));
+        rx.try_recv().expect("ended at once")
+    }
+
+    /// A read with callbacks cancelled while it finishes, or failing after its Cancel (a step cut
+    /// short), ends as cancelled, as its doc says, not with its result or the step's error (#3883).
+    #[test]
+    fn a_read_with_callbacks_cancelled_late_ends_as_cancelled() {
+        let stop = std::sync::Arc::new(super::Stop::default());
+        assert_eq!(ended(Cancelling { stop, count: 2, fail: false }).unwrap_err(), "cancelled", "cancelled as it finished");
+        let stop = std::sync::Arc::new(super::Stop::default());
+        assert_eq!(ended(Cancelling { stop, count: 2, fail: true }).unwrap_err(), "cancelled", "failing after the Cancel");
+    }
+
+    /// The Cancel and a request being made take one lock (#3883): a Cancel that comes while a
+    /// request is being made returns once it is made, and none is made after it.
+    #[test]
+    fn a_cancel_waits_for_a_request_being_made_and_no_other_is_made() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        let stop = Arc::new(super::Stop::default());
+        let made = Arc::new(AtomicBool::new(false));
+        let (started, at_start) = mpsc::channel();
+        let (go_on, release) = mpsc::channel::<()>();
+        let (making, made_flag) = (stop.clone(), made.clone());
+        let maker = std::thread::Builder::new()
+            .spawn(move || {
+                making.accept(|| {
+                    started.send(()).unwrap();
+                    release.recv().unwrap();
+                    made_flag.store(true, Ordering::SeqCst);
+                })
+            })
+            .unwrap();
+        at_start.recv().unwrap();
+        let (cancelling, seen) = (stop.clone(), made.clone());
+        let canceller = std::thread::Builder::new()
+            .spawn(move || {
+                cancelling.cancel();
+                seen.load(Ordering::SeqCst)
+            })
+            .unwrap();
+        go_on.send(()).unwrap();
+        assert!(maker.join().unwrap(), "made before the Cancel");
+        assert!(canceller.join().unwrap(), "the Cancel returned only once the request was made");
+        assert!(!stop.accept(|| panic!("made after the Cancel")), "none made after it");
+    }
+
     #[test]
     fn pieces_fit_a_block_in_whole_tiles() {
         assert_eq!(super::piece_rows(512, 512, 6, 256, 512 * 300 * 6), Some(256));
