@@ -163,6 +163,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-one-row",
     "layout-picture-source",
     DBF_ENCODING,
+    LIDAR_CRS_OVERRIDE,
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -225,6 +226,8 @@ pub(crate) const HEAT_MAP: &str = "heat-map";
 pub(crate) const POINT_CLUSTERS: &str = "point-clusters";
 /// A layer or table keeping the explicit encoding used to read its dBASE text.
 pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
+/// A source using an explicit CRS for LAS/LAZ coordinates.
+pub(crate) const LIDAR_CRS_OVERRIDE: &str = "lidar-crs-override";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
 pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
 /// Line widths from a numeric field (`Layer::size_by` on a line layer, #3684): an older reader

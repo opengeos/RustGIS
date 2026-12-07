@@ -532,6 +532,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-one-row", command_uses_legend_one_row),
     ("layout-picture-source", command_uses_picture_source),
     (super::DBF_ENCODING, command_uses_dbf_encoding),
+    (super::LIDAR_CRS_OVERRIDE, command_uses_lidar_crs_override),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
     ("label-weight", command_weighs_labels),
@@ -2605,6 +2606,10 @@ fn clusters(layer: &Layer) -> bool {
     layer.aggregation.as_ref().is_some_and(|a| a.cluster.is_some())
 }
 
+fn has_lidar_crs_override(layer: &Layer) -> bool {
+    layer.source.as_ref().is_some_and(|source| source.lidar_crs.is_some())
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -2642,6 +2647,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (shrinks_labels(layer), "label-shrink"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
+        (has_lidar_crs_override(layer), super::LIDAR_CRS_OVERRIDE),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -2674,6 +2680,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut obstructing = false;
     let mut shrunk = false;
     let mut dbf_encoding = false;
+    let mut lidar_crs = false;
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
@@ -2697,6 +2704,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         stacked |= map.layers.iter().any(stacks_labels);
         shrunk |= map.layers.iter().any(shrinks_labels);
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
+        lidar_crs |= map.layers.iter().any(has_lidar_crs_override);
         // A tile layer drawn nearest (#2804), which an older reader would draw and save blended.
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
         // An older reader doesn't know the MGRS graticule (#1042 piece 8): it refuses the
@@ -2799,6 +2807,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (paper, "blank-paper"),
         (native, super::NATIVE_COORDINATES),
         (dbf_encoding, super::DBF_ENCODING),
+        (lidar_crs, super::LIDAR_CRS_OVERRIDE),
         (mgrs, "graticule-mgrs"),
         (on_top, "graticule-on-top"),
         (grid_color, "graticule-color"),
@@ -3048,6 +3057,18 @@ fn command_uses_dbf_encoding(id: &str, params: &Value) -> bool {
         _ => return false,
     }
     dbf_encoding(params).is_ok_and(|encoding| encoding.is_some())
+}
+
+fn command_uses_lidar_crs_override(id: &str, params: &Value) -> bool {
+    let text = |key| params.get(key).and_then(Value::as_str);
+    let name = match id {
+        "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_lidar_crs_override)),
+        "layer.addData" => text("path"),
+        "layer.addDataBytes" => text("fileName").and_then(crate::cmd::raster::bytes_file_name),
+        "layer.addUrl" | "layer.addDownload" => text("url").and_then(|url| url.split(['?', '#']).next()),
+        _ => None,
+    };
+    name.is_some_and(rustgis_data::lidar::is_lidar_name) && text("crs").is_some_and(|crs| !crs.trim().is_empty())
 }
 
 /// Only executable export options require the capability, not fields in unrelated data.
@@ -4181,6 +4202,7 @@ mod tests {
             (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
             (&["layout-legend-one-row"], "layout.update", json!({"element": 1, "oneRow": true})),
             (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),
+            (&[crate::project::LIDAR_CRS_OVERRIDE], "layer.addData", json!({"path": "survey.las", "crs": "EPSG:31980"})),
             (&[crate::project::DBF_ENCODING], "layer.addData", json!({"path": "places.shp", "encoding": 932})),
             (&["dggs-system"], "a5Grid", json!({"system": "H3"})),
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),

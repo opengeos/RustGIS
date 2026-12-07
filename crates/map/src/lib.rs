@@ -852,7 +852,7 @@ impl Layer {
     /// A refusal also closes the direct chunk paths until the schema is reconciled.
     pub fn open_saved_source(&mut self) -> Result<Option<rustgis_data::loss::Note>, String> {
         let Some(source) = &mut self.source else { return Ok(None) };
-        source.open_for_fields(&self.dataset.fields)?;
+        source.open_saved(&self.dataset.fields)?;
         let Some(info) = self.source.as_ref().and_then(source::SourceLayer::info).filter(|info| info.format == "GeoJSON") else {
             return Ok(None);
         };

@@ -40623,6 +40623,75 @@ fn lidar_point_clouds() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn lidar_assigned_crs_places_linked_and_uploaded_points() {
+    use base64::Engine;
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::Crs;
+
+    let dir = std::env::temp_dir().join(format!("rustgis-lidar-crs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("survey.las");
+    let mut bytes = las_bytes(&[(1000.0, 1500.0, 300.0, 2), (1200.0, 1600.0, 305.0, 6)]);
+    for (at, v) in [(179, 1200.0f64), (187, 1000.0), (195, 1600.0), (203, 1500.0)] {
+        bytes[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    for (command, params) in [
+        ("layer.addData", json!({"path": path})),
+        ("layer.addDataBytes", json!({"fileName": "survey.las", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
+    ] {
+        let mut without = Session::new(Project::default());
+        let mark = without.notice_mark();
+        without.run(command, &params).unwrap();
+        let notices = without.notices_since(mark);
+        let assumptions: Vec<_> = notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedCrs)).collect();
+        assert_eq!(assumptions.len(), 1, "{command}: {notices:?}");
+        assert!(assumptions[0].text.contains("survey: the file doesn't say its coordinate system"));
+
+        let mut params = params;
+        params["crs"] = json!("EPSG:3857");
+        let check_view = |s: &mut Session| {
+            let layer = s.map().layer_by_name("survey").unwrap();
+            assert_eq!(layer.dataset.crs, Some(Crs::parse("EPSG:3857").unwrap()), "{command}");
+            let view = rustgis_geom::Extent::new(0.005, 0.005, 0.02, 0.02);
+            s.map_mut().sync_sources(&view, 100_000.0, true);
+            let layer = s.map().layer_by_name("survey").unwrap();
+            assert_eq!(layer.dataset.features.len(), 2, "{command}: no points in the drawing window");
+            assert_eq!(layer.dataset.coord_crs(), Crs::parse("EPSG:3857").unwrap());
+        };
+        let mut assigned = Session::new(Project::default());
+        let mark = assigned.notice_mark();
+        assert_eq!(assigned.run(command, &params).unwrap()["streamed"], true);
+        assert!(assigned.notices_since(mark).iter().all(|n| n.loss() != Some(LossCode::AssumedCrs)));
+        check_view(&mut assigned);
+
+        let saved = serde_json::to_value(&assigned.project).unwrap();
+        assert!(saved["requires"].as_array().unwrap().contains(&json!("lidar-crs-override")));
+        let mut reopened = Session::new(Project::default());
+        reopened.run("project.openText", &json!({"text": saved.to_string()})).unwrap();
+        check_view(&mut reopened);
+    }
+    // As with a Shapefile's .prj, an explicit CRS takes precedence over a GeoKey in the LAS.
+    let mut vlr = [0u8; 78];
+    vlr[2..17].copy_from_slice(b"LASF_Projection");
+    vlr[18..20].copy_from_slice(&34735u16.to_le_bytes());
+    vlr[20..22].copy_from_slice(&24u16.to_le_bytes());
+    for (chunk, key) in vlr[54..].as_chunks_mut::<2>().0.iter_mut().zip([1u16, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, 32631]) {
+        *chunk = key.to_le_bytes();
+    }
+    drop(bytes.splice(227..227, vlr));
+    bytes[96..100].copy_from_slice(&305u32.to_le_bytes());
+    bytes[100..104].copy_from_slice(&1u32.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    for (params, expected) in [(json!({"path": path}), "EPSG:32631"), (json!({"path": path, "crs": "EPSG:3857"}), "EPSG:3857")] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &params).unwrap();
+        assert_eq!(s.map().layer_by_name("survey").unwrap().dataset.crs, Some(Crs::parse(expected).unwrap()));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A layer read in place is counted by its source (#2678): `info.project` and `host.layers` give
 /// the source's total in `features`, as `layer.addData` did, and what is in memory in `loaded`.
 /// A source that can't say gives null, never 0.
