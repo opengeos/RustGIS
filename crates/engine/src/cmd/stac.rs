@@ -4,7 +4,6 @@
 use serde_json::{Value, json};
 
 use super::{b, f, ps};
-#[cfg(not(target_arch = "wasm32"))]
 use crate::render::rustgis_tiles::s3;
 use crate::render::rustgis_tiles::stac::{self, Item, Search, area};
 use crate::{CmdResult, CommandSpec as C, Session};
@@ -442,7 +441,6 @@ pub const MAX_CUBE_PAGES: usize = 100;
 /// A STAC collection's band as files: by grid tile, then by day, the address of the first item's
 /// asset found (the search's order), with the asset's scale and offset. What `stac.addCube` adds
 /// as tile layers and `cube.trend` reads as a data cube (#559, #579).
-#[cfg(not(target_arch = "wasm32"))]
 pub struct CubeFiles {
     pub tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
     /// The first asset's (scale, offset), from `raster:bands` or `eo:bands`.
@@ -478,7 +476,6 @@ pub struct CubeFiles {
 
 /// One of an item's other bands: its address, (scale, offset), and the stored values its metadata
 /// says aren't values.
-#[cfg(not(target_arch = "wasm32"))]
 pub type Band = (String, (f64, f64), Vec<f64>);
 
 /// The first moment after a period given as a year (`"2024"`) or a month (`"2024-03"`), so an
@@ -499,7 +496,6 @@ pub(crate) fn period_after(v: &Value) -> Option<f64> {
 }
 
 /// The refusal of a cube or trend whose files `api` (the Planetary Computer's) has signed with a token.
-#[cfg(not(target_arch = "wasm32"))]
 fn refuse_signed<'a>(api: &str, collection: &str, mut files: impl Iterator<Item = &'a String>) -> Result<(), String> {
     if stac::is_planetary_computer(api) && files.any(|href| stac::needs_signing(href, true)) {
         return Err(format!(
@@ -515,8 +511,7 @@ fn refuse_signed<'a>(api: &str, collection: &str, mut files: impl Iterator<Item 
 /// asset of that key, and an item without one is left out (and said). With `others`, more band
 /// keys (`cube.reduce`'s `"assets"` after the first), each file's item's assets of those keys go
 /// in [`CubeFiles::bands`], and an item without one of them is left out (and said).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn cube_files(s: &mut Session, p: &Value, max_items: usize, mask: Option<&str>, others: &[String]) -> Result<CubeFiles, String> {
+fn cube_search(s: &mut Session, p: &Value, max_items: usize, mask: Option<&str>, others: &[String]) -> Result<CubeSearch, String> {
     let api = request_api(s, p)?;
     let collection = ps(p, "collection").map(str::trim).filter(|c| !c.is_empty()).ok_or("collection is required")?;
     let asset = ps(p, "asset").map(str::trim).filter(|a| !a.is_empty()).ok_or("asset is required (a band, such as NDVI)")?;
@@ -545,199 +540,298 @@ pub fn cube_files(s: &mut Session, p: &Value, max_items: usize, mask: Option<&st
         q["bbox"] = json!("view");
     }
     let search = search_params(s, &q)?;
-    // Every page of the search, up to the cap.
-    let mut items: Vec<Item> = Vec::new();
-    // The search's first page: an empty page, or a next link back to a page already read, ends it;
-    // so does the page cap ([`stac::pages::pages_async`]).
-    let next = if stac::catalog::is_static(&api) {
-        // A static collection has no search: read by its layout, and no pages follow.
+    let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
+    // A static collection has no search: read by its layout, and no pages follow. An API's
+    // pages are read from its own host (a next link elsewhere ends the search).
+    let how = if stac::catalog::is_static(&api) {
         crate::render::rustgis_tiles::address::check(&api, None)?;
-        let filter = stac::catalog::Filter::from_search(&search, None)?;
-        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
-        let found = stac::dated::search_blocking_with(&api, &filter, (&day(start), &day(end)), max_items, anonymous)?;
-        // Its items say which collection it is; another name given is a mistake.
-        if let Some(other) = found.items.iter().map(|i| i.collection.as_str()).find(|c| !c.is_empty() && *c != collection) {
-            return Err(format!("{api} holds {other}, not {collection}"));
-        }
-        if found.unread > 0 {
-            s.warn(format!(
-                "{collection}: {} document(s) couldn't be read, were refused or weren't read whole, so some of its dates or tiles may be missing from the cube",
-                found.unread
-            ));
-        }
-        items = found.items;
-        None
+        SearchHow::Static { filter: Box::new(stac::catalog::Filter::from_search(&search, None)?), period: (day(start), day(end)) }
     } else {
-        Some(stac::search_url(&api, &search)?)
+        SearchHow::Api(stac::search_url(&api, &search)?)
     };
-    // Every page, from the API's own host (a next link elsewhere ends the search), read with the
-    // search the browser reads with too (#3883).
-    if let Some(first) = next {
-        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
-        items = stac::pages::pages_blocking(first, max_items, MAX_CUBE_PAGES, move |url| {
-            crate::render::rustgis_tiles::cache::download_blocking(&crate::service_logins::fetch_url(anonymous, url))
-        })?;
-    }
-    if items.is_empty() {
-        return Err(format!("no item of {collection} in the area and period"));
-    }
-    // By tile, then by day: the first item found for a tile and day (the search's order).
-    let mut tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>> = Default::default();
-    let mut scale: Option<(f64, f64)> = None;
-    let mut scales: std::collections::HashMap<String, (f64, f64)> = Default::default();
-    let mut nodata: std::collections::HashMap<String, Vec<f64>> = Default::default();
-    let mut scales_differ = false;
-    let mut coded = 0usize;
-    let mut codes_unread = 0usize;
-    let mut duplicates = 0usize;
-    let mut without = 0usize;
-    let mut masks: std::collections::HashMap<(String, i64), (String, Vec<f64>)> = Default::default();
-    let mut unmasked = 0usize;
-    let mut bands: std::collections::HashMap<(String, i64), Vec<Band>> = Default::default();
-    let mut lacking = 0usize;
-    // Each public bucket's region, found once ([`public_web`]).
-    let mut regions: std::collections::HashMap<String, Option<String>> = Default::default();
-    for i in &items {
-        let Some(ms) = rustgis_data::time::parse_text(&i.datetime) else {
-            without += 1;
-            continue;
-        };
-        let Some(a) = i.assets.iter().find(|a| a.key.eq_ignore_ascii_case(asset)) else {
-            // With several bands asked for, said with the items lacking one of the others.
-            lacking += usize::from(!others.is_empty());
-            without += 1;
-            continue;
-        };
-        // Its mask, the same item's quality asset: an item without one can't be masked.
-        let masked_by = match mask {
-            None => None,
-            Some(key) => match i.assets.iter().find(|m| m.key.eq_ignore_ascii_case(key)) {
-                // Its codes for a failed retrieval not read whole: they could pass for classes.
-                Some(m) if m.codes_unread => {
-                    codes_unread += 1;
-                    without += 1;
-                    continue;
-                }
-                Some(m) => Some(m),
-                None => {
-                    unmasked += 1;
-                    without += 1;
-                    continue;
-                }
-            },
-        };
-        // Its other bands: an item without one of them would give some cells' bands from
-        // another date's item.
-        let more: Option<Vec<_>> = others.iter().map(|k| i.assets.iter().find(|b| b.key.eq_ignore_ascii_case(k))).collect();
-        let Some(more) = more else {
-            lacking += 1;
-            without += 1;
-            continue;
-        };
-        // Its codes for a failed retrieval not read whole: its values can't be told from them.
-        if a.codes_unread || more.iter().any(|b| b.codes_unread) {
-            codes_unread += 1;
-            without += 1;
-            continue;
-        }
-        let key = i.tile.clone().unwrap_or_else(|| match i.bbox {
-            Some([w, so, e, n]) => format!("{w:.2},{so:.2},{e:.2},{n:.2}"),
-            None => i.id.clone(),
-        });
-        let d = (ms / 86_400_000.0).floor() as i64;
-        let by_day = tiles.entry(key.clone()).or_default();
-        if by_day.contains_key(&d) {
-            // A tile and day already have a file; this one is left out (and counted), its scale too.
-            duplicates += 1;
-            continue;
-        }
-        // The file's address without a fragment of its own, so the range look is the only one.
-        let href = crate::render::rustgis_tiles::logins::inherit(&api, a.href.split('#').next().unwrap_or(&a.href));
-        // A public bucket's `s3://` file (Digital Earth Australia's, the Copernicus DEM's) is read
-        // anonymously at its web address, as a cube's files are kept.
-        let href = if s3::is_s3(&href) { public_web(&href, &mut regions)? } else { href };
-        if let Some(m) = masked_by {
-            let mh = crate::render::rustgis_tiles::logins::inherit(&api, m.href.split('#').next().unwrap_or(&m.href));
-            let mh = if s3::is_s3(&mh) { public_web(&mh, &mut regions)? } else { mh };
-            let stored = m.nodata.iter().chain(&m.invalid).copied().collect();
-            masks.insert((key.clone(), d), (mh, stored));
-        }
-        if !more.is_empty() {
-            let mut these = Vec::with_capacity(more.len());
-            for b in more {
-                let bh = crate::render::rustgis_tiles::logins::inherit(&api, b.href.split('#').next().unwrap_or(&b.href));
-                let bh = if s3::is_s3(&bh) { public_web(&bh, &mut regions)? } else { bh };
-                let stored = b.nodata.iter().chain(&b.invalid).copied().collect();
-                these.push((bh, (b.scale.unwrap_or(1.0), b.offset.unwrap_or(0.0)), stored));
-            }
-            bands.insert((key, d), these);
-        }
-        // No scale or offset in the metadata reads as 1 and 0, the values as stored.
-        let this = (a.scale.unwrap_or(1.0), a.offset.unwrap_or(0.0));
-        scales.insert(href.clone(), this);
-        let stored: Vec<f64> = a.nodata.iter().chain(&a.invalid).copied().collect();
-        if !stored.is_empty() {
-            nodata.insert(href.clone(), stored);
-        }
-        coded += usize::from(!a.invalid.is_empty());
-        by_day.insert(d, href);
-        scales_differ |= scale.is_some_and(|s| s != this);
-        scale.get_or_insert(this);
-    }
-    // Items left out for their codes: said, in the error when nothing else is left.
-    let unread_codes = (codes_unread > 0).then(|| {
-        format!(
-            "{codes_unread} item(s) left out, as their codes for a failed retrieval couldn't be read whole (one isn't a number, or there are more than {} of them)",
-            stac::MAX_INVALID
-        )
-    });
-    let no_mask =
-        mask.filter(|_| unmasked > 0).map(|key| format!("{unmasked} item(s) left out, as they have no asset {key} to mask them by"));
-    let all_of = std::iter::once(asset).chain(others.iter().map(String::as_str)).collect::<Vec<_>>().join(", ");
-    let no_band = (lacking > 0).then(|| format!("{lacking} item(s) left out, as they don't have all the assets {all_of}"));
-    if tiles.is_empty() {
-        let has = if others.is_empty() { format!("an asset {asset}") } else { format!("all the assets {all_of}") };
-        return Err(match (unread_codes, no_mask) {
-            (Some(why), _) => format!("{collection}: {why}"),
-            (None, Some(_)) => format!("no item of {collection} has both {has} and the mask's {}", mask.unwrap_or_default()),
-            (None, None) => format!("no item of {collection} has {has}"),
-        });
-    }
-    for why in unread_codes.into_iter().chain(no_mask).chain(no_band) {
-        s.warn(format!("{collection}: {why}"));
-    }
-    // Files reached through signed addresses (Planetary Computer's) expire within hours, so a
-    // cube of them couldn't be kept in a project or read a day later.
-    // The files' addresses come from the API's answer: each is checked as one that answer points
-    // to (http or https, never a forbidden address, and not into the local network from a public
-    // API), before a cube on the map or a trend reads it.
-    let all = || {
-        tiles
-            .values()
-            .flat_map(|by_day| by_day.values())
-            .chain(masks.values().map(|(m, _)| m))
-            .chain(bands.values().flatten().map(|(b, ..)| b))
-    };
-    if let Some(e) = all().find_map(|href| crate::render::rustgis_tiles::address::check(href, Some(&api)).err()) {
-        return Err(e);
-    }
-    refuse_signed(&api, collection, all())?;
-    Ok(CubeFiles {
-        tiles,
-        scale,
-        scales,
-        nodata,
-        items: items.len(),
-        named_tiles: items.iter().any(|i| i.tile.is_some()),
-        without,
-        duplicates,
-        scales_differ,
-        coded,
-        masks,
-        bands,
+    Ok(CubeSearch {
         collection: collection.to_string(),
         asset: asset.to_string(),
+        api,
+        mask: mask.map(str::to_string),
+        others: others.to_vec(),
+        max_items,
+        anonymous,
+        how,
     })
+}
+
+/// Searches a collection over an area and period, every page up to `max_items`, and
+/// groups the items' asset by tile and day (see [`cube_search`]), waiting for each document.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cube_files(s: &mut Session, p: &Value, max_items: usize, mask: Option<&str>, others: &[String]) -> Result<CubeFiles, String> {
+    let search = cube_search(s, p, max_items, mask, others)?;
+    let found = search.items_blocking();
+    search.files(found, &mut |why| s.warn(why))
+}
+
+/// A data cube's search, prepared on the session before anything is read (#3883): read waiting
+/// ([`CubeSearch::items_blocking`]) or with callbacks, then its items' files ([`CubeSearch::files`]).
+#[derive(Clone)]
+struct CubeSearch {
+    api: String,
+    collection: String,
+    asset: String,
+    mask: Option<String>,
+    others: Vec<String>,
+    max_items: usize,
+    anonymous: bool,
+    how: SearchHow,
+}
+
+/// How a cube's items are found: a static collection's layout, or an API's pages from the first.
+#[derive(Clone)]
+enum SearchHow {
+    Static { filter: Box<stac::catalog::Filter>, period: (String, String) },
+    Api(String),
+}
+
+impl CubeSearch {
+    /// The items of the search, waiting for each document (the desktop and the command line), and
+    /// how many documents of a static collection couldn't be read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn items_blocking(&self) -> Result<(Vec<Item>, usize), String> {
+        let anonymous = self.anonymous;
+        match &self.how {
+            SearchHow::Static { filter, period } => {
+                let found = stac::dated::search_blocking_with(&self.api, filter, (&period.0, &period.1), self.max_items, anonymous)?;
+                Ok((found.items, found.unread))
+            }
+            SearchHow::Api(first) => {
+                let items = stac::pages::pages_blocking(first.clone(), self.max_items, MAX_CUBE_PAGES, move |url| {
+                    crate::render::rustgis_tiles::cache::download_blocking(&crate::service_logins::fetch_url(anonymous, url))
+                })?;
+                Ok((items, 0))
+            }
+        }
+    }
+
+    /// [`CubeSearch::items_blocking`] with callbacks (#3883): each document downloaded, `done` given
+    /// what was found. Once `stop` is set no more documents are asked for: each answers
+    /// "cancelled" (one being asked for as the Cancel comes may still be).
+    fn items_with_callbacks(&self, stop: std::sync::Arc<Stop>, done: Box<dyn FnOnce(Result<(Vec<Item>, usize), String>) + Send>) {
+        use stac::pages::{Answer, AsyncFetch};
+        let anonymous = self.anonymous;
+        let heard = stop.clone();
+        match &self.how {
+            SearchHow::Static { filter, period } => {
+                let fetch: AsyncFetch<'static> = std::sync::Arc::new(move |u: &str, answer: Answer<'static>| {
+                    if heard.is_stopped() {
+                        return answer(Err("cancelled".into()));
+                    }
+                    let fetch_u = if anonymous { crate::render::rustgis_tiles::s3::anonymous_once(u) } else { u.to_string() };
+                    crate::render::rustgis_tiles::cache::download(&fetch_u, answer);
+                });
+                stac::dated::search_async(
+                    &self.api,
+                    filter,
+                    (&period.0, &period.1),
+                    self.max_items,
+                    fetch,
+                    Box::new(move |r| done(r.map(|found| (found.items, found.unread)))),
+                );
+            }
+            SearchHow::Api(first) => {
+                let fetch: AsyncFetch<'static> = std::sync::Arc::new(move |u: &str, answer: Answer<'static>| {
+                    if stop.is_stopped() {
+                        return answer(Err("cancelled".into()));
+                    }
+                    crate::render::rustgis_tiles::cache::download(&crate::service_logins::fetch_url(anonymous, u), answer);
+                });
+                stac::pages::pages_async(
+                    first.clone(),
+                    self.max_items,
+                    MAX_CUBE_PAGES,
+                    fetch,
+                    Box::new(move |r| done(r.map(|items| (items, 0)))),
+                );
+            }
+        }
+    }
+
+    /// The files of what the search `found` (its items, and how many documents of a static
+    /// collection couldn't be read), what is left out of them given to `warn`.
+    fn files(self, found: Result<(Vec<Item>, usize), String>, warn: &mut dyn FnMut(String)) -> Result<CubeFiles, String> {
+        let (items, unread) = found?;
+        let CubeSearch { api, collection, asset, mask, others, max_items: _, anonymous: _, how } = self;
+        let (collection, asset, mask, others) = (collection.as_str(), asset.as_str(), mask.as_deref(), others.as_slice());
+        if matches!(how, SearchHow::Static { .. }) {
+            // Its items say which collection it is; another name given is a mistake.
+            if let Some(other) = items.iter().map(|i| i.collection.as_str()).find(|c| !c.is_empty() && *c != collection) {
+                return Err(format!("{api} holds {other}, not {collection}"));
+            }
+            if unread > 0 {
+                warn(format!(
+                    "{collection}: {unread} document(s) couldn't be read, were refused or weren't read whole, so some of its dates or tiles may be missing from the cube"
+                ));
+            }
+        }
+        if items.is_empty() {
+            return Err(format!("no item of {collection} in the area and period"));
+        }
+        // By tile, then by day: the first item found for a tile and day (the search's order).
+        let mut tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>> = Default::default();
+        let mut scale: Option<(f64, f64)> = None;
+        let mut scales: std::collections::HashMap<String, (f64, f64)> = Default::default();
+        let mut nodata: std::collections::HashMap<String, Vec<f64>> = Default::default();
+        let mut scales_differ = false;
+        let mut coded = 0usize;
+        let mut codes_unread = 0usize;
+        let mut duplicates = 0usize;
+        let mut without = 0usize;
+        let mut masks: std::collections::HashMap<(String, i64), (String, Vec<f64>)> = Default::default();
+        let mut unmasked = 0usize;
+        let mut bands: std::collections::HashMap<(String, i64), Vec<Band>> = Default::default();
+        let mut lacking = 0usize;
+        // Each public bucket's region, found once ([`public_web`]).
+        let mut regions: std::collections::HashMap<String, Option<String>> = Default::default();
+        for i in &items {
+            let Some(ms) = rustgis_data::time::parse_text(&i.datetime) else {
+                without += 1;
+                continue;
+            };
+            let Some(a) = i.assets.iter().find(|a| a.key.eq_ignore_ascii_case(asset)) else {
+                // With several bands asked for, said with the items lacking one of the others.
+                lacking += usize::from(!others.is_empty());
+                without += 1;
+                continue;
+            };
+            // Its mask, the same item's quality asset: an item without one can't be masked.
+            let masked_by = match mask {
+                None => None,
+                Some(key) => match i.assets.iter().find(|m| m.key.eq_ignore_ascii_case(key)) {
+                    // Its codes for a failed retrieval not read whole: they could pass for classes.
+                    Some(m) if m.codes_unread => {
+                        codes_unread += 1;
+                        without += 1;
+                        continue;
+                    }
+                    Some(m) => Some(m),
+                    None => {
+                        unmasked += 1;
+                        without += 1;
+                        continue;
+                    }
+                },
+            };
+            // Its other bands: an item without one of them would give some cells' bands from
+            // another date's item.
+            let more: Option<Vec<_>> = others.iter().map(|k| i.assets.iter().find(|b| b.key.eq_ignore_ascii_case(k))).collect();
+            let Some(more) = more else {
+                lacking += 1;
+                without += 1;
+                continue;
+            };
+            // Its codes for a failed retrieval not read whole: its values can't be told from them.
+            if a.codes_unread || more.iter().any(|b| b.codes_unread) {
+                codes_unread += 1;
+                without += 1;
+                continue;
+            }
+            let key = i.tile.clone().unwrap_or_else(|| match i.bbox {
+                Some([w, so, e, n]) => format!("{w:.2},{so:.2},{e:.2},{n:.2}"),
+                None => i.id.clone(),
+            });
+            let d = (ms / 86_400_000.0).floor() as i64;
+            let by_day = tiles.entry(key.clone()).or_default();
+            if by_day.contains_key(&d) {
+                // A tile and day already have a file; this one is left out (and counted), its scale too.
+                duplicates += 1;
+                continue;
+            }
+            // The file's address without a fragment of its own, so the range look is the only one.
+            let href = crate::render::rustgis_tiles::logins::inherit(&api, a.href.split('#').next().unwrap_or(&a.href));
+            // A public bucket's `s3://` file (Digital Earth Australia's, the Copernicus DEM's) is read
+            // anonymously at its web address, as a cube's files are kept.
+            let href = if s3::is_s3(&href) { public_web(&href, &mut regions)? } else { href };
+            if let Some(m) = masked_by {
+                let mh = crate::render::rustgis_tiles::logins::inherit(&api, m.href.split('#').next().unwrap_or(&m.href));
+                let mh = if s3::is_s3(&mh) { public_web(&mh, &mut regions)? } else { mh };
+                let stored = m.nodata.iter().chain(&m.invalid).copied().collect();
+                masks.insert((key.clone(), d), (mh, stored));
+            }
+            if !more.is_empty() {
+                let mut these = Vec::with_capacity(more.len());
+                for b in more {
+                    let bh = crate::render::rustgis_tiles::logins::inherit(&api, b.href.split('#').next().unwrap_or(&b.href));
+                    let bh = if s3::is_s3(&bh) { public_web(&bh, &mut regions)? } else { bh };
+                    let stored = b.nodata.iter().chain(&b.invalid).copied().collect();
+                    these.push((bh, (b.scale.unwrap_or(1.0), b.offset.unwrap_or(0.0)), stored));
+                }
+                bands.insert((key, d), these);
+            }
+            // No scale or offset in the metadata reads as 1 and 0, the values as stored.
+            let this = (a.scale.unwrap_or(1.0), a.offset.unwrap_or(0.0));
+            scales.insert(href.clone(), this);
+            let stored: Vec<f64> = a.nodata.iter().chain(&a.invalid).copied().collect();
+            if !stored.is_empty() {
+                nodata.insert(href.clone(), stored);
+            }
+            coded += usize::from(!a.invalid.is_empty());
+            by_day.insert(d, href);
+            scales_differ |= scale.is_some_and(|s| s != this);
+            scale.get_or_insert(this);
+        }
+        // Items left out for their codes: said, in the error when nothing else is left.
+        let unread_codes = (codes_unread > 0).then(|| {
+            format!(
+                "{codes_unread} item(s) left out, as their codes for a failed retrieval couldn't be read whole (one isn't a number, or there are more than {} of them)",
+                stac::MAX_INVALID
+            )
+        });
+        let no_mask =
+            mask.filter(|_| unmasked > 0).map(|key| format!("{unmasked} item(s) left out, as they have no asset {key} to mask them by"));
+        let all_of = std::iter::once(asset).chain(others.iter().map(String::as_str)).collect::<Vec<_>>().join(", ");
+        let no_band = (lacking > 0).then(|| format!("{lacking} item(s) left out, as they don't have all the assets {all_of}"));
+        if tiles.is_empty() {
+            let has = if others.is_empty() { format!("an asset {asset}") } else { format!("all the assets {all_of}") };
+            return Err(match (unread_codes, no_mask) {
+                (Some(why), _) => format!("{collection}: {why}"),
+                (None, Some(_)) => format!("no item of {collection} has both {has} and the mask's {}", mask.unwrap_or_default()),
+                (None, None) => format!("no item of {collection} has {has}"),
+            });
+        }
+        for why in unread_codes.into_iter().chain(no_mask).chain(no_band) {
+            warn(format!("{collection}: {why}"));
+        }
+        // Files reached through signed addresses (Planetary Computer's) expire within hours, so a
+        // cube of them couldn't be kept in a project or read a day later.
+        // The files' addresses come from the API's answer: each is checked as one that answer points
+        // to (http or https, never a forbidden address, and not into the local network from a public
+        // API), before a cube on the map or a trend reads it.
+        let all = || {
+            tiles
+                .values()
+                .flat_map(|by_day| by_day.values())
+                .chain(masks.values().map(|(m, _)| m))
+                .chain(bands.values().flatten().map(|(b, ..)| b))
+        };
+        if let Some(e) = all().find_map(|href| crate::render::rustgis_tiles::address::check(href, Some(&api)).err()) {
+            return Err(e);
+        }
+        refuse_signed(&api, collection, all())?;
+        Ok(CubeFiles {
+            tiles,
+            scale,
+            scales,
+            nodata,
+            items: items.len(),
+            named_tiles: items.iter().any(|i| i.tile.is_some()),
+            without,
+            duplicates,
+            scales_differ,
+            coded,
+            masks,
+            bands,
+            collection: collection.to_string(),
+            asset: asset.to_string(),
+        })
+    }
 }
 
 /// The web address a public bucket's `s3://` file is read at, anonymously: AWS's global endpoint,
@@ -758,18 +852,23 @@ fn public_web(href: &str, regions: &mut std::collections::HashMap<String, Option
     s3::public_url(href, region.as_deref())
 }
 
+/// [`public_web`] in the browser, which can't wait for a probe (#3883): the region the address
+/// names, or else AWS's global endpoint. A bucket that endpoint doesn't reach fails when its file
+/// is read, and the read says so.
+#[cfg(target_arch = "wasm32")]
+fn public_web(href: &str, _: &mut std::collections::HashMap<String, Option<String>>) -> Result<String, String> {
+    s3::public_url(href, s3::region_in(href).as_deref())
+}
+
 /// The most cells a STAC collection's trend covers: its four outputs take 16 bytes a cell, 400 MB
 /// at the cap (the dates are read in pieces, each within [`super::cube::MAX_VALUES`]).
-#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_TREND_CELLS: usize = 25_000_000;
 
 /// Dates a STAC collection's trend reads at once: its files are read over the network.
-#[cfg(not(target_arch = "wasm32"))]
 const STAC_READERS: usize = 8;
 
 /// Tiles' headers a STAC collection's trend reads, beyond the first file's, looking for one that
 /// covers the area: each can take up to two minutes on a stalled server.
-#[cfg(not(target_arch = "wasm32"))]
 const COVER_PROBES: usize = 8;
 
 /// The most pixels of the files one slice of a piece reads: 1 million. A reader holds them (4
@@ -778,7 +877,6 @@ const COVER_PROBES: usize = 8;
 /// waiting to go into the block (as many as readers) keep only their values, 4 MB each, 32 MB
 /// more. The block itself is within [`super::cube::MAX_VALUES`]. A trend over few
 /// dates would otherwise make pieces of many cells, and averaging reads `factor²` pixels a cell.
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_PIECE_PIXELS: u64 = 1_000_000;
 
 #[cfg(test)]
@@ -789,6 +887,18 @@ thread_local! {
     /// For tests: the dates read at once, in place of [`STAC_READERS`], so one at a time reads
     /// them in turn.
     pub(crate) static READERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// For tests: the points a clear share takes, in place of [`SHARE_PIXELS`], so a small mask is
+    /// read in several bands of rows.
+    pub(crate) static SHARE_POINTS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The points a clear share takes ([`SHARE_PIXELS`], or a test's).
+fn share_pixels() -> f64 {
+    #[cfg(test)]
+    if let Some(n) = SHARE_POINTS.with(std::cell::Cell::get) {
+        return n;
+    }
+    SHARE_PIXELS
 }
 
 /// For tests: the band files a STAC cube read the values of, by address, in the order read.
@@ -800,7 +910,6 @@ pub(crate) static BANDS_READ: std::sync::Mutex<Vec<String>> = std::sync::Mutex::
 /// over an area, at one level of their overviews, and put together on one grid. A large area is
 /// read in pieces, bands of rows each within a run's block, so a state's 25 years of 16-day
 /// composites can be worked out whole.
-#[cfg(not(target_arch = "wasm32"))]
 pub struct StacCube {
     dates: Vec<f64>,
     /// Each date's files, with their (scale, offset), the stored values their metadata says
@@ -839,7 +948,6 @@ pub struct StacCube {
 /// Where a grid's columns and rows fall in a file's: the offsets (in the file's pixels) of the
 /// grid's top-left corner, when both are on one grid of pixels (the same size, corners a whole
 /// number of pixels apart); `None` otherwise.
-#[cfg(not(target_arch = "wasm32"))]
 fn offset_in(grid: &rustgis_data::raster::GeoTransform, file: &rustgis_data::raster::GeoTransform) -> Option<(i64, i64)> {
     let same = |a: f64, b: f64| (a - b).abs() <= a.abs().max(b.abs()) * 1e-6;
     if !same(grid.pixel_width, file.pixel_width) || !same(grid.pixel_height, file.pixel_height) {
@@ -856,7 +964,6 @@ fn offset_in(grid: &rustgis_data::raster::GeoTransform, file: &rustgis_data::ras
 /// pieces its rows straddle, the area's top not being on a tile's), at least one. When fewer rows
 /// than a tile's fit (Piauí at 1 km over 575 dates: ~170 rows against 512), each tile row is read
 /// by every piece within it, for each date: the cost of the area's size. `None` when a single row is too many.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn piece_rows(width: u32, height: u32, dates: usize, tile_height: u32, max: u64) -> Option<u32> {
     let per_row = u64::from(width.max(1)).saturating_mul(dates.max(1) as u64);
     let fit = max / per_row;
@@ -876,9 +983,7 @@ pub fn piece_rows(width: u32, height: u32, dates: usize, tile_height: u32, max: 
 /// Prepares a STAC collection's band as a cube: the search (as `stac.addCube` makes it), the
 /// overview level for `cellSize`, the area's grid, and the pieces it is read in. Reading the
 /// first file's header (and up to [`COVER_PROBES`] more) is a step Cancel doesn't interrupt.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
-    use crate::render::rustgis_tiles::cog;
+fn cube_plan(s: &mut Session, p: &Value) -> Result<CubePlan, String> {
     // The parameters read here, before the search and the first header are waited for.
     let mask = super::cube_mask::parse(p)?;
     let size = match p.get("cellSize").filter(|v| !v.is_null()) {
@@ -925,184 +1030,345 @@ pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
         o.insert("asset".into(), json!(first));
     }
     let max_items = if s.long_runs.is_some() { MAX_SERIES_ITEMS } else { MAX_CUBE_ITEMS };
-    let CubeFiles { tiles, scales, nodata, masks, mut bands, collection, asset, .. } =
-        cube_files(s, &searched, max_items, mask.as_ref().map(|m| m.asset.as_str()), assets.get(1..).unwrap_or_default())?;
-    // Every tile's file for a date, by day.
-    let mut by_day: std::collections::BTreeMap<i64, Vec<(String, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>> = Default::default();
-    for (tile, days) in &tiles {
-        for (d, href) in days {
-            let scale = scales.get(href).copied().unwrap_or((1.0, 0.0));
-            let mask = masks.get(&(tile.clone(), *d)).map(|(m, stored)| (m.clone(), stored.iter().map(|v| *v as f32).collect()));
-            let more = bands.remove(&(tile.clone(), *d)).unwrap_or_default();
-            let file = (href.clone(), scale, nodata.get(href).cloned().unwrap_or_default(), mask, more);
-            by_day.entry(*d).or_default().push(file);
-        }
-    }
-    if by_day.len() > super::cube::MAX_DATES {
-        return Err(format!("{} dates; a trend or summary takes {} at most: take a shorter period", by_day.len(), super::cube::MAX_DATES));
-    }
-    // The first file's header gives the coordinate system, the grid and its overviews.
-    let first = by_day.values().flatten().next().map(|(h, ..)| h.clone()).ok_or("no file to read")?;
-    let info = values_header(&first, &uncancelled())?;
-    let layout = &info.layout;
-    if layout.transform.pixel_height > 0.0 {
-        return Err(crate::sources::message_with_address(&first, "stored bottom up, which a trend doesn't read yet"));
-    }
-    // The level whose cells are nearest the size asked, by ratio (`1000` takes MODIS's 926.6 m
-    // overview, not its 463 m one); the full images by default.
-    let level = size.map_or(0, |size| level_near(layout, size));
-    let lv = layout.levels.get(level).ok_or("the file has no image")?;
-    let mut lt = layout.transform_of(lv);
-    let full = layout.levels.first().ok_or("the file has no image")?;
-    // A file in strips with no overview near the size (#2592): its full image's blocks of `f` ×
-    // `f` pixels are the cells, averaged; nearest would read every pixel to keep one in each, so
-    // it is refused, saying what to take.
-    let blocks = size.map(|size| (size / lt.pixel_width.abs()).round()).filter(|f| layout.strips && level == 0 && *f >= 2.0);
-    if let Some(f) = blocks {
-        if !average {
-            return Err(crate::sources::message_with_address(
-                &first,
-                "a GeoTIFF in strips with no overview near that cellSize: take \"resampling\": \"average\" (each cell the mean of its pixels)",
-            ));
-        }
-        if f > 64.0 {
-            return Err(crate::sources::message_with_address(
-                &first,
-                &format!("a cellSize of {f} of its cells; averaging takes 64 at most"),
-            ));
-        }
-        lt = rustgis_data::raster::GeoTransform { pixel_width: lt.pixel_width * f, pixel_height: lt.pixel_height * f, ..lt };
-    }
-    let (read, factor) = if let Some(f) = blocks {
-        (0, f as u32)
-    } else if average && level > 0 {
-        let f = (f64::from(full.width) / f64::from(lv.width.max(1))).round();
-        // Averaging takes `f` × `f` full pixels a cell: the overview has to be exactly the full
-        // image's size divided by `f` (rounded up), or its cells aren't those blocks.
-        let fits = |full: u32, ov: u32| ov.checked_mul(f as u32) == Some(full);
-        if !(1.0..=64.0).contains(&f) || !fits(full.width, lv.width) || !fits(full.height, lv.height) {
-            return Err(crate::sources::message_with_address(
-                &first,
-                &format!(
-                    "its overview ({} × {}) isn't its full image ({} × {}) divided by a whole number, so its cells can't be averaged from it: take \"resampling\": \"nearest\"",
-                    lv.width, lv.height, full.width, full.height
-                ),
-            ));
-        }
-        (0, f as u32)
-    } else {
-        (level, 1)
-    };
-    // The cells read, said when they aren't the size asked (the overview nearest it, or a whole
-    // number of a file in strips' cells): the cube is that much finer or coarser.
-    if let Some(size) = size {
-        let got = lt.pixel_width.abs();
-        if (got - size).abs() > size * 1e-6 {
-            let show = |v: f64| format!("{v:.9}").trim_end_matches('0').trim_end_matches('.').to_string();
-            s.notify(format!("cellSize {} is read as {}: the files' cells nearest it", show(size), show(got)), false);
-        }
-    }
-    let read_tile_rows = layout.levels.get(read).map_or(1, |l| l.tile_height).div_ceil(factor).max(1);
-    // The area, in the files' coordinates: the box's edges, each at 32 points, as a curved grid
-    // (MODIS's sinusoidal) bends them. A point the system refuses (one it can't bring back,
-    // #1925) is an error: the points left would bound less than the box.
-    let tr = layout.crs.transformer()?;
-    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let [w, so, e, n] = bbox;
-    for k in 0..=32 {
-        let t = f64::from(k) / 32.0;
-        for (lon, lat) in [(w + (e - w) * t, so), (w + (e - w) * t, n), (w, so + (n - so) * t), (e, so + (n - so) * t)] {
-            let c = tr.from_lonlat(rustgis_geom::Coord::new(lon, lat)).ok_or_else(|| {
-                format!("the area reaches ({lon:.3}, {lat:.3}), which {} can't hold; choose a smaller area", layout.crs.label())
-            })?;
-            (x0, y0, x1, y1) = (x0.min(c.x), y0.min(c.y), x1.max(c.x), y1.max(c.y));
-        }
-    }
-    if !(x0 < x1 && y0 < y1) {
-        return Err("the area is outside the files' coordinate system".into());
-    }
-    // Snapped outwards onto the level's pixels.
-    let (pw, ph) = (lt.pixel_width, lt.pixel_height);
-    let c0 = ((x0 - lt.origin_x) / pw).floor();
-    let c1 = ((x1 - lt.origin_x) / pw).ceil();
-    let r0 = ((y1 - lt.origin_y) / ph).floor();
-    let r1 = ((y0 - lt.origin_y) / ph).ceil();
-    let (width, height) = (c1 - c0, r1 - r0);
-    if !(width >= 1.0 && height >= 1.0) || width * height > MAX_TREND_CELLS as f64 {
-        return Err(format!(
-            "the area is {width:.0} × {height:.0} cells at {:.0}-unit cells; a trend covers {MAX_TREND_CELLS} at most: take a smaller area or a larger cellSize",
-            pw.abs()
-        ));
-    }
-    let (width, height) = (width as u32, height as u32);
-    let transform = rustgis_data::raster::GeoTransform { origin_x: lt.origin_x + c0 * pw, origin_y: lt.origin_y + r0 * ph, ..lt };
-    // Some file has to cover part of the area, or every cell would come out empty: each tile's
-    // first file in turn until one does (the first file's header, read already, most often), at
-    // most [`COVER_PROBES`] more headers, a header that can't be read ending it as reading would.
-    let span = |a: f64, b: f64| (a.min(b), a.max(b));
-    let (ax, ay) = (span(c0 * pw, c1 * pw), span(r0 * ph, r1 * ph));
-    let (ax, ay) = ((ax.0 + lt.origin_x, ax.1 + lt.origin_x), (ay.0 + lt.origin_y, ay.1 + lt.origin_y));
-    let covers = |i: &cog::Info| {
-        let (t, Some(full)) = (&i.layout.transform, i.layout.levels.first()) else { return false };
-        let x = span(t.origin_x, t.origin_x + f64::from(full.width) * t.pixel_width);
-        let y = span(t.origin_y, t.origin_y + f64::from(full.height) * t.pixel_height);
-        i.layout.crs == layout.crs && x.0 < ax.1 && ax.0 < x.1 && y.0 < ay.1 && ay.0 < y.1
-    };
-    let mut others = tiles.values().filter_map(|days| days.values().next()).filter(|h| **h != first);
-    let mut covered = covers(&info);
-    let mut probed = 0;
-    while !covered && probed < COVER_PROBES {
-        let Some(h) = others.next() else { break };
-        covered = covers(&*values_header(h, &uncancelled())?);
-        probed += 1;
-    }
-    // Tiles beyond the probes are left to the reading, which leaves what none covers empty.
-    if !covered && others.next().is_none() {
-        return Err(format!("no file of {collection}'s {asset} covers the area, only comes near it: take another bbox"));
-    }
-    // Within a run's block, and each slice within what a reader holds.
-    // Several bands share both: a slice holds one of each.
-    let nb = assets.len().max(1) as u64;
-    let per_slice = (MAX_PIECE_PIXELS / u64::from(factor).pow(2) / nb).max(1);
-    #[cfg(test)]
-    let block = PIECE_VALUES.with(|v| v.get()).unwrap_or(super::cube::MAX_VALUES) / nb;
-    #[cfg(not(test))]
-    let block = super::cube::MAX_VALUES / nb;
-    let max = block.min(per_slice.saturating_mul(by_day.len() as u64));
-    let rows = piece_rows(width, height, by_day.len(), read_tile_rows, max).ok_or_else(|| {
-        format!(
-            "a row of {width} cells × {} dates is more than a run's block: take a smaller area, a larger cellSize or fewer dates",
-            by_day.len()
-        )
-    })?;
-    let dates = by_day.keys().map(|d| *d as f64 * 86_400_000.0).collect();
-    let files = by_day.into_values().collect();
-    Ok(StacCube {
-        dates,
-        files,
-        level: read,
-        factor,
-        transform,
-        width,
-        height,
-        crs: layout.crs,
-        rows,
-        met: Default::default(),
-        label: if assets.is_empty() { format!("{collection} {asset}") } else { format!("{collection} {}", assets.join("-")) },
-        mask: mask.map(|m| m.test),
-        uncovered: Default::default(),
+    let search = cube_search(s, &searched, max_items, mask.as_ref().map(|m| m.asset.as_str()), assets.get(1..).unwrap_or_default())?;
+    Ok(CubePlan {
+        mask,
+        size,
+        average,
+        bbox,
         assets,
-        partial: Default::default(),
+        search,
+        #[cfg(test)]
+        piece_values: PIECE_VALUES.with(|v| v.get()),
     })
 }
 
-/// The most bands `"assets"` takes.
+/// Prepares a STAC collection's band as a cube: the search (as `stac.addCube` makes it), the
+/// overview level for `cellSize`, the area's grid, and the pieces it is read in. Reading the
+/// first file's header (and up to [`COVER_PROBES`] more) is a step Cancel doesn't interrupt.
 #[cfg(not(target_arch = "wasm32"))]
+pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
+    let plan = cube_plan(s, p)?;
+    let found = plan.search.items_blocking();
+    let built = plan.built(found, &mut |why| s.warn(why))?;
+    let (cube, notes) = read_waiting(BuildSteps { built, made: None }, &uncancelled())?;
+    for note in notes {
+        s.notify(note, false);
+    }
+    Ok(cube)
+}
+
+/// A cube built, and what its build says: each notice's text and whether it is a warning.
+pub(crate) type CubeMade = (StacCube, Vec<(String, bool)>);
+
+/// [`stac_cube`] with callbacks (#3883): the same search and cube, each document and header asked
+/// for within the request context it was started in, `done` given the cube and its notices to say
+/// (the session isn't held while it reads). Once `stop` is set no document or header is asked for, and `done`
+/// gets "cancelled".
+pub(crate) fn stac_cube_with_callbacks(s: &mut Session, p: &Value, stop: std::sync::Arc<Stop>, done: StepsDone<CubeMade>) {
+    let plan = match cube_plan(s, p) {
+        Ok(plan) => plan,
+        Err(e) => return done(Err(e)),
+    };
+    let still = crate::render::rustgis_tiles::cache::current_still();
+    let search = plan.search.clone();
+    let heard = stop.clone();
+    search.items_with_callbacks(
+        heard,
+        Box::new(move |found| {
+            // Cancelled while the search was under way: what it found isn't looked at (an s3://
+            // file's bucket isn't probed for its region).
+            if stop.is_stopped() {
+                return done(Err("cancelled".into()));
+            }
+            let mut said = Vec::new();
+            let built = match plan.built(found, &mut |why| said.push((why, true))) {
+                Ok(built) => built,
+                // A search cut short by the Cancel finds less, or nothing: the build is cancelled.
+                Err(e) => return done(Err(if stop.is_stopped() { "cancelled".into() } else { e })),
+            };
+            crate::render::rustgis_tiles::cache::with_optional_still(still, || {
+                read_with_callbacks(
+                    BuildSteps { built, made: None },
+                    stop,
+                    Box::new(move |r| {
+                        done(r.map(|(cube, notes)| {
+                            said.extend(notes.into_iter().map(|n| (n, false)));
+                            (cube, said)
+                        }))
+                    }),
+                )
+            });
+        }),
+    );
+}
+
+/// A cube asked for, read from the session before anything is read (#3883): its parameters, its
+/// area and bands, and its search.
+struct CubePlan {
+    mask: Option<super::cube_mask::Mask>,
+    size: Option<f64>,
+    average: bool,
+    bbox: [f64; 4],
+    assets: Vec<String>,
+    search: CubeSearch,
+    /// Tests: [`PIECE_VALUES`] where the cube was asked for: its build may be taken on the thread
+    /// a read answered on.
+    #[cfg(test)]
+    piece_values: Option<u64>,
+}
+
+/// A cube's files found, by date, before any header is read.
+struct CubeBuild {
+    mask: Option<super::cube_mask::Mask>,
+    size: Option<f64>,
+    average: bool,
+    bbox: [f64; 4],
+    assets: Vec<String>,
+    tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
+    by_day: std::collections::BTreeMap<i64, Vec<(String, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>>,
+    first: String,
+    collection: String,
+    asset: String,
+    /// Tests: [`CubePlan`]'s.
+    #[cfg(test)]
+    piece_values: Option<u64>,
+}
+
+impl CubePlan {
+    /// The files of what its search `found`, by date: what is left out of them given to `warn`.
+    fn built(self, found: Result<(Vec<Item>, usize), String>, warn: &mut dyn FnMut(String)) -> Result<CubeBuild, String> {
+        #[cfg(test)]
+        let piece_values = self.piece_values;
+        let CubePlan { mask, size, average, bbox, assets, search, .. } = self;
+        let CubeFiles { tiles, scales, nodata, masks, mut bands, collection, asset, .. } = search.files(found, warn)?;
+        // Every tile's file for a date, by day.
+        let mut by_day: std::collections::BTreeMap<i64, Vec<(String, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>> = Default::default();
+        for (tile, days) in &tiles {
+            for (d, href) in days {
+                let scale = scales.get(href).copied().unwrap_or((1.0, 0.0));
+                let mask = masks.get(&(tile.clone(), *d)).map(|(m, stored)| (m.clone(), stored.iter().map(|v| *v as f32).collect()));
+                let more = bands.remove(&(tile.clone(), *d)).unwrap_or_default();
+                let file = (href.clone(), scale, nodata.get(href).cloned().unwrap_or_default(), mask, more);
+                by_day.entry(*d).or_default().push(file);
+            }
+        }
+        if by_day.len() > super::cube::MAX_DATES {
+            return Err(format!(
+                "{} dates; a trend or summary takes {} at most: take a shorter period",
+                by_day.len(),
+                super::cube::MAX_DATES
+            ));
+        }
+        // The first file's header gives the coordinate system, the grid and its overviews.
+        let first = by_day.values().flatten().next().map(|(h, ..)| h.clone()).ok_or("no file to read")?;
+        Ok(CubeBuild {
+            mask,
+            size,
+            average,
+            bbox,
+            assets,
+            tiles,
+            by_day,
+            first,
+            collection,
+            asset,
+            #[cfg(test)]
+            piece_values,
+        })
+    }
+}
+
+impl CubeBuild {
+    /// The cube, its grid from the first file's header and its cover from up to [`COVER_PROBES`]
+    /// more, each read with `reads`, and what to say of it. It changes nothing, so it can be taken
+    /// again once a header it needed ([`Miss::Need`]) is read.
+    fn cube(&self, reads: &mut dyn SliceReads) -> Result<(StacCube, Vec<String>), Miss> {
+        use crate::render::rustgis_tiles::cog;
+        let mut notes = Vec::new();
+        let CubeBuild { mask, size, average, bbox, assets, tiles, by_day, first, collection, asset, .. } = self;
+        let (size, average, bbox) = (*size, *average, *bbox);
+        let info = reads.header(first)?;
+        let layout = &info.layout;
+        if layout.transform.pixel_height > 0.0 {
+            return Err(Miss::from(crate::sources::message_with_address(first, "stored bottom up, which a trend doesn't read yet")));
+        }
+        // The level whose cells are nearest the size asked, by ratio (`1000` takes MODIS's 926.6 m
+        // overview, not its 463 m one); the full images by default.
+        let level = size.map_or(0, |size| level_near(layout, size));
+        let lv = layout.levels.get(level).ok_or("the file has no image")?;
+        let mut lt = layout.transform_of(lv);
+        let full = layout.levels.first().ok_or("the file has no image")?;
+        // A file in strips with no overview near the size (#2592): its full image's blocks of `f` ×
+        // `f` pixels are the cells, averaged; nearest would read every pixel to keep one in each, so
+        // it is refused, saying what to take.
+        let blocks = size.map(|size| (size / lt.pixel_width.abs()).round()).filter(|f| layout.strips && level == 0 && *f >= 2.0);
+        if let Some(f) = blocks {
+            if !average {
+                return Err(Miss::from(crate::sources::message_with_address(
+                    first,
+                    "a GeoTIFF in strips with no overview near that cellSize: take \"resampling\": \"average\" (each cell the mean of its pixels)",
+                )));
+            }
+            if f > 64.0 {
+                return Err(Miss::from(crate::sources::message_with_address(
+                    first,
+                    &format!("a cellSize of {f} of its cells; averaging takes 64 at most"),
+                )));
+            }
+            lt = rustgis_data::raster::GeoTransform { pixel_width: lt.pixel_width * f, pixel_height: lt.pixel_height * f, ..lt };
+        }
+        let (read, factor) = if let Some(f) = blocks {
+            (0, f as u32)
+        } else if average && level > 0 {
+            let f = (f64::from(full.width) / f64::from(lv.width.max(1))).round();
+            // Averaging takes `f` × `f` full pixels a cell: the overview has to be exactly the full
+            // image's size divided by `f` (rounded up), or its cells aren't those blocks.
+            let fits = |full: u32, ov: u32| ov.checked_mul(f as u32) == Some(full);
+            if !(1.0..=64.0).contains(&f) || !fits(full.width, lv.width) || !fits(full.height, lv.height) {
+                return Err(Miss::from(crate::sources::message_with_address(
+                    first,
+                    &format!(
+                        "its overview ({} × {}) isn't its full image ({} × {}) divided by a whole number, so its cells can't be averaged from it: take \"resampling\": \"nearest\"",
+                        lv.width, lv.height, full.width, full.height
+                    ),
+                )));
+            }
+            (0, f as u32)
+        } else {
+            (level, 1)
+        };
+        // The cells read, said when they aren't the size asked (the overview nearest it, or a whole
+        // number of a file in strips' cells): the cube is that much finer or coarser.
+        if let Some(size) = size {
+            let got = lt.pixel_width.abs();
+            if (got - size).abs() > size * 1e-6 {
+                let show = |v: f64| format!("{v:.9}").trim_end_matches('0').trim_end_matches('.').to_string();
+                notes.push(format!("cellSize {} is read as {}: the files' cells nearest it", show(size), show(got)));
+            }
+        }
+        let read_tile_rows = layout.levels.get(read).map_or(1, |l| l.tile_height).div_ceil(factor).max(1);
+        // The area, in the files' coordinates: the box's edges, each at 32 points, as a curved grid
+        // (MODIS's sinusoidal) bends them. A point the system refuses (one it can't bring back,
+        // #1925) is an error: the points left would bound less than the box.
+        let tr = layout.crs.transformer()?;
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let [w, so, e, n] = bbox;
+        for k in 0..=32 {
+            let t = f64::from(k) / 32.0;
+            for (lon, lat) in [(w + (e - w) * t, so), (w + (e - w) * t, n), (w, so + (n - so) * t), (e, so + (n - so) * t)] {
+                let c = tr.from_lonlat(rustgis_geom::Coord::new(lon, lat)).ok_or_else(|| {
+                    format!("the area reaches ({lon:.3}, {lat:.3}), which {} can't hold; choose a smaller area", layout.crs.label())
+                })?;
+                (x0, y0, x1, y1) = (x0.min(c.x), y0.min(c.y), x1.max(c.x), y1.max(c.y));
+            }
+        }
+        if !(x0 < x1 && y0 < y1) {
+            return Err(Miss::Failed("the area is outside the files' coordinate system".into()));
+        }
+        // Snapped outwards onto the level's pixels.
+        let (pw, ph) = (lt.pixel_width, lt.pixel_height);
+        let c0 = ((x0 - lt.origin_x) / pw).floor();
+        let c1 = ((x1 - lt.origin_x) / pw).ceil();
+        let r0 = ((y1 - lt.origin_y) / ph).floor();
+        let r1 = ((y0 - lt.origin_y) / ph).ceil();
+        let (width, height) = (c1 - c0, r1 - r0);
+        if !(width >= 1.0 && height >= 1.0) || width * height > MAX_TREND_CELLS as f64 {
+            return Err(Miss::from(format!(
+                "the area is {width:.0} × {height:.0} cells at {:.0}-unit cells; a trend covers {MAX_TREND_CELLS} at most: take a smaller area or a larger cellSize",
+                pw.abs()
+            )));
+        }
+        let (width, height) = (width as u32, height as u32);
+        let transform = rustgis_data::raster::GeoTransform { origin_x: lt.origin_x + c0 * pw, origin_y: lt.origin_y + r0 * ph, ..lt };
+        // Some file has to cover part of the area, or every cell would come out empty: each tile's
+        // first file in turn until one does (the first file's header, read already, most often), at
+        // most [`COVER_PROBES`] more headers, a header that can't be read ending it as reading would.
+        let span = |a: f64, b: f64| (a.min(b), a.max(b));
+        let (ax, ay) = (span(c0 * pw, c1 * pw), span(r0 * ph, r1 * ph));
+        let (ax, ay) = ((ax.0 + lt.origin_x, ax.1 + lt.origin_x), (ay.0 + lt.origin_y, ay.1 + lt.origin_y));
+        let covers = |i: &cog::Info| {
+            let (t, Some(full)) = (&i.layout.transform, i.layout.levels.first()) else { return false };
+            let x = span(t.origin_x, t.origin_x + f64::from(full.width) * t.pixel_width);
+            let y = span(t.origin_y, t.origin_y + f64::from(full.height) * t.pixel_height);
+            i.layout.crs == layout.crs && x.0 < ax.1 && ax.0 < x.1 && y.0 < ay.1 && ay.0 < y.1
+        };
+        let mut others = tiles.values().filter_map(|days| days.values().next()).filter(|h| *h != first);
+        let mut covered = covers(&info);
+        let mut probed = 0;
+        while !covered && probed < COVER_PROBES {
+            let Some(h) = others.next() else { break };
+            covered = covers(&*reads.header(h)?);
+            probed += 1;
+        }
+        // Tiles beyond the probes are left to the reading, which leaves what none covers empty.
+        if !covered && others.next().is_none() {
+            return Err(Miss::from(format!("no file of {collection}'s {asset} covers the area, only comes near it: take another bbox")));
+        }
+        // Within a run's block, and each slice within what a reader holds.
+        // Several bands share both: a slice holds one of each.
+        let nb = assets.len().max(1) as u64;
+        let per_slice = (MAX_PIECE_PIXELS / u64::from(factor).pow(2) / nb).max(1);
+        #[cfg(test)]
+        let block = self.piece_values.unwrap_or(super::cube::MAX_VALUES) / nb;
+        #[cfg(not(test))]
+        let block = super::cube::MAX_VALUES / nb;
+        let max = block.min(per_slice.saturating_mul(by_day.len() as u64));
+        let rows = piece_rows(width, height, by_day.len(), read_tile_rows, max).ok_or_else(|| {
+            format!(
+                "a row of {width} cells × {} dates is more than a run's block: take a smaller area, a larger cellSize or fewer dates",
+                by_day.len()
+            )
+        })?;
+        let dates = by_day.keys().map(|d| *d as f64 * 86_400_000.0).collect();
+        let files = by_day.values().cloned().collect();
+        let cube = StacCube {
+            dates,
+            files,
+            level: read,
+            factor,
+            transform,
+            width,
+            height,
+            crs: layout.crs,
+            rows,
+            met: Default::default(),
+            label: if assets.is_empty() { format!("{collection} {asset}") } else { format!("{collection} {}", assets.join("-")) },
+            mask: mask.as_ref().map(|m| m.test.clone()),
+            uncovered: Default::default(),
+            assets: assets.clone(),
+            partial: Default::default(),
+        };
+        Ok((cube, notes))
+    }
+}
+
+/// A cube's build ([`CubeBuild::cube`]) as one step that reads its headers through
+/// [`SliceReads`] (#3883): waited for on the desktop, with callbacks in the browser.
+struct BuildSteps {
+    built: CubeBuild,
+    made: Option<(StacCube, Vec<String>)>,
+}
+
+impl ReadSteps for BuildSteps {
+    type Out = (StacCube, Vec<String>);
+    fn count(&self) -> usize {
+        1
+    }
+    fn step(&mut self, _: usize, reads: &mut dyn SliceReads) -> Result<(), Miss> {
+        self.made = Some(self.built.cube(reads)?);
+        Ok(())
+    }
+    fn finish(self) -> Result<Self::Out, String> {
+        self.made.ok_or_else(|| "the cube wasn't built".to_string())
+    }
+}
+
+/// The most bands `"assets"` takes.
 const MAX_ASSETS: usize = 16;
 
 /// `cube.reduce`'s `"assets"`: two or more of a collection's bands, read from the same items into
 /// one slice of a band each; empty when not given (one `"asset"`).
-#[cfg(not(target_arch = "wasm32"))]
 fn assets(p: &Value) -> Result<Vec<String>, String> {
     let Some(v) = p.get("assets").filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
     if p.get("asset").is_some_and(|a| !a.is_null()) {
@@ -1122,22 +1388,18 @@ fn assets(p: &Value) -> Result<Vec<String>, String> {
 
 /// The pixels of a clear share's mask read at once, and about the most over an area: its
 /// overview level is the one nearest that many pixels over the area.
-#[cfg(not(target_arch = "wasm32"))]
 const SHARE_PIXELS: f64 = 1_000_000.0;
 
 /// A file's mask: its address, and the stored values its metadata says aren't values (SCL's 0 at
 /// the Brazil Data Cube), never let through whatever the test says.
-#[cfg(not(target_arch = "wasm32"))]
 type Mask = (String, Vec<f32>);
 
 /// A mask file's header, its level read for a band window, and the window's columns' and rows'
 /// pixels in it (`None` off the file): [`StacCube::mask_place`].
-#[cfg(not(target_arch = "wasm32"))]
 type MaskPlace = (std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, usize, Vec<Option<u32>>, Vec<Option<u32>>);
 
 /// A window of a mask's values (band 1), as `reads` reads them: refused when `f32` rounded any
 /// (whole numbers past 2^24, in a 32- or 64-bit band), whose classes or bits can't then be told.
-#[cfg(not(target_arch = "wasm32"))]
 fn mask_values(
     reads: &mut dyn SliceReads,
     info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
@@ -1181,13 +1443,11 @@ fn uncancelled() -> std::sync::atomic::AtomicBool {
 }
 
 /// The level of a file whose pixels are nearest `size` across, by ratio.
-#[cfg(not(target_arch = "wasm32"))]
 fn level_near(layout: &rustgis_data::raster::cog::Layout, size: f64) -> usize {
     let off = |l: &rustgis_data::raster::cog::Level| (layout.transform_of(l).pixel_width.abs() / size).ln().abs();
     (0..layout.levels.len()).min_by(|a, b| off(&layout.levels[*a]).total_cmp(&off(&layout.levels[*b]))).unwrap_or(0)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl StacCube {
     /// Where a band window's pixels (as [`mask_window`](Self::mask_window) takes them) fall in
     /// the mask file `href`: its header, the level read, and each column's and row's pixel of it
@@ -1246,8 +1506,10 @@ impl StacCube {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl super::cube::TimeCube for StacCube {
+    fn with_callbacks(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<dyn super::cube::CubeCallbacks>> {
+        Some(self)
+    }
     fn dates(&self) -> &[f64] {
         &self.dates
     }
@@ -1349,7 +1611,6 @@ impl super::cube::TimeCube for StacCube {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl StacCube {
     /// [`TimeCube::slice_of`](super::cube::TimeCube::slice_of), or with `decided`
     /// [`TimeCube::first_slice_of`](super::cube::TimeCube::first_slice_of): its files' reads waited
@@ -1368,17 +1629,13 @@ impl StacCube {
 
 /// A window's values as a read gives them: the values, how many `f32` rounded, and how many it
 /// can't hold (left out, NaN).
-#[cfg(not(target_arch = "wasm32"))]
 type Values = (Vec<f32>, u64, u64);
 
 /// Which cells of a piece already hold a better date's value, for first ([`SliceSteps`]).
-#[cfg(not(target_arch = "wasm32"))]
 type Decided<'a> = Box<dyn Fn(usize) -> bool + Send + Sync + 'a>;
 
 /// A read a step of a slice (or of a clear share) needs and doesn't have yet (#3883).
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(not(test), expect(dead_code, reason = "asked for by the reads with callbacks, which the browser takes in #3883's part 3"))]
 enum Want {
     /// A file's header ([`values_header`]).
     Header(String),
@@ -1387,24 +1644,26 @@ enum Want {
 }
 
 /// Why a step stopped: a read it needs, not had yet ([`Want`]), or why it can't go on.
-#[cfg(not(target_arch = "wasm32"))]
 enum Miss {
-    #[cfg_attr(not(test), expect(dead_code, reason = "said by the reads with callbacks, which the browser takes in #3883's part 3"))]
     Need(Want),
     Failed(String),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl From<String> for Miss {
     fn from(e: String) -> Self {
         Miss::Failed(e)
     }
 }
 
+impl From<&str> for Miss {
+    fn from(e: &str) -> Self {
+        Miss::Failed(e.to_string())
+    }
+}
+
 /// How the steps of a slice or a clear share read: waiting for each read ([`Waiting`], the
 /// desktop's readers), or from what was read for them so far, saying what they need next
 /// ([`Stored`], read with callbacks).
-#[cfg(not(target_arch = "wasm32"))]
 trait SliceReads {
     /// A file's header, for reading its values (a GeoTIFF in strips too).
     fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss>;
@@ -1417,6 +1676,11 @@ trait SliceReads {
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss>;
+    /// Lets go of a window read for the step under way once the step has counted it, so a step
+    /// taken again doesn't hold it (or count it twice): reads that wait hold none.
+    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        let _ = (href, level, cols, rows);
+    }
 }
 
 /// Reads waited for, as the desktop's readers wait: `stop` heard within each (a header's first
@@ -1447,7 +1711,6 @@ impl SliceReads for Waiting<'_> {
 /// A read in steps that each read what they need through [`SliceReads`] and change nothing until
 /// they have it all, so a step that needs a read not had yet can be taken again once it is
 /// (#3883): a slice's files ([`SliceSteps`]), a date's masks ([`ClearSteps`]).
-#[cfg(not(target_arch = "wasm32"))]
 trait ReadSteps: Send {
     type Out: Send;
     /// How many steps there are.
@@ -1473,22 +1736,81 @@ fn read_waiting<T: ReadSteps>(mut steps: T, stop: &std::sync::atomic::AtomicBool
     steps.finish()
 }
 
+/// [`read_waiting`] in the browser, which can't wait for a read (#3883): a STAC cube's runs
+/// there read it with callbacks ([`TimeCube::with_callbacks`](super::cube::TimeCube::with_callbacks)),
+/// so a read that would wait is refused.
+#[cfg(target_arch = "wasm32")]
+fn read_waiting<T: ReadSteps>(_: T, _: &std::sync::atomic::AtomicBool) -> Result<T::Out, String> {
+    Err("in the web app, a STAC collection's cube is read with callbacks, not waited for".into())
+}
+
+/// [`uncancelled`] in the browser, for [`read_waiting`]'s refusal there.
+#[cfg(target_arch = "wasm32")]
+fn uncancelled() -> std::sync::atomic::AtomicBool {
+    std::sync::atomic::AtomicBool::new(false)
+}
+
 /// What a read with callbacks ([`read_with_callbacks`]) gives once its steps are taken.
-#[cfg(test)]
 type StepsDone<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 
-/// What a read with callbacks had for the step under way.
+/// A read with callbacks' Cancel (#3883): [`Stop::cancel`] and a request being made
+/// ([`Stop::accept`]) take one lock, so each request is made before the read is cancelled or not
+/// at all. The flag also stops a window's read under way ([`read_bands_stepped`]).
+///
+/// [`read_bands_stepped`]: crate::render::rustgis_tiles::cog::read_bands_stepped
+#[derive(Default)]
+pub struct Stop {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gate: std::sync::Mutex<()>,
+    /// Tests: how many Cancels have come to the lock.
+    #[cfg(test)]
+    cancels: std::sync::atomic::AtomicUsize,
+}
+
+impl Stop {
+    /// Cancels the read: once this returns, no request of it is made.
+    pub fn cancel(&self) {
+        #[cfg(test)]
+        self.cancels.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _made = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Whether the read is cancelled.
+    pub fn is_stopped(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// The flag [`Stop::cancel`] sets, for work that looks at a Cancel between its items (a
+    /// trend's cells).
+    pub fn flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.flag
+    }
+    /// Makes a request with `make` unless the read is cancelled: whether it was made. A request
+    /// answered at once only stores its answer (the read's steps are taken by whoever is taking
+    /// them), so no request is made from within another, and the lock isn't taken twice.
+    fn accept(&self, make: impl FnOnce()) -> bool {
+        let _made = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_stopped() {
+            return false;
+        }
+        make();
+        true
+    }
+}
+
+/// Tests: the requests reads with callbacks made, as they are made (`header:` or `values:` and
+/// the file's address).
 #[cfg(test)]
+pub(crate) static DISPATCHED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// What a read with callbacks had for the step under way.
 enum Got {
     Header(std::sync::Arc<crate::render::rustgis_tiles::cog::Info>),
     Values(std::sync::Arc<Values>),
 }
 
 /// The reads had so far for the step under way: one not had yet is said ([`Miss::Need`]).
-#[cfg(test)]
-struct Stored<'a>(&'a std::collections::HashMap<Want, Result<Got, String>>);
+struct Stored<'a>(&'a mut std::collections::HashMap<Want, Result<Got, String>>);
 
-#[cfg(test)]
 impl SliceReads for Stored<'_> {
     fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
         let want = Want::Header(href.to_string());
@@ -1515,18 +1837,19 @@ impl SliceReads for Stored<'_> {
             None => Err(Miss::Need(want)),
         }
     }
+    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        self.0.remove(&Want::Values(href.to_string(), level, cols, rows));
+    }
 }
 
 /// A read with callbacks under way ([`read_with_callbacks`]).
-#[cfg(test)]
 struct Stepping<T: ReadSteps> {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<Stop>,
     /// The request context it was asked in: every read is asked for within it.
     still: Option<crate::render::rustgis_tiles::cache::Still>,
     state: std::sync::Mutex<SteppingState<T>>,
 }
 
-#[cfg(test)]
 struct SteppingState<T: ReadSteps> {
     steps: Option<T>,
     /// The step under way, and what was read for it so far.
@@ -1542,8 +1865,7 @@ struct SteppingState<T: ReadSteps> {
 /// `steps` taken one after another, each read they need asked for with callbacks and the step
 /// taken again once it is had (#3883): the browser's reads, which can't wait. Once `stop` is set,
 /// no more is asked for (the reads under way end, for the cache) and `done` gets "cancelled".
-#[cfg(test)]
-fn read_with_callbacks<T: ReadSteps + 'static>(steps: T, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, done: StepsDone<T::Out>) {
+fn read_with_callbacks<T: ReadSteps + 'static>(steps: T, stop: std::sync::Arc<Stop>, done: StepsDone<T::Out>) {
     let run = std::sync::Arc::new(Stepping {
         stop,
         still: crate::render::rustgis_tiles::cache::current_still(),
@@ -1559,7 +1881,6 @@ fn read_with_callbacks<T: ReadSteps + 'static>(steps: T, stop: std::sync::Arc<st
     step_on(&run);
 }
 
-#[cfg(test)]
 impl<T: ReadSteps> Stepping<T> {
     fn state(&self) -> std::sync::MutexGuard<'_, SteppingState<T>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -1569,7 +1890,6 @@ impl<T: ReadSteps> Stepping<T> {
 /// Takes the steps while they have what they need, asking for what one needs next; ends the read
 /// once every step is taken, a step fails, or `stop` is set. A read answered at once is taken in
 /// place, and this goes on without calling itself again.
-#[cfg(test)]
 fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
     {
         // Called with what a step needed (or to start): the step can be taken again, here or by
@@ -1588,7 +1908,7 @@ fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
             return;
         }
         state.ready = false;
-        if run.stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if run.stop.is_stopped() {
             let done = state.done.take();
             state.driving = false;
             drop(state);
@@ -1603,7 +1923,9 @@ fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
             state.driving = false;
             drop(state);
             if let (Some(steps), Some(done)) = (steps, done) {
-                done(steps.finish());
+                let out = steps.finish();
+                // Cancelled while it finished: cancelled all the same.
+                done(if run.stop.is_stopped() { Err("cancelled".into()) } else { out });
             }
             return;
         }
@@ -1623,12 +1945,13 @@ fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
                 state.driving = false;
                 drop(state);
                 if let Some(done) = done {
-                    done(Err(e));
+                    // A read cut short by the Cancel (or failing after it) is said as cancelled.
+                    done(Err(if run.stop.is_stopped() { "cancelled".into() } else { e }));
                 }
                 return;
             }
             // Cancelled meanwhile (the step itself may have heard it): nothing more asked for.
-            Err(Miss::Need(_)) if run.stop.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(Miss::Need(_)) if run.stop.is_stopped() => {
                 let done = state.done.take();
                 state.driving = false;
                 drop(state);
@@ -1647,20 +1970,30 @@ fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
                     Want::Header(_) => None,
                 };
                 drop(state);
-                ask_for(run, want, info);
+                // Refused once cancelled, under the lock the Cancel takes: the read ends.
+                if !ask_for(run, want, info) {
+                    let done = {
+                        let mut state = run.state();
+                        state.driving = false;
+                        state.done.take()
+                    };
+                    if let Some(done) = done {
+                        done(Err("cancelled".into()));
+                    }
+                    return;
+                }
             }
         }
     }
 }
 
-/// Asks for `want` within the read's request context; its answer is stored and the step taken
-/// again.
-#[cfg(test)]
+/// Asks for `want` within the read's request context, unless the read is cancelled ([`Stop::accept`]):
+/// whether it was asked for. Its answer is stored and the step taken again.
 fn ask_for<T: ReadSteps + 'static>(
     run: &std::sync::Arc<Stepping<T>>,
     want: Want,
     info: Option<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>>,
-) {
+) -> bool {
     use crate::render::rustgis_tiles::{cache, cog};
     let answered = run.clone();
     let key = want.clone();
@@ -1668,29 +2001,38 @@ fn ask_for<T: ReadSteps + 'static>(
         answered.state().store.insert(key, got);
         step_on(&answered);
     };
-    cache::with_optional_still(run.still.clone(), || match want {
-        Want::Header(href) => cog::window_info(&href, Box::new(move |r| answer(r.map(Got::Header)))),
-        Want::Values(href, level, cols, rows) => match info {
-            Some(info) => cog::read_bands_stepped(
-                &info,
-                &href,
-                level,
-                &[0],
-                cols,
-                rows,
-                1,
-                run.stop.clone(),
-                Box::new(move |r| {
-                    let read = r.and_then(|mut bands| bands.pop().ok_or_else(|| "no band was read".to_string()));
-                    answer(read.map(|v| Got::Values(std::sync::Arc::new(v))));
-                }),
-            ),
-            None => answer(Err(format!("{href}: its window was asked for before its header was read"))),
-        },
-    });
+    let flag = run.stop.flag.clone();
+    run.stop.accept(|| {
+        #[cfg(test)]
+        if let Ok(mut made) = DISPATCHED.lock() {
+            made.push(match &want {
+                Want::Header(href) => format!("header:{href}"),
+                Want::Values(href, ..) => format!("values:{href}"),
+            });
+        }
+        cache::with_optional_still(run.still.clone(), || match want {
+            Want::Header(href) => cog::window_info(&href, Box::new(move |r| answer(r.map(Got::Header)))),
+            Want::Values(href, level, cols, rows) => match info {
+                Some(info) => cog::read_bands_stepped(
+                    &info,
+                    &href,
+                    level,
+                    &[0],
+                    cols,
+                    rows,
+                    1,
+                    flag,
+                    Box::new(move |r| {
+                        let read = r.and_then(|mut bands| bands.pop().ok_or_else(|| "no band was read".to_string()));
+                        answer(read.map(|v| Got::Values(std::sync::Arc::new(v))));
+                    }),
+                ),
+                None => answer(Err(format!("{href}: its window was asked for before its header was read"))),
+            },
+        })
+    })
 }
 
-#[cfg(test)]
 impl StacCube {
     /// [`StacCube::read_slice`] with callbacks (#3883): the same slice, its files' reads asked for
     /// as they are needed. Once `stop` is set nothing more is asked for, and `done` gets
@@ -1700,7 +2042,7 @@ impl StacCube {
         i: usize,
         piece: usize,
         decided: Option<Decided<'static>>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::Arc<Stop>,
         done: StepsDone<Option<(std::sync::Arc<rustgis_data::raster::Raster>, usize)>>,
     ) {
         match SliceSteps::new(self.clone(), i, piece, decided) {
@@ -1713,7 +2055,7 @@ impl StacCube {
     pub(crate) fn clear_share_with_callbacks(
         self: &std::sync::Arc<Self>,
         i: usize,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::Arc<Stop>,
         done: StepsDone<Option<f64>>,
     ) {
         // The steps hear Cancel through the read's own stop, between their reads.
@@ -1725,15 +2067,101 @@ impl StacCube {
     }
 }
 
-/// A Cancel never set, for steps that hear theirs elsewhere (a read with callbacks' stop).
+/// A STAC cube's slices and clear shares read with callbacks, for the browser's runs (#3883).
+impl super::cube::CubeCallbacks for StacCube {
+    fn read_slice(
+        self: std::sync::Arc<Self>,
+        i: usize,
+        piece: usize,
+        decided: Option<Decided<'static>>,
+        stop: std::sync::Arc<Stop>,
+        done: StepsDone<Option<(std::sync::Arc<rustgis_data::raster::Raster>, usize)>>,
+    ) {
+        self.read_slice_with_callbacks(i, piece, decided, stop, done);
+    }
+    fn clear_share(self: std::sync::Arc<Self>, i: usize, stop: std::sync::Arc<Stop>, done: StepsDone<Option<f64>>) {
+        self.clear_share_with_callbacks(i, stop, done);
+    }
+}
+
+/// Tests: a reader that says each read is needed ([`Miss::Need`]) before it has it, as a read
+/// with callbacks finds its reads, and counts how often each window is looked at once had.
 #[cfg(test)]
+struct Twice<'a> {
+    waiting: Waiting<'a>,
+    had: std::collections::HashMap<Want, Got>,
+    looks: std::collections::HashMap<Want, usize>,
+}
+
+#[cfg(test)]
+impl SliceReads for Twice<'_> {
+    fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
+        let want = Want::Header(href.to_string());
+        if let Some(Got::Header(info)) = self.had.get(&want) {
+            return Ok(info.clone());
+        }
+        let info = self.waiting.header(href)?;
+        self.had.insert(want.clone(), Got::Header(info));
+        Err(Miss::Need(want))
+    }
+    fn values(
+        &mut self,
+        info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
+        href: &str,
+        level: usize,
+        cols: (u32, u32),
+        rows: (u32, u32),
+    ) -> Result<std::sync::Arc<Values>, Miss> {
+        let want = Want::Values(href.to_string(), level, cols, rows);
+        if let Some(Got::Values(read)) = self.had.get(&want) {
+            *self.looks.entry(want).or_default() += 1;
+            return Ok(read.clone());
+        }
+        let read = self.waiting.values(info, href, level, cols, rows)?;
+        self.had.insert(want.clone(), Got::Values(read));
+        Err(Miss::Need(want))
+    }
+    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        self.had.remove(&Want::Values(href.to_string(), level, cols, rows));
+    }
+}
+
+#[cfg(test)]
+impl StacCube {
+    /// Tests: date `i`'s clear share taken step by step as a read with callbacks takes it, each
+    /// read needed before it is had; the most times a window was looked at once had, and the most
+    /// bands of rows a file was read in.
+    pub(crate) fn clear_share_needing_each_read(self: &std::sync::Arc<Self>, i: usize) -> Result<(Option<f64>, usize, usize), String> {
+        let Some(mut steps) = ClearSteps::new(self.clone(), i, &NEVER)? else { return Ok((None, 0, 0)) };
+        let mut reads = Twice { waiting: Waiting { stop: &NEVER }, had: Default::default(), looks: Default::default() };
+        for k in 0..steps.count() {
+            loop {
+                match steps.step(k, &mut reads) {
+                    Ok(()) => break,
+                    Err(Miss::Need(_)) => {}
+                    Err(Miss::Failed(e)) => return Err(e),
+                }
+            }
+        }
+        let most = reads.looks.values().copied().max().unwrap_or(0);
+        let mut bands: std::collections::HashMap<&str, std::collections::HashSet<(u32, u32)>> = Default::default();
+        for want in reads.looks.keys() {
+            if let Want::Values(href, _, _, rows) = want {
+                bands.entry(href.as_str()).or_default().insert(*rows);
+            }
+        }
+        let in_bands = bands.values().map(|b| b.len()).max().unwrap_or(0);
+        Ok((steps.finish()?, most, in_bands))
+    }
+}
+
+/// A Cancel never set, for steps that hear theirs elsewhere (a read with callbacks' stop).
 static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Rows `piece × rows` on of the area at date `i`, read file by file ([`StacCube::read_slice`]):
 /// each file's part of them, its values scaled as its metadata says, a cell the mean of the
 /// pixels read in it (one, or a block of the full images'); a cell no file covers (or none has a
 /// value for) is NaN. `C` is the cube, borrowed when waited for, shared when read with callbacks.
-#[cfg(not(target_arch = "wasm32"))]
 struct SliceSteps<'a, C: std::ops::Deref<Target = StacCube>> {
     cube: C,
     i: usize,
@@ -1747,7 +2175,6 @@ struct SliceSteps<'a, C: std::ops::Deref<Target = StacCube>> {
     grid: rustgis_data::raster::GeoTransform,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<'a, C: std::ops::Deref<Target = StacCube>> SliceSteps<'a, C> {
     fn new(cube: C, i: usize, piece: usize, decided: Option<Decided<'a>>) -> Result<Self, String> {
         cube.files.get(i).ok_or_else(|| format!("no date {i}"))?;
@@ -1765,7 +2192,6 @@ impl<'a, C: std::ops::Deref<Target = StacCube>> SliceSteps<'a, C> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, C> {
     type Out = Option<(std::sync::Arc<rustgis_data::raster::Raster>, usize)>;
     fn count(&self) -> usize {
@@ -1808,7 +2234,9 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
         if fc1 <= fc0 || fr1 <= fr0 {
             return Ok(());
         }
-        cube.met.store(true, std::sync::atomic::Ordering::Relaxed);
+        // The window meets the area: said once the step has what it reads (below), so a step
+        // taken again after a read it needed, or cancelled before it, says nothing yet.
+        let met = || cube.met.store(true, std::sync::atomic::Ordering::Relaxed);
         let cols = (fc0 as u32, fc1 as u32);
         let rows = (fr0 as u32, fr1 as u32);
         let across = (fc1 - fc0) as usize;
@@ -1833,6 +2261,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
                 _ => cube.mask.is_none(),
             }
         {
+            met();
             return Ok(());
         }
         // A masked cube's pixels go in only where the same item's mask lets them through.
@@ -1851,6 +2280,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
         {
             let lets = |i: usize| keep.as_ref().is_none_or(|k| k.get(i).copied().flatten() == Some(true));
             if !(0..pixels).any(|i| lets(i) && !decided(cell_of(i))) {
+                met();
                 return Ok(());
             }
         }
@@ -1886,6 +2316,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
             reads_of.push((read, fill, (*k, *o)));
         }
         // Every read had: from here the step changes the slice, and can't be taken again.
+        met();
         // The item's pixels with a value that the mask file doesn't cover, and those with a value
         // in only some of the bands asked for.
         let mut outside = 0u64;
@@ -1964,7 +2395,6 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
 /// that many pixels, `cancel` checked between them and heard within each read.
 ///
 /// [`TimeCube::clear_share`]: super::cube::TimeCube::clear_share
-#[cfg(not(target_arch = "wasm32"))]
 struct ClearSteps<'a, C: std::ops::Deref<Target = StacCube>> {
     cube: C,
     test: super::cube_mask::Test,
@@ -1978,9 +2408,12 @@ struct ClearSteps<'a, C: std::ops::Deref<Target = StacCube>> {
     across: u32,
     down: u32,
     clear: Vec<bool>,
+    /// The mask under way and its next band of grid rows: a step taken again after a read it
+    /// needed goes on from there, each band read and counted once.
+    at: usize,
+    row: u32,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<'a, C: std::ops::Deref<Target = StacCube>> ClearSteps<'a, C> {
     /// `None` for a cube with no mask, which has no clear share.
     fn new(cube: C, i: usize, cancel: &'a std::sync::atomic::AtomicBool) -> Result<Option<Self>, String> {
@@ -1990,13 +2423,13 @@ impl<'a, C: std::ops::Deref<Target = StacCube>> ClearSteps<'a, C> {
         let t = &cube.transform;
         let (x0, x1) = (t.origin_x, t.origin_x + f64::from(cube.width) * t.pixel_width);
         let (y1, y0) = (t.origin_y, t.origin_y + f64::from(cube.height) * t.pixel_height);
-        let size = (((x1 - x0) * (y1 - y0)).abs() / SHARE_PIXELS).sqrt().max(t.pixel_width.abs());
+        let size = (((x1 - x0) * (y1 - y0)).abs() / share_pixels()).sqrt().max(t.pixel_width.abs());
         let cells = |a: f64, b: f64| ((b - a).abs() / size).ceil().clamp(1.0, 1e5) as u32;
         let (across, down) = (cells(x0, x1), cells(y0, y1));
         // The grid fitted to the area, so every sample's centre is inside it.
         let step = ((x1 - x0) / f64::from(across), (y1 - y0).abs() / f64::from(down));
         let clear = vec![false; across as usize * down as usize];
-        Ok(Some(ClearSteps { cube, test, masks, cancel, x0, y1, size, step, across, down, clear }))
+        Ok(Some(ClearSteps { cube, test, masks, cancel, x0, y1, size, step, across, down, clear, at: usize::MAX, row: 0 }))
     }
 
     /// Cancel, said as the run's: a read it cut short says so too.
@@ -2008,14 +2441,13 @@ impl<'a, C: std::ops::Deref<Target = StacCube>> ClearSteps<'a, C> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, C> {
     type Out = Option<f64>;
     fn count(&self) -> usize {
         self.masks.len()
     }
     /// Mask `k`: the grid's points it lets through marked clear. Taken again after a read it
-    /// needed, it marks the same points again.
+    /// needed, it goes on from the band of rows that needed it.
     fn step(&mut self, k: usize, reads: &mut dyn SliceReads) -> Result<(), Miss> {
         use super::cube_mask::{nearest, span};
         use std::sync::atomic::Ordering::Relaxed;
@@ -2034,8 +2466,11 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
         let Some(mc) = span(&xs) else { return Ok(()) };
         // A band of grid rows reads about SHARE_PIXELS of the mask's pixels.
         let per_row = f64::from(mc.1 - mc.0) * (sy / mt.pixel_height.abs()).max(1.0);
-        let band = (SHARE_PIXELS / per_row).floor().clamp(1.0, f64::from(gh)) as u32;
-        let mut r = 0;
+        let band = (share_pixels() / per_row).floor().clamp(1.0, f64::from(gh)) as u32;
+        if self.at != k {
+            (self.at, self.row) = (k, 0);
+        }
+        let mut r = self.row;
         while r < gh {
             if self.cancel.load(Relaxed) {
                 return Err(Miss::Failed("cancelled".into()));
@@ -2059,8 +2494,11 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
                         }
                     }
                 }
+                // Counted: its window is let go, and a step taken again goes on past it.
+                reads.forget(&href, level, mc, mr);
             }
             r = next;
+            self.row = next;
         }
         Ok(())
     }
@@ -2477,6 +2915,35 @@ mod tests {
         assert!(super::refuse_signed(pc, "c", plain.iter()).is_ok());
     }
 
+    /// A cube of the Planetary Computer's signed files is refused from what its search found,
+    /// which both builds take (the one waited for, and the browser's with callbacks, #3883) before
+    /// any header is read; the same items found through another API are kept.
+    #[test]
+    fn a_cube_search_found_with_callbacks_refuses_signed_files() {
+        use crate::render::rustgis_tiles::stac;
+        let body = serde_json::json!({"type": "FeatureCollection", "features": [{"type": "Feature", "id": "i", "bbox": [0, 0, 1, 1],
+            "properties": {"datetime": "2024-06-01T00:00:00Z"},
+            "assets": {"B04": {"href": "https://sentinel2l2a01.blob.core.windows.net/sentinel2-l2/a.tif"}}}]})
+        .to_string();
+        let search = |api: &str| super::CubeSearch {
+            api: api.to_string(),
+            collection: "c".into(),
+            asset: "B04".into(),
+            mask: None,
+            others: Vec::new(),
+            max_items: 10,
+            anonymous: false,
+            how: super::SearchHow::Api(format!("{api}/search")),
+        };
+        let items = stac::parse_items(body.as_bytes(), "https://x.org/v1/search").unwrap().0;
+        let mut warned = Vec::new();
+        let refused = search(stac::PLANETARY_COMPUTER).files(Ok((items.clone(), 0)), &mut |w| warned.push(w)).err().unwrap_or_default();
+        assert!(refused.starts_with("c's files are reached through signed addresses"), "{refused}");
+        let kept = search("https://earth-search.example.org/v1").files(Ok((items, 0)), &mut |w| warned.push(w)).map(|f| f.tiles.len());
+        assert_eq!(kept, Ok(1));
+        assert!(warned.is_empty(), "{warned:?}");
+    }
+
     /// A search sorted by date warns when the API's items are not in that order, and only then.
     #[test]
     fn a_sort_the_api_ignored_is_warned_and_one_it_followed_is_not() {
@@ -2508,6 +2975,94 @@ mod tests {
     /// A piece's rows: as many as fit, whole tiles of rows when one fits, at least one; none when
     /// a single row is too many. Piauí at ~1 km over 25 years of 16-day composites (645 × 984
     /// cells, 576 dates) takes about a sixth of the rows a piece.
+    /// Steps for the reads with callbacks' own tests: `count` steps that need nothing, and what
+    /// the last one and the finish do to the read's Cancel.
+    struct Cancelling {
+        stop: std::sync::Arc<super::Stop>,
+        count: usize,
+        /// The last step cancels, then fails as a read cut short would.
+        fail: bool,
+    }
+
+    impl super::ReadSteps for Cancelling {
+        type Out = u32;
+        fn count(&self) -> usize {
+            self.count
+        }
+        fn step(&mut self, k: usize, _: &mut dyn super::SliceReads) -> Result<(), super::Miss> {
+            if self.fail && k + 1 == self.count {
+                self.stop.cancel();
+                return Err(super::Miss::Failed("a mask in another coordinate system than its band".into()));
+            }
+            Ok(())
+        }
+        fn finish(self) -> Result<u32, String> {
+            // Cancelled as it finishes.
+            self.stop.cancel();
+            Ok(7)
+        }
+    }
+
+    fn ended(steps: Cancelling) -> Result<u32, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = steps.stop.clone();
+        super::read_with_callbacks(steps, stop, Box::new(move |r| tx.send(r).unwrap_or_default()));
+        rx.try_recv().unwrap_or_else(|_| Err("it didn't end at once".into()))
+    }
+
+    /// A read with callbacks cancelled while it finishes, or failing after its Cancel (a step cut
+    /// short), ends as cancelled, as its doc says, not with its result or the step's error (#3883).
+    #[test]
+    fn a_read_with_callbacks_cancelled_late_ends_as_cancelled() {
+        let stop = std::sync::Arc::new(super::Stop::default());
+        assert_eq!(ended(Cancelling { stop, count: 2, fail: false }).unwrap_err(), "cancelled", "cancelled as it finished");
+        let stop = std::sync::Arc::new(super::Stop::default());
+        assert_eq!(ended(Cancelling { stop, count: 2, fail: true }).unwrap_err(), "cancelled", "failing after the Cancel");
+    }
+
+    /// The Cancel and a request being made take one lock (#3883): a Cancel that comes while a
+    /// request is being made returns once it is made, and none is made after it.
+    #[test]
+    fn a_cancel_waits_for_a_request_being_made_and_no_other_is_made() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        let stop = Arc::new(super::Stop::default());
+        let made = Arc::new(AtomicBool::new(false));
+        let (started, at_start) = mpsc::channel();
+        let (go_on, release) = mpsc::channel::<()>();
+        let (making, made_flag) = (stop.clone(), made.clone());
+        let maker = std::thread::Builder::new()
+            .spawn(move || {
+                making.accept(|| {
+                    started.send(()).unwrap();
+                    release.recv().unwrap();
+                    made_flag.store(true, Ordering::SeqCst);
+                })
+            })
+            .unwrap();
+        at_start.recv().unwrap();
+        let (cancelling, seen) = (stop.clone(), made.clone());
+        let canceller = std::thread::Builder::new()
+            .spawn(move || {
+                cancelling.cancel();
+                seen.load(Ordering::SeqCst)
+            })
+            .unwrap();
+        // The Cancel has come to the lock while the request is being made, and waits there: it
+        // hasn't stopped the read by the time the request is let go on.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while stop.cancels.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the Cancel never came");
+            std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: the canceller's thread starting
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100)); // test-wait: time for a Cancel not held at the lock to stop the read
+        assert!(!stop.is_stopped(), "the Cancel waits at the lock while a request is being made");
+        go_on.send(()).unwrap();
+        assert!(maker.join().unwrap(), "made before the Cancel");
+        assert!(canceller.join().unwrap(), "the Cancel returned only once the request was made");
+        assert!(!stop.accept(|| panic!("made after the Cancel")), "none made after it");
+    }
+
     #[test]
     fn pieces_fit_a_block_in_whole_tiles() {
         assert_eq!(super::piece_rows(512, 512, 6, 256, 512 * 300 * 6), Some(256));

@@ -327,16 +327,31 @@ impl ShpSource {
         &self,
         req: &Request,
         numbered: Option<&[u32]>,
+        fields: Option<&[usize]>,
         bytes: usize,
         visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
     ) -> Result<Batch> {
-        let encoding = self.encoding.decoder();
         let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
-        let req = Request { limit: usize::MAX, ..*req };
+        let result = self.visit_rows(req, numbered, fields, None, &mut |feature, _| chunks.push(feature))?;
+        chunks.flush()?;
+        Ok(self.finish_visit(result))
+    }
+
+    fn visit_rows(
+        &self,
+        req: &Request,
+        numbered: Option<&[u32]>,
+        fields: Option<&[usize]>,
+        check_workspace: Option<&dyn Fn(usize) -> Result<()>>,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Result<(Batch, Option<u8>)> {
+        let encoding = self.encoding.decoder();
+        let req = *req;
+        let capped = req.limit != usize::MAX;
         let Narrowing { own, everywhere, by_area } = self.narrowing(&req);
         let extent = self.reproject.request_box(&req).filter(|_| !everywhere);
         if extent.is_some_and(|e| e.is_empty()) {
-            return Ok(Batch { complete: true, ..Batch::default() });
+            return Ok((Batch { complete: true, ..Batch::default() }, None));
         }
         // Rounded outward, as the index keeps the records' boxes, so a box reaching the extent by
         // less than an f32 step is still found.
@@ -350,10 +365,18 @@ impl ShpSource {
         // A record a whole read couldn't read this time had its box left unchecked: the check
         // waits for a read that reads them all.
         let mut unchecked = false;
+        let block = crate::memory::allocation_block;
+        let index_bytes = check_workspace.map_or(0, |_| self.index.whole_read_workspace());
+        let fixed = |shp, dbf| block(shp).saturating_add(block(dbf)).saturating_add(block(self.table.row_len)).saturating_add(index_bytes);
+        if let Some(check) = check_workspace {
+            check(fixed(BUFFER, BUFFER))?;
+        }
         let mut shp = Cursor::open(&self.shp)?;
         let mut dbf = Cursor::open(&self.dbf)?;
+        let buffered = fixed(shp.f.capacity(), dbf.f.capacity());
         let mut buf = Vec::new();
         let mut row = vec![0u8; self.table.row_len];
+        let counter_bytes = |n: usize| block(n.saturating_mul(size_of::<usize>()));
         let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
         let mut nonfinite = Vec::new();
         let mut deleted = 0usize;
@@ -373,7 +396,17 @@ impl ShpSource {
                 skipped += 1;
                 return Ok(());
             }
-            buf.resize(place.len as usize, 0);
+            let len = place.len as usize;
+            if let Some(check) = check_workspace
+                && len > buf.capacity()
+            {
+                let counters = [unread_dates.capacity(), null_text.capacity(), not_utf8.capacity(), nonfinite.capacity()];
+                let before =
+                    counters.iter().fold(buffered.saturating_add(block(buf.capacity())), |n, &cap| n.saturating_add(counter_bytes(cap)));
+                check(before.saturating_add(block(len)))?;
+                buf.try_reserve_exact(len - buf.len()).map_err(|_| bad("not enough memory for a shape record"))?;
+            }
+            buf.resize(len, 0);
             if shp.read_at(u64::from(place.offset), &mut buf).is_err() {
                 skipped += 1;
                 unchecked = true;
@@ -427,38 +460,57 @@ impl ShpSource {
                     deleted += 1;
                     return Ok(());
                 }
-                self.table.values(&row, &encoding, &self.encoding, &mut unread_dates, &mut null_text, &mut not_utf8, &mut nonfinite)
+                self.table.values(&row, fields, &encoding, &self.encoding, &mut unread_dates, &mut null_text, &mut not_utf8, &mut nonfinite)
             } else {
-                vec![Value::Null; self.table.columns.len()]
+                vec![Value::Null; self.table.values_width(fields)]
             };
             kept_no_number += usize::from(no_number.is_some());
             kept_boxed += usize::from(no_number == Some(true));
-            chunks.push(Feature { id: u64::from(i) + 1, geometry, attrs })
+            // For a whole materialization these buffers are live during column growth.
+            let reader_bytes = if check_workspace.is_some() {
+                buffered
+                    .saturating_add(block(buf.capacity()))
+                    .saturating_add(counter_bytes(unread_dates.capacity()))
+                    .saturating_add(counter_bytes(null_text.capacity()))
+                    .saturating_add(counter_bytes(not_utf8.capacity()))
+                    .saturating_add(counter_bytes(nonfinite.capacity()))
+            } else {
+                0
+            };
+            visit(Feature { id: u64::from(i) + 1, geometry, attrs }, reader_bytes)
         };
         let (matched, complete) = match numbered {
             Some(numbers) => self.index.visit_numbered(numbers, &mut each)?,
+            None if capped && !late => self.index.visit_sampled(bounds, req.limit, &mut each)?,
             None => self.index.visit_complete(bounds, &mut each)?,
         };
-        chunks.flush()?;
-        if checking && complete && (missed || !unchecked) {
-            self.boxes.store(if missed { BOXES_DONT } else { BOXES_HOLD }, Relaxed);
+        let boxes = (checking && complete && (missed || !unchecked)).then_some(if missed { BOXES_DONT } else { BOXES_HOLD });
+        Ok((
+            Batch {
+                features: Vec::new(),
+                matched,
+                complete,
+                skipped,
+                unread_dates,
+                rounded_dates: Vec::new(),
+                null_text,
+                notes: boxed_off_note(boxed_off, !complete, late)
+                    .into_iter()
+                    .chain(kept_no_number_note(kept_no_number, kept_boxed, !complete))
+                    .chain(deleted_note(deleted, !complete).map(crate::loss::Note::from))
+                    .chain(nonfinite_note(&self.info.fields, &nonfinite, !complete))
+                    .collect(),
+                not_utf8,
+            },
+            boxes,
+        ))
+    }
+
+    fn finish_visit(&self, (batch, boxes): (Batch, Option<u8>)) -> Batch {
+        if let Some(boxes) = boxes {
+            self.boxes.store(boxes, Relaxed);
         }
-        Ok(Batch {
-            features: Vec::new(),
-            matched,
-            complete,
-            skipped,
-            unread_dates,
-            rounded_dates: Vec::new(),
-            null_text,
-            notes: boxed_off_note(boxed_off, false, late)
-                .into_iter()
-                .chain(kept_no_number_note(kept_no_number, kept_boxed, false))
-                .chain(deleted_note(deleted, false).map(crate::loss::Note::from))
-                .chain(nonfinite_note(&self.info.fields, &nonfinite, false))
-                .collect(),
-            not_utf8,
-        })
+        batch
     }
 }
 
@@ -578,7 +630,7 @@ impl FeatureSource for ShpSource {
                 if late && !sample.wants() {
                     return Ok(());
                 }
-                self.table.values(&row, &encoding, &self.encoding, &mut unread_dates, &mut null_text, &mut not_utf8, &mut nonfinite)
+                self.table.values(&row, None, &encoding, &self.encoding, &mut unread_dates, &mut null_text, &mut not_utf8, &mut nonfinite)
             } else {
                 if late && !sample.wants() {
                     return Ok(());
@@ -649,10 +701,20 @@ impl FeatureSource for ShpSource {
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         self.visit_request_chunks(&Request { extent, limit: usize::MAX, own: None }, bytes, visit)
     }
+    fn visit_whole_rows(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        Some(
+            self.visit_rows(&Request { extent: None, limit: usize::MAX, own: None }, None, None, Some(check_workspace), visit)
+                .map(|result| self.finish_visit(result)),
+        )
+    }
     /// As [`FeatureSource::visit_chunks`], narrowed by the request's box in the file's own system
     /// when it gives one ([`Request::own`]), and each shape's own box tested against it.
     fn visit_request_chunks(&self, req: &Request, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
-        self.visit_with(req, None, bytes, visit)
+        self.visit_with(&Request { limit: usize::MAX, ..*req }, None, None, bytes, visit)
     }
     fn walks_own_box(&self) -> bool {
         true
@@ -662,8 +724,33 @@ impl FeatureSource for ShpSource {
     }
     /// The records whose features have these ids (record numbers from 1), in file order.
     fn visit_ids_chunks(&self, ids: &[u64], bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
-        let numbers: Vec<u32> = ids.iter().filter_map(|id| id.checked_sub(1).and_then(|n| u32::try_from(n).ok())).collect();
-        self.visit_with(&Request { extent: None, limit: usize::MAX, own: None }, Some(&numbers), bytes, visit)
+        self.visit_draw_chunks(super::DrawRows::Ids(ids), None, bytes, visit)
+    }
+
+    fn count_draw_candidates(&self, req: &Request) -> Result<Option<u64>> {
+        // Preserve the complete traversal's outward rounding, including a shape that
+        // reaches the view by less than an f32 step.
+        let Some(e) = self.reproject.request_box(req).filter(|_| self.index.indexed()) else { return Ok(None) };
+        let bounds = [f32_down(e.min_x), f32_down(e.min_y), f32_up(e.max_x), f32_up(e.max_y)];
+        self.index.visit_sampled(Some(bounds), 0, |_, _| Ok(())).map(|(matched, _)| Some(matched))
+    }
+
+    fn visit_draw_chunks(
+        &self,
+        rows: super::DrawRows<'_>,
+        fields: Option<&[usize]>,
+        bytes: usize,
+        visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
+    ) -> Result<Batch> {
+        match rows {
+            super::DrawRows::Whole => self.visit_with(&Request { extent: None, limit: usize::MAX, own: None }, None, fields, bytes, visit),
+            super::DrawRows::Request(req) => self.visit_with(&Request { limit: usize::MAX, ..*req }, None, fields, bytes, visit),
+            super::DrawRows::Sample(req) => self.visit_with(req, None, fields, bytes, visit),
+            super::DrawRows::Ids(ids) => {
+                let numbers: Vec<u32> = ids.iter().filter_map(|id| id.checked_sub(1).and_then(|n| u32::try_from(n).ok())).collect();
+                self.visit_with(&Request { extent: None, limit: usize::MAX, own: None }, Some(&numbers), fields, bytes, visit)
+            }
+        }
     }
 }
 
@@ -964,6 +1051,10 @@ fn read_table(path: &Path) -> Result<Table> {
 }
 
 impl Table {
+    fn values_width(&self, fields: Option<&[usize]>) -> usize {
+        fields.map_or(self.columns.len(), |fields| fields.last().map_or(0, |last| last.saturating_add(1)).min(self.columns.len()))
+    }
+
     /// A row's values (after its deletion flag), counting in `unread_dates` the dates that
     /// aren't ones ([`Batch::unread_dates`]), in `null_text` the text `<Null>` read as null
     /// ([`Batch::null_text`]) and in `not_utf8` the text that isn't valid in `declared`, the
@@ -971,6 +1062,7 @@ impl Table {
     fn values(
         &self,
         row: &[u8],
+        fields: Option<&[usize]>,
         decoder: &dyn shapefile::dbase::Encoding,
         declared: &crate::dbf::DbfEncoding,
         unread_dates: &mut Vec<usize>,
@@ -978,31 +1070,51 @@ impl Table {
         not_utf8: &mut Vec<usize>,
         nonfinite: &mut Vec<usize>,
     ) -> Vec<Value> {
-        let mut out = Vec::with_capacity(self.columns.len());
-        for (k, c) in self.columns.iter().enumerate() {
+        let width = self.values_width(fields);
+        let mut out = Vec::with_capacity(width);
+        let mut selected = fields.into_iter().flatten().copied().peekable();
+        for (k, c) in self.columns.iter().take(width).enumerate() {
+            if fields.is_some() && selected.next_if_eq(&k).is_none() {
+                out.push(Value::Null);
+                continue;
+            }
             let b = row.get(1 + c.offset..1 + c.offset + c.len).unwrap_or(&[]);
-            out.push(if c.ty == b'D' && std::str::from_utf8(padded(b)).is_ok_and(Value::is_null_marker) {
-                // `<Null>` is a missing value's marker, counted as one, not as a date that isn't.
-                super::null_text_at(null_text, k);
-                Value::Null
-            } else if c.ty == b'D' {
-                crate::dbf::date(b)
+            out.push(match c.ty {
+                b'C' => {
+                    let bytes = padded(b);
+                    if bytes.is_empty() {
+                        Value::Null
+                    } else {
+                        let (text, malformed) = declared.decode_reported(bytes, decoder);
+                        if Value::is_null_marker(&text) {
+                            super::null_text_at(null_text, k);
+                            Value::Null
+                        } else {
+                            if malformed {
+                                super::not_utf8_at(not_utf8, k);
+                            }
+                            Value::Text(text.into_owned())
+                        }
+                    }
+                }
+                b'D' if std::str::from_utf8(padded(b)).is_ok_and(Value::is_null_marker) => {
+                    // `<Null>` is a missing value's marker, counted as one, not as a date that isn't.
+                    super::null_text_at(null_text, k);
+                    Value::Null
+                }
+                b'D' => crate::dbf::date(b)
                     .unwrap_or_else(|()| {
                         super::unread_date(unread_dates, k);
                         None
                     })
-                    .map_or(Value::Null, Value::Date)
-            } else {
-                let v = value(c, b, decoder);
-                if c.ty == b'C' && matches!(&v, Value::Text(t) if Value::is_null_marker(t)) {
-                    super::null_text_at(null_text, k);
-                    Value::Null
-                } else {
-                    // Counted on the bytes: U+FFFD in the text read can also be what the file holds.
+                    .map_or(Value::Null, Value::Date),
+                _ => {
+                    let mut was_nonfinite = false;
+                    let v = value(c, b, decoder, &mut was_nonfinite);
                     if matches!(v, Value::Text(_)) && declared.malformed(padded(b)) {
                         super::not_utf8_at(not_utf8, k);
                     }
-                    if matches!(v, Value::Null) && not_finite(c, b) {
+                    if was_nonfinite {
                         super::unread_dates_by(nonfinite, k, 1);
                     }
                     v
@@ -1038,76 +1150,60 @@ fn read_names(path: &Path, n: usize, encoding: &crate::dbf::DbfEncoding) -> Resu
 /// A text field's bytes up to the first NUL, without the padding after them: spaces before the
 /// text are the text's, as a Shapefile read whole keeps them.
 fn padded(b: &[u8]) -> &[u8] {
-    let b = b.get(..b.iter().position(|c| *c == 0).unwrap_or(b.len())).unwrap_or(&[]);
+    let b = if b.contains(&0) { b.split(|c| *c == 0).next().unwrap_or(&[]) } else { b };
     b.get(..b.iter().rposition(|c| *c != b' ').map_or(0, |e| e + 1)).unwrap_or(&[])
 }
 
 /// A field's bytes up to the first NUL, without the spaces around them.
 fn trimmed(b: &[u8]) -> &[u8] {
-    let b = b.get(..b.iter().position(|c| *c == 0).unwrap_or(b.len())).unwrap_or(&[]);
-    let start = b.iter().position(|c| *c != b' ').unwrap_or(b.len());
-    let end = b.iter().rposition(|c| *c != b' ').map_or(start, |e| e + 1);
-    b.get(start..end).unwrap_or(&[])
+    let b = padded(b);
+    b.get(b.iter().position(|c| *c != b' ').unwrap_or(b.len())..).unwrap_or(&[])
 }
 
-/// Whether a numeric `.dbf` value holds a number that isn't finite (nan or inf), which [`value`]
-/// reads as empty; a blank one doesn't.
-fn not_finite(c: &Column, b: &[u8]) -> bool {
-    match c.ty {
-        b'N' | b'F' => std::str::from_utf8(trimmed(b)).ok().and_then(|t| t.parse::<f64>().ok()).is_some_and(|v| !v.is_finite()),
-        b'O' | b'Y' => b.get(..8).and_then(|v| v.try_into().ok()).map(f64::from_le_bytes).is_some_and(|v| !v.is_finite()),
-        _ => false,
+/// A number and whether it was present but nonfinite, using the same parse for both.
+fn finite_value(value: Option<f64>, nonfinite: &mut bool, convert: impl FnOnce(f64) -> Value) -> Value {
+    match value {
+        Some(v) if v.is_finite() => convert(v),
+        Some(_) => {
+            *nonfinite = true;
+            Value::Null
+        }
+        None => Value::Null,
     }
 }
 
-/// One `.dbf` value, as a Shapefile read whole gives it (blank and unreadable values are null;
-/// [`Table::values`] counts the dates).
-fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding) -> Value {
-    let text = || encoding.decode(trimmed(b)).unwrap_or_else(|_| String::from_utf8_lossy(trimmed(b))).into_owned();
-    let number = || {
-        let t = trimmed(b);
-        if t.is_empty() || t.iter().all(|c| *c == b'*') {
-            return None;
-        }
-        std::str::from_utf8(t).ok()?.parse::<f64>().ok().filter(|v| v.is_finite())
-    };
+/// One non-character, non-date `.dbf` value. Blank and unreadable values are null.
+fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding, nonfinite: &mut bool) -> Value {
     match c.ty {
-        b'C' => {
-            let t = padded(b);
+        b'N' | b'F' => {
+            let t = trimmed(b);
             if t.is_empty() {
-                Value::Null
-            } else {
-                Value::Text(encoding.decode(t).unwrap_or_else(|_| String::from_utf8_lossy(t)).into_owned())
+                return Value::Null;
             }
+            let Ok(t) = std::str::from_utf8(t) else { return Value::Null };
+            let integer = c.out == FieldType::Integer;
+            // Parse whole integers exactly before accepting decimal or exponent notation.
+            if integer && let Ok(i) = t.parse::<i64>() {
+                return Value::Int(i);
+            }
+            finite_value(t.parse::<f64>().ok(), nonfinite, |v| {
+                if integer && v.fract() == 0.0 && v.abs() < 9.0e15 { Value::Int(v as i64) } else { Value::Float(v) }
+            })
         }
-        // A whole-number column's values as integers, exactly (its at most 18 digits fit an i64);
-        // one written with a point or exponent (`12.0`, `1e3`) too, and one that isn't whole is
-        // kept as a number rather than lost.
-        b'N' | b'F' if c.out == FieldType::Integer => match std::str::from_utf8(trimmed(b)).ok().and_then(|t| t.parse::<i64>().ok()) {
-            Some(i) => Value::Int(i),
-            None => {
-                number().map_or(Value::Null, |v| if v.fract() == 0.0 && v.abs() < 9.0e15 { Value::Int(v as i64) } else { Value::Float(v) })
-            }
-        },
-        b'N' | b'F' => number().map_or(Value::Null, Value::Float),
         b'I' => b.get(..4).and_then(|v| v.try_into().ok()).map_or(Value::Null, |v| Value::Int(i64::from(i32::from_le_bytes(v)))),
         // Currency as the `dbase` crate reads it (a Shapefile read whole): a little-endian f64.
-        b'O' | b'Y' => {
-            b.get(..8).and_then(|v| v.try_into().ok()).map(f64::from_le_bytes).filter(|v| v.is_finite()).map_or(Value::Null, Value::Float)
-        }
+        b'O' | b'Y' => finite_value(b.get(..8).and_then(|v| v.try_into().ok()).map(f64::from_le_bytes), nonfinite, Value::Float),
         b'L' => match trimmed(b).first() {
             Some(b'1' | b'T' | b't' | b'Y' | b'y') => Value::Bool(true),
             Some(b'0' | b'F' | b'f' | b'N' | b'n') => Value::Bool(false),
             _ => Value::Null,
         },
-        // Dates are read, and those that aren't ones counted, by `Table::values`, which never
-        // passes a date column here.
-        b'D' => Value::Null,
         // Memos (in a `.dbt` beside the file), date-times and binary fields aren't read.
         b'M' | b'T' | b'@' | b'B' | b'G' | b'P' => Value::Null,
         _ => {
-            let t = text();
-            if t.is_empty() { Value::Null } else { Value::Text(t) }
+            let b = trimmed(b);
+            let t = encoding.decode(b).unwrap_or_else(|_| String::from_utf8_lossy(b));
+            if t.is_empty() { Value::Null } else { Value::Text(t.into_owned()) }
         }
     }
 }

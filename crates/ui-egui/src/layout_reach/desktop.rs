@@ -167,6 +167,7 @@ fn surfaces() -> Vec<Surface> {
     // A script longer than the pane: the box grows to the buttons, which must stay in reach.
     all.push(Surface::new("pane Script, long script", vec![("ui.pane.script", Value::Null)], |a, _| a.ui.right == Some(RightPane::Script)));
     all.push(Surface::new("Script window", vec![("ui.script.window", json!({"detached": true}))], |a, _| a.workflow.script_window.out));
+    all.push(Surface::new("table window", vec![table.clone(), ("ui.table.window", json!({"detached": true}))], |a, _| a.table.window.out));
     let open_assistant = || vec![("ui.pane.assistant", Value::Null)];
     all.push(Surface::new("assistant model and agents menu", open_assistant(), |a, _| {
         a.ui.right == Some(RightPane::Assistant) && !crate::agentthreads::in_pane(a)
@@ -180,6 +181,14 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("assistant connect", vec![("ui.pane.assistant", json!({"connect": true}))], |a, _| {
         a.ui.right == Some(RightPane::Assistant) && a.connect.view
     }));
+    // The coordinate systems window has no command: the globe beside a box opens it, which the
+    // fixture does as that box would.
+    all.push(
+        Surface::new("coordinate systems window", vec![cities.clone(), ("ui.dialog", json!({"name": "projectProperties"}))], |_, ctx| {
+            crate::crsexplorer::is_open(ctx)
+        })
+        .then(|_, ctx| crate::crsexplorer::open_for(ctx, "projectProperties", crate::crspicker::Offer::All, "EPSG:2056")),
+    );
     all.push(
         Surface::new("connected agent approval", vec![], |_, ctx| {
             ctx.memory(|m| m.area_rect(Id::unique("connected_agent_approval")).is_some())

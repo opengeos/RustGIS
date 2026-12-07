@@ -740,8 +740,7 @@ pub(crate) const FINGER: f32 = 48.0;
 /// The width of a finger's strip's Cancel.
 const FINGER_CANCEL: f32 = 88.0;
 
-/// Restored local FlatGeobuf layers classify dates off the frame, including hidden maps.
-/// This status keeps progress and Cancel available until those scans finish.
+/// Shows progress and Cancel while local layers reopen off the frame, including hidden maps.
 #[cfg(not(target_arch = "wasm32"))]
 fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     let sources: Vec<_> = app
@@ -761,7 +760,9 @@ fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     sep(ui, t);
     ui.spinner();
     let mut cancel = size.cancel_first(ui, cancellable);
-    ui.label(egui::RichText::new(tl!("Reading dates…")).size(size.text).color(t.text_dim));
+    let label =
+        if sources.iter().any(|(source, _)| source.lidar_crs.is_some()) { tl!("Opening layers…") } else { tl!("Reading dates…") };
+    ui.label(egui::RichText::new(label).size(size.text).color(t.text_dim));
     let (done, total) =
         sources.iter().fold((0u64, 0u64), |(done, total), (_, (d, n, _))| (done.saturating_add(*d), total.saturating_add(*n)));
     if total > 0 && sources.iter().all(|(_, (_, n, _))| *n > 0) {
@@ -848,7 +849,7 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
     }
 }
 
-/// Whether a restored layer's dates are still being read ([`source_open_status`] shows them).
+/// Whether a restored local layer is still opening ([`source_open_status`] shows its progress).
 #[cfg(not(target_arch = "wasm32"))]
 fn sources_opening(app: &RustGisApp) -> bool {
     app.session.project.maps.iter().flat_map(|m| &m.layers).filter_map(|l| l.source.as_ref()).any(|s| s.opening_progress().is_some())
@@ -1173,24 +1174,25 @@ fn plain_undo(b: &crate::keymap::Binding) -> bool {
     b.command == "edit.undo" && (b.params.is_null() || b.params.as_object().is_some_and(serde_json::Map::is_empty))
 }
 
-/// The shortcuts of a window that holds only a part of the app, the Script editor's: those with
-/// Ctrl (⌘), as [`shortcuts`] takes them. A key without it, and the clipboard's, are the
-/// window's own, never the map's or the layers'.
-pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
+/// The shortcuts of a window that holds only a part of the app (the Script editor's, the attribute
+/// table's): those with Ctrl (⌘), as [`shortcuts`] takes them, acting as in `pane`, the part's,
+/// not the one last used in the main window. A key without it, and the clipboard's, are the
+/// window's own, never the map's or the layers': in the table's, Delete deletes its selected rows,
+/// as it does in the table under the map, unless a cell, a box or a menu has the key.
+pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: Pane) {
     if behind_a_dialog(app, ctx) {
         return;
     }
     let (typing, text_field) = (typing(app, ctx), ctx.text_edit_focused());
-    // The window is a pane of its own, as the Script pane is: not the one last used in the main
-    // window, whose rows or layers a key here would take.
-    let pane = Pane::Other;
+    let delete_rows =
+        pane == Pane::Table && !typing && !text_field && !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused()).is_none();
     let element = app.session.active_layout.is_some() && app.layout.selected.is_some();
     let sketching = sketch_takes_keys(app, typing || text_field);
     let mut run: Vec<(String, Value, Pane)> = Vec::new();
     let keymap = &app.ui.keymap;
     ctx.input_mut(|i| {
         for b in keymap.match_order() {
-            if !b.chord.command
+            if (!b.chord.command && !(delete_rows && b.command == "edit.delete"))
                 || crate::keymap::is_clipboard(b.chord)
                 || text_takes(Some(b.chord), typing, text_field)
                 || (b.command == "select.all" && select_all_left_alone(app, pane, typing || text_field))
@@ -1248,7 +1250,9 @@ fn typing(app: &RustGisApp, ctx: &egui::Context) -> bool {
         || crate::completion::menu_is_open(ctx)
         || crate::crspicker::list_is_open(ctx)
         || crate::searchbox::had_focus(&app.ui.search, pass)
-        || crate::table::had_focus(&app.table, pass)
+        // Not the pass count of the table's own window, once it holds the cells.
+        || ((!app.table.window.out || ctx.embed_viewports() || ctx.viewport_id() != egui::ViewportId::ROOT)
+            && crate::table::had_focus(&app.table, pass))
         // Not the pass count of the script's own window, once it holds the find bar.
         || ((!app.workflow.script_window.out || ctx.embed_viewports() || ctx.viewport_id() != egui::ViewportId::ROOT)
             && app.workflow.script_find.had_focus(pass))
@@ -1434,6 +1438,17 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             && let Some(dialog) = renames_view(app, pane)
         {
             let _ = app.run("ui.dialog", json!({"name": dialog}));
+            continue;
+        }
+        // In a layer's table, Delete is the toolbar's Delete selected rows: never a layout's
+        // element or the vertex being edited.
+        if pane == Pane::Table && id == "edit.delete" && !targeted_delete && app.session.table_layer.is_some() {
+            match why_disabled(app, id) {
+                Some(why) => cannot_run(app, tl_raw!("Delete"), tl_raw!(why)),
+                None => {
+                    let _ = app.run_by_user(id, p);
+                }
+            }
             continue;
         }
         // With Edit Vertices, Delete removes the chosen vertex rather than the feature.
