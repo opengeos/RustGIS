@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rustgis_data::raster::{ColorHint, Raster, cog};
+use rustgis_data::raster::{ColorHint, Raster};
 use web_time::Instant;
 
 use super::{AT_ONCE, BUDGET, Bands, Info, RETRY, TileState, fetch_all, get_tile, split, tiles, with_info};
@@ -694,7 +694,7 @@ mod tests {
     use super::*;
 
     use super::super::Tiles;
-    use rustgis_data::raster::cog::{Example, Level, Parse, Sparse, example_with, layout};
+    use rustgis_data::raster::cog::{self, Example, Level, Parse, Sparse, example_with, layout};
 
     #[test]
     fn remote_window_accounts_for_long_signed_tile_keys() {
