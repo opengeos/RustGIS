@@ -639,12 +639,13 @@ impl eframe::App for App {
         if self.0.wants_monitors()
             && let Some(window) = frame.winit_window()
         {
-            let ppp = ctx.pixels_per_point();
+            // Each in its own scale, as a window on it gives its position: a mixed-DPI desktop.
+            let zoom = ctx.zoom_factor();
             let monitors = window
                 .available_monitors()
                 .map(|m| {
                     let (at, size) = (m.position(), m.size());
-                    in_points((at.x, at.y), (size.width, size.height), ppp)
+                    in_points((at.x, at.y), (size.width, size.height), zoom * m.scale_factor() as f32)
                 })
                 .collect();
             self.0.set_monitors(monitors);

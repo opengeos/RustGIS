@@ -87,13 +87,21 @@ pub(crate) struct Detached {
     /// What the main window had up as the window's last pass ended: what comes up between two, a
     /// run's question, is told as what the window's own keys open.
     seen: Asked,
-    /// Where the system window was last, as saved: its outer position and its inner size.
-    saved: Option<Rect>,
-    /// Where the system window was opened this time: its builder keeps it while it is out, as a
+    /// Where the system window was last, as saved.
+    saved: Option<Place>,
+    /// Where the system window was opened this time: its builder keeps it while it is drawn, as a
     /// builder that changed would move the window back.
     placed: Option<(Option<Pos2>, Vec2)>,
     /// Where the window is now, and since when, until it has stayed there long enough to be saved.
-    moving: Option<(Rect, f64)>,
+    moving: Option<(Place, f64)>,
+}
+
+/// Where a system window was: its outer position, where the system reports one (Wayland
+/// doesn't), and its inner size, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Place {
+    pos: Option<Pos2>,
+    size: Vec2,
 }
 
 /// The saved windows as read, and the monitors the desktop app reports.
@@ -103,8 +111,27 @@ pub(crate) struct Saved {
     all: Map<String, Value>,
     /// [`PREF`] couldn't be read: it is never saved over.
     unreadable: bool,
-    /// The monitors, in points, while a window is to be placed; `None` where they aren't known.
+    /// The monitors, in points, for the windows placed this frame; `None` where they aren't known.
     monitors: Option<Vec<Rect>>,
+    /// The parts whose entries are still to be saved: another copy of the app had the
+    /// preferences busy.
+    pending: Vec<&'static str>,
+    /// When to try those again.
+    retry_at: f64,
+}
+
+#[cfg(test)]
+impl Detached {
+    pub(crate) fn forget_place_for_tests(&mut self) {
+        self.placed = None;
+    }
+}
+
+#[cfg(test)]
+impl Saved {
+    pub(crate) fn monitors_for_tests(&self) -> Option<&[Rect]> {
+        self.monitors.as_deref()
+    }
 }
 
 /// The window's id among the app's viewports.
@@ -140,6 +167,12 @@ pub(crate) fn in_system_window<P: Part>(app: &RustGisApp, ctx: &egui::Context) -
 pub(crate) fn show<P: Part>(app: &mut RustGisApp, ctx: &egui::Context) {
     if P::state_ref(app).out && P::shown(app) {
         window::<P>(app, ctx);
+    } else if P::state_ref(app).placed.is_some() {
+        // Out, with nothing to show (the table closed): the system window is gone, and the next
+        // one opens where this one was last.
+        if settle(P::state(app)) {
+            save::<P>(app);
+        }
     }
     P::state(app).forward = false;
     let Some(out) = P::state(app).asked.take() else { return };
@@ -148,16 +181,39 @@ pub(crate) fn show<P: Part>(app: &mut RustGisApp, ctx: &egui::Context) {
     if !out {
         w.seen = Asked::default();
         w.refocus = false;
-        w.placed = None;
-        // Moved and attached before it settled: where it was is kept all the same.
-        if let Some((at, _)) = w.moving.take() {
-            w.saved = Some(at);
-        }
+        settle(w);
         app.ui.field_menu.forget(viewport::<P>());
     }
     P::moved(app, out);
-    save(app);
+    save::<P>(app);
     ctx.request_repaint();
+}
+
+/// The system window gone: where it was, moved and gone before it settled, is kept all the same,
+/// and the next one is placed again. Whether that changed what is saved.
+fn settle(w: &mut Detached) -> bool {
+    w.placed = None;
+    let Some((at, _)) = w.moving.take() else { return false };
+    w.saved = Some(at);
+    true
+}
+
+/// What every frame does once the parts' windows are drawn: the monitors given for them are
+/// forgotten, as they may change before the next opens, and settings left to save while another
+/// copy of the app had them busy are tried again, every two seconds.
+pub(crate) fn end_frame(app: &mut RustGisApp, ctx: &egui::Context) {
+    app.ui.detached.monitors = None;
+    if app.ui.detached.pending.is_empty() {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    if now >= app.ui.detached.retry_at {
+        flush(app);
+        app.ui.detached.retry_at = now + 2.0;
+    }
+    if !app.ui.detached.pending.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+    }
 }
 
 fn window<P: Part>(app: &mut RustGisApp, ctx: &egui::Context) {
@@ -303,15 +359,14 @@ fn place<P: Part>(app: &mut RustGisApp, main: Option<Rect>) -> (Option<Pos2>, Ve
         return placed;
     }
     let saved = P::state_ref(app).saved;
-    let size = saved.map_or(Vec2::from(P::SIZE), |s| s.size().max(Vec2::from(P::MIN_SIZE)));
-    let pos = match saved {
-        Some(s) if on_a_monitor(s.min, size, app.ui.detached.monitors.as_deref()) => Some(s.min),
+    let size = saved.map_or(Vec2::from(P::SIZE), |s| s.size.max(Vec2::from(P::MIN_SIZE)));
+    let pos = match saved.and_then(|s| s.pos) {
+        Some(pos) if on_a_monitor(pos, size, app.ui.detached.monitors.as_deref()) => Some(pos),
         Some(_) => main.map(|m| m.center() - size / 2.0),
-        // Never moved: where the system puts a new window.
+        // Never moved, or no position given (Wayland): where the system puts a new window.
         None => None,
     };
     P::state(app).placed = Some((pos, size));
-    app.ui.detached.monitors = None;
     (pos, size)
 }
 
@@ -327,18 +382,24 @@ fn on_a_monitor(pos: Pos2, size: Vec2, monitors: Option<&[Rect]>) -> bool {
 }
 
 /// Follows where the system window is (from inside its pass), and saves it once it has stayed
-/// there for [`SETTLE_SECONDS`]. Minimized or maximized, the place it had is kept.
+/// there for [`SETTLE_SECONDS`]. Minimized or maximized, the place it had is kept. Where the
+/// system gives no position (Wayland), its size is still kept.
 fn follow_place<P: Part>(app: &mut RustGisApp, ctx: &egui::Context) {
-    let (outer, inner, minimized, maximized, now) = ctx.input(|i| {
+    let (outer, inner, minimized, maximized, now, shown) = ctx.input(|i| {
         let v = i.viewport();
-        (v.outer_rect, v.inner_rect, v.minimized, v.maximized, i.time)
+        (v.outer_rect, v.inner_rect, v.minimized, v.maximized, i.time, i.viewport_rect())
     });
-    let (Some(outer), Some(inner)) = (outer, inner) else { return };
-    if minimized == Some(true) || maximized == Some(true) || !outer.min.is_finite() || !inner.size().is_finite() {
+    if minimized == Some(true) || maximized == Some(true) {
         return;
     }
-    let at = Rect::from_min_size(outer.min.round(), inner.size().round());
+    let size = inner.map_or(shown.size(), |r| r.size());
+    if !size.is_finite() || size.x < 1.0 || size.y < 1.0 {
+        return;
+    }
     let w = P::state(app);
+    // No position given (Wayland): the one saved, if any, is kept.
+    let pos = outer.map(|r| r.min.round()).filter(|p| p.is_finite()).or(w.saved.and_then(|s| s.pos));
+    let at = Place { pos, size: size.round() };
     if w.saved == Some(at) {
         w.moving = None;
         return;
@@ -348,7 +409,7 @@ fn follow_place<P: Part>(app: &mut RustGisApp, ctx: &egui::Context) {
             if now - since >= SETTLE_SECONDS {
                 w.saved = Some(at);
                 w.moving = None;
-                save(app);
+                save::<P>(app);
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(SETTLE_SECONDS));
             }
@@ -364,8 +425,11 @@ fn follow_place<P: Part>(app: &mut RustGisApp, ctx: &egui::Context) {
 fn entry(w: &Detached) -> Value {
     let mut e = json!({"out": w.out});
     if let (Some(s), Some(o)) = (w.saved, e.as_object_mut()) {
-        for (k, v) in [("x", s.min.x), ("y", s.min.y), ("w", s.width()), ("h", s.height())] {
-            o.insert(k.into(), json!(v));
+        o.insert("w".into(), json!(s.size.x));
+        o.insert("h".into(), json!(s.size.y));
+        if let Some(pos) = s.pos {
+            o.insert("x".into(), json!(pos.x));
+            o.insert("y".into(), json!(pos.y));
         }
     }
     e
@@ -376,24 +440,57 @@ fn read_entry(w: &mut Detached, e: Option<&Value>) {
     let Some(e) = e else { return };
     w.out = e.get("out").and_then(Value::as_bool).unwrap_or(false);
     let n = |k: &str| e.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && v.abs() < 1.0e6).map(|v| v as f32);
-    w.saved = match (n("x"), n("y"), n("w"), n("h")) {
-        (Some(x), Some(y), Some(width), Some(height)) if width > 0.0 && height > 0.0 => {
-            Some(Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height)))
-        }
+    let pos = n("x").zip(n("y")).map(|(x, y)| egui::pos2(x, y));
+    w.saved = match (n("w"), n("h")) {
+        (Some(width), Some(height)) if width > 0.0 && height > 0.0 => Some(Place { pos, size: egui::vec2(width, height) }),
         _ => None,
     };
 }
 
-/// Saves which parts are out and where their windows were, with the parts this version doesn't
-/// know as they were read.
-fn save(app: &RustGisApp) {
-    if app.ui.detached.unreadable {
+/// Saves whether part `P` is out and where its window was. On the desktop, only its entry is
+/// changed in what is saved now, which another copy of the app may have changed since; where one
+/// copy keeps the settings (the browser), the whole preference is saved, with the parts this
+/// version doesn't know as they were read.
+fn save<P: Part>(app: &mut RustGisApp) {
+    if app.ui.detached.unreadable || app.embedded {
         return;
     }
-    let mut all = app.ui.detached.all.clone();
-    all.insert(crate::scriptwindow::Script::KEY.into(), entry(&app.workflow.script_window));
-    all.insert(crate::table::Window::KEY.into(), entry(&app.table.window));
-    app.save_pref(PREF, &Value::Object(all).to_string());
+    let e = entry(P::state_ref(app));
+    app.ui.detached.all.insert(P::KEY.into(), e);
+    if app.services.update_pref.is_none() {
+        app.save_pref(PREF, &Value::Object(app.ui.detached.all.clone()).to_string());
+        return;
+    }
+    if !app.ui.detached.pending.contains(&P::KEY) {
+        app.ui.detached.pending.push(P::KEY);
+    }
+    flush(app);
+}
+
+/// Saves the entries of the parts still to be saved into what is saved now. Busy (another copy of
+/// the app saving), they wait for [`end_frame`]; a preference that isn't one this version can
+/// read is left as it is.
+fn flush(app: &mut RustGisApp) {
+    let Some(update) = app.services.update_pref.as_ref() else { return };
+    let parts: Vec<(&str, Value)> =
+        app.ui.detached.pending.iter().filter_map(|k| app.ui.detached.all.get(*k).map(|e| (*k, e.clone()))).collect();
+    if parts.is_empty() {
+        return;
+    }
+    let done = update(PREF, &mut |now| {
+        let mut all = match now.filter(|t| !t.trim().is_empty()).map(serde_json::from_str::<Value>) {
+            None => Map::new(),
+            Some(Ok(Value::Object(all))) => all,
+            Some(_) => return None,
+        };
+        for (k, e) in &parts {
+            all.insert((*k).to_string(), e.clone());
+        }
+        Some(Value::Object(all).to_string())
+    });
+    if done != crate::PrefUpdate::Busy {
+        app.ui.detached.pending.clear();
+    }
 }
 
 /// Reads [`PREF`] as the app starts (`text`, as saved): the parts that were out are out again,
@@ -418,15 +515,21 @@ impl RustGisApp {
     /// Whether a window of its own is about to open, and its saved place is to be checked against
     /// the monitors: the desktop app then gives them ([`Self::set_monitors`]).
     pub fn wants_monitors(&self) -> bool {
-        let opening = |w: &Detached| w.out && w.placed.is_none() && w.saved.is_some();
-        self.ui.detached.monitors.is_none() && (opening(&self.workflow.script_window) || opening(&self.table.window))
+        self.ui.detached.monitors.is_none() && (opening::<crate::scriptwindow::Script>(self) || opening::<crate::table::Window>(self))
     }
 
-    /// The monitors, each in points as the main window's position is given (`outer_rect`), for
-    /// the window about to open: a saved place off all of them isn't used.
+    /// The monitors, each in points as a window's position is given (`outer_rect`), for the
+    /// windows opening this frame: a saved place off all of them isn't used. Forgotten as the
+    /// frame ends.
     pub fn set_monitors(&mut self, monitors: Vec<Rect>) {
         self.ui.detached.monitors = Some(monitors);
     }
+}
+
+/// Whether part `P`'s system window opens this frame at a saved position.
+fn opening<P: Part>(app: &RustGisApp) -> bool {
+    let w = P::state_ref(app);
+    w.out && w.placed.is_none() && w.saved.is_some_and(|s| s.pos.is_some()) && P::shown(app)
 }
 
 #[cfg(test)]
@@ -453,15 +556,17 @@ mod tests {
         let main = Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1600.0, 900.0));
         let monitor = vec![Rect::from_min_size(Pos2::ZERO, egui::vec2(1920.0, 1080.0))];
         let mut app = RustGisApp::with_sample();
-        app.table.window.saved = Some(Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(700.0, 400.0)));
+        app.table.window.saved = Some(Place { pos: Some(egui::pos2(300.0, 200.0)), size: egui::vec2(700.0, 400.0) });
         app.table.window.out = true;
+        app.session.table_layer = app.session.map().layers.first().map(|l| l.id);
         assert!(app.wants_monitors());
         app.set_monitors(monitor.clone());
         assert_eq!(place::<Window>(&mut app, Some(main)), (Some(egui::pos2(300.0, 200.0)), egui::vec2(700.0, 400.0)));
-        // Decided once, while it is out.
+        // Decided once, while it is drawn.
+        app.ui.detached.monitors = None;
         assert!(!app.wants_monitors());
         let mut app = RustGisApp::with_sample();
-        app.table.window.saved = Some(Rect::from_min_size(egui::pos2(2100.0, 200.0), egui::vec2(700.0, 400.0)));
+        app.table.window.saved = Some(Place { pos: Some(egui::pos2(2100.0, 200.0)), size: egui::vec2(700.0, 400.0) });
         app.set_monitors(monitor);
         assert_eq!(place::<Window>(&mut app, Some(main)), (Some(main.center() - egui::vec2(350.0, 200.0)), egui::vec2(700.0, 400.0)));
         // Never moved: where the system puts it, as large as the part likes.
@@ -471,15 +576,17 @@ mod tests {
 
     #[test]
     fn an_entry_reads_back_as_written() {
-        let w = Detached {
-            out: true,
-            saved: Some(Rect::from_min_size(egui::pos2(-1800.0, 40.0), egui::vec2(900.0, 520.0))),
-            ..Detached::default()
-        };
+        let place = Place { pos: Some(egui::pos2(-1800.0, 40.0)), size: egui::vec2(900.0, 520.0) };
+        let w = Detached { out: true, saved: Some(place), ..Detached::default() };
         let mut back = Detached::default();
         read_entry(&mut back, Some(&entry(&w)));
         assert!(back.out);
-        assert_eq!(back.saved, Some(Rect::from_min_size(egui::pos2(-1800.0, 40.0), egui::vec2(900.0, 520.0))));
+        assert_eq!(back.saved, Some(place));
+        // A size with no position (Wayland).
+        let place = Place { pos: None, size: egui::vec2(640.0, 480.0) };
+        let mut back = Detached::default();
+        read_entry(&mut back, Some(&entry(&Detached { saved: Some(place), ..Detached::default() })));
+        assert_eq!(back.saved, Some(place));
         // Junk: nothing out, no place.
         let mut junk = Detached::default();
         read_entry(&mut junk, Some(&json!({"out": "yes", "x": "a", "w": -3})));

@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
-use egui::{Event, Key, Modifiers, Pos2, Rect, ViewportEvent, ViewportId};
+use egui::{Event, Key, Modifiers, Pos2, Rect, ViewportCommand, ViewportEvent, ViewportId};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value as V};
@@ -25,7 +25,10 @@ struct Window {
     size: Option<egui::Vec2>,
     /// Where the system reports the window, and the time of the pass.
     outer: Option<Rect>,
+    /// The window's size where the system gives no rectangles.
+    screen: Option<egui::Vec2>,
     time: f64,
+    asked: Vec<(ViewportId, ViewportCommand)>,
 }
 
 thread_local! {
@@ -44,14 +47,15 @@ fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
 fn system_windows() {
     egui::Context::set_immediate_viewport_renderer(|ctx, mut window| {
         let id = window.ids.this;
-        let (events, close, outer, time) = WINDOW.with_borrow_mut(|w| {
+        let (events, close, outer, time, screen) = WINDOW.with_borrow_mut(|w| {
             w.position = window.builder.position;
             w.size = window.builder.inner_size;
-            (std::mem::take(&mut w.events), std::mem::take(&mut w.close), w.outer, w.time)
+            (std::mem::take(&mut w.events), std::mem::take(&mut w.close), w.outer, w.time, w.screen)
         });
         let mut input = egui::RawInput {
             viewport_id: id,
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0))),
+            // As large as it was asked to be, unless a test says otherwise.
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen.or(window.builder.inner_size).unwrap_or(egui::vec2(900.0, 520.0)))),
             focused: true,
             time: Some(time),
             events,
@@ -99,6 +103,7 @@ fn harness(app: RustGisApp, system: bool) -> (Harness<'static, RustGisApp>, u32)
             crate::chrome::shortcuts(app, &ctx);
             super::show(app, ui);
             super::show_window(app, &ctx);
+            crate::detach::end_frame(app, &ctx);
             crate::fieldmenu::show(app, &ctx);
         },
         app,
@@ -111,6 +116,9 @@ fn harness(app: RustGisApp, system: bool) -> (Harness<'static, RustGisApp>, u32)
 fn steps(h: &mut Harness<'static, RustGisApp>) {
     for _ in 0..4 {
         h.step();
+        // egui hands a child's requests out with the main window's.
+        let asked: Vec<_> = h.output().viewport_output.iter().flat_map(|(to, v)| v.commands.iter().map(|c| (*to, c.clone()))).collect();
+        WINDOW.with_borrow_mut(|w| w.asked.extend(asked));
     }
 }
 
@@ -289,8 +297,8 @@ fn the_window_is_remembered_with_where_it_was() {
     steps(&mut h);
     let entry = &last_saved(&saved)["table"];
     assert_eq!([&entry["x"], &entry["y"], &entry["w"], &entry["h"]], [&json!(2000.0), &json!(80.0), &json!(700.0), &json!(400.0)]);
-    // The Script's entry, with the table's, and a part a newer version saved is kept.
-    assert_eq!(last_saved(&saved)["script"]["out"], json!(false));
+    // Only the part that changed is written.
+    assert_eq!(last_saved(&saved).get("script"), None);
 
     // The next start: out again, where it was.
     let stored = json!({"table": entry, "chart": {"out": true}}).to_string();
@@ -309,18 +317,23 @@ fn the_window_is_remembered_with_where_it_was() {
 fn a_window_off_every_monitor_opens_over_the_main_window() {
     let stored = json!({"table": {"out": true, "x": 2000.0, "y": 80.0, "w": 700.0, "h": 400.0}}).to_string();
     let saved = Arc::new(Mutex::new(Vec::new()));
-    let mut app = with_prefs(&saved, Some(&stored));
-    assert!(app.wants_monitors());
-    // The second monitor unplugged: only the first is left.
-    app.set_monitors(vec![Rect::from_min_size(Pos2::ZERO, egui::vec2(1920.0, 1080.0))]);
+    let app = with_prefs(&saved, Some(&stored));
+    // No table to show yet: no window to place.
     assert!(!app.wants_monitors());
     let (mut h, _) = harness(app, true);
+    // The harness's first frames were in-app windows: the system window opens now.
+    h.state_mut().table.window.forget_place_for_tests();
+    assert!(h.state().wants_monitors());
+    // The second monitor unplugged: only the first is left.
+    h.state_mut().set_monitors(vec![Rect::from_min_size(Pos2::ZERO, egui::vec2(1920.0, 1080.0))]);
     steps(&mut h);
     // The harness's main window isn't placed: the system places the table's, as large as it was.
     assert_eq!(WINDOW.with_borrow(|w| (w.position, w.size)), (None, Some(egui::vec2(700.0, 400.0))));
     assert!(in_window("Alpha parcel"));
-    // Its place was decided: the monitors aren't asked again while it is out.
+    // Its place was decided: the monitors aren't asked again while it is drawn, and those given
+    // last are forgotten.
     assert!(!h.state().wants_monitors());
+    assert!(h.state().ui.detached.monitors_for_tests().is_none());
 }
 
 #[test]
@@ -337,4 +350,95 @@ fn the_table_window_has_its_own_id() {
     assert_ne!(crate::detach::viewport::<super::Window>(), ViewportId::ROOT);
     assert_ne!(crate::detach::viewport::<super::Window>(), crate::detach::viewport::<crate::scriptwindow::Script>());
     assert_eq!(super::Window::KEY, "table");
+}
+
+#[test]
+fn delete_in_the_window_deletes_the_selected_rows() {
+    let (mut h, id) = harness(RustGisApp::with_sample(), true);
+    h.state_mut().session.run("edit.enable", &json!({"on": true})).unwrap();
+    h.state_mut().session.run("select.rows", &json!({"layer": id, "rows": [2], "mode": "new"})).unwrap();
+    h.state_mut().session.active_layer = Some(id);
+    run(&mut h, "ui.table.window", json!({"detached": true}));
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(h.state().session.map().layer(id).unwrap().dataset.features.len(), 2);
+    assert!(!in_window("Other lot"));
+}
+
+#[test]
+fn opening_the_table_again_brings_its_window_forward() {
+    let (mut h, id) = harness(RustGisApp::with_sample(), true);
+    run(&mut h, "ui.table.window", json!({"detached": true}));
+    WINDOW.with_borrow_mut(|w| w.asked.clear());
+    run(&mut h, "table.open", json!({"layer": id}));
+    assert!(
+        WINDOW.with_borrow(|w| w
+            .asked
+            .iter()
+            .any(|(to, c)| *to == crate::detach::viewport::<super::Window>() && *c == ViewportCommand::Focus))
+    );
+}
+
+#[test]
+fn a_table_closed_and_opened_again_opens_where_its_window_was_moved() {
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let (mut h, id) = harness(with_prefs(&saved, None), true);
+    run(&mut h, "ui.table.window", json!({"detached": true}));
+    let there = Rect::from_min_size(egui::pos2(40.0, 60.0), egui::vec2(640.0, 380.0));
+    WINDOW.with_borrow_mut(|w| (w.outer, w.time) = (Some(there), 1.0));
+    steps(&mut h);
+    // Closed before the move settled: kept all the same.
+    h.state_mut().session.table_layer = None;
+    steps(&mut h);
+    assert_eq!(last_saved(&saved)["table"]["x"], json!(40.0));
+    h.state_mut().session.table_layer = Some(id);
+    steps(&mut h);
+    assert_eq!(WINDOW.with_borrow(|w| (w.position, w.size)), (Some(there.min), Some(there.size())));
+}
+
+#[test]
+fn without_a_position_the_size_is_still_kept() {
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let (mut h, _) = harness(with_prefs(&saved, None), true);
+    run(&mut h, "ui.table.window", json!({"detached": true}));
+    // Wayland gives no position, so egui has no window rectangles: the window's own size is kept.
+    WINDOW.with_borrow_mut(|w| (w.screen, w.time) = (Some(egui::vec2(610.0, 330.0)), 1.0));
+    steps(&mut h);
+    WINDOW.with_borrow_mut(|w| w.time = 2.0);
+    steps(&mut h);
+    let entry = &last_saved(&saved)["table"];
+    assert_eq!((&entry["w"], &entry["h"], entry.get("x")), (&json!(610.0), &json!(330.0), None));
+}
+
+#[test]
+fn another_copys_parts_are_kept_as_it_saved_them() {
+    // What another copy of the app saved since this one started: its Script window, on a monitor.
+    let stored = Arc::new(Mutex::new(json!({"script": {"out": true, "x": 5.0, "y": 6.0, "w": 700.0, "h": 600.0}}).to_string()));
+    let busy = Arc::new(Mutex::new(true));
+    let (keep, wait) = (stored.clone(), busy.clone());
+    let services = crate::Services {
+        update_pref: Some(Box::new(move |k, f| {
+            if *wait.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                return crate::PrefUpdate::Busy;
+            }
+            let mut now = keep.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match (k == crate::detach::PREF).then(|| f(Some(&now))).flatten() {
+                Some(v) => {
+                    *now = v;
+                    crate::PrefUpdate::Saved
+                }
+                None => crate::PrefUpdate::Unchanged,
+            }
+        })),
+        ..crate::Services::default()
+    };
+    let (mut h, _) = harness(RustGisApp::with_sample().with_services(services), true);
+    run(&mut h, "ui.table.window", json!({"detached": true}));
+    // Busy: tried again later.
+    *busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    WINDOW.with_borrow_mut(|w| w.time = 5.0);
+    h.input_mut().time = Some(10.0);
+    steps(&mut h);
+    let now: Value = serde_json::from_str(&stored.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).unwrap_or_default();
+    assert_eq!(now["table"]["out"], json!(true));
+    assert_eq!(now["script"]["x"], json!(5.0), "the other copy's Script window is kept");
 }

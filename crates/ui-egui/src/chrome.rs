@@ -1176,19 +1176,22 @@ fn plain_undo(b: &crate::keymap::Binding) -> bool {
 /// The shortcuts of a window that holds only a part of the app (the Script editor's, the attribute
 /// table's): those with Ctrl (⌘), as [`shortcuts`] takes them, acting as in `pane`, the part's,
 /// not the one last used in the main window. A key without it, and the clipboard's, are the
-/// window's own, never the map's or the layers'.
+/// window's own, never the map's or the layers': in the table's, Delete deletes its selected rows,
+/// as it does in the table under the map, unless a cell, a box or a menu has the key.
 pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: Pane) {
     if behind_a_dialog(app, ctx) {
         return;
     }
     let (typing, text_field) = (typing(app, ctx), ctx.text_edit_focused());
+    let delete_rows =
+        pane == Pane::Table && !typing && !text_field && !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused()).is_none();
     let element = app.session.active_layout.is_some() && app.layout.selected.is_some();
     let sketching = sketch_takes_keys(app, typing || text_field);
     let mut run: Vec<(String, Value, Pane)> = Vec::new();
     let keymap = &app.ui.keymap;
     ctx.input_mut(|i| {
         for b in keymap.match_order() {
-            if !b.chord.command
+            if (!b.chord.command && !(delete_rows && b.command == "edit.delete"))
                 || crate::keymap::is_clipboard(b.chord)
                 || text_takes(Some(b.chord), typing, text_field)
                 || (b.command == "select.all" && select_all_left_alone(app, pane, typing || text_field))

@@ -577,7 +577,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
 }
 
 /// The table's window, while it is out, and then a move asked for. A table opened while it is
-/// out comes forward in it.
+/// out comes forward in it: another one shown, or the same one opened again (`table.open`, which
+/// [`RustGisApp::run`] notes).
 pub(crate) fn show_window(app: &mut RustGisApp, ctx: &egui::Context) {
     let showing = (app.session.table_layer, app.session.table_standalone);
     if app.table.window.out && showing != app.table.window_showing && shown(app) {
