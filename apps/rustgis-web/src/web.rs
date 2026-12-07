@@ -674,11 +674,17 @@ fn read_bitmap(bitmap: &web_sys::ImageBitmap, w: u32, h: u32) -> Result<Vec<u8>,
 /// the user asked for have none (`cache::gives_up_when_stalled`).
 const STALL_MS: i32 = 30_000;
 
-/// What a step of a fetch waits for, or `None` once it has gone [`STALL_MS`] with nothing (the
-/// fetch is then aborted through `abort`).
+/// How long NASA's Harmony may take to answer at all: it makes the file it is asked for (a NISAR
+/// subset took 45 seconds) before it sends a byte, then the answer's parts come as any other's
+/// (#3884).
+const HARMONY_ANSWER_MS: i32 = 180_000;
+
+/// What a step of a fetch waits for, or `None` once it has gone `ms` with nothing (the fetch is
+/// then aborted through `abort`).
 async fn unless_stalled(
     step: js_sys::Promise,
     abort: Option<&web_sys::AbortController>,
+    ms: i32,
 ) -> Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>> {
     let Some(abort) = abort else { return Some(wasm_bindgen_futures::JsFuture::from(step).await) };
     let stalled = wasm_bindgen::JsValue::from_str("rustgis-stalled");
@@ -686,7 +692,7 @@ async fn unless_stalled(
     let handle = std::cell::Cell::new(None);
     let timer = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(w) = web_sys::window() {
-            handle.set(w.set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, STALL_MS, &marker).ok());
+            handle.set(w.set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, ms, &marker).ok());
         }
     });
     let raced = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::race(&js_sys::Array::of2(&step, &timer))).await;
@@ -856,15 +862,17 @@ async fn fetch_reached(
         let err = |e: wasm_bindgen::JsValue| {
             if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
         };
-        let stalled = || format!("{STALLED} {} seconds", STALL_MS / 1000);
+        // Harmony makes its file before it answers: its answer is waited for longer.
+        let answer_ms = if earthdata::answers_pages(&url) { HARMONY_ANSWER_MS } else { STALL_MS };
+        let stalled = |ms: i32| format!("{STALLED} {} seconds", ms / 1000);
         let result = async {
             // A refused fetch is an opaque TypeError ("Failed to fetch") by design. Keep its message
             // only on requests without a login: even a browser's error may repeat credentials.
-            let resp: web_sys::Response = unless_stalled(promise, abort.as_ref())
+            let resp: web_sys::Response = unless_stalled(promise, abort.as_ref(), answer_ms)
                 .await
                 .ok_or_else(|| {
                     diagnostics.timed_out();
-                    stalled()
+                    stalled(answer_ms)
                 })?
                 .map_err(|e| {
                     // A NASA file server that refuses every web page: where to read it instead.
@@ -946,9 +954,9 @@ async fn fetch_reached(
                 loop {
                     // Headers came and then the body stalled: given up as a fetch that doesn't answer.
                     // (Aborting the fetch has cancelled its body too.)
-                    let Some(chunk) = unless_stalled(reader.read(), abort.as_ref()).await else {
+                    let Some(chunk) = unless_stalled(reader.read(), abort.as_ref(), STALL_MS).await else {
                         diagnostics.timed_out();
-                        return Err(stalled());
+                        return Err(stalled(STALL_MS));
                     };
                     let chunk = chunk.map_err(err)?;
                     if js_sys::Reflect::get(&chunk, &"done".into()).ok().and_then(|d| d.as_bool()).unwrap_or(true) {
