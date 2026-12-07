@@ -551,9 +551,7 @@ fn draw_in_place_region(
                     *cols = (cols.0.max(whole_cols.0), cols.1.min(whole_cols.1));
                 }
             }
-            cols.iter()
-                .all(|cols| rustgis_tiles::cog::raster::fits_with_info(&info, address, level, *cols, rows, &read))
-                .then_some((cols, rows))
+            rustgis_tiles::cog::raster::fits_ranges_with_info(&info, address, level, &cols, rows, &read).then_some((cols, rows))
         };
         let full = pad(l);
         if let Some((cols, rows)) = part(full) {
@@ -2854,6 +2852,59 @@ mod tests {
         let mut two = east.clone();
         two.bands.push(two.bands[0].clone());
         assert!(joined_at_seam(&west, &two).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_remote_cog_window_checks_both_sides_of_the_seam_before_fetching() {
+        use rustgis_data::raster::cog::{Example, example_with};
+        use rustgis_tiles::cache;
+        use rustgis_tiles::cog::{area, raster};
+
+        if !test_with_small_tile_cache("raster::tests::a_remote_cog_window_checks_both_sides_of_the_seam_before_fetching") {
+            return;
+        }
+        // Inflate the first IFD's four sparse tiles without inflating the fixture. Each
+        // longitude piece needs two decoded 16-band float tiles, or 32 MiB. Together
+        // they need 64 MiB, over the 48 MiB window budget.
+        let mut bytes = example_with(&Example { size: 64, tile: 32, bands: 16, global: Some(0.0), ..Example::default() });
+        let u32_at = |data: &[u8], at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        let ifd = u32_at(&bytes, 4) as usize;
+        let tags = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
+        for tag in (ifd + 2..ifd + 2 + tags * 12).step_by(12) {
+            match u16::from_le_bytes(bytes[tag..tag + 2].try_into().unwrap()) {
+                256 | 257 => bytes[tag + 8..tag + 12].copy_from_slice(&1024u32.to_le_bytes()),
+                322 | 323 => bytes[tag + 8..tag + 12].copy_from_slice(&512u32.to_le_bytes()),
+                325 => {
+                    let at = u32_at(&bytes, tag + 8) as usize;
+                    bytes[at..at + 16].fill(0);
+                }
+                33550 => {
+                    let at = u32_at(&bytes, tag + 8) as usize;
+                    bytes[at..at + 8].copy_from_slice(&(360f64 / 1024.).to_le_bytes());
+                    bytes[at + 8..at + 16].copy_from_slice(&(180f64 / 1024.).to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+        cache::set_fetcher(move |url, done| {
+            let (start, end) = cache::split_range(&url).1.unwrap();
+            done(Ok(bytes[start as usize..((end + 1) as usize).min(bytes.len())].to_vec()));
+        });
+        let url = "https://seam-window.invalid/world.tif";
+        let info = area::info_blocking(url).unwrap();
+        assert!(raster::fits_with_info(&info, url, 0, (0, 32), (480, 544), &[0]));
+        assert!(raster::fits_with_info(&info, url, 0, (992, 1024), (480, 544), &[0]));
+        let mut held = crate::testing::grid(Crs::LonLat, (0.0, 90.0), 360.0 / 512., (512, 512), |_, _| 1.).unwrap();
+        held.transform.pixel_height = -180.0 / 512.;
+        held.overview = Some((1024, 1024));
+        let view = View { width: 96., height: 96., pixels_per_point: 1., camera: Camera::new(Coord::new(0., 0.), 20_000.), sky: false };
+        let mut pm = Pixmap::new(96, 96).unwrap();
+        let style = RasterStyle::default_for(&held);
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        let answer = draw_in_place(&mut pm, url, &held, &style, None, &view, 1., false, place, Lights::default());
+        assert!(answer.is_err_and(|e| e == TOO_LARGE), "the combined seam window must be refused");
+        assert_eq!(raster::asked(url, 0), 0, "the oversized level must not fetch any tiles");
     }
 
     #[test]

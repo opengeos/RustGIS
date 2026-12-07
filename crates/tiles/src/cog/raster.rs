@@ -313,17 +313,40 @@ pub fn fits(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands: 
 
 /// Tests the view against the same header used to choose its level and read its tiles.
 pub fn fits_with_info(info: &Info, url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands: &[usize]) -> bool {
+    fits_ranges_with_info(info, url, level, &[cols], rows, bands)
+}
+
+/// Tests all the pieces of one view against one cache budget. A view that wraps at the seam
+/// supplies two column ranges; a tile column touched by both is charged once.
+pub fn fits_ranges_with_info(info: &Info, url: &str, level: usize, cols: &[(u32, u32)], rows: (u32, u32), bands: &[usize]) -> bool {
     let Some(l) = info.layout.levels.get(level) else {
         return false;
     };
-    if (cols.1.saturating_sub(cols.0) as usize).saturating_mul(rows.1.saturating_sub(rows.0) as usize) > WINDOW_SAMPLES {
+    let (first, second) = match cols {
+        [first] => (*first, (0, 0)),
+        [first, second] => (*first, *second),
+        _ => return false,
+    };
+    let len = |(lo, hi): (u32, u32)| hi.saturating_sub(lo) as usize;
+    let width = len(first).max(len(second));
+    if width.saturating_mul(len(rows)) > WINDOW_SAMPLES {
         return false;
     }
-    let decoded = info.estimated_decoded_tile_bytes(l);
-    // Count the in-bounds tiles before allocating any keys. A chunky tile supplies all bands.
-    let axis = |(lo, hi): (u32, u32), size: u32, step: u32| hi.min(size).div_ceil(step.max(1)).saturating_sub(lo / step.max(1)) as usize;
+    // Count the in-bounds columns and rows before allocating any keys.
+    let axis = |(lo, hi): (u32, u32), size: u32, step: u32| {
+        let hi = hi.min(size);
+        let step = step.max(1);
+        if lo < hi { (lo / step, hi.div_ceil(step)) } else { (0, 0) }
+    };
+    let first = axis(first, l.width, l.tile_width);
+    let second = axis(second, l.width, l.tile_width);
+    let shared = len((first.0.max(second.0), first.1.min(second.1)));
+    let columns = (len(first) - shared).saturating_add(len(second));
+    let rows = len(axis(rows, l.height, l.tile_height));
+    // A chunky tile supplies all bands; a planar tile supplies one distinct band.
     let planes = if info.layout.planar { bands.iter().collect::<HashSet<_>>().len() } else { usize::from(!bands.is_empty()) };
-    let n = axis(cols, l.width, l.tile_width).saturating_mul(axis(rows, l.height, l.tile_height)).saturating_mul(planes);
+    let n = columns.saturating_mul(rows).saturating_mul(planes);
+    let decoded = info.estimated_decoded_tile_bytes(l);
     n.saturating_mul(super::cache_entry_bytes(split(url).0, decoded)) <= super::tile_budget() / 2
 }
 
@@ -452,8 +475,7 @@ pub fn protect_window(info: &Info, url: &str, level: usize, cols: &[(u32, u32)],
         || crate::cache::check_still(&crate::cache::current_still()).is_err()
         || info.reach > crate::cache::ceiling_for(file)
         || crate::logins::check(file).is_err()
-        || !matches!(cols.len(), 1 | 2)
-        || !cols.iter().all(|&cols| fits_with_info(info, file, level, cols, rows, bands))
+        || !fits_ranges_with_info(info, file, level, cols, rows, bands)
     {
         return;
     }
@@ -765,6 +787,47 @@ mod tests {
         let rejected = window_with_info(&info, &file, 0, (0, 3072), (0, 3072), &[0], ColorHint::Gray);
         assert!(rejected.is_err_and(|e| e.contains("too large")));
         assert_eq!(asked(&file, 0), 0, "an oversized window must be refused before requesting any tiles");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_seam_window_protects_only_a_fitting_union_of_chunks() {
+        const CHILD: &str = "RUSTGIS_TEST_SEAM_CACHE_BUDGET";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cog::raster::tests::a_seam_window_protects_only_a_fitting_union_of_chunks"])
+                .env(CHILD, "1")
+                .env(rustgis_data::memory::OVERRIDE, (384 << 20).to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("rustgis-cog-visible-seam-{}.tif", std::process::id()));
+        let file = example_with(&Example { size: 64, tile: 32, bands: 16, wide: true, global: Some(0.), ..Example::default() });
+        std::fs::write(&path, &file).unwrap();
+        let mut info = info_of(file);
+        info.revision
+            .set(super::super::LocalRevision {
+                file: rustgis_data::raster::FileRevision::of(&path).unwrap(),
+                pam: rustgis_data::raster::pam::Snapshot::capture(&path).unwrap(),
+            })
+            .unwrap();
+        let level = &mut info.layout.levels[0];
+        (level.width, level.height, level.tile_width, level.tile_height) = (1024, 1024, 512, 512);
+        let url = path.to_str().unwrap();
+        let rows = (480, 544);
+        assert!(fits_with_info(&info, url, 0, (0, 32), rows, &[0]));
+        assert!(fits_with_info(&info, url, 0, (992, 1024), rows, &[0]));
+        protect_window(&info, url, 0, &[(0, 32), (992, 1024)], rows, &[0]);
+        assert!(!tiles().lock().unwrap().visible.contains_key(url), "the combined seam window is too large to protect");
+        // Two ranges touching the same tile column must count that column only once.
+        protect_window(&info, url, 0, &[(0, 32), (480, 512)], rows, &[0]);
+        let shown = &tiles().lock().unwrap().visible[url].0.chunks;
+        assert_eq!(shown, &[0, 2].into_iter().collect());
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A file's info, as reading its header gives it.
