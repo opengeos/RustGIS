@@ -353,15 +353,23 @@ impl GeoJsonSource {
             if !matches {
                 continue;
             }
-            if rows.is_whole()
-                && let Some(place) = self.places.get(i as usize)
-                && place.len as usize > buf.capacity()
-            {
+            let Some(place) = self.places.get(i as usize) else {
+                batch.skipped += 1;
+                continue;
+            };
+            if rows.is_whole() {
                 let size = place.len as usize;
-                rows.check_workspace(block(f.capacity()).saturating_add(block(buf.capacity())).saturating_add(block(size)))?;
-                buf.try_reserve_exact(size - buf.len()).map_err(|_| bad("not enough memory for a feature's text"))?;
+                // Keep the usual buffer across similar records. Release a much larger one
+                // before checking the workspace for this feature's text and decoded values.
+                if buf.capacity() >= BUFFER && buf.capacity() > size.saturating_add(size / 2) {
+                    buf = Vec::new();
+                }
+                if size > buf.capacity() {
+                    rows.check_workspace(block(f.capacity()).saturating_add(block(buf.capacity())).saturating_add(block(size)))?;
+                    buf.try_reserve_exact(size - buf.len()).map_err(|_| bad("not enough memory for a feature's text"))?;
+                }
             }
-            if !self.places.get(i as usize).is_some_and(|place| load_place(&mut f, &mut pos, &mut buf, place)) {
+            if !load_place(&mut f, &mut pos, &mut buf, place) {
                 batch.skipped += 1;
                 continue;
             }
