@@ -58,6 +58,16 @@ fn not_applied(s: &Session, mark: u64) -> bool {
     s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedScale) && n.text.contains("not applied"))
 }
 
+/// Whether a notice since `mark` says values were dropped.
+fn dropped(s: &Session, mark: u64) -> bool {
+    s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedValue))
+}
+
+/// The centre of pixel (`x`, `y`) of a [`scaled_file`] `size` pixels a side.
+fn pixel(x: u32, y: u32, size: u32) -> (f64, f64) {
+    (10.0 + (f64::from(x) + 0.5) / f64::from(size), 46.0 - (f64::from(y) + 0.5) / f64::from(size))
+}
+
 /// Band 1's value at (`lon`, `lat`), as identify gives it.
 fn identified(s: &mut Session, lon: f64, lat: f64) -> String {
     let v = s.run("identify", &json!({"lon": lon, "lat": lat, "mode": "visible"})).unwrap();
@@ -116,8 +126,17 @@ fn a_tiled_file_read_in_place_is_in_physical_units() {
     let (a, b) = (zoomed_in(&mut s), zoomed_in(&mut whole));
     let near = red_difference(&a, &b);
     assert!(near < 2.0, "the map draws the same values: {near}");
-    // Identify gives the value in physical units, as for the file held whole.
+    // With no stretch, as the type each declares says: the window drawn is typed as the overview.
+    for t in [&mut s, &mut whole] {
+        t.run("raster.stretch", &json!({"layer": "aeti", "type": "none"})).unwrap();
+    }
+    let (a, b) = (zoomed_in(&mut s), zoomed_in(&mut whole));
+    let near = red_difference(&a, &b);
+    assert!(near < 2.0, "the map draws the same values unstretched: {near}");
+    // Identify gives the value in physical units, as for the file held whole, with nothing lost.
+    let mark = s.notice_mark();
     assert_eq!(identified(&mut s, 10.3, 45.7), identified(&mut whole, 10.3, 45.7));
+    assert!(!dropped(&s, mark), "{:?}", s.notices_since(mark));
     // So do a spectral profile at a point and a zone's mean (after the zone layer is added below).
     let spectral = |s: &mut Session, p: Value| s.run("raster.spectral", &p).unwrap()["values"][0].as_f64().unwrap();
     let at = json!({"layer": "aeti", "lon": 10.3, "lat": 45.7});
@@ -137,8 +156,10 @@ fn a_tiled_file_read_in_place_is_in_physical_units() {
         let at = out.fields.iter().position(|f| f.name.ends_with("_mean")).unwrap();
         out.value(0, at).as_f64().unwrap()
     };
+    let mark = s.notice_mark();
     let (m, w) = (mean(&mut s), mean(&mut whole));
     assert!((m - w).abs() < 1e-3 && m < 25.6, "{m} {w}");
+    assert!(!dropped(&s, mark), "{:?}", s.notices_since(mark));
     let zone = json!({"layer": "aeti", "zone": "zone"});
     let (z, zw) = (spectral(&mut s, zone.clone()), spectral(&mut whole, zone));
     assert!((z - zw).abs() < 1e-3 && z < 25.6, "{z} {zw}");
@@ -203,4 +224,70 @@ fn a_cog_read_in_place_by_its_address_is_in_physical_units() {
     draw_until(&mut s, stored);
     assert!(!raster(&s, "stored").scaled && raster(&s, "stored").data.as_ref().unwrap().data_type == "UInt8");
     assert!(not_applied(&s, mark), "{:?}", s.notices_since(mark));
+}
+
+/// A file rewritten with another scale since it was read in place is read as it now says:
+/// identify and a spectral profile scale its values by the scale its header gives now.
+#[test]
+fn a_file_rewritten_since_it_was_read_in_place_is_scaled_as_it_now_says() {
+    let d = dir("rewritten");
+    let path = scaled_file(&d);
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    assert!(raster(&s, "aeti").tiled);
+    // Pixel (100, 50) stores 150: 15 at a scale of 0.1.
+    let (lon, lat) = pixel(100, 50, 2048);
+    assert_eq!(identified(&mut s, lon, lat), "\"15\"");
+    let bytes = example_with(&Example { size: 2048, tile: 512, scaled: true, scale: Some(0.2), ..Example::default() });
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(identified(&mut s, lon, lat), "\"30\"");
+    let at = json!({"layer": "aeti", "lon": lon, "lat": lat});
+    let v = s.run("raster.spectral", &at).unwrap()["values"][0].as_f64().unwrap();
+    assert!((v - 30.0).abs() < 1e-4, "{v}");
+}
+
+/// What scaling takes away from the values read from a file read in place is said, with its code,
+/// once: identify of a pixel scaled onto the no-data value, and a tool reading the file. A pixel
+/// scaled to a value says nothing.
+#[test]
+fn values_scaled_onto_no_data_in_place_are_said() {
+    let d = dir("landed");
+    let path = d.0.join("signed.tif");
+    // Signed bytes, no-data −128, (x + y) % 100 − 50 a pixel: −50 × 2.56 is −128.
+    let e = Example { size: 2048, tile: 512, int8: true, scaled: true, scale: Some(2.56), ..Example::default() };
+    std::fs::write(&path, example_with(&e)).unwrap();
+    let path = path.display().to_string();
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path, "name": "aeti"})).unwrap();
+    }
+    assert!(raster(&s, "aeti").tiled && raster(&s, "aeti").scaled);
+    // A pixel scaled to a value: nothing said.
+    let (lon, lat) = pixel(50, 51, 2048);
+    let mark = s.notice_mark();
+    assert_ne!(identified(&mut s, lon, lat), "\"NoData\"");
+    assert!(!dropped(&s, mark), "{:?}", s.notices_since(mark));
+    // One scaled onto no-data: none, said.
+    let (lon, lat) = pixel(50, 50, 2048);
+    let mark = s.notice_mark();
+    assert_eq!(identified(&mut s, lon, lat), "\"NoData\"");
+    let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedValue)).collect();
+    assert!(said.len() == 1 && said[0].text.contains("1 value(s) scaled onto the no-data value"), "{said:?}");
+    // A tool reading the file says those its read lost, once.
+    let zone = d.0.join("zone.geojson");
+    std::fs::write(
+        &zone,
+        r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"id": 1},
+            "geometry": {"type": "Polygon", "coordinates": [[[10.1, 45.1], [10.6, 45.1], [10.6, 45.6], [10.1, 45.6], [10.1, 45.1]]]}}]}"#,
+    )
+    .unwrap();
+    s.run("layer.addData", &json!({"path": zone.display().to_string(), "name": "zone"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("gp.run", &json!({"tool": "zonalStats", "params": {"raster": "aeti", "polygons": "zone", "output": "stats"}})).unwrap();
+    let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedValue)).collect();
+    assert!(said.len() == 1 && said[0].text.contains("scaled onto the no-data value"), "{said:?}");
 }

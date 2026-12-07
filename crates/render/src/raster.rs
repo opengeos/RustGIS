@@ -368,23 +368,29 @@ pub(crate) fn draw_in_place(
     draw_in_place_region(pm, address, r, style, stats, view, opacity, full_res, place, light, None)
 }
 
-/// `part` of a file read in place (its bands, `read` of the file's, from the stored tiles) in the
-/// units of its overview `r`: each band scaled as the overview's was
-/// ([`Raster::applied_scales`](rustgis_data::raster::Raster::applied_scales)), so a layer in
-/// physical units is drawn with the values its stretch, classes and identify give, and the tile
-/// cache keeps one stored copy. Nothing for an overview left as stored. It runs where the map is
-/// drawn, on the UI thread in the desktop app, as the window is assembled: its work grows with
-/// the window, which is the view's size, not with the file.
-fn in_overview_units(part: &mut Raster, r: &Raster, read: &[usize]) {
+/// `part` of a file read in place (a window of its bands, from the stored tiles) in the units of
+/// its overview `r`: when the overview was put in physical units
+/// ([`Raster::applied_scales`](rustgis_data::raster::Raster::applied_scales)), each band scaled
+/// by `scalings`, the scale and offset the header the window was read with gives it (so a file
+/// rewritten since is drawn as it now says), and typed as the overview is, so a stretch, classes
+/// and identify see the values in the same units, and the tile cache keeps one stored copy.
+/// Nothing for an overview left as stored. It runs where the map is drawn, on the UI thread in
+/// the desktop app, as the window is assembled: its work grows with the window, which is the
+/// view's size, not with the file. Values scaled onto the no-data value aren't counted: drawing
+/// isn't a data path, and they are drawn as no-data, as they are read whole.
+fn in_overview_units(part: &mut Raster, r: &Raster, scalings: &[Option<rustgis_data::raster::pam::Scaling>]) {
     if r.applied_scales.is_empty() {
         return;
     }
     let nd = part.nodata.map(|v| v as f32);
-    for (band, b) in part.bands.iter_mut().zip(read) {
-        if let Some(Some(s)) = r.applied_scales.get(*b) {
-            rustgis_data::raster::scale_part(&mut band.data, *s, false, nd);
+    let whole = !part.data_type.starts_with("Float");
+    for (band, s) in part.bands.iter_mut().zip(scalings) {
+        if let Some(s) = s {
+            rustgis_data::raster::scale_part(&mut band.data, *s, whole, nd);
         }
     }
+    part.data_type.clone_from(&r.data_type);
+    part.sample_bits = r.sample_bits;
 }
 
 fn draw_in_place_region(
@@ -603,7 +609,7 @@ fn draw_in_place_region(
                 pending |= w.pending;
                 failed |= w.failed;
                 if let Some(part) = w.raster.as_mut() {
-                    in_overview_units(part, r, &read);
+                    in_overview_units(part, r, &w.scalings);
                 }
                 strips.push(w.raster);
             }

@@ -177,8 +177,8 @@ impl Input {
             let (raster, count) = match kept {
                 Some(k) => k,
                 None => {
-                    let (raster, count) = super::gp::read_tiled(name, path, scaled)?;
-                    let note = super::gp::ReadNote::of(name, &raster);
+                    let (raster, count, lost) = super::gp::read_tiled(name, path, scaled)?;
+                    let note = super::gp::ReadNote::of(name, &raster).losses(lost);
                     RUN_READS.with(|r| {
                         if let Some(read) = r.borrow_mut().as_mut() {
                             read.push(RunRead { path: Some(key), kept: Some((raster.clone(), count.clone())), note });
@@ -212,10 +212,10 @@ impl Input {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((name, path)) = self.file()
             && RUN_READS.with(|r| r.borrow().is_some())
-            && let Some((read, count)) = super::gp::read_tiled_part(name, path, part, share, &self.held)?
+            && let Some((read, count, lost)) = super::gp::read_tiled_part(name, path, part, share, &self.held)?
         {
             let rustgis_data::raster::PartRead { raster, at, grid, bounds, full } = read;
-            let note = super::gp::ReadNote::of_part(name, &raster, (grid.1, grid.2), full);
+            let note = super::gp::ReadNote::of_part(name, &raster, (grid.1, grid.2), full).losses(lost);
             return Ok(Read { raster: std::sync::Arc::new(raster), _count: Some(count), place: Some(Place { at, grid, bounds, note }) });
         }
         #[cfg(target_arch = "wasm32")]
@@ -275,6 +275,21 @@ impl std::ops::Deref for Read {
     fn deref(&self) -> &Raster {
         &self.raster
     }
+}
+
+/// Counts for the run what putting a block of layer `name`'s file in physical units took away
+/// (a reader a block at a time, [`super::in_blocks`]), said once for the run with what the run
+/// says of the files it read ([`reading_files`]). Nothing outside a run, or when nothing was.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn scaled_in_run(name: &str, counts: rustgis_data::raster::ScaleCounts) {
+    if counts.notes().is_empty() {
+        return;
+    }
+    RUN_READS.with(|r| {
+        if let Some(read) = r.borrow_mut().as_mut() {
+            read.push(RunRead { path: None, kept: None, note: super::gp::ReadNote::rounded(name, 0).losses(counts) });
+        }
+    });
 }
 
 /// A raster file read in place that a run read ([`RUN_READS`]): its path (`None` for a part of it,
@@ -342,14 +357,19 @@ pub(crate) fn reading_files(name: &str, work: impl FnOnce() -> Result<Made, Stri
         let made = made?;
         let read: Vec<super::gp::ReadNote> = read.into_iter().map(|r| r.note).collect();
         let notes: Vec<String> = super::gp::tiled_read_notes(&read, "its").into_iter().map(|n| format!("{name}: {n}")).collect();
-        if notes.is_empty() {
+        let losses = super::gp::tiled_read_losses(&read);
+        if notes.is_empty() && losses.is_empty() {
             return Ok(made);
         }
+        let name = name.to_string();
         let then = made.then;
         Ok(Made {
             then: Some(Box::new(move |s: &mut Session, v: &mut Value| {
                 for note in notes {
                     s.notify(note, false);
+                }
+                for lost in losses {
+                    s.notify_loss(lost.code, format!("{name}: {}", lost.text).into());
                 }
                 if let Some(then) = then {
                     then(s, v);

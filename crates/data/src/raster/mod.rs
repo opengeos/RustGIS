@@ -574,24 +574,55 @@ fn higher(max: f64, x: f64) -> f64 {
     if x > max { x } else { max }
 }
 
-/// What scaling a band changed beyond its values ([`scale_values`]).
+/// What scaling a band changed beyond its values ([`scale_values`], [`scale_part`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct ScaleCounts {
+pub struct ScaleCounts {
     /// Values `f32` didn't hold once scaled ([`pam::Scaling::apply`]).
-    rounded: u64,
+    pub rounded: u64,
     /// Values that landed on the no-data value, which they then hold, as no-data.
-    landed: u64,
+    pub landed: u64,
     /// Finite values scaled past `f32`'s range, which then hold no value (NaN).
-    overflowed: u64,
+    pub overflowed: u64,
     /// Nonzero values scaled below `f32`'s smallest, which then hold 0 (not counted in `rounded`).
-    underflowed: u64,
+    pub underflowed: u64,
 }
 
 impl ScaleCounts {
     /// Values that hold no value once scaled.
-    fn removed(&self) -> u64 {
+    pub fn removed(&self) -> u64 {
         self.landed + self.overflowed
     }
+
+    /// What scaling took away, one note of each kind, as [`Raster::to_physical`] says it:
+    /// values that landed on the no-data value or past `f32`'s range, and nonzero values scaled
+    /// to 0. Values rounded aren't among them: a reader says those with its own count.
+    pub fn notes(&self) -> Vec<crate::loss::Note> {
+        use crate::loss::{LossCode, Note};
+        let mut notes = Vec::new();
+        if self.landed > 0 {
+            notes.push(Note::loss(
+                LossCode::DroppedValue,
+                format!("{} value(s) scaled onto the no-data value: those cells have no value", self.landed),
+            ));
+        }
+        if self.overflowed > 0 {
+            notes.push(Note::loss(
+                LossCode::DroppedValue,
+                format!("{} value(s) scaled past the range of 32-bit floats: those cells have no value", self.overflowed),
+            ));
+        }
+        if self.underflowed > 0 {
+            notes.push(Note::loss(
+                LossCode::ChangedRounded,
+                format!("{} nonzero value(s) scaled to 0, below the smallest 32-bit float", self.underflowed),
+            ));
+        }
+        notes
+    }
+}
+
+impl std::ops::Add for ScaleCounts {
+    type Output = ScaleCounts;
 
     fn add(self, o: ScaleCounts) -> ScaleCounts {
         ScaleCounts {
@@ -638,10 +669,11 @@ fn scale_values(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32>)
         let started: Vec<_> = parts.iter().skip(1).map(|p| (p, std::thread::Builder::new().spawn_scoped(scope, move || made(p)))).collect();
         let mut total = parts.first().map_or_else(ScaleCounts::default, made);
         for (part, h) in started {
-            total = total.add(match h {
-                Ok(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
-                Err(_) => made(part),
-            });
+            total = total
+                + match h {
+                    Ok(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                    Err(_) => made(part),
+                };
         }
         total
     })
@@ -652,9 +684,10 @@ fn scale_values(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32>)
 /// infinities and the no-data value `nd` stay, a value past `f32`'s range has none (NaN), and
 /// one landing on `nd` becomes it. The values are the same whether the file stores whole numbers
 /// (`whole` only decides what is counted as rounded, which a part read in place doesn't count).
-/// Its work grows with `data`, which a reader keeps to the part it needs (a view, a point).
-pub fn scale_part(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32>) {
-    scale_values(data, s, whole, nd);
+/// Its work grows with `data`, which a reader keeps to the part it needs (a view, a point). What
+/// scaling changed beyond the values is counted, for the reader to say ([`ScaleCounts::notes`]).
+pub fn scale_part(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32>) -> ScaleCounts {
+    scale_values(data, s, whole, nd)
 }
 
 /// `stats` of a band scaled by `s`, as whole-band statistics for [`BandStats::of_band`] (a
@@ -1439,11 +1472,18 @@ impl Raster {
     /// and it doesn't look at Cancel: a caller on the desktop runs it off the UI thread, with the
     /// read it follows.
     pub fn to_physical(&mut self) -> Vec<String> {
+        self.to_physical_counted().0
+    }
+
+    /// [`Raster::to_physical`], with what scaling took away counted: values that landed on the
+    /// no-data value or past `f32`'s range, and nonzero values scaled to 0 (values rounded are
+    /// in [`Raster::rounded`]), for a reader that says them itself ([`ScaleCounts::notes`]).
+    pub fn to_physical_counted(&mut self) -> (Vec<String>, ScaleCounts) {
         let pending = std::mem::take(&mut self.scales);
         let said = std::mem::take(&mut self.unscaled_said);
         self.lost.retain(|l| !said.contains(&l.text));
         if pending.iter().all(Option::is_none) {
-            return Vec::new();
+            return (Vec::new(), ScaleCounts::default());
         }
         let n = self.bands.len();
         let alpha = self.color.alpha(n);
@@ -1509,26 +1549,10 @@ impl Raster {
             }
         }
         self.lost.extend(refused);
-        if landed > 0 {
-            self.lost.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedValue,
-                format!("{landed} value(s) scaled onto the no-data value: those cells have no value"),
-            ));
-        }
-        if overflowed > 0 {
-            self.lost.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedValue,
-                format!("{overflowed} value(s) scaled past the range of 32-bit floats: those cells have no value"),
-            ));
-        }
-        if underflowed > 0 {
-            self.lost.push(crate::loss::Note::loss(
-                crate::loss::LossCode::ChangedRounded,
-                format!("{underflowed} nonzero value(s) scaled to 0, below the smallest 32-bit float"),
-            ));
-        }
+        let counts = ScaleCounts { rounded: 0, landed, overflowed, underflowed };
+        self.lost.extend(counts.notes());
         if applied.is_empty() {
-            return Vec::new();
+            return (Vec::new(), counts);
         }
         self.data_type = "Float32".to_string();
         self.in_physical_units = true;
@@ -1536,7 +1560,7 @@ impl Raster {
         // Its values are no longer a few bits a sample (a 1-bit band isn't black and white now).
         self.sample_bits = None;
         applied.push("values in physical units, Float32".to_string());
-        vec![applied.join(", ")]
+        (vec![applied.join(", ")], counts)
     }
 
     /// Longitude/latitude bounds, from points along the grid's edges.

@@ -1795,12 +1795,15 @@ impl RasterLayer {
 
 /// Puts `raster`'s values in physical units when `scaled` ([`Raster::to_physical`]), saying what
 /// was applied with what reading it left out (a plain notice, not a loss): for a layer whose
-/// pixels were read whole. Done where they were read, before they are shared.
-pub fn physical_units(raster: &mut Raster, scaled: bool) {
-    if scaled {
-        let applied = raster.to_physical();
-        raster.lost.extend(applied.into_iter().map(rustgis_data::loss::Note::plain));
+/// pixels were read whole. Done where they were read, before they are shared. Gives what scaling
+/// took away, which a reader whose raster isn't added as a layer (a tool's) says itself.
+pub fn physical_units(raster: &mut Raster, scaled: bool) -> rustgis_data::raster::ScaleCounts {
+    if !scaled {
+        return rustgis_data::raster::ScaleCounts::default();
     }
+    let (applied, counts) = raster.to_physical_counted();
+    raster.lost.extend(applied.into_iter().map(rustgis_data::loss::Note::plain));
+    counts
 }
 
 /// Reapplies a scan's placement to pixels read again, without copying their bands.

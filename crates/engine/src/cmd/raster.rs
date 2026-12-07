@@ -2828,42 +2828,80 @@ fn like_name(p: &Value) -> Result<Option<&str>, String> {
     p.get("like").filter(|v| !v.is_null()).map(|v| v.as_str().ok_or_else(|| "like is a raster layer's name".to_string())).transpose()
 }
 
-/// How values read from the file of a raster read in place (a pixel identified, a spectral
-/// point or zone, an elevation sample) are put in the units of the layer's overview: each band
-/// scaled as the overview's was ([`Raster::applied_scales`]), so they agree with what the layer
-/// shows; nothing for a layer whose values are as stored. Its work grows with the values given,
-/// a point's or one tile's.
+/// How a reader puts the values it reads from a raster's file (a point, a tile) in the units of
+/// the layer's overview: in physical units when the overview was put in them
+/// ([`Raster::applied_scales`]), by the scale and offset the file's header gives as it is read,
+/// so a file rewritten since the layer was read is scaled as it now says; else as stored. It
+/// counts what scaling took away, for the reader to say once ([`say_scaled`]).
 #[derive(Clone, Default)]
 pub(crate) struct InUnits {
-    scales: Vec<Option<raster::pam::Scaling>>,
+    scaled: bool,
     nodata: Option<f32>,
+    counts: raster::ScaleCounts,
 }
 
 impl InUnits {
     /// The units of `held`, a layer's overview (none: as stored).
     pub(crate) fn of(held: Option<&Raster>) -> InUnits {
-        held.map(|r| InUnits { scales: r.applied_scales.clone(), nodata: r.nodata.map(|v| v as f32) }).unwrap_or_default()
+        held.map(|r| InUnits { scaled: !r.applied_scales.is_empty(), nodata: r.nodata.map(|v| v as f32), ..InUnits::default() })
+            .unwrap_or_default()
     }
 
     /// `point` in these units: a band's value with none once scaled (past `f32`'s range, or on
-    /// the no-data value) left out.
-    pub(crate) fn point(&self, mut point: crate::render::rustgis_tiles::cog::Point) -> crate::render::rustgis_tiles::cog::Point {
-        for (v, s) in point.values.iter_mut().zip(&self.scales) {
+    /// the no-data value) left out, and one `f32` doesn't hold once scaled marked rounded. A
+    /// stored infinity stays.
+    pub(crate) fn point(&mut self, mut point: crate::render::rustgis_tiles::cog::Point) -> crate::render::rustgis_tiles::cog::Point {
+        if !self.scaled {
+            return point;
+        }
+        let whole = point.whole;
+        for ((v, rounded), s) in point.values.iter_mut().zip(point.rounded.iter_mut()).zip(&point.scalings) {
             if let (Some(x), Some(s)) = (v.as_mut(), s) {
                 let mut one = [*x];
-                raster::scale_part(&mut one, *s, false, self.nodata);
-                *v = Some(one[0]).filter(|f| f.is_finite() && self.nodata != Some(*f));
+                let counts = raster::scale_part(&mut one, *s, whole, self.nodata);
+                *rounded |= counts.rounded > 0;
+                self.counts = self.counts + counts;
+                *v = Some(one[0]).filter(|f| !f.is_nan() && self.nodata != Some(*f));
             }
         }
         point
     }
 
-    /// `part`, read from the file with all its bands, in these units.
-    pub(crate) fn raster(&self, part: &mut Raster) {
-        for (band, s) in part.bands.iter_mut().zip(&self.scales) {
+    /// `part`, read from the file described by `layout` with all its bands, in these units.
+    pub(crate) fn raster(&mut self, part: &mut Raster, layout: &raster::cog::Layout) {
+        if !self.scaled {
+            return;
+        }
+        let scalings = raster::cog::tile_scalings(layout, None);
+        let whole = !layout.data_type.starts_with("Float");
+        for (band, s) in part.bands.iter_mut().zip(&scalings) {
             if let Some(s) = s {
-                raster::scale_part(&mut band.data, *s, false, self.nodata);
+                self.counts = self.counts + raster::scale_part(&mut band.data, *s, whole, self.nodata);
             }
+        }
+    }
+
+    /// What scaling changed beyond the values so far ([`say_scaled`]).
+    pub(crate) fn counts(&self) -> raster::ScaleCounts {
+        self.counts
+    }
+}
+
+/// Says what scaling took away from the values a reader read for `what` (a layer's identify, its
+/// spectral profile), one notice of each kind with its count, as a raster read whole says it.
+/// With `tiles`, read by tile (a zone's), values rounded as they were scaled are said too, as
+/// counted over the tiles read; a point's are marked on it ([`InUnits::point`]).
+pub(crate) fn say_scaled(s: &mut Session, what: &str, counts: raster::ScaleCounts, tiles: bool) {
+    let mut notes = raster::ScaleCounts { rounded: 0, ..counts }.notes();
+    if tiles && counts.rounded > 0 {
+        notes.push(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::ChangedRounded,
+            format!("{} value(s) in the tiles read rounded to 32-bit floats as they were scaled", counts.rounded),
+        ));
+    }
+    for note in notes {
+        if let Some(code) = note.loss {
+            s.notify_loss(code, format!("{what}: {}", note.text).into());
         }
     }
 }
@@ -2871,6 +2909,50 @@ impl InUnits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point read in place is scaled by the scalings its header gave: a stored infinity stays,
+    /// a value scaled past `f32`'s range or onto the no-data value has none and is counted, one
+    /// `f32` doesn't hold is marked rounded; a layer left as stored is read as stored.
+    #[test]
+    fn a_point_read_in_place_is_put_in_the_overviews_units() {
+        use crate::render::rustgis_tiles::cog::Point;
+        let mut overview = Raster::new(
+            "o",
+            1,
+            1,
+            vec![vec![1.0]],
+            raster::GeoTransform { origin_x: 0., origin_y: 1., pixel_width: 1., pixel_height: -1. },
+            raster::Crs::LonLat,
+            Some(-128.0),
+            raster::ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        overview.applied_scales = vec![Some(raster::pam::Scaling { scale: 1.0, offset: 0.0 })];
+        let point = |values: Vec<Option<f32>>, scale: f64, offset: f64| Point {
+            col: 0,
+            row: 0,
+            rounded: vec![false; values.len()],
+            scalings: vec![Some(raster::pam::Scaling { scale, offset }); values.len()],
+            values,
+            whole: true,
+        };
+        let mut units = InUnits::of(Some(&overview));
+        let p = units.point(point(vec![Some(f32::INFINITY), Some(1e30), Some(-64.0), Some(3.0)], 1e10, 0.0));
+        assert_eq!(p.values[0], Some(f32::INFINITY));
+        assert_eq!(p.values[1], None);
+        assert_eq!(units.counts().overflowed, 1);
+        let p = units.point(point(vec![Some(-64.0), Some(1.0)], 2.0, 0.0));
+        assert_eq!(p.values, vec![None, Some(2.0)]);
+        assert_eq!(units.counts().landed, 1);
+        // 123456792 × 1e-7: 12.3456792, which f32 holds as 12.345679 (unscaled, 123456790).
+        let p = units.point(point(vec![Some(123_456_792.0), Some(3.0)], 1e-7, 0.0));
+        assert_eq!(p.rounded, vec![true, false]);
+        // As stored.
+        let mut stored = InUnits::of(None);
+        assert_eq!(stored.point(point(vec![Some(3.0)], 0.1, 0.0)).values, vec![Some(3.0)]);
+        assert_eq!(stored.counts(), raster::ScaleCounts::default());
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

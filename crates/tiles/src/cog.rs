@@ -1442,6 +1442,14 @@ pub struct Point {
     pub row: u32,
     pub values: Vec<Option<f32>>,
     pub rounded: Vec<bool>,
+    /// The scale and offset the header read for this point gives each band in `values`, in the
+    /// same order ([`cog::tile_scalings`], the file's own): `None` for a band without one. A
+    /// reader putting the values in physical units uses these, so a file rewritten since its
+    /// layer was read is scaled as it now says.
+    pub scalings: Vec<Option<rustgis_data::raster::pam::Scaling>>,
+    /// Whether the file stores whole numbers, which decides what scaling counts as rounded
+    /// ([`rustgis_data::raster::pam::Scaling::apply`]).
+    pub whole: bool,
 }
 
 /// Opens a point's source and reads it without blocking the caller, including in the browser.
@@ -1531,6 +1539,9 @@ fn read_world_bands(
     };
     let index = (row % th) as usize * tw as usize + (col % tw) as usize;
     let nodata = info.layout.nodata.map(|v| v as f32);
+    let all = cog::tile_scalings(&info.layout, None);
+    let scalings: Vec<_> = bands.iter().map(|b| all.get(*b).copied().flatten()).collect();
+    let whole = !info.layout.data_type.starts_with("Float");
     #[cfg(not(target_arch = "wasm32"))]
     let revision = is_local_file(split(&file).0).then(|| (split(&file).0.to_string(), info.revision.get().cloned()));
     fetch_bands(
@@ -1568,7 +1579,7 @@ fn read_world_bands(
                     values.push((!value.is_nan() && Some(value) != nodata).then_some(value));
                     rounded.push(chunk.rounded_at(*band, index));
                 }
-                Ok(Some(Point { col, row, values, rounded }))
+                Ok(Some(Point { col, row, values, rounded, scalings, whole }))
             }));
         }),
     );

@@ -358,7 +358,7 @@ impl Reading {
             for bx in 0..across {
                 let (c0, c1) = (cols.0 + bx * bw, (cols.0 + (bx + 1) * bw).min(cols.1));
                 rustgis_analysis::control::uncounted(|| -> Result<_, String> {
-                    let (read, _count) = source.block((c0, c1), (r0, r1))?;
+                    let (read, _count, _) = source.block((c0, c1), (r0, r1))?;
                     rounded = rounded.saturating_add(read.raster.rounded.iter().sum::<u64>());
                     each((c0, c1), (r0, r1), &read)
                 })?;
@@ -663,13 +663,9 @@ struct Source<'a> {
 impl Source<'_> {
     /// `part` of the file, read at its full size, holding all of columns `cols` and rows `rows`,
     /// with where it lies on the full grid, and its count in [`rustgis_data::memory::held`].
-    fn block(
-        &self,
-        cols: (u32, u32),
-        rows: (u32, u32),
-    ) -> Result<(rustgis_data::raster::PartRead, std::sync::Arc<rustgis_data::memory::Holding>), String> {
+    fn block(&self, cols: (u32, u32), rows: (u32, u32)) -> Result<super::gp::TiledPart, String> {
         let part = Part::pixels(cols, rows, self.full).ok_or_else(|| format!("{}: a block of no pixels", self.layer))?;
-        let (read, count) = super::gp::read_tiled_part(self.layer, self.path, part, 1, self.input.held())?.ok_or_else(|| {
+        let (read, count, lost) = super::gp::read_tiled_part(self.layer, self.path, part, 1, self.input.held())?.ok_or_else(|| {
             format!("{}: its file can't be read in blocks: it isn't the file the layer was read from any more (Reload Data)", self.layer)
         })?;
         let r = &read.raster;
@@ -682,7 +678,8 @@ impl Source<'_> {
         if r.overview.is_some() || ax > cols.0 || ay > rows.0 || ax + r.width < cols.1 || ay + r.height < rows.1 {
             return Err(format!("{}: a block of its file couldn't be read at its full size", self.layer));
         }
-        Ok((read, count))
+        super::workflows::scaled_in_run(self.layer, lost);
+        Ok((read, count, lost))
     }
 
     /// Makes the result a row of blocks at a time: `cells` makes each block's values (read with
@@ -709,7 +706,7 @@ impl Source<'_> {
                 let (c0, c1) = (bx * BLOCK_COLUMNS, ((bx + 1) * BLOCK_COLUMNS).min(fw));
                 // The block's own steps don't count: the run counts blocks.
                 // The block's count in what is held lasts until its values are copied into the row.
-                let ((read, _count), values) = rustgis_analysis::control::uncounted(|| -> Result<_, String> {
+                let ((read, _count, _), values) = rustgis_analysis::control::uncounted(|| -> Result<_, String> {
                     // With the cells around it, within the image.
                     let around = |(a, b): (u32, u32), n: u32| (a.saturating_sub(halo), b.saturating_add(halo).min(n));
                     let read = self.block(around((c0, c1), fw), around((r0, r1), fh))?;
