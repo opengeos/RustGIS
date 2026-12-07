@@ -1187,22 +1187,21 @@ the file instead of drawing bins.
 
 **Aggregation › Displacement** draws points that lie near one another on the page apart, each with
 its own symbol, around the middle of their group, as QGIS's point displacement renderer does. The
-points are grouped as clusters are (above). A group's points are placed as QGIS 4.4 places them:
-on one **Ring** around the middle (the first below it, the others in turn counter-clockwise), on
+points are grouped as clusters are (above). A group's points are placed as QGIS 4.4 places them: on
+one **Ring** around the middle (the first below it, the others in turn counter-clockwise), on
 **Concentric rings** around the center symbol, each holding as many as fit, or on a **Grid** filled
 row by row, its places joined by lines. A ring grows with the number of points and the group's
 largest symbol; symbols turned or not round may still touch unless a gap is set. Concentric rings
-draw the outermost one. A
-point with no other near it is drawn where it is. A displaced point keeps its own symbol, size,
-marks and turn; its label and diagram stay at its own place, as in QGIS. Clicking a displaced
-point's symbol identifies or selects that point, as a selection rectangle reaching it does, and a
-selected point is ringed where it is drawn; selecting by a drawn outline or a radius goes by where
-the points lie. The places are on the page, so they stay upright when the map turns, and grow with
-the layer's symbols at a reference scale. A layer read in parts groups as clusters do: a point
-alone in its part that a later part's point joins is drawn both at its place and in its group,
-and a click reaches it in its group. A QGIS style
-with a renderer of its own, or a heat map, imported onto the layer takes the displacement's place
-(said). The **Displacement** menu beside **Aggregation** sets:
+draw the outermost one. A point with no other near it is drawn where it is. A displaced point keeps
+its own symbol, size, marks and turn; its label and diagram stay at its own place, as in QGIS.
+Clicking a displaced point's symbol identifies or selects that point, as a selection rectangle
+reaching it does, and a selected point is ringed where it is drawn; selecting by a drawn outline or
+a radius goes by where the points lie. The places are on the page, so they stay upright when the map
+turns, and grow with the layer's symbols at a reference scale. A layer read in parts groups as
+clusters do: a point alone in its part that a later part's point joins is drawn both at its place
+and in its group, and a click reaches it in its group. A QGIS style with a renderer of its own, or a
+heat map, imported onto the layer takes the displacement's place (said). The **Displacement** menu
+beside **Aggregation** sets:
 
 - the placement (**Ring**, **Concentric rings** or **Grid**);
 - **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);

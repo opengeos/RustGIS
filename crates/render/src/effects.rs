@@ -223,7 +223,7 @@ impl DisplacedGroups {
     /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates, as
     /// [`ClusterGroups::add`] does: each point that joins another is left out of `rows`, to be
     /// drawn displaced. `style` gives a row's symbol, marks and turn, `selected` whether it is
-    /// selected.
+    /// selected. Returns the rows left out, ascending.
     pub fn add(
         &mut self,
         geoms: &[Option<&Geometry>],
@@ -232,7 +232,7 @@ impl DisplacedGroups {
         plane: Option<&rustgis_map::projection::Flat>,
         style: impl Fn(usize) -> (Symbol, Vec<LineStroke>, f32),
         selected: impl Fn(usize) -> bool,
-    ) {
+    ) -> Vec<usize> {
         if self.grouping.is_none() {
             self.plane = plane.cloned();
         }
@@ -263,11 +263,14 @@ impl DisplacedGroups {
             self.points.push((k32, at, selected(row)));
             joined.push((row, k));
         }
+        let mut moved = Vec::new();
         for (row, k) in joined {
             if grouping.groups().get(k).is_some_and(|g| g.count > 1) {
                 rows[row] = false;
+                moved.push(row);
             }
         }
+        moved
     }
 
     /// Draws the groups of more than one point as `d` sets them, on the page as QGIS draws them

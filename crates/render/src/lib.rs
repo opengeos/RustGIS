@@ -6417,9 +6417,9 @@ fn render_frame(
             } else {
                 layer.projected_extents()
             };
-            // The rows whose labels and diagrams are drawn, when they aren't those whose symbols
-            // are (`rows`): a displaced point's stay at its own place.
-            let mut text_rows: Option<Vec<bool>> = None;
+            // The rows left out of `rows` to be drawn displaced, ascending: their labels and
+            // diagrams are drawn still, at the point's own place.
+            let mut moved: Vec<usize> = Vec::new();
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             if let Some(c) = layer.clusters() {
@@ -6434,14 +6434,13 @@ fn render_frame(
             } else if let Some(d) = layer.displacement() {
                 // Grouped as clusters are; each point keeps its own symbol, marks and turn. Only its
                 // symbol moves: its label and diagram stay at its own place, as QGIS keeps them.
-                text_rows = Some(rows.clone());
                 let (points, ..) = d.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let style = |r: usize| {
                     let (sym, strokes) = styler.style(r);
                     (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r))
                 };
-                displaced
+                moved = displaced
                     .add(&geoms, &mut rows, points * view.camera.res, globe.is_some().then_some(&flat), style, |r| picked.contains(&r));
             }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
@@ -6581,7 +6580,7 @@ fn render_frame(
             let chart_at = |row: usize| -> Option<(f32, f32, Vec<(f64, rustgis_map::Rgba)>, f64)> {
                 let (d, fields, r) = diagram.as_ref()?;
                 let g = geoms.get(row).copied().flatten()?;
-                if text_rows.as_deref().unwrap_or(&rows).get(row) != Some(&true) {
+                if rows.get(row) != Some(&true) && moved.binary_search(&row).is_err() {
                     return None;
                 }
                 let e = extents.get(row).copied().unwrap_or_else(|| g.extent());
@@ -7370,7 +7369,7 @@ fn render_frame(
                     .collect();
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
-                    if text_rows.as_deref().unwrap_or(&rows).get(row) != Some(&true) {
+                    if rows.get(row) != Some(&true) && moved.binary_search(&row).is_err() {
                         continue;
                     }
                     let Some(c) = g.label_point() else { continue };

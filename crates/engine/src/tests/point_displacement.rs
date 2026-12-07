@@ -112,6 +112,10 @@ fn saved_displacement_is_required_by_name() {
     assert_eq!(required("layer.aggregation", json!({"layer": "Cities", "shape": "displacement"})), Some(json!(["point-displacement"])));
     let script = json!({"script": "layer.aggregation {\"layer\": \"Cities\", \"shape\": \"displacement\", \"gap\": 3}"});
     assert_eq!(required("script.run", script), Some(json!(["point-displacement"])));
+    let mut displaced = world();
+    displaced.run("layer.aggregation", &json!({"layer": "Cities", "shape": "displacement"})).unwrap();
+    let text = serde_json::to_string(&displaced.project).unwrap();
+    assert_eq!(required("map.import", json!({"text": text})), Some(json!(["point-displacement"])));
 }
 
 /// A QGIS style with a renderer of its own, or a heat map, takes a displaced layer's
