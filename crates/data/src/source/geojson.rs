@@ -228,7 +228,10 @@ impl GeoJsonSource {
             if crate::cityjson::looks_like_cityjson(&text) {
                 return Err(DataError::Unsupported("only GeoJSON FeatureCollections are read in place".into()));
             }
-            crate::io::stream_features(&text, &mut InText { scan: &mut scan, start: text.as_ptr() as usize }).map_err(failed)?
+            crate::io::stream_features(&text, &mut InText { scan: &mut scan, start: text.as_ptr() as usize }).map_err(|e| match e {
+                crate::io::GeoJsonStreamError::Syntax(e) => failed(e),
+                crate::io::GeoJsonStreamError::Read(e) => e,
+            })?
         } else {
             let read = std::rc::Rc::new(std::cell::Cell::new(0u64));
             let input = Counting { inner: BufReader::with_capacity(BUFFER, &mut file), read: read.clone() };
@@ -343,6 +346,7 @@ impl GeoJsonSource {
         let mut pos = 0;
         let mut buf = Vec::new();
         let mut batch = Batch { complete: true, ..Batch::default() };
+        let block = crate::memory::allocation_block;
         crate::progress::begin(self.places.len());
         for (i, matches) in self.candidates(native, extent.is_some()) {
             crate::progress::step(1)?;
@@ -354,7 +358,6 @@ impl GeoJsonSource {
                 && place.len as usize > buf.capacity()
             {
                 let size = place.len as usize;
-                let block = crate::memory::allocation_block;
                 rows.check_workspace(block(f.capacity()).saturating_add(block(buf.capacity())).saturating_add(block(size)))?;
                 buf.try_reserve_exact(size - buf.len()).map_err(|_| bad("not enough memory for a feature's text"))?;
             }
@@ -362,7 +365,6 @@ impl GeoJsonSource {
                 batch.skipped += 1;
                 continue;
             }
-            let block = crate::memory::allocation_block;
             let buffers = block(f.capacity()).saturating_add(block(buf.capacity()));
             if rows.is_whole() {
                 rows.check_workspace(buffers.saturating_add(json_decode_workspace(place_text(&buf))))?;
@@ -451,6 +453,18 @@ impl FeatureSource for GeoJsonSource {
     /// Add Data loading the file) counts and looks at Cancel likewise; other reads look at Cancel
     /// every [`PACE`] features.
     fn read(&self, req: &Request) -> Result<Batch> {
+        self.read_sample(req, |_| Ok(()))
+    }
+}
+
+enum SampleFeature {
+    Kept(Feature),
+    Excluded,
+    Unreadable,
+}
+
+impl GeoJsonSource {
+    fn read_sample(&self, req: &Request, check_attrs: impl Fn(usize) -> Result<()>) -> Result<Batch> {
         let limit = clamp_limit(req.limit);
         // Counted first, then sampled, unless the native box is refused: no list of every match.
         let extent = self.reproject.request_box(req);
@@ -481,13 +495,13 @@ impl FeatureSource for GeoJsonSource {
             } else if n.is_multiple_of(PACE) {
                 crate::progress::check()?;
             }
-            let feature = match self.read_feature((&mut f, &mut pos, &mut buf), i, req, || !late || sample.wants()) {
-                Ok(Some(feature)) => feature,
-                Err(()) => {
+            let feature = match self.read_feature((&mut f, &mut pos, &mut buf), i, req, || !late || sample.wants(), &check_attrs)? {
+                SampleFeature::Kept(feature) => feature,
+                SampleFeature::Unreadable => {
                     skipped += 1;
                     continue;
                 }
-                Ok(None) => continue,
+                SampleFeature::Excluded => continue,
             };
             if late {
                 sample.keep(feature);
@@ -513,9 +527,6 @@ impl FeatureSource for GeoJsonSource {
             not_utf8: Vec::new(),
         })
     }
-}
-
-impl GeoJsonSource {
     /// Decodes one indexed record. A missing or malformed record is unreadable, while a
     /// record past the request's bounds (including rounding in the index) is excluded.
     fn read_feature(
@@ -524,12 +535,18 @@ impl GeoJsonSource {
         i: u32,
         req: &Request,
         wanted: impl FnOnce() -> bool,
-    ) -> std::result::Result<Option<Feature>, ()> {
-        let place = self.places.get(i as usize).ok_or(())?;
-        let mut json = read_place(f, pos, buf, place).ok_or(())?;
-        let Some(geometry) = self.feature_geometry(&json, req, wanted)? else { return Ok(None) };
-        let attrs = geojson_attrs(&mut json, &self.info.fields, |_| Ok(())).map_err(|_| ())?;
-        Ok(Some(Feature { id: u64::from(i) + 1, geometry, attrs }))
+        check_attrs: impl Fn(usize) -> Result<()>,
+    ) -> Result<SampleFeature> {
+        let Some(mut json) = self.places.get(i as usize).and_then(|place| read_place(f, pos, buf, place)) else {
+            return Ok(SampleFeature::Unreadable);
+        };
+        let geometry = match self.feature_geometry(&json, req, wanted) {
+            Ok(Some(geometry)) => geometry,
+            Ok(None) => return Ok(SampleFeature::Excluded),
+            Err(()) => return Ok(SampleFeature::Unreadable),
+        };
+        let attrs = geojson_attrs(&mut json, &self.info.fields, check_attrs)?;
+        Ok(SampleFeature::Kept(Feature { id: u64::from(i) + 1, geometry, attrs }))
     }
 
     /// A matching feature's optional geometry. A null shape still belongs in a whole read.
@@ -749,7 +766,7 @@ impl FeatureSink for InText<'_> {
     }
 
     /// Scans one feature, its place where its text is in the file's; Cancel pressed stops the read.
-    fn feature(&mut self, raw: &str) {
+    fn feature(&mut self, raw: &str) -> Result<()> {
         let offset = (raw.as_ptr() as usize).saturating_sub(self.start) as u64;
         match serde_json::from_str::<Json>(raw) {
             Ok(f) => self.scan.feature(&f, offset, raw.len() as u64),
@@ -759,9 +776,31 @@ impl FeatureSink for InText<'_> {
         if self.scan.pace(offset + raw.len() as u64).is_err() {
             self.scan.stopped = true;
         }
+        Ok(())
     }
 
     fn stopped(&self) -> bool {
         self.scan.stopped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_attribute_refusal_ends_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.geojson");
+        std::fs::write(
+            &path,
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"name":"one"}}]}"#,
+        )
+        .unwrap();
+        let source = GeoJsonSource::open_path(&path, "points").unwrap();
+        let req = Request::all();
+        assert_eq!(source.read(&req).unwrap().features.len(), 1);
+        let failed = source.read_sample(&req, |held| if held > 1 { Err(bad("sample attribute budget")) } else { Ok(()) });
+        assert!(failed.is_err_and(|error| error.to_string().contains("sample attribute budget")));
     }
 }

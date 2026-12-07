@@ -1381,6 +1381,7 @@ impl ParquetSource {
 /// A whole traversal keeps the encoded geometries and decoded fields of one row group
 /// while assembling features. The builder separately counts the geometry and text in the
 /// feature now being installed, including text copied from these columns.
+/// The vectors' capacities include reserved slots that slices would leave out.
 fn whole_group_bytes(take: &Vec<bool>, geoms: &Vec<Option<Vec<u8>>>, attrs: &Vec<ColumnValues>) -> usize {
     use crate::columns::CellBytes;
 
