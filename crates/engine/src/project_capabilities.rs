@@ -3418,7 +3418,7 @@ mod tests {
         s.run("layout.update", &json!({"element": legend, "oneRow": true})).unwrap();
         let (text, _) = s.project.saved_text(None).unwrap();
         crate::render::rustgis_tiles::cache::allow_named(&scene);
-        s.wait_in_place_reads();
+        s.wait_in_place_reads().unwrap();
         while listener.accept().is_ok() {}
         assert!(requires("layout-legend-one-row", "project.openText", json!({"text": text})));
         assert!(requires("layout-legend-one-row", "project.fromTemplate", json!({"text": text})));
@@ -3568,7 +3568,7 @@ mod tests {
                 outer["tasks"] =
                     json!([{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": saved}}]}]);
                 crate::render::rustgis_tiles::cache::allow_named(&scene);
-                crate::Session::new(project).wait_in_place_reads();
+                crate::Session::new(project).wait_in_place_reads().unwrap();
                 while listener.accept().is_ok() {}
                 for text in [saved.clone(), headerless.to_string(), outer.to_string()] {
                     assert_eq!(requires(capability, "project.openText", json!({"text": text})), wanted, "{capability}");

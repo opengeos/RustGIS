@@ -1637,6 +1637,20 @@ impl SourceLayer {
         self.open_fields(fields, true)
     }
 
+    /// Whether opening the saved source starts a native local LAS or LAZ read.
+    pub fn reopens_assigned_point_cloud(&self) -> bool {
+        if self.lidar_crs.is_none()
+            || self.postgis.is_some()
+            || self.mysql.is_some()
+            || self.sqlserver.is_some()
+            || self.path.as_deref().is_some_and(rustgis_data::source::is_remote_name)
+        {
+            return false;
+        }
+        let name = if self.embedded.is_some() { self.file_name.as_deref() } else { self.path.as_deref() };
+        name.is_some_and(rustgis_data::lidar::is_lidar_name)
+    }
+
     fn open_fields(&mut self, fields: &[rustgis_data::Field], restoring: bool) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         let _ = restoring;
@@ -1665,6 +1679,8 @@ impl SourceLayer {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let mut saved_conversion_note = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let reopen_point_cloud = restoring && self.reopens_assigned_point_cloud();
         let src = if let Some(pg) = &self.postgis {
             open_postgis(pg)
         } else if let Some(my) = &self.mysql {
@@ -1680,7 +1696,7 @@ impl SourceLayer {
                 return self.open_fgb(prepared);
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if restoring && self.lidar_crs.is_some() && rustgis_data::lidar::is_lidar_name(name) {
+            if reopen_point_cloud {
                 let (name, bytes, crs) = (name.to_owned(), bytes.clone(), self.lidar_crs);
                 return self.open_local(move || rustgis_data::source::open_shared_with_lidar_crs(&name, bytes, None, crs));
             }
@@ -1688,7 +1704,7 @@ impl SourceLayer {
         } else if let Some(p) = &self.path {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if restoring && self.lidar_crs.is_some() && rustgis_data::lidar::is_lidar_name(p) {
+                if reopen_point_cloud {
                     let (path, crs) = (std::path::PathBuf::from(p), self.lidar_crs);
                     return self.open_local(move || rustgis_data::source::open_path_with_lidar_crs(&path, None, &[], crs));
                 }
@@ -2005,19 +2021,20 @@ impl SourceLayer {
         }
     }
 
-    /// Waits (up to `timeout`) for an asynchronous source open: exports, which draw
-    /// what is there. Native only (in the browser nothing may wait).
-    pub fn wait_open(&mut self, timeout: std::time::Duration) {
+    /// Waits up to `timeout` for an asynchronous source open, returning any opening error.
+    /// The source can still be pending after a timeout or in the browser, where nothing may wait.
+    pub fn wait_open(&mut self, timeout: std::time::Duration) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let start = web_time::Instant::now();
             while self.opening.is_some() && !self.is_open() && self.error.is_none() && start.elapsed() < timeout {
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                let _ = self.open();
+                self.open()?;
             }
         }
         #[cfg(target_arch = "wasm32")]
         let _ = timeout;
+        self.error.clone().map_or(Ok(()), Err)
     }
 
     pub fn is_open(&self) -> bool {
@@ -3103,15 +3120,15 @@ mod tests {
             source.open().unwrap();
             assert!(!source.is_open() && source.is_pending());
             let mut copy = source.clone();
-            source.wait_open(std::time::Duration::from_secs(5));
-            copy.wait_open(std::time::Duration::from_secs(5));
+            source.wait_open(std::time::Duration::from_secs(5)).unwrap();
+            copy.wait_open(std::time::Duration::from_secs(5)).unwrap();
             assert!(source.is_open(), "{:?}", source.error);
             assert_eq!(source.info().unwrap().fields[0].ty, FieldType::Date);
             assert!(source.same_opening(&copy));
             // A direct reopen also discards the previous handle while its new scan runs.
             source.open().unwrap();
             assert!(!source.is_open() && source.is_pending());
-            source.wait_open(std::time::Duration::from_secs(5));
+            source.wait_open(std::time::Duration::from_secs(5)).unwrap();
             assert!(source.is_open(), "{:?}", source.error);
             assert!(!source.same_opening(&copy));
         }
@@ -3136,7 +3153,7 @@ mod tests {
             let mut source =
                 super::SourceLayer { file_name: Some("dates.fgb".into()), embedded: Some(bytes.clone()), ..Default::default() };
             source.open().unwrap();
-            source.wait_open(std::time::Duration::from_secs(5));
+            source.wait_open(std::time::Duration::from_secs(5)).unwrap();
             assert!(source.is_open(), "{:?}", source.error);
             let (first, second): (&[usize], &[usize]) = if unread_first { (&[1], &[]) } else { (&[], &[1]) };
             let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
@@ -3312,8 +3329,8 @@ mod tests {
         assert_eq!(source.opening_progress(), Some((1, 2, false)));
         copy.cancel_opening();
         release.send(()).unwrap();
-        source.wait_open(std::time::Duration::from_secs(5));
-        copy.wait_open(std::time::Duration::from_secs(5));
+        assert!(source.wait_open(std::time::Duration::from_secs(5)).is_err());
+        assert!(copy.wait_open(std::time::Duration::from_secs(5)).is_err());
         for source in [&source, &copy] {
             assert!(!source.is_open() && !source.is_pending());
             assert!(source.error.as_deref().unwrap().contains("cancelled"));

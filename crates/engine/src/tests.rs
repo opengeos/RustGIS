@@ -8826,12 +8826,12 @@ fn shaded_relief_keeps_its_coloured_light() {
     let repaired =
         |s: &Session| s.notices.iter().filter(|n| n.text.contains("light colour")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>();
     let mut quiet = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut quiet, fixture.clone());
+    crate::cmd::project::reset_to(&mut quiet, fixture.clone()).unwrap();
     assert!(repaired(&quiet).is_empty(), "{:?}", repaired(&quiet));
     // The fixture of a file written by hand: a black sun colour and a see-through shadow colour.
     let text = include_str!("../../../schema/fixtures/shaded_relief_light_color_repaired.rgis");
     let mut t = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut t, Project::from_json(text).unwrap());
+    crate::cmd::project::reset_to(&mut t, Project::from_json(text).unwrap()).unwrap();
     assert_eq!(colours(&t), (None, Some("#95A7BB".into())));
     // One colour alone is said in the singular, with its code.
     let one = include_str!("../../../schema/fixtures/shaded_relief_light_color.rgis").replacen(
@@ -8840,7 +8840,7 @@ fn shaded_relief_keeps_its_coloured_light() {
         1,
     );
     let mut single = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut single, Project::from_json(&one).unwrap());
+    crate::cmd::project::reset_to(&mut single, Project::from_json(&one).unwrap()).unwrap();
     let said_one = repaired(&single);
     assert!(
         said_one.len() == 1
@@ -9113,7 +9113,7 @@ fn an_adapted_light_out_of_range_in_a_file_is_set_within_it_and_said() {
         |s: &Session| s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("adapted to the landforms")).collect::<Vec<_>>();
     let clean = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap();
     let mut quiet = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut quiet, clean.clone());
+    crate::cmd::project::reset_to(&mut quiet, clean.clone()).unwrap();
     assert!(said(&quiet).is_empty(), "{:?}", said(&quiet));
     let mut text = serde_json::to_value(&clean).unwrap();
     let layer = text["maps"][0]["layers"][0].clone();
@@ -9125,7 +9125,7 @@ fn an_adapted_light_out_of_range_in_a_file_is_set_within_it_and_said() {
     text["maps"][0]["layers"].as_array_mut().unwrap().push(second);
     let lossy = Project::from_json(&text.to_string()).unwrap();
     let mut s = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut s, lossy);
+    crate::cmd::project::reset_to(&mut s, lossy).unwrap();
     let layers = &s.project.maps[0].layers;
     assert_eq!((adapt(&layers[0]), adapt(&layers[1])), (45.0, 0.0));
     let notes = said(&s);
@@ -9155,7 +9155,7 @@ fn an_adapted_light_out_of_range_in_a_file_is_set_within_it_and_said() {
         .collect();
     many["maps"][0]["layers"] = json!(layers);
     let mut t = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut t, Project::from_json(&many.to_string()).unwrap());
+    crate::cmd::project::reset_to(&mut t, Project::from_json(&many.to_string()).unwrap()).unwrap();
     let notes = said(&t);
     assert!(notes.len() == 1 && notes[0].starts_with("8 Shaded Reliefs") && notes[0].ends_with("; 3 more"), "{notes:?}");
 }
@@ -10209,12 +10209,12 @@ fn a_generalisation_out_of_range_in_a_file_is_set_within_it_and_said() {
     let said = |s: &Session| s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("generalisation")).collect::<Vec<_>>();
     // In range, nothing.
     let mut quiet = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut quiet, p.clone());
+    crate::cmd::project::reset_to(&mut quiet, p.clone()).unwrap();
     assert!(said(&quiet).is_empty(), "{:?}", said(&quiet));
     // Opened from a file holding 1e20 and -5, as written by hand.
     let p = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_generalize_out_of_range.rgis")).unwrap();
     let mut s = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut s, p.clone());
+    crate::cmd::project::reset_to(&mut s, p.clone()).unwrap();
     let layers = &s.project.maps[0].layers;
     assert_eq!((generalize(&layers[0]), generalize(&layers[1])), (10_000.0, 0.0));
     let notes = said(&s);
@@ -14701,7 +14701,7 @@ fn terrain_is_set_from_a_dem_or_tiles() {
             water: None,
         });
         let mut opened = Session::new(Project::default());
-        crate::cmd::project::reset_to(&mut opened, saved);
+        crate::cmd::project::reset_to(&mut opened, saved).unwrap();
         assert!(opened.notices.iter().any(|n| n.text.contains("is shared by two layers")), "{:?}", opened.notices);
     }
     // A saved block the terrain command would refuse (a box turned inside out) is dropped as the
@@ -14723,7 +14723,7 @@ fn terrain_is_set_from_a_dem_or_tiles() {
             water: None,
         });
         let mut opened = Session::new(Project::default());
-        crate::cmd::project::reset_to(&mut opened, saved);
+        crate::cmd::project::reset_to(&mut opened, saved).unwrap();
         let t = opened.project.maps[0].view.terrain.clone();
         assert!(t.as_ref().is_some_and(|t| t.block.is_none()), "{t:?}");
         assert!(opened.notices.iter().any(|n| n.text.contains("block's extent is")), "{:?}", opened.notices);
@@ -14746,7 +14746,7 @@ fn terrain_is_set_from_a_dem_or_tiles() {
             water: None,
         });
         let mut opened = Session::new(Project::default());
-        crate::cmd::project::reset_to(&mut opened, clean);
+        crate::cmd::project::reset_to(&mut opened, clean).unwrap();
         let t = opened.project.maps[0].view.terrain.clone();
         assert!(t.as_ref().is_some_and(|t| t.block.as_ref().is_some_and(|b| b.extent.is_some())), "{t:?}");
         assert!(!opened.notices.iter().any(|n| n.text.contains("block diagram")), "{:?}", opened.notices);
@@ -14773,7 +14773,7 @@ fn terrain_is_set_from_a_dem_or_tiles() {
             water: None,
         });
         let mut opened = Session::new(Project::default());
-        crate::cmd::project::reset_to(&mut opened, saved);
+        crate::cmd::project::reset_to(&mut opened, saved).unwrap();
         let t = opened.project.maps[0].view.terrain.clone();
         assert!(t.as_ref().is_some_and(|t| t.block.is_none()), "{t:?}");
         assert!(opened.notices.iter().any(|n| n.text.contains("needs an extent box")), "{:?}", opened.notices);
@@ -21618,16 +21618,16 @@ fn terrain_block_cut_to_polygons() {
     // Its four sides aren't simplified: nothing said, set or opened.
     let simplified = |s: &Session| s.notices.iter().any(|n| n.text.contains("too many corners"));
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, s.project.clone());
+    crate::cmd::project::reset_to(&mut opened, s.project.clone()).unwrap();
     assert!(!simplified(&s) && !simplified(&opened), "{:?}", opened.notices);
     // A polygon with a hole is cut with a well there (reported), which leaves nothing to say.
     let mut holed = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut holed, s.project.clone());
+    crate::cmd::project::reset_to(&mut holed, s.project.clone()).unwrap();
     let v = holed.run("map.terrain", &json!({"layer": dem, "block": {"shape": {"layer": "bacias", "where": "nome = 'd'"}}})).unwrap();
     assert_eq!(v["block"]["outline"]["holes"], json!(1));
     assert_eq!(v["block"]["outline"]["sides"], json!(8));
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, holed.project.clone());
+    crate::cmd::project::reset_to(&mut opened, holed.project.clone()).unwrap();
     assert!(!holed.notices.iter().chain(&opened.notices).any(|n| n.text.contains("hole")), "{:?}", opened.notices);
     // A hole lying outside its own outer ring cuts nothing: left out, and said.
     let v = holed.run("map.terrain", &json!({"layer": dem, "block": {"shape": {"layer": "bacias", "where": "nome = 'e'"}}})).unwrap();
@@ -21640,7 +21640,7 @@ fn terrain_block_cut_to_polygons() {
         b.shape = rustgis_map::view::BlockShape::Polygon { layer: "bacias".into(), filter: Some("nome = 'c'".into()) };
     }
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, far);
+    crate::cmd::project::reset_to(&mut opened, far).unwrap();
     crate::cmd::terrain_blocks::landed(&mut opened);
     assert!(opened.map().view.terrain.as_ref().is_some_and(|t| t.block.is_some()), "{:?}", opened.notices);
     assert!(opened.notices.iter().any(|n| n.text.contains("lie off their DEM")), "{:?}", opened.notices);
@@ -21651,7 +21651,7 @@ fn terrain_block_cut_to_polygons() {
         b.shape = rustgis_map::view::BlockShape::Polygon { layer: "bacias".into(), filter: Some("nome = 'z'".into()) };
     }
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, none.clone());
+    crate::cmd::project::reset_to(&mut opened, none.clone()).unwrap();
     crate::cmd::terrain_blocks::landed(&mut opened);
     let uncut = |s: &Session| s.notices.iter().filter(|n| n.text.contains("no block is drawn")).count();
     assert_eq!(uncut(&opened), 1, "{:?}", opened.notices);
@@ -21662,7 +21662,7 @@ fn terrain_block_cut_to_polygons() {
     }
     let pixels = dem_of(&mut late).and_then(|r| r.data.take()).unwrap();
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, late);
+    crate::cmd::project::reset_to(&mut opened, late).unwrap();
     crate::cmd::terrain_blocks::landed(&mut opened);
     if let Some(r) = dem_of(&mut opened.project) {
         r.data = Some(pixels);
@@ -21687,7 +21687,7 @@ fn terrain_block_cut_to_polygons() {
     assert_eq!(v["block"]["outline"]["coarsened"], json!(true), "{v}");
     assert!(simplified(&s), "{:?}", s.notices);
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, s.project.clone());
+    crate::cmd::project::reset_to(&mut opened, s.project.clone()).unwrap();
     assert!(simplified(&opened), "{:?}", opened.notices);
 }
 
@@ -21761,7 +21761,7 @@ fn terrain_block_walls_follow_a_polygon_layer() {
     let mut saved = s.project.clone();
     saved.maps[0].layers.retain(|l| l.is_raster());
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, saved);
+    crate::cmd::project::reset_to(&mut opened, saved).unwrap();
     assert!(opened.notices.iter().any(|n| n.text.contains("walls layer is missing")), "{:?}", opened.notices);
     assert_eq!(walls_layer(&opened).as_deref(), Some("litologia"));
     // So does one whose walls layer's name two layers share: which one colours them can't be told.
@@ -21770,10 +21770,10 @@ fn terrain_block_walls_follow_a_polygon_layer() {
     copy.id = 9999;
     twice.maps[0].layers.push(copy);
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, twice);
+    crate::cmd::project::reset_to(&mut opened, twice).unwrap();
     assert!(opened.notices.iter().any(|n| n.text.contains("shares its name with another layer")), "{:?}", opened.notices);
     let mut clean = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut clean, s.project.clone());
+    crate::cmd::project::reset_to(&mut clean, s.project.clone()).unwrap();
     assert!(!clean.notices.iter().any(|n| n.text.contains("walls layer")), "{:?}", clean.notices);
     // Removed: said, and the name kept, so a layer of that name colours the walls again.
     let mark = s.notice_mark();
@@ -21923,11 +21923,11 @@ fn terrain_block_walls_top_band_follows_its_layer() {
     let mut saved = s.project.clone();
     saved.maps[0].layers.retain(|l| l.name != "pedologia");
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, saved);
+    crate::cmd::project::reset_to(&mut opened, saved).unwrap();
     assert!(opened.notices.iter().any(|n| n.text.contains("the block diagram's walls' top layer is missing")), "{:?}", opened.notices);
     assert_eq!(top(&opened).as_deref(), Some("pedologia"));
     let mut clean = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut clean, s.project.clone());
+    crate::cmd::project::reset_to(&mut clean, s.project.clone()).unwrap();
     assert!(!clean.notices.iter().any(|n| n.text.contains("top")), "{:?}", clean.notices);
     // Removed: said, and the name kept.
     let mark = s.notice_mark();
@@ -22129,7 +22129,7 @@ fn a_block_water_bed_is_said_where_it_cant_be_read() {
     // A project saved with a bed and no layers at all: its bed can't be read, said; the name kept.
     let saved = Project::from_json(include_str!("../../../schema/fixtures/terrain_block_water_bed_v2.rgis")).unwrap();
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, saved);
+    crate::cmd::project::reset_to(&mut opened, saved).unwrap();
     assert!(opened.notices.iter().any(|n| n.text.contains("('batimetria'): the block's water bed is missing")), "{:?}", opened.notices);
     let bed_of =
         |s: &Session| s.map().view.terrain.as_ref().and_then(|t| t.block.as_ref()).and_then(|b| b.water.clone()).and_then(|w| w.bed);
@@ -22157,7 +22157,7 @@ fn a_block_water_bed_is_said_where_it_cant_be_read() {
     // The same project with its bed there opens without a word about it.
     s.run("map.terrain", &json!({"layer": dem, "water": {"layer": lagos}, "block": {"water": {"bed": east}}})).unwrap();
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, s.project.clone());
+    crate::cmd::project::reset_to(&mut opened, s.project.clone()).unwrap();
     assert!(!opened.notices.iter().any(|n| n.text.contains("water bed")), "{:?}", opened.notices);
     // A block moved off a bed it keeps is refused, the terrain as it was.
     let merc = |lon: f64, lat: f64| rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(lon, lat));
@@ -22173,7 +22173,7 @@ fn a_block_water_bed_is_said_where_it_cant_be_read() {
         w.field = Some("nome".into());
     }
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, wrong);
+    crate::cmd::project::reset_to(&mut opened, wrong).unwrap();
     let said = |notes: &[String]| {
         notes.iter().any(|t| t.contains("'nome'") && t.contains(&format!("bed '{bed}'")) && t.contains("5 m deep elsewhere"))
     };
@@ -22232,7 +22232,7 @@ fn a_projects_water_on_a_streamed_layer_is_dropped_as_it_opens() {
     // file embedded) opens without the water, and says so.
     let saved = Project::from_json(include_str!("../../../schema/fixtures/terrain_water_streamed.rgis")).unwrap();
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, saved);
+    crate::cmd::project::reset_to(&mut opened, saved).unwrap();
     assert!(opened.map().layer_by_name("lagos_perto").is_some_and(|l| l.is_streamed()));
     assert_eq!(opened.map().view.terrain.as_ref().map(|t| t.water.is_none()), Some(true));
     let said = "Map: the terrain's water layer 'lagos_perto' is read a view at a time, so the water was dropped";
@@ -22243,7 +22243,7 @@ fn a_projects_water_on_a_streamed_layer_is_dropped_as_it_opens() {
     let ground = rustgis_render::terrain::Ground::of(s.map(), &v.camera).unwrap();
     assert_eq!(ground.height(inside), Some(500.0));
     let mut whole = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut whole, s.project.clone());
+    crate::cmd::project::reset_to(&mut whole, s.project.clone()).unwrap();
     assert!(whole.map().view.terrain.as_ref().is_some_and(|t| t.water.is_some()));
     assert!(!whole.notices.iter().any(|n| n.text.contains("water layer")), "{:?}", whole.notices);
     let _ = std::fs::remove_file(path);
@@ -22257,7 +22257,7 @@ fn a_projects_water_fields_its_layer_lost_are_cleared_as_it_opens() {
     // The fixture: its water layer lost the level field and holds the depth field as text.
     let saved = Project::from_json(include_str!("../../../schema/fixtures/terrain_water_fields_lost.rgis")).unwrap();
     let mut opened = Session::new(Project::default());
-    crate::cmd::project::reset_to(&mut opened, saved);
+    crate::cmd::project::reset_to(&mut opened, saved).unwrap();
     let t = opened.map().view.terrain.clone().unwrap();
     assert!(t.water.as_ref().is_some_and(|w| w.level.is_none()), "{t:?}");
     assert_eq!(t.block.and_then(|b| b.water), Some(BlockWater { depth: Some(8.0), field: None, bed: None }));
@@ -22276,7 +22276,7 @@ fn a_projects_water_fields_its_layer_lost_are_cleared_as_it_opens() {
         .unwrap();
     let open = |p: &Project| {
         let mut o = Session::new(Project::default());
-        crate::cmd::project::reset_to(&mut o, p.clone());
+        crate::cmd::project::reset_to(&mut o, p.clone()).unwrap();
         o
     };
     let edit = |p: &mut Project, from: &str, f: &dyn Fn(&mut rustgis_data::Field)| {
@@ -26318,7 +26318,7 @@ fn project_text_a_plugin_gives_reads_nothing_from_this_computer() {
     let (text, _) = given.project.saved_text(None).unwrap();
     cache::allow_named(&scene);
     forward(&mut s, id, "map.import", json!({"text": text})).unwrap();
-    s.wait_in_place_reads();
+    s.wait_in_place_reads().unwrap();
     assert_eq!(cache::ceiling_for(&scene), Reach::Public);
     assert_eq!(asked.lock().unwrap().as_slice(), &[] as &[String], "nothing was read from this computer");
     assert!(s.notices.iter().any(|n| n.text.starts_with("the map file came from the internet, so the 1 address(es)")));
@@ -42989,8 +42989,8 @@ fn flatgeobuf_and_geoparquet_by_address_are_read_in_place() {
     assert!(!a.is_open() && a.is_pending(), "opened before its header was fetched");
     let mut b = a.clone();
     gate.store(true, std::sync::atomic::Ordering::Relaxed);
-    a.wait_open(std::time::Duration::from_secs(60));
-    b.wait_open(std::time::Duration::from_secs(60));
+    a.wait_open(std::time::Duration::from_secs(60)).unwrap();
+    b.wait_open(std::time::Duration::from_secs(60)).unwrap();
     assert!(a.is_open() && b.is_open(), "{:?} {:?}", a.error, b.error);
 
     // A GeoParquet (with its bbox covering), from its footer at the end.
@@ -71509,7 +71509,7 @@ fn a_linked_geoparquet_that_lost_its_geometry_is_not_reopened() {
     let (base, _) = serve_file(std::fs::read(&path).unwrap(), false);
     let mut linked: rustgis_map::source::SourceLayer = serde_json::from_value(json!({"path": format!("{base}/pts.parquet")})).unwrap();
     let _ = linked.open();
-    linked.wait_open(std::time::Duration::from_secs(10));
+    assert!(linked.wait_open(std::time::Duration::from_secs(10)).is_err());
     let e = linked.error.clone().unwrap_or_default();
     assert!(!linked.is_open() && e.contains("no geometry column"), "{e}");
     std::fs::remove_dir_all(&dir).ok();

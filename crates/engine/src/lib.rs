@@ -2202,7 +2202,8 @@ impl Session {
             // Native sessions without a drawing loop recover their own failed overviews.
             // Named callers and sealed completions do not initiate unrelated maintenance.
             if native_maintenance && s.read_in_place_again() {
-                s.wait_in_place_reads();
+                let settled = s.wait_in_place_reads();
+                return result.and_then(|value| settled.map(|()| value));
             }
             result
         })
@@ -3433,31 +3434,40 @@ impl Session {
     /// Installs point clouds whose assigned CRS requires an asynchronous reopen. Headless
     /// sessions need their extents and counts immediately. Window sessions take the opens as
     /// they draw. All pending point clouds share one deadline.
-    pub(crate) fn wait_in_place_point_clouds(&mut self) {
+    fn wait_in_place_point_clouds(project: &mut Project, in_place_wait: bool) -> Result<Vec<String>, String> {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.in_place_wait {
+        if in_place_wait {
+            use rustgis_data::source::remote::{check_still, current_still};
+
             let deadline = web_time::Instant::now() + std::time::Duration::from_secs(120);
             let mut warnings = Vec::new();
-            for l in self.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+            let still = current_still();
+            for l in project.maps.iter_mut().flat_map(|m| &mut m.layers) {
                 if let Some(src) = l.source.as_mut().filter(|src| src.lidar_crs.is_some() && src.is_pending()) {
-                    src.wait_open(deadline.saturating_duration_since(web_time::Instant::now()));
+                    let result = src.wait_open(deadline.saturating_duration_since(web_time::Instant::now()));
+                    // Revocation fails the command. An unreadable file is a layer warning.
+                    check_still(&still)?;
                     if !src.is_open() {
-                        let error = src.error.as_deref().unwrap_or("the point cloud is still opening");
+                        let error = result.err().unwrap_or_else(|| "the point cloud is still opening".into());
                         warnings.push(format!("{}: {error}", l.name));
                     }
                 }
             }
-            for warning in warnings {
-                self.warn(warning);
-            }
+            return Ok(warnings);
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (project, in_place_wait);
+        Ok(Vec::new())
     }
 
     /// Finishes the background source and raster reads started by an import where the session
     /// waits for them. A window session installs those results as the map draws.
-    pub(crate) fn wait_in_place_reads(&mut self) {
-        self.wait_in_place_point_clouds();
+    pub(crate) fn wait_in_place_reads(&mut self) -> Result<(), String> {
+        for warning in Self::wait_in_place_point_clouds(&mut self.project, self.in_place_wait)? {
+            self.warn(warning);
+        }
         self.wait_in_place_raster_reads();
+        Ok(())
     }
 
     /// Waits for the overviews of the rasters read in place that a project, an import or a layer
@@ -4362,13 +4372,29 @@ impl Session {
         }
     }
 
+    /// Waits for a pending restore before moving the history stacks so revocation leaves them intact.
+    pub(crate) fn move_history(&mut self, redo: bool) -> CmdResult {
+        let steps = if redo { &mut self.redo } else { &mut self.undo };
+        let Some((project, ..)) = steps.last_mut() else {
+            return Err(if redo { "nothing to redo" } else { "nothing to undo" }.into());
+        };
+        for warning in Self::wait_in_place_point_clouds(project, self.in_place_wait)? {
+            self.warn(warning);
+        }
+        if redo {
+            self.redo();
+        } else {
+            self.undo();
+        }
+        Ok(Value::Null)
+    }
+
     /// Restores the newest Undo snapshot, keeping the outgoing project's allocations for Redo.
     pub(crate) fn undo(&mut self) -> bool {
         self.merged = None;
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.undo.pop() else { return false };
         let (open, was) = (self.open_layout_name(), self.active_layout);
         let cur = std::mem::replace(&mut self.project, p);
-        self.wait_in_place_point_clouds();
         let old_constructions = std::mem::replace(&mut self.constructions, constructions);
         let old_trust = (
             std::mem::replace(&mut self.trusted_tasks, trust.0),
@@ -4411,7 +4437,6 @@ impl Session {
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.redo.pop() else { return false };
         let (open, was) = (self.open_layout_name(), self.active_layout);
         let cur = std::mem::replace(&mut self.project, p);
-        self.wait_in_place_point_clouds();
         let old_constructions = std::mem::replace(&mut self.constructions, constructions);
         let old_trust = (
             std::mem::replace(&mut self.trusted_tasks, trust.0),

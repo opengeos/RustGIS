@@ -5300,20 +5300,20 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
         layer.name = format!("{base} ({i})");
     }
     let id = s.map_mut().add_layer(layer);
-    settle_added(s, &[id]);
+    settle_added(s, &[id])?;
     s.active_layer = Some(id);
     Ok(json!({"layer": id}))
 }
 
 /// Settles layers `ids` just added to the map in view from a layer file: the project repaired
 /// around them, the databases they read resolved, and what reading their rasters left out said.
-pub(crate) fn settle_added(s: &mut Session, ids: &[u32]) {
+pub(crate) fn settle_added(s: &mut Session, ids: &[u32]) -> Result<(), String> {
     super::connections::clear_active();
     for notice in s.project.normalize_text() {
         s.say_read(notice);
     }
     super::connections::restore_active(s);
-    s.wait_in_place_reads();
+    s.wait_in_place_reads()?;
     super::project::say_conversion_fallbacks(s);
     let active = s.project.active_map;
     super::raster::say_relief_out_of_range(s, active..active + 1, |l| ids.contains(&l.id));
@@ -5335,6 +5335,7 @@ pub(crate) fn settle_added(s: &mut Session, ids: &[u32]) {
     for l in lost {
         s.say(l);
     }
+    Ok(())
 }
 
 /// The most polylines added at once.

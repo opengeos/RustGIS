@@ -491,7 +491,7 @@ impl Session {
             }
         }
         crate::cmd::connections::clear_active();
-        let repair_notices = p.normalize_opened();
+        let repair_notices = p.normalize_opened(crate::cmd::project::defer_point_clouds(self));
         p.read_notices.extend(repair_notices);
         let mut report = Report::default();
 
@@ -522,7 +522,7 @@ impl Session {
             .unwrap_or(u32::MAX);
         drop(incoming);
         report.executable_changes = durable::changed_executables(&mut self.project, &mut p)?;
-        crate::cmd::project::reset_to(self, p);
+        crate::cmd::project::reset_to(self, p)?;
         self.path = None;
         crate::cmd::connections::resolve_project(self);
         if peer != Peer::Bridge {
