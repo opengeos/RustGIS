@@ -4015,10 +4015,11 @@ where
         if let (Some(budget), Some(builder)) = (&mut csv_budget, &mut builder) {
             let allowance = *budget.left;
             let consumed = r.heap_bytes();
-            drop(row);
-            budget.scratch = budget.scratch.saturating_sub(consumed);
+            // The record and its decoded values coexisted while the values were built.
             let peak_left = allowance.saturating_sub(schema_bytes.saturating_add(budget.scratch));
+            drop(row);
             builder.push_next(geom, attrs, peak_left, || csv_budget_error(allowance))?;
+            budget.scratch = budget.scratch.saturating_sub(consumed);
         } else {
             ds.push_next(geom, attrs);
         }
@@ -11202,6 +11203,29 @@ mod tests {
             assert_eq!(clean.len(), 2);
             assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
         }
+    }
+
+    #[test]
+    fn csv_conversion_budget_includes_the_record_and_its_decoded_text() {
+        let text = "x".repeat(4 << 10);
+        let read = |mut left| {
+            let rows = vec![CsvRow { text: text.clone(), ends: vec![text.len()] }];
+            let scratch = rows[0].heap_bytes().saturating_add(allocation_block(rows.capacity() * size_of::<CsvRow>()));
+            read_text_rows(
+                &["label".into()],
+                rows,
+                0,
+                "boundary",
+                &CsvOptions::default(),
+                None,
+                Some(CsvReadBudget { left: &mut left, scratch }),
+            )
+        };
+        // Either the current record or its typed text would fit, but both are live during decoding.
+        assert!(read(7 << 10).unwrap_err().to_string().contains("memory budget"));
+        let (ds, report) = read(12 << 10).unwrap();
+        assert_eq!(ds.features.value(0, 0), &Value::Text(text));
+        assert!(report.messages.is_empty());
     }
 
     #[test]

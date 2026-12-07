@@ -366,6 +366,8 @@ impl ShpSource {
         let mut unchecked = false;
         let mut shp = Cursor::open(&self.shp)?;
         let mut dbf = Cursor::open(&self.dbf)?;
+        let block = crate::memory::allocation_block;
+        let buffered = block(shp.f.capacity()).saturating_add(block(dbf.f.capacity()));
         let mut buf = Vec::new();
         let mut row = vec![0u8; self.table.row_len];
         let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
@@ -448,8 +450,8 @@ impl ShpSource {
             kept_no_number += usize::from(no_number.is_some());
             kept_boxed += usize::from(no_number == Some(true));
             // For a whole materialization these buffers are live during column growth.
-            let block = crate::memory::allocation_block;
-            let reader_bytes = block(buf.capacity())
+            let reader_bytes = buffered
+                .saturating_add(block(buf.capacity()))
                 .saturating_add(block(row.capacity()))
                 .saturating_add(block(unread_dates.capacity().saturating_mul(size_of::<usize>())))
                 .saturating_add(block(null_text.capacity().saturating_mul(size_of::<usize>())))
