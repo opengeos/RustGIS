@@ -2221,9 +2221,10 @@ fn native_raster(path: &Path) -> bool {
 const RASTER_FOLDER_LISTED: usize = 10_000;
 
 /// The files a native raster read opens: the raster and the files of its base name beside it, in
-/// whichever case the folder spells them (its `.aux.xml`, world file and `.prj`). A sidecar made
-/// later is in the same folder, which the raster's own path binds (#3985). `None`, so the call
-/// asks, for a folder of more than `max` entries or one that can't be listed.
+/// whichever case the folder spells them (its `.aux.xml`, world file and `.prj`) (#3985). Only
+/// these are checked: a sidecar made after the last listing is opened by the reader unchecked,
+/// the window between admission and opening that #4005 tracks for every bound file. `None`, so
+/// the call asks, for a folder of more than `max` entries or one that can't be listed.
 ///
 /// It runs on the thread that resolves the command's inputs, once for each resolution of a call
 /// (its review, plan and admission), and is not kept between them: a folder's modification time

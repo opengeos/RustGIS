@@ -1460,12 +1460,17 @@ fn save_as_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::I
     Ok(inputs)
 }
 
+/// The file a save to `path` writes: `.rgis` added when it has none ([`project_path`]).
+pub(crate) fn saved_file(path: PathBuf) -> PathBuf {
+    project_path(path.clone()).unwrap_or(path)
+}
+
 /// The file a save writes ([`write`]). Its temporary copy goes in the same folder, and a link
 /// there is followed: the policy's check of this path covers both. `None`, so the save asks at
 /// Full access, when it would replace a file other than the open project's (#3985): a new file or
 /// the project's own is what `rustgis-cli run --save` writes.
 fn saved_place(input: &super::InputContext<'_>, path: PathBuf) -> Option<Vec<PathBuf>> {
-    let path = project_path(path.clone()).unwrap_or(path);
+    let path = saved_file(path);
     let own = |path: &std::path::Path| {
         let mine = input.path.as_deref().and_then(|p| p.canonicalize().ok());
         mine.is_some() && path.canonicalize().ok() == mine

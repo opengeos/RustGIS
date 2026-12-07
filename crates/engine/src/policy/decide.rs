@@ -231,16 +231,22 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
         Kind::Agent { .. } => ("run it yourself in RustGIS", "Connected agent access at Full access runs it"),
         _ => ("run it yourself in RustGIS", "the assistant's Full access runs it"),
     };
-    let why = if !full {
+    // A save over another file asks at every level, Full access included ([`crate::cmd::project`]).
+    let replaces = matches!(id, "project.save" | "project.saveAs") && node.file_places.is_none();
+    let why = if replaces {
+        let path = crate::cmd::ps(&node.params, "path").map(|p| crate::cmd::project::saved_file(p.into()));
+        let path = path.map_or_else(|| "the file".into(), |p| p.display().to_string());
+        format!("{path} already exists and isn't the open project's file; save to a new file, or {yourself}")
+    } else if !full {
         format!("{}, and this caller's access level asks you first ({at_full})", reason(node.effects))
     } else if id.starts_with("connection.") {
         format!("it uses saved connections, sign-ins or keys, which only you manage; {yourself}")
     } else if full_access_asks(id) {
         format!("it writes the command log or saved sources, or runs SQL whose files can't be listed before it runs; {yourself}")
     } else if node.effects.contains(Effect::Files) {
-        context.held_files(node, yourself).unwrap_or_else(|| reason(node.effects).into())
+        context.held_files(node, yourself).unwrap_or_else(|| format!("{}; {yourself}", reason(node.effects)))
     } else {
-        reason(node.effects).into()
+        format!("{}; {yourself}", reason(node.effects))
     };
     let line = node.line.map(|line| format!("line {line}: ")).unwrap_or_default();
     format!("{line}'{id}' was not run: {why}. This call can't ask for your approval")
@@ -264,10 +270,6 @@ impl DecisionContext {
                         format!(
                             "a QGIS style (.qml) beside {path} would be read too, and the pictures a style names may be anywhere on this computer; add it with \"qgisStyle\": false to leave the style unread"
                         )
-                    }
-                    // Saves list their file unless it replaces another one ([`crate::cmd::project`]).
-                    Some(path) if matches!(node.id(), "project.save" | "project.saveAs") => {
-                        format!("{path} already exists and isn't the open project's file; save to a new file, or {yourself}")
                     }
                     _ => format!("RustGIS can't list every file it would read or write before it runs; {yourself}"),
                 },
