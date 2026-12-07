@@ -1,6 +1,7 @@
 //! Elements anchored to a place on a map frame's map (#3925): where the page puts each one, and
 //! the page with those places worked out.
 
+use rustgis_map::camera::Camera;
 use rustgis_map::layout::Element;
 
 use super::frame::{frame_outline_lonlat, place_lonlat};
@@ -32,32 +33,40 @@ pub fn anchored_at(layout: &Layout, maps: &[Map], e: &Element) -> Option<Anchore
     // A frame whose map isn't there shows nothing, and so shows no place.
     let Some(m) = map_index(maps, map).and_then(|i| maps.get(i)) else { return Some(Anchored::Hidden) };
     let camera = frame_camera(m, *center, *scale, *bearing, *pitch);
+    Some(match place_on_frame(m, frame, camera, Coord::new(anchor.lon, anchor.lat)) {
+        Some((x, y)) => Anchored::At(x - e.w / 2.0, y - e.h / 2.0),
+        None => Anchored::Hidden,
+    })
+}
+
+/// Where `frame`, seen by `camera` of its map `m`, shows the place `c`: the page point in
+/// millimetres, `None` where it shows none (outside it, off the Earth, or one the projection can't
+/// hold).
+fn place_on_frame(m: &Map, frame: &Element, camera: Camera, c: Coord) -> Option<(f64, f64)> {
     let (fw, fh) = (frame.w * PT_PER_MM, frame.h * PT_PER_MM);
     let view = View { width: fw, height: fh, pixels_per_point: 1.0, camera, sky: false };
     let ring = frame_outline_lonlat(m, &camera, fw, fh);
     // On a flat map the place is the copy of the world nearest the frame's centre: a frame centred
     // at 179 shows -179, which a Mercator projection puts 358 degrees to its west. The centre is the
     // camera's, which folds a longitude past 270 into the view (`frame_camera`).
-    let mid = m.to_lonlat(camera.center).map_or(center.x, |c| c.x);
-    let lon = if m.projection.is_globe() { anchor.lon } else { anchor.lon + 360.0 * ((mid - anchor.lon) / 360.0).round() };
-    let at = Coord::new(lon, anchor.lat);
-    // A latitude the projection can't hold is no place on its map: Web Mercator keeps the ones past
-    // 85 degrees at its edge, which would draw the element there. The place has to come back from the
-    // map as it went, within 0.01 degrees: Eckert IV's inverse is off by 0.001 a thousandth short of
-    // the pole.
-    let held = place_held(m, at);
-    let shown = place_lonlat(m, &view, at, &ring, m.projection.is_globe())
-        .filter(|_| held)
-        .filter(|&(px, py)| (0.0..=fw).contains(&f64::from(px)) && (0.0..=fh).contains(&f64::from(py)));
-    Some(match shown {
-        Some((px, py)) => Anchored::At(frame.x + f64::from(px) / PT_PER_MM - e.w / 2.0, frame.y + f64::from(py) / PT_PER_MM - e.h / 2.0),
-        None => Anchored::Hidden,
-    })
+    let mid = m.to_lonlat(camera.center).map_or(0.0, |c| c.x);
+    let lon = if m.projection.is_globe() { c.x } else { c.x + 360.0 * ((mid - c.x) / 360.0).round() };
+    let at = Coord::new(lon, c.y);
+    // A latitude the projection can't hold is no place on its map (see `place_held`).
+    let (px, py) = place_lonlat(m, &view, at, &ring, m.projection.is_globe()).filter(|_| place_held(m, at))?;
+    ((0.0..=fw).contains(&f64::from(px)) && (0.0..=fh).contains(&f64::from(py)))
+        .then(|| (frame.x + f64::from(px) / PT_PER_MM, frame.y + f64::from(py) / PT_PER_MM))
 }
 
-/// Whether `m`'s projection holds the place `at`: it comes back from the map as it went, within
-/// 0.01 degrees of latitude (a globe holds every place it shows).
-fn place_held(m: &Map, at: Coord) -> bool {
+/// Whether `m`'s projection holds the place `at`: Web Mercator holds the latitudes up to its own
+/// edge ([`rustgis_geom::MAX_LAT`]), whatever tolerance another check is given; any other flat
+/// projection holds one that comes back from the map as it went, within 0.01 degrees of latitude
+/// (Eckert IV's inverse is off by 0.001 a thousandth short of the pole); a globe holds every place
+/// it shows.
+pub(super) fn place_held(m: &Map, at: Coord) -> bool {
+    if matches!(m.projection, rustgis_map::Projection::WebMercator) && at.y.abs() > rustgis_geom::MAX_LAT {
+        return false;
+    }
     m.projection.is_globe() || m.to_map(at).and_then(|mc| m.to_lonlat(mc)).is_some_and(|back| (back.y - at.y).abs() < 1e-2)
 }
 
@@ -82,10 +91,15 @@ pub fn anchor_at_page(layout: &Layout, maps: &[Map], frame: u32, (x, y): (f64, f
         // Over a tilted view's sky there is no ground to read.
         m.to_lonlat(camera.try_to_map(px, py, fw, fh)?)?
     };
-    // A place the projection can't hold comes back from it changed (Web Mercator past 85 degrees):
-    // anchored there, the page would hide the element (see `anchored_at`).
-    let held = place_held(m, at);
-    (at.x.is_finite() && at.y.is_finite() && held).then(|| Coord::new((at.x + 180.0).rem_euclid(360.0) - 180.0, at.y.clamp(-90.0, 90.0)))
+    if !(at.x.is_finite() && at.y.is_finite()) {
+        return None;
+    }
+    let place = Coord::new((at.x + 180.0).rem_euclid(360.0) - 180.0, at.y.clamp(-90.0, 90.0));
+    // The place has to be shown where it was dropped: one the projection can't hold, or on a world
+    // copy the page draws elsewhere (a frame showing more than one world draws a place on the copy
+    // nearest its middle), would put the element somewhere else, or hide it.
+    let back = place_on_frame(m, frame, camera, place)?;
+    ((back.0 - x).abs() < 0.5 && (back.1 - y).abs() < 0.5).then_some(place)
 }
 
 /// [`with_anchors`] borrowing `layout` when none is anchored: the page as it is drawn, for what

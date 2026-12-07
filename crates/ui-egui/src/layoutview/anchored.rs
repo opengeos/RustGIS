@@ -59,7 +59,7 @@ pub(super) fn anchor_at(layout: &Layout, maps: &[Map], e: &Element, at: (f64, f6
 /// Says an anchored element stays because its frame shows no place where it was put, once for a
 /// run of them (a held arrow key asks again every repeat).
 pub(crate) fn say_no_place(session: &mut rustgis_engine::Session) {
-    let said = tl!("The map frame shows no place there: the element stays where it is");
+    let said = tl!("The element's map frame shows no place there: it stays where it is");
     if session.notices.last().is_none_or(|n| n.text != said) {
         session.warn(said.to_string());
     }

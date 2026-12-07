@@ -98,8 +98,9 @@ pub(super) fn drag_landing(
         if e.anchor.is_some() {
             // Sized in its own turned frame, about the centre it keeps.
             let (sin, cos) = e.rotation().to_radians().sin_cos();
-            let local = resized((e.x, e.y, e.w, e.h), hd, d.0 * cos + d.1 * sin, -d.0 * sin + d.1 * cos);
-            return Some((id, about_anchor(e, handle, local), None, None));
+            let local = (d.0 * cos + d.1 * sin, -d.0 * sin + d.1 * cos);
+            let local_box = resized((e.x, e.y, e.w, e.h), hd, local.0, local.1);
+            return Some((id, about_anchor(e, handle, local_box, local), None, None));
         }
         return Some((id, turned_resize(e, hd, d), None, None));
     }
@@ -110,13 +111,15 @@ pub(super) fn drag_landing(
     let b = e.bounds();
     let (r, sx, sy) = landing(b, handle, d, lines.as_ref().map(|l| (l, tol)));
     let r = if handle.is_none() { (e.x + r.0 - b.0, e.y + r.1 - b.1, e.w, e.h) } else { r };
-    Some((id, about_anchor(e, handle, r), sx, sy))
+    Some((id, about_anchor(e, handle, r, d), sx, sy))
 }
 
-/// `r`, the box a handle's drag gave `e`, for an anchored element resized from a handle: the same
-/// change of size on both sides, about the centre it keeps on its anchor (#3925). Any other box
-/// is `r`.
-fn about_anchor(e: &Element, handle: Option<usize>, r: Box4) -> Box4 {
+/// `r`, the box a handle's drag by `d` (mm, in the element's own axes) gave `e`, for an anchored
+/// element resized from a handle: the same change of size on both sides, about the centre it keeps
+/// on its anchor (#3925). A side the handle doesn't size keeps its size, and one thinner than the
+/// least size follows the pointer (`resized` has already raised it to that size). Any other box is
+/// `r`.
+pub(super) fn about_anchor(e: &Element, handle: Option<usize>, r: Box4, (dx, dy): (f64, f64)) -> Box4 {
     let (Some(hd), Some(_)) = (handle, e.anchor) else { return r };
     // `r` has the handle's side past the opposite one turned back (`resized` takes the width's
     // absolute value): past it, the element is as small as it goes, not growing again.
@@ -124,10 +127,20 @@ fn about_anchor(e: &Element, handle: Option<usize>, r: Box4) -> Box4 {
         if matches!(hd, 2..=4) { (r.0 - e.x).abs() > 1e-9 } else { matches!(hd, 0 | 6 | 7) && (r.0 + r.2 - e.x - e.w).abs() > 1e-9 };
     let flipped_y =
         if matches!(hd, 4..=6) { (r.1 - e.y).abs() > 1e-9 } else { matches!(hd, 0..=2) && (r.1 + r.3 - e.y - e.h).abs() > 1e-9 };
-    // Past the opposite side the element is as small as it goes (2 mm); else the change counts on
-    // both sides.
-    let size = |new: f64, old: f64, flipped: bool| if flipped { 2.0 } else { (2.0 * new - old).max(2.0) };
-    let (w, h) = (size(r.2, e.w, flipped_x), size(r.3, e.h, flipped_y));
+    // The side's size after a change of `delta` on the handle's side, both sides moving.
+    let size = |old: f64, new: f64, flipped: bool, sized: bool, delta: f64| {
+        if !sized {
+            old
+        } else if old < 2.0 {
+            (old + 2.0 * delta).max(2.0)
+        } else if flipped {
+            2.0
+        } else {
+            (2.0 * new - old).max(2.0)
+        }
+    };
+    let w = size(e.w, r.2, flipped_x, !matches!(hd, 1 | 5), if matches!(hd, 2..=4) { dx } else { -dx });
+    let h = size(e.h, r.3, flipped_y, !matches!(hd, 3 | 7), if matches!(hd, 4..=6) { dy } else { -dy });
     let (cx, cy) = (e.x + e.w / 2.0, e.y + e.h / 2.0);
     (cx - w / 2.0, cy - h / 2.0, w, h)
 }

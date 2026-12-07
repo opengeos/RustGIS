@@ -346,3 +346,31 @@ fn a_point_past_what_the_projection_holds_has_no_place() {
     let middle = anchor_at_page(&l, &maps(), 1, (70.0, 50.0)).expect("the middle is held");
     assert!((middle.y - 80.0).abs() < 1.0, "{middle:?}");
 }
+
+/// Web Mercator holds no latitude past its own edge, whatever the tolerance a projection's inverse
+/// is given: the page clamps such an anchor to the edge, away from where it was dropped.
+#[test]
+fn web_mercators_own_edge_is_the_end_of_its_latitudes() {
+    let m = Map::new("m");
+    assert!(super::anchor::place_held(&m, Coord::new(0.0, 85.0)));
+    assert!(!super::anchor::place_held(&m, Coord::new(0.0, 85.055)), "past 85.0511 there is no Mercator");
+    assert!(!super::anchor::place_held(&m, Coord::new(0.0, -85.055)));
+}
+
+/// A frame that shows more than one world draws a place once, on the copy nearest its middle: a
+/// point on an outer copy would anchor the element to a place the page then shows elsewhere.
+#[test]
+fn a_point_on_an_outer_world_copy_has_no_place() {
+    let mut l = page(None);
+    let kind = json!({"MapFrame": {"map": "m", "center": {"x": 0, "y": 0}, "scale": 400_000_000.0}});
+    l.element_mut(1).unwrap().kind = serde_json::from_value(kind).unwrap();
+    let at = anchor_at_page(&l, &maps(), 1, (70.0, 50.0)).expect("the middle is the nearest copy");
+    assert!(at.x.abs() < 1.0, "{at:?}");
+    assert!(anchor_at_page(&l, &maps(), 1, (10.5, 50.0)).is_none(), "the left edge shows the world's other copy");
+    // And what is held comes back where it was dropped.
+    let near = anchor_at_page(&l, &maps(), 1, (50.0, 50.0)).expect("a place near the middle");
+    let mut marker = page(Some((near.x, near.y)));
+    marker.element_mut(1).unwrap().kind = l.element(1).unwrap().kind.clone();
+    let Some(Anchored::At(x, y)) = anchored_at(&marker, &maps(), marker.element(2).unwrap()) else { panic!("not placed") };
+    assert!((x + 5.0 - 50.0).abs() < 0.2 && (y + 5.0 - 50.0).abs() < 0.2, "{x}, {y}");
+}

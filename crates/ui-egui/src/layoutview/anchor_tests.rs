@@ -302,3 +302,27 @@ fn the_first_ink_of_an_anchored_element_reads_what_is_under_where_it_is_drawn() 
     assert_eq!(super::format::ink_where_drawn(l, &app.session.project.maps, e), light, "over the dark box");
     assert_ne!(super::format::first_ink(l, e), light, "the stored box is over white paper");
 }
+
+/// A handle that sizes one side leaves the other as it is, and an element thinner than the least
+/// size follows the pointer instead of jumping to what that size would make of it.
+#[test]
+fn an_anchored_element_resizes_only_the_sides_its_handle_sizes() {
+    let p = page(true);
+    let mut e = p.element(p.pin);
+    let (x, y) = (e.x, e.y);
+    // 1 mm high, widened from its right-hand middle handle (3): the height isn't the handle's.
+    (e.w, e.h) = (10.0, 1.0);
+    let (_, _, w, h) = super::about_anchor(&e, Some(3), (x, y, 14.0, 1.0), (4.0, 0.0));
+    assert_eq!((w, h), (18.0, 1.0), "the width grows on both sides, the height stays");
+    // And the other way round, for the top middle handle (1).
+    (e.w, e.h) = (1.0, 10.0);
+    let (_, _, w, h) = super::about_anchor(&e, Some(1), (x, y - 4.0, 1.0, 14.0), (0.0, -4.0));
+    assert_eq!((w, h), (1.0, 18.0));
+    // 1 mm wide, the least a handle gives is 2 mm: dragged 1.5 mm it is 4 mm, not what the least
+    // size (2 mm, as the box reads it) would make of it.
+    (e.w, e.h) = (1.0, 10.0);
+    let (_, _, w, _) = super::about_anchor(&e, Some(3), (x, y, 2.0, 10.0), (1.5, 0.0));
+    assert!((w - 4.0).abs() < 1e-9, "w {w}");
+    let (_, _, w, _) = super::about_anchor(&e, Some(3), (x, y, 2.0, 10.0), (0.2, 0.0));
+    assert!((w - 2.0).abs() < 1e-9, "w {w}: its least size");
+}

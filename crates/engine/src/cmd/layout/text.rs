@@ -321,29 +321,37 @@ pub(in crate::cmd::layout) fn text_fit_loss(s: &mut Session, li: usize, id: u32)
     text_fit_losses(s, li, &[id]).into_iter().next()
 }
 
+/// Whether `kind` is a text that shows the page's number or name, so it needs the series.
+fn reads_page_token(kind: &ElementKind) -> bool {
+    matches!(kind, ElementKind::Text { text, .. }
+        if rustgis_map::layout::PAGE_TOKENS.iter().any(|(token, _)| *token != "{layout}" && text.contains(token)))
+}
+
 /// [`text_fit_loss`] for each of the elements `ids` that is there, from one placement of the layout.
-pub(in crate::cmd::layout) fn text_fit_losses(s: &mut Session, li: usize, ids: &[u32]) -> Vec<rustgis_render::layout::TextLoss> {
+pub(crate) fn text_fit_losses(s: &mut Session, li: usize, ids: &[u32]) -> Vec<rustgis_render::layout::TextLoss> {
     let Some(l) = s.project.layouts.get(li) else { return Vec::new() };
     let ids: Vec<u32> = ids.iter().copied().filter(|&id| l.element(id).is_some()).collect();
     if ids.is_empty() {
         return Vec::new();
     }
     let page = l.series.as_ref().map_or(0, |sr| sr.page);
-    let reads_page = ids.iter().any(|&id| {
-        matches!(l.element(id).map(|e| &e.kind), Some(ElementKind::Text { text, .. })
-            if rustgis_map::layout::PAGE_TOKENS.iter().any(|(token, _)| *token != "{layout}" && text.contains(token)))
-    });
-    let series = if reads_page {
+    let reads_page = |l: &rustgis_map::layout::Layout, id: u32| l.element(id).is_some_and(|e| reads_page_token(&e.kind));
+    let (series, ids) = if ids.iter().any(|&id| reads_page(l, id)) {
         match series_info(s, li, page) {
-            Ok(series) => series,
+            Ok(series) => (series, ids),
+            // The page's number and name can't be filled in, so the texts that read them aren't
+            // measured; the others don't depend on the series.
             Err(error) => {
                 s.warn(error);
-                return Vec::new();
+                let l = s.project.layouts.get(li);
+                let others = ids.into_iter().filter(|&id| !l.is_some_and(|l| reads_page(l, id))).collect();
+                (None, others)
             }
         }
     } else {
-        None
+        (None, ids)
     };
+    let Some(l) = s.project.layouts.get(li) else { return Vec::new() };
     let info = rustgis_render::layout::PageInfo {
         page: page + 1,
         pages: series.as_ref().map_or(1, |i| i.0),
