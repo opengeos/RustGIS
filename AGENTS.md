@@ -37,17 +37,19 @@ On the desktop, a command whose work grows with its input (features, cells, tile
 requests) runs off the UI thread, with progress and Cancel (#1562). The browser has one thread and
 is out of scope.
 - Use an existing background path: tools go through `gp::tool_start`. Declare a background export
-  with `.export(...)` on its command spec. Commands that make a raster go through
-  `workflows::runs_in_background`; models and scripts through the copy (`workflows::ahead_on_copy`),
-  with the command on `ON_A_COPY` when running it twice changes nothing outside the session.
+  with `.export(...)` on its command spec and a background raster command with `.raster(...)`.
+  Models and scripts go through the copy (`workflows::ahead_on_copy`). Declare `.on_a_copy(...)`
+  for a command when replay can take its recorded results or the command only changes state the
+  replay compares by value. Layer edits make their own rows on each run. A standalone table edit
+  can run on the copy because replay takes its recorded rows.
 - The work looks at Cancel between items of its long loops (`control::check`, `Pace`,
   `progress::check`) and counts its progress. Where progress can't be measured, a busy indicator
   without a count is fine; Cancel is not optional.
 - A command that must run on the UI thread says why in its doc comment.
 - A new background raster command or export, or a tool whose work grows with its input, goes in
   the lists in `long_commands` (`crates/engine/src/tests/cancellation.rs`), which both cancel tests
-  run; the raster and export lists must match the background registries. A read-ahead command
-  goes in `reads::IN_BACKGROUND`. Declare a background table edit with `.table_edit(...)` on its
+  run; the raster and export lists must match the background registries. Declare a read-ahead
+  command with `.read_ahead(...)` and a background table edit with `.table_edit(...)` on its
   command spec. `long_commands` fails until it runs each one or gives a reason in its exemptions.
   `long_commands_stop_when_cancelled_while_they_run` fails one that never looks at Cancel;
   `cancelling_at_each_check_leaves_nothing_behind` cancels at every check in turn until the command
@@ -192,7 +194,7 @@ own (`<!-- ratchet-raise-approved: xtask/row-uses.txt count=790 -->`), then re-r
 The test `command_ids_in_hand_kept_lists_are_registered` (`crates/ui-egui/tests/command_ids.rs`) fails when
 non-test source holds a command id that no command has (a dotted literal in a registered namespace, such
 as `layer.add`, or a `ui.*` id missing from the registry in `crates/ui-egui/src/uicmds.rs`): a renamed or removed
-command leaves the lists that name it, such as `ON_A_COPY`, the policy tables and Command Search, pointing
+command leaves the lists that name it, such as the policy tables and Command Search, pointing
 at nothing. A literal that isn't a command goes in its `EXEMPT` list with a reason (file and host names
 ending in a `NOT_IDS` word need none), and an `EXEMPT` entry the source no longer
 holds fails it too. The UI dispatch test `ui_commands_handle_hostile_params` runs registry ids through

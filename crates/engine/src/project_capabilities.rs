@@ -565,6 +565,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("raster-relief-preset", command_uses_relief_preset),
     ("shaded-relief-texture", command_sets_texture),
     ("layout-publication-crs", command_gives_publication_crs),
+    ("layout-element-anchor", command_anchors_element),
 ];
 
 /// A saved `raster.symbology` that colours a Shaded Relief's light (#3772): an older reader runs it
@@ -2029,6 +2030,19 @@ fn command_uses_legend_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+/// Whether a layout command anchors an element to a place on a map frame (#3925): an older reader
+/// warns that it ignores the key and draws the element at the box it was saved with, a `layout.update`
+/// too, as for a background. `null` only takes an anchor away, which an older reader's elements
+/// never have.
+fn command_anchors_element(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("anchor").is_some_and(Value::is_object),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"anchor\""], |e| e.anchor.is_some()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_anchors_element)),
+        _ => false,
+    }
+}
+
 /// Whether a layout element other than a text is turned: an older reader would draw it upright.
 fn turned_elements(e: &rustgis_map::layout::Element) -> bool {
     use rustgis_map::layout::ElementKind;
@@ -2962,6 +2976,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
+        (elements().any(|e| e.anchor.is_some()), "layout-element-anchor"),
         (elements().any(legends_fitting), "layout-legend-fit"),
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
         (elements().any(legend_counts_features), "layout-legend-counts"),
@@ -4317,6 +4332,7 @@ mod tests {
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
             (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
+            (&["layout-element-anchor"], "layout.addElement", json!({"kind": "rectangle", "anchor": {"frame": 1, "lon": 0, "lat": 0}})),
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
         ];
@@ -4597,44 +4613,27 @@ mod tests {
                 imported.extend(required);
             }
         }
-        // The fixtures reach each capability an imported layout asks for.
-        for capability in [
-            "layout-element-background",
-            "layout-element-ink",
-            "layout-element-wrap",
-            "layout-text-block",
-            "layout-chart-data",
-            "layout-chart-look",
-            "layout-chart-classes",
-            "layout-chart-stack",
-            "layout-chart-facing",
-            "layout-chart-outline",
-            "layout-chart-treemap",
-            "layout-chart-percent",
-            "layout-table-look",
-            "layout-table-rows",
-            "layout-colorbar-labels",
-            "layout-north-arrow-font",
-            "layout-scale-bar-font",
-            "layout-scale-bar-halo",
-            "layout-legend-font",
-            "layout-legend-level-style",
-            "layout-legend-level-size",
-            "layout-north-arrow-halo",
-            "layout-text-halo",
-            "layout-element-rotation",
-            "layout-legend-halo",
-            "layout-scale-bar-division-value",
-            "layout-grid-halo",
-            "layout-grid-labels-outside",
-            "layout-frame-border",
-            "layout-text-size",
-            "layout-scale-bar-details",
-            "layout-page-color",
-            "layout-day-first-date",
-        ] {
-            assert!(imported.contains(capability), "no layout fixture asks for {capability}");
+        // The fixtures reach each layout capability this RustGIS reads (#3253 follow-up), not
+        // a list kept by hand: one added to `CAPABILITIES` with no fixture fails here. A capability
+        // only a command asks for, never a saved layout, is named in `ONLY_FOR_COMMANDS`.
+        const ONLY_FOR_COMMANDS: [&str; 6] = [
+            "layout-publication-language",
+            "layout-publication-scale",
+            "layout-publication-locator-map",
+            "layout-publication-parts",
+            "layout-publication-legend",
+            "layout-publication-crs",
+        ];
+        for name in ONLY_FOR_COMMANDS {
+            assert!(crate::project::CAPABILITIES.contains(&name), "{name} is exempt but is not a capability");
         }
+        assert!(crate::project::CAPABILITIES.iter().any(|c| c.starts_with("layout-")), "no layout capability is read");
+        let wrong: Vec<_> = crate::project::CAPABILITIES
+            .iter()
+            .filter(|c| c.starts_with("layout-"))
+            .filter(|c| imported.contains(*c) == ONLY_FOR_COMMANDS.contains(c))
+            .collect();
+        assert!(wrong.is_empty(), "no layout fixture asks for these, or an exempt one is asked for: {wrong:?}");
         // A layout named, or read from a file with its own header (#2277), needs nothing.
         assert!(needs("report.existingTemplate", json!({"layout": "Layout"})).is_empty());
         assert!(needs("report.existingTemplate", json!({"path": "regions.rgislayout"})).is_empty());

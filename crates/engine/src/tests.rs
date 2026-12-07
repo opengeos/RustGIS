@@ -152,6 +152,8 @@ mod layout_profiles;
 #[path = "tests/layout_sections.rs"]
 mod layout_sections;
 
+#[path = "tests/layout_anchor.rs"]
+mod layout_anchor;
 #[path = "tests/layout_rotation.rs"]
 mod layout_rotation;
 
@@ -9458,7 +9460,7 @@ fn relief_presets_refuse_lights_that_arent_numbers_and_reach_scripts() {
         rustgis_map::RasterRenderer::ShadedRelief { altitude, .. } => altitude,
         _ => 0.0,
     });
-    // raster.reliefPreset isn't run on a copy (it isn't in ON_A_COPY): a copy stops before it, and
+    // raster.reliefPreset runs on the live session: a copy stops before it, and
     // the line runs on this session, which holds the presets, as the script lands.
     assert_eq!(altitude, Some(12.0), "the saved preset is applied when the script's line runs");
 }
@@ -37324,6 +37326,71 @@ fn fixture_server_reads_a_request_head_that_arrives_in_pieces() {
     assert!(head.ends_with("Range: bytes=10-19\r\n\r\n"), "{head}");
 }
 
+/// A static collection laid out by date (JAXA Earth's) built as a cube with callbacks, as the
+/// browser will build it (#3883), is the one waited for: the same dates and slices, its documents
+/// read with callbacks, and the same notices (a month's item missing, a warning).
+#[test]
+fn a_static_cube_built_with_callbacks_is_the_one_waited_for() {
+    use crate::cmd::cube::TimeCube;
+    use std::sync::Arc;
+    let (cog, _) = serve_ranges(rustgis_data::raster::cog::example(512, 256));
+    let months = ["2024-01", "2024-02", "2024-03"];
+    let item = |m: &str| {
+        format!(
+            r#"{{"type": "Feature", "id": "N00.00-N90.00", "collection": "jaxa.cube", "bbox": [0, 0, 90, 90], "geometry": null,
+               "properties": {{"datetime": null, "start_datetime": "{m}-01T00:00:00.000000Z"}},
+               "assets": {{"V": {{"href": "{cog}/{m}.tiff", "type": "image/tiff; application=geotiff",
+                  "je:rasters": {{"dn2value": {{"slope": 0.5, "offset": 0.0}}, "dn": {{"nodata": 255.0}}}}}}}}}}"#
+        )
+    };
+    let catalog = |rel: &str, href: &str| format!(r#"{{"type": "Catalog", "links": [{{"rel": "{rel}", "href": "{href}"}}]}}"#);
+    let children: Vec<String> = months.iter().map(|m| format!(r#"{{"rel": "child", "href": "./{m}/catalog.json"}}"#)).collect();
+    let leak = |t: String| -> &'static str { Box::leak(t.into_boxed_str()) };
+    let mut routes: Vec<(&'static str, String)> = vec![(
+        "/c/collection.json",
+        format!(
+            r#"{{"type": "Collection", "id": "collection", "links": [{}], "summaries": {{"je:stac_date_format": ["YYYY-MM"], "je:cog_level_max": [1]}}}}"#,
+            children.join(",")
+        ),
+    )];
+    for m in months {
+        routes.push((leak(format!("/c/{m}/catalog.json")), catalog("child", "./1/catalog.json")));
+        routes.push((leak(format!("/c/{m}/1/catalog.json")), catalog("child", "./E000.00-E090.00/catalog.json")));
+        routes.push((leak(format!("/c/{m}/1/E000.00-E090.00/catalog.json")), catalog("item", "./N00.00-N90.00.json")));
+        if m != "2024-02" {
+            routes.push((leak(format!("/c/{m}/1/E000.00-E090.00/N00.00-N90.00.json")), item(m)));
+        }
+    }
+    let url = format!("{}/c/collection.json", serve_routes(routes, 200));
+    let p =
+        json!({"url": url, "collection": "jaxa.cube", "asset": "V", "bbox": [10, 45, 11, 46], "start": "2024-01-01", "end": "2024-03-31"});
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let waited = Arc::new(crate::cmd::stac::stac_cube(&mut s, &p).unwrap());
+    let said = cube_mask::said_since(&s, mark);
+    let mark = s.notice_mark();
+    let (called, notices) =
+        cube_mask::with_callbacks(|done| crate::cmd::stac::stac_cube_with_callbacks(&mut s, &p, Arc::default(), done)).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "the build with callbacks says nothing itself");
+    assert_eq!(notices, said);
+    assert!(
+        notices.iter().any(|(t, warn)| *warn && t.contains("1 document(s) couldn't be read") && t.contains("jaxa.cube")),
+        "{notices:?}"
+    );
+    assert_eq!(called.dates(), waited.dates());
+    assert_eq!(called.dates().len(), 2);
+    for i in 0..waited.dates().len() {
+        cube_mask::same_slice(&waited.slice_of(i, 0).unwrap(), &called.slice_of(i, 0).unwrap());
+    }
+    // Another collection's name is refused both ways, from its items.
+    let mut wrong = p.clone();
+    wrong["collection"] = json!("other");
+    let waited = crate::cmd::stac::stac_cube(&mut s, &wrong).err();
+    let called = cube_mask::with_callbacks(|done| crate::cmd::stac::stac_cube_with_callbacks(&mut s, &wrong, Arc::default(), done)).err();
+    assert!(waited.as_deref().is_some_and(|e| e.contains("holds jaxa.cube, not other")), "{waited:?}");
+    assert_eq!(called, waited);
+}
+
 /// A static collection laid out by date (JAXA Earth's) as a data cube: no search, the period's
 /// date folders read and each item's own file taken, with the scale and no-data in `je:rasters`,
 /// on the time slider and in a trend; a document missing is told, and clean input tells nothing.
@@ -63813,9 +63880,10 @@ fn a_scripts_tools_run_ahead_are_taken_by_its_run() {
     let p = json!({"script": format!("edit.addField {{\"layer\": \"Points\", \"name\": \"m\", \"type\": \"long\"}}\n{}", tool(1000))});
     assert!(!read_ahead(&mut s, "script.run", &p).unwrap().reads());
     assert!(!read_ahead(&mut s, "script.run", &json!({"script": "# nothing"})).unwrap().reads());
-    // Each command a line may run on the copy is one the session has.
-    for id in crate::cmd::workflows::ON_A_COPY {
-        assert!(s.registry.get(id).is_some(), "{id}");
+    // A command declared to run on a copy prepares a worker when it starts a script.
+    for spec in crate::cmd::all().into_iter().filter(|spec| matches!(spec.on_a_copy, crate::OnACopy::Yes)) {
+        let p = json!({"script": format!("{} {{}}", spec.id)});
+        assert!(read_ahead(&mut s, "script.run", &p).unwrap().reads(), "{}", spec.id);
     }
 }
 
@@ -65715,6 +65783,9 @@ fn reload_failure_guidance_distinguishes_editable_geopackages_from_linked_files(
 #[cfg(not(target_arch = "wasm32"))]
 mod archive_render_revision;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod refused_first_read;
+
 /// `gp.threads` sets the shared count every place that starts threads for CPU work takes (#1562),
 /// says it, the default's and the cores, refuses what it can't take, and `null` goes back to the
 /// default. No undo step and no change to the project: it is the process's, not the project's.
@@ -65748,6 +65819,17 @@ fn the_thread_setting_is_the_whole_process() {
     assert_eq!(s.run("gp.threads", &json!({"threads": null})).unwrap()["threads"], Value::Null);
     assert_eq!(rustgis_data::threads::max(), default);
     assert!(!s.dirty() && !s.can_undo(), "nothing to undo, nothing to save");
+}
+
+#[test]
+fn read_budget_outside_the_range_reports_the_bounds() {
+    let mut s = Session::new(Project::default());
+    let max = rustgis_data::source::read_budget::MOST_MIB;
+    let expected = format!("expected a whole number from 1 to {max} MiB");
+    for mib in [json!(0), json!(-1), json!(u64::from(max) + 1), json!(1e30)] {
+        let error = s.run("gp.readBudget", &json!({"mib": mib})).unwrap_err();
+        assert_eq!(error, expected, "{mib}");
+    }
 }
 
 /// Only the user changes the thread setting: the assistant asks, and agents, plugins and imported
@@ -67150,7 +67232,7 @@ fn output_names_over_their_limit_are_refused() {
         assert_eq!(s.map().layer(made).unwrap().name, name(i, 200), "{command}");
         // Started in the background, as the app starts it: refused before any run is kept.
         #[cfg(not(target_arch = "wasm32"))]
-        if crate::cmd::workflows::IN_BACKGROUND.iter().any(|(c, ..)| c == command) {
+        if crate::cmd::workflows::runs_in_background(command).is_some() {
             let runs = s.raster_runs.len();
             refused(crate::cmd::workflows::raster_start(&mut s, command, &named(201)).map(|_| Value::Null), command);
             assert_eq!(s.raster_runs.len(), runs, "{command}: no run kept");
