@@ -3439,16 +3439,16 @@ impl Session {
         if in_place_wait {
             use rustgis_data::source::remote::{check_still, current_still};
 
-            let deadline = web_time::Instant::now() + std::time::Duration::from_secs(120);
+            let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
             let mut warnings = Vec::new();
             let still = current_still();
             for l in project.maps.iter_mut().flat_map(|m| &mut m.layers) {
-                if let Some(src) = l.source.as_mut().filter(|src| src.lidar_crs.is_some() && src.is_pending()) {
-                    let result = src.wait_open(deadline.saturating_duration_since(web_time::Instant::now()));
-                    // Revocation fails the command. An unreadable file is a layer warning.
+                if let Some(src) = l.source.as_mut().filter(|src| src.reopens_assigned_point_cloud() && !src.is_open() && src.is_pending())
+                {
+                    let result = src.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now()));
+                    // Revocation fails the command. An unreadable or timed-out layer is reported.
                     check_still(&still)?;
-                    if !src.is_open() {
-                        let error = result.err().unwrap_or_else(|| "the point cloud is still opening".into());
+                    if let Err(error) = result {
                         warnings.push(format!("{}: {error}", l.name));
                     }
                 }

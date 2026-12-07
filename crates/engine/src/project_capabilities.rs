@@ -3052,7 +3052,7 @@ fn command_uses_dbf_encoding(id: &str, params: &Value) -> bool {
         "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_dbf_encoding)),
         "layer.addData" if text("path").is_some_and(takes_dbf_encoding) => {}
         "layer.addDataBytes" if text("fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(takes_dbf_encoding) => {}
-        "layer.addUrl" if text("url").is_some_and(url_may_take_dbf_encoding) => {}
+        "layer.addUrl" if text("url").map(str::trim).is_some_and(url_may_take_dbf_encoding) => {}
         "layer.addDownload" if url_may_take_dbf_encoding(text("url").unwrap_or("data")) => {}
         _ => return false,
     }
@@ -3068,7 +3068,7 @@ fn command_uses_lidar_crs_override(id: &str, params: &Value) -> bool {
         "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_lidar_crs_override)),
         "layer.addData" => text("path").is_some_and(is_lidar_name),
         "layer.addDataBytes" => text("fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(is_lidar_name),
-        "layer.addUrl" => text("url").is_some_and(url_may_supply_lidar),
+        "layer.addUrl" => text("url").map(str::trim).is_some_and(url_may_supply_lidar),
         "layer.addDownload" => url_may_supply_lidar(text("url").unwrap_or("data")),
         _ => false,
     };
@@ -4136,15 +4136,21 @@ mod tests {
 
     #[test]
     fn lidar_crs_capability_follows_content_sniffed_downloads() {
+        let long_city = format!("https://example.org/{}.city.json", "x".repeat(120));
+        let detected = crate::cmd::layer::url_file_name(&long_city, b"LASF").unwrap();
+        assert!(rustgis_data::lidar::is_lidar_name(&detected), "{detected}");
         for (url, crs, needs) in [
-            ("https://example.org/download?id=1", "EPSG:31980", true),
-            ("https://example.org/survey.LAZ?download=1", "EPSG:31980", true),
-            ("https://example.org/survey.geojson", "EPSG:31980", false),
-            ("https://example.org/download?id=1", "", false),
+            ("https://example.org/download?id=1", "EPSG:31980", [true, true]),
+            ("https://example.org/survey.LAZ?download=1", "EPSG:31980", [true, true]),
+            ("https://example.org/survey.geojson", "EPSG:31980", [false, false]),
+            ("https://example.org/survey.city.json", "EPSG:31980", [false, false]),
+            ("https://example.org/survey.city.json ", "EPSG:31980", [false, true]),
+            (long_city.as_str(), "EPSG:31980", [true, true]),
+            ("https://example.org/download?id=1", "", [false, false]),
         ] {
-            let expected = needs.then(|| json!([crate::project::LIDAR_CRS_OVERRIDE]));
             let params = json!({"url": url, "crs": crs});
-            for command in ["layer.addUrl", "layer.addDownload"] {
+            for (command, needs) in ["layer.addUrl", "layer.addDownload"].into_iter().zip(needs) {
+                let expected = needs.then(|| json!([crate::project::LIDAR_CRS_OVERRIDE]));
                 for saved in saved_requires_of_inline(command, &params) {
                     assert_eq!(saved, expected, "{command} {params}");
                 }

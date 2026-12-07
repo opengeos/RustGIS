@@ -2037,6 +2037,20 @@ impl SourceLayer {
         self.error.clone().map_or(Ok(()), Err)
     }
 
+    /// Finishes a headless in-place open, marking the layer failed if its deadline expires.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_open_in_place(&mut self, timeout: std::time::Duration) -> Result<(), String> {
+        self.wait_open(timeout)?;
+        if !self.is_open() && self.opening.is_some() {
+            // Take a result already available, including when earlier layers used the deadline.
+            self.open()?;
+            if self.opening.take().is_some() {
+                return self.opened(Err("opening the layer timed out".into()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_open(&self) -> bool {
         self.handle.is_some()
     }
@@ -3335,6 +3349,25 @@ mod tests {
             assert!(!source.is_open() && !source.is_pending());
             assert!(source.error.as_deref().unwrap().contains("cancelled"));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn timed_out_in_place_open_records_failure_and_detaches() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let mut source = super::SourceLayer::default();
+        source
+            .open_local(move || {
+                wait.recv().map_err(|_| rustgis_data::DataError::Cancelled)?;
+                Err(rustgis_data::DataError::Format("late open result".into()))
+            })
+            .unwrap();
+        let error = source.wait_open_in_place(std::time::Duration::ZERO).unwrap_err();
+        assert_eq!(error, "opening the layer timed out");
+        assert_eq!(source.error.as_deref(), Some(error.as_str()));
+        assert!(!source.is_open());
+        assert!(!source.is_pending());
+        drop(release);
     }
 
     #[test]

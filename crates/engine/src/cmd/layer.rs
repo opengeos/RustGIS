@@ -5595,12 +5595,8 @@ pub(crate) fn url_name_cut(command: &str, url: &str, p: &Value, bytes: &[u8]) ->
     })
 }
 
-/// The file name for data downloaded from `url`: its last path segment when that has an extension
-/// RustGIS reads, else `<segment or "data">.<ext>` with the extension its contents suggest
-/// (an error when they suggest none). The name is cut to 120 characters, keeping an extension
-/// shorter than 60; a `.shp` address whose download is a zip of its parts is named `<stem>.zip`.
-/// JPEG 2000 named or recognised by its contents is refused where GDAL can't run (the browser).
-pub fn url_file_name(url: &str, bytes: &[u8]) -> Result<String, String> {
+/// The bounded name and original lowercase extension, shared by the reader and capability checks.
+fn url_file_name_parts(url: &str) -> (String, String) {
     let full = url_last_segment(url);
     let raw_ext = Path::new(&full).extension().and_then(|e| e.to_str());
     let ext = raw_ext.map(str::to_ascii_lowercase).unwrap_or_default();
@@ -5611,6 +5607,16 @@ pub fn url_file_name(url: &str, bytes: &[u8]) -> Result<String, String> {
         }
         _ => full.chars().take(MAX_URL_FILE_NAME).collect(),
     };
+    (last, ext)
+}
+
+/// The file name for data downloaded from `url`: its last path segment when that has an extension
+/// RustGIS reads, else `<segment or "data">.<ext>` with the extension its contents suggest
+/// (an error when they suggest none). The name is cut to 120 characters, keeping an extension
+/// shorter than 60; a `.shp` address whose download is a zip of its parts is named `<stem>.zip`.
+/// JPEG 2000 named or recognised by its contents is refused where GDAL can't run (the browser).
+pub fn url_file_name(url: &str, bytes: &[u8]) -> Result<String, String> {
+    let (last, ext) = url_file_name_parts(url);
     // JPEG 2000 (Sentinel-2's imagery) is read through GDAL, which the browser can't run.
     let jpeg2000_only_on_desktop = |name: String| {
         if cfg!(target_arch = "wasm32") { Err(super::raster::JPEG2000_WEB_LIMITATION.to_string()) } else { Ok(name) }
@@ -5717,8 +5723,7 @@ pub(crate) fn url_may_supply_lidar(url: &str) -> bool {
 }
 
 fn url_may_supply(url: &str, accepts_name: impl FnOnce(&str) -> bool) -> bool {
-    let name = url_last_segment(url.trim());
-    let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let (name, ext) = url_file_name_parts(url);
     accepts_name(&name) || (!url_names_format(&name, &ext) && !rustgis_data::raster::is_jpeg2000_name(&name))
 }
 
