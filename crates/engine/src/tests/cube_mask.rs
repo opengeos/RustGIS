@@ -585,3 +585,147 @@ fn a_cube_build_cancelled_during_its_search_ends_as_cancelled() {
     assert_eq!(e.as_deref(), Some("cancelled"));
     assert!(asked.try_recv().is_err(), "no document asked for after the Cancel");
 }
+
+/// A run's outputs as the browser will have them (#3883): its cube built with callbacks
+/// (`start`), then its slices read and folded one after another with callbacks; with the
+/// progress counted and the run's total.
+fn run_with_callbacks<R: Send + 'static>(
+    s: &mut Session,
+    p: &Value,
+    start: fn(&mut Session, &Value, std::sync::Arc<crate::cmd::cube::Stop>, crate::cmd::cube::Then<(R, Vec<(String, bool)>)>),
+    run: fn(
+        std::sync::Arc<R>,
+        std::sync::Arc<crate::cmd::cube::Stop>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        crate::cmd::cube::Then<Vec<rustgis_data::raster::Raster>>,
+    ),
+) -> Result<(Vec<rustgis_data::raster::Raster>, usize), String> {
+    use std::sync::Arc;
+    let (made, _) = with_callbacks(|done| start(s, p, Arc::default(), done))?;
+    let made = Arc::new(made);
+    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let out = with_callbacks(|done| run(made, Arc::default(), progress.clone(), done))?;
+    Ok((out, progress.load(std::sync::atomic::Ordering::SeqCst)))
+}
+
+/// Whether two runs' outputs are the same, bit for bit (NaN for no value).
+fn same_outputs(a: &[rustgis_data::raster::Raster], b: &[rustgis_data::raster::Raster], what: &str) {
+    assert_eq!(a.len(), b.len(), "{what}: outputs");
+    for (x, y) in a.iter().zip(b) {
+        assert_eq!((&x.name, x.width, x.height, x.bands.len()), (&y.name, y.width, y.height, y.bands.len()), "{what}");
+        assert_eq!(x.transform, y.transform, "{what}: {}", x.name);
+        for (u, v) in x.bands.iter().zip(&y.bands) {
+            assert_eq!(u.name, v.name, "{what}: {}", x.name);
+            for (c, (p, q)) in u.data.iter().zip(&v.data).enumerate() {
+                assert!(p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan()), "{what}: {} cell {c}: {p} vs {q}", x.name);
+            }
+        }
+    }
+}
+
+/// `cube.reduce` over a STAC collection run with callbacks, as the browser will run it (#3883), is
+/// the summary waited for, bit for bit: the mean, the median, first by clear share (its dates'
+/// masks read with callbacks first), by date and latest first, firstDate, by month, unmasked, and
+/// read in pieces; its progress reaches the run's total.
+#[test]
+fn a_summary_run_with_callbacks_is_the_one_waited_for() {
+    use crate::cmd::cube::{ReduceRun, reduce_start, reduce_start_with_callbacks};
+    use crate::cmd::stac::PIECE_VALUES;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    let (api, files) = collection();
+    let mut s = Session::new(Project::default());
+    let base = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "mask": {"asset": "SCL", "keep": [4, 5, 6]}});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            if v.is_null() {
+                p.as_object_mut().unwrap().remove(k);
+            } else {
+                p[k] = v.clone();
+            }
+        }
+        p
+    };
+    let check = |s: &mut Session, p: &Value, what: &str| {
+        let waited = reduce_start(s, p).and_then(|run| run.run(&AtomicBool::new(false), &AtomicUsize::new(0)));
+        let total = reduce_start(s, p).map(|run| run.total());
+        let asked = dispatched(&files).len();
+        let called = run_with_callbacks(s, p, reduce_start_with_callbacks, ReduceRun::run_with_callbacks);
+        if called.is_ok() {
+            assert!(dispatched(&files).len() > asked, "{what}: read with callbacks");
+        }
+        match (waited, called) {
+            (Ok(waited), Ok((called, progress))) => {
+                same_outputs(&waited, &called, what);
+                assert_eq!(Ok(progress), total, "{what}: the progress counted");
+            }
+            (waited, called) => assert_eq!(waited.err(), called.err(), "{what}"),
+        }
+    };
+    for (extra, what) in [
+        (json!({"stat": "mean"}), "mean"),
+        (json!({"stat": "median"}), "median"),
+        (json!({"stat": "first"}), "first, clearest"),
+        (json!({"stat": "first", "order": "date"}), "first, by date"),
+        (json!({"stat": "first", "order": "-date"}), "first, latest"),
+        (json!({"stat": "firstDate"}), "firstDate"),
+        (json!({"stat": "mean", "by": "month"}), "mean by month"),
+        (json!({"stat": "median", "mask": null}), "unmasked median"),
+        (json!({"stat": "first", "mask": null}), "unmasked first"),
+        (json!({"stat": "count"}), "count"),
+    ] {
+        check(&mut s, &with(extra), what);
+    }
+    // Read in two pieces of four rows.
+    PIECE_VALUES.with(|v| v.set(Some(8 * 4 * 3)));
+    check(&mut s, &with(json!({"stat": "first"})), "first in pieces");
+    check(&mut s, &with(json!({"stat": "median"})), "median in pieces");
+    PIECE_VALUES.with(|v| v.set(None));
+    // What can't be run fails the same way: first by clear share without a mask.
+    check(&mut s, &with(json!({"stat": "first", "order": "clear", "mask": null})), "clear without a mask");
+}
+
+/// `cube.trend` over a STAC collection run with callbacks is the trend waited for, bit for bit,
+/// whole and in pieces (#3883).
+#[test]
+fn a_trend_run_with_callbacks_is_the_one_waited_for() {
+    use crate::cmd::cube::{TrendRun, trend_start, trend_start_with_callbacks};
+    use crate::cmd::stac::PIECE_VALUES;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    let (api, _) = collection();
+    let mut s = Session::new(Project::default());
+    // Unmasked, the four items are four dates.
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "test": "original"});
+    for pieces in [None, Some(8 * 4 * 4)] {
+        PIECE_VALUES.with(|v| v.set(pieces));
+        let run = trend_start(&mut s, &p).unwrap();
+        let waited = run.run(&AtomicBool::new(false), &AtomicUsize::new(0)).unwrap();
+        let (called, progress) = run_with_callbacks(&mut s, &p, trend_start_with_callbacks, TrendRun::run_with_callbacks).unwrap();
+        same_outputs(&waited, &called, &format!("trend, pieces {pieces:?}"));
+        assert_eq!(progress, run.total(), "the progress counted");
+        assert!(called[0].bands[0].data.iter().any(|v| v.is_finite()), "a slope worked out");
+    }
+    PIECE_VALUES.with(|v| v.set(None));
+}
+
+/// A summary run with callbacks and cancelled asks for no more slices and ends as cancelled
+/// (#3883): before it starts, nothing is asked for at all.
+#[test]
+fn a_summary_run_with_callbacks_cancelled_asks_for_nothing_more() {
+    use crate::cmd::cube::{Stop, reduce_start_with_callbacks};
+    use std::sync::Arc;
+    let (api, files) = collection();
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "mask": {"asset": "SCL", "keep": [4, 5, 6]}, "stat": "first"});
+    let (run, _) = with_callbacks(|done| reduce_start_with_callbacks(&mut s, &p, Arc::default(), done)).unwrap();
+    let run = Arc::new(run);
+    let stop = Arc::new(Stop::default());
+    stop.cancel();
+    let before = dispatched(&files).len();
+    let e = with_callbacks(|done| run.clone().run_with_callbacks(stop, Arc::default(), done)).err();
+    assert_eq!(e.as_deref(), Some("cancelled"));
+    assert_eq!(dispatched(&files).len(), before, "nothing asked for");
+}
