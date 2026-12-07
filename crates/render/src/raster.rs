@@ -19,6 +19,22 @@ use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use crate::View;
 use crate::terrain::Water;
 
+thread_local! {
+    /// Only the map's screen render entry points give their tiles eviction priority.
+    static SCREEN_TILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn with_screen_tiles<T>(screen: bool, draw: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = SCREEN_TILES.try_with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(SCREEN_TILES.replace(screen));
+    draw()
+}
+
 /// Screen pixels between exactly transformed points.
 const STEP: usize = 8;
 
@@ -578,7 +594,7 @@ fn draw_in_place_region(
         _ if alpha.is_some() => ColorHint::GrayAlpha,
         _ => ColorHint::Gray,
     };
-    if !full_res {
+    if !full_res && SCREEN_TILES.get() {
         rustgis_tiles::cog::raster::protect_window(&info, address, level, &cols, rows, &read);
     }
     // Each strip read from the tiles kept, the missing ones asked for.

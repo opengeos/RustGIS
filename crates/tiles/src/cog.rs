@@ -395,6 +395,16 @@ impl Info {
         false
     }
 
+    /// Local tiles and strips keep the decoder's stored samples until they are copied.
+    fn decode_chunk(&self, level: usize, index: u32, bytes: Vec<u8>) -> Result<cog::CachedTile, String> {
+        if self.uses_stored_tiles() {
+            cog::CachedTile::stored(&self.header, &self.layout, level, index, bytes)
+        } else {
+            cog::decode_tile_counted(&self.header, &self.layout, level, index, bytes).map(cog::CachedTile::from)
+        }
+        .map_err(|e| e.to_string())
+    }
+
     /// Bytes of one decoded chunk retained by a cache entry or a joint read.
     fn estimated_decoded_tile_bytes(&self, level: &Level) -> usize {
         let cells = (level.tile_width as usize).saturating_mul(level.tile_height as usize);
@@ -669,11 +679,18 @@ impl Tiles {
             } else {
                 self.order.first_key_value().filter(|((visible, _), _)| incoming_visible || !visible)
             };
-            let Some((_, oldest)) = oldest else {
+            let Some((&age, oldest)) = oldest else {
                 return before;
             };
             let evict = oldest.clone();
-            self.remove_ready(&evict);
+            // Always consume the index entry. A stale age must neither stall eviction
+            // nor evict a newer tile that now uses the same key.
+            self.order.remove(&age);
+            if matches!(self.map.get(&evict), Some(TileState::Ready(_, _, used, _, header))
+                if *used == age.1 && self.is_visible(&evict, *header) == age.0)
+            {
+                self.remove_ready(&evict);
+            }
         }
         self.clock += 1;
         self.bytes += bytes;
@@ -2307,15 +2324,7 @@ fn get_tile_at(
         started_reach,
         info.remote.clone(),
         Box::new(move |r| {
-            let r = r.and_then(|b| {
-                if info.uses_stored_tiles() {
-                    cog::CachedTile::stored(&info.header, &info.layout, level, idx, b)
-                } else {
-                    cog::decode_tile_counted(&info.header, &info.layout, level, idx, b).map(cog::CachedTile::from)
-                }
-                .map(Arc::new)
-                .map_err(|e| e.to_string())
-            });
+            let r = r.and_then(|b| info.decode_chunk(level, idx, b).map(Arc::new));
             // Tiles enter the shared cache independently, including draws with no enclosing
             // scan. A revision check when opening the header cannot cover later chunk reads.
             #[cfg(not(target_arch = "wasm32"))]
@@ -3088,6 +3097,7 @@ impl Window {
     /// tile `tw × th` whose first cell is (`tx0`, `ty0`), and only its cells the window takes go.
     fn copy(&self, chunk: &cog::CachedTile, b: usize, (tx0, ty0, tw, th): (u32, u32, u32, u32), out: &mut (Vec<f32>, u64, u64)) {
         let (out, rounded, overflowed) = out;
+        let may_round = chunk.may_round(b);
         let columns = self.picks(self.from.0, self.x.1, tx0.max(self.x.0), tx0.saturating_add(tw).min(self.x.1));
         for j in self.picks(self.from.1, self.y.1, ty0.max(self.y.0), ty0.saturating_add(th).min(self.y.1)) {
             let py = self.cell(self.from.1, self.y.1, j);
@@ -3097,7 +3107,7 @@ impl Window {
                 let Some(v) = chunk.value(b, i) else { continue };
                 // A marked value past `f32`'s range is infinite: left out as no value, and
                 // counted apart from those rounded. No-data isn't marked.
-                if chunk.rounded_at(b, i) {
+                if may_round && chunk.rounded_at(b, i) {
                     if v.is_infinite() { *overflowed += 1 } else { *rounded += 1 }
                 }
                 if v.is_finite()
@@ -3215,8 +3225,9 @@ impl StripRead {
 /// [`read_bands_stepped`] for a file in strips (#2592): the strips of the rows the window takes,
 /// those that follow one another in the file (or lie within [`STRIP_GAP_BYTES`]) read in requests
 /// of up to [`STRIP_RUN_BYTES`], [`STRIP_RUNS_AT_ONCE`] under way at once, and each strip, decoded,
-/// copied out to the window's columns as its request answers. The strips aren't kept in the tile
-/// cache: no map tile draws them. The [`MAX_VALUE_TILES`] bound counts the requests, not the strips.
+/// copied out to the window's columns as its request answers. One strip is decoded at a time and
+/// discarded after copying, so the budget for gathering a tiled window does not apply here. The
+/// [`MAX_VALUE_TILES`] bound counts the requests, not the strips.
 fn read_strips(
     info: &Arc<Info>,
     url: &str,
@@ -3434,9 +3445,7 @@ fn strip_request_answered(read: &Arc<StripRead>, k: usize, r: Result<Vec<u8>, St
             let at = (at - start) as usize;
             let own =
                 bytes.get(at..at.saturating_add(len as usize)).ok_or_else(|| format!("strip {c} of level {} cut short", read.level))?;
-            let tile = cog::decode_tile_counted(&read.info.header, &read.info.layout, read.level, c, own.to_vec())
-                .map(cog::CachedTile::from)
-                .map_err(|e| e.to_string())?;
+            let tile = read.info.decode_chunk(read.level, c, own.to_vec())?;
             let strip = c % l.tiles().max(1);
             for &(i, b) in read.wanted.get(&c).into_iter().flatten() {
                 if let Some(out) = state.outs.get_mut(i) {
@@ -4045,6 +4054,23 @@ mod tests {
         forget_file(&url);
         std::fs::remove_file(path).unwrap();
         assert_eq!(actual.unwrap().unwrap(), expected);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn local_strip_windows_keep_their_precision_counts() {
+        let _turn = crate::cache::turn();
+        let path = std::env::temp_dir().join(format!("rustgis-native-strips-{}.tif", std::process::id()));
+        let bytes = cog::example_with(&cog::Example { size: 32, tile: 16, strips: true, wide: true, ..cog::Example::default() });
+        std::fs::write(&path, bytes).unwrap();
+        let url = path.to_str().unwrap();
+        let info = area::info_blocking(url).unwrap();
+        assert!(info.layout.strips && info.uses_stored_tiles());
+        let read = read_bands_stepped_blocking(&info, url, 0, &[0], (0, 4), (0, 1), 1, Duration::from_secs(5), &Default::default());
+        assert_eq!(raster::asked(url, 0), 0);
+        forget_file(url);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(read.unwrap(), [(vec![16_777_216., 16_777_216., 16_777_218., 16_777_220.], 2, 0)]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5323,6 +5349,25 @@ mod tests {
         assert_eq!(t.visible_bytes, bytes);
         forget_file_in(&mut t, "https://x.org/a.tif");
         assert_eq!((t.bytes, t.visible_bytes, t.order.len(), t.map.len()), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn eviction_discards_stale_ages_before_evicting_a_ready_tile() {
+        let mut t = Tiles::default();
+        let reach = crate::address::Reach::Local;
+        let key = |i| ("a.tif".to_string(), 0, i);
+        let bands: Bands = Arc::new(vec![vec![0.0; 16]].into());
+        let bytes = cache_entry_bytes("a.tif", bands.bytes());
+        t.keep_with_limit(key(1), bands.clone(), reach, 0, 2 * bytes);
+        t.keep_with_limit(key(2), bands.clone(), reach, 0, 2 * bytes);
+        assert!(t.used(&key(1), reach, 0).is_some());
+        t.order.insert((false, 0), key(0));
+        t.order.insert((false, 1), key(1));
+        t.keep_with_limit(key(3), bands, reach, 0, 2 * bytes);
+        assert!(t.used(&key(1), reach, 0).is_some());
+        assert!(t.used(&key(2), reach, 0).is_none());
+        assert!(t.used(&key(3), reach, 0).is_some());
+        assert_eq!((t.bytes, t.order.len()), (2 * bytes, 2));
     }
 
     #[test]

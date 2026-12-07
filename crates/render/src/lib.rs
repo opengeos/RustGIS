@@ -657,7 +657,7 @@ pub enum RenderOutput {
 /// the same z-order.
 /// A pass spanning a linked archive reload returns `None`; redraw against the new source.
 pub fn render_backend(map: &mut Map, view: &View, backend: Backend) -> Option<RenderOutput> {
-    render_with_backend(map, view, false, backend)
+    raster::with_screen_tiles(true, || render_with_backend(map, view, false, backend))
 }
 
 /// Decodes PNG bytes into a pixmap.
@@ -2365,15 +2365,19 @@ pub fn archive_revisions<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Archive
 /// On high-density screens rasters are computed at logical-pixel resolution, for speed.
 /// A pass spanning a linked archive reload returns `None`, without publishing its mixed pixels.
 pub fn render(map: &mut Map, view: &View) -> Option<Rendered> {
-    render_with(map, view, false)
+    raster::with_screen_tiles(true, || render_cpu(map, view, false, false, &mut None, &Env::default()))
 }
 
-/// [`render_with_backend`] on the CPU, as pixels.
-fn render_with(map: &mut Map, view: &View, full_res_rasters: bool) -> Option<Rendered> {
-    render_cpu(map, view, full_res_rasters, false, &mut None, &Env::default())
+/// Draws an off-screen map at interactive resolution without changing screen tile priority.
+pub fn render_offscreen(map: &mut Map, view: &View) -> Option<Rendered> {
+    render_offscreen_with(map, view, &Env::default())
 }
 
-/// [`render_with`] on the CPU, kept as vectors where it can be (`record`, see
+fn render_offscreen_with(map: &mut Map, view: &View, env: &Env) -> Option<Rendered> {
+    raster::with_screen_tiles(false, || render_cpu(map, view, false, false, &mut None, env))
+}
+
+/// Renders on the CPU, kept as vectors where it can be (`record`, see
 /// [`render_frame`]).
 fn render_cpu(
     map: &mut Map,
@@ -9374,7 +9378,7 @@ fn render_globe_drape_drawn(map: &mut Map, view: &View, boxes: &[Extent], max_si
         // The picture is given the box asked for, though rounding to whole points made it show
         // up to a point less: stretched by under a point, its edges stay exactly where asked, so
         // one at the Web Mercator limit is still stretched on to the pole (drape_mesh).
-        if let Some(r) = render(map, &v) {
+        if let Some(r) = render_offscreen(map, &v) {
             out.push(DrapePatch { pixmap: r.pixmap, merc });
         }
     }
@@ -11829,7 +11833,7 @@ mod tests {
     #[test]
     fn both_cog_layers_keep_their_visible_tiles_during_export() {
         use rustgis_data::raster::cog::{Example, example_with};
-        use rustgis_tiles::cog::raster::{overview_blocking, protected};
+        use rustgis_tiles::cog::raster::{asked, overview_blocking, protected};
 
         let dir = tempfile::tempdir().unwrap();
         let files = [dir.path().join("west.tif"), dir.path().join("east.tif")];
@@ -11869,6 +11873,11 @@ mod tests {
 
         // Export a different part of both files, so it cannot accidentally preserve the same window.
         let export = View { camera: Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(10.8, 45.2)), 35.0), ..view };
+        let address = files[0].to_str().unwrap();
+        let before = asked(address, 0);
+        assert!(layout::frame_map_preview(&mut map, export.camera, export.width, export.height, export.pixels_per_point).is_some());
+        assert!(asked(address, 0) > before, "the preview asks for a different part of the same file");
+        assert_eq!(protected_now(), shown, "the coarse frame must leave both screen windows protected");
         assert!(render_drawing(&mut map, &export).is_ok());
         assert_eq!(protected_now(), shown, "export must leave both screen windows protected");
         for path in &files {
