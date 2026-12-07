@@ -194,6 +194,58 @@ mod tests {
     use super::*;
     use tiny_skia::{Color, Paint, PathBuilder, Rect};
 
+    /// A drop shadow that shows nothing (no opacity, or a colour with no alpha) draws the layer as
+    /// one without a shadow: the same pixels, the same items in a recording, and nothing said.
+    #[test]
+    fn an_invisible_shadow_draws_as_none() {
+        use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+        use rustgis_map::{Basemap, Camera, Map, Rgba};
+        let mut map = Map::new("Map");
+        map.basemap = Basemap::Blank;
+        map.graticule = false;
+        let mut squares = Dataset::new("squares", GeometryType::Polygon, Vec::new());
+        let ring = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01), (0.0, 0.0)];
+        let ring: Vec<Coord> = ring.iter().map(|&(x, y)| rustgis_geom::lonlat_to_merc(Coord::new(x, y))).collect();
+        squares.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+        let id = map.add_dataset(squares);
+        let camera = Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.005, 0.005)), res: 20.0, bearing: 0.0, pitch: 0.0 };
+        let view = crate::View { width: 120.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        // The kinds of what a recording holds, groups with what is in them.
+        fn shape(items: &[crate::vector::Item]) -> String {
+            use crate::vector::Item;
+            items
+                .iter()
+                .map(|i| match i {
+                    Item::Fill { .. } => "fill".to_string(),
+                    Item::Stroke { .. } => "stroke".to_string(),
+                    Item::Glyphs(_) => "glyphs".to_string(),
+                    Item::Image(_) => "image".to_string(),
+                    Item::Group(g) => format!("group({})", shape(&g.items)),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        let mut draw = |shadow: Option<DropShadow>| {
+            map.layer_mut(id).unwrap().shadow = shadow;
+            let pixels = crate::render_pixmap(&mut map, &view).unwrap();
+            let recorded = shape(&crate::render_drawing(&mut map, &view).unwrap().finish().2);
+            (pixels.data().to_vec(), recorded)
+        };
+        let plain = draw(None);
+        crate::approximations::take();
+        for invisible in
+            [DropShadow { opacity: 0.0, ..DropShadow::default() }, DropShadow { color: Rgba([0, 0, 0, 0]), ..DropShadow::default() }]
+        {
+            let (pixels, recorded) = draw(Some(invisible));
+            assert_eq!(recorded, plain.1, "{invisible:?}");
+            assert!(pixels == plain.0, "{invisible:?}");
+            assert!(crate::approximations::take().is_empty());
+        }
+        // A shadow that shows does change both.
+        let shown = draw(Some(DropShadow::default()));
+        assert!(shown.0 != plain.0 && shown.1 != plain.1, "{} / {}", shown.1, plain.1);
+    }
+
     /// A shadow moved wholly off the canvas still blurs back onto it; a hard one moved off draws
     /// nothing.
     #[test]

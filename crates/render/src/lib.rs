@@ -4030,7 +4030,7 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
             && l.mask.is_none()
             && l.raster_mask.is_none()
             && l.blend == rustgis_map::effects::Blend::Normal
-            && l.shadow.is_none()
+            && l.shadow.is_none_or(|s| !s.drawn().shows())
             && map.swipe.is_none_or(|(id, _)| id != l.id)
             && l.aggregation.is_none()
             && !l.graphics
@@ -4382,7 +4382,7 @@ fn stands_up(map: &Map, layer: &rustgis_map::Layer) -> bool {
         && layer.mask.is_none()
         && layer.raster_mask.is_none()
         && layer.blend == rustgis_map::effects::Blend::Normal
-        && layer.shadow.is_none()
+        && layer.shadow.is_none_or(|s| !s.drawn().shows())
         && map.swipe.is_none_or(|(id, _)| id != layer.id)
         // Marks and turned markers stay on the ground, drawn as the flat map draws them.
         && !layer.has_strokes()
@@ -6018,8 +6018,10 @@ fn render_frame(
         let opacity = layer.opacity() * group_opacity.get(&layer.id).copied().unwrap_or(1.0);
         let mask = masks.iter().find(|(id, _)| *id == layer.id).map(|(_, m)| m);
         let (blend, layer_blend) = (blend_mode(layer.blend), layer.blend);
-        // A vector layer's drop shadow (#3734), cast from its own drawing.
-        let mut drop_shadow = layer.shadow.filter(|_| layer.raster.is_none());
+        // A vector layer's drop shadow (#3734), cast from its own drawing: none from one that
+        // shows nothing (no opacity, or a colour with no alpha), nor under a layer that shows
+        // nothing, so neither is drawn on a canvas of its own for it.
+        let mut drop_shadow = layer.shadow.filter(|s| layer.raster.is_none() && opacity > 0.0 && s.drawn().shows());
         // Drawn on its own and composited when it is see-through, masked, blended or casts a
         // shadow.
         let mut offscreen =

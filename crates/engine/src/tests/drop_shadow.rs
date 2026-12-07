@@ -191,3 +191,31 @@ fn a_saved_shadow_with_keys_left_out_takes_the_defaults() {
     let p = Project::from_json(&text.to_string()).unwrap();
     assert_eq!(p.maps[0].layers[0].shadow, Some(DropShadow { dx: 2.0, ..DropShadow::default() }));
 }
+
+/// Past three layers, a shadow notice counts the rest with a phrase that is translated, the layer
+/// names left as they are.
+#[test]
+fn a_shadow_notice_of_many_layers_translates_how_many_more() {
+    use crate::notice_text::NoticeText;
+    let base = super::world().map().layer_by_name("Countries").unwrap().clone();
+    let layers: Vec<_> = ["A", "B", "C", "D"]
+        .iter()
+        .map(|name| {
+            let mut l = base.clone();
+            l.name = name.to_string();
+            l.shadow = Some(DropShadow { blur: 80.0, ..DropShadow::default() });
+            l
+        })
+        .collect();
+    let said = crate::project::label_losses::shadow_notices(layers.iter());
+    let [(code, text)] = said.as_slice() else { panic!("one notice: {said:?}") };
+    assert_eq!(*code, LossCode::ChangedRepaired);
+    let want = "4 layer(s) ('A', 'B', 'C' and 1 more): the drop shadow's offset, blur or opacity is out of range, so it is drawn held to its range (the next change to the shadow keeps that)";
+    assert_eq!(text.english(), want);
+    let NoticeText::Format { args, .. } = text else { panic!("a sentence to translate") };
+    let names = args.iter().find(|(k, _)| *k == "names").map(|(_, v)| v);
+    assert!(
+        matches!(names, Some(NoticeText::Format { key: "{names} and {n} more", args }) if args.first().is_some_and(|(_, v)| matches!(v, NoticeText::Plain(p) if p == "'A', 'B', 'C'"))),
+        "{names:?}"
+    );
+}

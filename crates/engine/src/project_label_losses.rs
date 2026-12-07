@@ -524,7 +524,7 @@ pub(crate) fn shadow_notices<'a>(
     use crate::notice_text::NoticeText;
     // The count and the names as arguments, so the sentence is translated.
     let say = |key: &'static str, list: &[&String]| {
-        let text = NoticeText::format(key, [("n", list.len().to_string().into()), ("names", names(list).into())]);
+        let text = NoticeText::format(key, [("n", list.len().to_string().into()), ("names", names_text(list))]);
         (rustgis_data::loss::LossCode::ChangedRepaired, text)
     };
     let mut notices = Vec::new();
@@ -552,6 +552,15 @@ fn names(names: &[&String]) -> String {
     match names.len().saturating_sub(MAX_NAMED) {
         0 => shown.join(", "),
         more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// [`names`] as notice text: the names stay literal, and "and N more" is translated.
+fn names_text(list: &[&String]) -> crate::notice_text::NoticeText {
+    let shown = names(list.get(..MAX_NAMED).unwrap_or(list));
+    match list.len().saturating_sub(MAX_NAMED) {
+        0 => shown.into(),
+        more => crate::notice_text::NoticeText::format("{names} and {n} more", [("names", shown.into()), ("n", more.to_string().into())]),
     }
 }
 
