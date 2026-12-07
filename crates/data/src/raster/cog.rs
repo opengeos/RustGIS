@@ -675,7 +675,7 @@ fn read_layout(r: Sparse, sidecar: Option<&Arc<super::pam::Pam>>) -> Result<Pars
                 return Err(err(format!("tiles of {tw} × {th} pixels")));
             }
             let level_bits =
-                dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).ok().flatten().and_then(|v| v.first().copied()).unwrap_or(bits);
+                dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).ok().flatten().and_then(|v| v.into_iter().max()).unwrap_or(bits);
             let bytes = tile_bytes(tw, th, per_chunk, level_bits);
             if bytes > MAX_TILE_BYTES as u64 {
                 let (mib, max) = (bytes.div_ceil(1 << 20), MAX_TILE_BYTES >> 20);
@@ -708,8 +708,9 @@ fn read_layout(r: Sparse, sidecar: Option<&Arc<super::pam::Pam>>) -> Result<Pars
             // Entries past the image's tiles aren't kept.
             offsets.truncate(n);
             counts.truncate(n);
-            let native_sample_bytes =
-                usize::from(level_bits).div_ceil(8).next_power_of_two().clamp(1, 8) + usize::from(super::lerc::is_lerc(&mut dec));
+            // LERC can retain a Boolean gap flag for each decoded sample.
+            let mask_bytes = usize::from(super::lerc::is_lerc(&mut dec));
+            let native_sample_bytes = usize::from(level_bits).div_ceil(8).next_power_of_two().clamp(1, 8) + mask_bytes;
             levels.push(Level { ifd: index, width: w, height: h, tile_width: tw, tile_height: th, native_sample_bytes, offsets, counts });
         }
         if !dec.more_images() {

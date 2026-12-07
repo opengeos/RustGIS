@@ -384,6 +384,20 @@ pub fn asked(file: &str, level: usize) -> usize {
     t.map.iter().filter(|((u, l, _), s)| u == file && *l == level && matches!(s, TileState::Ready(..) | TileState::Loading(..))).count()
 }
 
+/// The ready chunks protected for this file, for renderer tests.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub fn protected(file: &str, level: usize) -> HashSet<u32> {
+    let t = tiles().lock().unwrap_or_else(|e| e.into_inner());
+    t.map
+        .iter()
+        .filter_map(|(key, state)| match state {
+            TileState::Ready(_, _, _, _, header) if key.0 == file && key.1 == level && t.is_visible(key, *header) => Some(key.2),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Forgets the failed tiles of `file` (`None`: of every file), so they are asked for at once: a
 /// login or a connection changed (see [`crate::cache::forget`] and [`crate::cache::clear`]).
 pub(super) fn forget_failed(file: Option<&str>) {
@@ -430,6 +444,34 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
     window_with_info(&info, file, level, cols, rows, bands, color)
 }
 
+/// Gives the screen's local tiles priority over unrelated reads. A view that wraps at
+/// the longitude seam supplies both column ranges together.
+pub fn protect_window(info: &Info, url: &str, level: usize, cols: &[(u32, u32)], rows: (u32, u32), bands: &[usize]) {
+    let file = split(url).0;
+    if !info.uses_stored_tiles()
+        || crate::cache::check_still(&crate::cache::current_still()).is_err()
+        || info.reach > crate::cache::ceiling_for(file)
+        || crate::logins::check(file).is_err()
+        || !matches!(cols.len(), 1 | 2)
+        || !cols.iter().all(|&cols| fits_with_info(info, file, level, cols, rows, bands))
+    {
+        return;
+    }
+    let chunks = cols
+        .iter()
+        .map(|&cols| chunks_of(info, level, cols, rows, bands))
+        .reduce(|mut first, second| {
+            first.extend(second);
+            first
+        })
+        .unwrap_or_default();
+    let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
+    // Retirement invalidates the header before taking this lock to drop its tiles.
+    if info.remote.check().is_ok() {
+        t.show(file, super::Visible { header: info.id, level, chunks });
+    }
+}
+
 /// Assembles a window from the verified header that supplied the view's geometry.
 pub fn window_with_info(
     info: &Arc<Info>,
@@ -467,10 +509,8 @@ pub fn window_with_info(
     let mut ask = Vec::new();
     {
         let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
+        // Recheck retirement under the cache lock before using the header's tiles.
         info.remote.check()?;
-        if info.uses_stored_tiles() {
-            t.show(super::Visible { file: file.to_string(), header: info.id, level, chunks: chunks.clone() });
-        }
         for &c in &chunks {
             let key = (file.to_string(), level, c);
             match t.used(&key, info.reach, info.id) {
@@ -694,8 +734,9 @@ mod tests {
     use super::*;
 
     use super::super::Tiles;
-    use rustgis_data::raster::cog::{self, Example, Level, Parse, Sparse, example_with, layout};
+    use rustgis_data::raster::cog::{Example, Level, Parse, Sparse, example_with, layout};
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn remote_window_accounts_for_long_signed_tile_keys() {
         const CHILD: &str = "RUSTGIS_TEST_REMOTE_CACHE_BUDGET";
@@ -713,7 +754,7 @@ mod tests {
         }
         assert_eq!(super::super::tile_budget(), 96 << 20);
         // The budget uses the 36,864 entries of this grid. Rejected windows need no TIFF pixels.
-        let mut info = info_of(cog::example(32, 16));
+        let mut info = info_of(rustgis_data::raster::cog::example(32, 16));
         info.layout.levels[0].width = 3072;
         info.layout.levels[0].height = 3072;
         let info = Arc::new(info);

@@ -279,6 +279,20 @@ mod tests {
     use crate::raster::cog::{Example, Parse, decode_tile_counted, example_strips, example_with, layout};
 
     #[test]
+    fn estimate_covers_the_gap_mask_of_a_stored_lerc_tile() {
+        let file = include_bytes!("../../../tests/data/lerc/lerc_f32_band_masks.tif");
+        let header = Sparse::default().with(0, file.to_vec());
+        let Parse::Done(layout) = layout(&header).unwrap() else { panic!("no tiled layout") };
+        let level = &layout.levels[0];
+        let (at, len) = (level.offsets[0], level.counts[0]);
+        let stored = CachedTile::stored(&header, &layout, 0, 0, file[at as usize..(at + len) as usize].to_vec()).unwrap();
+        assert!(matches!(&stored.pixels, Pixels::Stored(s) if s.gaps.is_some()));
+        let samples = level.tile_width as usize * level.tile_height as usize * layout.chunk_bands();
+        assert!(stored.bytes() > CachedTile::estimated_bytes(samples * size_of::<f32>()));
+        assert!(stored.bytes() <= CachedTile::estimated_bytes(samples * level.native_sample_bytes));
+    }
+
+    #[test]
     fn stored_tiles_keep_values_and_precision_flags_with_less_memory_for_narrow_samples() {
         let defaults = Example { size: 48, tile: 32, no_overviews: true, ..Example::default() };
         let files = [

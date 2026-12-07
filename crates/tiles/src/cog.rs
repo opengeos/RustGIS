@@ -529,9 +529,9 @@ enum TileState {
 struct Tiles {
     map: HashMap<(String, usize, u32), TileState>,
     bytes: usize,
-    /// The most recent local drawing window. Its chunks have priority over stand-ins and
-    /// unrelated reads while the missing chunks arrive.
-    visible: Option<Visible>,
+    /// Each local file's latest screen window, with the time it was last drawn.
+    visible: HashMap<String, (Visible, u64)>,
+    visible_bytes: usize,
     clock: u64,
     /// Ready tiles ordered by visibility first, then last use. Offscreen tiles come first.
     order: BTreeMap<(bool, u64), (String, usize, u32)>,
@@ -539,7 +539,6 @@ struct Tiles {
 
 #[derive(PartialEq, Eq)]
 struct Visible {
-    file: String,
     header: u64,
     level: usize,
     chunks: std::collections::HashSet<u32>,
@@ -547,7 +546,12 @@ struct Visible {
 
 impl Visible {
     fn contains(&self, key: &(String, usize, u32), header: u64) -> bool {
-        self.file == key.0 && self.header == header && self.level == key.1 && self.chunks.contains(&key.2)
+        self.header == header && self.level == key.1 && self.chunks.contains(&key.2)
+    }
+
+    /// Bounds the window index even when a file stops drawing or its reads never land.
+    fn index_bytes(&self, file: &str) -> usize {
+        cache_entry_bytes(file, self.chunks.capacity().saturating_mul(2 * size_of::<u32>()))
     }
 }
 
@@ -574,41 +578,65 @@ impl Tiles {
         let old = self.map.remove(key);
         if let Some(TileState::Ready(_, bytes, used, _, header)) = &old {
             self.bytes = self.bytes.saturating_sub(*bytes);
-            self.order.remove(&(self.is_visible(key, *header), *used));
+            let visible = self.is_visible(key, *header);
+            self.order.remove(&(visible, *used));
+            if visible {
+                self.visible_bytes = self.visible_bytes.saturating_sub(*bytes);
+            }
         }
         old
     }
 
     fn is_visible(&self, key: &(String, usize, u32), header: u64) -> bool {
-        self.visible.as_ref().is_some_and(|view| view.contains(key, header))
+        self.visible.get(&key.0).is_some_and(|(view, _)| view.contains(key, header))
     }
 
-    /// Moves only the ready tiles that entered or left the view. Their ages stay unchanged.
-    fn show(&mut self, next: Visible) {
-        if self.visible.as_ref() == Some(&next) {
+    /// Moves only the ready tiles that entered or left this file's view. Their ages stay unchanged.
+    fn show(&mut self, file: &str, next: Visible) {
+        self.clock += 1;
+        if let Some((current, drawn)) = self.visible.get_mut(file)
+            && *current == next
+        {
+            *drawn = self.clock;
             return;
         }
-        let previous = self.visible.take();
+        let previous = self.visible.remove(file).map(|(view, _)| view);
         if let Some(previous) = &previous {
-            self.reorder(previous, Some(&next), false);
+            self.reorder(file, previous, Some(&next), false);
         }
-        self.reorder(&next, previous.as_ref(), true);
-        self.visible = Some(next);
+        self.reorder(file, &next, previous.as_ref(), true);
+        self.visible.insert(file.to_string(), (next, self.clock));
+
+        // Metadata remains bounded by a fraction of the cache, independent of finished reads.
+        // Use the same age order as the draws when dropping windows no longer needed.
+        let mut bytes = self.visible.iter().map(|(file, (view, _))| view.index_bytes(file)).fold(0usize, usize::saturating_add);
+        while bytes > tile_budget() / 16 {
+            let Some(oldest) = self.visible.iter().min_by_key(|(_, (_, drawn))| *drawn).map(|(file, _)| file.clone()) else { break };
+            if let Some((view, _)) = self.visible.remove(&oldest) {
+                bytes = bytes.saturating_sub(view.index_bytes(&oldest));
+                self.reorder(&oldest, &view, None, false);
+            }
+        }
     }
 
-    fn reorder(&mut self, view: &Visible, other: Option<&Visible>, visible: bool) {
-        let overlap = other.filter(|o| o.file == view.file && o.header == view.header && o.level == view.level);
-        let mut key = (view.file.clone(), view.level, 0);
+    fn reorder(&mut self, file: &str, view: &Visible, other: Option<&Visible>, visible: bool) {
+        let overlap = other.filter(|o| o.header == view.header && o.level == view.level);
+        let mut key = (file.to_string(), view.level, 0);
         for &chunk in &view.chunks {
             if overlap.is_some_and(|o| o.chunks.contains(&chunk)) {
                 continue;
             }
             key.2 = chunk;
-            if let Some(TileState::Ready(_, _, used, _, header)) = self.map.get(&key)
+            if let Some(TileState::Ready(_, bytes, used, _, header)) = self.map.get(&key)
                 && *header == view.header
                 && let Some(key) = self.order.remove(&(!visible, *used))
             {
                 self.order.insert((visible, *used), key);
+                if visible {
+                    self.visible_bytes += *bytes;
+                } else {
+                    self.visible_bytes = self.visible_bytes.saturating_sub(*bytes);
+                }
             }
         }
     }
@@ -633,17 +661,25 @@ impl Tiles {
         }
         let incoming_visible = self.is_visible(&key, header);
         while self.bytes > limit - bytes {
-            let Some(((visible, _), oldest)) = self.order.first_key_value() else {
+            // Each export window may use half the cache. When several screen windows
+            // together exceed that half, release their oldest tiles under off-screen pressure.
+            let reclaim_screen = !incoming_visible && self.visible_bytes > limit / 2;
+            let oldest = if reclaim_screen {
+                self.order.range((true, 0)..).next()
+            } else {
+                self.order.first_key_value().filter(|((visible, _), _)| incoming_visible || !visible)
+            };
+            let Some((_, oldest)) = oldest else {
                 return before;
             };
-            if *visible && !incoming_visible {
-                return before;
-            }
             let evict = oldest.clone();
             self.remove_ready(&evict);
         }
         self.clock += 1;
         self.bytes += bytes;
+        if incoming_visible {
+            self.visible_bytes += bytes;
+        }
         self.order.insert((incoming_visible, self.clock), key.clone());
         self.map.insert(key, TileState::Ready(bands, bytes, self.clock, reach, header));
         before
@@ -664,7 +700,8 @@ pub(crate) fn forget() {
     t.map.retain(|_, s| matches!(s, TileState::Loading(..)));
     t.order.clear();
     t.bytes = 0;
-    t.visible = None;
+    t.visible.clear();
+    t.visible_bytes = 0;
 }
 
 /// Forgets what was read of one file (its info and its tiles, those that failed too), but not a
@@ -741,26 +778,30 @@ fn forget_file_in(t: &mut Tiles, url: &str) {
 /// Forgets the tiles kept (not those loading) from `t` of every file `of` picks.
 fn forget_files_in(t: &mut Tiles, of: impl Fn(&str) -> bool) {
     remove_ready_tiles(t, |(url, _, _), _| of(url));
-    if t.visible.as_ref().is_some_and(|view| of(&view.file)) {
-        t.visible = None;
-    }
+    t.visible.retain(|file, _| !of(file));
 }
 
 fn remove_ready_tiles(t: &mut Tiles, of: impl Fn(&(String, usize, u32), u64) -> bool) {
     let mut freed = 0;
-    let view = t.visible.as_ref();
+    let mut visible_freed = 0;
+    let views = &t.visible;
     t.map.retain(|key, state| {
         if let TileState::Ready(_, bytes, at, _, header) = state
             && of(key, *header)
         {
             freed += *bytes;
-            t.order.remove(&(view.is_some_and(|view| view.contains(key, *header)), *at));
+            let visible = views.get(&key.0).is_some_and(|(view, _)| view.contains(key, *header));
+            t.order.remove(&(visible, *at));
+            if visible {
+                visible_freed += *bytes;
+            }
             false
         } else {
             true
         }
     });
     t.bytes = t.bytes.saturating_sub(freed);
+    t.visible_bytes = t.visible_bytes.saturating_sub(visible_freed);
 }
 
 /// A file's info: `Ok(None)` while it is being read (asking for it starts the read).
@@ -892,8 +933,8 @@ fn retire_local(url: &str, info: &Info) {
     // Keep loading slots until they notify their waiters, and keep any replacement tiles.
     let mut tiles = tiles().lock().unwrap_or_else(|e| e.into_inner());
     remove_ready_tiles(&mut tiles, |(file, _, _), header| file == url && header == info.id);
-    if tiles.visible.as_ref().is_some_and(|view| view.file == url && view.header == info.id) {
-        tiles.visible = None;
+    if tiles.visible.get(url).is_some_and(|(view, _)| view.header == info.id) {
+        tiles.visible.remove(url);
     }
 }
 
@@ -1689,6 +1730,7 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
     let read = info.shown_from(colour.clone());
     let alpha = info.alpha.and_then(|a| read.iter().rposition(|b| *b == a));
     let opaque = rustgis_data::raster::alpha_max(info.layout.data_type);
+    let width = info.layout.levels.get(coarsest).map_or(1, |l| l.tile_width.max(1) as usize);
     fetch_bands(
         info,
         file,
@@ -1702,6 +1744,21 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
                     .map(|j| {
                         // The alpha band shown as a colour isn't hidden by itself.
                         let alpha = alpha.filter(|a| *a != j);
+                        if alpha.is_none() && !look.aef {
+                            // Use the cache's contiguous row copy so the type is dispatched
+                            // once per row and only the requested band is converted.
+                            let mut values = Vec::new();
+                            for tile in &picked {
+                                let Some((tile, band)) = tile.get(j) else { continue };
+                                let Some(cells) = tile.cells(*band) else { continue };
+                                let start = values.len();
+                                values.resize(start + cells, f32::NAN);
+                                for (row, out) in values[start..].chunks_mut(width).enumerate() {
+                                    tile.copy_values(*band, row * width, out);
+                                }
+                            }
+                            return percentiles(values);
+                        }
                         percentiles(
                             picked
                                 .iter()
@@ -5249,22 +5306,47 @@ mod tests {
         t.keep_with_limit(key(3), bands.clone(), crate::address::Reach::Local, 0, 2 * bytes);
         assert!(t.used(&key(1), crate::address::Reach::Local, 0).is_some() && t.used(&key(3), crate::address::Reach::Local, 0).is_some());
         assert_eq!((t.bytes, t.order.len()), (2 * bytes, 2));
-        t.show(Visible { file: key(1).0, header: 0, level: 0, chunks: [1, 4].into_iter().collect() });
+        t.show(&key(1).0, Visible { header: 0, level: 0, chunks: [1, 4].into_iter().collect() });
         assert!(t.used(&key(3), crate::address::Reach::Local, 0).is_some());
-        t.keep_with_limit(key(4), bands.clone(), crate::address::Reach::Local, 0, 2 * bytes);
-        t.keep_with_limit(key(5), bands.clone(), crate::address::Reach::Local, 0, 2 * bytes);
-        assert!(t.used(&key(5), crate::address::Reach::Local, 0).is_none());
+        for i in [4, 5, 6, 7] {
+            t.keep_with_limit(key(i), bands.clone(), crate::address::Reach::Local, 0, 4 * bytes);
+        }
+        // Ordinary reads make room by age, leaving the two screen tiles in place.
         assert!(t.used(&key(1), crate::address::Reach::Local, 0).is_some());
         assert!(t.used(&key(4), crate::address::Reach::Local, 0).is_some());
         assert!(t.used(&key(3), crate::address::Reach::Local, 0).is_none());
-        // Pan: tile 4 stays visible, tile 1 can make room for the newly visible tile 5.
-        t.show(Visible { file: key(1).0, header: 0, level: 0, chunks: [4, 5].into_iter().collect() });
-        t.keep_with_limit(key(5), bands, crate::address::Reach::Local, 0, 2 * bytes);
-        assert!(t.used(&key(1), crate::address::Reach::Local, 0).is_none());
-        assert!(t.used(&key(4), crate::address::Reach::Local, 0).is_some());
-        assert!(t.used(&key(5), crate::address::Reach::Local, 0).is_some());
+        assert!(t.used(&key(5), crate::address::Reach::Local, 0).is_none());
+        // Pan: tile 4 stays visible, tile 1 becomes evictable.
+        t.show(&key(1).0, Visible { header: 0, level: 0, chunks: [4, 5].into_iter().collect() });
+        assert!(!t.is_visible(&key(1), 0));
+        assert!(t.is_visible(&key(4), 0));
+        assert_eq!(t.visible_bytes, bytes);
         forget_file_in(&mut t, "https://x.org/a.tif");
-        assert_eq!((t.bytes, t.order.len(), t.map.len()), (0, 0, 0));
+        assert_eq!((t.bytes, t.visible_bytes, t.order.len(), t.map.len()), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn screen_windows_cannot_exhaust_the_export_share_of_the_cache() {
+        let mut t = Tiles::default();
+        let reach = crate::address::Reach::Local;
+        let key = |file: &str, i| (file.to_string(), 0, i);
+        let bands: Bands = Arc::new(vec![vec![0.0; 16]].into());
+        let bytes = cache_entry_bytes("a.tif", bands.bytes());
+        for file in ["a.tif", "b.tif"] {
+            t.show(file, Visible { header: 0, level: 0, chunks: [0, 1].into_iter().collect() });
+            for i in 0..2 {
+                t.keep_with_limit(key(file, i), bands.clone(), reach, 0, 4 * bytes);
+            }
+        }
+        assert_eq!(t.visible_bytes, 4 * bytes);
+        for i in 0..2 {
+            t.keep_with_limit(key("c.tif", i), bands.clone(), reach, 0, 4 * bytes);
+        }
+        assert_eq!(t.visible_bytes, 2 * bytes);
+        for i in 0..2 {
+            assert!(t.used(&key("b.tif", i), reach, 0).is_some());
+            assert!(t.used(&key("c.tif", i), reach, 0).is_some());
+        }
     }
 
     /// A file's header refused with a `Retry-After` (429 or 503) isn't asked for again before

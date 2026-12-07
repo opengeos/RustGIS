@@ -578,6 +578,9 @@ fn draw_in_place_region(
         _ if alpha.is_some() => ColorHint::GrayAlpha,
         _ => ColorHint::Gray,
     };
+    if !full_res {
+        rustgis_tiles::cog::raster::protect_window(&info, address, level, &cols, rows, &read);
+    }
     // Each strip read from the tiles kept, the missing ones asked for.
     let (mut strips, mut pending, mut failed) = (Vec::new(), false, false);
     for cols in cols {
