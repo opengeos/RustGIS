@@ -95,7 +95,7 @@ pub(super) fn anchored_list(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
     }
     crate::textform::section(ui, "Anchored elements", |ui| {
         for e in follow {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(&e.name);
                 if e.visible && placed.element(e.id).is_some_and(|p| !p.visible) {
                     ui.label(egui::RichText::new(tl!("not shown")).weak());
