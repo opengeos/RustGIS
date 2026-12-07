@@ -12,8 +12,10 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit, stride};
+use crate::columns::CellBytes;
 use crate::io::{
-    FeatureSink, Schema, declared_crs, geojson_attrs, geojson_geometry, geojson_has_z, latitude_past_poles, swapped_latitude_note,
+    FeatureSink, Schema, declared_crs, geojson_attrs, geojson_decoded_bytes, geojson_geometry, geojson_geometry_workspace, geojson_has_z,
+    json_decode_workspace, latitude_past_poles, swapped_latitude_note,
 };
 use crate::{DataError, Feature, GeometryType, Result};
 use rustgis_geom::Extent;
@@ -331,6 +333,70 @@ impl GeoJsonSource {
 /// Bytes read ahead from the file: features near each other in a read share a fill.
 const BUFFER: usize = 1 << 20;
 
+impl GeoJsonSource {
+    fn visit_rows(&self, extent: Option<Extent>, mut rows: super::chunk_memory::ReadRows<'_>) -> Result<Batch> {
+        let req = Request { extent, limit: usize::MAX, own: None };
+        let native = extent.and_then(|e| self.reproject.extent_from_lonlat(&e));
+        rows.check_workspace(crate::memory::allocation_block(BUFFER))?;
+        let mut f = BufReader::with_capacity(BUFFER, crate::provenance::open(&self.path)?);
+        self.version.check(f.get_ref())?;
+        let mut pos = 0;
+        let mut buf = Vec::new();
+        let mut batch = Batch { complete: true, ..Batch::default() };
+        crate::progress::begin(self.places.len());
+        for (i, matches) in self.candidates(native, extent.is_some()) {
+            crate::progress::step(1)?;
+            if !matches {
+                continue;
+            }
+            if rows.is_whole()
+                && let Some(place) = self.places.get(i as usize)
+                && place.len as usize > buf.capacity()
+            {
+                let size = place.len as usize;
+                let block = crate::memory::allocation_block;
+                rows.check_workspace(block(f.capacity()).saturating_add(block(buf.capacity())).saturating_add(block(size)))?;
+                buf.try_reserve_exact(size - buf.len()).map_err(|_| bad("not enough memory for a feature's text"))?;
+            }
+            if !self.places.get(i as usize).is_some_and(|place| load_place(&mut f, &mut pos, &mut buf, place)) {
+                batch.skipped += 1;
+                continue;
+            }
+            let block = crate::memory::allocation_block;
+            let buffers = block(f.capacity()).saturating_add(block(buf.capacity()));
+            if rows.is_whole() {
+                rows.check_workspace(buffers.saturating_add(json_decode_workspace(place_text(&buf))))?;
+            }
+            let Ok(mut json) = serde_json::from_slice::<Json>(place_text(&buf)) else {
+                batch.skipped += 1;
+                continue;
+            };
+            let decoder = if rows.is_whole() {
+                let bytes = buffers.saturating_add(geojson_decoded_bytes(&json));
+                rows.check_workspace(bytes.saturating_add(geojson_geometry_workspace(&json)))?;
+                bytes
+            } else {
+                0
+            };
+            match self.feature_geometry(&json, &req, || true) {
+                Ok(Some(geometry)) => {
+                    let live = decoder.saturating_add(geometry.heap_bytes(&block));
+                    let attrs = geojson_attrs(&mut json, &self.info.fields, |bytes| rows.check_workspace(live.saturating_add(bytes)))?;
+                    batch.matched += 1;
+                    drop(json);
+                    let feature = Feature { id: u64::from(i) + 1, geometry, attrs };
+                    rows.push(feature, || buffers)?;
+                }
+                Err(()) => batch.skipped += 1,
+                Ok(None) => {}
+            }
+        }
+        rows.finish()?;
+        self.version.check(f.get_ref())?;
+        Ok(batch)
+    }
+}
+
 impl FeatureSource for GeoJsonSource {
     fn info(&self) -> &SourceInfo {
         &self.info
@@ -368,32 +434,16 @@ impl FeatureSource for GeoJsonSource {
     /// A changed file invalidates the saved bounds and offsets, even for records the bounds
     /// would skip. A successful visit uses the same file version as the index.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
-        let req = Request { extent, limit: usize::MAX, own: None };
-        let native = extent.and_then(|e| self.reproject.extent_from_lonlat(&e));
-        let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
-        let mut f = BufReader::with_capacity(BUFFER, crate::provenance::open(&self.path)?);
-        self.version.check(f.get_ref())?;
-        let mut pos = 0;
-        let mut buf = Vec::new();
-        let mut batch = Batch { complete: true, ..Batch::default() };
-        crate::progress::begin(self.places.len());
-        for (i, matches) in self.candidates(native, extent.is_some()) {
-            crate::progress::step(1)?;
-            if !matches {
-                continue;
-            }
-            match self.read_feature((&mut f, &mut pos, &mut buf), i, &req, || true) {
-                Ok(Some(feature)) => {
-                    batch.matched += 1;
-                    chunks.push(feature)?;
-                }
-                Err(()) => batch.skipped += 1,
-                Ok(None) => {}
-            }
-        }
-        chunks.flush()?;
-        self.version.check(f.get_ref())?;
-        Ok(batch)
+        let chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
+        self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks))
+    }
+
+    fn visit_whole_rows(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }))
     }
 
     /// Reads a bounded sample; when native bounds are refused, filters geometry before sampling,
@@ -476,8 +526,20 @@ impl GeoJsonSource {
         wanted: impl FnOnce() -> bool,
     ) -> std::result::Result<Option<Feature>, ()> {
         let place = self.places.get(i as usize).ok_or(())?;
-        let json = read_place(f, pos, buf, place).ok_or(())?;
-        let geometry = geojson_geometry(&json).map_err(|_| ())?;
+        let mut json = read_place(f, pos, buf, place).ok_or(())?;
+        let Some(geometry) = self.feature_geometry(&json, req, wanted)? else { return Ok(None) };
+        let attrs = geojson_attrs(&mut json, &self.info.fields, |_| Ok(())).map_err(|_| ())?;
+        Ok(Some(Feature { id: u64::from(i) + 1, geometry, attrs }))
+    }
+
+    /// A matching feature's optional geometry. A null shape still belongs in a whole read.
+    fn feature_geometry(
+        &self,
+        json: &Json,
+        req: &Request,
+        wanted: impl FnOnce() -> bool,
+    ) -> std::result::Result<Option<Option<crate::Geometry>>, ()> {
+        let geometry = geojson_geometry(json)?;
         // Kept as the file holds it, in its own system; its own box answers a request given in
         // that system ([`Request::own`]), else its box in longitude/latitude. One without
         // geometry, or with a place that can't be given in longitude/latitude, doesn't meet a
@@ -495,16 +557,17 @@ impl GeoJsonSource {
                 placed.is_none_or(|e| !e.intersects(&r))
             }
         };
-        if outside || !wanted() {
-            return Ok(None);
-        }
-        Ok(Some(Feature { id: u64::from(i) + 1, geometry, attrs: geojson_attrs(&json, &self.info.fields) }))
+        Ok((!outside && wanted()).then_some(geometry))
     }
 }
 
 /// The feature at `place`, read through `f` (at `pos`, which is kept up to date): `None` when the
 /// file has changed since it was opened.
 fn read_place(f: &mut BufReader<impl Read + Seek>, pos: &mut u64, buf: &mut Vec<u8>, place: &Place) -> Option<Json> {
+    if load_place(f, pos, buf, place) { serde_json::from_slice(place_text(buf)).ok() } else { None }
+}
+
+fn load_place(f: &mut BufReader<impl Read + Seek>, pos: &mut u64, buf: &mut Vec<u8>, place: &Place) -> bool {
     // Ahead and near: through the buffer; otherwise a seek.
     let read = (|| -> std::io::Result<()> {
         match i64::try_from(place.offset.wrapping_sub(*pos)) {
@@ -520,12 +583,15 @@ fn read_place(f: &mut BufReader<impl Read + Seek>, pos: &mut u64, buf: &mut Vec<
     if read.is_err() {
         // Where the file is now is unknown.
         *pos = u64::MAX;
-        return None;
+        return false;
     }
     *pos = place.offset + u64::from(place.len);
-    // Past the comma and whitespace before the feature.
-    let text = buf.iter().position(|b| !b.is_ascii_whitespace() && *b != b',').and_then(|at| buf.get(at..)).unwrap_or_default();
-    serde_json::from_slice::<Json>(text).ok()
+    true
+}
+
+/// Past the comma and whitespace before the feature.
+fn place_text(buf: &[u8]) -> &[u8] {
+    buf.iter().position(|b| !b.is_ascii_whitespace() && *b != b',').and_then(|at| buf.get(at..)).unwrap_or_default()
 }
 
 /// What a pass over a file's features converts to longitude/latitude finds.

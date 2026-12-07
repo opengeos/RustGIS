@@ -910,6 +910,26 @@ fn a_budgeted_read_of_a_geojson_stops_before_all_its_geometry_is_held() {
     assert!(report.messages.is_empty(), "{:?}", report.messages);
 }
 
+#[test]
+fn linked_geojson_budget_counts_the_decoded_tree_beside_serialized_properties() {
+    let nested = format!(r#"["{}"]"#, "x".repeat(768 << 10));
+    let feature = format!(r#"{{"type":"Feature","geometry":null,"properties":{{"nested":{nested}}}}}"#);
+    let path = dir().join("budget-nested.geojson");
+    std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{feature}]}}"#)).unwrap();
+    let source = open_path(&path, None).unwrap();
+    // The file buffer, feature text and output string fit, but the decoded JSON tree also
+    // holds the nested string until the property has been serialized into the output row.
+    let kept_bytes = (1 << 20) + feature.len() + nested.len();
+    let budget = kept_bytes as u64 + (128 << 10);
+    assert!(matches!(
+        materialize_up_to(source.as_ref(), budget, "over the budget"),
+        Err(DataError::Format(e)) if e == "over the budget"
+    ));
+    let (ds, report) = materialize_up_to(source.as_ref(), budget + (1 << 20), "over the budget").unwrap();
+    assert_eq!(ds.features.value(0, 0), &Value::Text(nested));
+    assert!(report.messages.is_empty());
+}
+
 /// A file read by its web address can only be read at once, and its count doesn't say what its
 /// geometry and text decode to: a budgeted read refuses it, even with its bytes already fetched.
 #[test]
@@ -4053,6 +4073,9 @@ fn geopackage_flatgeobuf_and_geoparquet_visit_what_a_whole_read_gives() {
         assert!(src.visits_chunks() && !src.streams_chunks(), "{format}");
         let whole = src.read(&Request::all()).unwrap();
         assert!(whole.complete && whole.features.len() == 600, "{format}");
+        let (dataset, report) = materialize(src.as_ref()).unwrap();
+        assert_eq!(dataset.features.to_rows(), whole.features, "{format}");
+        assert_eq!(report.skipped, whole.skipped + src.skipped_at_open(), "{format}");
         for budget in [256, 4096, 1 << 20] {
             let (rows, summary, calls) = visit_all(src.as_ref(), None, budget);
             assert_eq!(rows, whole.features, "{format} at {budget} bytes");
