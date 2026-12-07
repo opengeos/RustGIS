@@ -620,14 +620,19 @@ impl CubeSearch {
     }
 
     /// [`CubeSearch::items_blocking`] with callbacks (#3883): each document downloaded, `done` given
-    /// what was found.
+    /// what was found. Once `stop` is set no more documents are asked for: each answers
+    /// "cancelled" (one being asked for as the Cancel comes may still be).
     #[cfg(test)]
-    fn items_with_callbacks(&self, done: Box<dyn FnOnce(Result<(Vec<Item>, usize), String>) + Send>) {
+    fn items_with_callbacks(&self, stop: std::sync::Arc<Stop>, done: Box<dyn FnOnce(Result<(Vec<Item>, usize), String>) + Send>) {
         use stac::pages::{Answer, AsyncFetch};
         let anonymous = self.anonymous;
+        let heard = stop.clone();
         match &self.how {
             SearchHow::Static { filter, period } => {
                 let fetch: AsyncFetch<'static> = std::sync::Arc::new(move |u: &str, answer: Answer<'static>| {
+                    if heard.is_stopped() {
+                        return answer(Err("cancelled".into()));
+                    }
                     let fetch_u = if anonymous { crate::render::rustgis_tiles::s3::anonymous_once(u) } else { u.to_string() };
                     crate::render::rustgis_tiles::cache::download(&fetch_u, answer);
                 });
@@ -642,6 +647,9 @@ impl CubeSearch {
             }
             SearchHow::Api(first) => {
                 let fetch: AsyncFetch<'static> = std::sync::Arc::new(move |u: &str, answer: Answer<'static>| {
+                    if stop.is_stopped() {
+                        return answer(Err("cancelled".into()));
+                    }
                     crate::render::rustgis_tiles::cache::download(&crate::service_logins::fetch_url(anonymous, u), answer);
                 });
                 stac::pages::pages_async(
@@ -1057,7 +1065,7 @@ pub(crate) type CubeMade = (StacCube, Vec<(String, bool)>);
 
 /// [`stac_cube`] with callbacks (#3883): the same search and cube, each document and header asked
 /// for within the request context it was started in, `done` given the cube and its notices to say
-/// (the session isn't held while it reads). Once `stop` is set no header is asked for, and `done`
+/// (the session isn't held while it reads). Once `stop` is set no document or header is asked for, and `done`
 /// gets "cancelled".
 #[cfg(test)]
 pub(crate) fn stac_cube_with_callbacks(s: &mut Session, p: &Value, stop: std::sync::Arc<Stop>, done: StepsDone<CubeMade>) {
@@ -1067,25 +1075,30 @@ pub(crate) fn stac_cube_with_callbacks(s: &mut Session, p: &Value, stop: std::sy
     };
     let still = crate::render::rustgis_tiles::cache::current_still();
     let search = plan.search.clone();
-    search.items_with_callbacks(Box::new(move |found| {
-        let mut said = Vec::new();
-        let built = match plan.built(found, &mut |why| said.push((why, true))) {
-            Ok(built) => built,
-            Err(e) => return done(Err(e)),
-        };
-        crate::render::rustgis_tiles::cache::with_optional_still(still, || {
-            read_with_callbacks(
-                BuildSteps { built, made: None },
-                stop,
-                Box::new(move |r| {
-                    done(r.map(|(cube, notes)| {
-                        said.extend(notes.into_iter().map(|n| (n, false)));
-                        (cube, said)
-                    }))
-                }),
-            )
-        });
-    }));
+    let heard = stop.clone();
+    search.items_with_callbacks(
+        heard,
+        Box::new(move |found| {
+            let mut said = Vec::new();
+            let built = match plan.built(found, &mut |why| said.push((why, true))) {
+                Ok(built) => built,
+                // A search cut short by the Cancel finds less, or nothing: the build is cancelled.
+                Err(e) => return done(Err(if stop.is_stopped() { "cancelled".into() } else { e })),
+            };
+            crate::render::rustgis_tiles::cache::with_optional_still(still, || {
+                read_with_callbacks(
+                    BuildSteps { built, made: None },
+                    stop,
+                    Box::new(move |r| {
+                        done(r.map(|(cube, notes)| {
+                            said.extend(notes.into_iter().map(|n| (n, false)));
+                            (cube, said)
+                        }))
+                    }),
+                )
+            });
+        }),
+    );
 }
 
 /// A cube asked for, read from the session before anything is read (#3883): its parameters, its
@@ -1736,12 +1749,17 @@ type StepsDone<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 pub(crate) struct Stop {
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     gate: std::sync::Mutex<()>,
+    /// Tests: how many Cancels have come to the lock.
+    #[cfg(test)]
+    cancels: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
 impl Stop {
     /// Cancels the read: once this returns, no request of it is made.
     pub(crate) fn cancel(&self) {
+        #[cfg(test)]
+        self.cancels.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _made = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -2085,9 +2103,10 @@ impl SliceReads for Twice<'_> {
 #[cfg(test)]
 impl StacCube {
     /// Tests: date `i`'s clear share taken step by step as a read with callbacks takes it, each
-    /// read needed before it is had, and the most times a window was looked at once had.
-    pub(crate) fn clear_share_needing_each_read(self: &std::sync::Arc<Self>, i: usize) -> Result<(Option<f64>, usize), String> {
-        let Some(mut steps) = ClearSteps::new(self.clone(), i, &NEVER)? else { return Ok((None, 0)) };
+    /// read needed before it is had; the most times a window was looked at once had, and the most
+    /// bands of rows a file was read in.
+    pub(crate) fn clear_share_needing_each_read(self: &std::sync::Arc<Self>, i: usize) -> Result<(Option<f64>, usize, usize), String> {
+        let Some(mut steps) = ClearSteps::new(self.clone(), i, &NEVER)? else { return Ok((None, 0, 0)) };
         let mut reads = Twice { waiting: Waiting { stop: &NEVER }, had: Default::default(), looks: Default::default() };
         for k in 0..steps.count() {
             loop {
@@ -2099,7 +2118,14 @@ impl StacCube {
             }
         }
         let most = reads.looks.values().copied().max().unwrap_or(0);
-        Ok((steps.finish()?, most))
+        let mut bands: std::collections::HashMap<&str, std::collections::HashSet<(u32, u32)>> = Default::default();
+        for want in reads.looks.keys() {
+            if let Want::Values(href, _, _, rows) = want {
+                bands.entry(href.as_str()).or_default().insert(*rows);
+            }
+        }
+        let in_bands = bands.values().map(|b| b.len()).max().unwrap_or(0);
+        Ok((steps.finish()?, most, in_bands))
     }
 }
 
@@ -3003,6 +3029,15 @@ mod tests {
                 seen.load(Ordering::SeqCst)
             })
             .unwrap();
+        // The Cancel has come to the lock while the request is being made, and waits there: it
+        // hasn't stopped the read by the time the request is let go on.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while stop.cancels.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the Cancel never came");
+            std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: the canceller's thread starting
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100)); // test-wait: time for a Cancel not held at the lock to stop the read
+        assert!(!stop.is_stopped(), "the Cancel waits at the lock while a request is being made");
         go_on.send(()).unwrap();
         assert!(maker.join().unwrap(), "made before the Cancel");
         assert!(canceller.join().unwrap(), "the Cancel returned only once the request was made");

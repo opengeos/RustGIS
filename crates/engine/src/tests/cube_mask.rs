@@ -450,12 +450,17 @@ fn a_clear_share_taken_again_reads_each_band_once() {
     let cube = Arc::new(crate::cmd::stac::stac_cube(&mut s, &p).unwrap());
     // A few points, so each mask is read in several bands of rows.
     crate::cmd::stac::SHARE_POINTS.with(|n| n.set(Some(16.0)));
+    let mut most_bands = 0;
     for i in 0..cube.dates().len() {
         let waited = cube.clear_share(i, &AtomicBool::new(false)).unwrap();
-        let (stepped, looks) = cube.clear_share_needing_each_read(i).unwrap();
+        let (stepped, looks, bands) = cube.clear_share_needing_each_read(i).unwrap();
         assert_eq!(stepped, waited, "date {i}");
         assert_eq!(looks, 1, "date {i}: each band's window looked at once");
+        most_bands = most_bands.max(bands);
     }
+    // At least one mask is read in more than one band of rows, so a step is taken again past its
+    // first band.
+    assert!(most_bands > 1, "a mask read in {most_bands} band(s) of rows");
     crate::cmd::stac::SHARE_POINTS.with(|n| n.set(None));
 }
 
@@ -526,4 +531,57 @@ fn a_cube_built_with_callbacks_is_the_one_waited_for() {
     let called = with_callbacks(|done| crate::cmd::stac::stac_cube_with_callbacks(&mut s, &away, Arc::default(), done)).err();
     assert!(waited.as_deref().is_some_and(|e| e.contains("covers the area")), "{waited:?}");
     assert_eq!(called, waited);
+}
+
+/// A cube built with callbacks and cancelled while its search is under way ends as cancelled,
+/// not with what the search cut short found (here nothing), and asks for no more documents
+/// (#3883).
+#[test]
+fn a_cube_build_cancelled_during_its_search_ends_as_cancelled() {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    // A STAC API whose every answer, an empty page, is held until the test lets it go; each
+    // request said as it comes.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (asked_tx, asked) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut c) = stream else { continue };
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                asked_tx.send(()).unwrap_or_default();
+                // test-wait: the answer held until the test has cancelled
+                go.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_default();
+                let body = r#"{"type": "FeatureCollection", "features": []}"#;
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        })
+        .unwrap();
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2024-01-01", "end": "2024-01-31"});
+    let stop = Arc::new(crate::cmd::stac::Stop::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::cmd::stac::stac_cube_with_callbacks(&mut s, &p, stop.clone(), Box::new(move |r| tx.send(r.err()).unwrap_or_default()));
+    // The search's first page is being asked for, held: cancelled then, and the page let go.
+    // test-wait: the search's request reaching the server
+    asked.recv_timeout(std::time::Duration::from_secs(30)).expect("the search asked for its page");
+    stop.cancel();
+    go_tx.send(()).unwrap();
+    // test-wait: the held page answered on the download's thread
+    let e = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the build ended");
+    assert_eq!(e.as_deref(), Some("cancelled"));
+    assert!(asked.try_recv().is_err(), "no document asked for after the Cancel");
 }
