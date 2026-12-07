@@ -195,7 +195,8 @@ pub struct UnderWay {
     pub id: u64,
     /// The plugin command it is read for (`plugin:<plugin>/<command>`).
     pub command: String,
-    /// The slices read, and how many there are.
+    /// The slices read, and how many there are: 0 for a summary read with callbacks until its
+    /// cube's files are found (#3883).
     pub done: usize,
     pub total: usize,
     pub cancelled: bool,
@@ -326,7 +327,7 @@ impl Session {
                 id: r.n,
                 command: r.owner.clone(),
                 done: r.done.load(Ordering::Relaxed).min(r.total()),
-                total: r.total(),
+                total: r.planned.total.load(Ordering::Relaxed),
                 cancelled: r.stop.is_stopped(),
             })
             .collect()

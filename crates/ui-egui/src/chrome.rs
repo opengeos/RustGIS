@@ -688,8 +688,8 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     source_open_status(app, ui, t);
-    // Data cubes' summaries plugin commands left to read off the frame (#3183).
-    #[cfg(not(target_arch = "wasm32"))]
+    // Data cubes' summaries plugin commands left to read off the frame (#3183), with callbacks in
+    // the browser (#3883).
     summaries_status(app, ui, t);
     crate::geocodeui::status(app, ui);
     // Downloads and windows being read off the frame, each with its Cancel.
@@ -729,7 +729,6 @@ impl StripSize {
 
     /// A job's Cancel where the status bar has it, after the job's words. Says whether it was
     /// clicked; nothing in a finger's strip.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn cancel_last(self, ui: &mut Ui, enabled: bool) -> bool {
         !self.finger && ui.add_enabled(enabled, egui::Button::new(tl!("Cancel")).small()).clicked()
     }
@@ -778,8 +777,7 @@ fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
 
 /// The data cubes' summaries plugin commands left to read off the frame (#3183), each naming its
 /// command, with its progress and Cancel: the command runs again once its summary has landed, or
-/// says it was cancelled.
-#[cfg(not(target_arch = "wasm32"))]
+/// says it was cancelled. In the browser they are read with callbacks, the bar moving as they come.
 fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let under_way = app.session.plugin_summaries();
     if under_way.is_empty() {
@@ -795,7 +793,11 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
         let reading = crate::i18n::fmt("Reading for {command}…", &[("command", &crate::pluginstart::title(app, &summary.command))]);
         ui.label(egui::RichText::new(reading).size(size.text).color(t.text_dim));
-        size.progress(ui, summary.done as f32 / summary.total.max(1) as f32);
+        // A summary read with callbacks knows its steps once its cube's files are found: until
+        // then only the spinner shows it is running.
+        if summary.total > 0 {
+            size.progress(ui, summary.done as f32 / summary.total as f32);
+        }
         if size.cancel_last(ui, !summary.cancelled) {
             cancel = Some(summary.id);
         }
@@ -803,7 +805,7 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if let Some(id) = cancel {
         app.session.cancel_plugin_summary(id);
     }
-    // The bar moves while the slices are read on their thread.
+    // The bar moves while the slices are read, on their thread or as their reads answer.
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
 }
 
@@ -816,7 +818,10 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || !app.session.plugin_summaries().is_empty() {
+    if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) {
+        return true;
+    }
+    if !app.session.plugin_summaries().is_empty() {
         return true;
     }
     app.ui.history_jump.is_some() || !app.ui.downloads.is_empty() || reads_under_way(app)
@@ -841,7 +846,6 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     source_open_status(app, ui, &t);
-    #[cfg(not(target_arch = "wasm32"))]
     summaries_status(app, ui, &t);
     if !app.ui.downloads.is_empty() || reads_under_way(app) {
         downloads_status(app, ui, &t);
