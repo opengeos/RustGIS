@@ -2789,6 +2789,7 @@ struct StreamView {
     own: bool,
     lonlat: bool,
     drawn: bool,
+    may_keep_projection: bool,
     unchanged: bool,
     grids: u64,
     path_key: String,
@@ -6355,7 +6356,9 @@ fn render_frame(
             let drawn = view_only && !own_units && !lonlat_box_holds && !mercator_lonlat && source.visits_ids();
             // Only while the source is as it was opened: a file changed since reads again, and
             // one gone fails as a read of it would.
-            let unchanged = match (own || lonlat || drawn).then(|| source.same_as_opened()) {
+            let may_keep_projection =
+                globe.is_none() && !own_map && matches!(labels_to, Labels::Own | Labels::Turned(_)) && source.visits_ids();
+            let unchanged = match (own || lonlat || drawn || may_keep_projection).then(|| source.same_as_opened()) {
                 Some(Err(e)) => {
                     if let Some(s) = &mut layer.source {
                         s.error = Some(e.to_string());
@@ -6391,6 +6394,9 @@ fn render_frame(
                 && layer.display_filters.is_empty()
                 && layer.time.is_none()
                 && !layer.stroke_levels;
+            if may_keep_projection && !unchanged {
+                owner.clear_projected_chunks();
+            }
             let sample = (|| {
                 let _stop = cancel::current().map(rustgis_data::progress::also_stop_when);
                 let most = owner.draw_limit();
@@ -6421,7 +6427,7 @@ fn render_frame(
                 }
                 Some((ViewRead::Sample(req), matched))
             })();
-            Some(StreamView { crs, own_map, own, lonlat, drawn, unchanged, grids, path_key, index, sample })
+            Some(StreamView { crs, own_map, own, lonlat, drawn, may_keep_projection, unchanged, grids, path_key, index, sample })
         } else {
             None
         };
@@ -8589,7 +8595,7 @@ fn render_frame(
             chunk.dataset.held_in = source.coord_crs();
             chunk.clear_cache();
             chunk.dataset.features = Vec::new().into();
-            let StreamView { crs, own_map, own, lonlat, drawn, unchanged, grids, path_key, index, sample } = stream;
+            let StreamView { crs, own_map, own, lonlat, drawn, may_keep_projection, unchanged, grids, path_key, index, sample } = stream;
             let owner = layer.source.as_ref();
             // What a frame asks the source for to draw the map extent `e` (the cull extent, or a
             // wider one to keep): `None` reads every feature. The box must hold every feature
@@ -8652,6 +8658,13 @@ fn render_frame(
             let keep = (near.is_some() && unchanged && kept.is_none() && owner.is_some_and(|o| o.view_worth_keeping(&view_key, res)))
                 .then(|| read_of(&wide).map(|r| (wide, r)))
                 .flatten();
+            if keep.is_some()
+                && let Some(owner) = owner
+            {
+                // Give the retained view room for both rows and geometry before building it.
+                owner.clear_projected_chunks();
+            }
+            let view_room = room.saturating_sub(owner.map_or(0, |o| o.projected_bytes()));
             let mut keeping: Option<(Vec<rustgis_map::Layer>, usize)> = (keep.is_some() || kept.is_some()).then(|| (Vec::new(), 0));
             // A frame reading every feature gathers their boxes as drawn, to index them, unless an
             // index is kept or was too large for this key.
@@ -8665,17 +8678,26 @@ fn render_frame(
                 && owner.is_some_and(|o| o.drawn_index_wanted(&path_key, share));
             let count = source.info().count.and_then(|n| usize::try_from(n).ok());
             let gathered_too_much = wanted && count.is_some_and(|n| n.saturating_mul(rustgis_map::source::PACKING_BYTES) > share);
-            let mut gathering: Option<Vec<(u32, [f32; 4])>> = count.filter(|_| wanted && !gathered_too_much).and_then(|n| {
+            let mut gathering = count.filter(|_| wanted && !gathered_too_much).and_then(|n| {
+                let packing = owner?.suspend_projection_for_index();
                 let mut boxes = Vec::new();
-                boxes.try_reserve_exact(n).ok().map(|()| boxes)
+                boxes.try_reserve_exact(n).ok().map(|()| (boxes, packing))
             });
+            // The near-view cache already keeps geometry. Other flat frames keep the projection
+            // once drawn-box gathering and packing are done.
+            let projection = (may_keep_projection && unchanged && keeping.is_none() && gathering.is_none())
+                .then(|| owner?.projection_frame(&path_key, share))
+                .flatten();
             // As many boxes as the source said it holds, not the room reserved (which may be more).
             let limit = count.unwrap_or(0);
             // Records the read left out: one it couldn't read this time may read on another.
             let mut skipped = 0usize;
             // The view's own read isn't needed when a wider one is read to keep: its ids let go.
             let near_read = near_read.filter(|_| keep.is_none());
+            let mut reused = false;
             let mut draw_rows = |chunk: &mut rustgis_map::Layer, row_offset: usize| -> rustgis_data::Result<()> {
+                let reused_chunk = projection.as_ref().is_some_and(|frame| frame.reuse(chunk, &key));
+                reused |= reused_chunk;
                 chunk.selection = chunk
                     .dataset
                     .features
@@ -8684,9 +8706,12 @@ fn render_frame(
                     .filter_map(|(r, row)| selected_order.contains_key(&row.id()).then_some(r))
                     .collect();
                 draw_chunk(chunk, row_offset)?;
+                if !reused_chunk && let Some(frame) = &projection {
+                    frame.keep(chunk, &key);
+                }
                 if let Some((chunks, bytes)) = &mut keeping {
                     *bytes = bytes.saturating_add(chunk.view_cache_bytes());
-                    if *bytes <= room {
+                    if *bytes <= view_room {
                         chunks.push(chunk.clone());
                     } else {
                         chunks.clear();
@@ -8694,7 +8719,7 @@ fn render_frame(
                 }
                 // Each row's box as the frame culled it; a chunk drawn without them (or an id an
                 // index can't hold) leaves the index unmade.
-                let gathered = gathering.as_mut().is_some_and(|boxes| {
+                let gathered = gathering.as_mut().is_some_and(|(boxes, _)| {
                     let extents = chunk.projected_extents();
                     chunk.is_cached(&key)
                         && extents.len() == chunk.dataset.features.len()
@@ -8719,7 +8744,7 @@ fn render_frame(
                 chunk.dataset.features = Vec::new().into();
                 Ok(())
             };
-            let result = match &kept {
+            let mut result = match &kept {
                 Some(kept) => kept.iter().try_for_each(|rows| {
                     // A frame no longer wanted draws no further (see `cancel`).
                     if cancel::requested() {
@@ -8772,6 +8797,20 @@ fn render_frame(
                     })
                 }
             };
+            if let Some(frame) = &projection
+                && (rustgis_data::raster::crs::grid_generation() != grids || !source.same_as_opened().is_ok_and(|same| same))
+            {
+                frame.invalidate();
+                if reused && result.is_ok() {
+                    result = Err(rustgis_data::DataError::Format("linked geometry changed during the redraw; draw it again".into()));
+                }
+            }
+            if result.is_ok()
+                && !cancel::requested()
+                && let Some(frame) = &projection
+            {
+                frame.finish();
+            }
             // Kept only when drawn whole, for the datum grids there still are.
             if let (Ok(()), Some(owner)) = (&result, owner)
                 && rustgis_data::raster::crs::grid_generation() == grids
@@ -8779,7 +8818,7 @@ fn render_frame(
                 // Not a view a record was left out of: one it couldn't read this time may read on
                 // another.
                 if let Some((chunks, bytes)) = keeping.filter(|_| skipped == 0) {
-                    let fits = bytes <= room;
+                    let fits = bytes <= view_room;
                     match (keep, &kept) {
                         (Some((read, _)), _) => owner.keep_view(&view_key, read, res, fits.then_some((chunks, bytes))),
                         (None, Some(drawn)) if fits => owner.refresh_kept_view(&view_key, drawn, chunks, bytes),
@@ -8790,10 +8829,10 @@ fn render_frame(
                 // opened, in a frame still wanted: a feature left out of it would never be read.
                 if gathered_too_much {
                     owner.refuse_drawn_index(&path_key, count.unwrap_or(0).saturating_mul(rustgis_map::source::PACKING_BYTES));
-                } else if let Some(boxes) = gathering.filter(|_| skipped == 0 && !cancel::requested())
+                } else if let Some(pending) = gathering.filter(|_| skipped == 0 && !cancel::requested())
                     && source.same_as_opened().is_ok_and(|same| same)
                 {
-                    owner.index_drawn_boxes(&path_key, boxes, share);
+                    owner.index_drawn_boxes(&path_key, pending, share);
                 } else if wanted && !cancel::requested() && source.same_as_opened().is_ok_and(|same| same) {
                     // Gathered for nothing (a record left out, a row of another kind, more rows
                     // than the source said): the next whole read would be the same, so none is
