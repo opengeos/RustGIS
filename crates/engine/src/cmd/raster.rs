@@ -37,9 +37,11 @@ pub(crate) fn need_raster(s: &Session) -> Option<&'static str> {
 pub fn commands() -> Vec<C> {
     vec![
         C::new("raster.imageGrid", "Original Image Grid", "Analyze › Annotate", crate::image_grid::query)
+            .read_ahead("Read Original Image Grid", true, |s, p, _| Ok(crate::image_grid::ahead(s, p).into()))
             .inputs(crate::cmd::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view()
             .params(r#"{"layer"?:name|id}"#),
         C::new("layer.addDataBytes", "Add Data (from file contents)", "Home › Add", |s, p| super::qgis::with_style_text(s, p, add_bytes::<MAX_UPLOAD_BYTES>)).roles(&[]).effects(crate::policy::Effects::NONE)
+            .read_ahead("Add Data", true, |_, p, _| Ok(add_bytes_ahead(p).into()))
             .params(r#"{"fileName": "name.tif|.tiff|.asc|.grb|.grib|.grb2|.grib2 (GRIB)|.hgt|.dt0|.dt1|.dt2|.geojson|.csv|.dbf|.zip|.kml|.kmz|.gpx|.parquet|.fgb|.gpkg|.mbtiles|.jp2|.j2k|.dxf|.pdf (JPEG 2000: desktop, through GDAL; PDF: desktop, command line and Python)", "data": base64, "zoom"?: bool, "layer"?: "one layer of a zip, KML or GPX by name, or a PDF's page number (the first when left out or blank)", "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "qgisStyleText"?: "a QGIS style (.qml)'s text, applied to the layers the file adds, as Add Data applies a style beside a file (the browser gives a .qml picked with the file this way); only images embedded in it are read", "qgisStyleFile"?: "its file name, for the notice (the file's base name with .qml when left out)", "scaled"?: bool (as layer.addData)}"#),
         C::new("raster.symbology", "Symbology", "Style › Rendering", symbology).when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layer"?, "type": "stretch"|"rgb"|"classify"|"unique"|"colormap"|"shadedRelief", "band"?: 1.., "ramp"?, "invert"?: bool, "classes"?: 1..32, "method"?, "azimuth"?, "altitude"?, "zFactor"?, "shadow"?: 0..1 (shadedRelief: how dark the shadows the terrain casts are; left out, kept; 0 casts none), "sky"?: 0..1 (shadedRelief: how much the share of the sky each cell sees dims its ambient light; left out, kept; 0 leaves it whole), "texture"?: 0..1|null (shadedRelief: texture shading, Leland Brown's fractional Laplacian of the heights (alpha 0.5, stretched between their 0.5% and 99.5%), multiplying the sun's light as the cast shadows do: valleys dark and ridges light at every scale; worked out once in the background; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "fill"?: 0..1 (shadedRelief: a fill light from the side opposite the sun that lightens the slopes turned toward it; left out, kept; 0 has none), "ambient"?: 0..1|null (shadedRelief: the share of the colour a slope turned fully from the sun keeps; left out, kept; null, the default: 0.25, or 0.5 balanced), "balanced"?: bool (shadedRelief: flat ground keeps the ramp's colour and slopes facing the sun brighten, up to 1.3; left out, kept; false, the default, lights as before), "shadowSoftness"?: 0.5..15|null (shadedRelief: how soft the edges of its cast shadows are, as half the sun's apparent size in degrees; left out, kept; outside 0.5 to 15, refused; null, the default: 5), "aerial"?: 0..1|null (shadedRelief: aerial perspective, low ground on the layer's stretch lit with less contrast and hazed toward #ECECEC, the more the lower; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "terrain"?: -1..1|null (shadedRelief: terrain type, each cell's gradient g reshaped for the sun's light only as tan 30° × (g / tan 30°)^(1 − 0.5 × terrain), steepened at most 8 times: above 0 gentle relief shows, below 0 steep ground stands out; cast shadows, sky, fill light and rock keep the ground's slope; left out, kept; outside -1 to 1, refused; null or 0, the default: lit as before), "flats"?: {"amount"?: 0..1, "size"?: 1..32} | false (shadedRelief: flat ground's detail, each cell's direct light moved by its height above the mean within size cells around it, 40 per unit of height (a metre on most DEMs) within 80, times amount, fading out by 4° of slope; best on a terrain model, as a surface model's trees and roads show too; left out, kept; an object's missing keys keep the current one's, or 1 and 6; amount 0, false or null: none, the default; outside, refused), "generalize"?: 0..10000|null (shadedRelief: generalisation, in metres: the lights read from the slopes (sun, fill light, rock) are worked out from the heights smoothed with a Gaussian of that size, so small landforms fade and large ones stay; the colour ramp keeps each cell's own height; left out, kept; outside 0 to 10000, refused; null or 0, the default: none), "rock"?: {"from"?: 0..90, "to"?: 0..90, "color"?: #RRGGBB} | false (shadedRelief: steep slopes tinted toward a rock colour before the light, from the ground's own slope in degrees, without the Z factor: the ramp below from, the colour above to, blended between; left out, kept; an object's missing keys keep the current rock's, or 25, 40 and #B2ACA4; false or null removes it), "adapt"?: 0..45|null (shadedRelief: adapt light to landforms, after Marston and Jenny 2015: the heights generalised with a Gaussian of 8 cells, the light on each cell turned toward its major slope's face or back, whichever is nearer the sun's azimuth, by at most this many degrees, in full from 10° of generalised slope and less on gentler ground, then the turn smoothed over 4 cells, so a ridge along the light is lit across; the fill light turns with the sun, the cast shadows keep the sun's own azimuth; left out, kept; outside 0 to 45, refused; below about a third of a degree, a step of the stored turn, no cell turns; null or 0, the default: one light), "sunColor"?: #RRGGBB|null (shadedRelief: the sun's colour, the direct light's hue, scaled to unit luminance with Rec. 709's weights so on a grey relief it changes the hue and not the brightness (a channel lit past white is brought back toward the colour's grey; a coloured ramp's brightness can change), as #FFFBF3 for a warm sun; left out, kept; black refused, it has no hue to scale; null, the default: white), "shadowColor"?: #RRGGBB|null (shadedRelief: the colour of the light from the sky, the ambient and fill light's hue, scaled likewise, as #95A7BB for a cool shadow; left out, kept; null, the default: white), "grey"?: bool (shadedRelief without its colour ramp)}"#,
@@ -101,7 +103,7 @@ pub fn commands() -> Vec<C> {
             r#"{"fromLayer"?: bool (the active or named layer's colour ramp stretch; the settings apply to every raster added later that would be a grey stretch, opened files and analysis results alike), "layer"?, "ramp"?, "invert"?: bool, "stretch"?: "none"|"minMax"|"percentClip"|"standardDeviation"|"histogramEqualize", "low"?, "high"?: %, "n"?: deviations, "resampling"?: "nearest"|"bilinear", "reset"?: bool (back to the black-to-white grey stretch)}"#,
         ),
         C::new("raster.info", "Raster Information", "Data › Information", info).view().when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?}"#),
-        C::new("share.exportRaster", "Export Raster", "Data › Information", |s, p| super::exports::write_here(s, p, "share.exportRaster")).view().when(need_exportable).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("share.exportRaster", "Export Raster", "Data › Information", |s, p| super::exports::write_here(s, p, "share.exportRaster")).export("Export Raster", export_work).view().when(need_exportable).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             r#"{"layer"?, "path": "*.tif", "band"?: 1.. (rasters that aren't colour ones; a colour raster writes its colour bands), "cog"?: bool (a cloud-optimised GeoTIFF: 512 px tiles, Deflate, overviews; default false, an untiled GeoTIFF), "tiles"?: "a tile layer's name, or its index (0 = top): its raster tiles (XYZ, WMTS, WMS, a raster archive) put together as an RGBA GeoTIFF in Web Mercator; by default the tile layer picked in the Layers pane, when no layer is given or active", "bbox"?: "[west, south, east, north] in degrees, for a tile layer (default: the view's)", "zoom"?: "0..30, the tiles' zoom (default: about the zoom the view shows at one pixel a point, as on a standard-density screen); at most 1024 tiles and 8192 pixels a side"}"#,
         ),
     ]
@@ -1063,7 +1065,8 @@ pub(crate) fn read_shared_pdf(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: 
 /// The raster at `path` (a PDF's `page`), read whole, or for a large tiled GeoTIFF on this
 /// computer its overview, read in place. A scan is read as the file holds it, without a
 /// world file (#2075). The fallback carries the admission reason if it holds an overview.
-/// When both reads fail, the error includes what stopped the in-place overview read.
+/// A changed source stops admission. When both reads fail, the error includes what stopped
+/// the in-place overview read.
 /// When `scaled`, the raster read (whole, or the overview of one read in place) has its bands'
 /// scales and offsets applied as it is read ([`rustgis_map::raster::physical_units`]), here, off
 /// the window where the read is.
@@ -1080,12 +1083,15 @@ pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool, scaled:
                     return Ok(ReadRaster { raster, admission: RasterAdmission::Tiled(info) });
                 }
                 Err(error) => {
-                    // An ordinary fallback is still possible, but a cancelled overview read is finished.
                     rustgis_data::progress::check().map_err(|error| error.to_string())?;
+                    if cog::local_revision_changed(&error) {
+                        return Err(error);
+                    }
                     Some(AdmissionRefusal::OverviewRead(error))
                 }
             },
             Err(AdmissionRefusal::NotLocalTiff) => None,
+            Err(AdmissionRefusal::Header(error)) if cog::local_revision_changed(&error) => return Err(error),
             Err(refusal) => Some(refusal),
         }
     } else {
@@ -1152,7 +1158,6 @@ enum AdmissionRefusal {
     NotLocalTiff,
     BelowThreshold,
     PathFragment,
-    Pam,
     WorldFile,
     Strips,
     Header(String),
@@ -1171,7 +1176,6 @@ impl AdmissionRefusal {
             Self::NotLocalTiff => NoticeText::term("the source is not a local GeoTIFF eligible for in-place reading"),
             Self::BelowThreshold => NoticeText::term("its sample count is below the threshold for trying the in-place reader"),
             Self::PathFragment => NoticeText::term("the file name contains #. Rename a copy without #"),
-            Self::Pam => NoticeText::term("the in-place reader cannot use the .aux.xml sidecar"),
             Self::WorldFile => {
                 NoticeText::term("the in-place reader cannot use the world file. Use a copy with the coordinates embedded in the TIFF")
             }
@@ -1211,7 +1215,7 @@ pub(crate) fn tiled_in_place(path: &str) -> bool {
 }
 
 /// A large tiled local GeoTIFF qualifies once the header scan reaches the end without
-/// losses or external metadata and one image fits the unchanged overview budget.
+/// losses, its sidecar metadata is supported, and one image fits the overview budget.
 /// The header wait runs off the UI thread and has the existing two-minute timeout.
 #[cfg(not(target_arch = "wasm32"))]
 fn tiled_admission(path: &str) -> Result<Arc<crate::render::rustgis_tiles::cog::Info>, AdmissionRefusal> {
@@ -1228,9 +1232,6 @@ fn tiled_admission(path: &str) -> Result<Arc<crate::render::rustgis_tiles::cog::
     let p = Path::new(path);
     if !p.is_file() {
         return Err(AdmissionRefusal::NotLocalTiff);
-    }
-    if raster::pam::read(p).is_some() {
-        return Err(AdmissionRefusal::Pam);
     }
     if raster::world::beside(p).is_some() {
         return Err(AdmissionRefusal::WorldFile);
@@ -1259,7 +1260,7 @@ fn local_layout_admission(info: &crate::render::rustgis_tiles::cog::Info) -> Res
     if let Some(detail) = layout.lost.texts().chain(layout.described.iter().flat_map(|d| d.lost.texts())).next() {
         return Err(AdmissionRefusal::HeaderNotice(detail.to_string()));
     }
-    cog::raster::overview_choice(info).map_err(AdmissionRefusal::OverviewLimit)?;
+    cog::raster::local_overview_choice(info).map_err(AdmissionRefusal::OverviewLimit)?;
     Ok(())
 }
 
@@ -2872,7 +2873,7 @@ impl InUnits {
         if !self.scaled {
             return;
         }
-        let scalings = raster::cog::tile_scalings(layout, None);
+        let scalings = raster::cog::layout_scalings(layout);
         let whole = !layout.data_type.starts_with("Float");
         for (band, s) in part.bands.iter_mut().zip(&scalings) {
             if let Some(s) = s {
@@ -2956,6 +2957,57 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn adding_pam_geotiff_twice_shares_a_snapshot_until_the_sidecar_changes() {
+        use crate::render::rustgis_tiles::cog;
+
+        let path = std::env::temp_dir().join(format!("rustgis-admission-pam-{}.tif", std::process::id()));
+        let name = path.to_str().unwrap();
+        let sidecar = raster::pam::sidecar_paths(&path).remove(0);
+        std::fs::write(&path, raster::cog::example(32, 16)).unwrap();
+        let write_pam = |band| {
+            std::fs::write(&sidecar, format!(
+                r#"<PAMDataset><PAMRasterBand band="1"><Description>{band}</Description><NoDataValue>0</NoDataValue></PAMRasterBand></PAMDataset>"#,
+            )).unwrap();
+        };
+        write_pam("Height");
+        let mut session = Session::new(crate::Project::default());
+        HELD_WHOLE.with(|limit| {
+            let before = limit.replace(Some(1));
+            let params = json!({"path": name});
+            let mut add = || session.run("layer.addData", &params).unwrap()["layer"].as_u64().unwrap() as u32;
+            let (first, second) = (add(), add());
+            for id in [first, second] {
+                let layer = session.map().layer(id).unwrap().raster.as_ref().unwrap();
+                assert!(layer.reads_in_place());
+                assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Height");
+            }
+            let pending = read_raster_as(name, None, false, true).unwrap();
+            let RasterAdmission::Tiled(pending_header) = &pending.admission else { panic!("expected the in-place header") };
+            let kept = cog::info_landed(name).unwrap();
+            assert!(Arc::ptr_eq(pending_header, &kept), "adding a second layer must retain the shared header");
+            write_pam("Revised elevation");
+            let next = read_raster_as(name, None, false, true).unwrap();
+            assert_eq!(next.raster.bands[0].name, "Revised elevation");
+            assert!(kept.version().check().is_err());
+            assert!(add_path_read(&mut session, name, None, None, false, None, Ok(pending), true).is_err());
+            assert_eq!(session.map().layers.len(), 2, "a stale read-ahead result must not add a layer");
+            add_path_read(&mut session, name, None, None, false, None, Ok(next), true).unwrap();
+            assert_eq!(session.map().layers.len(), 3);
+            let reopened = session.map_mut().layer_mut(first).unwrap().raster.as_mut().unwrap();
+            reopened.reload().unwrap();
+            assert!(reopened.reads_in_place());
+            assert_eq!(reopened.data.as_ref().unwrap().bands[0].name, "Revised elevation");
+            let other = session.map().layer(second).unwrap().raster.as_ref().unwrap();
+            assert_eq!(other.data.as_ref().unwrap().bands[0].name, "Height");
+            limit.set(before);
+        });
+        cog::forget_local_file(name);
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn a_failed_raster_fallback_keeps_the_in_place_overview_error() {
         use crate::render::rustgis_tiles::cog;
         let path = std::env::temp_dir().join(format!("rustgis-unreadable-tile-{}.tif", std::process::id()));
@@ -3000,7 +3052,7 @@ mod tests {
         )
         .unwrap();
         raster.overview = Some((8, 8));
-        for reason in [None, Some(AdmissionRefusal::Pam.message())] {
+        for reason in [None, Some(AdmissionRefusal::WorldFile.message())] {
             let mut session = Session::new(crate::Project::default());
             let mark = session.notice_mark();
             let has_reason = reason.is_some();
@@ -3014,7 +3066,7 @@ mod tests {
             assert_eq!(result.get("inPlaceReason").is_some(), has_reason);
             if has_reason {
                 let reason = result["inPlaceReason"].as_str().unwrap();
-                assert!(reason.contains(".aux.xml") && notice.text.contains(reason));
+                assert!(reason.contains("world file") && notice.text.contains(reason));
             }
         }
     }

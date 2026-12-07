@@ -64,6 +64,14 @@ Copyright text could not be read or written in a raster's tag, or differs from t
 
 **What to do:** Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all.
 
+### `dropped.georeference` { #dropped.georeference }
+
+A GeoTIFF's embedded transform or coordinate system was set aside in favor of the corresponding value in its .aux.xml sidecar.
+
+**Where you see it:** adding a local GeoTIFF whose sidecar and embedded georeferencing differ.
+
+**What to do:** Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.
+
 ### `dropped.value` { #dropped.value }
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
@@ -200,6 +208,29 @@ said here. Placing, moving or resizing an element, or changing the page's size, 
 before any export, without a code.
 
 **What to do:** Move or resize the element so it lies inside the page, or make the page larger.
+
+### `dropped.anchored` { #dropped.anchored }
+
+A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.
+
+**Where you see it:** exporting a layout to PNG, PDF or SVG (or a region of its page to PNG), or a
+map series, with an element whose anchor the frame doesn't show on the page, or on some page of the
+series: the place is outside the frame, off the Earth in its projection, or on the far side of a
+globe, or the frame's map isn't in the project. The Layout view leaves it out the same way, without
+a code.
+
+**What to do:** Move the frame's centre or change its scale so the place is inside it, change the
+element's anchor, or remove the anchor. If the frame's map is missing, put the map back or point
+the frame at another one.
+
+### `dropped.anchor-unlinked` { #dropped.anchor-unlinked }
+
+A layout element that followed a place on a map frame is no longer anchored, because the frame was deleted. It keeps the place its box was set at.
+
+**Where you see it:** deleting a map frame (Delete Element, `layout.removeElement`, a script or a
+task) that other elements are anchored to. The notice names them.
+
+**What to do:** Anchor the element to another map frame, or move it to where it should be.
 
 ### `dropped.curve` { #dropped.curve }
 

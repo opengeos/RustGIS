@@ -226,10 +226,10 @@ fn a_cog_read_in_place_by_its_address_is_in_physical_units() {
     assert!(not_applied(&s, mark), "{:?}", s.notices_since(mark));
 }
 
-/// A file rewritten with another scale since it was read in place is read as it now says:
-/// identify and a spectral profile scale its values by the scale its header gives now.
+/// A file rewritten with another scale since it was read in place isn't read in the old units:
+/// identify refuses it until it is reloaded, and then gives its values in the units it now says.
 #[test]
-fn a_file_rewritten_since_it_was_read_in_place_is_scaled_as_it_now_says() {
+fn a_file_rewritten_since_it_was_read_in_place_is_read_as_it_now_says_once_reloaded() {
     let d = dir("rewritten");
     let path = scaled_file(&d);
     let mut s = Session::new(Project::default());
@@ -243,6 +243,13 @@ fn a_file_rewritten_since_it_was_read_in_place_is_scaled_as_it_now_says() {
     assert_eq!(identified(&mut s, lon, lat), "\"15\"");
     let bytes = example_with(&Example { size: 2048, tile: 512, scaled: true, scale: Some(0.2), ..Example::default() });
     std::fs::write(&path, bytes).unwrap();
+    let v = s.run("identify", &json!({"lon": lon, "lat": lat, "mode": "visible"})).unwrap();
+    let r = v["results"].as_array().and_then(|r| r.first()).cloned().unwrap_or(v.clone());
+    assert!(r["pixelState"] == "failed" && r["pixelError"].as_str().is_some_and(|e| e.contains("Reload Data")), "{r}");
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.reloadData", &json!({"layer": "aeti"})).unwrap();
+    }
     assert_eq!(identified(&mut s, lon, lat), "\"30\"");
     let at = json!({"layer": "aeti", "lon": lon, "lat": lat});
     let v = s.run("raster.spectral", &at).unwrap()["values"][0].as_f64().unwrap();
@@ -382,4 +389,34 @@ fn values_rounded_twice_in_blocks_are_said() {
     s.run("raster.function", &json!({"layer": "aeti", "function": "threshold", "band": 1, "value": 0, "name": "out"})).unwrap();
     let notices = s.notices_since(mark);
     assert!(notices.iter().any(|n| n.text.contains("rounded") && n.text.contains("how many isn't known")), "{notices:?}");
+}
+
+/// A file read in place whose scale its `.aux.xml` sidecar gives is in physical units too: its
+/// overview and identify agree with the file held whole.
+#[test]
+fn a_sidecars_scale_applies_to_a_file_read_in_place() {
+    let d = dir("sidecar");
+    let path = d.0.join("aeti.tif");
+    std::fs::write(&path, example_with(&Example { size: 2048, tile: 512, ..Example::default() })).unwrap();
+    std::fs::write(
+        d.0.join("aeti.tif.aux.xml"),
+        r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.1</Scale><Offset>0</Offset></PAMRasterBand></PAMDataset>"#,
+    )
+    .unwrap();
+    let path = path.display().to_string();
+    let mut whole = Session::new(Project::default());
+    whole.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(!raster(&whole, "aeti").tiled);
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    assert!(raster(&s, "aeti").tiled, "read in place with its sidecar");
+    let o = raster(&s, "aeti").data.clone().unwrap();
+    assert_eq!(o.data_type, "Float32");
+    assert!(o.bands[0].stats.max <= 25.5 + 1e-3, "{:?}", o.bands[0].stats);
+    let (lon, lat) = pixel(100, 50, 2048);
+    assert_eq!(identified(&mut s, lon, lat), identified(&mut whole, lon, lat));
+    assert_eq!(identified(&mut s, lon, lat), "\"15\"");
 }
