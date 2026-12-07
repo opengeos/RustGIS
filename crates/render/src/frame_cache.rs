@@ -783,6 +783,24 @@ mod tests {
         assert!(shadowed.pixmap.data() != render(&mut plain, &view).expect("drawn").pixmap.data(), "no shadow drawn");
     }
 
+    /// A layer at no opacity casts no drop shadow, so its picture isn't placed at another opacity:
+    /// raised from none, it is drawn again with its shadow (#3734).
+    #[test]
+    fn a_shadowed_layer_raised_from_no_opacity_is_drawn_with_its_shadow() {
+        let (mut map, view, squares, _) = map();
+        let set = |map: &mut Map, t: f32| {
+            map.layer_mut(squares).map(|l| {
+                l.transparency = t;
+                l.shadow = Some(rustgis_map::effects::DropShadow::default());
+            })
+        };
+        for t in [100.0, 50.0, 100.0] {
+            set(&mut map, t);
+            // Each frame drawn from a kept picture is checked against one drawn whole.
+            draw(&mut map, &view);
+        }
+    }
+
     #[test]
     fn a_layer_moved_in_the_list_draws_whole_though_its_drawing_order_holds() {
         let (mut map, view, below, above) = map();

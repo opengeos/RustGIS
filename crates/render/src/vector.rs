@@ -386,13 +386,13 @@ impl Drawing {
         self.open = open;
     }
 
-    /// Draws what is kept so far back onto `pm` ([`replay_with`]); the items of groups still open are
-    /// drawn as they are, without the group's opacity, blend or clip. False when a group's own
-    /// pixels couldn't be allocated.
-    pub(crate) fn replay_onto(&self, pm: &mut Pixmap) -> bool {
+    /// Draws what is kept so far back onto `pm`, moved by `at` ([`replay_with`]); the items of
+    /// groups still open are drawn as they are, without the group's opacity, blend or clip. False
+    /// when a group's own pixels couldn't be allocated.
+    pub(crate) fn replay_onto(&self, pm: &mut Pixmap, at: Transform) -> bool {
         let decoded = &mut Decoded::default();
-        replay_with(&self.items, pm, Transform::identity(), decoded)
-            && self.open.iter().all(|g| replay_with(&g.items, pm, g.transform, decoded))
+        replay_with(&self.items, pm, at, decoded)
+            && self.open.iter().all(|g| replay_with(&g.items, pm, at.pre_concat(g.transform), decoded))
     }
 
     /// The items, every group ended.

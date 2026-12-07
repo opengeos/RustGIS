@@ -6255,22 +6255,44 @@ fn render_frame(
 
         // A recording keeps a see-through or blended layer as a group of its own; a masked one
         // (its mask is pixels) is drawn as pixels and composited as a picture.
-        // A layer drawn on its own only for its drop shadow (#3734): its picture reserved without
-        // aborting, and when it can't be, the layer drawn as without the shadow, which is said.
-        let shadow_only = drop_shadow.is_some() && opacity >= 0.999 && mask.is_none() && layer.blend == rustgis_map::effects::Blend::Normal;
-        let reserved = if shadow_only { crate::shadow::try_pixmap(w, h) } else { None };
-        if shadow_only && reserved.is_none() {
+        let records = pm.is_recording() && mask.is_none();
+        // A layer with a drop shadow (#3734) is drawn on pixels with a pad round the map, where its
+        // features just past the map's edges are drawn for their shadows to fall onto it (cut off
+        // once the shadow is cast); a recording keeps those features as they are drawn. Its
+        // picture is reserved without aborting, and when it can't be, the layer is drawn as
+        // without the shadow, which is said.
+        let size_factor = layer.size_factor(scale);
+        let pad =
+            drop_shadow.filter(|_| !records).map_or(crate::shadow::Pad::default(), |s| crate::shadow::Pad::of(&s, ctx.ppp * size_factor));
+        let reserved = match pad.around(w, h) {
+            Some((pw, ph)) if drop_shadow.is_some() => crate::shadow::try_pixmap(pw, ph),
+            _ => None,
+        };
+        if drop_shadow.is_some() && reserved.is_none() {
             approximations::shadow_left_out(&layer.name);
             shadow_left_out = true;
-            (offscreen, gpu_own, drop_shadow) = (false, false, None);
+            drop_shadow = None;
+            // Drawn on its own only for its shadow: drawn directly instead.
+            if opacity >= 0.999 && mask.is_none() && layer.blend == rustgis_map::effects::Blend::Normal {
+                (offscreen, gpu_own) = (false, false);
+            }
         }
-        let mut target = match (offscreen, pm.is_recording() && mask.is_none(), reserved) {
+        let mut target = match (offscreen, records, reserved) {
             (true, true, Some(pic)) => Canvas::recording_on(pic),
-            (true, false, Some(pic)) => Canvas::from_pixmap(pic),
+            (true, false, Some(pic)) => Canvas::padded(pic, pad),
             (true, true, None) => pm.sub(w, h)?,
             (true, false, None) => Canvas::new(w, h)?,
             (false, ..) => Canvas::new(1, 1)?,
         };
+        if let Some(s) = drop_shadow.filter(|_| records) {
+            target.keep_past(crate::shadow::Pad::of(&s, ctx.ppp * size_factor));
+        }
+        // How far past the map, in map units, the layer's features are drawn: as far as their
+        // shadows reach onto it.
+        let shadow_reach = drop_shadow.map_or(0.0, |s| {
+            let p = crate::shadow::Pad::of(&s, ctx.ppp * size_factor);
+            f64::from(p.left.max(p.top).max(p.right).max(p.bottom)) * map_per_px
+        });
         let direct = !offscreen;
         let mut bins = effects::AggregationBins::default();
         // A heat map's densities, made at the first batch that has points to add.
@@ -6315,14 +6337,20 @@ fn render_frame(
         };
         // A layer with a reference scale draws its symbols (and labels) grown or shrunk
         // with the map (built once for all of a streamed layer's batches): its points are wider or narrower in pixels.
-        let size_factor = layer.size_factor(scale);
+        // One with a drop shadow draws its features as far past the map as their shadows reach.
         let scaled_ctx;
-        let ctx = if size_factor == 1.0 {
+        let ctx = if size_factor == 1.0 && shadow_reach == 0.0 {
             &ctx
         } else {
             // Its own sprite cache: the sprites are drawn at the scaled size.
-            scaled_ctx = Ctx { ppp: ctx.ppp * size_factor, sprites: Default::default(), bursts: std::rc::Rc::clone(&ctx.bursts), ..ctx };
+            let cull = ctx.cull.padded(0.0, shadow_reach);
+            scaled_ctx =
+                Ctx { ppp: ctx.ppp * size_factor, cull, sprites: Default::default(), bursts: std::rc::Rc::clone(&ctx.bursts), ..ctx };
             &scaled_ctx
+        };
+        let visible = |e: &Extent| match &globe {
+            Some(g) => g.may_see(e),
+            None => e.intersects(&ctx.cull),
         };
         // An extruded layer's diagrams, drawn on a sheet of their own until the spool has drawn its
         // polygons.
@@ -6829,6 +6857,10 @@ fn render_frame(
                 }
                 if !direct {
                     shadow_left_out |= !cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
+                    // The pad its shadow was cast from cut off.
+                    let no_target = || rustgis_data::DataError::Format("cannot allocate render target".into());
+                    let empty = Canvas::new(1, 1).ok_or_else(no_target)?;
+                    target = std::mem::replace(&mut target, empty).into_map().ok_or_else(no_target)?;
                     if target.is_recording() {
                         if let Some(empty) = Canvas::new(1, 1) {
                             pm.place(std::mem::replace(&mut target, empty), Transform::identity(), opacity, layer_blend, None);
@@ -8633,6 +8665,8 @@ fn render_frame(
             }
             if !direct {
                 shadow_left_out |= !cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
+                // The pad its shadow was cast from cut off.
+                let target = target.into_map()?;
                 if target.is_recording() {
                     pm.place(target, Transform::identity(), opacity, layer_blend, None);
                 } else if gpu_own {
