@@ -10,7 +10,9 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{Map, Value as Json, json};
 
 use crate::capped::Limit;
+use crate::columns::ReadBuilder;
 use crate::formats::{CrsSupport, by_extension};
+use crate::memory::allocation_block;
 use crate::raster::{Crs, planetary};
 use crate::{Coord, DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
@@ -3357,7 +3359,7 @@ fn usable_degree_point(p: Coord) -> bool {
 /// Compares complete pairs by usable degree positions regardless of header order, preferring
 /// longitude/latitude on a tie. With no usable positions, retains finite X/Y for the import notices.
 /// Explicit columns and projected systems bypass this inference.
-fn found_xy_in_rows(headers: &[String], rows: &[Vec<String>]) -> Result<Option<(usize, usize)>> {
+fn found_xy_in_rows(headers: &[String], rows: &[impl TextRow]) -> Result<Option<(usize, usize)>> {
     let Some(xy) = found_non_geographic_xy(headers) else { return Ok(found_geographic_xy(headers)) };
     let Some(geographic) = found_geographic_xy(headers) else { return Ok(Some(xy)) };
     let (mut xy_usable, mut geographic_usable) = (0usize, 0usize);
@@ -3365,8 +3367,8 @@ fn found_xy_in_rows(headers: &[String], rows: &[Vec<String>]) -> Result<Option<(
     for row in rows {
         crate::progress::check()?;
         let point = |(x, y): (usize, usize)| {
-            let x = row.get(x)?.trim().parse::<f64>().ok()?;
-            let y = row.get(y)?.trim().parse::<f64>().ok()?;
+            let x = row.cell(x)?.trim().parse::<f64>().ok()?;
+            let y = row.cell(y)?.trim().parse::<f64>().ok()?;
             let p = Coord::new(x, y);
             p.is_finite().then_some(p)
         };
@@ -3380,10 +3382,10 @@ fn found_xy_in_rows(headers: &[String], rows: &[Vec<String>]) -> Result<Option<(
 }
 
 /// A WKT column found: one named like geometry whose first value reads as WKT.
-fn found_wkt(headers: &[String], rows: &[Vec<String>]) -> Option<usize> {
+fn found_wkt(headers: &[String], rows: &[impl TextRow]) -> Option<usize> {
     // The name first: looking for a column's first value costs a pass over the rows.
     headers.iter().enumerate().filter(|(_, h)| WKT_NAMES.contains(&h.trim().to_ascii_lowercase().as_str())).find_map(|(i, _)| {
-        let first = rows.iter().filter_map(|r| r.get(i)).map(|s| s.trim()).find(|s| !s.is_empty())?;
+        let first = rows.iter().filter_map(|r| r.cell(i)).map(str::trim).find(|s| !s.is_empty())?;
         crate::interop::parse_wkt(first).is_ok().then_some(i)
     })
 }
@@ -3519,8 +3521,7 @@ pub fn gzip_text_prefix(reader: impl std::io::Read, limit: usize) -> Result<Vec<
 }
 
 /// Reads UTF-8 gzip-compressed delimited text, streaming records without holding the whole
-/// expanded file. Other encodings can be decompressed and added as .txt. The existing table
-/// builder retains rows for type inference; this isn't a read-in-place provider.
+/// expanded file. Other encodings can be decompressed and added as .txt.
 pub fn read_gzip_text(reader: impl std::io::Read, file_name: &str, opts: &CsvOptions) -> Result<(Dataset, ReadReport)> {
     read_gzip_text_budget(reader, file_name, opts, &mut csv_memory_budget())
 }
@@ -3568,6 +3569,8 @@ fn read_gzip_text_budget(
     let delimiter = opts.delimiter.unwrap_or_else(|| sniff_delimiter(&String::from_utf8_lossy(&prefix)));
     let plain = file_name.get(..file_name.len().saturating_sub(3)).unwrap_or(file_name);
     let name = Path::new(plain).file_stem().and_then(|n| n.to_str()).unwrap_or("table");
+    // The prefix stays with the reader, beside the inflate state and buffered input.
+    let decode_bytes = allocation_block(prefix.capacity()).saturating_add(128 << 10);
     let mut rdr = csv::ReaderBuilder::new().flexible(true).delimiter(delimiter).from_reader(std::io::Cursor::new(prefix).chain(decoder));
     // The sample can end inside a record. Parse the complete header from the stream before
     // deciding whether an ambiguous DAT is delimited text.
@@ -3583,14 +3586,14 @@ fn read_gzip_text_budget(
     }
     // The encoding hint only on text that isn't UTF-8 (told by the reader), not past the size
     // limit or the memory budget.
-    let result = read_csv_records(&mut rdr, name, opts, budget, Some("; if not UTF-8, decompress and add as .txt"));
+    let result = read_csv_records(rdr, name, opts, budget, decode_bytes, Some("; if not UTF-8, decompress and add as .txt"));
     crate::progress::check()?;
     let (mut dataset, report) = result.map_err(|e| DataError::Format(format!("{file_name}: {e}")))?;
     dataset.source = Some(file_name.to_string());
     Ok((dataset, report))
 }
 
-/// Estimated memory for retained CSV rows and the dataset built alongside them: a quarter
+/// Estimated memory for CSV inference and the retained table: a quarter
 /// of physical memory, between 256 MiB (also the browser limit) and 4 GiB.
 /// Less once RustGIS holds more than half the memory, never below the floor ([`crate::memory::planned`], #2431).
 fn csv_memory_budget() -> usize {
@@ -3598,51 +3601,141 @@ fn csv_memory_budget() -> usize {
     crate::memory::planned(256 << 20, ceiling, 1)
 }
 
-/// Collects records for type inference, charging text and row/cell objects before copying.
-/// The estimate includes the dataset built while these rows remain alive and room for vector
-/// capacity. Reader failures and a spent memory budget refuse the whole import; text that isn't
-/// UTF-8 is refused with `utf8_hint` after the reader's error, where given.
+/// A row of text before its column types and geometry have been resolved.
+trait TextRow {
+    fn cell(&self, index: usize) -> Option<&str>;
+    fn len(&self) -> usize;
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl TextRow for Vec<String> {
+    fn cell(&self, index: usize) -> Option<&str> {
+        self.get(index).map(String::as_str)
+    }
+
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+}
+
+/// One buffer of decoded UTF-8 per record, with field offsets. Even a reader that
+/// cannot rewind, such as gzip, can infer types without allocating a string per cell.
+struct CsvRow {
+    text: String,
+    ends: Vec<usize>,
+}
+
+impl TextRow for CsvRow {
+    fn cell(&self, index: usize) -> Option<&str> {
+        let end = *self.ends.get(index)?;
+        let start = index.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or(0);
+        self.text.get(start..end)
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        csv_row_bytes(self.text.capacity(), self.ends.capacity())
+    }
+}
+
+fn csv_row_bytes(bytes: usize, cells: usize) -> usize {
+    allocation_block(bytes).saturating_add(allocation_block(cells.saturating_mul(size_of::<usize>())))
+}
+
+fn csv_budget_error(allowance: usize) -> DataError {
+    DataError::Format(format!("CSV retained table exceeds the {allowance}-byte remaining memory budget; import a smaller file"))
+}
+
+/// Collects compact inference records and then consumes them as columns are filled,
+/// charging both the unfinished input and the installed output while they overlap.
 fn read_csv_records(
-    reader: &mut csv::Reader<impl std::io::Read>,
+    mut reader: csv::Reader<impl std::io::Read>,
     name: &str,
     opts: &CsvOptions,
     budget: &mut usize,
+    decode_bytes: usize,
     utf8_hint: Option<&str>,
 ) -> Result<(Dataset, ReadReport)> {
     let refused = |e: csv::Error| {
         let hint = if matches!(e.kind(), csv::ErrorKind::Utf8 { .. }) { utf8_hint.unwrap_or("") } else { "" };
         DataError::Format(format!("CSV: {e}{hint}"))
     };
-    let cost = |r: &csv::StringRecord, columns: usize| {
-        r.as_slice()
-            .len()
-            .saturating_mul(2)
-            .saturating_add(r.len().saturating_mul(2 * std::mem::size_of::<String>()))
-            .saturating_add(columns.saturating_mul(2 * std::mem::size_of::<Value>()))
-            .saturating_add(2 * (std::mem::size_of::<Vec<String>>() + std::mem::size_of::<crate::Feature>()))
-    };
     let allowance = *budget;
-    let too_large =
-        || DataError::Format(format!("CSV retained table exceeds the {allowance}-byte remaining memory budget; import a smaller file"));
+    let too_large = || csv_budget_error(allowance);
     let header = reader.headers().map_err(refused)?;
-    let mut left = budget.checked_sub(cost(header, header.len())).ok_or_else(too_large)?;
+    let header_bytes = header
+        .iter()
+        .fold(allocation_block(header.len().saturating_mul(size_of::<String>())), |n, text| n.saturating_add(allocation_block(text.len())));
+    let record_bytes = |text: usize, cells: usize| csv_row_bytes(text.saturating_mul(2).max(4), cells.saturating_mul(2).max(4));
+    let header_peak = header_bytes
+        .saturating_add(record_bytes(header.as_slice().len(), header.len()).saturating_mul(2))
+        .saturating_add(decode_bytes)
+        .saturating_add(8 << 10); // csv reader's input buffer
+    if header_peak > allowance {
+        return Err(too_large());
+    }
     let headers: Vec<String> = header.iter().map(str::to_string).collect();
     let mut malformed = 0;
-    let mut rows = Vec::new();
-    for record in reader.records() {
-        crate::progress::check()?;
-        match record {
-            Ok(r) => {
-                left = left.checked_sub(cost(&r, headers.len())).ok_or_else(too_large)?;
-                rows.push(r.iter().map(str::to_string).collect());
-            }
-            Err(e) if e.is_io_error() || matches!(e.kind(), csv::ErrorKind::Utf8 { .. }) => return Err(refused(e)),
-            Err(_) => malformed += 1,
+    let mut rows: Vec<CsvRow> = Vec::new();
+    let mut raw_bytes = 0usize;
+    let mut record = csv::StringRecord::new();
+    let (mut max_text, mut max_cells) = (0usize, 0usize);
+    loop {
+        let read = reader.read_record(&mut record);
+        if !matches!(read, Ok(false)) {
+            crate::progress::check()?;
         }
+        match read {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(e) if e.is_io_error() || matches!(e.kind(), csv::ErrorKind::Utf8 { .. }) => return Err(refused(e)),
+            Err(_) => {
+                malformed += 1;
+                continue;
+            }
+        }
+        let text = record.as_slice();
+        max_text = max_text.max(text.len());
+        max_cells = max_cells.max(record.len());
+        let capacity = rows.capacity();
+        let growing = rows.len() == capacity;
+        let wanted = if growing { capacity.saturating_mul(2).max(4) } else { capacity };
+        let index = |n: usize| allocation_block(n.saturating_mul(size_of::<CsvRow>()));
+        raw_bytes = raw_bytes.saturating_add(csv_row_bytes(text.len(), record.len()));
+        let peak = header_peak
+            .saturating_add(record_bytes(max_text, max_cells))
+            .saturating_add(raw_bytes)
+            .saturating_add(index(wanted))
+            .saturating_add(if growing { index(capacity) } else { 0 });
+        if peak > allowance {
+            return Err(too_large());
+        }
+        let no_memory = |_| DataError::Format("not enough memory for CSV inference records".into());
+        if growing {
+            rows.try_reserve_exact(wanted - capacity).map_err(no_memory)?;
+        }
+        let mut saved = String::new();
+        let mut ends = Vec::new();
+        saved.try_reserve_exact(text.len()).map_err(no_memory)?;
+        ends.try_reserve_exact(record.len()).map_err(no_memory)?;
+        saved.push_str(text);
+        let mut end = 0;
+        for cell in &record {
+            end += cell.len();
+            ends.push(end);
+        }
+        rows.push(CsvRow { text: saved, ends });
     }
-    let result = read_rows(&headers, &rows, malformed, name, opts, None)?;
-    *budget = left;
-    Ok(result)
+    drop(record);
+    drop(reader);
+    let scratch =
+        raw_bytes.saturating_add(header_bytes).saturating_add(allocation_block(rows.capacity().saturating_mul(size_of::<CsvRow>())));
+    read_text_rows(&headers, rows, malformed, name, opts, None, Some(CsvReadBudget { left: budget, scratch }))
 }
 
 /// Reads delimited text with explicit columns/separator, including gzip. Uncompressed text
@@ -3667,7 +3760,7 @@ fn read_delimited_bytes_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions,
         )));
     }
     let name = Path::new(file_name).file_stem().and_then(|n| n.to_str()).unwrap_or("table");
-    let (mut ds, mut report) = read_csv_with_budget(&text, name, opts, budget)?;
+    let (mut ds, mut report) = read_csv_with_budget(text, name, opts, budget)?;
     ds.source = Some(file_name.to_string());
     report.messages.extend(note);
     Ok((ds, report))
@@ -3681,16 +3774,24 @@ pub fn read_csv(text: &str, name: &str) -> Result<(Dataset, ReadReport)> {
 /// Reads delimited text: points from x/y columns (longitude/latitude unless `crs` says
 /// otherwise), or geometry from a WKT column; without either it is a table.
 pub fn read_csv_with(text: &str, name: &str, opts: &CsvOptions) -> Result<(Dataset, ReadReport)> {
-    read_csv_with_budget(text, name, opts, &mut csv_memory_budget())
+    read_csv_with_budget(Cow::Borrowed(text), name, opts, &mut csv_memory_budget())
 }
 
 /// Parses a text member using the same retained-table accounting as streamed gzip records.
-fn read_csv_with_budget(text: &str, name: &str, opts: &CsvOptions, budget: &mut usize) -> Result<(Dataset, ReadReport)> {
+fn read_csv_with_budget(text: Cow<'_, str>, name: &str, opts: &CsvOptions, budget: &mut usize) -> Result<(Dataset, ReadReport)> {
+    let decoded = match &text {
+        Cow::Borrowed(_) => 0,
+        Cow::Owned(decoded) => allocation_block(decoded.capacity()),
+    };
     // Spreadsheet exports often start with a byte-order mark, which would hide the first header.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let delimiter = opts.delimiter.unwrap_or_else(|| sniff_delimiter(text));
-    let mut rdr = csv::ReaderBuilder::new().flexible(true).delimiter(delimiter).from_reader(text.as_bytes());
-    read_csv_records(&mut rdr, name, opts, budget, None)
+    let rdr = csv::ReaderBuilder::new().flexible(true).delimiter(delimiter).from_reader(text.as_bytes());
+    let allowance = *budget;
+    let mut left = allowance.checked_sub(decoded).ok_or_else(|| csv_budget_error(allowance))?;
+    let result = read_csv_records(rdr, name, opts, &mut left, 0, None)?;
+    *budget = left + decoded;
+    Ok(result)
 }
 
 /// What a workbook knows of a sheet's columns beyond their text, by column ([`read_rows`]).
@@ -3716,6 +3817,37 @@ pub(crate) fn read_rows(
     opts: &CsvOptions,
     workbook: Option<Workbook<'_>>,
 ) -> Result<(Dataset, ReadReport)> {
+    read_text_rows(headers, rows, malformed, name, opts, workbook, None)
+}
+
+struct CsvReadBudget<'a> {
+    left: &'a mut usize,
+    scratch: usize,
+}
+
+fn read_schema_bytes(ds: &Dataset) -> usize {
+    ds.fields.iter().fold(
+        allocation_block(ds.fields.capacity().saturating_mul(size_of::<Field>())).saturating_add(allocation_block(ds.name.capacity())),
+        |n, field| n.saturating_add(allocation_block(field.name.capacity())),
+    )
+}
+
+fn read_text_rows<R: TextRow, Rows>(
+    headers: &[String],
+    text_rows: Rows,
+    malformed: usize,
+    name: &str,
+    opts: &CsvOptions,
+    workbook: Option<Workbook<'_>>,
+    mut csv_budget: Option<CsvReadBudget<'_>>,
+) -> Result<(Dataset, ReadReport)>
+where
+    Rows: AsRef<[R]> + IntoIterator,
+    Rows::Item: std::borrow::Borrow<R>,
+{
+    use std::borrow::Borrow;
+
+    let rows = text_rows.as_ref();
     let types = workbook.map(|wb| wb.types);
     let position = |n: &str| headers.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
     let named = |n: &Option<String>, what: &str| -> Result<Option<usize>> {
@@ -3768,9 +3900,7 @@ pub(crate) fn read_rows(
             let ty = types
                 .and_then(|t| t.get(i).copied().flatten())
                 // `<Null>` is read as empty, so it types a column no more than an empty cell does.
-                .unwrap_or_else(|| {
-                    text_type(rows.iter().filter_map(|r| r.get(i)).map(|s| s.as_str()).filter(|s| !Value::is_null_marker(s)))
-                });
+                .unwrap_or_else(|| text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))));
             Some(Field::new(headers.get(i)?.trim(), ty))
         })
         .collect();
@@ -3789,6 +3919,8 @@ pub(crate) fn read_rows(
     }
     let gt = if xy.is_some() { GeometryType::Point } else { GeometryType::None };
     let mut ds = Dataset::new(name, gt, fields);
+    let mut builder = csv_budget.as_ref().map(|_| ReadBuilder::new(&ds.fields));
+    let schema_bytes = csv_budget.as_ref().map_or(0, |_| read_schema_bytes(&ds));
     let mut srid: Option<u32> = None;
     let (mut unread_dates, mut null_text, mut whitespace, mut rounded_dates) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (k, &i) in columns.iter().enumerate() {
@@ -3816,13 +3948,14 @@ pub(crate) fn read_rows(
     }
     let (mut bad_wkt, mut zm_rows, mut collection_rows) = (0usize, 0usize, 0usize);
     let (mut extra_cells, mut extra_rows) = (0usize, 0usize);
-    for r in rows {
+    for row in text_rows {
+        let r = row.borrow();
         crate::progress::step(1)?;
         // Only header-defined columns are retained below; count actual cells, including empty ones.
         let extra = r.len().saturating_sub(headers.len());
         extra_cells += extra;
         extra_rows += usize::from(extra > 0);
-        let cell = |i: usize| r.get(i).map(|s| s.trim()).unwrap_or("");
+        let cell = |i: usize| r.cell(i).map(str::trim).unwrap_or("");
         let geom = if let Some((x, y)) = xy {
             match cell(x).parse::<f64>().ok().zip(cell(y).parse::<f64>().ok()) {
                 Some((x, y)) if x.is_finite() && y.is_finite() => Some(Geometry::Point(Coord::new(x, y))),
@@ -3855,16 +3988,16 @@ pub(crate) fn read_rows(
             .zip(&ds.fields)
             .enumerate()
             .map(|(k, (&i, f))| {
-                let text = unguard(r.get(i).map(|s| s.as_str()).unwrap_or(""));
-                let marker = Value::is_null_marker(&text);
+                let text = unguard(r.cell(i).unwrap_or(""));
+                let marker = Value::is_null_marker(text);
                 if marker {
                     crate::source::null_text_at(&mut null_text, k);
                 }
                 // A date-time with digits past the microsecond (a workbook's ISO cell, as .NET
                 // writes them) is rounded to it and counted, not dropped.
                 let (value, rounded) = match f.ty {
-                    FieldType::DateTime => Value::parse_stored_counted(&text, f.ty),
-                    _ => (Value::parse_file(&text, f.ty), false),
+                    FieldType::DateTime => Value::parse_stored_counted(text, f.ty),
+                    _ => (Value::parse_file(text, f.ty), false),
                 };
                 if rounded {
                     crate::source::unread_date(&mut rounded_dates, k);
@@ -3879,8 +4012,25 @@ pub(crate) fn read_rows(
                 value
             })
             .collect();
-        ds.push_next(geom, attrs);
+        if let (Some(budget), Some(builder)) = (&mut csv_budget, &mut builder) {
+            let allowance = *budget.left;
+            let consumed = r.heap_bytes();
+            drop(row);
+            budget.scratch = budget.scratch.saturating_sub(consumed);
+            let peak_left = allowance.saturating_sub(schema_bytes.saturating_add(budget.scratch));
+            builder.push_next(geom, attrs, peak_left, || csv_budget_error(allowance))?;
+        } else {
+            ds.push_next(geom, attrs);
+        }
     }
+    let csv_remaining = if let (Some(budget), Some(builder)) = (csv_budget, builder) {
+        let allowance = *budget.left;
+        let left = allowance.checked_sub(schema_bytes.saturating_add(builder.held_bytes())).ok_or_else(|| csv_budget_error(allowance))?;
+        ds.features = builder.finish();
+        Some((budget.left, left))
+    } else {
+        None
+    };
     if extra_cells > 0 {
         let cells = if extra_cells == 1 { "cell" } else { "cells" };
         let was = if extra_cells == 1 { "was" } else { "were" };
@@ -3987,6 +4137,9 @@ pub(crate) fn read_rows(
             crate::loss::LossCode::DroppedValue,
             format!("{what} read as empty (null), in {}", named_fields(&ds.fields, &whitespace)),
         ));
+    }
+    if let Some((budget, left)) = csv_remaining {
+        *budget = left;
     }
     Ok((ds, report))
 }
@@ -4194,10 +4347,10 @@ fn is_long_number(v: &str) -> bool {
 }
 
 /// Undoes the export formula guard: `'=x` reads back as `=x`.
-fn unguard(cell: &str) -> std::borrow::Cow<'_, str> {
+fn unguard(cell: &str) -> &str {
     match cell.strip_prefix('\'') {
-        Some(rest) if rest.starts_with(FORMULA_START) => std::borrow::Cow::Owned(rest.to_string()),
-        _ => std::borrow::Cow::Borrowed(cell),
+        Some(rest) if rest.starts_with(FORMULA_START) => rest,
+        _ => cell,
     }
 }
 
@@ -5210,12 +5363,19 @@ fn read_dbf(
     budget: &mut usize,
     override_name: Option<&str>,
 ) -> Result<(Dataset, ReadReport)> {
+    let file_bytes = allocation_block(bytes.capacity());
     let DbfRead { mut reader, fields, decimals, mut report, not_utf8, deleted, encoding } = dbf_reader(bytes, cpg, name, override_name)?;
     let mut ds = Dataset::new(name, GeometryType::None, fields);
     ds.dbf_encoding = override_name.map(str::to_owned);
     let mut counts = DbfCounts::new(ds.fields.len(), not_utf8, encoding);
     let allowance = *budget;
-    let mut left = allowance;
+    let schema = read_schema_bytes(&ds);
+    let too_large = || {
+        DataError::Format(format!(
+            "{name}: dBASE retained table exceeds the {allowance}-byte remaining memory budget; import a smaller file"
+        ))
+    };
+    let mut builder = ReadBuilder::new(&ds.fields);
     crate::progress::begin(reader.header().num_records as usize);
     let (mut is_deleted, mut left_out) = (deleted_by_position(&deleted), 0);
     for (k, record) in reader.iter_records().enumerate() {
@@ -5227,24 +5387,8 @@ fn read_dbf(
         match record {
             Ok(record) => {
                 let attrs = dbf_attrs(&record, &ds.fields, &mut counts);
-                let cost = attrs
-                    .iter()
-                    .fold(
-                        std::mem::size_of::<crate::Feature>().saturating_add(attrs.capacity().saturating_mul(std::mem::size_of::<Value>())),
-                        |sum, value| {
-                            sum.saturating_add(match value {
-                                Value::Text(s) => s.capacity(),
-                                _ => 0,
-                            })
-                        },
-                    )
-                    .saturating_mul(2);
-                left = left.checked_sub(cost).ok_or_else(|| {
-                    DataError::Format(format!(
-                        "{name}: dBASE retained table exceeds the {allowance}-byte remaining memory budget; import a smaller file"
-                    ))
-                })?;
-                ds.push_next(None, attrs);
+                drop(record);
+                builder.push_next(None, attrs, allowance.saturating_sub(schema.saturating_add(file_bytes)), too_large)?;
             }
             // An I/O failure can leave dbase's iterator at the same record forever.
             Err(e) if matches!(e.kind(), shapefile::dbase::ErrorKind::IoError(_)) => {
@@ -5253,6 +5397,8 @@ fn read_dbf(
             Err(_) => report.skipped += 1,
         }
     }
+    *budget = allowance.checked_sub(schema.saturating_add(builder.held_bytes())).ok_or_else(too_large)?;
+    ds.features = builder.finish();
     report.messages.extend(deleted_records_note(name, left_out, false));
     dbf_notices(&ds, &mut report, &counts);
     integral_numeric_to_integer(&mut ds, &decimals);
@@ -5267,7 +5413,6 @@ fn read_dbf(
             format!("{name}: {n} dBASE records were unreadable and left out"),
         )),
     }
-    *budget = left;
     Ok((ds, report))
 }
 
@@ -5426,6 +5571,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     // doesn't match the coordinates.
     let mut beyond = 0usize;
     let mut counts = DbfCounts::new(ds.fields.len(), not_utf8, encoding);
+    let mut builder = ReadBuilder::new(&ds.fields);
     let mut source_kind = GeometryType::None;
     let pt = |x: f64, y: f64| Coord::new(x, y);
     // Paired by position: a record marked deleted is read as any other, and left out with its shape.
@@ -5534,8 +5680,12 @@ pub(crate) fn read_shapefile_parts_with_encoding(
             unconverted += usize::from(placed.is_none());
         }
         let attrs = dbf_attrs(&record, &ds.fields, &mut counts);
-        ds.push_next(geom, attrs);
+        drop(record);
+        builder.push_next(geom, attrs, usize::MAX, || DataError::Format(format!("{name}: the Shapefile's rows are too large")))?;
     }
+    drop(shapes);
+    drop(dbf);
+    ds.features = builder.finish();
     ds.drop_zm(&mut report, zm_shapes);
     report.messages.extend(deleted_records_note(name, left_out, true));
     if extra_shapes > 0 {
@@ -11019,39 +11169,65 @@ mod tests {
     fn gzip_retained_cells_have_a_memory_budget() {
         let bytes = gzip_csv(format!("a,b,c,d\n{}", ",,,\n".repeat(1000)).as_bytes());
         assert!(bytes.len() < 100);
-        let mut reader = csv::ReaderBuilder::new().from_reader(GzipText::new(bytes.as_slice()));
-        let error = read_csv_records(&mut reader, "small", &CsvOptions::default(), &mut 4096, None).unwrap_err();
+        let reader = csv::ReaderBuilder::new().from_reader(GzipText::new(bytes.as_slice()));
+        let error = read_csv_records(reader, "small", &CsvOptions::default(), &mut (32 << 10), 0, None).unwrap_err();
         assert!(error.to_string().contains("memory budget"), "{error}");
-        let mut reader = csv::ReaderBuilder::new().from_reader(GzipText::new(bytes.as_slice()));
-        let (table, report) = read_csv_records(&mut reader, "small", &CsvOptions::default(), &mut (1 << 20), None).unwrap();
+        let reader = csv::ReaderBuilder::new().from_reader(GzipText::new(bytes.as_slice()));
+        let (table, report) = read_csv_records(reader, "small", &CsvOptions::default(), &mut (1 << 20), 0, None).unwrap();
         assert_eq!(table.features.len(), 1000);
         assert!(report.messages.is_empty());
         // Missing fields still become dataset attributes, so charge the complete header width.
         let header = (0..100).map(|i| format!("f{i}")).collect::<Vec<_>>().join(",");
         let bytes = gzip_csv(format!("{header}\n{}", "x\n".repeat(100)).as_bytes());
-        let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(GzipText::new(bytes.as_slice()));
-        let error = read_csv_records(&mut reader, "short", &CsvOptions::default(), &mut (64 << 10), None).unwrap_err();
+        let reader = csv::ReaderBuilder::new().flexible(true).from_reader(GzipText::new(bytes.as_slice()));
+        let error = read_csv_records(reader, "short", &CsvOptions::default(), &mut (64 << 10), 0, None).unwrap_err();
         assert!(error.to_string().contains("memory budget"), "{error}");
     }
 
     /// Two nested gzip tables can each fit while their combined retained cells do not.
     #[test]
     fn zip_delimited_members_share_retained_budget() {
-        let text = b"id,n\nA,1\n";
-        let gzip = gzip_csv(text);
+        let text = format!("id,n\n{}", "A,1\n".repeat(4096));
+        let gzip = gzip_csv(text.as_bytes());
         let mut left = 1 << 20;
         read_delimited_bytes_budget("a.csv.gz", &gzip, &CsvOptions::default(), &mut left).unwrap();
         let cost = (1 << 20) - left;
         for second in ["b.csv.gz", "b.csv"] {
-            let bytes = if second.ends_with(".gz") { gzip.clone() } else { text.to_vec() };
+            let bytes = if second.ends_with(".gz") { gzip.clone() } else { text.as_bytes().to_vec() };
             let zip = crate::zip::write(&[("a.csv.gz".into(), gzip.clone()), (second.into(), bytes)]).unwrap();
-            let limited = read_zip_budget("tables.zip", &zip, None, &mut { cost }).unwrap();
+            let limited = read_zip_budget("tables.zip", &zip, None, &mut (cost * 7 / 4)).unwrap();
             assert_eq!(limited.len(), 1);
             assert!(limited[0].1.messages.iter().any(|m| m.contains(second) && m.contains("memory budget")));
-            let clean = read_zip_budget("tables.zip", &zip, None, &mut (cost * 2)).unwrap();
+            let clean = read_zip_budget("tables.zip", &zip, None, &mut (cost * 3)).unwrap();
             assert_eq!(clean.len(), 2);
             assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
         }
+    }
+
+    #[test]
+    fn csv_infers_past_a_chunk_without_charging_a_string_per_cell() {
+        let mut text = format!("code,n,missing,shape\n{}", "12,1,,\n".repeat(crate::columns::PART));
+        text.push_str("008,1.5,<Null>,POINT (2 3),extra\n");
+        let mut budget = 1536 << 10;
+        let (ds, report) = read_csv_with_budget(Cow::Borrowed(&text), "t", &CsvOptions::default(), &mut budget).unwrap();
+        assert_eq!(ds.features.len(), crate::columns::PART + 1);
+        assert_eq!(ds.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), [FieldType::Text, FieldType::Double, FieldType::Text]);
+        let first = ds.features.row(0).unwrap();
+        assert_eq!(first.get(0), Some(&Value::Text("12".into())));
+        assert_eq!(first.get(1), Some(&Value::Float(1.0)));
+        let last = ds.features.row(crate::columns::PART).unwrap();
+        assert_eq!(last.id(), (crate::columns::PART + 1) as u64);
+        assert_eq!(last.get(0), Some(&Value::Text("008".into())));
+        assert_eq!(last.get(2), Some(&Value::Null));
+        assert_eq!(last.geometry(), Some(&Geometry::Point(Coord::new(2.0, 3.0))));
+        assert!(report.messages.iter().any(|note| {
+            note.loss == Some(crate::loss::LossCode::DroppedExtraAttributes)
+                && note.text == "1 cell past the header's 4 columns was omitted in 1 row"
+        }));
+        assert!(report.messages.iter().any(|note| {
+            note.loss == Some(crate::loss::LossCode::AssumedNullMarker)
+                && note.text == "1 value written as Null was read as empty, in 'missing'"
+        }));
     }
 
     /// Workbook members draw on the same allowance: two that each fit don't both fit in it.
@@ -11574,10 +11750,10 @@ mod tests {
         let error = read_dbf(bytes.clone(), None, "small", &mut (cost - 1), None).unwrap_err();
         assert!(matches!(error, DataError::Format(_)) && error.to_string().contains("memory budget"), "{error}");
         let zip = crate::zip::write(&[("a.dbf".into(), bytes.clone()), ("b.dbf".into(), bytes.clone())]).unwrap();
-        let limited = read_zip_budget("tables.zip", &zip, None, &mut { cost }).unwrap();
+        let limited = read_zip_budget("tables.zip", &zip, None, &mut (cost * 3 / 2)).unwrap();
         assert_eq!(limited.len(), 1);
         assert!(limited[0].1.messages.iter().any(|m| m.contains("b.dbf") && m.contains("memory budget")));
-        let clean = read_zip_budget("tables.zip", &zip, None, &mut (cost * 2)).unwrap();
+        let clean = read_zip_budget("tables.zip", &zip, None, &mut (cost * 3)).unwrap();
         assert_eq!(clean.len(), 2);
         assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
     }

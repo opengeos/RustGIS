@@ -212,6 +212,138 @@ impl Default for Table {
     }
 }
 
+/// Appends decoded rows to a reader-owned table. Only the tail can grow. Other
+/// parts are installed as they will be kept, with no row batch to transpose.
+pub(crate) struct ReadBuilder {
+    table: Table,
+    /// Bytes already installed, including capacities and the shared buffers' headers.
+    held: usize,
+}
+
+impl ReadBuilder {
+    pub(crate) fn new(fields: &[crate::Field]) -> Self {
+        let table = Table { ncols: fields.len(), ..Table::default() };
+        let held = allocation_block(size_of::<Table>() + 2 * size_of::<usize>())
+            .saturating_add(allocation_block(size_of::<usize>()))
+            .saturating_add(allocation_block(2 * size_of::<usize>()));
+        Self { table, held }
+    }
+
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.held
+    }
+
+    pub(crate) fn push_next(
+        &mut self,
+        geometry: Option<Geometry>,
+        attrs: Vec<Value>,
+        left: usize,
+        too_large: impl FnOnce() -> crate::DataError,
+    ) -> crate::Result<()> {
+        let id = self.table.len().saturating_add(1) as u64;
+        self.push(id, geometry, attrs, left, too_large)
+    }
+
+    /// Appends one row within the bytes left after the reader's other live buffers.
+    /// A caller discards the builder after an allocation failure.
+    pub(crate) fn push(
+        &mut self,
+        id: u64,
+        geometry: Option<Geometry>,
+        attrs: Vec<Value>,
+        left: usize,
+        too_large: impl FnOnce() -> crate::DataError,
+    ) -> crate::Result<()> {
+        let table = &mut self.table;
+        let width = table.ncols;
+        if attrs.len() > width {
+            return Err(crate::DataError::Format("a row has more values than the reader's declared fields".into()));
+        }
+        let tail = table.parts.last().filter(|p| p.len() < PART);
+        // The builder reserves all buffers in a part to the same row count.
+        let old_rows = tail.map_or(0, |p| p.ids.capacity());
+        let rows = tail.map_or(4, |p| if p.len() == old_rows { grown_capacity(p.len()) } else { old_rows });
+        let new_part = tail.is_none();
+        let buffers = |n: usize| {
+            allocation_block(n.saturating_mul(size_of::<u64>()))
+                .saturating_add(allocation_block(n.saturating_mul(size_of::<Option<Geometry>>())))
+                .saturating_add(width.saturating_mul(allocation_block(n.saturating_mul(size_of::<Value>()))))
+        };
+        let mut added = 0;
+        let mut resizing = 0;
+        if rows > old_rows {
+            added = buffers(rows).saturating_sub(buffers(old_rows));
+            // Only one buffer is reallocated at a time. The other old buffers
+            // are already counted in their old or new size.
+            let slot = size_of::<Option<Geometry>>().max(size_of::<Value>()).max(size_of::<u64>());
+            resizing = allocation_block(old_rows.saturating_mul(slot));
+        }
+        let part_capacity = table.parts.capacity();
+        let index_capacity = table.starts.capacity();
+        if new_part {
+            let arc = allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>());
+            added = added
+                .saturating_add(arc.saturating_mul(width.saturating_add(2)))
+                .saturating_add(allocation_block(width.saturating_mul(size_of::<Arc<Vec<Value>>>())));
+            for (len, capacity, slot) in
+                [(table.parts.len(), part_capacity, size_of::<Part>()), (table.starts.len(), index_capacity, size_of::<usize>())]
+            {
+                if len == capacity {
+                    let old = allocation_block(capacity.saturating_mul(slot));
+                    let new = allocation_block(next_index_capacity(capacity).saturating_mul(slot));
+                    added = added.saturating_add(new.saturating_sub(old));
+                    resizing = resizing.max(old);
+                }
+            }
+        }
+        let geometry_bytes = geometry.heap_bytes(&allocation_block);
+        let payload = attrs.iter().fold(geometry_bytes, |n, v| n.saturating_add(v.heap_bytes(&allocation_block)));
+        let held = self.held.saturating_add(added).saturating_add(payload);
+        let row = allocation_block(attrs.capacity().saturating_mul(size_of::<Value>()));
+        if held.saturating_add(row).saturating_add(resizing) > left {
+            return Err(too_large());
+        }
+
+        let no_memory = |_| crate::DataError::Format("not enough memory to store the layer's rows".into());
+        if new_part {
+            if table.parts.len() == part_capacity {
+                table.parts.try_reserve_exact(next_index_capacity(part_capacity) - part_capacity).map_err(no_memory)?;
+            }
+            if table.starts.len() == index_capacity {
+                table.starts.try_reserve_exact(next_index_capacity(index_capacity) - index_capacity).map_err(no_memory)?;
+            }
+            table.start_part(Part::try_empty(rows, width).map_err(no_memory)?);
+        }
+        if let Some(part) = table.parts.last_mut() {
+            if !new_part && rows > old_rows {
+                part.try_grow(rows).map_err(no_memory)?;
+            }
+            Arc::make_mut(&mut part.ids).push(id);
+            Arc::make_mut(&mut part.geoms).push(geometry);
+            let mut attrs = attrs.into_iter();
+            for col in &mut part.cols {
+                Arc::make_mut(col).push(attrs.next().unwrap_or(Value::Null));
+            }
+        }
+        if let Some(end) = table.starts.last_mut() {
+            *end += 1;
+        }
+        self.held = held;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> crate::Features {
+        if self.table.len() == 0 {
+            self.table.ncols = 0;
+        }
+        crate::Features { table: Arc::new(self.table), shapes: Default::default(), max_id: None, id_floor: 0 }
+    }
+}
+
+fn next_index_capacity(capacity: usize) -> usize {
+    capacity.saturating_mul(2).max(4)
+}
+
 impl Table {
     /// The rows in parts, each row given as many values as the longest has (Null where it has fewer).
     pub(crate) fn from_rows(rows: Vec<Feature>) -> Table {

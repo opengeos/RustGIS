@@ -625,6 +625,14 @@ pub trait FeatureSource: Send + Sync {
             DrawRows::Ids(ids) => self.visit_ids_chunks(ids, bytes, visit),
         }
     }
+
+    /// Optional row-by-row traversal for whole materialization. Rows fit the declared
+    /// field width. Each callback also receives the bytes the decoder holds beside
+    /// the row, excluding storage the source already held before the read.
+    /// A successful traversal returns the same summary as a whole chunk visit.
+    fn visit_whole_rows(&self, _visit: &mut dyn FnMut(Feature, usize) -> Result<()>) -> Option<Result<Batch>> {
+        None
+    }
     /// Whether [`FeatureSource::visit_ids_chunks`] is available.
     fn visits_ids(&self) -> bool {
         false
@@ -1268,6 +1276,14 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     // rows: a file's header can claim any count.
     if info.count.is_some_and(|n| n.saturating_mul(row_bytes) > budget) {
         return Err(too_large());
+    }
+    let mut builder = crate::columns::ReadBuilder::new(&info.fields);
+    let limit = usize::try_from(budget).unwrap_or(usize::MAX);
+    if let Some(batch) =
+        src.visit_whole_rows(&mut |f, decoder| builder.push(f.id, f.geometry, f.attrs, limit.saturating_sub(decoder), too_large))
+    {
+        let batch = batch?;
+        return Ok((batch, builder.finish()));
     }
     // Each chunk is kept as columns as it comes (#2431), so the rows a chunk was read as are freed
     // before the next is read, and the layer is never held as rows and columns at once.

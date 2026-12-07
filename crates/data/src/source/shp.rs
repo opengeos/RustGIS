@@ -331,14 +331,26 @@ impl ShpSource {
         bytes: usize,
         visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
     ) -> Result<Batch> {
-        let encoding = self.encoding.decoder();
         let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
+        let result = self.visit_rows(req, numbered, fields, &mut |feature, _| chunks.push(feature))?;
+        chunks.flush()?;
+        Ok(self.finish_visit(result))
+    }
+
+    fn visit_rows(
+        &self,
+        req: &Request,
+        numbered: Option<&[u32]>,
+        fields: Option<&[usize]>,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Result<(Batch, Option<u8>)> {
+        let encoding = self.encoding.decoder();
         let req = *req;
         let capped = req.limit != usize::MAX;
         let Narrowing { own, everywhere, by_area } = self.narrowing(&req);
         let extent = self.reproject.request_box(&req).filter(|_| !everywhere);
         if extent.is_some_and(|e| e.is_empty()) {
-            return Ok(Batch { complete: true, ..Batch::default() });
+            return Ok((Batch { complete: true, ..Batch::default() }, None));
         }
         // Rounded outward, as the index keeps the records' boxes, so a box reaching the extent by
         // less than an f32 step is still found.
@@ -435,33 +447,48 @@ impl ShpSource {
             };
             kept_no_number += usize::from(no_number.is_some());
             kept_boxed += usize::from(no_number == Some(true));
-            chunks.push(Feature { id: u64::from(i) + 1, geometry, attrs })
+            // For a whole materialization these buffers are live during column growth.
+            let block = crate::memory::allocation_block;
+            let reader_bytes = block(buf.capacity())
+                .saturating_add(block(row.capacity()))
+                .saturating_add(block(unread_dates.capacity().saturating_mul(size_of::<usize>())))
+                .saturating_add(block(null_text.capacity().saturating_mul(size_of::<usize>())))
+                .saturating_add(block(not_utf8.capacity().saturating_mul(size_of::<usize>())))
+                .saturating_add(block(nonfinite.capacity().saturating_mul(size_of::<usize>())));
+            visit(Feature { id: u64::from(i) + 1, geometry, attrs }, reader_bytes)
         };
         let (matched, complete) = match numbered {
             Some(numbers) => self.index.visit_numbered(numbers, &mut each)?,
             None if capped && !late => self.index.visit_sampled(bounds, req.limit, &mut each)?,
             None => self.index.visit_complete(bounds, &mut each)?,
         };
-        chunks.flush()?;
-        if checking && complete && (missed || !unchecked) {
-            self.boxes.store(if missed { BOXES_DONT } else { BOXES_HOLD }, Relaxed);
+        let boxes = (checking && complete && (missed || !unchecked)).then_some(if missed { BOXES_DONT } else { BOXES_HOLD });
+        Ok((
+            Batch {
+                features: Vec::new(),
+                matched,
+                complete,
+                skipped,
+                unread_dates,
+                rounded_dates: Vec::new(),
+                null_text,
+                notes: boxed_off_note(boxed_off, !complete, late)
+                    .into_iter()
+                    .chain(kept_no_number_note(kept_no_number, kept_boxed, !complete))
+                    .chain(deleted_note(deleted, !complete).map(crate::loss::Note::from))
+                    .chain(nonfinite_note(&self.info.fields, &nonfinite, !complete))
+                    .collect(),
+                not_utf8,
+            },
+            boxes,
+        ))
+    }
+
+    fn finish_visit(&self, (batch, boxes): (Batch, Option<u8>)) -> Batch {
+        if let Some(boxes) = boxes {
+            self.boxes.store(boxes, Relaxed);
         }
-        Ok(Batch {
-            features: Vec::new(),
-            matched,
-            complete,
-            skipped,
-            unread_dates,
-            rounded_dates: Vec::new(),
-            null_text,
-            notes: boxed_off_note(boxed_off, !complete, late)
-                .into_iter()
-                .chain(kept_no_number_note(kept_no_number, kept_boxed, !complete))
-                .chain(deleted_note(deleted, !complete).map(crate::loss::Note::from))
-                .chain(nonfinite_note(&self.info.fields, &nonfinite, !complete))
-                .collect(),
-            not_utf8,
-        })
+        batch
     }
 }
 
@@ -651,6 +678,9 @@ impl FeatureSource for ShpSource {
     /// Counts scanned records and checks Cancel before filtering them.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         self.visit_request_chunks(&Request { extent, limit: usize::MAX, own: None }, bytes, visit)
+    }
+    fn visit_whole_rows(&self, visit: &mut dyn FnMut(Feature, usize) -> Result<()>) -> Option<Result<Batch>> {
+        Some(self.visit_rows(&Request { extent: None, limit: usize::MAX, own: None }, None, None, visit).map(|result| self.finish_visit(result)))
     }
     /// As [`FeatureSource::visit_chunks`], narrowed by the request's box in the file's own system
     /// when it gives one ([`Request::own`]), and each shape's own box tested against it.
