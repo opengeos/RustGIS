@@ -217,62 +217,72 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
     }
     let node = asking(s, scope, root, context).unwrap_or(root);
     let id = node.id();
+    let principal = principal(&scope.kind);
     let full = matches!(
-        principal(&scope.kind),
+        principal,
         Kind::Assistant(AssistantAccess::Full)
             | Kind::Agent { access: AgentAccess::Level(AssistantAccess::Full) | AgentAccess::CliYes | AgentAccess::Full, .. }
     );
+    // The way out names what this caller has: a standalone server's options, or the app's settings.
+    let (yourself, at_full) = match principal {
+        Kind::Agent { users_project: false, .. } => {
+            ("run it in the RustGIS app or with rustgis-cli run", "this server runs it at --access full")
+        }
+        Kind::Agent { .. } => ("run it yourself in RustGIS", "Connected agent access at Full access runs it"),
+        _ => ("run it yourself in RustGIS", "the assistant's Full access runs it"),
+    };
     let why = if !full {
-        format!(
-            "{}, and this caller's access level asks you first (a standalone rustgis-cli mcp server runs it at --access full)",
-            reason(node.effects)
-        )
+        format!("{}, and this caller's access level asks you first ({at_full})", reason(node.effects))
     } else if id.starts_with("connection.") {
-        "it uses saved connections, sign-ins or keys, which only you manage; run it in the RustGIS app".into()
+        format!("it uses saved connections, sign-ins or keys, which only you manage; {yourself}")
     } else if full_access_asks(id) {
-        "it writes the command log or saved sources, or runs SQL whose files can't be listed before it runs; run it in the RustGIS app or with rustgis-cli run".into()
+        format!("it writes the command log or saved sources, or runs SQL whose files can't be listed before it runs; {yourself}")
     } else if node.effects.contains(Effect::Files) {
-        context.held_files(node).unwrap_or_else(|| reason(node.effects).into())
+        context.held_files(node, yourself).unwrap_or_else(|| reason(node.effects).into())
     } else {
         reason(node.effects).into()
     };
     let line = node.line.map(|line| format!("line {line}: ")).unwrap_or_default();
-    format!("{line}'{id}' was not run: {why}. Nothing here can ask for your approval")
+    format!("{line}'{id}' was not run: {why}. This call can't ask for your approval")
 }
 
 impl DecisionContext {
     /// The file an operation is held back by at Full access, and how to let it through.
-    fn held_files(&self, node: &Node) -> Option<String> {
+    fn held_files(&self, node: &Node, yourself: &str) -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use super::protected_files::{Held, held_place};
+            let path = crate::cmd::ps(&node.params, "path");
             Some(match held_place(node, &self.protected_roots) {
                 Held::No => return None,
-                Held::Unlisted => {
-                    let path = crate::cmd::ps(&node.params, "path");
-                    match path {
-                        Some(path)
-                            if node.id() == "layer.addData"
-                                && crate::cmd::b(&node.params, "qgisStyle") != Some(false)
-                                && crate::cmd::qgis::takes_style_beside(std::path::Path::new(path)) =>
-                        {
-                            format!(
-                                "a QGIS style (.qml) beside {path} would be read too, and the pictures a style names may be anywhere on this computer; add it with \"qgisStyle\": false to leave the style unread"
-                            )
-                        }
-                        _ => "RustGIS can't list every file it would read or write before it runs; run it in the RustGIS app or with rustgis-cli run".into(),
+                Held::Unlisted => match path {
+                    Some(path)
+                        if node.id() == "layer.addData"
+                            && crate::cmd::b(&node.params, "qgisStyle") != Some(false)
+                            && crate::cmd::qgis::takes_style_beside(std::path::Path::new(path)) =>
+                    {
+                        format!(
+                            "a QGIS style (.qml) beside {path} would be read too, and the pictures a style names may be anywhere on this computer; add it with \"qgisStyle\": false to leave the style unread"
+                        )
                     }
+                    // Saves list their file unless it replaces another one ([`crate::cmd::project`]).
+                    Some(path) if matches!(node.id(), "project.save" | "project.saveAs") => {
+                        format!("{path} already exists and isn't the open project's file; save to a new file, or {yourself}")
+                    }
+                    _ => format!("RustGIS can't list every file it would read or write before it runs; {yourself}"),
+                },
+                Held::UnknownRoots => {
+                    format!("RustGIS couldn't list its own settings and plugin folders to check the files against; {yourself}")
                 }
-                Held::UnknownRoots => "RustGIS couldn't list its own settings and plugin folders to check the files against; run it in the RustGIS app or with rustgis-cli run".into(),
                 Held::Protected(path) => format!(
-                    "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or run it in the RustGIS app",
+                    "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {yourself}",
                     path.display()
                 ),
             })
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = node;
+            let _ = (node, yourself);
             None
         }
     }

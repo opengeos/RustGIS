@@ -1448,7 +1448,7 @@ fn save_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
     let mut inputs = super::items::project_inputs(input, p)?;
     let path = save_path(input, p)?;
     inputs.state = json!({ "path": path });
-    inputs.file_places = Some(vec![saved_place(path)]);
+    inputs.file_places = saved_place(input, path);
     Ok(inputs)
 }
 /// Save As requires its explicit path; there is no stored-path fallback.
@@ -1456,14 +1456,21 @@ fn save_as_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::I
     let mut inputs = super::items::project_inputs(input, p)?;
     let path = ps(p, "path").ok_or("path is required")?;
     inputs.state = json!({ "path": path });
-    inputs.file_places = Some(vec![saved_place(PathBuf::from(path))]);
+    inputs.file_places = saved_place(input, PathBuf::from(path));
     Ok(inputs)
 }
 
 /// The file a save writes ([`write`]). Its temporary copy goes in the same folder, and a link
-/// there is followed: the policy's check of this path covers both.
-fn saved_place(path: PathBuf) -> PathBuf {
-    project_path(path.clone()).unwrap_or(path)
+/// there is followed: the policy's check of this path covers both. `None`, so the save asks at
+/// Full access, when it would replace a file other than the open project's (#3985): a new file or
+/// the project's own is what `rustgis-cli run --save` writes.
+fn saved_place(input: &super::InputContext<'_>, path: PathBuf) -> Option<Vec<PathBuf>> {
+    let path = project_path(path.clone()).unwrap_or(path);
+    let own = |path: &std::path::Path| {
+        let mine = input.path.as_deref().and_then(|p| p.canonicalize().ok());
+        mine.is_some() && path.canonicalize().ok() == mine
+    };
+    (std::fs::symlink_metadata(&path).is_err() || own(&path)).then(|| vec![path])
 }
 
 #[cfg(test)]

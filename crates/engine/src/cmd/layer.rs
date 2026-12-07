@@ -2218,34 +2218,20 @@ fn native_raster(path: &Path) -> bool {
 }
 
 /// The most entries of a raster's folder [`raster_file_places`] looks through.
-const RASTER_FOLDER_LISTED: usize = 100_000;
+const RASTER_FOLDER_LISTED: usize = 10_000;
 
 /// The files a native raster read opens: the raster and the files of its base name beside it, in
 /// whichever case the folder spells them (its `.aux.xml`, world file and `.prj`). A sidecar made
 /// later is in the same folder, which the raster's own path binds (#3985). `None`, so the call
-/// asks, for a folder of more than `max` entries or one that can't be listed. A call resolves its
-/// inputs several times (review, plan, admission): the last listing is kept while the folder's
-/// modification time is unchanged, so one call lists the folder once.
+/// asks, for a folder of more than `max` entries or one that can't be listed.
+///
+/// It runs on the thread that resolves the command's inputs, once for each resolution of a call
+/// (its review, plan and admission), and is not kept between them: a folder's modification time
+/// can't tell whether an entry was added (FAT doesn't change it). The work is bounded by `max`: it
+/// reads at most that many names from one folder, never a file's contents, as the reader's own
+/// world-file lookup does.
 fn raster_file_places(path: &Path, max: usize) -> Option<Vec<std::path::PathBuf>> {
-    type Listed = (std::path::PathBuf, std::time::SystemTime, usize, Option<Vec<std::path::PathBuf>>);
-    static LAST: std::sync::Mutex<Option<Listed>> = std::sync::Mutex::new(None);
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let modified = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
-    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let (Some(modified), Some((at, when, limit, places))) = (modified, last.as_ref())
-        && at == path
-        && *when == modified
-        && *limit == max
-    {
-        return places.clone();
-    }
-    let places = list_raster_files(path, dir, max);
-    *last = modified.map(|modified| (path.to_path_buf(), modified, max, places.clone()));
-    places
-}
-
-/// [`raster_file_places`], listed.
-fn list_raster_files(path: &Path, dir: &Path, max: usize) -> Option<Vec<std::path::PathBuf>> {
     // Each letter in lower case on its own, not by its neighbours (Rust's `to_lowercase` writes a
     // final sigma differently), so a name differing only in case is always matched.
     let folded = |name: &str| name.chars().flat_map(char::to_lowercase).collect::<String>();
@@ -2260,8 +2246,9 @@ fn list_raster_files(path: &Path, dir: &Path, max: usize) -> Option<Vec<std::pat
             places.push(dir.join(name));
         }
     }
-    // A raster listed under another spelling than the one given is still checked as given.
-    if !places.iter().any(|p| p == path) {
+    // A raster listed under another spelling than the one given is still checked as given; one
+    // listed under its own name (`./dem.tif` for `dem.tif`) is there once.
+    if !places.iter().any(|p| p.file_name() == path.file_name()) {
         places.insert(0, path.to_path_buf());
     }
     Some(places)
@@ -9919,6 +9906,31 @@ mod tests {
         std::fs::write(&greek, "x").unwrap();
         std::fs::write(dir.join("ΟΣ.pgw"), "x").unwrap();
         assert!(super::raster_file_places(&greek, 10).unwrap().contains(&dir.join("ΟΣ.pgw")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A raster named with no folder (`dem.tif`) is listed once, though the folder gives it as
+    /// `./dem.tif`. Run in its own process, which changes the working folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_raster_with_no_folder_is_listed_once() {
+        if crate::tests::isolate_process_test("cmd::layer::tests::a_raster_with_no_folder_is_listed_once") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustgis-raster-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dem.tif"), "x").unwrap();
+        std::fs::write(dir.join("dem.tfw"), "x").unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let mut names: Vec<_> = super::raster_file_places(std::path::Path::new("dem.tif"), 10)
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["dem.tfw", "dem.tif"]);
+        std::env::set_current_dir(std::env::temp_dir()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

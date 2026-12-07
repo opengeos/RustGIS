@@ -2815,6 +2815,49 @@ fn permission_policy_full_access_reviews_and_runs_local_rasters_and_saves_alike(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// At Full access a save writes a new file or the open project's own, as `rustgis-cli run --save`
+/// does; one over another existing file asks, and each caller's refusal names its own way out.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_full_access_save_over_another_file_asks() {
+    let mut s = world();
+    let dir = std::env::temp_dir().join(format!("rustgis-policy-3985-over-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = dir.join("someone-else.rgis");
+    std::fs::write(&other, "{}").unwrap();
+    let (assistant, ask) = full_and_ask(39852);
+    let standalone = Scope::agent(AgentAccess::Level(AssistantAccess::Full), false, "stdio", None, Arc::new(Live(AtomicBool::new(true))));
+    let over = Call::command("project.saveAs", json!({"path": other}));
+    for (scope, way_out) in [
+        (&standalone, "save to a new file, or run it in the RustGIS app or with rustgis-cli run. This call can't ask for your approval"),
+        (&assistant, "save to a new file, or run it yourself in RustGIS. This call can't ask for your approval"),
+    ] {
+        assert!(matches!(s.review(scope, &over), Outcome::NeedsApproval(_)));
+        let error = s.run_scoped(scope.clone(), &over).unwrap_err();
+        assert!(
+            error.starts_with("'project.saveAs' was not run: ")
+                && error.contains("someone-else.rgis already exists and isn't the open project's file; ")
+                && error.ends_with(way_out),
+            "{error}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "{}");
+    // Below Full access, the way out is the caller's own setting.
+    let mine = dir.join("mine.rgis");
+    let new = Call::command("project.saveAs", json!({"path": mine}));
+    let error = s.run_scoped(ask, &new).unwrap_err();
+    assert!(error.contains("asks you first (the assistant's Full access runs it)") && !error.contains("rustgis-cli"), "{error}");
+    let standalone_ask =
+        Scope::agent(AgentAccess::Level(AssistantAccess::Ask), false, "stdio", None, Arc::new(Live(AtomicBool::new(true))));
+    let error = s.run_scoped(standalone_ask, &new).unwrap_err();
+    assert!(error.contains("asks you first (this server runs it at --access full)"), "{error}");
+    // The open project's own file is saved again.
+    s.run_scoped(standalone.clone(), &new).unwrap();
+    s.run_scoped(standalone, &new).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A save into RustGIS's own plugin folder still asks at Full access, and the refusal names it.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
