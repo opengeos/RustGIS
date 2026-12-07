@@ -5266,6 +5266,26 @@ fn page_turn(labels_to: &Labels, ctx: &Ctx) -> f32 {
     }
 }
 
+/// How many of `ctx`'s pixels a pixel of the view shown spans on the ground: a tilted view's bands
+/// are each drawn at a scale of their own, so what is laid out on the page (displaced points'
+/// places) is stretched by this to land where the view shows it and the map's hit tests find it.
+fn page_stretch(labels_to: &Labels, ctx: &Ctx) -> f32 {
+    match labels_to {
+        Labels::Tilted(to, _) if ctx.view.camera.res > 0.0 => (to.camera.res / ctx.view.camera.res) as f32,
+        _ => 1.0,
+    }
+}
+
+/// The map units a pixel of the view shown, which the map's hit tests group clusters and displaced
+/// points by: a tilted view's bands each have their own, so grouping by a band's would group the
+/// same points otherwise from band to band and from a click.
+fn page_res(labels_to: &Labels, view: &View) -> f64 {
+    match labels_to {
+        Labels::Turned(to) | Labels::Tilted(to, _) => to.camera.res,
+        _ => view.camera.res,
+    }
+}
+
 /// A view turned to a bearing, on the CPU: the map is drawn facing north over the box around
 /// the turned view, then turned into place. Labels are placed in the turned view and drawn
 /// upright, as MapLibre keeps them.
@@ -6629,7 +6649,9 @@ fn render_frame(
                 let (points, _) = c.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let fill = |r: usize| styler.symbol(r).fill;
-                clusters.add(&geoms, &mut rows, points * view.camera.res, globe.is_some().then_some(&flat), fill, |r| picked.contains(&r));
+                clusters.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), fill, |r| {
+                    picked.contains(&r)
+                });
                 cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
             } else if let Some(d) = layer.displacement() {
                 // Grouped as clusters are; each point keeps its own symbol, marks and turn. Only its
@@ -6640,8 +6662,10 @@ fn render_frame(
                     let (sym, strokes) = styler.style(r);
                     (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r))
                 };
-                moved = displaced
-                    .add(&geoms, &mut rows, points * view.camera.res, globe.is_some().then_some(&flat), style, |r| picked.contains(&r));
+                moved =
+                    displaced.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), style, |r| {
+                        picked.contains(&r)
+                    });
             }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
             // aggregation, extrusion or per-row graphics (an inert aggregation/extrusion on the
@@ -7013,7 +7037,13 @@ fn render_frame(
                     layer_drew = true;
                 }
                 if let Some(d) = layer.displacement() {
-                    displaced.draw(if direct { &mut pm } else { &mut target }, ctx, d, page_turn(&labels_to, ctx));
+                    displaced.draw(
+                        if direct { &mut pm } else { &mut target },
+                        ctx,
+                        d,
+                        page_turn(&labels_to, ctx),
+                        page_stretch(&labels_to, ctx),
+                    );
                     cpu_dirty = true;
                     layer_drew = true;
                 }
@@ -8777,7 +8807,13 @@ fn render_frame(
                 layer_drew = true;
             }
             if let Some(d) = layer.displacement() {
-                displaced.draw(if direct { &mut pm } else { &mut target }, ctx, d, page_turn(&labels_to, ctx));
+                displaced.draw(
+                    if direct { &mut pm } else { &mut target },
+                    ctx,
+                    d,
+                    page_turn(&labels_to, ctx),
+                    page_stretch(&labels_to, ctx),
+                );
                 cpu_dirty = true;
                 layer_drew = true;
             }

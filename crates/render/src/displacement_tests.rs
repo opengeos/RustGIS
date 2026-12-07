@@ -181,3 +181,39 @@ fn a_grid_draws_its_lines_between_places() {
     // No ring around it.
     assert!(layout.ring.is_none());
 }
+
+#[test]
+fn a_tilted_view_groups_by_the_scale_shown_as_a_click_does() {
+    // 18 px apart at the view's 10 m a pixel, within its 20: one group, though a band nearer the
+    // eye is drawn at a finer scale.
+    let d = Displacement { distance: 20.0, centre: None, ring: None, ..Displacement::default() };
+    let mut m = points(&[-9.0, 9.0], d);
+    let own = m.layers[0].symbol(0);
+    let v = View { camera: Camera { pitch: 60.0, ..view(10.0).camera }, ..view(10.0) };
+    m.camera = v.camera;
+    let r = render(&mut m, &v).unwrap();
+    for x in [-9.0, 9.0] {
+        let (sx, sy) = v.camera.to_screen(rustgis_geom::lonlat_to_merc(Coord::new(east(x), 0.0)), 200.0, 200.0);
+        let c = at(&r, (sx - 100.0, sy - 100.0));
+        assert!(!like(c, own.fill), "a symbol left at its own place {x}: {c:?}");
+    }
+}
+
+#[test]
+fn a_tilted_view_draws_the_places_where_a_click_finds_them() {
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
+    let mut m = points(&[-1.0, 1.0], d);
+    let own = m.layers[0].symbol(0);
+    let layout = displaced_layout(2, f64::from(own.size), 0.0, 40.0, Placement::Ring);
+    let v = View { camera: Camera { pitch: 60.0, ..view(10.0).camera }, ..view(10.0) };
+    m.camera = v.camera;
+    let r = render(&mut m, &v).unwrap();
+    for (i, off) in layout.offsets.iter().enumerate() {
+        // Where a click on the page's place lands on the map, and where the view shows that.
+        let p = m.camera.ground_to_map(off.0, off.1);
+        assert_eq!(m.hits_at(p, 1.0, 1e5, |_| true, false, 10), vec![(m.layers[0].id, i)], "{i}");
+        let (sx, sy) = v.camera.to_screen(p, 200.0, 200.0);
+        let c = at(&r, (sx - 100.0, sy - 100.0));
+        assert!(like(c, own.fill), "{i} at {off:?}, shown at {:?}: {c:?}", (sx, sy));
+    }
+}
