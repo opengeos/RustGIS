@@ -2349,7 +2349,7 @@ pub(crate) fn declared_crs(
     {
         return match found {
             planetary::Declared::LonLat { note, .. } => {
-                messages.push(format!("GeoJSON crs \"{}\": {note}", clip(name)));
+                messages.push(note.prefixed(&format!("GeoJSON crs \"{}\"", clip(name))));
                 Ok(None)
             }
             planetary::Declared::Refused(e) => Err(DataError::Format(format!("GeoJSON crs \"{}\": {e}", clip(name)))),
@@ -6021,7 +6021,7 @@ pub(crate) fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Resul
     let crs = match crate::raster::wkt::read_wkt(prj) {
         Ok((c, note)) => {
             if let Some(n) = note {
-                report.messages.push(format!("the .prj file: {n}"));
+                report.messages.push(n.prefixed("the .prj file"));
             }
             c
         }

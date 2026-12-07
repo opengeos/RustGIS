@@ -123,7 +123,7 @@ pub fn commands() -> Vec<C> {
             let note = set_grid(p, &mut w)?;
             let v = serde_json::to_value(&w).map_err(|e| e.to_string())?;
             if let Some(note) = note {
-                s.notify(format!("{}: its coordinate system: {note}", w.name), false);
+                s.say(note.prefixed(&format!("{}: its coordinate system", w.name)));
             }
             if let Some(slot) = s.project.workspaces.get_mut(at) {
                 *slot = w;
@@ -422,20 +422,20 @@ fn view_in_map_system(s: &Session) -> Result<(rustgis_geom::Extent, Crs), String
 pub(crate) fn crs_param(s: &mut Session, p: &Value, key: &str) -> Result<Option<Crs>, String> {
     let (crs, warning) = crs_param_read(p, key)?;
     if let Some(w) = warning {
-        s.warn(w);
+        s.say_warning(w);
     }
     Ok(crs)
 }
 
 /// [`crs_param`] without the session: the system, and the warning to give of a typed one
 /// ([`super::parse_crs`]'s).
-fn crs_param_read(p: &Value, key: &str) -> Result<(Option<Crs>, Option<String>), String> {
+fn crs_param_read(p: &Value, key: &str) -> Result<(Option<Crs>, Option<rustgis_data::loss::Note>), String> {
     let bad = || format!("{key} is an EPSG code such as 32613 or \"EPSG:32613\"");
     match p.get(key) {
         None | Some(Value::Null) => Ok((None, None)),
         Some(Value::String(t)) => {
             let crs = Crs::parse(t)?;
-            let warning = rustgis_data::raster::wkt::typed_crs_note(t, crs).map(|note| format!("crs: {note}"));
+            let warning = rustgis_data::raster::wkt::typed_crs_note(t, crs).map(|note| note.prefixed("crs"));
             Ok((Some(crs), warning))
         }
         Some(v) => {
@@ -779,7 +779,8 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                         if unsized_by == 1 { "vertex" } else { "vertices" },
                         if unsized_by == 1 { "was" } else { "were" },
                         if unsized_by == 1 { "its" } else { "their" }
-                    ),
+                    )
+                    .into(),
                     false,
                 ));
             }
@@ -807,7 +808,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                 "cellSize": [grid.cell_x, grid.cell_y], "corner": [grid.min_x, grid.max_y], "features": burned.burned, "cells": burned.cells,
             });
             if rounded > 0 {
-                notes.push((format!("{ln}: {rounded} value(s) of {what} rounded to the raster's 32-bit pixels"), false));
+                notes.push((format!("{ln}: {rounded} value(s) of {what} rounded to the raster's 32-bit pixels").into(), false));
             }
             let skipped =
                 [("noValue", no_value), ("noPolygon", no_polygon), ("unplaced", burned.unplaced.len()), ("noCell", burned.missed)];
@@ -834,7 +835,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                 if burned.missed > 0 {
                     why.push(format!("{} that hold no cell centre (narrower than a cell, or off the grid)", burned.missed));
                 }
-                notes.push((format!("{ln}: features skipped: {}", why.join(", ")), false));
+                notes.push((format!("{ln}: features skipped: {}", why.join(", ")).into(), false));
             }
             // Whole numbers few enough to list are classes, drawn with unique values.
             let distinct = out.bands.first().is_some_and(|b| b.stats.categories.is_some());
@@ -881,7 +882,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             let class_count = classes.len();
             let notes = std::mem::take(&mut notes);
             // Said with the error should its file not go in place.
-            let said: Vec<String> = notes.iter().map(|(n, _)| n.clone()).chain(written.texts().map(str::to_string)).collect();
+            let said: Vec<String> = notes.iter().map(|(n, _)| n.text.clone()).chain(written.texts().map(str::to_string)).collect();
             let then: super::workflows::Then = Box::new(move |s: &mut Session, v: &mut Value| {
                 say(s, notes);
                 for note in written {
@@ -998,7 +999,7 @@ fn grid_param(
 }
 
 /// What to say: a notice, or a warning (`true`).
-type Notes = Vec<(String, bool)>;
+type Notes = Vec<(rustgis_data::loss::Note, bool)>;
 
 /// `error`, with what a run had to say before it failed (`notes`).
 fn with_notes(error: String, notes: &Notes) -> String {
@@ -1013,9 +1014,9 @@ fn with_notes(error: String, notes: &Notes) -> String {
 fn say(s: &mut Session, notes: Notes) {
     for (note, warning) in notes {
         if warning {
-            s.warn(note);
+            s.say_warning(note);
         } else {
-            s.notify(note, false);
+            s.say(note);
         }
     }
 }
@@ -1099,7 +1100,8 @@ impl Bounds {
                             if unplaced == 1 { "vertex" } else { "vertices" },
                             if unplaced == 1 { "was" } else { "were" },
                             if unplaced == 1 { "its" } else { "their" }
-                        ),
+                        )
+                        .into(),
                         false,
                     ));
                 }
@@ -1164,8 +1166,10 @@ fn grid_spec_noting(s: &Session, p: &Value, crs: Crs, notes: &mut Notes) -> Resu
             let t = raster_named(s, template)?;
             t.require_coordinates()?;
             if let Some((fw, fh)) = t.overview {
-                notes
-                    .push((format!("{template}: the grid is its {} × {} overview's, of the {fw} × {fh} raster", t.width, t.height), false));
+                notes.push((
+                    format!("{template}: the grid is its {} × {} overview's, of the {fw} × {fh} raster", t.width, t.height).into(),
+                    false,
+                ));
             }
             GridSpec::Fixed(warp::Grid::of(&t))
         }
@@ -2679,7 +2683,7 @@ impl Tiles {
         if !other.is_empty() {
             let note =
                 format!("{}: band names, classes or wavelengths other than {}'s, which the mosaic keeps", other.join(", "), first.name);
-            notes.push((note, false));
+            notes.push((note.into(), false));
         }
         Ok(out)
     }
@@ -2745,7 +2749,7 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
         // What reading the inputs lost keeps its code: said as a loss; the rest with the mosaic's
         // other notes.
         let (mut coded, plain): (Vec<_>, Vec<_>) = super::raster::loss_lines(lost).into_iter().partition(|n| n.loss.is_some());
-        let mut notes: Notes = plain.into_iter().map(|n| (n.text, false)).collect();
+        let mut notes: Notes = plain.into_iter().map(|n| (n, false)).collect();
         let mut coded_said: Vec<String> = coded.iter().map(|n| n.text.clone()).collect();
         let made = (|| -> Result<super::workflows::Made, String> {
             // The inputs are let go of once joined, before the file is written.
@@ -2759,7 +2763,7 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             let (written, staged) = wrote.map(|(wrote, file)| (wrote.notes, file)).unzip();
             let written = written.unwrap_or_default();
             // Said with the error should its file not go in place; what the file holds then isn't.
-            let said: Vec<String> = coded_said.iter().cloned().chain(notes.iter().map(|(n, _)| n.clone())).collect();
+            let said: Vec<String> = coded_said.iter().cloned().chain(notes.iter().map(|(n, _)| n.text.clone())).collect();
             let notes = std::mem::take(&mut notes);
             let then: super::workflows::Then = Box::new(move |s: &mut Session, _: &mut Value| {
                 for note in coded {
@@ -2777,7 +2781,7 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             })
         })();
         made.map_err(|e| {
-            let mut all: Notes = coded_said.iter().map(|n| (n.clone(), false)).collect();
+            let mut all: Notes = coded_said.iter().map(|n| (n.as_str().into(), false)).collect();
             all.extend(notes);
             with_notes(e, &all)
         })
@@ -3246,7 +3250,7 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
 /// so a bad one changes nothing. A cell size is in the units of the system the workspace then
 /// has: a projected one's, else degrees. Another system starts without a projected cell size.
 /// Returns the note on a coordinate system read with a compatibility caveat.
-fn set_grid(p: &Value, w: &mut Workspace) -> Result<Option<String>, String> {
+fn set_grid(p: &Value, w: &mut Workspace) -> Result<Option<rustgis_data::loss::Note>, String> {
     let mut note = None;
     let crs = match p.get("crs") {
         None => w.crs,
@@ -3333,7 +3337,7 @@ fn new_workspace(s: &mut Session, p: &Value) -> CmdResult {
     let method = method(p, if kind == "reality" { "mean" } else { "first" })?;
     let mut w = Workspace { name: nm.clone(), kind: kind.into(), images, cell_size: None, crs: None, projected_cell_size: None, method };
     if let Some(note) = set_grid(p, &mut w)? {
-        s.notify(format!("{nm}: its coordinate system: {note}"), false);
+        s.say(note.prefixed(&format!("{nm}: its coordinate system")));
     }
     s.project.workspaces.push(w);
     Ok(json!({"workspace": nm}))

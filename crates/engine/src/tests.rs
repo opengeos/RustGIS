@@ -8451,6 +8451,9 @@ fn missing_datum_grids_are_said_from_a_background_export_and_counted() {
     let said = grid(&s, mark);
     assert_eq!(said.len(), 1, "{:?}", s.notices);
     assert!(said[0].starts_with("EPSG:4267: "), "{said:?}");
+    // A loss, coded, so `--strict`, Python and MCP see it.
+    let coded = s.notices_since(mark).iter().filter(|n| n.text.contains("needs a grid")).map(|n| n.loss()).collect::<Vec<_>>();
+    assert_eq!(coded, [Some(rustgis_data::loss::LossCode::ApproximatedTransformation)]);
     std::fs::remove_dir_all(&dir).ok();
     // A layer in NAD27 longitude/latitude on a map in NAD27's UTM: both said at once, counted.
     let mut s = world();
