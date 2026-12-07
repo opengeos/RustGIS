@@ -3537,7 +3537,10 @@ fn extend_gzip_prefix(
 ) -> std::io::Result<usize> {
     let mut read = 0;
     while read < limit {
-        let bytes = reader.fill_buf()?;
+        let bytes = match reader.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         let bytes = bytes.get(..bytes.len().min(limit - read)).unwrap_or_default();
         if bytes.is_empty() {
             break;
@@ -3586,7 +3589,9 @@ fn read_gzip_text_budget(
     let mut decoder = std::io::BufReader::new(GzipText::new(reader));
     let mut prefix = Vec::new();
     let result = (|| -> std::io::Result<()> {
-        extend_gzip_prefix(&mut decoder, &mut prefix, 64 << 10, false, allowance)?;
+        // With an explicit delimiter, look ahead only far enough to recognise the UTF-8 BOM.
+        let sample_bytes = if opts.delimiter.is_some() { 3 } else { 64 << 10 };
+        extend_gzip_prefix(&mut decoder, &mut prefix, sample_bytes, false, allowance)?;
         if opts.delimiter.is_none() {
             // The existing sniffer compares physical lines. Finish its sampled line and include
             // a data line even when the header or first row exceeds the usual prefix size.
@@ -4107,11 +4112,11 @@ where
         if let (Some(budget), Some(builder)) = (&mut csv_budget, &mut builder) {
             let allowance = *budget.left;
             let consumed = r.heap_bytes();
-            // The record and its decoded values coexisted while the values were built.
-            let peak_left = allowance.saturating_sub(schema_bytes.saturating_add(budget.scratch));
+            // Conversion above checked both forms. Only unconverted records are still live.
             drop(row);
-            builder.push_next(geom, attrs, peak_left, || csv_budget_error(allowance))?;
             budget.scratch = budget.scratch.saturating_sub(consumed);
+            let peak_left = allowance.saturating_sub(schema_bytes.saturating_add(budget.scratch));
+            builder.push_next(geom, attrs, peak_left, || csv_budget_error(allowance))?;
         } else {
             ds.push_next(geom, attrs);
         }
@@ -11368,6 +11373,41 @@ mod tests {
         assert!(prefix.is_empty());
     }
 
+    #[test]
+    fn gzip_sniffing_retries_an_interrupted_refill() {
+        struct InterruptedOnce {
+            pending: bool,
+            input: &'static [u8],
+        }
+
+        impl std::io::Read for InterruptedOnce {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.pending, false) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                std::io::Read::read(&mut self.input, out)
+            }
+        }
+
+        let mut source = std::io::BufReader::new(InterruptedOnce { pending: true, input: b"id,n\nA,1\n" });
+        let mut prefix = Vec::new();
+        extend_gzip_prefix(&mut source, &mut prefix, 5, false, 1 << 20).unwrap();
+        assert_eq!(prefix, b"id,n\n");
+    }
+
+    #[test]
+    fn gzip_with_an_explicit_delimiter_uses_only_the_bom_lookahead() {
+        let mut text = b"\xEF\xBB\xBFid|n\nA|1\n".to_vec();
+        text.extend(std::iter::repeat_n(b'\n', 64 << 10));
+        let gzip = gzip_csv(&text);
+        let opts = CsvOptions { delimiter: Some(b'|'), ..CsvOptions::default() };
+        let (ds, report) = read_gzip_text_budget(gzip.as_slice(), "small.csv.gz", &opts, &mut (160 << 10)).unwrap();
+        assert_eq!(ds.fields.first().map(|f| f.name.as_str()), Some("id"));
+        assert_eq!(ds.features.len(), 1);
+        assert_eq!(ds.features.value(0, 1), &Value::Int(1));
+        assert!(report.messages.is_empty());
+    }
+
     /// Two nested gzip tables can each fit while their combined retained cells do not.
     #[test]
     fn zip_delimited_members_share_retained_budget() {
@@ -11421,7 +11461,8 @@ mod tests {
         };
         // Either the current record or its typed text would fit, but both are live during decoding.
         assert!(read(7 << 10).unwrap_err().to_string().contains("memory budget"));
-        let (ds, report) = read(12 << 10).unwrap();
+        // Once that conversion fits, the column growth can use the room the record released.
+        let (ds, report) = read(9 << 10).unwrap();
         assert_eq!(ds.features.value(0, 0), &Value::Text(text));
         assert!(report.messages.is_empty());
     }
