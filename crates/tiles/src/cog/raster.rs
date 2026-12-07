@@ -305,29 +305,33 @@ fn chunks_of(info: &Info, level: usize, cols: (u32, u32), rows: (u32, u32), band
 /// tiles of the level before stay while its own arrive. One that doesn't is read from a coarser
 /// level.
 pub fn fits(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands: &[usize]) -> bool {
-    let Ok(Some(info)) = super::info(split(url).0) else { return true };
+    let Ok(Some(info)) = super::info(split(url).0) else {
+        return true;
+    };
     fits_with_info(&info, url, level, cols, rows, bands)
 }
 
 /// Tests the view against the same header used to choose its level and read its tiles.
 pub fn fits_with_info(info: &Info, url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands: &[usize]) -> bool {
-    let Some(l) = info.layout.levels.get(level) else { return false };
+    let Some(l) = info.layout.levels.get(level) else {
+        return false;
+    };
     if (cols.1.saturating_sub(cols.0) as usize).saturating_mul(rows.1.saturating_sub(rows.0) as usize) > WINDOW_SAMPLES {
         return false;
     }
-    let per_chunk = (l.tile_width as usize).saturating_mul(l.tile_height as usize).saturating_mul(info.layout.chunk_bands());
-    if !info.uses_stored_tiles() {
-        let half = (BUDGET / 2).min(super::tile_budget() / (2 * size_of::<f32>()));
-        return chunks_of(info, level, cols, rows, bands).len().saturating_mul(per_chunk) <= half;
-    }
-
+    let cells = (l.tile_width as usize).saturating_mul(l.tile_height as usize);
+    let chunk_bands = info.layout.chunk_bands();
+    let decoded = if info.uses_stored_tiles() {
+        cog::CachedTile::estimated_bytes(cells.saturating_mul(chunk_bands).saturating_mul(l.native_sample_bytes))
+    } else {
+        // Float tiles can carry one bit per sample when a wide stored value rounded.
+        cog::CachedTile::estimated_float_bytes(cells, chunk_bands, l.native_sample_bytes >= size_of::<f32>())
+    };
     // Count the in-bounds tiles before allocating any keys. A chunky tile supplies all bands.
     let axis = |(lo, hi): (u32, u32), size: u32, step: u32| hi.min(size).div_ceil(step.max(1)).saturating_sub(lo / step.max(1)) as usize;
     let planes = if info.layout.planar { bands.iter().collect::<HashSet<_>>().len() } else { usize::from(!bands.is_empty()) };
     let n = axis(cols, l.width, l.tile_width).saturating_mul(axis(rows, l.height, l.tile_height)).saturating_mul(planes);
-    let decoded = cog::CachedTile::estimated_bytes(per_chunk.saturating_mul(l.native_sample_bytes));
-    let per_tile = decoded.saturating_add(super::entry_overhead(split(url).0));
-    n.saturating_mul(per_tile) <= super::tile_budget() / 2
+    n.saturating_mul(super::cache_entry_bytes(split(url).0, decoded)) <= super::tile_budget() / 2
 }
 
 /// The part of a level in view, as [`window`] has it now.
@@ -457,13 +461,11 @@ pub fn window_with_info(
     if c0 >= c1 || r0 >= r1 || bands.is_empty() {
         return Ok(Window::default());
     }
-    if ((c1 - c0) as usize).saturating_mul((r1 - r0) as usize) > WINDOW_SAMPLES
-        || (info.uses_stored_tiles() && !fits_with_info(info, file, level, (c0, c1), (r0, r1), bands))
-    {
-        return Err("the view is too large a part of the GeoTIFF to read at once".into());
-    }
     if let Some(b) = bands.iter().find(|b| **b >= info.layout.bands.max(1)) {
         return Err(format!("the GeoTIFF has {} bands, not {}", info.layout.bands, b.saturating_add(1)));
+    }
+    if !fits_with_info(info, file, level, (c0, c1), (r0, r1), bands) {
+        return Err("the view is too large a part of the GeoTIFF to read at once".into());
     }
     // The chunks the window needs: those kept (marked as used, so they stay), and the others
     // asked for.
@@ -474,7 +476,7 @@ pub fn window_with_info(
         let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
         info.remote.check()?;
         if info.uses_stored_tiles() {
-            t.visible = Some(super::Visible { file: file.to_string(), header: info.id, level, chunks: chunks.clone() });
+            t.show(super::Visible { file: file.to_string(), header: info.id, level, chunks: chunks.clone() });
         }
         for &c in &chunks {
             let key = (file.to_string(), level, c);
@@ -700,6 +702,36 @@ mod tests {
 
     use super::super::Tiles;
     use rustgis_data::raster::cog::{Example, Level, Parse, Sparse, example_with, layout};
+
+    #[test]
+    fn remote_window_accounts_for_long_signed_tile_keys() {
+        const CHILD: &str = "RUSTGIS_TEST_REMOTE_CACHE_BUDGET";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cog::raster::tests::remote_window_accounts_for_long_signed_tile_keys"])
+                .env(CHILD, "1")
+                .env(rustgis_data::memory::OVERRIDE, (384 << 20).to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        assert_eq!(super::super::tile_budget(), 96 << 20);
+        // The budget uses the 36,864 entries of this grid. Rejected windows need no TIFF pixels.
+        let mut info = info_of(cog::example(32, 16));
+        info.layout.levels[0].width = 3072;
+        info.layout.levels[0].height = 3072;
+        let info = Arc::new(info);
+        let prefix = "https://signed.example/data.tif?token=";
+        let file = format!("{prefix}{}", "x".repeat(1600 - prefix.len()));
+        assert!(fits_with_info(&info, &file, 0, (0, 1024), (0, 1024), &[0]));
+        assert!(!fits_with_info(&info, &file, 0, (0, 3072), (0, 3072), &[0]), "the URL keys alone exceed the cache");
+        let rejected = window_with_info(&info, &file, 0, (0, 3072), (0, 3072), &[0], ColorHint::Gray);
+        assert!(rejected.is_err_and(|e| e.contains("too large")));
+        assert_eq!(asked(&file, 0), 0, "an oversized window must be refused before requesting any tiles");
+    }
 
     /// A file's info, as reading its header gives it.
     fn info_of(file: Vec<u8>) -> Info {

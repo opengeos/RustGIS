@@ -501,9 +501,9 @@ fn tile_budget() -> usize {
     *LIMIT.get_or_init(|| planned(FLOOR, 256 << 20, 1))
 }
 
-fn entry_overhead(file: &str) -> usize {
+fn cache_entry_bytes(file: &str, decoded: usize) -> usize {
     // Two keys (the ready map and age index), their storage and the ready entry.
-    256usize.saturating_add(file.len().saturating_mul(2))
+    decoded.saturating_add(256).saturating_add(file.len().saturating_mul(2))
 }
 
 enum TileState {
@@ -521,10 +521,11 @@ struct Tiles {
     /// unrelated reads while the missing chunks arrive.
     visible: Option<Visible>,
     clock: u64,
-    /// Ready tiles ordered by last use, so eviction can start at the oldest and skip the view.
-    order: BTreeMap<u64, (String, usize, u32)>,
+    /// Ready tiles ordered by visibility first, then last use. Offscreen tiles come first.
+    order: BTreeMap<(bool, u64), (String, usize, u32)>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Visible {
     file: String,
     header: u64,
@@ -532,18 +533,25 @@ struct Visible {
     chunks: std::collections::HashSet<u32>,
 }
 
+impl Visible {
+    fn contains(&self, key: &(String, usize, u32), header: u64) -> bool {
+        self.file == key.0 && self.header == header && self.level == key.1 && self.chunks.contains(&key.2)
+    }
+}
+
 impl Tiles {
     /// A tile ready, marked as just used.
     fn used(&mut self, key: &(String, usize, u32), ceiling: crate::address::Reach, header: u64) -> Option<Bands> {
         self.clock += 1;
         let now = self.clock;
+        let visible = self.is_visible(key, header);
         match self.map.get_mut(key) {
             Some(TileState::Ready(b, _, used, reach, from))
                 if *from == header && *reach <= ceiling.min(crate::cache::ceiling_for(&key.0)) =>
             {
-                self.order.remove(used);
+                self.order.remove(&(visible, *used));
                 *used = now;
-                self.order.insert(now, key.clone());
+                self.order.insert((visible, now), key.clone());
                 Some(b.clone())
             }
             _ => None,
@@ -552,17 +560,45 @@ impl Tiles {
 
     fn remove_ready(&mut self, key: &(String, usize, u32)) -> Option<TileState> {
         let old = self.map.remove(key);
-        if let Some(TileState::Ready(_, bytes, used, _, _)) = &old {
+        if let Some(TileState::Ready(_, bytes, used, _, header)) = &old {
             self.bytes = self.bytes.saturating_sub(*bytes);
-            self.order.remove(used);
+            self.order.remove(&(self.is_visible(key, *header), *used));
         }
         old
     }
 
     fn is_visible(&self, key: &(String, usize, u32), header: u64) -> bool {
-        self.visible
-            .as_ref()
-            .is_some_and(|view| view.file == key.0 && view.header == header && view.level == key.1 && view.chunks.contains(&key.2))
+        self.visible.as_ref().is_some_and(|view| view.contains(key, header))
+    }
+
+    /// Moves only the ready tiles that entered or left the view. Their ages stay unchanged.
+    fn show(&mut self, next: Visible) {
+        if self.visible.as_ref() == Some(&next) {
+            return;
+        }
+        let previous = self.visible.take();
+        if let Some(previous) = &previous {
+            self.reorder(previous, Some(&next), false);
+        }
+        self.reorder(&next, previous.as_ref(), true);
+        self.visible = Some(next);
+    }
+
+    fn reorder(&mut self, view: &Visible, other: Option<&Visible>, visible: bool) {
+        let overlap = other.filter(|o| o.file == view.file && o.header == view.header && o.level == view.level);
+        let mut key = (view.file.clone(), view.level, 0);
+        for &chunk in &view.chunks {
+            if overlap.is_some_and(|o| o.chunks.contains(&chunk)) {
+                continue;
+            }
+            key.2 = chunk;
+            if let Some(TileState::Ready(_, _, used, _, header)) = self.map.get(&key)
+                && *header == view.header
+                && let Some(key) = self.order.remove(&(!visible, *used))
+            {
+                self.order.insert((visible, *used), key);
+            }
+        }
     }
 
     /// Makes room for the tile by age, with the active window last to go.
@@ -579,23 +615,24 @@ impl Tiles {
         limit: usize,
     ) -> Option<TileState> {
         let before = self.remove_ready(&key);
-        let bytes = bands.bytes().saturating_add(entry_overhead(&key.0));
+        let bytes = cache_entry_bytes(&key.0, bands.bytes());
         if bytes > limit {
             return before;
         }
         let incoming_visible = self.is_visible(&key, header);
         while self.bytes > limit - bytes {
-            let spare = self
-                .order
-                .values()
-                .find(|key| !matches!(self.map.get(*key), Some(TileState::Ready(_, _, _, _, version)) if self.is_visible(key, *version)));
-            let oldest = spare.or_else(|| if incoming_visible { self.order.values().next() } else { None });
-            let Some(evict) = oldest.cloned() else { return before };
+            let Some(((visible, _), oldest)) = self.order.first_key_value() else {
+                return before;
+            };
+            if *visible && !incoming_visible {
+                return before;
+            }
+            let evict = oldest.clone();
             self.remove_ready(&evict);
         }
         self.clock += 1;
         self.bytes += bytes;
-        self.order.insert(self.clock, key.clone());
+        self.order.insert((incoming_visible, self.clock), key.clone());
         self.map.insert(key, TileState::Ready(bands, bytes, self.clock, reach, header));
         before
     }
@@ -699,12 +736,13 @@ fn forget_files_in(t: &mut Tiles, of: impl Fn(&str) -> bool) {
 
 fn remove_ready_tiles(t: &mut Tiles, of: impl Fn(&(String, usize, u32), u64) -> bool) {
     let mut freed = 0;
+    let view = t.visible.as_ref();
     t.map.retain(|key, state| {
         if let TileState::Ready(_, bytes, at, _, header) = state
             && of(key, *header)
         {
             freed += *bytes;
-            t.order.remove(at);
+            t.order.remove(&(view.is_some_and(|view| view.contains(key, *header)), *at));
             false
         } else {
             true
@@ -5132,7 +5170,7 @@ mod tests {
         let mut t = Tiles::default();
         let key = |i: u32| ("https://x.org/a.tif".to_string(), 0usize, i);
         let bands: Bands = Arc::new(vec![vec![0.0; 16]].into());
-        let bytes = bands.bytes() + entry_overhead(&key(1).0);
+        let bytes = cache_entry_bytes(&key(1).0, bands.bytes());
         t.keep_with_limit(key(1), bands.clone(), crate::address::Reach::Local, 0, 2 * bytes);
         t.keep_with_limit(key(2), bands.clone(), crate::address::Reach::Local, 0, 2 * bytes);
         // Tile 1 is used again (the view still shows it): tile 2 makes room for tile 3.
@@ -5145,14 +5183,20 @@ mod tests {
         t.keep_with_limit(key(3), bands.clone(), crate::address::Reach::Local, 0, 2 * bytes);
         assert!(t.used(&key(1), crate::address::Reach::Local, 0).is_some() && t.used(&key(3), crate::address::Reach::Local, 0).is_some());
         assert_eq!((t.bytes, t.order.len()), (2 * bytes, 2));
-        t.visible = Some(Visible { file: key(1).0, header: 0, level: 0, chunks: [1, 4].into_iter().collect() });
+        t.show(Visible { file: key(1).0, header: 0, level: 0, chunks: [1, 4].into_iter().collect() });
         assert!(t.used(&key(3), crate::address::Reach::Local, 0).is_some());
         t.keep_with_limit(key(4), bands.clone(), crate::address::Reach::Local, 0, 2 * bytes);
-        t.keep_with_limit(key(5), bands, crate::address::Reach::Local, 0, 2 * bytes);
+        t.keep_with_limit(key(5), bands.clone(), crate::address::Reach::Local, 0, 2 * bytes);
         assert!(t.used(&key(5), crate::address::Reach::Local, 0).is_none());
         assert!(t.used(&key(1), crate::address::Reach::Local, 0).is_some());
         assert!(t.used(&key(4), crate::address::Reach::Local, 0).is_some());
         assert!(t.used(&key(3), crate::address::Reach::Local, 0).is_none());
+        // Pan: tile 4 stays visible, tile 1 can make room for the newly visible tile 5.
+        t.show(Visible { file: key(1).0, header: 0, level: 0, chunks: [4, 5].into_iter().collect() });
+        t.keep_with_limit(key(5), bands, crate::address::Reach::Local, 0, 2 * bytes);
+        assert!(t.used(&key(1), crate::address::Reach::Local, 0).is_none());
+        assert!(t.used(&key(4), crate::address::Reach::Local, 0).is_some());
+        assert!(t.used(&key(5), crate::address::Reach::Local, 0).is_some());
         forget_file_in(&mut t, "https://x.org/a.tif");
         assert_eq!((t.bytes, t.order.len(), t.map.len()), (0, 0, 0));
     }

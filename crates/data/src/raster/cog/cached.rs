@@ -88,8 +88,12 @@ fn sample_float<T: Copy + Into<f32>>(_: &[T]) -> impl Fn(T) -> f32 {
     Into::into
 }
 
+fn allocation_bytes<T>(capacity: usize) -> usize {
+    allocation_block(capacity.saturating_mul(size_of::<T>()))
+}
+
 fn vector_bytes<T>(values: &Vec<T>) -> usize {
-    allocation_block(values.capacity().saturating_mul(size_of::<T>()))
+    allocation_bytes::<T>(values.capacity())
 }
 
 impl CachedTile {
@@ -138,6 +142,13 @@ impl CachedTile {
     /// Full stored tile as planned from the IFD, including up to two buffer allocations.
     pub fn estimated_bytes(sample_bytes: usize) -> usize {
         Self::allocation().saturating_add(sample_bytes).saturating_add(2 * allocation_block(1))
+    }
+
+    /// Full padded float planes and, for a wide type, the precision flags they may carry.
+    pub fn estimated_float_bytes(cells: usize, bands: usize, may_round: bool) -> usize {
+        let values = uniform_planes_bytes::<f32>(bands, cells);
+        let flags = if may_round { uniform_planes_bytes::<u64>(bands, cells.div_ceil(64)) } else { 0 };
+        Self::allocation().saturating_add(values).saturating_add(flags)
     }
 
     pub fn bytes(&self) -> usize {
@@ -241,10 +252,12 @@ impl Stored {
     }
 }
 
+fn uniform_planes_bytes<T>(planes: usize, cells: usize) -> usize {
+    allocation_bytes::<Vec<T>>(planes).saturating_add(planes.saturating_mul(allocation_bytes::<T>(cells)))
+}
+
 fn planes_bytes<T>(planes: &Vec<Vec<T>>) -> usize {
-    planes.iter().fold(allocation_block(planes.capacity() * size_of::<Vec<T>>()), |sum, p| {
-        sum.saturating_add(allocation_block(p.capacity() * size_of::<T>()))
-    })
+    planes.iter().fold(allocation_bytes::<Vec<T>>(planes.capacity()), |sum, p| sum.saturating_add(vector_bytes(p)))
 }
 
 impl From<Tile> for CachedTile {
@@ -296,7 +309,10 @@ mod tests {
                         assert_eq!(stored.rounded_at(band, at), old.rounded_at(band, at), "band {band}, sample {at}");
                     }
                 }
-                smaller |= stored.bytes() < CachedTile::from(old).bytes() / 2;
+                let float = CachedTile::from(old);
+                let cells = level.tile_width as usize * level.tile_height as usize;
+                assert!(float.bytes() <= CachedTile::estimated_float_bytes(cells, layout.chunk_bands(), !narrow));
+                smaller |= stored.bytes() < float.bytes() / 2;
             }
             assert!(!narrow || smaller, "an edge or byte tile should use less than half the decoded float allocation");
         }
