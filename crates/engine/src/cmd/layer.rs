@@ -2215,9 +2215,11 @@ fn read_file_places(path: &Path) -> Option<Vec<std::path::PathBuf>> {
 }
 
 /// Whether Add Data with `"qgisStyle": false` lists every file it reads: the policy's refusal
-/// suggests that key only then, since for any other file it would still ask.
+/// suggests that key only then, since for any other file it would still ask. Desktop only, as
+/// that refusal is (the browser binds no files).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn lists_its_files_without_a_style(path: &Path) -> bool {
-    !cfg!(target_arch = "wasm32") && path.is_file() && read_file_places(path).is_some()
+    path.is_file() && read_file_places(path).is_some()
 }
 
 /// A raster RustGIS reads itself ([`rustgis_data::raster::READ_EXTENSIONS`]: not a PDF's page,

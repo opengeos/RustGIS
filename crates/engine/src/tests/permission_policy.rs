@@ -2872,6 +2872,14 @@ fn permission_policy_full_access_save_over_another_file_asks() {
     let error = s.run_scoped(standalone.clone(), &bare).unwrap_err();
     assert!(error.contains("someone-else.rgis already exists and isn't the open project's file; save to a new file"), "{error}");
     assert!(!error.contains("--access full"), "{error}");
+    // A name a project can't be saved under is refused as such, not as a file that exists.
+    let shp = dir.join("atlas.shp");
+    std::fs::write(&shp, "").unwrap();
+    for scope in [&standalone, &standalone_ask] {
+        let error = s.run_scoped(scope.clone(), &Call::command("project.saveAs", json!({"path": shp}))).unwrap_err();
+        assert!(error.contains("was not run: a project saves to a .rgis file, not a .shp one.") && !error.contains("exists"), "{error}");
+    }
+    assert_eq!(std::fs::read_to_string(&shp).unwrap(), "");
     // Below Full access every save asks, and the refusal doesn't say whether the file exists: a
     // caller that can't read files learns nothing about them from it.
     let absent = Call::command("project.saveAs", json!({"path": dir.join("nobody")}));
@@ -2902,6 +2910,16 @@ fn permission_policy_full_access_save_over_another_file_asks() {
     );
     let error = s.run_scoped(standalone_ask.clone(), &unsaved).unwrap_err();
     assert!(error.contains("this project hasn't been saved to a file yet, and this caller's access level asks you first for any save (this server runs it at --access full for project.saveAs to a new file)"), "{error}");
+    // Below Full access a step Full access may still ask for isn't promised to run there.
+    let shp = dir.join("roads.shp");
+    std::fs::write(&shp, "").unwrap();
+    let error =
+        s.run_scoped(standalone_ask.clone(), &Call::command("layer.addData", json!({"path": shp, "qgisStyle": false}))).unwrap_err();
+    assert!(
+        error.contains("asks you first; run it in the RustGIS app or with rustgis-cli run, or see whether --access full runs it")
+            && !error.contains("runs it at --access full"),
+        "{error}"
+    );
     // A refusal for something other than files names the way out too.
     let error = s.run_scoped(assistant.clone(), &Call::command("plugin.install", json!({"path": dir.join("plugin.zip")}))).unwrap_err();
     assert!(error.ends_with("run it yourself in RustGIS. This call can't ask for your approval"), "{error}");
@@ -2953,6 +2971,12 @@ fn permission_policy_full_access_refusal_names_a_protected_file() {
             && error.contains("project.rgis is in, or links into, RustGIS's own settings, data or plugin folders"),
         "{error}"
     );
+    // A file already there gets the same refusal: Full access learns nothing of what is in them.
+    let there = protected.join("there.rgis");
+    std::fs::write(&there, "{}").unwrap();
+    let error = s.run_scoped(outside_agent(AssistantAccess::Full), &Call::command("project.saveAs", json!({"path": there}))).unwrap_err();
+    assert!(error.contains("there.rgis is in, or links into, RustGIS's own settings") && !error.contains("exists"), "{error}");
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), "{}");
 }
 
 #[cfg(unix)]

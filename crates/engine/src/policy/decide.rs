@@ -20,6 +20,16 @@ pub(super) struct DecisionContext {
 }
 
 impl DecisionContext {
+    /// Whether `path` is in, or links into, RustGIS's own settings, data or plugin folders (or
+    /// they couldn't be listed): not even Full access reads there.
+    fn guarded(&self, _path: &std::path::Path) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            super::protected_files::guarded(_path, &self.protected_roots)
+        }
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
     fn file_access_needs_approval(&self, _node: &Node) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -228,12 +238,14 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
             | Kind::Agent { access: AgentAccess::Level(AssistantAccess::Full) | AgentAccess::CliYes | AgentAccess::Full, .. }
     );
     // The way out names what this caller has: a standalone server's options, or the app's settings.
-    let (yourself, at_full) = match principal {
-        Kind::Agent { users_project: false, .. } => {
-            ("run it in the RustGIS app or with rustgis-cli run", "this server runs it at --access full")
-        }
-        Kind::Agent { .. } => ("run it yourself in RustGIS", "Connected agent access at Full access runs it"),
-        _ => ("run it yourself in RustGIS", "the assistant's Full access runs it"),
+    let (yourself, full_level) = match principal {
+        Kind::Agent { users_project: false, .. } => ("run it in the RustGIS app or with rustgis-cli run", "--access full"),
+        Kind::Agent { .. } => ("run it yourself in RustGIS", "Connected agent access at Full access"),
+        _ => ("run it yourself in RustGIS", "the assistant's Full access"),
+    };
+    let at_full = match principal {
+        Kind::Agent { users_project: false, .. } => "this server runs it at --access full".to_string(),
+        _ => format!("{full_level} runs it"),
     };
     // A save over another file asks at every level, Full access included ([`crate::cmd::project`]).
     // Only a caller at Full access, which reads files anyway, learns that the file exists; below it
@@ -241,7 +253,12 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
     // couldn't be resolved names no file.
     let save = matches!(id, "project.save" | "project.saveAs") && node.file_places.is_none();
     let path = crate::cmd::ps(&node.params, "path");
-    let why = if save && path.is_none() && !full {
+    // A name a project can't be saved under is refused as such, whatever the file there.
+    let unnamed =
+        path.filter(|_| matches!(id, "project.save" | "project.saveAs")).and_then(|p| crate::cmd::project::project_path(p.into()).err());
+    let why = if let Some(unnamed) = unnamed {
+        unnamed
+    } else if save && path.is_none() && !full {
         format!(
             "this project hasn't been saved to a file yet, and this caller's access level asks you first for any save ({at_full} for project.saveAs to a new file); {yourself}"
         )
@@ -251,12 +268,19 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
         format!(
             "it writes a project file, and this caller's access level asks you first for any save ({at_full} for a new file or the open project's own); {yourself}"
         )
+    } else if let Some(path) = path.map(|p| crate::cmd::project::saved_file(p.into())).filter(|p| save && context.guarded(p)) {
+        // Checked before whether the file exists: Full access doesn't read these folders either.
+        format!(
+            "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {yourself}",
+            path.display()
+        )
     } else if let Some(path) =
         path.map(|p| crate::cmd::project::saved_file(p.into())).filter(|p| save && std::fs::symlink_metadata(p).is_ok())
     {
         format!("{} already exists and isn't the open project's file; save to a new file, or {yourself}", path.display())
     } else if !full {
-        format!("{}, and this caller's access level asks you first ({at_full})", reason(node.effects))
+        // Full access still asks for some steps, so this doesn't promise it runs this one.
+        format!("{}, and this caller's access level asks you first; {yourself}, or see whether {full_level} runs it", reason(node.effects))
     } else if id.starts_with("connection.") {
         format!("it uses saved connections, sign-ins or keys, which only you manage; {yourself}")
     } else if full_access_asks(id) {

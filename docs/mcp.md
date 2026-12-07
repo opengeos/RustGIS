@@ -399,8 +399,8 @@ project's own, run without approval, as in `rustgis-cli run`. Without `"qgisStyl
 Data also reads a QGIS style (`.qml`) beside the file, and a style can name pictures anywhere, so
 it asks. A save that would replace another existing file asks. The standalone server can't ask
 for approval, so it returns an error wherever the level still requires it. The error says what
-held the call back and what lets it run, and names the file when RustGIS can identify it (not,
-for example, a raster in a folder of more than 10,000 entries). For a style beside the file, it
+held the call back and what lets it run. At Full access it names the file when RustGIS can
+identify it (not, for example, a raster in a folder of more than 10,000 entries). For a style beside the file, it
 says to pass `"qgisStyle": false`. It can start a new project or load the sample in its own
 session at any level. Use the desktop relay to approve requests to replace the open desktop project.
 

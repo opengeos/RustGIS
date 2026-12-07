@@ -30,6 +30,11 @@ pub(super) fn held_place<'a>(node: &'a Node, roots: &std::cell::OnceCell<Option<
     }
 }
 
+/// Whether `path` is in, or links into, RustGIS's own folders, or they couldn't be listed.
+pub(super) fn guarded(path: &Path, roots: &std::cell::OnceCell<Option<Vec<PathBuf>>>) -> bool {
+    roots.get_or_init(protected_roots).as_ref().is_none_or(|roots| touches_root(path, roots))
+}
+
 fn protected_roots() -> Option<Vec<PathBuf>> {
     let startup_paths = rustgis_plugins::store::startup_paths()?;
     [rustgis_data::dirs::config_dir(), rustgis_data::dirs::app_data_dir(), rustgis_plugins::store::dir()]
