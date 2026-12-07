@@ -174,7 +174,8 @@ impl Dialogs {
             other => return Err(format!("dialog '{other}' doesn't open on a table")),
         };
         let table = s.project.table(id).ok_or("no such table")?;
-        *self = Dialogs { open: Some(name), mode: "new", reset_collapse: true, table: Some((s.opened, id)), ..Dialogs::default() };
+        let opened = self.opened + 1;
+        *self = Dialogs { open: Some(name), mode: "new", reset_collapse: true, table: Some((s.opened, id)), opened, ..Dialogs::default() };
         match name {
             "addField" => self.b = "Double".into(),
             "exportTable" => {
@@ -4638,6 +4639,8 @@ mod tests {
         assert!(first < second && second < dialogs.opened, "{first} {second} {}", dialogs.opened);
         assert!(dialogs.open("noSuchDialog", &app.session).is_err());
         assert_eq!(dialogs.opened, second + 1, "a refused opening is not counted");
+        assert!(dialogs.open_on_table("addField", &app.session, 9999).is_err());
+        assert_eq!(dialogs.opened, second + 1, "nor one on a table that is not there");
     }
 
     /// **Use** in the coordinate systems window only fills the map dialog's box: Enter on the
