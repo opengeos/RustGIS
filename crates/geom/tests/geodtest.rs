@@ -8,14 +8,13 @@
 
 use rustgis_geom::{Coord, wgs84_direct, wgs84_distance_m, wgs84_inverse, wgs84_length_m, wgs84_step_m};
 
-/// One reference geodesic: its ends, its azimuths there, its length and its reduced length.
+/// One reference geodesic: its ends, its azimuths there and its length.
 struct Geodesic {
     p1: Coord,
     azi1: f64,
     p2: Coord,
     azi2: f64,
     s12: f64,
-    m12: f64,
 }
 
 /// How far the computed distances and positions may be from the reference: 0.1 µm, about ten times
@@ -28,7 +27,7 @@ fn geodesics() -> Vec<Geodesic> {
         .map(|line| {
             let v: Vec<f64> = line.split_whitespace().map(|t| t.parse().unwrap()).collect();
             assert_eq!(v.len(), 10, "{line}");
-            Geodesic { p1: Coord::new(v[1], v[0]), azi1: v[2], p2: Coord::new(v[4], v[3]), azi2: v[5], s12: v[6], m12: v[8] }
+            Geodesic { p1: Coord::new(v[1], v[0]), azi1: v[2], p2: Coord::new(v[4], v[3]), azi2: v[5], s12: v[6] }
         })
         .collect()
 }
@@ -45,17 +44,19 @@ fn the_reference_geodesics_load() {
 }
 
 /// The inverse problem: each geodesic's length, and its azimuths at both ends. An azimuth is
-/// checked by how far its error turns the other end aside, the error times the reduced length m12:
-/// for nearly antipodal ends m12 is a few millimetres, so a nanometre's change in where an end is
-/// swings the azimuth by 10⁻⁵°, and the angle alone says nothing.
+/// checked by where it leads: the given distance along it from one end reaches the other. Its
+/// angle alone can't be: for nearly antipodal ends a nanometre's change in where an end is swings
+/// the azimuth by 10⁻⁵°, and for conjugate ends (the reduced length m12 is 0) several geodesics of
+/// the same length join them, so any of their azimuths is right. A wrong one still misses.
 #[test]
 fn distances_and_azimuths_match_the_reference_geodesics() {
     for g in geodesics() {
         let (s12, azi1, azi2) = wgs84_inverse(g.p1, g.p2);
         assert!((s12 - g.s12).abs() < NEAR_M, "{:?} to {:?}: {s12} m, not {} m", g.p1, g.p2, g.s12);
-        for (azi, reference) in [(azi1, g.azi1), (azi2, g.azi2)] {
-            let aside = angle_off(azi, reference).to_radians() * g.m12.abs();
-            assert!(aside < NEAR_M, "{:?} to {:?}: azimuth {azi}°, not {reference}° ({aside} m aside)", g.p1, g.p2);
+        for (from, azi, to) in [(g.p1, azi1, g.p2), (g.p2, azi2 + 180.0, g.p1)] {
+            let (reached, _) = wgs84_direct(from, azi, g.s12);
+            let off = wgs84_distance_m(reached, to);
+            assert!(off < NEAR_M, "from {from:?} at {azi}°: {reached:?}, {off} m from {to:?}");
         }
         // The distance and a two-point line's length are the same solve.
         assert_eq!(wgs84_distance_m(g.p1, g.p2).to_bits(), s12.to_bits());
