@@ -347,6 +347,54 @@ mod tests {
         })
     }
 
+    /// A point marker past the map's edge, by more than its own size but within its shadow's
+    /// reach, casts its shadow onto the map: plain (stamped) and turned by a field (drawn as
+    /// marks), on pixels and in a recording.
+    #[test]
+    fn a_marker_past_the_edge_casts_its_shadow_into_the_map() {
+        use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        use rustgis_map::{Basemap, Camera, Map, symbology::MarkerRotation};
+        let inward = DropShadow { dx: -40.0, dy: 0.0, blur: 0.0, opacity: 1.0, ..DropShadow::default() };
+        for turned in [false, true] {
+            let mut map = Map::new("Map");
+            map.basemap = Basemap::Blank;
+            map.graticule = false;
+            let mut points = Dataset::new("points", GeometryType::Point, vec![Field::new("a", FieldType::Double)]);
+            // 30 points past the right edge of a map 120 points wide, 20 metres a point: its
+            // shadow falls 10 points inside it.
+            let at = rustgis_geom::merc_to_lonlat(Coord::new((60.0 + 30.0) * 20.0, 0.0));
+            points.push(Some(Geometry::Point(at)), vec![Value::Float(45.0)]);
+            let id = map.add_dataset(points);
+            let layer = map.layer_mut(id).unwrap();
+            layer.shadow = Some(inward);
+            if turned {
+                layer.marker_rotation = Some(MarkerRotation { field: "a".into(), counterclockwise: false });
+            }
+            let camera = Camera { center: Coord::new(0.0, 0.0), res: 20.0, bearing: 0.0, pitch: 0.0 };
+            let view = crate::View { width: 120.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+            let pixels = crate::render_pixmap(&mut map, &view).unwrap();
+            let shade = pixels.pixel(110, 50).unwrap();
+            assert!(shade.red() < 200, "turned {turned}: the shadow reaches the map: {shade:?}");
+            let recorded = crate::render_drawing(&mut map, &view).unwrap().finish().2;
+            assert!(holds_a_picture(&recorded), "turned {turned}: the recording keeps the shadow");
+        }
+    }
+
+    /// A polygon past the box paths are clipped to (the image with a margin of half its size and
+    /// 64 pixels), but within its shadow's reach, still casts its shadow onto the map.
+    #[test]
+    fn a_polygon_past_the_clip_box_casts_its_shadow_into_the_map() {
+        let inward = DropShadow { dx: -100.0, dy: 0.0, blur: 0.0, opacity: 1.0, ..DropShadow::default() };
+        // 85 points past the right edge, at 3 pixels a point: 255 pixels, past the clip box's
+        // 244 (180 and 64), within the shadow's 301. Its shadow falls 15 to 65 points left of it.
+        let (mut map, mut view) = square_past_the_edge(85.0, Some(inward));
+        view.pixels_per_point = 3.0;
+        let pixels = crate::render_pixmap(&mut map, &view).unwrap();
+        // The default fill is see-through, and so is its shadow: grey on the white map.
+        let shade = pixels.pixel(115 * 3, 50 * 3).unwrap();
+        assert!(shade.red() < 128, "the shadow reaches the map: {shade:?}");
+    }
+
     /// A feature just past the map's edge, its shadow offset inward, darkens the strip along the
     /// edge: on pixels, opaque or see-through, and in a recording (PDF, SVG).
     #[test]

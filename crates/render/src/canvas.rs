@@ -74,6 +74,12 @@ impl Canvas {
         self.pad
     }
 
+    /// How far past the map what is drawn still counts, for a layer's drop shadow: a padded
+    /// canvas's pad, or as far as a recording keeps past the canvas ([`Canvas::keep_past`]).
+    pub(crate) fn drawn_past(&self) -> Pad {
+        if self.pad.is_none() { self.rec.as_ref().map_or(Pad::default(), |r| r.past) } else { self.pad }
+    }
+
     /// `t` followed by the move onto the map on a padded canvas ([`Canvas::padded`]).
     fn moved(&self, t: Transform) -> Transform {
         if self.pad.is_none() { t } else { t.post_translate(self.pad.left as f32, self.pad.top as f32) }
@@ -645,6 +651,49 @@ mod tests {
         let mut p = Paint::default();
         p.set_color_rgba8(r, 0, 0, 255);
         p
+    }
+
+    /// What a padded canvas draws (a layer casting a drop shadow, #3734), its pad cut off, is what
+    /// a plain canvas the map's size draws: paths, pictures, pixel work, a placed child cut to a
+    /// clip, and text written on its pixels, halos included.
+    #[test]
+    fn a_padded_canvas_cut_to_its_map_draws_as_a_plain_one() {
+        use crate::text::{Align, Face};
+        let black = rustgis_map::Rgba::rgb(0, 0, 0);
+        let italic = Face { bold: false, italic: true, serif: false, family: None };
+        let draw = |c: &mut Canvas| {
+            c.fill_path(&square(-5.0), &solid(200), FillRule::Winding, Transform::identity(), None);
+            let thick = Stroke { width: 3.0, ..Stroke::default() };
+            c.stroke_path(&square(30.0), &solid(90), &thick, Transform::from_translate(0.5, 0.5), None);
+            let mut pic = Pixmap::new(6, 6).unwrap();
+            pic.fill(Color::from_rgba8(10, 200, 30, 255));
+            c.draw_pixmap(50, 40, pic.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            c.pixel_op(PixelOp::Splat { cx: 70.5, cy: 12.5, color: rustgis_map::Rgba::rgb(0, 0, 255), coverage: 1.0 });
+            let mut child = c.sub(c.width(), c.height()).unwrap();
+            child.fill_path(&square(55.0), &solid(40), FillRule::Winding, Transform::identity(), None);
+            let cut = PathBuilder::from_rect(Rect::from_xywh(60.0, 10.0, 10.0, 30.0).unwrap());
+            c.place(
+                child,
+                Transform::identity(),
+                1.0,
+                Blend::Normal,
+                Some(Clip { path: cut, rule: FillRule::Winding, transform: Transform::identity() }),
+            );
+            crate::text::text_at(c, "Ag 12", 40.0, 60.0, 14.0, black, false, Align::Center, true);
+            crate::text::styled_at(c, "Italic", 4.0, 72.0, 14.0, black, italic, 0.0);
+            crate::text::styled_halo_at(c, "Halo", 60.0, 72.0, 14.0, italic, 0.0, (rustgis_map::Rgba::rgb(255, 255, 0), 1.0), 1.0);
+        };
+        let mut plain = Canvas::new(100, 80).unwrap();
+        draw(&mut plain);
+        let pad = Pad { left: 9, top: 7, right: 5, bottom: 11 };
+        let mut padded = Canvas::padded(Pixmap::new(114, 98).unwrap(), pad);
+        draw(&mut padded);
+        let cut = padded.into_map().unwrap();
+        assert_eq!((cut.width(), cut.height()), (100, 80));
+        let plain = plain.into_pixmap();
+        let differ = cut.pixmap().pixels().iter().zip(plain.pixels()).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "pixels that differ");
+        assert!(plain.pixels().iter().filter(|p| p.alpha() > 0).count() > 1000, "something was drawn");
     }
 
     #[test]

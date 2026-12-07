@@ -641,7 +641,9 @@ fn replay_with(items: &[Item], pm: &mut Pixmap, base: Transform, decoded: &mut D
             }
             Item::Image(image) => {
                 let Some(pic) = decoded.get(&image.pixels, image.shared) else { continue };
-                let pp = PixmapPaint { opacity: image.opacity, quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
+                // As smooth as it was drawn: a raster drawn as its cells stays blocky.
+                let quality = if image.smooth { tiny_skia::FilterQuality::Bilinear } else { tiny_skia::FilterQuality::Nearest };
+                let pp = PixmapPaint { opacity: image.opacity, quality, ..PixmapPaint::default() };
                 pm.draw_pixmap(0, 0, Pixmap::as_ref(&pic), &pp, base.pre_concat(image.transform), None);
             }
             // Unclipped, opaque and of normal blend: drawn straight on, which is what its own
@@ -742,6 +744,29 @@ mod tests {
         let alpha = |x: u32| pm.pixel(x, 3).map(|p| p.alpha());
         assert_eq!((alpha(1), alpha(13)), (Some(255), Some(255)));
         assert!(alpha(7).is_some_and(|a| (127..=128).contains(&a)), "{:?}", alpha(7));
+    }
+
+    /// A picture drawn blocky (a raster drawn as its cells) is replayed blocky, and one drawn
+    /// smooth is replayed smooth.
+    #[test]
+    fn a_picture_is_replayed_as_smooth_as_it_was_drawn() {
+        // A red cell beside a blue one, each grown to 5 by 5 pixels.
+        let mut cells = Pixmap::new(2, 1).unwrap();
+        cells.pixels_mut()[0] = tiny_skia::ColorU8::from_rgba(255, 0, 0, 255).premultiply();
+        cells.pixels_mut()[1] = tiny_skia::ColorU8::from_rgba(0, 0, 255, 255).premultiply();
+        // The colours across the replayed row, at mid-height.
+        let row = |smooth: bool| {
+            let mut d = Drawing::new(10.0, 5.0);
+            d.image(cells.as_ref(), Transform::from_scale(5.0, 5.0), 1.0, smooth);
+            let (_, _, items) = d.finish();
+            let mut pm = Pixmap::new(10, 5).unwrap();
+            assert!(replay(&items, &mut pm, Transform::identity()));
+            (0..10).map(|x| pm.pixel(x, 2).map(|p| (p.red(), p.blue()))).collect::<Vec<_>>()
+        };
+        let red = Some((255, 0));
+        let blue = Some((0, 255));
+        assert_eq!(row(false), [red, red, red, red, red, blue, blue, blue, blue, blue]);
+        assert!(row(true).iter().any(|c| *c != red && *c != blue), "{:?}", row(true));
     }
 
     #[test]

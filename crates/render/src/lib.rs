@@ -1035,6 +1035,10 @@ struct Ctx<'a> {
     wireframe: bool,
     /// Visible Mercator extent with a margin, for culling.
     cull: Extent,
+    /// How far past the image, in device pixels, the layer is drawn: a drop shadow's pad
+    /// ([`shadow::Pad`]), so that features just past the map cast their shadows onto it. Paths
+    /// are clipped that much further out ([`Ctx::clip_box`]).
+    past: f64,
     /// Set when drawing the globe; coordinates are then longitude/latitude, not Web Mercator.
     globe: Option<Globe>,
     /// Point marker sprites drawn so far, by symbol and quarter-pixel offset.
@@ -1262,11 +1266,12 @@ impl Ctx<'_> {
     }
 
     /// The box, in device pixels, paths are clipped to: the image with a wide margin, so a cut
-    /// edge and its stroke stay out of sight.
+    /// edge and its stroke stay out of sight, widened by how far past it the layer is drawn
+    /// ([`Ctx::past`]).
     fn clip_box(&self) -> Extent {
         let (w, h) = self.view.pixel_size();
         let (w, h) = (w as f64, h as f64);
-        let m = w.max(h) / 2.0 + 64.0;
+        let m = w.max(h) / 2.0 + 64.0 + self.past;
         Extent { min_x: -m, min_y: -m, max_x: w + m, max_y: h + m }
     }
 
@@ -1480,7 +1485,7 @@ impl Ctx<'_> {
         }
         // Off the image by more than any marker's reach: nothing to draw.
         let reach = (s.size.max(1.0) * marker_reach(s.marker).max(0.6) + s.stroke_width.max(0.0) + 4.0) * self.ppp;
-        if x < -reach || y < -reach || x > pm.width() as f32 + reach || y > pm.height() as f32 + reach {
+        if off_the_map(pm, f64::from(x), f64::from(y), f64::from(reach)) {
             return;
         }
         let _ = draw_marker(pm, x, y, s, opacity, halo, self.ppp);
@@ -1498,7 +1503,7 @@ impl Ctx<'_> {
         let (ix, iy) = (fx as i64 + (qx >= 4.0) as i64, fy as i64 + (qy >= 4.0) as i64);
         let (qx, qy) = ((qx as u8) % 4, (qy as u8) % 4);
         let reach = ((s.size.max(1.0) * marker_reach(s.marker) + s.stroke_width.max(0.0)) * self.ppp).ceil() as i64 + 3;
-        if ix < -reach || iy < -reach || ix > pm.width() as i64 + reach || iy > pm.height() as i64 + reach {
+        if off_the_map(pm, ix as f64, iy as f64, reach as f64) {
             return;
         }
         // A recording keeps the marker itself, not a sprite's pixels.
@@ -1697,8 +1702,7 @@ impl Ctx<'_> {
     fn marks(&self, pm: &mut Canvas, c: Coord, s: &Symbol, strokes: &[LineStroke], turn: f32, halo: Option<Rgba>) {
         let (x, y) = self.px(c);
         let reach = (point_marks::reach(s, strokes) + 4.0) * self.ppp;
-        if !(x.is_finite() && y.is_finite()) || x < -reach || y < -reach || x > pm.width() as f32 + reach || y > pm.height() as f32 + reach
-        {
+        if !(x.is_finite() && y.is_finite()) || off_the_map(pm, f64::from(x), f64::from(y), f64::from(reach)) {
             return;
         }
         point_marks::draw(pm, x, y, s, strokes, turn, halo, self.ppp);
@@ -2032,6 +2036,17 @@ fn contours(path: &tiny_skia::Path) -> Vec<tiny_skia::Path> {
         out.push(done);
     }
     out
+}
+
+/// Whether a point marker at (`x`, `y`) device pixels, reaching `reach` around it, lies wholly off
+/// the map on `pm`, and as far past it as drawing still counts there (a layer's drop shadow,
+/// [`Canvas::drawn_past`]): nothing of it to draw.
+fn off_the_map(pm: &Canvas, x: f64, y: f64, reach: f64) -> bool {
+    let past = pm.drawn_past();
+    x < -reach - f64::from(past.left)
+        || y < -reach - f64::from(past.top)
+        || x > f64::from(pm.width()) + reach + f64::from(past.right)
+        || y > f64::from(pm.height()) + reach + f64::from(past.bottom)
 }
 
 /// Blends `color` at `coverage` (in pixels, spread bilinearly) around (`cx`, `cy`) device pixels.
@@ -4896,6 +4911,7 @@ fn standing(
             ppp: ppp as f32,
             wireframe: false,
             cull: cull_extent(&v, CULL_MARGIN),
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -5484,6 +5500,7 @@ fn render_frame(
         ppp: view.pixels_per_point as f32,
         wireframe: map.view.wireframe,
         cull: cull_extent(view, CULL_MARGIN),
+        past: 0.0,
         globe,
         sprites: Default::default(),
         bursts: Default::default(),
@@ -6289,10 +6306,11 @@ fn render_frame(
         }
         // How far past the map, in map units, the layer's features are drawn: as far as their
         // shadows reach onto it.
-        let shadow_reach = drop_shadow.map_or(0.0, |s| {
+        let shadow_px = drop_shadow.map_or(0.0, |s| {
             let p = crate::shadow::Pad::of(&s, ctx.ppp * size_factor);
-            f64::from(p.left.max(p.top).max(p.right).max(p.bottom)) * map_per_px
+            f64::from(p.left.max(p.top).max(p.right).max(p.bottom))
         });
+        let shadow_reach = shadow_px * map_per_px;
         let direct = !offscreen;
         let mut bins = effects::AggregationBins::default();
         // A heat map's densities, made at the first batch that has points to add.
@@ -6344,8 +6362,14 @@ fn render_frame(
         } else {
             // Its own sprite cache: the sprites are drawn at the scaled size.
             let cull = ctx.cull.padded(0.0, shadow_reach);
-            scaled_ctx =
-                Ctx { ppp: ctx.ppp * size_factor, cull, sprites: Default::default(), bursts: std::rc::Rc::clone(&ctx.bursts), ..ctx };
+            scaled_ctx = Ctx {
+                ppp: ctx.ppp * size_factor,
+                cull,
+                past: shadow_px,
+                sprites: Default::default(),
+                bursts: std::rc::Rc::clone(&ctx.bursts),
+                ..ctx
+            };
             &scaled_ctx
         };
         let visible = |e: &Extent| match &globe {
@@ -8467,12 +8491,13 @@ fn render_frame(
             // It is read a margin wider than it draws, so a short pan still finds it, unless a view
             // this coarse was too large to keep. It is kept for the projection, the datum grids and
             // the way the frame read, within what the source's share of the map's view memory
-            // leaves beside its interaction rows and its index; its boxes are in map units.
+            // leaves beside its interaction rows and its index; its boxes are in map units. A
+            // layer with a drop shadow reads it as far past the map as its shadows reach, at least.
             let res = view.camera.res;
             let share = owner.map_or(0, |o| o.budget().saturating_sub(layer.view_cache_bytes()));
             let room = share.saturating_sub(owner.map_or(0, |o| o.drawn_index_bytes())).min(rustgis_map::source::KEPT_VIEW_BYTES);
             let kept = near.filter(|_| unchanged).and_then(|n| owner?.kept_view(&path_key, &n, room));
-            let wide = cull_extent(view, KEEP_MARGIN);
+            let wide = cull_extent(view, KEEP_MARGIN).union(&ctx.cull);
             let keep = (near.is_some() && unchanged && kept.is_none() && owner.is_some_and(|o| o.view_worth_keeping(&path_key, res)))
                 .then(|| read_of(&wide).map(|r| (wide, r)))
                 .flatten();
@@ -15239,6 +15264,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -15296,6 +15322,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -17797,6 +17824,7 @@ mod tests {
             ppp: 2.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -17825,6 +17853,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -17970,6 +17999,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -17980,6 +18010,7 @@ mod tests {
             ppp: 1.0,
             wireframe: true,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -17991,6 +18022,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18002,6 +18034,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18019,6 +18052,7 @@ mod tests {
             ppp: 2.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18054,6 +18088,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18200,6 +18235,7 @@ mod tests {
             ppp: 2.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18235,6 +18271,7 @@ mod tests {
             ppp: 2.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -19474,6 +19511,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -19543,6 +19581,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
