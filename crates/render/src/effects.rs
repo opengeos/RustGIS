@@ -304,6 +304,8 @@ impl DisplacedGroups {
         let (w, h) = (pm.width() as f32, pm.height() as f32);
         // The largest symbol of all, for a group's reach before its layout is worked out.
         let largest = self.styles.iter().map(|(s, ..)| f64::from(s.size).max(0.0)).fold(0.0, f64::max);
+        // How far any point's marks reach beyond its place (points), offsets and outlines included.
+        let marks = self.styles.iter().map(|(s, m, _)| crate::point_marks::reach(s, m)).fold(0.0, f32::max);
         // Rings' outlines by their radius in pixels.
         let mut rings: std::collections::HashMap<u32, Option<tiny_skia::Path>> = std::collections::HashMap::new();
         for (k, g) in groups.iter().enumerate().filter(|(_, g)| g.count > 1) {
@@ -316,10 +318,11 @@ impl DisplacedGroups {
                 continue;
             };
             let (x, y) = ctx.px(m);
-            // Off the image by more than the group can reach: nothing to draw, nor to lay out.
+            // Off the image by more than the group and its marks can reach: nothing to draw, nor to lay out.
             let reach = (rustgis_map::effects::displaced_reach(g.count as usize, largest, centre, gap, d.placement).max(centre / 2.0)
                 + ring_width) as f32
                 * ppp
+                + marks * ppp
                 + 4.0;
             if !(x.is_finite() && y.is_finite()) || x < -reach || y < -reach || x > w + reach || y > h + reach {
                 continue;

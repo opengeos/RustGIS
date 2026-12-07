@@ -90,6 +90,13 @@ fn a_displaced_points_label_stays_at_its_own_place() {
     let mut texts: Vec<&str> = r.labels.iter().map(|l| l.text.as_str()).collect();
     texts.sort_unstable();
     assert_eq!(texts, ["0", "1"], "{:?}", r.labels.iter().map(|l| (&l.text, l.x, l.y)).collect::<Vec<_>>());
+    // Each where it is with the layer drawn plainly.
+    m.layers[0].aggregation = None;
+    let plain = render(&mut m, &view(10.0)).unwrap();
+    for l in &r.labels {
+        let p = plain.labels.iter().find(|p| p.text == l.text).unwrap();
+        assert!((l.x - p.x).abs() < 0.5 && (l.y - p.y).abs() < 0.5, "{}: {:?} plainly {:?}", l.text, (l.x, l.y), (p.x, p.y));
+    }
 }
 
 #[test]
