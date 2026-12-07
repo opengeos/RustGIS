@@ -2546,6 +2546,7 @@ impl ReduceRun {
         {
             return Err(e);
         }
+        let mut pieces = Vec::with_capacity(outputs);
         for g in 0..outputs {
             let dates = self.groups.get(g).map_or(0, |(_, d)| *d);
             let span = g * per..(g + 1) * per;
@@ -2559,6 +2560,27 @@ impl ReduceRun {
                 let none = finish(&Totals::new(self.stat, cells, 0)?, self.min_share, dates, frequency);
                 vec![none; per]
             };
+            pieces.push(outs);
+        }
+        // Frequency's columns over the whole grid, when the cube knows it, within the outputs' cap
+        // before a column of its length is reserved for each class met first in this piece.
+        if let Some(whole) = whole {
+            let met: usize = pieces
+                .iter()
+                .flatten()
+                .zip(&fold.bands)
+                .map(|((columns, _), band)| columns.iter().filter(|(class, _)| !band.iter().any(|(k, _)| k == class)).count())
+                .sum();
+            let columns = fold.bands.iter().map(Vec::len).sum::<usize>() + met;
+            let values = (whole as u64).saturating_mul(columns as u64);
+            if values > MAX_REDUCED {
+                return Err(format!(
+                    "{whole} cells × {columns} classes and groups is {values} values, more than {MAX_REDUCED}: take a smaller area, a coarser cell size or fewer groups"
+                ));
+            }
+        }
+        for (g, outs) in pieces.into_iter().enumerate() {
+            let span = g * per..(g + 1) * per;
             for ((columns, piece_mask), (band, mask)) in outs
                 .into_iter()
                 .zip(fold.bands.get_mut(span.clone()).unwrap_or_default().iter_mut().zip(fold.masks.get_mut(span).unwrap_or_default()))
@@ -3140,6 +3162,71 @@ mod tests {
         }
         let (r, asked, _) = run(100_000, false, None);
         assert_eq!((r, asked.len()), (Ok(()), 100_000));
+    }
+
+    /// Frequency over a cube that knows its size refuses its classes over the whole grid past the
+    /// outputs' cap once a piece has met them, before a column the grid's length is reserved for
+    /// each: not once the cells read reach the cap, pieces later.
+    #[test]
+    fn frequency_refuses_its_classes_over_the_whole_grid_before_reserving_them() {
+        use super::{Order, Stat};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        const DATES: [f64; 2] = [0.0, super::DAY];
+        /// Two dates of 20 million cells, in pieces of a row of 1,000; each row holds classes 1 and 2.
+        struct Big;
+        impl super::TimeCube for Big {
+            fn dates(&self) -> &[f64] {
+                &DATES
+            }
+            fn label(&self) -> String {
+                "big".into()
+            }
+            fn pieces(&self) -> usize {
+                2
+            }
+            fn size(&self) -> Option<(usize, usize)> {
+                Some((1000, 20_000))
+            }
+            fn slice(&self, i: usize) -> Result<Option<(Arc<super::Raster>, usize)>, String> {
+                self.slice_of(i, 0)
+            }
+            fn slice_of(&self, _: usize, piece: usize) -> Result<Option<(Arc<super::Raster>, usize)>, String> {
+                let cells = (0..1000).map(|c| (c % 2) as f32 + 1.0).collect();
+                let t = rustgis_data::raster::GeoTransform {
+                    origin_x: 0.0,
+                    origin_y: 20_000.0 - piece as f64,
+                    pixel_width: 1.0,
+                    pixel_height: -1.0,
+                };
+                let r = super::Raster::new(
+                    "s",
+                    1000,
+                    1,
+                    vec![cells],
+                    t,
+                    rustgis_data::raster::Crs::LonLat,
+                    None,
+                    super::raster::ColorHint::Gray,
+                    "Float32",
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(Some((Arc::new(r), 0)))
+            }
+        }
+        let run = super::ReduceRun {
+            cube: Arc::new(Big),
+            steps: vec![0, 1],
+            stat: Stat::Frequency,
+            min_share: 0.0,
+            group_of: vec![0; 2],
+            groups: vec![("big".into(), 2)],
+            order: Order::Date,
+        };
+        let done = AtomicUsize::new(0);
+        let e = run.run(&AtomicBool::new(false), &done).err().unwrap_or_default();
+        assert!(e.starts_with("20000000 cells × 2 classes and groups is 40000000 values"), "{e}");
+        assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 2, "refused once the first piece is read");
     }
 
     /// First and firstDate over a cube whose readers deliver the dates out of rank order (the

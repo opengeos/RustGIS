@@ -647,21 +647,23 @@ fn a_summary_run_with_callbacks_is_the_one_waited_for() {
         }
         p
     };
+    // Each run is to succeed both ways; `check_refused` takes one that is to fail.
     let check = |s: &mut Session, p: &Value, what: &str| {
         let waited = reduce_start(s, p).and_then(|run| run.run(&AtomicBool::new(false), &AtomicUsize::new(0)));
         let total = reduce_start(s, p).map(|run| run.total());
         let asked = dispatched(&files).len();
         let called = run_with_callbacks(s, p, reduce_start_with_callbacks, ReduceRun::run_with_callbacks);
-        if called.is_ok() {
-            assert!(dispatched(&files).len() > asked, "{what}: read with callbacks");
-        }
-        match (waited, called) {
-            (Ok(waited), Ok((called, progress))) => {
-                same_outputs(&waited, &called, what);
-                assert_eq!(Ok(progress), total, "{what}: the progress counted");
-            }
-            (waited, called) => assert_eq!(waited.err(), called.err(), "{what}"),
-        }
+        assert!(dispatched(&files).len() > asked, "{what}: read with callbacks");
+        let waited = waited.unwrap_or_else(|e| panic!("{what}, waited for: {e}"));
+        let (called, progress) = called.unwrap_or_else(|e| panic!("{what}, with callbacks: {e}"));
+        same_outputs(&waited, &called, what);
+        assert_eq!(Ok(progress), total, "{what}: the progress counted");
+    };
+    let check_refused = |s: &mut Session, p: &Value, said: &str| {
+        let waited = reduce_start(s, p).and_then(|run| run.run(&AtomicBool::new(false), &AtomicUsize::new(0))).err();
+        let called = run_with_callbacks(s, p, reduce_start_with_callbacks, ReduceRun::run_with_callbacks).err();
+        assert!(waited.as_deref().is_some_and(|e| e.contains(said)), "{waited:?}");
+        assert_eq!(called, waited);
     };
     for (extra, what) in [
         (json!({"stat": "mean"}), "mean"),
@@ -683,7 +685,11 @@ fn a_summary_run_with_callbacks_is_the_one_waited_for() {
     check(&mut s, &with(json!({"stat": "median"})), "median in pieces");
     PIECE_VALUES.with(|v| v.set(None));
     // What can't be run fails the same way: first by clear share without a mask.
-    check(&mut s, &with(json!({"stat": "first", "order": "clear", "mask": null})), "clear without a mask");
+    check_refused(
+        &mut s,
+        &with(json!({"stat": "first", "order": "clear", "mask": null})),
+        "order clear ranks the dates by the share of the area their mask lets through: give \"mask\"",
+    );
 }
 
 /// `cube.trend` over a STAC collection run with callbacks is the trend waited for, bit for bit,

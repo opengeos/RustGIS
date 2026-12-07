@@ -1076,6 +1076,11 @@ pub(crate) fn stac_cube_with_callbacks(s: &mut Session, p: &Value, stop: std::sy
     search.items_with_callbacks(
         heard,
         Box::new(move |found| {
+            // Cancelled while the search was under way: what it found isn't looked at (an s3://
+            // file's bucket isn't probed for its region).
+            if stop.is_stopped() {
+                return done(Err("cancelled".into()));
+            }
             let mut said = Vec::new();
             let built = match plan.built(found, &mut |why| said.push((why, true))) {
                 Ok(built) => built,
