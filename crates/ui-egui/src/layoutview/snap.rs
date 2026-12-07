@@ -124,8 +124,10 @@ fn about_anchor(e: &Element, handle: Option<usize>, r: Box4) -> Box4 {
         if matches!(hd, 2..=4) { (r.0 - e.x).abs() > 1e-9 } else { matches!(hd, 0 | 6 | 7) && (r.0 + r.2 - e.x - e.w).abs() > 1e-9 };
     let flipped_y =
         if matches!(hd, 4..=6) { (r.1 - e.y).abs() > 1e-9 } else { matches!(hd, 0..=2) && (r.1 + r.3 - e.y - e.h).abs() > 1e-9 };
-    let signed = |size: f64, flipped: bool| if flipped { -size } else { size };
-    let (w, h) = ((e.w + 2.0 * (signed(r.2, flipped_x) - e.w)).max(2.0), (e.h + 2.0 * (signed(r.3, flipped_y) - e.h)).max(2.0));
+    // Past the opposite side the element is as small as it goes (2 mm); else the change counts on
+    // both sides.
+    let size = |new: f64, old: f64, flipped: bool| if flipped { 2.0 } else { (2.0 * new - old).max(2.0) };
+    let (w, h) = (size(r.2, e.w, flipped_x), size(r.3, e.h, flipped_y));
     let (cx, cy) = (e.x + e.w / 2.0, e.y + e.h / 2.0);
     (cx - w / 2.0, cy - h / 2.0, w, h)
 }
