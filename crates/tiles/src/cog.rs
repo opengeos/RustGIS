@@ -395,6 +395,18 @@ impl Info {
         false
     }
 
+    /// Bytes of one decoded chunk retained by a cache entry or a joint read.
+    fn estimated_decoded_tile_bytes(&self, level: &Level) -> usize {
+        let cells = (level.tile_width as usize).saturating_mul(level.tile_height as usize);
+        let bands = self.layout.chunk_bands();
+        if self.uses_stored_tiles() {
+            cog::CachedTile::estimated_bytes(cells.saturating_mul(bands).saturating_mul(level.native_sample_bytes))
+        } else {
+            // Float tiles can carry one bit per sample when a wide stored value rounded.
+            cog::CachedTile::estimated_float_bytes(cells, bands, level.native_sample_bytes >= size_of::<f32>())
+        }
+    }
+
     /// Whether a refreshed header can retain the previous header's cached tiles.
     fn same_local_source(&self, #[cfg(not(target_arch = "wasm32"))] other: &Self, #[cfg(target_arch = "wasm32")] _: &Self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -2962,11 +2974,7 @@ fn plan_bands(info: &Arc<Info>, level: usize, bands: &[usize], cols: (u32, u32),
     } else {
         count
     };
-    let decoded = chunks
-        .saturating_mul(u64::from(tw))
-        .saturating_mul(u64::from(th))
-        .saturating_mul(info.layout.chunk_bands() as u64)
-        .saturating_mul(std::mem::size_of::<f32>() as u64);
+    let decoded = chunks.saturating_mul(info.estimated_decoded_tile_bytes(l) as u64);
     let budget = decoded_budget();
     if decoded > budget {
         return Err(format!(
@@ -2983,7 +2991,7 @@ fn plan_bands(info: &Arc<Info>, level: usize, bands: &[usize], cols: (u32, u32),
 /// The most bytes the decoded tiles of one read of values may take at once (#3928): what the
 /// computer can spare now ([`rustgis_data::memory::planned`]), from 1 GiB up to 16 GiB, on the
 /// desktop; 256 MiB in the browser, whose 4 GiB a page shares with the whole app and the window's
-/// own values, raster and GeoTIFF (64 tiles of 1024 × 1024 one-band values fit).
+/// own values, raster and GeoTIFF (about 64 tiles of 1024 × 1024 one-band values fit).
 fn decoded_budget() -> u64 {
     #[cfg(target_arch = "wasm32")]
     return 256 << 20;
@@ -4733,6 +4741,64 @@ mod tests {
         );
         let e = r.lock().unwrap().take().expect("refused at once, before any tile is asked for").unwrap_err();
         assert!(e.contains("6 tiles of 32768 × 32768") && e.contains("take a smaller box or a larger cellSize"), "{e}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn bulk_read_budgets_native_float64_tiles() {
+        // Set the memory budget in a child so concurrent tests keep their own settings.
+        const CHILD: &str = "RUSTGIS_TEST_NATIVE_BULK_READ_BUDGET";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cog::tests::bulk_read_budgets_native_float64_tiles"])
+                .env(CHILD, "1")
+                .env(rustgis_data::memory::OVERRIDE, (4_u64 << 30).to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        assert_eq!(decoded_budget(), 1 << 30);
+        let path = std::env::temp_dir().join(format!("rustgis-cog-bulk-float64-{}.tif", std::process::id()));
+        let bytes = cog::example_with(&cog::Example { size: 64, tile: 16, bands: 4, huge: true, ..cog::Example::default() });
+        std::fs::write(&path, &bytes).unwrap();
+        let url = path.to_str().unwrap();
+        let info = area::info_blocking(url).unwrap();
+        let bands = [0, 1, 2, 3];
+        let read =
+            read_bands_stepped_blocking(&info, url, 1, &bands, (0, 1), (0, 2), 1, Duration::from_secs(5), &Default::default()).unwrap();
+        assert_eq!(read[0].0, vec![0., 2.], "the small Float64 overview reads successfully");
+
+        let wide = info_from(bytes, |layout| {
+            // Model 64 full tiles along a one-column read without allocating gigabytes of data.
+            let level = &mut layout.levels[1];
+            assert_eq!(level.native_sample_bytes, 8);
+            (level.width, level.height, level.tile_width, level.tile_height) = (1024, 64 * 1024, 1024, 1024);
+            level.offsets.resize(64, level.offsets[0]);
+            level.counts.resize(64, level.counts[0]);
+        });
+        wide.revision.set(info.revision.get().unwrap().clone()).unwrap();
+        forget_file(url);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(plan_bands(&wide, 1, &bands, (0, 1), (0, 31 * 1024), 1).is_ok(), "31 Float64 tiles fit");
+        assert!(plan_bands(&wide, 1, &bands, (0, 1), (0, 64 * 1024), 1).is_err(), "64 Float64 tiles exceed the bulk-read budget");
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_bands_stepped(
+            &wide,
+            url,
+            1,
+            &bands,
+            (0, 1),
+            (0, 64 * 1024),
+            1,
+            Arc::default(),
+            Box::new(move |r| tx.send(r).unwrap_or_default()),
+        );
+        let error = rx.try_recv().expect("refused before requesting any tiles").unwrap_err();
+        assert!(error.contains("64 tiles of 1024 × 1024") && error.contains("take a smaller box or a larger cellSize"), "{error}");
     }
 
     /// A read of strips stopped (or failed) while several of its requests are under way ends once

@@ -319,14 +319,7 @@ pub fn fits_with_info(info: &Info, url: &str, level: usize, cols: (u32, u32), ro
     if (cols.1.saturating_sub(cols.0) as usize).saturating_mul(rows.1.saturating_sub(rows.0) as usize) > WINDOW_SAMPLES {
         return false;
     }
-    let cells = (l.tile_width as usize).saturating_mul(l.tile_height as usize);
-    let chunk_bands = info.layout.chunk_bands();
-    let decoded = if info.uses_stored_tiles() {
-        cog::CachedTile::estimated_bytes(cells.saturating_mul(chunk_bands).saturating_mul(l.native_sample_bytes))
-    } else {
-        // Float tiles can carry one bit per sample when a wide stored value rounded.
-        cog::CachedTile::estimated_float_bytes(cells, chunk_bands, l.native_sample_bytes >= size_of::<f32>())
-    };
+    let decoded = info.estimated_decoded_tile_bytes(l);
     // Count the in-bounds tiles before allocating any keys. A chunky tile supplies all bands.
     let axis = |(lo, hi): (u32, u32), size: u32, step: u32| hi.min(size).div_ceil(step.max(1)).saturating_sub(lo / step.max(1)) as usize;
     let planes = if info.layout.planar { bands.iter().collect::<HashSet<_>>().len() } else { usize::from(!bands.is_empty()) };
