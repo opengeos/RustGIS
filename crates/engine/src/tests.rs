@@ -40669,14 +40669,31 @@ fn lidar_assigned_crs_places_linked_and_uploaded_points() {
         let saved = serde_json::to_value(&assigned.project).unwrap();
         assert!(saved["requires"].as_array().unwrap().contains(&json!("lidar-crs-override")));
         let project_path = dir.join("survey.rgis");
+        let map_path = dir.join("survey.rgismap");
+        let layer_path = dir.join("survey.rgislyr");
         assigned.run("project.save", &json!({"path": project_path})).unwrap();
-        for (open, params) in [("project.open", json!({"path": project_path})), ("project.openText", json!({"text": saved.to_string()}))] {
+        assigned.run("map.save", &json!({"path": map_path})).unwrap();
+        assigned.run("layer.save", &json!({"path": layer_path, "layer": "survey"})).unwrap();
+        for (open, params) in [
+            ("project.open", json!({"path": project_path})),
+            ("project.openText", json!({"text": saved.to_string()})),
+            ("map.import", json!({"path": map_path})),
+            ("layer.addLayerFile", json!({"path": layer_path})),
+        ] {
             let mut reopened = Session::new(Project::default());
             reopened.run(open, &params).unwrap();
-            // No drawing loop has run in this session to install the source.
-            reopened.run("layer.zoomTo", &json!({"layer": "survey"})).unwrap();
-            let info = reopened.run("info.project", &json!({"nameFilter": "survey"})).unwrap();
-            assert_eq!(info["layers"][0]["features"], 2, "{command} via {open}: {info}");
+            let check_source = |s: &mut Session| {
+                // No drawing loop has run in this session to install the source.
+                s.run("layer.zoomTo", &json!({"layer": "survey"})).unwrap_or_else(|e| panic!("{command} via {open}: {e}"));
+                let info = s.run("info.project", &json!({"nameFilter": "survey"})).unwrap();
+                assert_eq!(info["layers"][0]["features"], 2, "{command} via {open}: {info}");
+            };
+            check_source(&mut reopened);
+            if matches!(open, "map.import" | "layer.addLayerFile") {
+                reopened.run("edit.undo", &Value::Null).unwrap();
+                reopened.run("edit.redo", &Value::Null).unwrap();
+                check_source(&mut reopened);
+            }
             check_view(&mut reopened);
         }
     }

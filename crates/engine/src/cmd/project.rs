@@ -405,25 +405,8 @@ fn reset(s: &mut Session, p: Project) {
     // Kept until the command ends: a failure gives the project back with its history.
     s.put_aside();
     s.project = p;
-    // Install assigned point clouds before the next headless command needs their extent or count.
-    // Desktop sessions let the same background opens land as the map draws.
-    #[cfg(not(target_arch = "wasm32"))]
-    if s.in_place_wait {
-        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(120);
-        let mut warnings = Vec::new();
-        for l in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
-            if let Some(src) = l.source.as_mut().filter(|src| src.lidar_crs.is_some() && src.is_pending()) {
-                src.wait_open(deadline.saturating_duration_since(web_time::Instant::now()));
-                if !src.is_open() {
-                    let error = src.error.as_deref().unwrap_or("the point cloud is still opening");
-                    warnings.push(format!("{}: {error}", l.name));
-                }
-            }
-        }
-        for warning in warnings {
-            s.warn(warning);
-        }
-    }
+    // Complete the new project's point cloud opens under the authority that started them.
+    s.wait_in_place_point_clouds();
     // Reads begun for the previous project aren't joined by the new one's layers.
     #[cfg(not(target_arch = "wasm32"))]
     s.zarr_reads.forget_shared(None);
@@ -451,7 +434,7 @@ fn reset(s: &mut Session, p: Project) {
     crate::s3_connections::resolve_project_s3(s);
     // Its rasters read in place, begun together as it was read: waited for where the session
     // waits (the command line, Python), landing as the map draws on the desktop.
-    s.wait_in_place_reads();
+    s.wait_in_place_raster_reads();
     // What reading a raster left out (a colour table, names, a sidecar's scale) is said again as
     // the project opens, as when it was added. One still read in the background isn't here yet.
     let mut lost: Vec<(String, rustgis_data::loss::Note)> = Vec::new();
