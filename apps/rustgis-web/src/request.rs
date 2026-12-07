@@ -68,6 +68,16 @@ pub(crate) fn earthdata_authorization(bare: bool, has_login: bool, url: &str) ->
     if bare || has_login { None } else { rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::earthdata::authorization(url) }
 }
 
+/// What a browser's refusal of `url` says when it is a NASA file server that refuses every web
+/// page, in the interface's language: where to read the file instead (#3884).
+pub(crate) fn page_refused(url: &str) -> Option<String> {
+    let host = rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::earthdata::refusing_pages(url)?;
+    Some(rustgis_ui_egui::i18n::fmt(
+        "NASA's data server {host} doesn't accept requests from web pages: read these files in the desktop app or the command line",
+        &[("host", &host)],
+    ))
+}
+
 /// How a request treats a redirect, given whether it carries credentials and whether the Earthdata
 /// token is the only one it carries.
 /// - Anonymous: `manual`. Fetch hides the redirect's `Location`, so the opaque answer is refused
@@ -190,6 +200,19 @@ mod tests {
         assert_eq!(redirects(true, true), Redirects::Follow);
         assert_eq!(redirects(true, false), Redirects::Refuse);
         assert_eq!(redirects(false, false), Redirects::Manual);
+    }
+
+    /// A DAAC file server's refusal says which server, and where to read the file (#3884).
+    #[test]
+    fn a_daac_refusal_names_its_server_and_harmony_gives_none() {
+        assert_eq!(
+            page_refused("https://data.ornldaac.earthdata.nasa.gov/protected/gedi/a.h5").as_deref(),
+            Some(
+                "NASA's data server data.ornldaac.earthdata.nasa.gov doesn't accept requests from web pages: read these files in the desktop app or the command line"
+            )
+        );
+        assert_eq!(page_refused("https://harmony.earthdata.nasa.gov/C1-ASF/ogc-api-coverages/1.0.0/x"), None);
+        assert_eq!(page_refused("https://example.org/a.tif"), None);
     }
 
     #[test]

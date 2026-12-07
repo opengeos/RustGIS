@@ -453,17 +453,14 @@ pub fn answers_pages(url: &str) -> bool {
     is_data_host(url) && https_host(url).is_some_and(|h| PAGE_HOSTS.contains(&h.as_str()))
 }
 
-/// What a web page's request to an Earthdata data host that doesn't answer pages says when the
-/// browser refuses it, instead of its message for any server: where to read the file (#3884).
-/// `None` for any other address.
-pub fn page_refused_message(url: &str) -> Option<String> {
+/// The Earthdata data host of `url` when it doesn't answer web pages: a browser's refusal of it is
+/// that server's, which the web app then says, with where to read the file instead (#3884). `None`
+/// for Harmony and any other address.
+pub fn refusing_pages(url: &str) -> Option<String> {
     if !is_data_host(url) || answers_pages(url) {
         return None;
     }
-    let host = https_host(url)?;
-    Some(format!(
-        "NASA's data server {host} doesn't accept requests from web pages: read these files in the desktop app or the command line"
-    ))
+    https_host(url)
 }
 
 /// A CMR collection.
@@ -869,19 +866,20 @@ mod tests {
         assert!(!is_login("https://data.lpdaac.earthdatacloud.nasa.gov/login"));
     }
 
-    /// Harmony answers web pages; the DAACs' file servers don't, and their refusal says so (#3884).
+    /// Harmony answers web pages; the DAACs' file servers don't, and a refusal names theirs (#3884).
     #[test]
-    fn a_web_page_reads_harmony_and_is_told_where_to_read_the_rest() {
+    fn a_web_page_reads_harmony_and_knows_the_servers_that_refuse_it() {
         let harmony = "https://harmony.earthdata.nasa.gov/C1-ASF/ogc-api-coverages/1.0.0/collections/v/coverage/rangeset";
         assert!(answers_pages(harmony) && answers_pages("https://Harmony.Earthdata.NASA.gov./x"));
-        assert_eq!(page_refused_message(harmony), None);
+        assert_eq!(refusing_pages(harmony), None);
         assert_eq!(
-            page_refused_message("https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMIT/a.nc").as_deref(),
-            Some(
-                "NASA's data server data.lpdaac.earthdatacloud.nasa.gov doesn't accept requests from web pages: read these files in the desktop app or the command line"
-            )
+            refusing_pages("https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMIT/a.nc").as_deref(),
+            Some("data.lpdaac.earthdatacloud.nasa.gov")
         );
-        assert!(page_refused_message("https://cumulus.asf.earthdatacloud.nasa.gov/RTC/a.tif").is_some());
+        assert_eq!(
+            refusing_pages("https://Cumulus.ASF.earthdatacloud.nasa.gov/RTC/a.tif").as_deref(),
+            Some("cumulus.asf.earthdatacloud.nasa.gov")
+        );
         for other in [
             "http://harmony.earthdata.nasa.gov/x",
             "https://harmony.earthdata.nasa.gov.evil.com/x",
@@ -890,7 +888,7 @@ mod tests {
             "https://example.org/a.tif",
         ] {
             assert!(!answers_pages(other), "{other}");
-            assert_eq!(page_refused_message(other), None, "{other}");
+            assert_eq!(refusing_pages(other), None, "{other}");
         }
     }
 

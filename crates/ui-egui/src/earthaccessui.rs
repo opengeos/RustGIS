@@ -601,7 +601,12 @@ fn granules(app: &mut RustGisApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, w
                                 }
                             }
                             if let Some(first) = g.data.first() {
-                                ui.hyperlink_to(egui::RichText::new(tl!("Download")).small(), first).on_hover_text(first);
+                                // In a new tab, as the Earthdata Login note says: the app's page stays open.
+                                ui.add(
+                                    egui::Hyperlink::from_label_and_url(egui::RichText::new(tl!("Download")).small(), first)
+                                        .open_in_new_tab(true),
+                                )
+                                .on_hover_text(first);
                             }
                             if g.geometry.is_some() && ui.add(egui::Button::new(tl!("Zoom")).small()).clicked() {
                                 zoom = g.geometry.as_ref().and_then(bounds);
@@ -627,7 +632,10 @@ fn granules(app: &mut RustGisApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, w
                                                 add = Some((url.clone(), format!("{} {name}", g.title)));
                                             }
                                         }
-                                        ui.hyperlink_to(egui::RichText::new(tl!("Download")).small(), url);
+                                        ui.add(
+                                            egui::Hyperlink::from_label_and_url(egui::RichText::new(tl!("Download")).small(), url)
+                                                .open_in_new_tab(true),
+                                        );
                                     });
                                 });
                             }

@@ -674,9 +674,11 @@ fn read_bitmap(bitmap: &web_sys::ImageBitmap, w: u32, h: u32) -> Result<Vec<u8>,
 /// the user asked for have none (`cache::gives_up_when_stalled`).
 const STALL_MS: i32 = 30_000;
 
-/// How long NASA's Harmony may take to answer at all: it makes the file it is asked for (a NISAR
-/// subset took 45 seconds) before it sends a byte, then the answer's parts come as any other's
-/// (#3884).
+/// How long NASA's Harmony may take to answer at all, where a fetch gives up when it stalls (a
+/// tile, a part of a file read in place, the probe of an address): it makes the file it is asked
+/// for (a NISAR subset took 45 to 80 seconds) before it sends a byte, then the answer's parts come
+/// as any other's (#3884). A whole download the user named has no limit at all, Harmony's
+/// included (`cache::gives_up_when_stalled`): it waits as long as the browser does.
 const HARMONY_ANSWER_MS: i32 = 180_000;
 
 /// What a step of a fetch waits for, or `None` once it has gone `ms` with nothing (the fetch is
@@ -876,7 +878,7 @@ async fn fetch_reached(
                 })?
                 .map_err(|e| {
                     // A NASA file server that refuses every web page: where to read it instead.
-                    if let Some(said) = earthdata::page_refused_message(&url) {
+                    if let Some(said) = crate::request::page_refused(&url) {
                         return said;
                     }
                     let why = if authenticated {
@@ -892,7 +894,7 @@ async fn fetch_reached(
                 .map_err(err)?;
             diagnostics.answered(resp.status());
             if resp.status() == 0
-                && let Some(said) = earthdata::page_refused_message(&url)
+                && let Some(said) = crate::request::page_refused(&url)
             {
                 return Err(said);
             }
@@ -1184,14 +1186,14 @@ async fn head(
                 .await
                 .map_err(|_| {
                     // A NASA file server that refuses every web page: where to read it instead.
-                    earthdata::page_refused_message(&reached)
+                    crate::request::page_refused(&reached)
                         .unwrap_or_else(|| format!("{BROWSER_UNREACHABLE} (offline, or the server doesn't accept requests from web pages)"))
                 })?
                 .dyn_into()
                 .map_err(err)?;
             diagnostics.answered(resp.status());
             if resp.status() == 0
-                && let Some(said) = earthdata::page_refused_message(&reached)
+                && let Some(said) = crate::request::page_refused(&reached)
             {
                 return Err(said);
             }
