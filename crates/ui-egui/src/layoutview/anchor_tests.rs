@@ -168,7 +168,7 @@ fn an_arrow_key_moves_the_anchor_by_the_nudge() {
     // Drawn 1 mm to the right, and says nothing.
     let now = p.drawn();
     assert!((now.0 - drawn_before.0 - 1.0).abs() < 0.05 && (now.1 - drawn_before.1).abs() < 0.05, "{drawn_before:?} -> {now:?}");
-    assert!(!p.h.state().session.notices.iter().any(|n| n.text.contains("anchored")), "{:?}", p.h.state().session.notices);
+    assert!(!p.h.state().session.notices.iter().any(|n| n.text.contains("shows no place there")), "{:?}", p.h.state().session.notices);
 }
 
 /// An element that isn't anchored is nudged by its box, as ever.
