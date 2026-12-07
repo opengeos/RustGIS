@@ -1,5 +1,6 @@
 //! The Format pane of the selected layout element; each element's own rows are in its file under `format/`.
 
+mod anchor;
 mod chart;
 mod checklist;
 mod colorbar;
@@ -17,6 +18,7 @@ use super::*;
 use crate::RustGisApp;
 use crate::theme::{Tokens, semibold};
 use crate::widgets::Dragged;
+use anchor::*;
 use chart::*;
 use colorbar::*;
 use egui::{Color32, Ui, vec2};
@@ -335,6 +337,9 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
         p["element"] = json!(id);
         let _ = app.run("layout.update", p);
     };
+    // Where the page draws it, for an element anchored to a place: its box stored isn't.
+    let placed = placed_layout(app, li).unwrap_or_else(|| Arc::new(layout.clone()));
+    let drawn = placed.element(id).cloned().unwrap_or_else(|| e.clone());
     crate::textform::section(ui, "Element", |ui| {
         egui::Grid::new(("layout_props", id)).num_columns(2).min_col_width(crate::textform::LABEL_W).spacing(vec2(8.0, 6.0)).show(
             ui,
@@ -346,6 +351,13 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                 ui.end_row();
                 for (label, key, v) in [("X (mm)", "x", e.x), ("Y (mm)", "y", e.y), ("Width (mm)", "w", e.w), ("Height (mm)", "h", e.h)] {
                     let input_label = ui.label(tl!(label));
+                    // An anchored element's box is where its anchor puts it: read, not set.
+                    if e.anchor.is_some() && matches!(key, "x" | "y") {
+                        let shown = if key == "x" { drawn.x } else { drawn.y };
+                        ui.label(format!("{shown:.1}"));
+                        ui.end_row();
+                        continue;
+                    }
                     let mut val = v;
                     let drag = Dragged::lend(ui, drag_key(key), &mut val);
                     let r = ui
@@ -362,6 +374,9 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                     update(app, json!({"visible": vis}));
                 }
                 ui.end_row();
+                if e.kind.takes_anchor() {
+                    anchor_rows(app, ui, layout, li, &e, &drawn, &update);
+                }
                 if e.kind.takes_rotation() {
                     rotation_row(app, ui, li, &e, &update);
                 }
@@ -409,6 +424,7 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
     legend_layers(app, ui, layout, li, &e, &update);
     table_columns(app, ui, layout, &e, &update);
     frame_sections(app, ui, layout, li, &e, &update);
+    anchored_list(app, ui, layout, &placed, &e);
     // Its background (#2257): a box behind its content, which a map frame, drawing its own paper,
     // doesn't take.
     if e.kind.takes_background() {

@@ -2,7 +2,7 @@
 
 use super::{page_rect, to_screen};
 use crate::RustGisApp;
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
+use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
 use std::{cell::Cell, rc::Rc};
@@ -144,18 +144,41 @@ fn resizing_an_anchored_element_keeps_its_centre_on_the_anchor() {
     assert!((nx - cx).abs() < 1e-6 && (ny - cy).abs() < 1e-6, "the centre stays: {cx},{cy} -> {nx},{ny}");
 }
 
-/// An arrow key moves an anchored element's anchor by the same page distance, and says nothing.
+/// An arrow key's nudge of an anchored element moves its anchor by the same page distance, and
+/// never its box: what the chrome's key handler runs is [`super::nudged`], applied by `layout.update`.
 #[test]
 fn an_arrow_key_moves_the_anchor_by_the_nudge() {
     let mut p = page(true);
     let before = p.element(p.pin);
+    let mut change = {
+        let app = p.h.state();
+        let l = &app.session.project.layouts[p.li];
+        super::nudged(l, &app.session.project.maps, l.element(p.pin).unwrap(), (super::NUDGE_MM, 0.0)).expect("it has somewhere to go")
+    };
+    assert!(change.get("x").is_none() && change.get("y").is_none(), "{change}: the box stays");
+    change["layout"] = json!(p.li);
+    change["element"] = json!(p.pin);
     p.h.state_mut().session.notices.clear();
-    p.h.event(Event::Key { key: Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    p.h.state_mut().run("layout.update", change).unwrap();
     p.h.run_steps(3);
     let after = p.element(p.pin);
     assert_eq!((after.x, after.y), (before.x, before.y));
     assert!(after.anchor.unwrap().lon > before.anchor.unwrap().lon, "{:?}", after.anchor);
+    // Drawn 1 mm to the right, and says nothing.
+    let (was, now) = (before.anchor, p.drawn());
+    assert!(now.0 > 0.0 && was.is_some());
     assert!(!p.h.state().session.notices.iter().any(|n| n.text.contains("anchored")), "{:?}", p.h.state().session.notices);
+}
+
+/// An element that isn't anchored is nudged by its box, as ever.
+#[test]
+fn an_arrow_key_moves_a_plain_element_by_its_box() {
+    let p = page(false);
+    let app = p.h.state();
+    let l = &app.session.project.layouts[p.li];
+    let e = l.element(p.pin).unwrap();
+    let change = super::nudged(l, &app.session.project.maps, e, (1.0, -1.0)).unwrap();
+    assert_eq!(change, json!({"x": e.x + 1.0, "y": e.y - 1.0}));
 }
 
 /// The box a plain element is anchored at stays where it is drawn: no jump on, none off.

@@ -95,7 +95,7 @@ pub(super) fn drag_landing(
     let e = layout.element(id)?;
     let d = (at.0 - start.0, at.1 - start.1);
     if let (Some(hd), true) = (handle, e.rotation() != 0.0) {
-        return Some((id, turned_resize(e, hd, d), None, None));
+        return Some((id, about_anchor(e, handle, turned_resize(e, hd, d)), None, None));
     }
     let free = lv.no_snap || ui.input(|i| i.modifiers.alt);
     let lines = (!free).then(|| snap_lines(layout, id));
@@ -104,7 +104,19 @@ pub(super) fn drag_landing(
     let b = e.bounds();
     let (r, sx, sy) = landing(b, handle, d, lines.as_ref().map(|l| (l, tol)));
     let r = if handle.is_none() { (e.x + r.0 - b.0, e.y + r.1 - b.1, e.w, e.h) } else { r };
-    Some((id, r, sx, sy))
+    Some((id, about_anchor(e, handle, r), sx, sy))
+}
+
+/// `r`, the box a handle's drag gave `e`, for an anchored element resized from a handle: the same
+/// change of size on both sides, about the centre it keeps on its anchor (#3925). Any other box
+/// is `r`.
+fn about_anchor(e: &Element, handle: Option<usize>, r: Box4) -> Box4 {
+    if handle.is_none() || e.anchor.is_none() {
+        return r;
+    }
+    let (w, h) = ((e.w + 2.0 * (r.2 - e.w)).max(2.0), (e.h + 2.0 * (r.3 - e.h)).max(2.0));
+    let (cx, cy) = (e.x + e.w / 2.0, e.y + e.h / 2.0);
+    (cx - w / 2.0, cy - h / 2.0, w, h)
 }
 
 /// The box of a turned element after dragging its handle `h` by (dx, dy) mm on the page: resized
