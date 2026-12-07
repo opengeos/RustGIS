@@ -440,7 +440,7 @@ The file does not name its text encoding, or names one RustGIS does not read, so
 
 ### `assumed.no-query` { #assumed.no-query }
 
-A layer's definition query could not be read, so RustGIS read every feature of the layer, as if it had no query.
+A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.
 
 **Where you see it:** a chart in the Infographics pane (Chart a Layer), Validate Topology, Route, Neighborhood and Simulate Points, when a layer's saved query names a field it no longer has or does not parse.
 

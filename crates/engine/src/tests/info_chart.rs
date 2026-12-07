@@ -130,6 +130,19 @@ fn a_chart_says_a_definition_query_that_does_not_read_and_charts_every_feature()
 }
 
 #[test]
+fn a_chart_in_view_with_a_definition_query_that_does_not_read_still_reads_only_the_features_in_view() {
+    let mut s = shops();
+    let id = s.map().layers.iter().find(|l| l.name == "Shops").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().definition_query = Some("missing = 1".into());
+    s.run("map.zoomToExtent", &json!({"extent": [-1, -1, 1, 1]})).unwrap();
+    let mark = s.notice_mark();
+    let answer = s.run("info.chart", &json!({"layer": "Shops", "group": "region", "scope": "view"})).unwrap();
+    assert_eq!((bars(&answer), answer["features"].as_u64()), (vec![bar("E", 2.0), bar("N", 1.0)], Some(3)));
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.iter().map(|n| n.loss()).collect::<Vec<_>>(), [Some(LossCode::AssumedNoQuery)]);
+}
+
+#[test]
 fn a_chart_gathers_the_bars_past_its_limit_in_an_other_bar() {
     let mut s = shops();
     let answer = s.run("info.chart", &json!({"layer": "Shops", "group": "region", "bars": 2})).unwrap();

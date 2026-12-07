@@ -356,7 +356,7 @@ loss_codes! {
     AssumedNoQuery => (
         "assumed.no-query",
         Assumed,
-        "A layer's definition query could not be read, so RustGIS read every feature of the layer, as if it had no query.",
+        "A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.",
         "Fix or clear the layer's definition query (Data › Definition Query)."
     ),
 }
