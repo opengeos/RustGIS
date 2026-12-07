@@ -175,7 +175,7 @@ fn surfaces() -> Vec<Surface> {
                 })
                 .collect();
             let feature = json!({"type": "Feature", "id": "scene", "bbox": [0, 0, 1, 1], "properties": {"datetime": "2024-06-01T00:00:00Z"}, "assets": assets});
-            if let Ok(item) = stac::item_from_json(&feature, None) {
+            if let Some(item) = stac::item_from_json(&feature, None) {
                 app.ui.stac.chosen = vec![item.pick(None).map(|a| a.key.clone()).unwrap_or_default()];
                 app.ui.stac.items = vec![item];
                 app.ui.stac.formula = Some(crate::stacformula::Dialog { item: 0, id: "scene".into(), ..Default::default() });
