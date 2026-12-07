@@ -1,7 +1,8 @@
 //! Dispatch for native vector file readers.
 
 use std::borrow::Cow;
-use std::io::BufReader;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use super::{BYTES_FLOOR, CsvOptions, LayerRead, check_size, file_size_error, is_citygml, is_cityjson, max_bytes};
@@ -215,7 +216,11 @@ fn read_disk(path: &Path, options: ReadOptions<'_>, mode: Mode) -> Result<Vec<La
             read_path(path, options)?
         } else {
             check_size(path)?;
-            let bytes = crate::provenance::read(path)?;
+            let bytes = if reader.added_on_frame {
+                read_bounded(path, &file_name, BYTES_FLOOR.min(max_bytes()))?
+            } else {
+                crate::provenance::read(path)?
+            };
             if mode == Mode::First && matches!(reader.first, FirstLayer::CityGmlXml) && !is_citygml(&file_name, &bytes) {
                 return Err(DataError::Unsupported(ext));
             }
@@ -229,12 +234,28 @@ fn read_disk(path: &Path, options: ReadOptions<'_>, mode: Mode) -> Result<Vec<La
             )?
         }
     } else if may_sniff(&ext, mode) {
-        check_size(path)?;
-        read_memory(&file_name, Cow::Owned(crate::provenance::read(path)?), options, mode)?
+        let bytes = read_bounded(path, &file_name, max_bytes())?;
+        read_memory(&file_name, Cow::Owned(bytes), options, mode)?
     } else {
         return Err(DataError::Unsupported(ext));
     };
     finish(layers, &file_name, mode == Mode::First)
+}
+
+/// Rejects oversized files before allocating a buffer and also bounds the read if a file grows.
+fn read_bounded(path: &Path, file_name: &str, limit: u64) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    if size > limit {
+        return Err(DataError::Format(file_size_error(file_name, limit)));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size as usize).map_err(std::io::Error::other)?;
+    (&file).take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    check_bytes(file_name, &bytes, limit)?;
+    crate::provenance::bytes(path, Some(&metadata), &bytes);
+    Ok(bytes)
 }
 
 fn decode_bytes(reader: Reader, input: BytesInput<'_>, mode: Mode) -> Result<Vec<LayerRead>> {
@@ -480,7 +501,8 @@ pub(crate) fn gml(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
 }
 
 pub(crate) fn dxf(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
-    Ok(plain(crate::dxf::read(input.file_name, &input.bytes, &crate::dxf::Options::default())?))
+    let options = crate::dxf::Options { crs: input.options.csv.crs, layer: input.options.layer, ..Default::default() };
+    Ok(plain(crate::dxf::read(input.file_name, &input.bytes, &options)?))
 }
 
 pub(crate) fn pbf(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
@@ -639,6 +661,38 @@ mod tests {
     }
 
     #[test]
+    fn read_dxf_uses_source_crs_and_layer() {
+        let drawing = b"0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\nSites\n10\n500000\n20\n4500000\n\
+                        0\nPOINT\n8\nOther\n10\n500001\n20\n4500001\n0\nENDSEC\n0\nEOF\n";
+        let crs = crate::raster::Crs::from_epsg(32618).unwrap();
+        let mut input = ReadInput::bytes("sites.dxf", drawing);
+        input.options.csv.crs = Some(crs);
+        input.options.layer = Some("Sites");
+
+        let layers = read(input).unwrap();
+        let layer = &layers[0];
+        assert_eq!(layer.dataset.coord_crs(), crs);
+        assert_eq!(layer.dataset.features.len(), 1);
+        let point = crate::Geometry::Point(crate::Coord::new(500_000.0, 4_500_000.0));
+        assert_eq!(layer.dataset.features.row(0).unwrap().geometry(), Some(&point));
+        assert!(!layer.report.messages.iter().any(|note| note.loss == Some(crate::loss::LossCode::AssumedCrs)));
+
+        let (_, report) = crate::io::read_bytes("sites.dxf", drawing).unwrap();
+        assert!(report.messages.iter().any(|note| note.loss == Some(crate::loss::LossCode::AssumedCrs)));
+    }
+
+    #[test]
+    fn frame_added_format_is_rejected_before_buffering() {
+        let dir = SampleDirectory::new();
+        let path = dir.0.join("sites.kml");
+        std::fs::File::create(&path).unwrap().set_len(BYTES_FLOOR + 1).unwrap();
+        let capture = crate::provenance::Capture::start();
+        let err = super::super::with_max_bytes(2 * BYTES_FLOOR, || read(ReadInput::path(&path))).err().unwrap();
+        assert_eq!(err.to_string(), file_size_error(path.to_str().unwrap(), BYTES_FLOOR));
+        assert!(capture.inputs().is_empty());
+    }
+
+    #[test]
     fn read_sniffs_unknown_names_and_prefers_known_extensions() {
         let layers = read(ReadInput::bytes("download.bin", TOPO)).unwrap();
         assert_eq!(layers[0].dataset.features.len(), 1);
@@ -652,6 +706,13 @@ mod tests {
         std::fs::write(&path, table).unwrap();
         let layers = read(ReadInput::path(&path)).unwrap();
         assert_eq!(layers[0].dataset.source.as_deref(), path.to_str());
+
+        let path = dir.0.join("download.bin");
+        std::fs::write(&path, table).unwrap();
+        let capture = crate::provenance::Capture::start();
+        let layers = read(ReadInput::path(&path)).unwrap();
+        assert_eq!(layers[0].dataset.features.len(), 1);
+        assert_eq!(capture.inputs()[0].size, Some(table.len() as u64));
 
         let companion = read(ReadInput::bytes("parcels.mid", table));
         assert!(matches!(companion, Err(DataError::Unsupported(ext)) if ext == "mid"));
