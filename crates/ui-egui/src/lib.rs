@@ -252,17 +252,17 @@ fn is_sidecar(name: &str) -> bool {
     ["prj", "cpg", "cst", "shx", "sbn", "sbx", "qmd"].contains(&ext.as_str())
 }
 
-/// Whether a file picked or dropped as `name` is opened by Add Data, so can take a QGIS style
-/// picked with it ([`pair_picked_styles`]): not a project of any kind (RustGIS, QGIS, GeoLibre),
-/// a RustGIS item (a layer file, styles, a task, …) or a data file's companion.
-fn adds_layers(name: &str) -> bool {
+/// Whether a picked or dropped file is opened by Add Data. These files can take a QGIS style
+/// picked with them and are subject to the browser's data upload limit.
+#[doc(hidden)]
+pub fn adds_layers(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     rustgis_engine::project::open_command(name) == "layer.addData"
         && !replaces_project(name)
         && !is_qgis_project_file(&lower)
         // RustGIS's own items, notebooks, models and colour ramps, which open as they are (a plain
         // `.json` is GeoJSON, so it does take one).
-        && !lower.rsplit_once('.').is_some_and(|(_, ext)| ext.starts_with("rgis") || ["ipynb", "cpt"].contains(&ext))
+        && !lower.rsplit_once('.').is_some_and(|(_, ext)| ext.starts_with("rgis") || ["ipynb", "cpt", "rgplugin"].contains(&ext))
         && !lower.ends_with(".model.json")
         && !is_sidecar(name)
 }
@@ -3133,11 +3133,9 @@ impl RustGisApp {
             };
         }
         match name.strip_prefix(DELIMITED_PICK) {
-            // A cancelled picker opens nothing; its request's options end with it. No shell sends
-            // a bare `DELIMITED_PICK` now (the web's `read_together` and the phone's `waits` answer
-            // only DXF and marker requests), but without this arm an empty name would fall through
-            // to `open_bytes_with("")`. It clears `pending_csv` whatever it holds, so a shell that
-            // sends it must not race a newer Add Delimited Text request.
+            // A picker whose upload was refused opens nothing; its request's options end with it.
+            // An empty answer clears `pending_csv` whatever it holds, so a shell that sends it
+            // must not race a newer Add Delimited Text request.
             Some("") => {
                 self.ui.pending_csv = None;
                 Ok(Value::Null)
@@ -3162,7 +3160,7 @@ impl RustGisApp {
     fn import_dxf_bytes(&mut self, name: &str, bytes: &[u8], mut options: Value) -> Result<Value, String> {
         use base64::Engine;
         options["fileName"] = json!(name);
-        options["data"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        options["data"] = Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
         self.run("layer.addDataBytes", options)
     }
 
@@ -3303,8 +3301,8 @@ impl RustGisApp {
             || (lower.ends_with(".dat") && std::str::from_utf8(bytes).is_err())
         {
             use base64::Engine;
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            let mut p = json!({"fileName": name, "data": data});
+            let mut p = json!({"fileName": name});
+            p["data"] = Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
             // Picked vector files and delimited tables retain their import options.
             let takes_options = rustgis_engine::data::sheets::is_sheet_name(name)
                 || lower.ends_with(".zip")

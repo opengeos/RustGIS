@@ -463,7 +463,7 @@ impl eframe::App for WebShell {
         if !files.is_empty() {
             let (inbox, notes, ctx) = (self.inbox.clone(), self.notes.clone(), ctx.clone());
             wasm_bindgen_futures::spawn_local(async move {
-                read_together(files, "", &inbox, notes).await;
+                read_together(files, "", true, &inbox, notes).await;
                 ctx.request_repaint();
             });
         }
@@ -489,7 +489,7 @@ impl eframe::App for WebShell {
 
 /// Reads files picked or dropped together into the inbox, all at once, each Shapefile's loose
 /// parts zipped into one (`gather_shapefiles`) so it opens as a layer; `mark` starts each name.
-async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox, notes: Notes) {
+async fn read_together(mut files: Vec<web_sys::File>, mark: &str, data_upload: bool, inbox: &Inbox, notes: Notes) {
     let mut read = Vec::new();
     // The assistant's pictures: no more are read than a message takes, and those left out, or
     // too large, are said once each kind.
@@ -509,6 +509,7 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
         Default::default()
     };
     let mut too_large = Vec::new();
+    let mut upload_refused = false;
     for file in files {
         let name = file.name();
         // Data sidecars travel as presence markers; script and tool pickers keep their own reads.
@@ -537,6 +538,11 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
             notes.lock().unwrap_or_else(|e| e.into_inner()).push((rustgis_ui_egui::marker_file_too_large().into(), true));
             continue;
         }
+        if data_upload && let Some(error) = crate::picker::upload_size_error(mark, &name, file.size()) {
+            notes.lock().unwrap_or_else(|e| e.into_inner()).push((error, true));
+            upload_refused = true;
+            continue;
+        }
         if let Some(bytes) = crate::parts::read_file(file, notes.clone()).await {
             read.push((name, bytes));
         }
@@ -556,9 +562,13 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
         };
         notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
     }
-    // A request something waits on (Import DXF, a marker's «Image…») with nothing read, its
-    // picker cancelled or its file refused or unread, is answered empty: it stops waiting.
-    if (mark.starts_with(rustgis_ui_egui::DXF_PICK) || mark.starts_with(rustgis_ui_egui::MARKER_PICK)) && read.is_empty() {
+    // End requests that are still waiting for a file which was refused. DXF and marker
+    // requests also expect an empty answer when cancelled or unreadable.
+    if read.is_empty()
+        && (mark.starts_with(rustgis_ui_egui::DXF_PICK)
+            || mark.starts_with(rustgis_ui_egui::MARKER_PICK)
+            || (upload_refused && mark == rustgis_ui_egui::DELIMITED_PICK))
+    {
         inbox.lock().unwrap_or_else(|e| e.into_inner()).push((mark.to_string(), Vec::new()));
     }
     let (read, problems) = rustgis_ui_egui::rustgis_engine::data::io::gather_shapefiles(read);
@@ -1447,10 +1457,11 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             // Data may come several files at once (photos gather in one layer), as may the
             // assistant's pictures.
             let many = matches!(purpose, "data" | "shapefile" | "assistantPicture");
+            let data_upload = matches!(purpose, "data" | "shapefile" | "text" | "project") || dxf.is_some();
             wasm_bindgen_futures::spawn_local(async move {
                 let files: Vec<rfd::FileHandle> =
                     if many { dialog.pick_files().await.unwrap_or_default() } else { dialog.pick_file().await.into_iter().collect() };
-                read_together(files.iter().map(|f| f.inner().clone()).collect(), &mark, &inbox, notes).await;
+                read_together(files.iter().map(|f| f.inner().clone()).collect(), &mark, data_upload, &inbox, notes).await;
                 ctx.request_repaint();
             });
         })),

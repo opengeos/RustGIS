@@ -1,7 +1,29 @@
-//! Browser file-picker extension filters, shared with `ui-egui` so desktop and browser filters
-//! cannot drift.
+//! Browser file selection filters and checks shared by the picker and drop handlers.
 
+use rustgis_engine::{cmd::raster::MAX_BROWSER_UPLOAD_BYTES, data::io::file_size_error};
 use rustgis_ui_egui::{GEOLIBRE_EXTS, ITEM_EXTS, PROJECT_EXTS};
+
+/// The Add Data upload refusal, based on browser file metadata before reading any bytes.
+/// Larger GeoTIFFs use the partial reader and are capped on the bytes they read.
+pub(crate) fn upload_size_error(mark: &str, name: &str, size: f64) -> Option<String> {
+    use rustgis_ui_egui::{DELIMITED_PICK, DXF_PICK, SHAPEFILE_PICK};
+
+    if size <= MAX_BROWSER_UPLOAD_BYTES as f64 {
+        return None;
+    }
+    let data = match mark {
+        "" => rustgis_ui_egui::adds_layers(name),
+        DELIMITED_PICK | SHAPEFILE_PICK => true,
+        _ => mark.starts_with(DXF_PICK),
+    };
+    (data && !slices_geotiff(name, size)).then(|| file_size_error(name, MAX_BROWSER_UPLOAD_BYTES as u64))
+}
+
+/// Whether a picked or dropped GeoTIFF uses the partial reader.
+pub(crate) fn slices_geotiff(name: &str, size: f64) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".tif") || lower.ends_with(".tiff")) && size > MAX_BROWSER_UPLOAD_BYTES as f64
+}
 
 /// Names whose CST contents can be replaced by a presence marker during a data pick.
 pub(crate) fn cst_markers(names: impl Iterator<Item = String>) -> std::collections::HashSet<String> {
@@ -32,6 +54,17 @@ pub(crate) fn filter_extensions(purpose: &str) -> Option<&'static [&'static str]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_upload_limit_allows_the_boundary_and_refuses_the_next_byte() {
+        let limit = MAX_BROWSER_UPLOAD_BYTES as f64;
+        assert_eq!(upload_size_error("", "buildings.gpkg", limit), None);
+        let expected =
+            "buildings.gpkg is too large to open (limit 256 MiB). Split the data into smaller files and import each one separately.";
+        assert_eq!(upload_size_error("", "buildings.gpkg", limit + 1.0).as_deref(), Some(expected));
+        assert_eq!(upload_size_error("", "overview.TIFF", limit + 1.0), None);
+        assert_eq!(upload_size_error("", "project.rgis", limit + 1.0), None);
+    }
 
     #[test]
     fn failed_dbf_reads_retire_only_their_synthetic_cst_markers() {
