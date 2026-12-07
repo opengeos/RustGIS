@@ -278,3 +278,25 @@ fn an_anchor_a_thousandth_of_a_degree_from_the_pole_stays_on_a_projection_that_s
     let at = anchored_at(&l, &[eckert], marker(&l));
     assert!(matches!(at, Some(Anchored::At(..))), "{at:?}");
 }
+
+#[test]
+fn the_ink_of_several_elements_is_measured_from_one_placement() {
+    let text = json!({"Text": {"text": "A long line of text that cannot fit its box", "size": 12.0, "color": [0, 0, 0, 255]}});
+    let mut l = page(Some((0.0, 0.0)));
+    let frame = 1;
+    let ids: Vec<u32> = (0..3)
+        .map(|i| {
+            let id = l.add("Label", (150.0, 20.0 + 10.0 * f64::from(i), 10.0, 5.0), serde_json::from_value(text.clone()).unwrap());
+            l.element_mut(id).unwrap().anchor = Some(Anchor { frame, lon: 0.0, lat: 0.0 });
+            id
+        })
+        .collect();
+    let info = PageInfo::default();
+    let before = anchor::PLACEMENTS.with(std::cell::Cell::get);
+    let together = text_losses_of(&l, &maps(), 96.0, &info, &ids);
+    let once = anchor::PLACEMENTS.with(std::cell::Cell::get) - before;
+    assert_eq!(once, 1, "one placement for all of them");
+    let apart: Vec<_> = ids.iter().filter_map(|&id| text_loss(&l, &maps(), 96.0, &info, id)).collect();
+    assert_eq!(anchor::PLACEMENTS.with(std::cell::Cell::get) - before, 1 + ids.len(), "one each when asked one by one");
+    assert_eq!(together.iter().map(|t| t.id).collect::<Vec<_>>(), apart.iter().map(|t| t.id).collect::<Vec<_>>(), "the same answer");
+}

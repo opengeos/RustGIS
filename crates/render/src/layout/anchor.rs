@@ -6,6 +6,12 @@ use rustgis_map::layout::Element;
 use super::frame::{frame_outline_lonlat, place_lonlat};
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// How often a layout was copied with its anchored boxes placed ([`with_anchors`]).
+    pub(super) static PLACEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where an anchored element's box goes on the page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Anchored {
@@ -65,6 +71,8 @@ pub fn with_anchors(layout: &Layout, maps: &[Map]) -> Option<Layout> {
     if layout.elements.iter().all(|e| e.anchor.is_none()) {
         return None;
     }
+    #[cfg(test)]
+    PLACEMENTS.with(|n| n.set(n.get() + 1));
     let mut placed = layout.clone();
     for e in &mut placed.elements {
         match anchored_at(layout, maps, e) {
