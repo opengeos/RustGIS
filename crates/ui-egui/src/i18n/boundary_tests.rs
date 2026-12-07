@@ -173,6 +173,7 @@ fn the_clipboard_and_the_window_title_get_logical_order() {
 
 /// Every node egui hands a screen reader for `add_widgets`, after the plugins ran.
 fn accessibility_nodes(mut add_widgets: impl FnMut(&mut egui::Ui) + 'static) -> Vec<egui::accesskit::Node> {
+    // The accessibility check is off: the widgets here are bare, built to be read for names only.
     let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_accessibility_check(false).build_ui(move |ui| {
         if ui.ctx().plugin_opt::<LogicalOutput>().is_none() {
             ui.ctx().add_plugin(LogicalOutput);
@@ -213,6 +214,17 @@ fn a_screen_reader_gets_names_in_logical_order() {
         assert!(names.iter().any(|n| n == want), "{want:?} not in {names:?}");
     }
     assert!(!names.iter().any(|n| n == &shown || n == &composed || marked(n)), "{names:?}");
+}
+
+/// Every surface (desktop, browser, phone) runs `RustGisApp::logic` each frame; it is what
+/// installs the hook the tests above exercise.
+#[test]
+fn the_app_installs_the_logical_output_hook() {
+    let ctx = egui::Context::default();
+    assert!(ctx.plugin_opt::<LogicalOutput>().is_none());
+    let mut app = RustGisApp::with_sample();
+    app.logic(&ctx);
+    assert!(ctx.plugin_opt::<LogicalOutput>().is_some());
 }
 
 /// The description (hover text) and the placeholder (hint) are names too.

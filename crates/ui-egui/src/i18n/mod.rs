@@ -615,10 +615,11 @@ impl egui::Plugin for LogicalOutput {
 }
 
 /// Puts the names a screen reader reads (label, description, a label's text...) in logical
-/// order: egui takes them from the painted text, which is in display form. A text run and the
-/// value of a text field are left as painted: their character lengths and selection are
-/// measured on the painted galley, and changing the text would put them out of step. So the
-/// runs of a selectable label (what a caret or flat review reads) stay as painted: a known gap.
+/// order: egui takes them from the painted text, which is in display form.
+///
+/// Two things stay as painted, because their character lengths and selection are measured on the
+/// painted galley and changing the text would put them out of step: the value of a text field,
+/// and the text runs (so what a caret or flat review reads in a selectable label is a known gap).
 fn logical_names(node: &mut egui::accesskit::Node) {
     use egui::accesskit::Role;
     macro_rules! restore {
