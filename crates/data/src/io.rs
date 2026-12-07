@@ -10,7 +10,7 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{Map, Value as Json, json};
 
 use crate::capped::Limit;
-use crate::columns::ReadBuilder;
+use crate::columns::{CellBytes, ReadBuilder};
 use crate::formats::{CrsSupport, by_extension};
 use crate::memory::allocation_block;
 use crate::raster::{Crs, planetary};
@@ -3304,18 +3304,18 @@ fn geographic_tier(header: &str, lat: bool) -> Option<usize> {
     hits.iter().position(|hit| *hit)
 }
 
-/// The number of [`geographic_tier`]s.
-const GEOGRAPHIC_TIERS: usize = 6;
-
 /// A complete longitude/latitude pair: for each, the first column of the best tier of names
 /// that has one ([`geographic_tier`]). A longitude that also means length ([`AMBIGUOUS_LON`])
 /// is taken only when there is no other, beside its own language's latitude (with or without a
 /// note), whatever other latitude the file has.
 fn found_geographic_xy(headers: &[String]) -> Option<(usize, usize)> {
     let best = |lat: bool, keep: &dyn Fn(&str) -> bool| {
-        let tiers: Vec<Option<usize>> = headers.iter().map(|h| geographic_tier(h, lat)).collect();
-        (0..GEOGRAPHIC_TIERS)
-            .find_map(|tier| (0..tiers.len()).find(|&i| tiers.get(i) == Some(&Some(tier)) && headers.get(i).is_some_and(|h| keep(h))))
+        headers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| geographic_tier(h, lat).filter(|_| keep(h)).map(|tier| (i, tier)))
+            .min_by_key(|&(_, tier)| tier)
+            .map(|(i, _)| i)
     };
     let lat = best(true, &|_| true);
     if let (Some(lon), Some(lat)) = (best(false, &|h| !ambiguous_lon(h)), lat) {
@@ -3526,6 +3526,48 @@ pub fn read_gzip_text(reader: impl std::io::Read, file_name: &str, opts: &CsvOpt
     read_gzip_text_budget(reader, file_name, opts, &mut csv_memory_budget())
 }
 
+/// Appends up to `limit` sample bytes, optionally stopping at the next newline. Check the
+/// prefix allocation before each growth, while both its old and new buffers may be live.
+fn extend_gzip_prefix(
+    reader: &mut impl std::io::BufRead,
+    prefix: &mut Vec<u8>,
+    limit: usize,
+    finish_line: bool,
+    allowance: usize,
+) -> std::io::Result<usize> {
+    let mut read = 0;
+    while read < limit {
+        let bytes = reader.fill_buf()?;
+        let bytes = bytes.get(..bytes.len().min(limit - read)).unwrap_or_default();
+        if bytes.is_empty() {
+            break;
+        }
+        let newline = finish_line.then(|| bytes.iter().position(|&b| b == b'\n')).flatten();
+        let count = newline.map_or(bytes.len(), |i| i + 1);
+        let wanted = prefix.len().saturating_add(count);
+        let capacity = prefix.capacity();
+        if wanted > capacity {
+            let peak = |n| GZIP_DECODE_BYTES.saturating_add(allocation_block(capacity)).saturating_add(allocation_block(n));
+            let grown = capacity.saturating_mul(2).max(wanted);
+            let target = if peak(grown) <= allowance { grown } else { wanted };
+            if peak(target) > allowance {
+                return Err(std::io::Error::other(csv_budget_error(allowance)));
+            }
+            prefix.try_reserve_exact(target - prefix.len()).map_err(std::io::Error::other)?;
+        }
+        prefix.extend_from_slice(bytes.get(..count).unwrap_or_default());
+        reader.consume(count);
+        read += count;
+        if newline.is_some() {
+            break;
+        }
+    }
+    Ok(read)
+}
+
+// Inflate state and buffered compressed and decompressed input.
+const GZIP_DECODE_BYTES: usize = 128 << 10;
+
 /// Reads a gzip member against the remaining retained-table allowance shared by its archive.
 fn read_gzip_text_budget(
     reader: impl std::io::Read,
@@ -3533,24 +3575,28 @@ fn read_gzip_text_budget(
     opts: &CsvOptions,
     budget: &mut usize,
 ) -> Result<(Dataset, ReadReport)> {
-    use std::io::{BufRead, Read};
+    use std::io::Read;
     if !is_gzip_text_name(file_name) {
         return Err(DataError::Unsupported(format!("{file_name}: decompress it first, then add the supported file inside")));
+    }
+    let allowance = *budget;
+    if GZIP_DECODE_BYTES > allowance {
+        return Err(csv_budget_error(allowance));
     }
     let mut decoder = std::io::BufReader::new(GzipText::new(reader));
     let mut prefix = Vec::new();
     let result = (|| -> std::io::Result<()> {
-        decoder.by_ref().take(64 << 10).read_to_end(&mut prefix)?;
+        extend_gzip_prefix(&mut decoder, &mut prefix, 64 << 10, false, allowance)?;
         if opts.delimiter.is_none() {
             // The existing sniffer compares physical lines. Finish its sampled line and include
             // a data line even when the header or first row exceeds the usual prefix size.
             if prefix.last().is_some_and(|c| *c != b'\n') {
-                decoder.read_until(b'\n', &mut prefix)?;
+                extend_gzip_prefix(&mut decoder, &mut prefix, usize::MAX, true, allowance)?;
             }
             let mut lines = prefix.split(|b| *b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).count();
             while lines < 2 {
                 let start = prefix.len();
-                if decoder.read_until(b'\n', &mut prefix)? == 0 {
+                if extend_gzip_prefix(&mut decoder, &mut prefix, usize::MAX, true, allowance)? == 0 {
                     break;
                 }
                 if prefix.get(start..).is_some_and(|line| !line.iter().all(u8::is_ascii_whitespace)) {
@@ -3566,11 +3612,22 @@ fn read_gzip_text_budget(
     if prefix.starts_with(b"\xEF\xBB\xBF") {
         prefix.drain(..3);
     }
-    let delimiter = opts.delimiter.unwrap_or_else(|| sniff_delimiter(&String::from_utf8_lossy(&prefix)));
+    let decode_bytes = allocation_block(prefix.capacity()).saturating_add(GZIP_DECODE_BYTES);
+    let delimiter = if let Some(delimiter) = opts.delimiter {
+        delimiter
+    } else {
+        // A lossy UTF-8 preview can allocate up to three output bytes per input byte. Its
+        // string grows geometrically, so reserve for the transient old and new allocations.
+        if std::str::from_utf8(&prefix).is_err()
+            && decode_bytes.saturating_add(allocation_block(prefix.len().saturating_mul(9))) > allowance
+        {
+            return Err(csv_budget_error(allowance));
+        }
+        sniff_delimiter(&String::from_utf8_lossy(&prefix))
+    };
     let plain = file_name.get(..file_name.len().saturating_sub(3)).unwrap_or(file_name);
     let name = Path::new(plain).file_stem().and_then(|n| n.to_str()).unwrap_or("table");
     // The prefix stays with the reader, beside the inflate state and buffered input.
-    let decode_bytes = allocation_block(prefix.capacity()).saturating_add(128 << 10);
     let mut rdr = csv::ReaderBuilder::new().flexible(true).delimiter(delimiter).from_reader(std::io::Cursor::new(prefix).chain(decoder));
     // The sample can end inside a record. Parse the complete header from the stream before
     // deciding whether an ambiguous DAT is delimited text.
@@ -3647,6 +3704,14 @@ fn csv_row_bytes(bytes: usize, cells: usize) -> usize {
     allocation_block(bytes).saturating_add(allocation_block(cells.saturating_mul(size_of::<usize>())))
 }
 
+/// Copies reader text with a fallible allocation.
+fn copy_read_text(text: &str) -> std::result::Result<String, std::collections::TryReserveError> {
+    let mut owned = String::new();
+    owned.try_reserve_exact(text.len())?;
+    owned.push_str(text);
+    Ok(owned)
+}
+
 fn csv_budget_error(allowance: usize) -> DataError {
     DataError::Format(format!("CSV retained table exceeds the {allowance}-byte remaining memory budget; import a smaller file"))
 }
@@ -3679,7 +3744,12 @@ fn read_csv_records(
     if header_peak > allowance {
         return Err(too_large());
     }
-    let headers: Vec<String> = header.iter().map(str::to_string).collect();
+    let no_memory = |_| DataError::Format("not enough memory for the CSV header".into());
+    let mut headers = Vec::new();
+    headers.try_reserve_exact(header.len()).map_err(no_memory)?;
+    for text in header {
+        headers.push(copy_read_text(text).map_err(no_memory)?);
+    }
     let mut malformed = 0;
     let mut rows: Vec<CsvRow> = Vec::new();
     let mut raw_bytes = 0usize;
@@ -3892,18 +3962,27 @@ where
     let xy = x.zip(y);
     // A WKT column: the one named, or (without x/y columns) one found.
     let wkt = wkt_given.or_else(|| if xy.is_some() { None } else { found_wkt(headers, rows) });
-    // Infer each column's type from its values; a WKT column is the geometry, not an attribute.
-    let columns: Vec<usize> = (0..headers.len()).filter(|&i| Some(i) != wkt).collect();
-    let fields: Vec<Field> = columns
-        .iter()
-        .filter_map(|&i| {
-            let ty = types
-                .and_then(|t| t.get(i).copied().flatten())
-                // `<Null>` is read as empty, so it types a column no more than an empty cell does.
-                .unwrap_or_else(|| text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))));
-            Some(Field::new(headers.get(i)?.trim(), ty))
-        })
-        .collect();
+    // A WKT column is geometry. Walk the attribute columns in order without an index of them.
+    let columns = || headers.iter().enumerate().filter(|(i, _)| Some(*i) != wkt);
+    let width = headers.len() - usize::from(wkt.is_some());
+    if let Some(budget) = &csv_budget {
+        // The names and row text used for inference are still live, even with no data rows.
+        let arrays = allocation_block(width.saturating_mul(size_of::<Field>())).saturating_add(allocation_block(name.len()));
+        let schema = columns().fold(arrays, |n, (_, h)| n.saturating_add(allocation_block(h.trim().len())));
+        if budget.scratch.saturating_add(schema) > *budget.left {
+            return Err(csv_budget_error(*budget.left));
+        }
+    }
+    let no_memory = |_| DataError::Format("not enough memory for the inferred field names".into());
+    let mut fields = Vec::new();
+    fields.try_reserve_exact(width).map_err(no_memory)?;
+    for (i, header) in columns() {
+        let ty = types
+            .and_then(|t| t.get(i).copied().flatten())
+            // `<Null>` is read as empty, so it types a column no more than an empty cell does.
+            .unwrap_or_else(|| text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))));
+        fields.push(Field::new(copy_read_text(header.trim()).map_err(no_memory)?, ty));
+    }
     let mut report = ReadReport { skipped: malformed, ..ReadReport::default() };
     report.columns_lacking = lacking.map(Box::new);
     if xy.is_none()
@@ -3918,12 +3997,12 @@ where
             .push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{malformed} rows were malformed and skipped")));
     }
     let gt = if xy.is_some() { GeometryType::Point } else { GeometryType::None };
-    let mut ds = Dataset::new(name, gt, fields);
+    let mut ds = Dataset::new(copy_read_text(name).map_err(no_memory)?, gt, fields);
     let mut builder = csv_budget.as_ref().map(|_| ReadBuilder::new(&ds.fields));
     let schema_bytes = csv_budget.as_ref().map_or(0, |_| read_schema_bytes(&ds));
     let mut srid: Option<u32> = None;
     let (mut unread_dates, mut null_text, mut whitespace, mut rounded_dates) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (k, &i) in columns.iter().enumerate() {
+    for (k, (i, _)) in columns().enumerate() {
         crate::source::unread_dates_by(&mut unread_dates, k, workbook.and_then(|wb| wb.phantom_dates.get(i)).copied().unwrap_or(0));
         // Combine rounded workbook serials with the date-time text rounded below.
         crate::source::unread_dates_by(&mut rounded_dates, k, workbook.and_then(|wb| wb.rounded_dates.get(i)).copied().unwrap_or(0));
@@ -3983,35 +4062,48 @@ where
         } else {
             None
         };
-        let attrs = columns
-            .iter()
-            .zip(&ds.fields)
-            .enumerate()
-            .map(|(k, (&i, f))| {
-                let text = unguard(r.cell(i).unwrap_or(""));
-                let marker = Value::is_null_marker(text);
-                if marker {
-                    crate::source::null_text_at(&mut null_text, k);
-                }
-                // A date-time with digits past the microsecond (a workbook's ISO cell, as .NET
-                // writes them) is rounded to it and counted, not dropped.
-                let (value, rounded) = match f.ty {
-                    FieldType::DateTime => Value::parse_stored_counted(text, f.ty),
-                    _ => (Value::parse_file(text, f.ty), false),
-                };
-                if rounded {
-                    crate::source::unread_date(&mut rounded_dates, k);
-                }
-                if value.is_null() && f.ty != FieldType::Text && !text.is_empty() && text.trim().is_empty() {
-                    crate::source::null_text_at(&mut whitespace, k);
-                }
-                // The marker is counted once, as one, not also as a date that isn't one.
-                if f.ty.is_temporal() && !marker && !text.trim().is_empty() && value.is_null() {
-                    crate::source::unread_date(&mut unread_dates, k);
-                }
-                value
-            })
-            .collect();
+        let cells = || columns().zip(&ds.fields).map(|((i, _), f)| (unguard(r.cell(i).unwrap_or("")), f.ty));
+        let text_bytes = |text: &str, ty| {
+            if ty == FieldType::Text && !Value::is_null_marker(text) { allocation_block(text.len()) } else { 0 }
+        };
+        if let (Some(budget), Some(builder)) = (&csv_budget, &builder) {
+            let fixed = schema_bytes
+                .saturating_add(budget.scratch)
+                .saturating_add(builder.held_bytes())
+                .saturating_add(geom.heap_bytes(&allocation_block))
+                .saturating_add(allocation_block(width.saturating_mul(size_of::<Value>())));
+            let peak = cells().fold(fixed, |n, (text, ty)| n.saturating_add(text_bytes(text, ty)));
+            if peak > *budget.left {
+                return Err(csv_budget_error(*budget.left));
+            }
+        }
+        let no_memory = |_| DataError::Format("not enough memory for the decoded delimited row".into());
+        let mut attrs = Vec::new();
+        attrs.try_reserve_exact(width).map_err(no_memory)?;
+        for (k, (text, ty)) in cells().enumerate() {
+            let marker = Value::is_null_marker(text);
+            if marker {
+                crate::source::null_text_at(&mut null_text, k);
+            }
+            // A date-time with digits past the microsecond (a workbook's ISO cell, as .NET
+            // writes them) is rounded to it and counted, not dropped.
+            let (value, rounded) = match ty {
+                FieldType::Text if !text.is_empty() && !marker => (Value::Text(copy_read_text(text).map_err(no_memory)?), false),
+                FieldType::DateTime => Value::parse_stored_counted(text, ty),
+                _ => (Value::parse_file(text, ty), false),
+            };
+            if rounded {
+                crate::source::unread_date(&mut rounded_dates, k);
+            }
+            if value.is_null() && ty != FieldType::Text && !text.is_empty() && text.trim().is_empty() {
+                crate::source::null_text_at(&mut whitespace, k);
+            }
+            // The marker is counted once, as one, not also as a date that isn't one.
+            if ty.is_temporal() && !marker && !text.trim().is_empty() && value.is_null() {
+                crate::source::unread_date(&mut unread_dates, k);
+            }
+            attrs.push(value);
+        }
         if let (Some(budget), Some(builder)) = (&mut csv_budget, &mut builder) {
             let allowance = *budget.left;
             let consumed = r.heap_bytes();
@@ -5307,7 +5399,14 @@ struct DbfRead {
 
 /// Opens dBASE attributes with the Shapefile reader's code-page and date/number handling.
 /// `name` is the layer's, for the error of a `.dbf` it can't open.
-fn dbf_reader(mut bytes: Vec<u8>, cpg: Option<&[u8]>, name: &str, override_name: Option<&str>) -> Result<DbfRead> {
+fn dbf_reader(
+    mut bytes: Vec<u8>,
+    cpg: Option<&[u8]>,
+    name: &str,
+    override_name: Option<&str>,
+    deleted_allowance: usize,
+    too_large: impl FnOnce() -> DataError,
+) -> Result<DbfRead> {
     use std::io::Cursor;
     let mut declared = crate::loss::Notes::new();
     let encoding = match override_name {
@@ -5318,7 +5417,8 @@ fn dbf_reader(mut bytes: Vec<u8>, cpg: Option<&[u8]>, name: &str, override_name:
     // Counted before a date column is marked a character one below: its values aren't text.
     let (names, not_utf8) = crate::dbf::not_utf8(&bytes, &encoding);
     encoding_notes.extend(crate::dbf::not_utf8_names_note(&names, encoding.name()));
-    let deleted = crate::dbf::take_deleted(&mut bytes);
+    let remaining = deleted_allowance.saturating_sub(allocation_block(not_utf8.capacity().saturating_mul(size_of::<usize>())));
+    let deleted = crate::dbf::take_deleted(&mut bytes, remaining, too_large)?;
     crate::dbf::readable_header_date(&mut bytes);
     let date_columns = crate::dbf::dates_as_text(&mut bytes);
     crate::dbf::floats_as_numeric(&mut bytes);
@@ -5364,19 +5464,40 @@ fn read_dbf(
     budget: &mut usize,
     override_name: Option<&str>,
 ) -> Result<(Dataset, ReadReport)> {
-    let file_bytes = allocation_block(bytes.capacity());
-    let DbfRead { mut reader, fields, decimals, mut report, not_utf8, deleted, encoding } = dbf_reader(bytes, cpg, name, override_name)?;
-    let mut ds = Dataset::new(name, GeometryType::None, fields);
-    ds.dbf_encoding = override_name.map(str::to_owned);
-    let mut counts = DbfCounts::new(ds.fields.len(), not_utf8, encoding);
     let allowance = *budget;
-    let schema = read_schema_bytes(&ds);
     let too_large = || {
         DataError::Format(format!(
             "{name}: dBASE retained table exceeds the {allowance}-byte remaining memory budget; import a smaller file"
         ))
     };
+    let file_bytes = allocation_block(bytes.capacity());
+    if file_bytes > allowance {
+        return Err(too_large());
+    }
+    let DbfRead { mut reader, fields, decimals, mut report, not_utf8, deleted, encoding } =
+        dbf_reader(bytes, cpg, name, override_name, allowance - file_bytes, too_large)?;
+    let mut ds = Dataset::new(name, GeometryType::None, fields);
+    ds.dbf_encoding = override_name.map(str::to_owned);
+    let mut counts = DbfCounts::new(ds.fields.len(), not_utf8, encoding);
+    let schema = read_schema_bytes(&ds);
+    let count_bytes = |cap: usize| allocation_block(cap.saturating_mul(size_of::<usize>()));
+    // The dbase iterator allocates a raw record buffer before yielding the decoded map.
+    let raw_record = reader.fields().iter().map(|f| usize::from(f.length())).sum::<usize>();
+    let fixed = file_bytes
+        .saturating_add(schema)
+        .saturating_add(allocation_block(raw_record))
+        .saturating_add(allocation_block(decimals.capacity()))
+        .saturating_add(count_bytes(deleted.capacity()))
+        .saturating_add(count_bytes(counts.not_utf8.capacity()))
+        .saturating_add(count_bytes(counts.unread_dates.capacity()))
+        .saturating_add(count_bytes(counts.nonfinite.capacity()))
+        // Null-marker counts fill on demand, up to the schema width, with room to grow.
+        .saturating_add(count_bytes(ds.fields.len().saturating_mul(3).max(8)));
     let mut builder = ReadBuilder::new(&ds.fields);
+    let row_budget = allowance.checked_sub(fixed).ok_or_else(too_large)?;
+    if builder.held_bytes() > row_budget {
+        return Err(too_large());
+    }
     crate::progress::begin(reader.header().num_records as usize);
     let (mut is_deleted, mut left_out) = (deleted_by_position(&deleted), 0);
     for (k, record) in reader.iter_records().enumerate() {
@@ -5386,10 +5507,15 @@ fn read_dbf(
             continue;
         }
         match record {
-            Ok(record) => {
-                let attrs = dbf_attrs(&record, &ds.fields, &mut counts);
+            Ok(mut record) => {
+                let decoded = dbf_record_bytes(&record);
+                let room = row_budget.saturating_sub(decoded);
+                if builder.held_bytes().saturating_add(dbf_attr_bytes(&record, &ds.fields)) > room {
+                    return Err(too_large());
+                }
+                let attrs = dbf_attrs(&mut record, &ds.fields, &mut counts, &[])?;
                 drop(record);
-                builder.push_next(None, attrs, allowance.saturating_sub(schema.saturating_add(file_bytes)), too_large)?;
+                builder.push_next(None, attrs, room, too_large)?;
             }
             // An I/O failure can leave dbase's iterator at the same record forever.
             Err(e) if matches!(e.kind(), shapefile::dbase::ErrorKind::IoError(_)) => {
@@ -5442,15 +5568,44 @@ pub(crate) fn deleted_records_text(n: usize, with_shapes: bool) -> Option<String
     Some(if with_shapes { format!("{what}{shapes}") } else { what })
 }
 
+/// Capacity of the decoded map and its text while the output values are copied.
+fn dbf_record_bytes(record: &shapefile::dbase::Record) -> usize {
+    use shapefile::dbase::FieldValue;
+    let map = record.as_ref();
+    // Allow a control byte per bucket, trailing control bytes and slack in the bucket array.
+    let map_slots = map.capacity().saturating_mul(2).saturating_mul(size_of::<(String, FieldValue)>() + 1);
+    let table = if map_slots == 0 { 0 } else { allocation_block(map_slots.saturating_add(16)) };
+    map.iter().fold(table, |n, (key, value)| {
+        let text = match value {
+            FieldValue::Character(Some(s)) | FieldValue::Memo(s) => allocation_block(s.capacity()),
+            _ => 0,
+        };
+        n.saturating_add(allocation_block(key.capacity())).saturating_add(text)
+    })
+}
+
+/// The output vector and each text copy, including repeated fields in a dbf header.
+fn dbf_attr_bytes(record: &shapefile::dbase::Record, fields: &[Field]) -> usize {
+    use shapefile::dbase::FieldValue;
+    fields.iter().fold(allocation_block(fields.len().saturating_mul(size_of::<Value>())), |n, field| {
+        let text = match record.get(&field.name) {
+            Some(FieldValue::Character(Some(s))) if field.ty != FieldType::Date && !Value::is_null_marker(s) => allocation_block(s.len()),
+            Some(FieldValue::Memo(s)) => allocation_block(s.len()),
+            _ => 0,
+        };
+        n.saturating_add(text)
+    })
+}
+
 /// Converts one record to typed values, sharing loss counts with the containing dataset.
-fn dbf_attrs(record: &shapefile::dbase::Record, fields: &[Field], counts: &mut DbfCounts) -> Vec<Value> {
+fn dbf_attrs(record: &mut shapefile::dbase::Record, fields: &[Field], counts: &mut DbfCounts, take_text: &[bool]) -> Result<Vec<Value>> {
     use shapefile::dbase::FieldValue;
     let DbfCounts { unread_dates, nonfinite, null_text, .. } = counts;
-    fields
-        .iter()
-        .enumerate()
-        .zip(unread_dates.iter_mut().zip(nonfinite.iter_mut()))
-        .map(|((k, f), (unread, nonfinite))| match record.get(&f.name) {
+    let no_memory = |_| DataError::Format("not enough memory for the decoded dBASE row".into());
+    let mut attrs = Vec::new();
+    attrs.try_reserve_exact(fields.len()).map_err(no_memory)?;
+    for ((k, f), (unread, nonfinite)) in fields.iter().enumerate().zip(unread_dates.iter_mut().zip(nonfinite.iter_mut())) {
+        let value = match record.get_mut(&f.name) {
             // `<Null>` is a missing value's marker, in a date column too; other text keeps its
             // leading spaces (the reader drops only the padding after it).
             Some(FieldValue::Character(Some(s))) if Value::is_null_marker(s) => {
@@ -5464,7 +5619,6 @@ fn dbf_attrs(record: &shapefile::dbase::Record, fields: &[Field], counts: &mut D
                     Value::Null
                 }
             },
-            Some(FieldValue::Character(Some(s))) => Value::Text(s.clone()),
             Some(FieldValue::Numeric(Some(n))) if n.is_finite() => Value::Float(*n),
             Some(FieldValue::Numeric(Some(_))) => {
                 *nonfinite += 1;
@@ -5474,10 +5628,18 @@ fn dbf_attrs(record: &shapefile::dbase::Record, fields: &[Field], counts: &mut D
             Some(FieldValue::Double(d)) => Value::Float(*d),
             Some(FieldValue::Currency(d)) => Value::Float(*d),
             Some(FieldValue::Logical(Some(b))) => Value::Bool(*b),
-            Some(FieldValue::Memo(s)) => Value::Text(s.clone()),
+            Some(FieldValue::Character(Some(s)) | FieldValue::Memo(s)) => {
+                if take_text.get(k).copied().unwrap_or(false) {
+                    Value::Text(std::mem::take(s))
+                } else {
+                    Value::Text(copy_read_text(s).map_err(no_memory)?)
+                }
+            }
             _ => Value::Null,
-        })
-        .collect()
+        };
+        attrs.push(value);
+    }
+    Ok(attrs)
 }
 
 /// Values a `.dbf` read changed, counted for each field by its position: dates that weren't
@@ -5546,7 +5708,9 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     use std::io::Cursor;
     let fmt = |e: shapefile::Error| DataError::Format(format!("Shapefile: {e}"));
     let DbfRead { reader: mut dbf, fields, decimals, mut report, not_utf8, deleted, encoding } =
-        dbf_reader(parts.dbf, parts.cpg.as_deref(), name, override_name)?;
+        dbf_reader(parts.dbf, parts.cpg.as_deref(), name, override_name, usize::MAX, || {
+            DataError::Format(format!("{name}: the Shapefile's deleted records are too large"))
+        })?;
     let mut shapes = match parts.shx {
         Some(shx) => shapefile::ShapeReader::with_shx(Cursor::new(parts.shp), Cursor::new(shx)),
         None => shapefile::ShapeReader::new(Cursor::new(parts.shp)),
@@ -5575,6 +5739,13 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     let mut builder = ReadBuilder::new(&ds.fields);
     let mut source_kind = GeometryType::None;
     let pt = |x: f64, y: f64| Coord::new(x, y);
+    // Repeated field names read the same decoded value, as they did before. Move the final
+    // use from the record into the columns so ordinary text does not need a second allocation.
+    let mut take_text: Vec<_> = {
+        let mut seen = std::collections::HashSet::new();
+        ds.fields.iter().rev().map(|f| seen.insert(f.name.as_str())).collect()
+    };
+    take_text.reverse();
     // Paired by position: a record marked deleted is read as any other, and left out with its shape.
     let (mut is_deleted, mut left_out) = (deleted_by_position(&deleted), 0);
     // Each shape is read with its record, a shape that can't be read too: `shapefile`'s own pairing
@@ -5619,7 +5790,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
             }
             continue;
         }
-        let (Ok(shape), Ok(record)) = (shape, record) else {
+        let (Ok(shape), Ok(mut record)) = (shape, record) else {
             report.skipped += 1;
             if lost_track {
                 break;
@@ -5680,7 +5851,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
             converted += usize::from(placed.is_some());
             unconverted += usize::from(placed.is_none());
         }
-        let attrs = dbf_attrs(&record, &ds.fields, &mut counts);
+        let attrs = dbf_attrs(&mut record, &ds.fields, &mut counts, &take_text)?;
         drop(record);
         builder.push_next(geom, attrs, usize::MAX, || DataError::Format(format!("{name}: the Shapefile's rows are too large")))?;
     }
@@ -11185,6 +11356,18 @@ mod tests {
         assert!(error.to_string().contains("memory budget"), "{error}");
     }
 
+    #[test]
+    fn gzip_sniffing_bounds_a_long_physical_line_before_growing_the_prefix() {
+        let input = b"a,b".repeat(32 << 10);
+        let mut source = std::io::Cursor::new(input.as_slice());
+        let mut prefix = Vec::new();
+        let allowance = GZIP_DECODE_BYTES + (64 << 10);
+        let error = extend_gzip_prefix(&mut source, &mut prefix, usize::MAX, true, allowance).unwrap_err();
+        assert!(error.to_string().contains("memory budget"));
+        assert_eq!(source.position(), 0);
+        assert!(prefix.is_empty());
+    }
+
     /// Two nested gzip tables can each fit while their combined retained cells do not.
     #[test]
     fn zip_delimited_members_share_retained_budget() {
@@ -11203,6 +11386,21 @@ mod tests {
             assert_eq!(clean.len(), 2);
             assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
         }
+    }
+
+    #[test]
+    fn csv_checks_wide_schema_with_the_header_still_live() {
+        let width = 4096;
+        let text = format!("{}\n", ",".repeat(width - 1));
+        let opts = CsvOptions { delimiter: Some(b','), ..CsvOptions::default() };
+        // The header and fields each fit on their own, but the handoff between them does not.
+        let budget = width * (size_of::<Field>() + size_of::<usize>());
+        let read = |mut budget| read_csv_with_budget(Cow::Borrowed(&text), "wide", &opts, &mut budget);
+        assert!(matches!(read(budget), Err(DataError::Format(e)) if e.contains("memory budget")));
+        let (ds, report) = read(2 * budget).unwrap();
+        assert_eq!(ds.fields.len(), width);
+        assert!(ds.features.is_empty());
+        assert!(report.messages.is_empty());
     }
 
     #[test]
@@ -11780,6 +11978,26 @@ mod tests {
         let clean = read_zip_budget("tables.zip", &zip, None, &mut (cost * 3)).unwrap();
         assert_eq!(clean.len(), 2);
         assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
+    }
+
+    #[test]
+    fn standalone_dbf_checks_the_decoded_record_while_copying_text() {
+        let text = Value::Text("a".repeat(200));
+        let mut ds = Dataset::new("one", GeometryType::Point, (0..4).map(|i| Field::new(format!("a{i}"), FieldType::Text)).collect());
+        ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![text.clone(); 4]);
+        let (parts, _) = shapefile_parts(&ds).unwrap();
+        let bytes = &parts.iter().find(|(ext, _)| *ext == "dbf").unwrap().1;
+        let read = |left: &mut usize| read_dbf(bytes.clone(), None, "one", left, None);
+        let mut left = 1 << 20;
+        let (table, report) = read(&mut left).unwrap();
+        assert_eq!(table.features.value(0, 3), &text);
+        assert!(report.messages.is_empty());
+        let retained = (1 << 20) - left;
+        // The stored table, row values, source file and raw record buffer fit, with room
+        // for the small loss counters. The decoded record still has to fit beside those.
+        let mut limit =
+            retained + allocation_block(bytes.len()) + allocation_block(4 * size_of::<Value>()) + allocation_block(4 * 200) + 384;
+        assert!(matches!(read(&mut limit), Err(DataError::Format(e)) if e.contains("memory budget")));
     }
 
     /// An oversized Shapefile part names the failing file and advises keeping the parts together.

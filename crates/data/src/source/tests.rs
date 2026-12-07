@@ -3890,7 +3890,7 @@ fn shapefile_complete_chunks_keep_all_rows_order_attributes_and_budget() {
     assert!(source.streams_chunks());
     // The shape and attribute read buffers alone take 2 MiB, before any rows are kept.
     assert!(matches!(materialize_up_to(&source, 2 << 20, "test budget"), Err(DataError::Format(e)) if e == "test budget"));
-    let (whole, report) = materialize_up_to(&source, 3 << 20, "test budget").unwrap();
+    let (whole, report) = materialize_up_to(&source, 4 << 20, "test budget").unwrap();
     assert_eq!(whole.features.to_rows(), expected.features);
     assert!(report.messages.is_empty());
     for budget in [256, 1024, 8192] {

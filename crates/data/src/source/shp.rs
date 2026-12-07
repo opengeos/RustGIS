@@ -332,7 +332,7 @@ impl ShpSource {
         visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
     ) -> Result<Batch> {
         let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
-        let result = self.visit_rows(req, numbered, fields, &mut |feature, _| chunks.push(feature))?;
+        let result = self.visit_rows(req, numbered, fields, None, &mut |feature, _| chunks.push(feature))?;
         chunks.flush()?;
         Ok(self.finish_visit(result))
     }
@@ -342,6 +342,7 @@ impl ShpSource {
         req: &Request,
         numbered: Option<&[u32]>,
         fields: Option<&[usize]>,
+        check_workspace: Option<&dyn Fn(usize) -> Result<()>>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Result<(Batch, Option<u8>)> {
         let encoding = self.encoding.decoder();
@@ -364,12 +365,18 @@ impl ShpSource {
         // A record a whole read couldn't read this time had its box left unchecked: the check
         // waits for a read that reads them all.
         let mut unchecked = false;
+        let block = crate::memory::allocation_block;
+        let index_bytes = check_workspace.map_or(0, |_| self.index.whole_read_workspace());
+        let fixed = |shp, dbf| block(shp).saturating_add(block(dbf)).saturating_add(block(self.table.row_len)).saturating_add(index_bytes);
+        if let Some(check) = check_workspace {
+            check(fixed(BUFFER, BUFFER))?;
+        }
         let mut shp = Cursor::open(&self.shp)?;
         let mut dbf = Cursor::open(&self.dbf)?;
-        let block = crate::memory::allocation_block;
-        let buffered = block(shp.f.capacity()).saturating_add(block(dbf.f.capacity()));
+        let buffered = fixed(shp.f.capacity(), dbf.f.capacity());
         let mut buf = Vec::new();
         let mut row = vec![0u8; self.table.row_len];
+        let counter_bytes = |n: usize| block(n.saturating_mul(size_of::<usize>()));
         let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
         let mut nonfinite = Vec::new();
         let mut deleted = 0usize;
@@ -389,7 +396,17 @@ impl ShpSource {
                 skipped += 1;
                 return Ok(());
             }
-            buf.resize(place.len as usize, 0);
+            let len = place.len as usize;
+            if let Some(check) = check_workspace
+                && len > buf.capacity()
+            {
+                let counters = [unread_dates.capacity(), null_text.capacity(), not_utf8.capacity(), nonfinite.capacity()];
+                let before =
+                    counters.iter().fold(buffered.saturating_add(block(buf.capacity())), |n, &cap| n.saturating_add(counter_bytes(cap)));
+                check(before.saturating_add(block(len)))?;
+                buf.try_reserve_exact(len - buf.len()).map_err(|_| bad("not enough memory for a shape record"))?;
+            }
+            buf.resize(len, 0);
             if shp.read_at(u64::from(place.offset), &mut buf).is_err() {
                 skipped += 1;
                 unchecked = true;
@@ -450,13 +467,16 @@ impl ShpSource {
             kept_no_number += usize::from(no_number.is_some());
             kept_boxed += usize::from(no_number == Some(true));
             // For a whole materialization these buffers are live during column growth.
-            let reader_bytes = buffered
-                .saturating_add(block(buf.capacity()))
-                .saturating_add(block(row.capacity()))
-                .saturating_add(block(unread_dates.capacity().saturating_mul(size_of::<usize>())))
-                .saturating_add(block(null_text.capacity().saturating_mul(size_of::<usize>())))
-                .saturating_add(block(not_utf8.capacity().saturating_mul(size_of::<usize>())))
-                .saturating_add(block(nonfinite.capacity().saturating_mul(size_of::<usize>())));
+            let reader_bytes = if check_workspace.is_some() {
+                buffered
+                    .saturating_add(block(buf.capacity()))
+                    .saturating_add(counter_bytes(unread_dates.capacity()))
+                    .saturating_add(counter_bytes(null_text.capacity()))
+                    .saturating_add(counter_bytes(not_utf8.capacity()))
+                    .saturating_add(counter_bytes(nonfinite.capacity()))
+            } else {
+                0
+            };
             visit(Feature { id: u64::from(i) + 1, geometry, attrs }, reader_bytes)
         };
         let (matched, complete) = match numbered {
@@ -681,8 +701,15 @@ impl FeatureSource for ShpSource {
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         self.visit_request_chunks(&Request { extent, limit: usize::MAX, own: None }, bytes, visit)
     }
-    fn visit_whole_rows(&self, visit: &mut dyn FnMut(Feature, usize) -> Result<()>) -> Option<Result<Batch>> {
-        Some(self.visit_rows(&Request { extent: None, limit: usize::MAX, own: None }, None, None, visit).map(|result| self.finish_visit(result)))
+    fn visit_whole_rows(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        Some(
+            self.visit_rows(&Request { extent: None, limit: usize::MAX, own: None }, None, None, Some(check_workspace), visit)
+                .map(|result| self.finish_visit(result)),
+        )
     }
     /// As [`FeatureSource::visit_chunks`], narrowed by the request's box in the file's own system
     /// when it gives one ([`Request::own`]), and each shape's own box tested against it.
