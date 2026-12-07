@@ -1016,7 +1016,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         crate::modeldesigner::show(app, ui);
         return;
     }
-    if app.session.active_layout.is_some() {
+    // A layout in a window of its own leaves the view to the map.
+    if app.session.active_layout.is_some() && !crate::layoutview::detached(app) {
         crate::layoutview::show(app, ui);
         return;
     }
@@ -5262,7 +5263,9 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// view scrolls into sight while `follow` says so. The map or layout whose close button was clicked, to confirm.
 fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, most: f32) -> Option<Deletion> {
     let names: Vec<String> = app.session.project.maps.iter().map(|m| m.name.clone()).collect();
-    let active = if app.session.active_layout.is_some() || app.mb.shown() { usize::MAX } else { app.session.project.active_map };
+    // The map's tab is the one in view while the layout is in a window of its own.
+    let layout_here = app.session.active_layout.is_some() && !crate::layoutview::detached(app);
+    let active = if layout_here || app.mb.shown() { usize::MAX } else { app.session.project.active_map };
     // A tab's close button asks to delete its map or layout.
     let mut close: Option<Deletion> = None;
     let mut map_tabs = Vec::with_capacity(names.len());
@@ -5298,7 +5301,10 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, mos
         }
         if resp.clicked() && !is {
             app.mb.active = false;
-            let _ = app.run("layout.close", Value::Null);
+            // A layout in its window stays open beside the map.
+            if layout_here {
+                let _ = app.run("layout.close", Value::Null);
+            }
             let _ = app.run("map.activate", json!({"name": n}));
             app.map.popup = None;
         }
@@ -5317,7 +5323,8 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, mos
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, n));
         let dragging = drag_tab(ui, &resp, true, n);
         layout_tabs.push(tr);
-        let is = app.session.active_layout == Some(i) && !app.mb.shown();
+        // In its window, the layout's tab brings the window forward when clicked.
+        let is = app.session.active_layout == Some(i) && !app.mb.shown() && layout_here;
         if is && follow {
             crate::ribbon::scroll_tab_into_view(ui, tr);
         }

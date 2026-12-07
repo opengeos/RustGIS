@@ -1,0 +1,285 @@
+//! The open layout in a window of its own (#3930): the main window's view goes back to the map,
+//! the layout's keys go with it, and the window comes back where it was.
+
+use std::cell::RefCell;
+
+use egui::{Event, Key, Modifiers, Pos2, Rect, ViewportCommand, ViewportEvent, ViewportId};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use serde_json::{Value, json};
+
+use crate::RustGisApp;
+use crate::inuse::Pane;
+
+/// What the layout's system window was given, and what it drew, in its last pass.
+#[derive(Default)]
+struct Window {
+    events: Vec<Event>,
+    close: bool,
+    passes: usize,
+    texts: Vec<String>,
+    position: Option<Pos2>,
+    size: Option<egui::Vec2>,
+    /// What the frames asked of the windows.
+    asked: Vec<(ViewportId, ViewportCommand)>,
+}
+
+thread_local! {
+    static WINDOW: RefCell<Window> = RefCell::default();
+}
+
+fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+        egui::Shape::Vec(all) => all.iter().for_each(|s| texts(s, out)),
+        _ => {}
+    }
+}
+
+/// A system window as `eframe` draws one: a pass of its own, with its own input.
+fn system_windows() {
+    egui::Context::set_immediate_viewport_renderer(|ctx, mut window| {
+        let id = window.ids.this;
+        let (events, close) = WINDOW.with_borrow_mut(|w| {
+            w.position = window.builder.position;
+            w.size = window.builder.inner_size;
+            (std::mem::take(&mut w.events), std::mem::take(&mut w.close))
+        });
+        let size = window.builder.inner_size.unwrap_or(egui::vec2(900.0, 520.0));
+        let mut input = egui::RawInput {
+            viewport_id: id,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut info = egui::ViewportInfo { focused: Some(true), ..Default::default() };
+        if close {
+            info.events.push(ViewportEvent::Close);
+        }
+        input.viewports.insert(id, info);
+        let mut out = ctx.run_ui(input, |ui| (window.viewport_ui_cb)(ui));
+        out.textures_delta.clear();
+        WINDOW.with_borrow_mut(|w| {
+            w.passes += 1;
+            w.texts.clear();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut w.texts));
+        });
+    });
+}
+
+/// The sample project with a layout open over its map, a text on its page selected, as the app
+/// draws them in a frame: the view (the map or the layout) and the layout's window. The text's id.
+fn harness(system: bool) -> (Harness<'static, RustGisApp>, u32) {
+    WINDOW.take();
+    if system {
+        system_windows();
+    }
+    let mut app = RustGisApp::with_sample();
+    // Drawing the map isn't what is tested here.
+    for layer in &mut app.session.map_mut().layers {
+        layer.visible = false;
+    }
+    app.session.map_mut().basemap = Default::default();
+    app.run("layout.new", json!({"name": "Sheet"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let p = json!({"layout": li, "kind": "text", "text": "Title", "x": 20, "y": 20, "w": 40, "h": 8});
+    let text = app.run("layout.addElement", p).unwrap()["element"].as_u64().unwrap() as u32;
+    app.layout.selected = Some(text);
+    let mut fonts = false;
+    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            let ctx = ui.ctx().clone();
+            crate::inuse::follow(app, &ctx);
+            crate::chrome::shortcuts(app, &ctx);
+            crate::mapview::show(app, ui);
+            super::show_window(app, &ctx);
+            crate::detach::end_frame(app, &ctx);
+        },
+        app,
+    );
+    h.ctx.set_embed_viewports(!system);
+    steps(&mut h);
+    (h, text)
+}
+
+fn steps(h: &mut Harness<'static, RustGisApp>) {
+    // test-wait: a move waits for the frame that drew the part where it was.
+    for _ in 0..4 {
+        h.step();
+        // egui hands a child's requests out with the main window's.
+        let asked: Vec<_> = h.output().viewport_output.iter().flat_map(|(to, v)| v.commands.iter().map(|c| (*to, c.clone()))).collect();
+        WINDOW.with_borrow_mut(|w| w.asked.extend(asked));
+    }
+}
+
+fn run(h: &mut Harness<'static, RustGisApp>, id: &str, params: Value) {
+    let done = h.state_mut().run(id, params);
+    assert!(done.is_ok(), "{done:?}");
+    steps(h);
+}
+
+/// Whether the layout's hint, under its page, was drawn in the system window's last pass.
+fn page_in_window() -> bool {
+    WINDOW.with_borrow(|w| w.texts.iter().any(|t| t.contains(" mm · ")))
+}
+
+/// Whether the layout's hint was drawn in the main window's last frame.
+fn page_in_main(h: &Harness<'static, RustGisApp>) -> bool {
+    let mut all = Vec::new();
+    h.output().shapes.iter().for_each(|s| texts(&s.shape, &mut all));
+    all.iter().any(|t| t.contains(" mm · "))
+}
+
+fn press(h: &mut Harness<'static, RustGisApp>, modifiers: Modifiers, key: Key) {
+    let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    WINDOW.with_borrow_mut(|w| w.events.extend([event(true), event(false)]));
+    steps(h);
+}
+
+fn element_x(h: &Harness<'static, RustGisApp>, id: u32) -> Option<f64> {
+    let li = h.state().session.active_layout?;
+    h.state().session.project.layouts.get(li)?.element(id).map(|e| e.x)
+}
+
+#[test]
+fn the_layout_moves_to_its_window_and_the_map_comes_back() {
+    let (mut h, text) = harness(true);
+    assert!(page_in_main(&h) && !page_in_window());
+    let li = h.state().session.active_layout;
+    h.state_mut().layout.zoom = 1.5;
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    assert!(h.state().layout.window.out);
+    assert!(page_in_window(), "{:?}", WINDOW.with_borrow(|w| w.texts.clone()));
+    assert!(!page_in_main(&h), "the view shows the map");
+    // The same layout, still open, with its zoom and selection.
+    assert_eq!(h.state().session.active_layout, li);
+    assert_eq!(h.state().layout.selected, Some(text));
+    assert_eq!(h.state().layout.zoom, 1.5);
+    run(&mut h, "ui.layout.window", json!({"detached": false}));
+    assert!(!h.state().layout.window.out);
+    assert!(page_in_main(&h));
+    // Without a value it goes the other way; junk is refused.
+    run(&mut h, "ui.layout.window", Value::Null);
+    assert!(h.state().layout.window.out);
+    assert!(h.state_mut().run("ui.layout.window", json!({"detached": 1})).is_err());
+}
+
+#[test]
+fn closing_the_window_attaches_and_a_closed_layout_keeps_it_out() {
+    let (mut h, _) = harness(true);
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    WINDOW.with_borrow_mut(|w| w.close = true);
+    steps(&mut h);
+    assert!(!h.state().layout.window.out);
+    assert!(page_in_main(&h));
+    // Closed while out, the next layout opened goes to the window.
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    run(&mut h, "layout.close", Value::Null);
+    let passes = WINDOW.with_borrow(|w| w.passes);
+    steps(&mut h);
+    assert_eq!(WINDOW.with_borrow(|w| w.passes), passes, "no window without a layout");
+    assert!(h.state().layout.window.out);
+    run(&mut h, "layout.activate", json!({"name": "Sheet"}));
+    assert!(page_in_window() && !page_in_main(&h));
+}
+
+#[test]
+fn the_windows_keys_act_on_the_layout_and_the_main_windows_on_the_map() {
+    let (mut h, text) = harness(true);
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    let x = element_x(&h, text).unwrap();
+    press(&mut h, Modifiers::NONE, Key::ArrowRight);
+    let nudged = element_x(&h, text).unwrap();
+    assert!(nudged > x, "{nudged} after {x}");
+    // The main window's arrows are the map's now, not the element's.
+    h.key_press(Key::ArrowRight);
+    steps(&mut h);
+    assert_eq!(element_x(&h, text), Some(nudged));
+    // Nor does its Delete remove the element.
+    h.key_press(Key::Delete);
+    steps(&mut h);
+    assert!(element_x(&h, text).is_some());
+    // The window's does.
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(element_x(&h, text), None);
+    // Esc stops a drawing tool there.
+    h.state_mut().layout.navigate = true;
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().layout.navigate);
+}
+
+#[test]
+fn inside_the_app_a_press_on_the_window_gives_it_the_keys() {
+    let (mut h, text) = harness(false);
+    h.set_size(egui::vec2(640.0, 480.0));
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    assert!(page_in_main(&h), "drawn in a window inside the app");
+    // The window fits the screen.
+    let rect = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("detached_window", "layout")))).expect("the window was drawn");
+    assert!(Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 480.0)).contains_rect(rect), "{rect:?}");
+    // Before a press there, Delete is the map's.
+    h.key_press(Key::Delete);
+    steps(&mut h);
+    assert!(element_x(&h, text).is_some());
+    let at = rect.center() + egui::vec2(0.0, 40.0);
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(at));
+    h.event(button(true));
+    h.event(button(false));
+    steps(&mut h);
+    assert_eq!(crate::inuse::pane(h.state()), Pane::Layout);
+    // The click on the page cleared the selection: the text is selected again.
+    h.state_mut().layout.selected = Some(text);
+    h.key_press(Key::Delete);
+    steps(&mut h);
+    assert_eq!(element_x(&h, text), None);
+}
+
+#[test]
+fn the_touch_interface_offers_no_layout_window() {
+    let (mut h, _) = harness(true);
+    h.state_mut().chrome = Some(|_, _| {});
+    assert!(h.state_mut().run("ui.layout.window", json!({"detached": true})).is_err());
+    assert!(!h.state().layout.window.out);
+    // Out from the settings, the layout still shows in the touch interface's view.
+    h.state_mut().layout.window.out = true;
+    assert!(!super::detached(h.state()));
+}
+
+#[test]
+fn the_window_is_read_back_from_the_settings() {
+    let mut app = RustGisApp::with_sample();
+    let stored = json!({"layout": {"out": true, "x": 40.0, "y": 60.0, "w": 800.0, "h": 600.0}}).to_string();
+    crate::detach::restore(&mut app, Some(&stored));
+    assert!(app.layout.window.out);
+    // Asked to check its place against the monitors as soon as a layout may open.
+    assert!(app.wants_monitors());
+}
+
+#[test]
+fn another_maps_tab_keeps_the_layout_in_its_window() {
+    let (mut h, _) = harness(true);
+    let map_name = |app: &RustGisApp, i: usize| app.session.project.maps.get(i).map(|m| m.name.clone());
+    let first = map_name(h.state(), 0).unwrap();
+    run(&mut h, "map.new", json!({"name": "Second"}));
+    run(&mut h, "layout.activate", json!({"name": "Sheet"}));
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    h.get_by_label(&first).click();
+    steps(&mut h);
+    assert_eq!(map_name(h.state(), h.state().session.project.active_map), Some(first));
+    assert!(h.state().session.active_layout.is_some(), "the layout stays open in its window");
+    assert!(page_in_window() && !page_in_main(&h));
+    // Its own tab brings the window forward.
+    WINDOW.with_borrow_mut(|w| w.asked.clear());
+    h.get_by_label("Sheet").click();
+    steps(&mut h);
+    let layout = crate::detach::viewport::<super::Window>();
+    assert!(WINDOW.with_borrow(|w| w.asked.iter().any(|(to, c)| *to == layout && *c == ViewportCommand::Focus)));
+    assert!(page_in_window() && !page_in_main(&h));
+}

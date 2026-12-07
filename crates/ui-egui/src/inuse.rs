@@ -24,6 +24,8 @@ pub enum Pane {
     Layers,
     /// The attribute table.
     Table,
+    /// The open layout in a window of its own: in the browser, the window inside the app.
+    Layout,
     /// The rest: the ribbon, the status bar, any other pane.
     Other,
 }
@@ -87,6 +89,11 @@ impl InUse {
     pub fn drawn(&mut self, pane: Pane, layer: LayerId, rect: Rect) {
         self.drawn.push((pane, rect, layer));
     }
+
+    /// Where the view (the map, a layout or Model Designer) is drawn this frame, once it is.
+    pub(crate) fn view(&self) -> Option<Rect> {
+        self.drawn.iter().find(|(pane, ..)| *pane == Pane::View).map(|(_, rect, _)| *rect)
+    }
 }
 
 /// A mouse button's bit in [`InUse::down`].
@@ -105,6 +112,7 @@ fn bit(button: PointerButton) -> u8 {
 /// keys are read and the panes are drawn.
 pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
     let drawn = std::mem::take(&mut app.ui.in_use.drawn);
+    let layout_out = crate::layoutview::detached(app) && app.session.active_layout.is_some();
     let in_use = &mut app.ui.in_use;
     // Another project is nothing the user has worked in yet: Delete must not remove a layer of it
     // because the last project's layer list was in use.
@@ -124,6 +132,8 @@ pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
                     (app.session.table_layer.is_some() || app.session.table_standalone.is_some())
                         && !(app.table.window.out && !ctx.embed_viewports())
                 }
+                // Only in the browser's window inside the app: a system window takes its own keys.
+                Pane::Layout => layout_out && ctx.embed_viewports(),
                 _ => true,
             }
     };

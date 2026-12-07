@@ -1012,10 +1012,11 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     let typing = typing(app, ctx);
     // A text field focused, not any widget (a button reached with Tab): it has an undo of its own.
     let text_field = ctx.text_edit_focused();
-    // An element selected in the open layout, for the layout's own keys.
-    let element = app.session.active_layout.is_some() && app.layout.selected.is_some();
     // The pane the user last pressed or scrolled in: Delete and Rename act on it.
     let pane = crate::inuse::pane(app);
+    // An element selected in the open layout, for the layout's own keys: here unless the layout is
+    // in a window of its own.
+    let element = crate::layoutview::on_layout(app, pane) && app.layout.selected.is_some();
     // The arrows nudge that element, unless the attribute table is in use: they are its cells'.
     let nudges = element && pane != Pane::Table;
     // What to run now, each with the pane that was in use as its key went down, and what to run
@@ -1024,7 +1025,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     let mut late: Vec<Late> = Vec::new();
     // A sketch on the map in view, not a layout, Model Designer or first-person movement, with no
     // text taking the keys.
-    let sketching = sketch_takes_keys(app, typing || text_field);
+    let sketching = sketch_takes_keys(app, pane, typing || text_field);
     // Backspace, held or pressed, belongs to the pane it went down in: in the layer list it
     // removes the layers picked there (below).
     let backspace_pane = crate::inuse::press(app, Key::Backspace, None)
@@ -1119,16 +1120,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             // Arrow keys nudge the selected layout element, further with Shift; held, it keeps
             // going. Shift first: a plain arrow's pattern takes Shift-arrows too.
             if nudges {
-                use crate::layoutview::{NUDGE_FAST_MM, NUDGE_MM};
-                for (key, dx, dy) in
-                    [(Key::ArrowLeft, -1.0, 0.0), (Key::ArrowRight, 1.0, 0.0), (Key::ArrowUp, 0.0, -1.0), (Key::ArrowDown, 0.0, 1.0)]
-                {
-                    for (m, step) in [(Modifiers::SHIFT, NUDGE_FAST_MM), (Modifiers::NONE, NUDGE_MM)] {
-                        for _ in 0..i.count_and_consume_key(m, key) {
-                            run.push(("ui.layoutNudge".into(), json!({"dx": dx * step, "dy": dy * step}), pane));
-                        }
-                    }
-                }
+                nudge_keys(i, pane, &mut run);
             }
             // Clipboard keys arrive as events, not key presses. In the layer list they act on the
             // layers a click picks, so one that came while a click was under way waits for the
@@ -1162,10 +1154,24 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     run_keys(app, ctx, &run);
 }
 
+/// The arrow keys that nudge the selected layout element, further with Shift; held, it keeps
+/// going. Shift first: a plain arrow's pattern takes Shift-arrows too.
+fn nudge_keys(i: &mut egui::InputState, pane: Pane, run: &mut Vec<(String, Value, Pane)>) {
+    use crate::layoutview::{NUDGE_FAST_MM, NUDGE_MM};
+    for (key, dx, dy) in [(Key::ArrowLeft, -1.0, 0.0), (Key::ArrowRight, 1.0, 0.0), (Key::ArrowUp, 0.0, -1.0), (Key::ArrowDown, 0.0, 1.0)] {
+        for (m, step) in [(Modifiers::SHIFT, NUDGE_FAST_MM), (Modifiers::NONE, NUDGE_MM)] {
+            for _ in 0..i.count_and_consume_key(m, key) {
+                run.push(("ui.layoutNudge".into(), json!({"dx": dx * step, "dy": dy * step}), pane));
+            }
+        }
+    }
+}
+
 /// Whether Undo takes off the last vertex of what is being drawn: a sketch on the map in view,
-/// not a layout, Model Designer or first-person movement, with no text taking the keys.
-fn sketch_takes_keys(app: &RustGisApp, in_text: bool) -> bool {
-    app.map.sketching() && app.session.active_layout.is_none() && !app.mb.shown() && !app.session.map().view.first_person && !in_text
+/// not a layout (the keys of `pane` acting on it), Model Designer or first-person movement, with
+/// no text taking the keys.
+fn sketch_takes_keys(app: &RustGisApp, pane: Pane, in_text: bool) -> bool {
+    app.map.sketching() && !crate::layoutview::on_layout(app, pane) && !app.mb.shown() && !app.session.map().view.first_person && !in_text
 }
 
 /// Whether `b` is Undo's one step.
@@ -1177,21 +1183,23 @@ fn plain_undo(b: &crate::keymap::Binding) -> bool {
 /// table's): those with Ctrl (⌘), as [`shortcuts`] takes them, acting as in `pane`, the part's,
 /// not the one last used in the main window. A key without it, and the clipboard's, are the
 /// window's own, never the map's or the layers': in the table's, Delete deletes its selected rows,
-/// as it does in the table under the map, unless a cell, a box or a menu has the key.
+/// as it does in the table under the map, and in the layout's, Delete and Backspace delete the
+/// element selected and the arrows nudge it, unless a cell, a box or a menu has the key.
 pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: Pane) {
     if behind_a_dialog(app, ctx) {
         return;
     }
     let (typing, text_field) = (typing(app, ctx), ctx.text_edit_focused());
-    let delete_rows =
-        pane == Pane::Table && !typing && !text_field && !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused()).is_none();
-    let element = app.session.active_layout.is_some() && app.layout.selected.is_some();
-    let sketching = sketch_takes_keys(app, typing || text_field);
+    // No cell, box or menu has the keys: the window's own keys act on what it shows.
+    let bare = !typing && !text_field && !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused()).is_none();
+    let delete_here = matches!(pane, Pane::Table | Pane::Layout) && bare;
+    let element = crate::layoutview::on_layout(app, pane) && app.layout.selected.is_some();
+    let sketching = sketch_takes_keys(app, pane, typing || text_field);
     let mut run: Vec<(String, Value, Pane)> = Vec::new();
     let keymap = &app.ui.keymap;
     ctx.input_mut(|i| {
         for b in keymap.match_order() {
-            if (!b.chord.command && !(delete_rows && b.command == "edit.delete"))
+            if (!b.chord.command && !(delete_here && b.command == "edit.delete"))
                 || crate::keymap::is_clipboard(b.chord)
                 || text_takes(Some(b.chord), typing, text_field)
                 || (b.command == "select.all" && select_all_left_alone(app, pane, typing || text_field))
@@ -1203,6 +1211,14 @@ pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: 
                 let id = if sketching && plain_undo(b) { SKETCH_UNDO } else { b.command.as_str() };
                 run.push((id.to_string(), b.params.clone(), pane));
             }
+        }
+        // In the layout's window, the element selected is deleted with Backspace too (a Mac's
+        // delete key) and nudged with the arrows, as in the main window.
+        if pane == Pane::Layout && element && bare {
+            if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                run.push(("edit.delete".into(), Value::Null, pane));
+            }
+            nudge_keys(i, pane, &mut run);
         }
     });
     run_keys(app, ctx, &run);
@@ -1275,7 +1291,7 @@ fn text_takes(chord: Option<crate::keymap::Chord>, typing: bool, text_field: boo
 fn select_all_left_alone(app: &RustGisApp, pane: Pane, in_text: bool) -> bool {
     let standalone_in_use = pane == Pane::Table && app.session.table_layer.is_none() && app.session.table_standalone.is_some();
     in_text
-        || (app.session.active_layout.is_some() && !standalone_in_use)
+        || (crate::layoutview::on_layout(app, pane) && !standalone_in_use)
         || app.mb.shown()
         || (pane == Pane::Table && app.session.table_layer.is_none() && app.session.table_standalone.is_none())
 }
@@ -1453,7 +1469,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         // With Edit Vertices, Delete removes the chosen vertex rather than the feature.
         if id == "edit.delete"
             && !targeted_delete
-            && app.session.active_layout.is_none()
+            && !crate::layoutview::on_layout(app, pane)
             && app.session.tool == rustgis_engine::Tool::EditVertices
             && crate::vertexedit::delete_chosen(app)
         {
@@ -1462,6 +1478,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         // In a layout, Delete removes the selected element (and never the map's hidden features).
         if id == "edit.delete"
             && !targeted_delete
+            && crate::layoutview::on_layout(app, pane)
             && let Some(li) = app.session.active_layout
         {
             // A locked element (or a frame with a locked surround) stays, and says why (#536).
@@ -1581,8 +1598,8 @@ fn renames_view(app: &RustGisApp, pane: Pane) -> Option<&'static str> {
     if app.mb.shown() {
         return None;
     }
-    match (pane, app.session.active_layout.is_some()) {
-        (Pane::Tabs | Pane::View, true) => Some("renameLayout"),
+    match (pane, crate::layoutview::on_layout(app, pane)) {
+        (Pane::Tabs | Pane::View | Pane::Layout, true) => Some("renameLayout"),
         (Pane::Tabs, false) => Some("renameMap"),
         _ => None,
     }
