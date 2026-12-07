@@ -1014,18 +1014,23 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     let text_field = ctx.text_edit_focused();
     // The pane the user last pressed or scrolled in: Delete and Rename act on it.
     let pane = crate::inuse::pane(app);
-    // An element selected in the open layout, for the layout's own keys: here unless the layout is
-    // in a window of its own.
-    let element = element_in(app, pane);
-    // The arrows nudge that element, unless the attribute table is in use: they are its cells'.
-    let nudges = element && pane != Pane::Table;
+    // Each arrow nudges the layout's selected element where it went down (or is held from), if
+    // the layout is there, unless the attribute table was in use there: they are its cells'. The
+    // pane it was pressed in, if it nudges.
+    let nudges = ARROWS.map(|key| {
+        let owner = crate::inuse::press(app, key, Some(Modifiers::NONE))
+            .map(|p| p.pane)
+            .or_else(|| crate::inuse::held_in(app, key))
+            .unwrap_or(pane);
+        (element_in(app, owner) && owner != Pane::Table).then_some(owner)
+    });
     // What to run now, each with the pane that was in use as its key went down, and what to run
     // once the panes are drawn ([`late_keys`]).
     let mut run: Vec<(String, Value, Pane)> = Vec::new();
     let mut late: Vec<Late> = Vec::new();
     // A sketch on the map in view, not a layout, Model Designer or first-person movement, with no
-    // text taking the keys.
-    let sketching = sketch_takes_keys(app, pane, typing || text_field);
+    // text taking the keys: each key's, by the pane it went down in.
+    let in_text = typing || text_field;
     // Backspace, held or pressed, belongs to the pane it went down in: in the layer list it
     // removes the layers picked there (below).
     let backspace_pane = crate::inuse::press(app, Key::Backspace, None)
@@ -1035,19 +1040,27 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     let keymap = &app.ui.keymap;
     ctx.input_mut(|i| {
         // While a line or polygon is being drawn, Backspace and Undo take its last vertex off, in
-        // the order they came: Undo undoes the project once no vertex is left ([`run_keys`]).
-        if sketching {
+        // the order they came: Undo undoes the project once no vertex is left ([`run_keys`]). A
+        // key that went down in a layout's window is the layout's.
+        if app.map.sketching() {
             let order = keymap.match_order();
             let undo = |modifiers: Modifiers, key: Key| {
                 order.iter().find(|b| b.chord.key == key && modifiers.matches_logically(b.chord.modifiers())).is_some_and(|b| plain_undo(b))
             };
-            let back = backspace_pane != Pane::Layers;
             i.events.retain(|e| {
                 let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
-                if back && *key == Key::Backspace && modifiers.is_none() {
-                    run.push((SKETCH_BACK.into(), Value::Null, pane));
+                let key_pane = if *key == Key::Backspace {
+                    backspace_pane
+                } else {
+                    crate::inuse::press(app, *key, Some(*modifiers)).map_or(pane, |press| press.pane)
+                };
+                if !sketch_takes_keys(app, key_pane, in_text) {
+                    return true;
+                }
+                if key_pane != Pane::Layers && *key == Key::Backspace && modifiers.is_none() {
+                    run.push((SKETCH_BACK.into(), Value::Null, key_pane));
                 } else if undo(*modifiers, *key) {
-                    run.push((SKETCH_UNDO.into(), Value::Null, pane));
+                    run.push((SKETCH_UNDO.into(), Value::Null, key_pane));
                 } else {
                     return true;
                 }
@@ -1085,7 +1098,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             }
             // With a layout element selected, the arrows nudge it (below), whatever else they run;
             // the nudge never takes Ctrl (⌘), so a shortcut with it still runs.
-            if nudges && !b.chord.command && matches!(b.chord.key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown) {
+            if !b.chord.command && ARROWS.iter().zip(nudges).any(|(key, owner)| *key == b.chord.key && owner.is_some()) {
                 continue;
             }
             if i.consume_shortcut(&KeyboardShortcut::new(b.chord.modifiers(), b.chord.key)) {
@@ -1119,9 +1132,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             }
             // Arrow keys nudge the selected layout element, further with Shift; held, it keeps
             // going. Shift first: a plain arrow's pattern takes Shift-arrows too.
-            if nudges {
-                nudge_keys(i, pane, &mut run);
-            }
+            nudge_keys(i, nudges, &mut run);
             // Clipboard keys arrive as events, not key presses. In the layer list they act on the
             // layers a click picks, so one that came while a click was under way waits for the
             // click to be taken, as Delete does.
@@ -1154,11 +1165,22 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     run_keys(app, ctx, &run);
 }
 
-/// The arrow keys that nudge the selected layout element, further with Shift; held, it keeps
-/// going. Shift first: a plain arrow's pattern takes Shift-arrows too.
-fn nudge_keys(i: &mut egui::InputState, pane: Pane, run: &mut Vec<(String, Value, Pane)>) {
+/// The arrow keys, in the order [`nudge_keys`] takes their panes.
+const ARROWS: [Key; 4] = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
+
+/// The arrow keys that nudge the selected layout element, each with the pane it was pressed in
+/// where it does ([`ARROWS`]' order), further with Shift; held, it keeps going. Shift first: a
+/// plain arrow's pattern takes Shift-arrows too.
+fn nudge_keys(i: &mut egui::InputState, panes: [Option<Pane>; 4], run: &mut Vec<(String, Value, Pane)>) {
     use crate::layoutview::{NUDGE_FAST_MM, NUDGE_MM};
-    for (key, dx, dy) in [(Key::ArrowLeft, -1.0, 0.0), (Key::ArrowRight, 1.0, 0.0), (Key::ArrowUp, 0.0, -1.0), (Key::ArrowDown, 0.0, 1.0)] {
+    for (key, pane) in ARROWS.into_iter().zip(panes) {
+        let Some(pane) = pane else { continue };
+        let (dx, dy) = match key {
+            Key::ArrowLeft => (-1.0, 0.0),
+            Key::ArrowRight => (1.0, 0.0),
+            Key::ArrowUp => (0.0, -1.0),
+            _ => (0.0, 1.0),
+        };
         for (m, step) in [(Modifiers::SHIFT, NUDGE_FAST_MM), (Modifiers::NONE, NUDGE_MM)] {
             for _ in 0..i.count_and_consume_key(m, key) {
                 run.push(("ui.layoutNudge".into(), json!({"dx": dx * step, "dy": dy * step}), pane));
@@ -1167,15 +1189,15 @@ fn nudge_keys(i: &mut egui::InputState, pane: Pane, run: &mut Vec<(String, Value
     }
 }
 
-/// Whether Undo takes off the last vertex of what is being drawn: a sketch on the map in view,
-/// not a layout (the keys of `pane` acting on it), Model Designer or first-person movement, with
-/// no text taking the keys.
 /// An element selected in the open layout, with `pane`'s keys acting on it: the layout is in the
 /// view, or `pane` is its window's.
 fn element_in(app: &RustGisApp, pane: Pane) -> bool {
     crate::layoutview::on_layout(app, pane) && app.layout.selected.is_some()
 }
 
+/// Whether Undo takes off the last vertex of what is being drawn: a sketch on the map in view,
+/// not a layout (the keys of `pane` acting on it), Model Designer or first-person movement, with
+/// no text taking the keys.
 fn sketch_takes_keys(app: &RustGisApp, pane: Pane, in_text: bool) -> bool {
     app.map.sketching() && !crate::layoutview::on_layout(app, pane) && !app.mb.shown() && !app.session.map().view.first_person && !in_text
 }
@@ -1224,7 +1246,7 @@ pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: 
             if i.consume_key(Modifiers::NONE, Key::Backspace) {
                 run.push(("edit.delete".into(), Value::Null, pane));
             }
-            nudge_keys(i, pane, &mut run);
+            nudge_keys(i, [Some(pane); 4], &mut run);
         }
     });
     run_keys(app, ctx, &run);

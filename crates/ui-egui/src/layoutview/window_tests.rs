@@ -389,3 +389,69 @@ fn with_the_layout_out_the_tabs_follow_the_map_in_view() {
     let tab = h.get_by_label("Map 0").rect();
     assert!(tab.min.x >= 0.0 && tab.max.x <= 1000.0, "{tab:?}");
 }
+
+#[test]
+fn an_arrow_pressed_on_the_map_doesnt_nudge_a_layout_pressed_after_it() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let view = h.state().ui.in_use.view().expect("the view was drawn");
+    let map = egui::pos2(view.left() + 4.0, view.bottom() - 4.0);
+    click(&mut h, map);
+    assert_eq!(crate::inuse::pane(h.state()), Pane::View);
+    h.state_mut().layout.selected = Some(text);
+    let x = element_x(&h, text);
+    // An arrow on the map, then, in the same frame, a press on the layout's window.
+    let arrow = |pressed| Event::Key { key: Key::ArrowRight, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let at = rect.center() + egui::vec2(0.0, 40.0);
+    h.input_mut().events.extend([
+        arrow(true),
+        arrow(false),
+        Event::PointerMoved(at),
+        Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    h.step();
+    assert_eq!(crate::inuse::pane(h.state()), Pane::Layout);
+    assert_eq!(element_x(&h, text), x, "the map's arrow isn't the layout's");
+}
+
+#[test]
+fn inside_a_small_view_the_window_and_its_title_bar_stay_in_it() {
+    let (mut h, _) = harness(false);
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    // The app window shrunk to a view smaller than the layout window's least size (480 × 360).
+    h.set_size(egui::vec2(500.0, 380.0));
+    steps(&mut h);
+    let view = h.state().ui.in_use.view().expect("the view was drawn");
+    assert!(view.width() < 480.0 + 24.0 || view.height() < 360.0 + 24.0, "{view:?}");
+    // egui keeps a window constrained to an area within it, its least size aside.
+    let rect = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("detached_window", "layout")))).expect("the window was drawn");
+    assert!(view.expand(1.0).contains_rect(rect), "{rect:?} out of {view:?}");
+}
+
+#[test]
+fn undo_pressed_in_the_layouts_window_is_the_projects_not_the_maps_sketch() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let x = element_x(&h, text).unwrap();
+    let li = h.state().session.active_layout.unwrap();
+    run(&mut h, "layout.update", json!({"layout": li, "element": text, "x": x + 10.0}));
+    // A line being drawn on the map.
+    for x in [0.0, 10.0] {
+        h.state_mut().map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(x, 0.0));
+    }
+    // Undo in the layout's window, then, in the same frame, a press on the map.
+    let view = h.state().ui.in_use.view().expect("the view was drawn");
+    let map = egui::pos2(view.left() + 4.0, view.bottom() - 4.0);
+    assert!(!rect.contains(map));
+    let undo = |pressed| Event::Key { key: Key::Z, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+    h.input_mut().events.extend([
+        undo(true),
+        undo(false),
+        Event::PointerMoved(map),
+        Event::PointerButton { pos: map, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    h.step();
+    assert_eq!(crate::inuse::pane(h.state()), Pane::View);
+    assert_eq!(h.state().map.sketch_len(), 2, "the sketch keeps its vertices");
+    assert_eq!(element_x(&h, text), Some(x), "the project's last change is undone");
+}
