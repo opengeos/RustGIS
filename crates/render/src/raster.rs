@@ -782,7 +782,7 @@ fn renumbered(renderer: &RasterRenderer) -> RasterRenderer {
         | RasterRenderer::UniqueValues { band, .. }
         | RasterRenderer::ShadedRelief { band, .. } => *band = 0,
         RasterRenderer::Rgb { red, green, blue } => (*red, *green, *blue) = (0, 1, 2),
-        RasterRenderer::Colormap => {}
+        RasterRenderer::Colormap { .. } => {}
     }
     out
 }
@@ -1039,7 +1039,7 @@ fn draw_region(
     };
     // Blending neighbours would invent values that aren't classes or palette entries.
     let resampling = match style.renderer {
-        RasterRenderer::UniqueValues { .. } | RasterRenderer::Colormap => Resampling::Nearest,
+        RasterRenderer::UniqueValues { .. } | RasterRenderer::Colormap { .. } => Resampling::Nearest,
         _ => style.resampling,
     };
     // RGBA images carry their transparency in band 4.
