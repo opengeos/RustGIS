@@ -24,7 +24,7 @@ pub(super) fn placed_copy(layout: &Arc<Layout>, maps: &[Map]) -> Arc<Layout> {
         if e.visible && !p.visible {
             (p.x, p.y) = (AWAY_MM, AWAY_MM);
         }
-        // Nothing is drawn from this copy: a picture's bytes would be a second megabytes.
+        // Nothing is drawn from this copy: a picture's image bytes would only be kept twice.
         if let ElementKind::Picture { image, .. } = &mut p.kind {
             *image = String::new();
         }
