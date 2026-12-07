@@ -1200,12 +1200,18 @@ async fn head(
             check_redirect(&resp)?;
             // A redirect followed (the Earthdata token's): to Earthdata Login, the token refused;
             // elsewhere, held to the request's reach before its headers are used.
-            if follows && resp.redirected() {
+            let answered = if follows && resp.redirected() {
                 let at = resp.url();
                 if earthdata::is_login(&at) {
                     return Err(earthdata::refused_message(&reached));
                 }
-                check_destination(&at, ceiling)?;
+                Some(check_destination(&at, ceiling)?)
+            } else {
+                None
+            };
+            // As the GET does, by the address that answered: a presigned hop isn't NASA's.
+            if resp.status() == 401 && earthdata::is_data_host(answered.as_deref().unwrap_or(&reached)) {
+                return Err(earthdata::refused_message(&reached));
             }
             if !resp.ok() {
                 return Err(refused(&resp));
