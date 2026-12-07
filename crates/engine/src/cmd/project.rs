@@ -1446,14 +1446,24 @@ fn save_path(input: &impl super::InputSource, p: &Value) -> Result<PathBuf, Stri
 /// Binds the full exported project and the same implicit destination used by Save.
 fn save_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::items::project_inputs(input, p)?;
-    inputs.state = json!({"path":save_path(input,p)?});
+    let path = save_path(input, p)?;
+    inputs.state = json!({ "path": path });
+    inputs.file_places = Some(vec![saved_place(path)]);
     Ok(inputs)
 }
 /// Save As requires its explicit path; there is no stored-path fallback.
 fn save_as_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::items::project_inputs(input, p)?;
-    inputs.state = json!({"path":ps(p,"path").ok_or("path is required")?});
+    let path = ps(p, "path").ok_or("path is required")?;
+    inputs.state = json!({ "path": path });
+    inputs.file_places = Some(vec![saved_place(PathBuf::from(path))]);
     Ok(inputs)
+}
+
+/// The file a save writes ([`write`]). Its temporary copy goes in the same folder, and a link
+/// there is followed: the policy's check of this path covers both.
+fn saved_place(path: PathBuf) -> PathBuf {
+    project_path(path.clone()).unwrap_or(path)
 }
 
 #[cfg(test)]

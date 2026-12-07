@@ -830,7 +830,7 @@ impl Session {
             *at += 1;
             node = expected.clone();
         } else if decision != Decision::Allow {
-            return Err("this operation needs your approval".into());
+            return Err(super::decide::unasked(&scope, &node, &context));
         }
         // Plugins reach only the internet: so does every command one runs that connects.
         if node.effects.contains(super::Effect::Network) {

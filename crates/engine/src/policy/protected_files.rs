@@ -5,9 +5,29 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 pub(super) fn uses_protected_files(node: &Node, roots: &std::cell::OnceCell<Option<Vec<PathBuf>>>) -> bool {
-    let Some(paths) = &node.file_places else { return true };
-    let Some(roots) = roots.get_or_init(protected_roots) else { return true };
-    paths.iter().any(|path| path.as_os_str().is_empty() || touches_root(path, roots))
+    !matches!(held_place(node, roots), Held::No)
+}
+
+/// What holds a file operation back at Full access ([`uses_protected_files`]).
+pub(super) enum Held<'a> {
+    No,
+    /// The files it reads or writes can't all be listed before it runs (or one has no name).
+    Unlisted,
+    /// The app's own folders couldn't be listed.
+    UnknownRoots,
+    /// This file is in, or links into, the app's settings, data or plugin folders.
+    Protected(&'a Path),
+}
+
+pub(super) fn held_place<'a>(node: &'a Node, roots: &std::cell::OnceCell<Option<Vec<PathBuf>>>) -> Held<'a> {
+    let Some(paths) = node.file_places.as_ref().filter(|paths| !paths.iter().any(|path| path.as_os_str().is_empty())) else {
+        return Held::Unlisted;
+    };
+    let Some(roots) = roots.get_or_init(protected_roots) else { return Held::UnknownRoots };
+    match paths.iter().find(|path| touches_root(path, roots)) {
+        Some(path) => Held::Protected(path),
+        None => Held::No,
+    }
 }
 
 fn protected_roots() -> Option<Vec<PathBuf>> {

@@ -197,6 +197,64 @@ pub(super) fn reason(effects: Effects) -> &'static str {
         "this operation needs your approval"
     }
 }
+/// Why an operation that asks was not run where nothing can ask for approval (the standalone MCP
+/// server, a run with no approval to consume): what held it back, and what lets it run (#3985).
+pub(super) fn unasked(scope: &Scope, node: &Node, context: &DecisionContext) -> String {
+    let id = node.id();
+    let full = matches!(
+        scope.kind,
+        Kind::Assistant(AssistantAccess::Full)
+            | Kind::Agent { access: AgentAccess::Level(AssistantAccess::Full) | AgentAccess::CliYes | AgentAccess::Full, .. }
+    );
+    let why = if !full {
+        format!(
+            "{}, and this caller's access level asks you first (a standalone rustgis-cli mcp server runs it at --access full)",
+            reason(node.effects)
+        )
+    } else if id.starts_with("connection.") {
+        "it uses saved connections, sign-ins or keys, which only you manage; run it in the RustGIS app".into()
+    } else if full_access_asks(id) {
+        "it writes the command log or saved sources, or runs SQL whose files can't be listed before it runs; run it in the RustGIS app or with rustgis-cli run".into()
+    } else if node.effects.contains(Effect::Files) {
+        context.held_files(node).unwrap_or_else(|| reason(node.effects).into())
+    } else {
+        reason(node.effects).into()
+    };
+    format!("'{id}' was not run: {why}. Nothing here can ask for your approval")
+}
+
+impl DecisionContext {
+    /// The file an operation is held back by at Full access, and how to let it through.
+    fn held_files(&self, _node: &Node) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use super::protected_files::{Held, held_place};
+            Some(match held_place(_node, &self.protected_roots) {
+                Held::No => return None,
+                Held::Unlisted => {
+                    let path = _node.params.get("path").and_then(serde_json::Value::as_str);
+                    match path {
+                        Some(path)
+                            if _node.id() == "layer.addData"
+                                && _node.params.get("qgisStyle").and_then(serde_json::Value::as_bool) != Some(false)
+                                && crate::cmd::qgis::takes_style_beside(std::path::Path::new(path)) =>
+                        {
+                            format!(
+                                "a QGIS style (.qml) beside {path} would be read too, and the pictures a style names may be anywhere on this computer; add it with \"qgisStyle\": false to leave the style unread"
+                            )
+                        }
+                        _ => "RustGIS can't list every file it would read or write before it runs; run it in the RustGIS app or with rustgis-cli run".into(),
+                    }
+                }
+                Held::UnknownRoots => "RustGIS couldn't list its own settings and plugin folders to check the files against".into(),
+                Held::Protected(path) => format!("{} is in, or links into, RustGIS's own settings, data or plugin folders", path.display()),
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        None
+    }
+}
+
 /// Explains denial without exposing private source or account equality data.
 fn refusal(s: &Session, k: &Kind, n: &Node) -> String {
     match k {

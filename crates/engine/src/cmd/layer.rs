@@ -2194,17 +2194,50 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
 /// The files a local file's reader reads: List Layers in File's, and Add Data's before its style.
 /// Binds readers whose paths are fixed once the input file is known. Folder-based readers can
 /// discover additional files, even when the folder's name ends in a data file's extension.
-fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+fn file_inputs(context: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::Inputs::layers(std::iter::empty());
     let path = Path::new(s_req(p, "path")?);
     if !cfg!(target_arch = "wasm32") && path.is_file() {
         inputs.file_places = if delimited_or_workbook(path) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")) {
             Some(vec![path.to_path_buf()])
+        } else if native_raster(path) {
+            // The policy lets the user's own call read any file, so their Add Data doesn't list the
+            // folder where it is dispatched; the read does that in the background.
+            if context.policy_user() { None } else { raster_file_places(path) }
         } else {
             super::whole::direct_file_places(path)
         };
     }
     Ok(inputs)
+}
+
+/// A raster RustGIS reads itself ([`rustgis_data::raster::READ_EXTENSIONS`]: not a PDF's page,
+/// nor a file read through GDAL).
+fn native_raster(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| rustgis_data::raster::READ_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// The files a native raster read opens: the raster and the files of its base name beside it, in
+/// whichever case the folder spells them (its `.aux.xml`, world file and `.prj`). A sidecar made
+/// later is in the same folder, which the raster's own path binds (#3985). `None` for a folder too
+/// large to list.
+fn raster_file_places(path: &Path) -> Option<Vec<std::path::PathBuf>> {
+    const MAX_LISTED: usize = 100_000;
+    let stem = format!("{}.", path.file_stem()?.to_string_lossy().to_lowercase());
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut places = vec![path.to_path_buf()];
+    for (listed, entry) in std::fs::read_dir(dir).ok()?.enumerate() {
+        if listed >= MAX_LISTED {
+            return None;
+        }
+        let entry = entry.ok()?;
+        if entry.file_name().to_string_lossy().to_lowercase().starts_with(&stem) {
+            places.push(dir.join(entry.file_name()));
+        }
+    }
+    Some(places)
 }
 
 /// Add Data's files: its reader's ([`file_inputs`]), unlisted when it may read a QGIS style beside
