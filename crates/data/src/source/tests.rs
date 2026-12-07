@@ -1728,7 +1728,8 @@ fn a_flatgeobuf_headers_system_is_read_as_a_geopackage_rows_is() {
 
 /// A GeoPackage row's coordinate epoch (the `epoch` column GeoPackage 1.4's `gpkg_crs_wkt_1_1`
 /// extension adds) isn't kept, which the desktop and browser readers both say, coded
-/// `dropped.epoch`. A row without the column, or with a null epoch, says nothing.
+/// `dropped.epoch`, with the value as it is written: a real, a whole number, or text that isn't a
+/// number. A row without the column, or with a null epoch, says nothing.
 #[test]
 fn a_gpkg_coordinate_epoch_is_said_to_be_dropped() {
     let p = dir().join("epoch.gpkg");
@@ -1743,13 +1744,17 @@ fn a_gpkg_coordinate_epoch_is_said_to_be_dropped() {
     write_custom_srs_gpkg(&p, "CUSTOM", 0, ORIGEN_NACIONAL);
     assert_eq!(notes(&p), [vec![], vec![]]);
     let c = rusqlite::Connection::open(&p).unwrap();
-    c.execute("ALTER TABLE gpkg_spatial_ref_sys ADD COLUMN epoch DOUBLE", []).unwrap();
+    // Declared without a type, so each value stays as it is written, as another writer may leave it.
+    c.execute("ALTER TABLE gpkg_spatial_ref_sys ADD COLUMN epoch", []).unwrap();
     assert_eq!(notes(&p), [vec![], vec![]]);
-    c.execute("UPDATE gpkg_spatial_ref_sys SET epoch = 2021.5", []).unwrap();
-    for said in notes(&p) {
-        let [(code, text)] = said.as_slice() else { panic!("{said:?}") };
-        assert_eq!(*code, Some(crate::loss::LossCode::DroppedEpoch));
-        assert!(text.contains("srs_id 300001") && text.contains("(2021.5)"), "{text}");
+    for (value, shown) in [(rusqlite::types::Value::Real(2021.5), "(2021.5)"), (2021i64.into(), "(2021)"), ("x".to_string().into(), "(x)")]
+    {
+        c.execute("UPDATE gpkg_spatial_ref_sys SET epoch = ?1", [value]).unwrap();
+        for said in notes(&p) {
+            let [(code, text)] = said.as_slice() else { panic!("{shown}: {said:?}") };
+            assert_eq!(*code, Some(crate::loss::LossCode::DroppedEpoch));
+            assert!(text.contains("srs_id 300001") && text.contains(shown), "{text}");
+        }
     }
 }
 

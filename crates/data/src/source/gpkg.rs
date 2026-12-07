@@ -267,10 +267,12 @@ impl GpkgSource {
                     Ok(ValueRef::Real(x)) if x.fract() == 0.0 && x.abs() < 9e15 => Some(x as i64),
                     _ => None,
                 };
+                // Any value but null, as it is written: a number, or text or bytes that may not be one.
                 let epoch = match r.get_ref("epoch") {
-                    Ok(ValueRef::Real(x)) => Some(x),
-                    Ok(ValueRef::Integer(i)) => Some(i as f64),
-                    _ => None,
+                    Ok(ValueRef::Real(x)) => Some(x.to_string()),
+                    Ok(ValueRef::Integer(i)) => Some(i.to_string()),
+                    Ok(ValueRef::Text(t) | ValueRef::Blob(t)) => Some(String::from_utf8_lossy(t).into_owned()),
+                    Ok(ValueRef::Null) | Err(_) => None,
                 };
                 Ok(super::GpkgSrs {
                     organization: text("organization"),
