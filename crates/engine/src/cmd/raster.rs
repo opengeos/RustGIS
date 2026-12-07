@@ -501,6 +501,7 @@ fn add_raster_with_reason(
         layer.placement = Some(bbox);
         laid = Some(bbox);
     }
+    layer.choose_default_rgb();
     if let Some(d) = layer.data.clone()
         && s.raster_defaults != RasterDefaults::default()
         && layer.style == RasterStyle::default_for(&d)

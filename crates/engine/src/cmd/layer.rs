@@ -7012,17 +7012,16 @@ pub(crate) fn cog_tile_where(t: &rustgis_map::tiles::TileLayer, address: &str) -
 /// as the layer is added, or once its header lands ([`Session::notice_landed_rasters`]).
 pub(crate) fn cog_tile_losses(info: &crate::render::rustgis_tiles::cog::Info) -> Vec<rustgis_data::loss::Note> {
     let l = &info.layout;
-    let named = l
-        .described
-        .as_ref()
-        .is_some_and(|d| d.bands.iter().any(|b| b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some()));
+    let named = l.described.as_ref().is_some_and(|d| {
+        d.bands.iter().any(|b| b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some() || b.rgb_channel.is_some())
+    });
     let mut said: Vec<rustgis_data::loss::Note> = l.lost.to_vec();
     said.extend(l.described.iter().flat_map(|d| d.lost.iter().map(|x| x.clone().prefixed(rustgis_data::raster::pam::GDAL_METADATA))));
     // Its tiles are drawn as stored: a band scale its header or its sidecar gives isn't applied.
     said.extend(rustgis_data::raster::cog::scales_not_applied(l));
     if named {
         said.push(rustgis_data::loss::Note::plain(
-            "drawn in place without its band names, class names or wavelengths: a window (\"bbox\") reads them",
+            "drawn in place without its band names, class names, wavelengths or RGB interpretations: a window (\"bbox\") reads them",
         ));
     }
     said

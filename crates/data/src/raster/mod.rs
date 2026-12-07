@@ -942,6 +942,8 @@ pub(crate) const NODATA_WHOLE_CASES: &[(&str, [i64; 4], u64, u64)] = &[
 #[derive(Clone)]
 pub struct Band {
     pub name: String,
+    /// An explicit RGB channel from GDAL band metadata, separate from its description.
+    pub rgb_channel: Option<RgbChannel>,
     pub data: Vec<f32>,
     pub stats: BandStats,
     /// The names of the band's classes, by value, from GDAL's `.aux.xml` sidecar (see
@@ -950,6 +952,30 @@ pub struct Band {
     /// The band's central wavelength in nanometres, from GDAL's metadata (the file's tag or its
     /// sidecar, [`pam::wavelength_nm`]); `None` when the file gives none.
     pub wavelength: Option<f64>,
+}
+
+/// A colour interpretation or literal band name identifying one visible channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RgbChannel {
+    Red,
+    Green,
+    Blue,
+}
+
+impl RgbChannel {
+    /// Recognizes whole colour names, independent of case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("red") {
+            Some(Self::Red)
+        } else if name.eq_ignore_ascii_case("green") {
+            Some(Self::Green)
+        } else if name.eq_ignore_ascii_case("blue") {
+            Some(Self::Blue)
+        } else {
+            None
+        }
+    }
 }
 
 impl Band {
@@ -1118,13 +1144,14 @@ pub(crate) fn band_name_of(r: &Raster, band: usize) -> Option<&str> {
 }
 
 /// GDAL's metadata tag (42112) for the bands `bands` of `r`, written as samples in that order:
-/// their names and wavelengths, and the first one's class names. Both GeoTIFF writers take it
-/// from here.
+/// their names, RGB interpretations and wavelengths, and the first band's class names.
+/// Both GeoTIFF writers take it from here.
 pub(crate) fn gdal_metadata_of(r: &Raster, bands: &[usize]) -> Option<String> {
     let names: Vec<Option<&str>> = bands.iter().map(|b| band_name_of(r, *b)).collect();
     let wavelengths: Vec<Option<f64>> = bands.iter().map(|b| r.bands.get(*b).and_then(|b| b.wavelength)).collect();
     let first = bands.first().and_then(|b| r.bands.get(*b)).map_or(&[][..], |b| &b.classes[..]);
-    pam::gdal_metadata(&names, first, &wavelengths)
+    let colours: Vec<_> = bands.iter().map(|b| r.bands.get(*b).and_then(|b| b.rgb_channel)).collect();
+    pam::gdal_metadata(&names, first, &wavelengths, &colours)
 }
 
 /// Text for a TIFF ASCII tag, which holds 7-bit ASCII only: control characters (a NUL would end
@@ -1262,7 +1289,14 @@ impl Raster {
             .into_iter()
             .zip(stats)
             .enumerate()
-            .map(|(i, (data, stats))| Band { name: format!("Band {}", i + 1), stats, data, classes: Vec::new(), wavelength: None })
+            .map(|(i, (data, stats))| Band {
+                name: format!("Band {}", i + 1),
+                stats,
+                data,
+                classes: Vec::new(),
+                wavelength: None,
+                rgb_channel: None,
+            })
             .collect();
         let mut r = Raster {
             name: name.into(),
@@ -1321,13 +1355,18 @@ impl Raster {
         use crate::loss::{LossCode, Note};
         // Each with its code, named by where it came from.
         self.lost.extend(pam.lost.iter().map(|l| l.clone().prefixed(from)));
-        // Names and wavelengths for bands the raster doesn't have have nowhere to go, nor do scales.
+        // Band metadata for bands the raster doesn't have has nowhere to go.
         let outside_bands = || pam.bands.iter().filter(|b| b.band == 0 || b.band > self.bands.len());
-        let beyond = outside_bands().filter(|b| b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some()).count();
+        let beyond = outside_bands()
+            .filter(|b| b.description.is_some() || b.rgb_channel.is_some() || !b.categories.is_empty() || b.wavelength.is_some())
+            .count();
         if beyond > 0 {
             self.lost.push(Note::loss(
                 LossCode::DroppedValue,
-                format!("{from}: names or wavelengths for {beyond} band(s) it doesn't have (it has {}) left out", self.bands.len()),
+                format!(
+                    "{from}: names, RGB channels or wavelengths for {beyond} band(s) it doesn't have (it has {}) left out",
+                    self.bands.len()
+                ),
             ));
         }
         let scales_beyond = outside_bands().filter(|b| b.scaling().is_some()).count();
@@ -1417,6 +1456,9 @@ impl Raster {
             let p = pam.band(i + 1);
             if let Some(d) = p.and_then(|p| p.description.as_ref()) {
                 band.name = d.clone();
+            }
+            if let Some(channel) = p.and_then(|p| p.rgb_channel) {
+                band.rgb_channel = Some(channel);
             }
             // A table's names don't replace those the file's own metadata gave.
             if let Some(p) = p.filter(|p| !p.categories.is_empty()) {
@@ -3423,7 +3465,8 @@ pub(crate) mod tests {
         assert!(
             one.lost.iter().any(|note| {
                 note.loss == Some(crate::loss::LossCode::DroppedValue)
-                    && note.text == "its .aux.xml sidecar: names or wavelengths for 1 band(s) it doesn't have (it has 1) left out"
+                    && note.text
+                        == "its .aux.xml sidecar: names, RGB channels or wavelengths for 1 band(s) it doesn't have (it has 1) left out"
             }),
             "{:?}",
             one.lost

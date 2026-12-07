@@ -53,6 +53,7 @@ pub struct PamBand {
     /// The band's number, from 1.
     pub band: usize,
     pub description: Option<String>,
+    pub rgb_channel: Option<super::RgbChannel>,
     pub nodata: Option<f64>,
     pub(crate) nodata_exact: Option<super::Exact>,
     pub stats: Option<Stats>,
@@ -655,9 +656,14 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
             twice += 1;
             continue;
         }
+        let interpretation = b.children().find(|n| n.has_tag_name("ColorInterp"));
+        let rgb_channel = interpretation.and_then(|n| n.text()).and_then(super::RgbChannel::from_name);
         // The other supported or separately reported records are handled below.
         for record in b.children().filter(|n| n.is_element()) {
             let tag = record.tag_name().name();
+            if Some(record) == interpretation && rgb_channel.is_some() {
+                continue;
+            }
             if !matches!(
                 tag,
                 "Description"
@@ -758,6 +764,7 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         pam.bands.push(PamBand {
             band,
             description,
+            rgb_channel,
             nodata,
             nodata_exact,
             stats,
@@ -1056,6 +1063,27 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
             twice += 1;
         }
     }
+    // A colour interpretation does not replace the band's description.
+    let mut colours = std::collections::BTreeMap::new();
+    let mut unread_colours = 0;
+    for item in root.children().filter(|n| n.has_tag_name("Item") && n.attribute("role") == Some("colorinterp")) {
+        let band = item
+            .attribute("sample")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|s| s.checked_add(1))
+            .filter(|n| *n <= MAX_BANDS);
+        if let Some((band, colour)) = band.zip(item.text().and_then(super::RgbChannel::from_name))
+            && let std::collections::btree_map::Entry::Vacant(slot) = colours.entry(band)
+        {
+            slot.insert(colour);
+        } else {
+            unread_colours += 1;
+        }
+    }
+    for band in &mut pam.bands {
+        band.rgb_channel = colours.remove(&band.band);
+    }
+    pam.bands.extend(colours.into_iter().map(|(band, colour)| PamBand { band, rgb_channel: Some(colour), ..PamBand::default() }));
     let (odd_wavelengths, other_wavelengths, units_again) = read_wavelengths(root, &mut pam);
     let (odd_scales, scales_again, not_numbers) = read_scales(root, &mut pam);
     if not_numbers > 0 {
@@ -1093,11 +1121,12 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
     let unread = root
         .children()
         .filter(|n| n.has_tag_name("Item") && (n.attribute("sample").is_some() || n.attribute("role").is_some()))
-        .filter(|n| !matches!(n.attribute("role"), Some("description" | "scale" | "offset")))
+        .filter(|n| !matches!(n.attribute("role"), Some("description" | "scale" | "offset" | "colorinterp")))
         .filter(|n| n.attribute("name").is_none_or(|name| !name.starts_with("CLASS_") && !name.starts_with("STATISTICS_")))
         // Wavelengths, a band's, are read (one that isn't a length is counted with them).
         .filter(|n| n.attribute("sample").is_none() || n.attribute("name").is_none_or(|name| !is_wavelength_item(name)))
         .count();
+    let unread = unread + unread_colours;
     if unread > 0 {
         pam.lost.push(format!("{unread} band item(s) not read: left out"));
     }
@@ -1288,8 +1317,14 @@ pub fn xml_cannot_hold(c: char) -> bool {
 /// as a space: names read from GDAL's metadata never hold one, since XML can't.
 ///
 /// Each band's wavelength in `wavelengths` (nanometres, in the order of `descriptions`) is written
-/// as GDAL's `CENTRAL_WAVELENGTH_UM`, in micrometres, in its `IMAGERY` domain.
-pub fn gdal_metadata(descriptions: &[Option<&str>], classes: &[String], wavelengths: &[Option<f64>]) -> Option<String> {
+/// as GDAL's `CENTRAL_WAVELENGTH_UM`, in micrometres, in its `IMAGERY` domain. RGB
+/// interpretations are written as `COLORINTERP` band items.
+pub fn gdal_metadata(
+    descriptions: &[Option<&str>],
+    classes: &[String],
+    wavelengths: &[Option<f64>],
+    colours: &[Option<super::RgbChannel>],
+) -> Option<String> {
     let mut items = String::new();
     let mut put = |open: String, name: &str| {
         items.push_str(&open);
@@ -1309,6 +1344,16 @@ pub fn gdal_metadata(descriptions: &[Option<&str>], classes: &[String], waveleng
         if let Some(d) = d.map(str::trim).filter(|d| !d.is_empty()) {
             put(format!("<Item name=\"DESCRIPTION\" sample=\"{sample}\" role=\"description\">"), d);
         }
+    }
+    for (sample, colour) in colours.iter().enumerate() {
+        use super::RgbChannel::{Blue, Green, Red};
+        let name = match colour {
+            Some(Red) => "Red",
+            Some(Green) => "Green",
+            Some(Blue) => "Blue",
+            None => continue,
+        };
+        put(format!("<Item name=\"COLORINTERP\" sample=\"{sample}\" role=\"colorinterp\">"), name);
     }
     for (value, name) in classes.iter().enumerate() {
         if !name.trim().is_empty() {
@@ -1353,16 +1398,16 @@ mod tests {
     #[test]
     fn band_and_class_names_written_are_read_back() {
         let classes = vec![String::new(), "Floresta & savana".into(), String::new(), "Formação <campestre>".into()];
-        let xml = gdal_metadata(&[Some("classe_mapbiomas"), None], &classes, &[]).unwrap();
+        let xml = gdal_metadata(&[Some("classe_mapbiomas"), None], &classes, &[], &[]).unwrap();
         assert!(xml.is_ascii(), "{xml}");
         let pam = parse_gdal_metadata(&xml).unwrap();
         assert_eq!(pam.band(1).unwrap().categories, classes);
         assert_eq!(pam.band(1).unwrap().description.as_deref(), Some("classe_mapbiomas"));
         assert!(pam.band(2).is_none() && pam.lost.is_empty(), "{pam:?}");
         // Nothing named, no document.
-        assert_eq!(gdal_metadata(&[None, Some(" ")], &[String::new(), " ".into()], &[None, Some(f64::NAN)]), None);
+        assert_eq!(gdal_metadata(&[None, Some(" ")], &[String::new(), " ".into()], &[None, Some(f64::NAN)], &[]), None);
         // A character XML can't hold is written as a space, so the document still reads.
-        let xml = gdal_metadata(&[Some("a\u{1}b")], &[], &[]).unwrap();
+        let xml = gdal_metadata(&[Some("a\u{1}b")], &[], &[], &[]).unwrap();
         assert_eq!(parse_gdal_metadata(&xml).unwrap().band(1).unwrap().description.as_deref(), Some("a b"));
     }
 
@@ -2009,7 +2054,7 @@ mod tests {
     /// Wavelengths written (as GDAL's `CENTRAL_WAVELENGTH_UM`) are read back as they were.
     #[test]
     fn wavelengths_written_are_read_back() {
-        let xml = gdal_metadata(&[None, None, Some("SWIR 2")], &[], &[Some(482.5), None, Some(2200.0)]).unwrap();
+        let xml = gdal_metadata(&[None, None, Some("SWIR 2")], &[], &[Some(482.5), None, Some(2200.0)], &[]).unwrap();
         assert!(xml.contains(r#"name="CENTRAL_WAVELENGTH_UM" sample="0" domain="IMAGERY">0.4825<"#), "{xml}");
         let pam = parse_gdal_metadata(&xml).unwrap();
         assert_eq!(pam.band(1).and_then(|b| b.wavelength), Some(482.5));

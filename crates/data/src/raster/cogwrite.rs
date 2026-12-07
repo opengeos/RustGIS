@@ -1579,6 +1579,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         for (b, tb) in r.bands.iter_mut().zip(&t.bands) {
             b.name.clone_from(&tb.name);
             b.wavelength = tb.wavelength;
+            b.rgb_channel = tb.rgb_channel;
         }
         Ok((info, Some(r)))
     }

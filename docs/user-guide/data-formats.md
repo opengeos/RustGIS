@@ -184,22 +184,21 @@ and isn't written without them; the web app can't wait, so an export whose tiles
 says so and asks for the rest: export again once they are in (a large archive may take a few
 tries).
 
-Its first look is what the file's PhotometricInterpretation tag says:
+A new raster layer with at least three colour or data bands opens as an RGB composite. RustGIS
+uses RGB colour interpretations or literal band names (Red, Green, Blue), including metadata in a
+GeoTIFF or its `.aux.xml` sidecar. It chooses the nearest central wavelengths in the visible
+red, green and blue ranges for channels without a name or interpretation. When the metadata does
+not identify all three channels, RustGIS fills them from the available bands and reports the
+mapping. With no colour information, bands 1, 2 and 3 are shown as red, green and blue. Band
+numbers in names such as B4 do not identify a colour.
 
-- **RGB:** red, green and blue, with the alpha band if there is one. Bands past the colour ones
-  (an RGB and near-infrared orthophoto, say) are read too.
-- **Palette:** its colour table (Colormap).
-- **Grey (MinIsBlack, as most remote sensing images are):** the first band stretched in grey, or
-  three bands as red, green and blue. An alpha band is shown with it.
-- **Grey with 0 as white (MinIsWhite):** the same, with the stretch drawn the other way round (a
-  percent clip's low end is the dark one). Its values are the file's own: Identify, tools and exports give them as stored.
+A palette image uses its colour table, and a greyscale image with fewer than three data bands
+stretches its first band. An alpha band supplies transparency. For greyscale with 0 as white
+(MinIsWhite), the grey stretch is reversed. Identify, tools and exports give the stored values.
+A palette image without its colour table is drawn in grey, and says so. You can change the
+band combination in the Symbology pane.
 
-In an image with more bands (an 8-band multispectral image, say) you pick the combination in the
-Symbology pane, as for any raster. GeoTIFF files follow the same rule and have every band too (an
-RGB and near-infrared file has four), and so do other rasters without colours of their own (Zarr
-stores, files read through GDAL): four or more bands open as the first in grey, where any three
-or more used to open as red, green and blue. A palette image without its colour table is drawn in
-grey, and says so. Planar files (bands stored apart), 8- to 64-bit integer and floating-point data,
+Planar files (bands stored apart), 8- to 64-bit integer and floating-point data,
 signed-byte data and bottom-up images work too. A tile may take up to 32 MiB once read, each value
 as 4 bytes (8 for 64-bit data): a 512-pixel tile holds up to 32 bands stored together (16 of 64-bit
 data), and each tile up to 16 MiB as stored. A file with larger tiles is refused, saying so. Written

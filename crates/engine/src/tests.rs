@@ -38705,12 +38705,10 @@ fn unnamed_cloud_optimised_geotiffs_are_read_in_place() {
     assert!(e.contains("not a data format"), "{e}");
 }
 
-/// A cloud-optimised GeoTIFF read in place is a raster layer like a file's: its first look is what
-/// its PhotometricInterpretation says (RGB in colour, a palette by its table, grey (MinIsBlack, as
-/// most remote sensing images are) as its first band, but three grey bands as red, green and
-/// blue), every band there for the raster commands and the Symbology pane to combine and stretch.
+/// A cloud-optimised GeoTIFF read in place gets the same default as a local raster. It draws
+/// three or more data bands in RGB, a palette by its table and a single data band in grey.
 #[test]
-fn cog_layers_are_rasters_styled_as_their_photometric_interpretation_says() {
+fn cog_layers_are_rasters_with_the_same_defaults_as_local_files() {
     use rustgis_data::raster::cog::{Example, example_with};
     use rustgis_map::raster::{RasterRenderer, Stretch};
     let e = Example { size: 512, tile: 256, ..Example::default() };
@@ -38719,7 +38717,7 @@ fn cog_layers_are_rasters_styled_as_their_photometric_interpretation_says() {
         ("Pan", Example { bands: 1, ..e }, 1, None),
         ("PanAlpha", Example { bands: 2, alpha: true, ..e }, 2, None),
         ("Grey3", Example { bands: 3, ..e }, 3, Some(rgb.clone())),
-        ("Multispectral", Example { bands: 8, ..e }, 8, None),
+        ("Multispectral", Example { bands: 8, ..e }, 8, Some(rgb.clone())),
         ("Rgb", Example { bands: 3, photometric: 2, ..e }, 3, Some(rgb.clone())),
         ("Rgbn", Example { bands: 4, photometric: 2, ..e }, 4, Some(rgb.clone())),
         ("RgbaNir", Example { bands: 5, photometric: 2, alpha: true, planar: true, ..e }, 5, Some(rgb.clone())),
@@ -39731,7 +39729,7 @@ fn in_place_cog_metadata_losses_are_preserved_and_said_once() {
     for (file, expected) in [
         (clean, Vec::new()),
         (lossy, vec!["384 entries, short of the 768", "1 CLASS_ item(s)"]),
-        (outside, vec!["names or wavelengths for 1 band(s) it doesn't have"]),
+        (outside, vec!["names, RGB channels or wavelengths for 1 band(s) it doesn't have"]),
     ] {
         let (base, _) = serve_ranges(file);
         let mut s = Session::new(Project::default());
@@ -40314,7 +40312,7 @@ fn a_tile_layer_says_its_wavelengths_need_a_window() {
     let mut s = Session::new(Project::default());
     let mark = s.notice_mark();
     s.run("layer.addUrl", &json!({"url": format!("{base}/cube-2020.tif"), "cube": true})).unwrap();
-    let tail = "drawn in place without its band names, class names or wavelengths: a window (\"bbox\") reads them";
+    let tail = "drawn in place without its band names, class names, wavelengths or RGB interpretations: a window (\"bbox\") reads them";
     let said = |s: &Session| s.notices_since(mark).iter().filter(|n| n.text.ends_with(tail)).count();
     assert_eq!(said(&s), 1, "{:?}", s.notices_since(mark));
     // Said as it was added, so not again as the map draws.
@@ -72066,4 +72064,143 @@ fn a_qgis_two_and_a_half_d_style_raises_a_projected_layer() {
         r["notes"].as_array().unwrap().iter().any(|n| n["layer"] == layer && n["text"].as_str().unwrap().contains("order-by"))
     };
     assert!(!ordered("houses") && !ordered("dem") && !ordered("tiles"), "raised, RustGIS paints by depth: {r}");
+}
+#[test]
+fn multiband_rasters_choose_an_rgb_default_when_added() {
+    use base64::Engine;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, RgbChannel, geotiff};
+    use rustgis_map::raster::{RasterRenderer, Stretch};
+
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 45.0, pixel_width: 0.01, pixel_height: -0.01 };
+    let tiff = |count, color, names: &[&str], waves: &[f64], interpretations: &[RgbChannel]| {
+        let pixels = (0..count).map(|b| (0..16).map(|i| (b * 100 + i) as f32).collect()).collect();
+        let mut r = Raster::new("scene", 4, 4, pixels, gt, Crs::LonLat, None, color, "UInt16").unwrap();
+        for (b, name) in r.bands.iter_mut().zip(names) {
+            b.name = (*name).into();
+        }
+        for (b, nm) in r.bands.iter_mut().zip(waves) {
+            b.wavelength = Some(*nm);
+        }
+        for (b, colour) in r.bands.iter_mut().zip(interpretations) {
+            b.rgb_channel = Some(*colour);
+        }
+        base64::engine::general_purpose::STANDARD.encode(geotiff::write_all(&r).unwrap())
+    };
+    let mut s = Session::new(Project::default());
+    let rgb = |red, green, blue| RasterRenderer::Rgb { red, green, blue };
+    let note = "its metadata does not identify all RGB channels, so bands 1, 2, and 3 are shown as red, green, and blue";
+    for (name, data, expected, assumed) in [
+        ("Named", tiff(4, ColorHint::Gray, &["NIR", " blue ", "RED", "Green"], &[], &[]), rgb(2, 3, 1), false),
+        ("Wavelengths", tiff(5, ColorHint::Gray, &[], &[840.0, 470.0, 665.0, 554.0, 442.0], &[]), rgb(2, 3, 4), false),
+        (
+            "Interpretations",
+            tiff(4, ColorHint::Gray, &["B1", "B2", "B3"], &[], &[RgbChannel::Green, RgbChannel::Blue, RgbChannel::Red]),
+            rgb(2, 0, 1),
+            false,
+        ),
+        ("Unlabelled", tiff(4, ColorHint::Gray, &[], &[], &[]), rgb(0, 1, 2), true),
+        ("Numbered", tiff(4, ColorHint::Gray, &["B1", "B2", "B3", "B4"], &[], &[]), rgb(0, 1, 2), true),
+    ] {
+        let mark = s.notice_mark();
+        s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": data, "name": name})).unwrap();
+        let style = &s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().style;
+        assert_eq!(style.renderer, expected, "{name}");
+        assert_eq!(style.stretch, Stretch::default(), "{name}");
+        let assumed_notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("does not identify all RGB")).collect();
+        if assumed {
+            assert_eq!(assumed_notes.len(), 1, "{name}");
+            assert_eq!(assumed_notes[0].text, format!("{name}: {note}"));
+            assert_eq!(assumed_notes[0].loss(), None);
+            assert!(!assumed_notes[0].error);
+        } else {
+            assert!(assumed_notes.is_empty(), "{name}: {assumed_notes:?}");
+        }
+    }
+    let mark = s.notice_mark();
+    let grey = |band| RasterRenderer::Stretch { band, ramp: rustgis_map::Ramp::gray(), invert: false };
+    s.run("layer.addDataBytes", &json!({"fileName": "Single.tif", "data": tiff(1, ColorHint::Gray, &[], &[], &[])})).unwrap();
+    assert_eq!(s.map().layer_by_name("Single").unwrap().raster.as_ref().unwrap().style.renderer, grey(0));
+    let palette = rustgis_data::raster::cog::example_with(&rustgis_data::raster::cog::Example {
+        size: 64,
+        tile: 16,
+        classes: true,
+        ..Default::default()
+    });
+    let palette = base64::engine::general_purpose::STANDARD.encode(palette);
+    s.run("layer.addDataBytes", &json!({"fileName": "Palette.tif", "data": palette})).unwrap();
+    assert_eq!(s.map().layer_by_name("Palette").unwrap().raster.as_ref().unwrap().style.renderer, RasterRenderer::Colormap);
+    let qml = r#"<qgis version="4.2.3" layerType="Raster"><pipe><rasterrenderer type="singlebandgray" grayBand="4"/></pipe></qgis>"#;
+    s.run(
+        "layer.addDataBytes",
+        &json!({
+            "fileName": "Styled.tif",
+            "data": tiff(4, ColorHint::Gray, &[], &[], &[]),
+            "qgisStyleText": qml
+        }),
+    )
+    .unwrap();
+    let styled = &s.map().layer_by_name("Styled").unwrap().raster.as_ref().unwrap().style;
+    assert!(matches!(styled.renderer, RasterRenderer::Stretch { band: 3, .. }));
+    assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("does not identify all RGB")));
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text": text})).unwrap();
+    assert_eq!(&reopened.map().layer_by_name("Styled").unwrap().raster.as_ref().unwrap().style, styled);
+    assert!(reopened.notices.iter().all(|n| !n.text.contains("does not identify all RGB")));
+}
+
+#[test]
+fn multiband_rasters_use_pam_colours_on_local_add() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::raster::RasterRenderer;
+    let dir = std::env::temp_dir().join(format!("rustgis-rgb-sidecar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Sidecar.tif");
+    std::fs::write(&path, example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() })).unwrap();
+    std::fs::write(
+        dir.join("Sidecar.tif.aux.xml"),
+        r#"<PAMDataset>
+        <PAMRasterBand band="1"><Description>B1</Description><ColorInterp>Blue</ColorInterp></PAMRasterBand>
+        <PAMRasterBand band="3"><Description>red</Description></PAMRasterBand>
+        <PAMRasterBand band="4"><Description>Green</Description></PAMRasterBand>
+    </PAMDataset>"#,
+    )
+    .unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let raster = s.map().layer_by_name("Sidecar").unwrap().raster.as_ref().unwrap();
+    assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 2, green: 3, blue: 0 });
+    assert_eq!(raster.data.as_ref().unwrap().bands[0].name, "B1");
+    assert!(s.notices.iter().all(|n| !n.text.contains("does not identify all RGB") && !n.text.contains("ColorInterp")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn multiband_rasters_choose_and_report_rgb_when_the_overview_lands() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::raster::RasterRenderer;
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif"), "name": "Cloud"})).unwrap();
+    draw_until(&mut s, |s| s.map().layer_by_name("Cloud").unwrap().raster.as_ref().unwrap().data.is_some());
+    let raster = s.map().layer_by_name("Cloud").unwrap().raster.as_ref().unwrap();
+    assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
+    s.notice_landed_rasters();
+    let notes: Vec<_> = s.notices.iter().filter(|n| n.text.starts_with("Cloud: its metadata does not identify all RGB")).collect();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].loss(), None);
+}
+
+#[test]
+fn multiband_rasters_keep_an_explicit_address_mapping() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::raster::RasterRenderer;
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 3, wavelengths: true, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif#bands=1,2,3"), "name": "Explicit"})).unwrap();
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif"), "name": "Automatic"})).unwrap();
+    let renderer = |name| s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().style.renderer.clone();
+    assert_eq!(renderer("Explicit"), RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
+    assert_eq!(renderer("Automatic"), RasterRenderer::Rgb { red: 2, green: 1, blue: 0 });
 }

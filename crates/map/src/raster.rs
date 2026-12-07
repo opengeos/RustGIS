@@ -126,6 +126,9 @@ pub struct RasterLayer {
     /// A Colormap fallback awaiting its one typed loss notice.
     #[serde(skip)]
     palette_lost: bool,
+    /// A new layer's RGB choice and its pending notice.
+    #[serde(skip)]
+    new_rgb: NewRgb,
     /// Whether its style has been checked by [`RasterLayer::say_stored_values`] since the layer was
     /// opened with a project (one made this session has nothing to check).
     #[serde(skip)]
@@ -143,6 +146,15 @@ pub struct RasterLayer {
     /// suppress implicit S3 and web-service credentials when true.
     #[serde(skip)]
     pub anonymous: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+enum NewRgb {
+    #[default]
+    Inactive,
+    Pending,
+    Explicit,
+    Assumed([usize; 3]),
 }
 
 /// Where the cells of a raster read by rows came from (#3055): a GRIB record's `url`, the
@@ -321,6 +333,7 @@ impl RasterLayer {
         self.opening = None;
         self.read_still = None;
         self.restyle = false;
+        self.new_rgb = NewRgb::Inactive;
         self.look = None;
         self.pixels_said = false;
         self.error_said = false;
@@ -399,6 +412,7 @@ impl RasterLayer {
             lost_said: false,
             look_lost: None,
             palette_lost: self.palette_lost,
+            new_rgb: NewRgb::Inactive,
             // One opened with its file missing is checked now, with the file found.
             values_checked: self.values_checked,
             dropped: Vec::new(),
@@ -461,6 +475,7 @@ impl RasterLayer {
             lost_said: false,
             look_lost: None,
             palette_lost: false,
+            new_rgb: NewRgb::Inactive,
             values_checked: true,
             dropped: Vec::new(),
             written: None,
@@ -524,6 +539,7 @@ impl RasterLayer {
             lost_said: false,
             look_lost: None,
             palette_lost: false,
+            new_rgb: NewRgb::Inactive,
             values_checked: true,
             dropped: Vec::new(),
             written: None,
@@ -581,6 +597,7 @@ impl RasterLayer {
             lost_said: false,
             look_lost: None,
             palette_lost: false,
+            new_rgb: NewRgb::Inactive,
             values_checked: true,
             dropped: Vec::new(),
             written: None,
@@ -624,7 +641,7 @@ impl RasterLayer {
             Some(d) => {
                 self.look_lost = RasterStyle::look_lost(&d, &look);
                 if let Some(style) = RasterStyle::for_look(&d, &look) {
-                    self.style = style;
+                    self.set_explicit_style(style);
                 }
             }
             None => self.look = Some(look),
@@ -917,6 +934,51 @@ impl RasterLayer {
         std::mem::take(&mut self.dropped)
     }
 
+    /// Applies an explicit style, including while the source's pixels are still arriving.
+    pub(crate) fn set_explicit_style(&mut self, style: RasterStyle) {
+        self.style = style;
+        self.restyle = false;
+        self.look = None;
+        self.new_rgb = NewRgb::Explicit;
+    }
+
+    /// Starts a newly added raster in RGB if it still has its original default style.
+    pub fn choose_default_rgb(&mut self) {
+        if matches!(self.new_rgb, NewRgb::Explicit) {
+            return;
+        }
+        match self.data.clone() {
+            Some(raster) if self.style == RasterStyle::default_for(&raster) => self.apply_default_rgb(&raster),
+            None if self.restyle => self.new_rgb = NewRgb::Pending,
+            _ => {}
+        }
+    }
+
+    fn apply_default_rgb(&mut self, raster: &Raster) {
+        if let Some((bands @ [red, green, blue], assumed)) = default_rgb(raster) {
+            let native_rgb = matches!(raster.color, ColorHint::Rgb { .. }) && bands == [0, 1, 2];
+            self.style.renderer = RasterRenderer::Rgb { red, green, blue };
+            self.style.stretch = if native_rgb && raster.data_type == "UInt8" { Stretch::None } else { Stretch::default() };
+            self.style.resampling = Resampling::Nearest;
+            self.new_rgb = if assumed { NewRgb::Assumed(bands) } else { NewRgb::Inactive };
+        }
+    }
+
+    /// Reports an assumed mapping once, after the command has applied any saved style.
+    pub fn assumed_rgb_unsaid(&mut self) -> Option<rustgis_data::loss::Note> {
+        let NewRgb::Assumed([red, green, blue]) = self.new_rgb else { return None };
+        self.new_rgb = NewRgb::Inactive;
+        matches!(self.style.renderer, RasterRenderer::Rgb { red: r, green: g, blue: b } if (r, g, b) == (red, green, blue)).then(|| {
+            format!(
+                "its metadata does not identify all RGB channels, so bands {}, {}, and {} are shown as red, green, and blue",
+                red + 1,
+                green + 1,
+                blue + 1
+            )
+            .into()
+        })
+    }
+
     /// What reading its pixels left out (`Raster::lost`) or repairing its style changed, the
     /// first time it is asked for after they landed, so it is said once: as the layer is added,
     /// as its project opens, or when they land later (the browser).
@@ -995,7 +1057,16 @@ impl RasterLayer {
                     let look = self.look.take();
                     self.look_lost = look.as_ref().and_then(|look| RasterStyle::look_lost(&raster, look));
                     let look = look.and_then(|look| RasterStyle::for_look(&raster, &look));
-                    self.style = look.unwrap_or_else(|| RasterStyle::default_for(&raster));
+                    match look {
+                        Some(style) => self.set_explicit_style(style),
+                        None => {
+                            self.style = RasterStyle::default_for(&raster);
+                            if matches!(self.new_rgb, NewRgb::Pending) {
+                                self.new_rgb = NewRgb::Inactive;
+                                self.apply_default_rgb(&raster);
+                            }
+                        }
+                    }
                 } else {
                     self.repair_style(&raster);
                 }
@@ -1081,6 +1152,7 @@ impl RasterLayer {
             lost_said: _,
             look_lost: _,
             palette_lost: _,
+            new_rgb: _,
             values_checked: _,
             dropped: _,
             written: _,
@@ -2708,7 +2780,8 @@ impl RasterStyle {
             || self.mask != RasterMask::default()
     }
 
-    /// The default look, as the file's PhotometricInterpretation says: the file's colours, RGB for
+    /// The initial style before a new layer chooses its RGB mapping. It follows the file's
+    /// PhotometricInterpretation: the file's colours, RGB for
     /// colour images and for grey ones of exactly three bands (most remote sensing images are
     /// grey, whatever their bands: three are taken as red, green and blue), black and white for
     /// one-bit grey (with or without alpha),
@@ -3554,6 +3627,58 @@ impl RasterLayer {
     }
 }
 
+/// Maps three distinct channels, preferring explicit interpretations, literal descriptions
+/// and the TIFF RGB order before wavelengths. Each wavelength must be in its channel's visible
+/// interval, so infrared bands and additional bands of one colour cannot stand in for another.
+fn default_rgb(raster: &Raster) -> Option<([usize; 3], bool)> {
+    use rustgis_data::raster::RgbChannel::{self, Blue, Green, Red};
+    let alpha = raster.color.alpha(raster.band_count()).map(|(band, _)| band);
+    if matches!(raster.color, ColorHint::Palette(_)) || raster.band_count() - usize::from(alpha.is_some()) < 3 {
+        return None;
+    }
+    let channels = [(Red, 650.0, 600.0..=750.0), (Green, 550.0, 500.0..=600.0), (Blue, 450.0, 380.0..=500.0)];
+    let available = |band, selected: &[Option<usize>; 3]| alpha != Some(band) && !selected.contains(&Some(band));
+    let mut selected = [None; 3];
+    for (i, (channel, _, _)) in channels.iter().enumerate() {
+        selected[i] = raster.bands.iter().enumerate().position(|(b, band)| available(b, &selected) && band.rgb_channel == Some(*channel));
+    }
+    for (i, (channel, _, _)) in channels.iter().enumerate() {
+        if selected[i].is_none() {
+            selected[i] = raster.bands.iter().enumerate().position(|(b, band)| {
+                available(b, &selected) && band.rgb_channel.is_none() && RgbChannel::from_name(&band.name) == Some(*channel)
+            });
+        }
+    }
+    for (i, (_, target, range)) in channels.iter().enumerate() {
+        if selected[i].is_some() {
+            continue;
+        }
+        selected[i] = if matches!(raster.color, ColorHint::Rgb { .. }) && available(i, &selected) {
+            Some(i)
+        } else {
+            raster
+                .bands
+                .iter()
+                .enumerate()
+                .filter_map(|(b, band)| {
+                    let nm = band.wavelength.filter(|nm| range.contains(nm))?;
+                    (available(b, &selected) && band.rgb_channel.is_none() && RgbChannel::from_name(&band.name).is_none())
+                        .then_some((b, (nm - target).abs()))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(b, _)| b)
+        };
+    }
+    let assumed = selected.contains(&None);
+    for i in 0..selected.len() {
+        if selected[i].is_none() {
+            selected[i] = if available(i, &selected) { Some(i) } else { (0..raster.band_count()).find(|b| available(*b, &selected)) };
+        }
+    }
+    let [red, green, blue] = selected;
+    Some(([red?, green?, blue?], assumed))
+}
+
 impl RasterLayer {
     /// Only owning address/path strings are offered; embedded bytes and render state stay opaque.
     pub(crate) fn output_slots(&self) -> Vec<(crate::LayerRole, &str, bool, bool)> {
@@ -3587,6 +3712,7 @@ impl RasterLayer {
             lost_said: _,
             look_lost: _,
             palette_lost: _,
+            new_rgb: _,
             values_checked: _,
             dropped: _,
             written: _,
