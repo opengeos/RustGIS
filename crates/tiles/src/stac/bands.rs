@@ -297,7 +297,9 @@ pub fn formula(text: &str) -> Result<Formula, String> {
             Token::Op(c) => expression.push(*c),
             Token::Name(n) => {
                 if tokens.get(i + 1) == Some(&Token::Op('(')) {
-                    return Err(format!("'{n}(' is a function: a formula takes numbers, band names, + - * / and brackets"));
+                    return Err(format!(
+                        "'{n}(' reads as a function, and a formula has none (write '*' between a band and a bracket): it takes numbers, band names, + - * / and brackets"
+                    ));
                 }
                 let at = match names.iter().position(|m| m.eq_ignore_ascii_case(n)) {
                     Some(at) => at,
@@ -332,6 +334,29 @@ pub fn formula(text: &str) -> Result<Formula, String> {
 /// Whether the bands hold every band a formula names ([`find`], or an asset's key).
 pub fn formula_offered(f: &Formula, bands: &[Band]) -> bool {
     f.names.iter().all(|n| find_key(bands, n).or_else(|| find(bands, n)).is_some())
+}
+
+/// Whether a formula can name a band so: a letter or `_`, then letters, digits and `_`.
+pub fn is_name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Why a formula can't be taken for these bands: it writes an asset's key that has a `-`, which is
+/// minus here (`nir-08` would be read as `nir - 8`, a wrong result without a word).
+pub fn hyphenated(text: &str, bands: &[Band]) -> Option<String> {
+    let text = text.to_ascii_lowercase();
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let key = bands.iter().map(|b| b.asset.as_str()).filter(|k| k.contains('-') && k.starts_with(|c: char| c.is_ascii_alphabetic())).find(
+        |k| {
+            let k = k.to_ascii_lowercase();
+            text.match_indices(&k).any(|(at, _)| {
+                let before = text.get(..at).and_then(|t| t.chars().next_back());
+                let after = text.get(at + k.len()..).and_then(|t| t.chars().next());
+                !part(before) && !part(after)
+            })
+        },
+    )?;
+    Some(format!("'{key}' can't be named in a formula, where '-' is minus: use the band's common name (or write spaces around a minus)"))
 }
 
 /// A formula's pieces.
@@ -919,12 +944,22 @@ mod tests {
     }
 
     #[test]
+    fn a_key_with_a_minus_in_it_is_refused_rather_than_read_as_subtraction() {
+        let bands = bands(&item(&[("nir", json!({"eo:bands": [{}]})), ("nir-08", json!({"eo:bands": [{}]}))]));
+        assert_eq!(bands.len(), 2);
+        assert!(hyphenated("NIR-08 * 2", &bands).is_some_and(|w| w.contains("'nir-08'")));
+        assert!(hyphenated("nir - 8", &bands).is_none());
+        assert!(hyphenated("nir-081", &bands).is_none());
+        assert!(is_name("B04") && !is_name("nir-08") && !is_name("10m"));
+    }
+
+    #[test]
     fn a_formula_that_is_not_arithmetic_over_bands_is_refused_with_why() {
         let said = |text: &str| formula(text).unwrap_err();
         assert!(said("  ").contains("enter a formula"));
         assert!(said("2 + 3").contains("names no band"));
-        assert!(said("sqrt(nir)").contains("'sqrt(' is a function"));
-        assert!(said("__proto__(nir)").contains("is a function"));
+        assert!(said("sqrt(nir)").contains("'sqrt(' reads as a function"));
+        assert!(said("__proto__(nir)").contains("reads as a function"));
         assert!(said("nir ^ 2").contains("'^' can't be used"));
         assert!(said("nir; red").contains("';' can't be used"));
         assert!(said("(nir - red").contains("isn't closed"));

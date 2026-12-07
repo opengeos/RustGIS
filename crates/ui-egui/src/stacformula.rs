@@ -124,7 +124,16 @@ fn change(app: &mut RustGisApp, apply: &dyn Fn(&mut Vec<(String, String)>)) -> R
 /// The saved formulas an item's bands can make, as (name, formula), for its Index menu.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn offered(saved: &[(String, String)], bands: &[sb::Band]) -> Vec<(String, String)> {
-    saved.iter().filter(|(_, f)| sb::formula(f).is_ok_and(|f| sb::formula_offered(&f, bands))).cloned().collect()
+    let takes = |f: &str| sb::hyphenated(f, bands).is_none() && sb::formula(f).is_ok_and(|f| sb::formula_offered(&f, bands));
+    saved.iter().filter(|(_, f)| takes(f)).cloned().collect()
+}
+
+/// The length of the layer an item's formula makes, "<item id> <name>", when it is over the 200
+/// characters `stac.addIndex` takes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn over_long(id: &str, name: &str) -> Option<usize> {
+    let layer = id.chars().count() + 1 + name.chars().count();
+    (layer > 200).then_some(layer)
 }
 
 /// Adds an item's index by a formula: `stac.addIndex` reads the files' windows on a thread of its
@@ -141,9 +150,7 @@ pub(crate) fn add(app: &mut RustGisApp, item: &Item, name: &str, formula: &str) 
 #[cfg(not(target_arch = "wasm32"))]
 fn problem(id: &str, name: &str, text: &str, bands: &[sb::Band]) -> Option<String> {
     let name = name.trim();
-    // The layer is "<item id> <name>", and `stac.addIndex` refuses a name over 200 characters.
-    let layer = id.chars().count() + 1 + name.chars().count();
-    if layer > 200 {
+    if let Some(layer) = over_long(id, name) {
         return Some(i18n::fmt(
             "The layer's name, the item's id and this name, is {n} characters: 200 is the most",
             &[("n", &layer.to_string())],
@@ -157,6 +164,9 @@ fn problem(id: &str, name: &str, text: &str, bands: &[sb::Band]) -> Option<Strin
     }
     if sb::INDICES.iter().any(|i| i.id.eq_ignore_ascii_case(name) || i.name.eq_ignore_ascii_case(name)) {
         return Some(tl!("That name is a built-in index's").to_string());
+    }
+    if let Some(why) = sb::hyphenated(text, bands) {
+        return Some(why);
     }
     let f = match sb::formula(text) {
         Ok(f) => f,
@@ -174,7 +184,8 @@ fn names(bands: &[sb::Band]) -> String {
     let names: Vec<&str> = bands
         .iter()
         .map(|b| if b.common.is_empty() { b.asset.as_str() } else { b.common.as_str() })
-        .filter(|n| seen.insert(*n))
+        // Only names a formula can write are offered.
+        .filter(|n| sb::is_name(n) && seen.insert(*n))
         .take(40)
         .collect();
     names.join(", ")

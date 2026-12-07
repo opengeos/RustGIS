@@ -205,7 +205,10 @@ mod desktop {
                 let ids: Vec<&str> = sb::INDICES.iter().map(|i| i.id).collect();
                 format!("unknown index '{id}' (the indices are {})", ids.join(", "))
             })?),
-            (None, Some(f)) => Asked::Formula(f.to_string(), sb::formula(f)?),
+            (None, Some(f)) => match sb::hyphenated(f, &all) {
+                Some(why) => return Err(why),
+                None => Asked::Formula(f.to_string(), sb::formula(f)?),
+            },
         };
         let (wanted, keys_first): (Vec<String>, bool) = match &what {
             Asked::Index(ix) => (ix.channels.iter().map(|c| (*c).to_string()).collect(), false),
@@ -508,6 +511,27 @@ mod desktop {
             .collect()
     }
 
+    /// The cells a box makes at a cell size in metres, as the windows are asked for.
+    fn window_cells(bbox: [f64; 4], cell: f64) -> u64 {
+        let [west, south, east, north] = bbox;
+        let mid = ((south + north) / 2.0).to_radians().cos().abs().max(0.01);
+        let across = |m: f64| (m / cell).ceil().max(1.0) as u64;
+        across((east - west).abs() * DEGREE_M * mid).saturating_mul(across((north - south).abs() * DEGREE_M))
+    }
+
+    /// Refuses, before any file is read, a read whose `f32` values pass `limit`: every band of every
+    /// file's window (all held at once), the stack's copy of each band picked, and the result. A cell
+    /// size finer than the files' own counts as asked, so it errs towards refusing.
+    pub(super) fn fits(cells: u64, file_bands: usize, picked: usize, limit: usize) -> Result<(), String> {
+        let values = cells.saturating_mul((file_bands + picked + 1) as u64);
+        if values > limit as u64 {
+            return Err(format!(
+                "{picked} bands over about {cells} cells need more memory than is free: zoom in or use a larger cell size"
+            ));
+        }
+        Ok(())
+    }
+
     /// The three windows, read, and put on one grid: the raster of three bands, and what to say.
     fn read_and_stack(
         name: &str,
@@ -531,6 +555,10 @@ mod desktop {
                 files.push((href.clone(), band.in_file.max(band.index) as usize));
             }
         }
+        // Planned from the memory left, before any file is read, for combinations and indices alike.
+        // The floor (256 MB of values) always takes three bands at the default window.
+        let file_bands = files.iter().map(|(_, n)| (*n).max(1)).sum();
+        fits(window_cells(bbox, cell.0), file_bands, picked.len(), rustgis_data::memory::planned(1 << 26, usize::MAX, 4))?;
         let read = read_windows(&files, bbox, cell, anonymous, signs)?;
         // What each file's read said, merged into one notice for a kind (see [`merge_notes`]).
         let mut windows: Vec<(String, WindowRaster)> = Vec::new();
@@ -596,16 +624,6 @@ mod desktop {
             .min_by(|x, y| x.transform.pixel_width.abs().total_cmp(&y.transform.pixel_width.abs()))
             .ok_or("a stack needs at least one band")?;
         let (w, h) = (finest.width as usize, finest.height as usize);
-        // A formula reads up to 16 bands (a combination, 3), each an f32 copy held at once with the
-        // windows read: the cells it may hold are planned from the memory left, never below the default
-        // window's, and past them it says how to get under (a smaller area or a coarser cell).
-        let cells = w.saturating_mul(h);
-        if cells > rustgis_data::memory::planned(1 << 23, usize::MAX, 4 * (sources.len() as u64 + 1)) {
-            return Err(format!(
-                "{} bands of {w} by {h} cells need more memory than is free: zoom in or use a larger cell size",
-                sources.len()
-            ));
-        }
         let mut bands: Vec<Vec<f32>> = Vec::with_capacity(sources.len());
         // Progress counts the rows of every band; each row looks at Cancel.
         rustgis_data::progress::begin(sources.len() * h);
@@ -734,7 +752,7 @@ mod desktop {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[expect(clippy::unwrap_used, reason = "a test module gated on more than `test`, which clippy's allow-unwrap-in-tests does not see")]
 mod tests {
-    use super::desktop::{auto_cell, index_look, note_kind, read_windows, stack};
+    use super::desktop::{auto_cell, fits, index_look, note_kind, read_windows, stack};
     use crate::render::rustgis_tiles::stac::bands::Band;
     use rustgis_data::loss::{LossCode, Note};
     use rustgis_data::raster::{ColorHint, GeoTransform, Raster, crs::Crs};
@@ -812,6 +830,14 @@ mod tests {
         float.data_type = "Float32".into();
         let (_, none) = stack("s", &names, &[(&a, &band(1.0, 0.0)), (&float, &plain)]).unwrap();
         assert!(!none.iter().any(|n| n.contains("no scale")), "reflectance as stored needs no note: {none:?}");
+    }
+
+    #[test]
+    fn a_read_too_large_for_memory_is_refused_before_any_file_is_read() {
+        // 100 cells of 3 file bands, 3 copies and the result: 700 values.
+        assert!(fits(100, 3, 3, 700).is_ok());
+        assert!(fits(100, 3, 3, 699).is_err_and(|e| e.contains("larger cell size")));
+        assert!(fits(u64::MAX, 16, 16, usize::MAX - 1).is_err());
     }
 
     #[test]
@@ -1067,7 +1093,7 @@ mod tests {
         assert!(err(with(formula("nir / red"), "index", json!("ndvi"))).contains("not both"));
         let e = err(formula("(nir - swir16) / nir"));
         assert!(e.contains("no band 'swir16'") && e.contains("it has"), "{e}");
-        assert!(err(formula("sqrt(nir)")).contains("is a function"));
+        assert!(err(formula("sqrt(nir)")).contains("reads as a function"));
         assert!(err(with(json!({}), "formula", json!("  "))).contains("give index"), "blank is not given");
     }
 

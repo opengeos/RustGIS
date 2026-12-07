@@ -2328,7 +2328,6 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                                     ));
                                 }
                                 // The user's saved formulas this item's bands can make, then Custom formula….
-                                let own = if public { crate::stacformula::offered(&saved_formulas, &all) } else { Vec::new() };
                                 if public && !all.is_empty() {
                                     ui.menu_button(tl!("Index"), |ui| {
                                         for (id, name) in &indices {
@@ -2337,6 +2336,8 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                                                 ui.close();
                                             }
                                         }
+                                        // Parsed only while the menu is open, not for every card on every frame.
+                                        let own = crate::stacformula::offered(&saved_formulas, &all);
                                         if !own.is_empty() {
                                             ui.separator();
                                         }
@@ -2431,7 +2432,12 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
     {
         if let Some((i, name, f)) = formula {
             let Some(item) = app.ui.stac.items.get(i).cloned() else { return };
-            crate::stacformula::add(app, &item, &name, &f);
+            // A saved name too long for this item opens the dialog, which says so, to shorten it.
+            if crate::stacformula::over_long(&item.id, &name).is_some() {
+                app.ui.stac.formula = Some(crate::stacformula::Dialog { item: i, id: item.id.clone(), name, text: f });
+            } else {
+                crate::stacformula::add(app, &item, &name, &f);
+            }
         }
         if let Some(i) = custom
             && let Some(item) = app.ui.stac.items.get(i)
