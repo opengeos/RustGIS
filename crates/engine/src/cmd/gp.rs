@@ -1727,6 +1727,9 @@ pub(crate) struct ReadNote {
     part: Option<(u32, u32)>,
     /// The count of values rounded is at most `rounded`: some were read twice or more.
     at_most: bool,
+    /// Some values were rounded that `rounded` doesn't count: rounded as they were read and again
+    /// as they were scaled, how many isn't known ([`rustgis_data::raster::Raster::rounded_some`]).
+    some: bool,
     /// What putting its values in physical units took away ([`tiled_read_losses`]).
     losses: rustgis_data::raster::ScaleCounts,
 }
@@ -1741,6 +1744,7 @@ impl ReadNote {
             overview,
             part: None,
             at_most: false,
+            some: r.rounded_some.contains(&true),
             losses: Default::default(),
         }
     }
@@ -1755,13 +1759,14 @@ impl ReadNote {
             overview,
             part: Some((r.width, r.height)),
             at_most: false,
+            some: r.rounded_some.contains(&true),
             losses: Default::default(),
         }
     }
 
     /// Of a file read at its full size in pieces, `rounded` of its values rounded as they were.
     pub(crate) fn rounded(name: &str, rounded: u64) -> ReadNote {
-        ReadNote { name: name.to_string(), rounded, overview: None, part: None, at_most: false, losses: Default::default() }
+        ReadNote { name: name.to_string(), rounded, overview: None, part: None, at_most: false, some: false, losses: Default::default() }
     }
 
     /// Its count of values rounded is at most the one said when `at_most`: a block read with a
@@ -1810,8 +1815,15 @@ pub(crate) fn tiled_read_losses(read: &[ReadNote]) -> Vec<LossMessage> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn tiled_read_notes(read: &[ReadNote], whose: &str) -> Vec<String> {
     let (mut rounded, mut overviews) = (Vec::new(), Vec::new());
-    for ReadNote { name, rounded: n, overview, part, at_most, .. } in read {
-        if *n > 0 {
+    for ReadNote { name, rounded: n, overview, part, at_most, some, .. } in read {
+        if *some {
+            // Rounded as they were read and again as they were scaled: how many isn't known.
+            rounded.push(if *n > 0 {
+                format!("{name} more than {n}, how many isn't known")
+            } else {
+                format!("{name} some, how many isn't known")
+            });
+        } else if *n > 0 {
             rounded.push(if *at_most { format!("{name} at most {n}") } else { format!("{name} {n}") });
         }
         if let Some(((w, h), (fw, fh))) = overview {

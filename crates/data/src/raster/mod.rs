@@ -2100,6 +2100,13 @@ pub fn chunk_size(path: &Path) -> Option<(u32, u32)> {
     geotiff::chunk_size(path)
 }
 
+/// Bits per sample the GeoTIFF at `path` stores (the most of any sample), which a part of it is
+/// decoded at before it is held as floats, whatever type a raster read from it says once its
+/// values are put in physical units ([`Raster::to_physical`]); `None` when it can't be read.
+pub fn stored_sample_bits(path: &Path) -> Option<u16> {
+    geotiff::sample_bits(path)
+}
+
 /// `part` of the GeoTIFF at `path`, as [`read_path`] reads the file but holding only that part,
 /// at the finest level whose part fits `max` samples: the full image when it does, read from the
 /// strips or tiles that hold it alone. The `.aux.xml` beside it is applied as it is to the whole

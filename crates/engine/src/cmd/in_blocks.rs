@@ -253,7 +253,14 @@ pub(crate) fn plan(s: &Session, input: &Input, out: &str) -> Result<Option<Block
 /// asks [`Reading::refused_in_script`] first, as [`plan`] does.
 pub(crate) fn plan_read(input: &Input) -> Option<Reading> {
     let (full, (layer, path)) = (too_large(input)?, input.file()?);
-    Some(Reading { input: input.clone(), layer: layer.to_string(), path: path.to_string(), full, nodata: Nodata::default() })
+    Some(Reading {
+        input: input.clone(),
+        layer: layer.to_string(),
+        path: path.to_string(),
+        full,
+        nodata: Nodata::default(),
+        stored_wide: std::cell::OnceCell::new(),
+    })
 }
 
 /// Whether the work can plan for `need` bytes more: within what a job may take now
@@ -284,6 +291,9 @@ pub(crate) struct Reading {
     path: String,
     full: (u32, u32),
     nodata: Nodata,
+    /// Whether its file stores 64-bit samples, read from its header when first asked
+    /// ([`Reading::part_fits`]).
+    stored_wide: std::cell::OnceCell<bool>,
 }
 
 impl Reading {
@@ -306,10 +316,17 @@ impl Reading {
 
     /// Whether a part of `cols` × `rows` of the file is read at its full size: its samples, every
     /// band's, within what a part read takes ([`rustgis_data::raster::max_samples`]), a 64-bit
-    /// sample counted twice, as it is decoded at its size before it is held as a float.
+    /// sample counted twice, as it is decoded at its size before it is held as a float. A layer in
+    /// physical units holds Float32 whatever its file stores, so its file's header says the width
+    /// (read once; a header that can't be read is counted as 64-bit).
     pub(crate) fn part_fits(&self, cols: u32, rows: u32) -> bool {
         let held = self.input.held();
-        let wide: u64 = if matches!(held.data_type.as_str(), "Float64" | "Int64" | "UInt64") { 2 } else { 1 };
+        let wide_held = matches!(held.data_type.as_str(), "Float64" | "Int64" | "UInt64");
+        let wide_stored = || {
+            !held.applied_scales.is_empty()
+                && *self.stored_wide.get_or_init(|| rustgis_data::raster::stored_sample_bits(Path::new(&self.path)).is_none_or(|b| b >= 64))
+        };
+        let wide: u64 = if wide_held || wide_stored() { 2 } else { 1 };
         let samples = u64::from(cols).saturating_mul(u64::from(rows)).saturating_mul(held.band_count().max(1) as u64).saturating_mul(wide);
         samples <= rustgis_data::raster::max_samples() as u64
     }
@@ -414,6 +431,7 @@ impl Blocks {
             path: self.path.clone(),
             full: self.full,
             nodata: self.nodata.clone(),
+            stored_wide: std::cell::OnceCell::new(),
         }
     }
 

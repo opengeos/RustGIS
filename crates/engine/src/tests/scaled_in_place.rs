@@ -291,3 +291,75 @@ fn values_scaled_onto_no_data_in_place_are_said() {
     let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedValue)).collect();
     assert!(said.len() == 1 && said[0].text.contains("scaled onto the no-data value"), "{said:?}");
 }
+
+/// A file read in place whose values were rounded as they were read and again as they were scaled
+/// (Int32 values past 2²⁴, scaled by 0.3) says so when a tool reads it, though how many isn't known.
+#[test]
+fn values_rounded_twice_in_place_are_said_when_a_tool_reads_them() {
+    let d = dir("twice");
+    let path = d.0.join("wide.tif");
+    let e = Example { size: 2048, tile: 512, wide: true, scaled: true, scale: Some(0.3), ..Example::default() };
+    std::fs::write(&path, example_with(&e)).unwrap();
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path.display().to_string(), "name": "aeti"})).unwrap();
+    }
+    assert!(raster(&s, "aeti").tiled && raster(&s, "aeti").scaled);
+    let zone = d.0.join("zone.geojson");
+    std::fs::write(
+        &zone,
+        r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"id": 1},
+            "geometry": {"type": "Polygon", "coordinates": [[[10.1, 45.1], [10.6, 45.1], [10.6, 45.6], [10.1, 45.6], [10.1, 45.1]]]}}]}"#,
+    )
+    .unwrap();
+    s.run("layer.addData", &json!({"path": zone.display().to_string(), "name": "zone"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("gp.run", &json!({"tool": "zonalStats", "params": {"raster": "aeti", "polygons": "zone", "output": "stats"}})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("rounded") && n.text.contains("how many isn't known")), "{notices:?}");
+}
+
+/// A file of 64-bit samples read in place in physical units (its overview Float32) is still read
+/// a block at a time in parts its stored width fits: a part fits half the samples it would were
+/// the file 32-bit.
+#[test]
+fn a_scaled_64_bit_file_is_read_in_parts_its_stored_width_fits() {
+    use crate::cmd::workflows::Input;
+    let d = dir("wide-parts");
+    let _past = BlocksPast::at(1000);
+    let mut parts = Vec::new();
+    for huge in [true, false] {
+        let path = d.0.join(format!("f{huge}.tif"));
+        std::fs::write(&path, example_with(&Example { size: 2048, tile: 512, huge, scaled: true, ..Example::default() })).unwrap();
+        let mut s = Session::new(Project::default());
+        {
+            let _held = HeldWhole::at(1_000_000);
+            s.run("layer.addData", &json!({"path": path.display().to_string(), "name": "aeti"})).unwrap();
+        }
+        let held = raster(&s, "aeti").data.clone().unwrap();
+        assert_eq!(held.data_type, "Float32", "huge {huge}");
+        let input = Input::of(&s, "aeti").unwrap();
+        let reading = crate::cmd::in_blocks::plan_read(&input).unwrap();
+        // A part of three quarters of what a part read takes, one band.
+        let side = ((rustgis_data::raster::max_samples() as f64 * 0.75).sqrt()) as u32;
+        parts.push(reading.part_fits(side, side));
+    }
+    assert_eq!(parts, vec![false, true], "64-bit stored samples count twice, 8-bit once");
+}
+
+/// Reads a block at a time a file past `max` samples on this thread while it lives.
+struct BlocksPast;
+
+impl BlocksPast {
+    fn at(max: usize) -> BlocksPast {
+        crate::cmd::in_blocks::BLOCKS_PAST.with(|c| c.set(Some(max)));
+        BlocksPast
+    }
+}
+
+impl Drop for BlocksPast {
+    fn drop(&mut self) {
+        crate::cmd::in_blocks::BLOCKS_PAST.with(|c| c.set(None));
+    }
+}
