@@ -49,7 +49,7 @@ pub(super) fn anchor_rows(
             let at = (e.x + e.w / 2.0, e.y + e.h / 2.0);
             match rustgis_engine::render::layout::anchor_at_page(layout, &app.session.project.maps, frame, at) {
                 Some(place) => update(app, json!({"anchor": {"frame": frame, "lon": place.x, "lat": place.y}})),
-                None => app.session.warn(tl!("The map frame shows no place there").to_string()),
+                None => app.session.warn(tl!("The map frame shows no place there: the element is not anchored").to_string()),
             }
         } else {
             app.session.warn(tl!("Put the element over a map frame to anchor it to its map").to_string());
