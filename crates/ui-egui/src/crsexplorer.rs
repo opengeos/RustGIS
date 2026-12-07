@@ -31,6 +31,9 @@ struct Explorer {
     picked_at: u64,
     found: Option<(Key, Arc<Vec<&'static Found>>)>,
     focus_search: bool,
+    /// Which opening of a dialog the box belongs to ([`crate::dialogs::Dialogs::opened`]), known
+    /// once the window is first drawn; a different one is another dialog.
+    dialog: Option<u64>,
 }
 
 fn state_id() -> Id {
@@ -54,6 +57,7 @@ pub(crate) fn open_for(ctx: &egui::Context, salt: &str, offer: Offer, current: &
     state.target = Some((salt.to_string(), offer));
     state.query.clear();
     state.picked = None;
+    state.dialog = None;
     let pass = ctx.cumulative_pass_nr();
     state.picked_at = pass;
     ctx.data_mut(|d| d.insert_temp(seen_id(salt), pass));
@@ -95,12 +99,21 @@ fn pick_is_stale(picked_at: u64, pass: u64) -> bool {
     pass > picked_at + PICK_PASSES
 }
 
+/// The passes a box may go undrawn before the window serving it closes: the window is drawn ahead of
+/// its dialog, so one is how long a closed dialog is still seen.
+const SEEN_PASSES: u64 = 1;
+
 /// Whether the box the window serves stopped being drawn (its dialog closed or changed): nothing
 /// would collect a system taken, so the window closes instead of offering a **Use** that does nothing.
 fn target_is_gone(ctx: &egui::Context, target: Option<&(String, Offer)>) -> bool {
     let Some((salt, _)) = target else { return false };
     let seen = ctx.data(|d| d.get_temp::<u64>(seen_id(salt))).unwrap_or(0);
-    pick_is_stale(seen, ctx.cumulative_pass_nr())
+    box_is_gone(seen, ctx.cumulative_pass_nr())
+}
+
+/// Whether a box last drawn in pass `seen` is gone by `pass`.
+fn box_is_gone(seen: u64, pass: u64) -> bool {
+    pass > seen + SEEN_PASSES
 }
 
 /// The systems that match `query`, as a box searches them; blank lists every one. `projected_only`:
@@ -147,10 +160,15 @@ fn window_title(target: Option<&(String, Offer)>) -> String {
 
 /// The window: search and the list on the left, the system's card on the right. Draws
 /// nothing while closed.
-pub(crate) fn show(ctx: &egui::Context) {
+pub(crate) fn show(ctx: &egui::Context, dialogs_opened: u64) {
     let mut st = load(ctx);
     if st.picked.is_some() && pick_is_stale(st.picked_at, ctx.cumulative_pass_nr()) {
         st.picked = None;
+    }
+    // Another dialog opened since the window did: its box is not the one that asked, though it may
+    // share the name and keep drawing without a pass between.
+    if st.open && *st.dialog.get_or_insert(dialogs_opened) != dialogs_opened {
+        st.open = false;
     }
     if st.open && target_is_gone(ctx, st.target.as_ref()) {
         st.open = false;
@@ -353,13 +371,32 @@ mod tests {
                     open_for(&ctx, "environment", Offer::Projected, "");
                     return;
                 }
-                show(&ctx);
+                show(&ctx, 0);
             },
             crate::RustGisApp::with_sample(),
         );
         gone.run_steps(12);
         assert!(!is_open(&gone.ctx), "closed once its box stopped being drawn");
         assert!(gone.query_by_label("Coordinate system of the geoprocessing environment").is_none());
+    }
+
+    #[test]
+    fn the_window_closes_when_another_dialog_opens_under_the_same_name() {
+        // The drawings of a drop, one after the other: the next dialog opens as one closes, its box
+        // drawn without a pass between, so the box never looks gone.
+        let mut h = window("dxf", Offer::All, vec2(1400.0, 900.0));
+        h.run_steps(4);
+        assert!(is_open(&h.ctx), "open for the first dialog");
+        h.state_mut().dialogs.opened += 1;
+        h.run_steps(2);
+        assert!(!is_open(&h.ctx), "the next dialog's Use is not for the one that asked");
+    }
+
+    #[test]
+    fn the_window_closes_within_a_pass_or_two_of_its_dialog_closing() {
+        // The window is drawn ahead of its dialog: the pass after the last draw is still the dialog's.
+        assert!(!box_is_gone(10, 10) && !box_is_gone(10, 11), "drawn this pass or the one before");
+        assert!(box_is_gone(10, 12), "a pass with no draw in between: gone");
     }
 
     #[test]
@@ -385,7 +422,7 @@ mod tests {
     ) -> egui_kittest::Harness<'static, crate::RustGisApp> {
         let mut opened = false;
         egui_kittest::Harness::builder().with_size(size).with_max_steps(64).build_ui_state(
-            move |ui, _app: &mut crate::RustGisApp| {
+            move |ui, app: &mut crate::RustGisApp| {
                 let ctx = ui.ctx().clone();
                 if !opened {
                     crate::theme::install_fonts(&ctx, &[], None);
@@ -395,7 +432,7 @@ mod tests {
                 }
                 let pass = ctx.cumulative_pass_nr();
                 ctx.data_mut(|d| d.insert_temp(seen_id(salt), pass));
-                show(&ctx);
+                show(&ctx, app.dialogs.opened);
             },
             crate::RustGisApp::with_sample(),
         )

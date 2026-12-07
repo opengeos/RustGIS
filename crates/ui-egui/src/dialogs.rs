@@ -51,6 +51,9 @@ impl MapOwner {
 
 #[derive(Default)]
 pub struct Dialogs {
+    /// How many times a dialog has been opened, so a window serving one dialog can tell it from the
+    /// next one that opens under the same name (the drawings of a drop, one after the other).
+    pub(crate) opened: u64,
     pub(crate) point_read: Option<PointRead>,
     pub(crate) point_focus: bool,
     /// Project Properties: the system text last read, and what was said of it (and whether that is
@@ -208,6 +211,7 @@ impl Dialogs {
 
     /// Opens a dialog on the current selection, capturing the target of CRS changes.
     pub fn open(&mut self, which: &str, s: &Session) -> Result<(), String> {
+        self.opened += 1;
         let active = s.active_layer.and_then(|id| s.map().layer(id));
         let name: &'static str = match which {
             "selectByAttributes" => "selectByAttributes",
@@ -404,7 +408,7 @@ fn is_source_target_error(error: &str) -> bool {
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     // From the app's first frame, so a dialog's first frame has the focus it began with.
     record_focus_at_pass_start(ctx);
-    crate::crsexplorer::show(ctx);
+    crate::crsexplorer::show(ctx, app.dialogs.opened);
     let Some(which) = app.dialogs.open else { return };
     if which == "calculateGeometry" {
         crate::geometrycalc::show(app, ctx);
