@@ -7,15 +7,16 @@ use std::sync::LazyLock;
 
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
-    Arrange, ArrowStyle, Background, CHART_BAR, CHART_BARS, CHART_OUTLINE, COLORBAR_TEXT_PT, ChartForm, ChartOrder, ChartOutline,
+    Anchor, Arrange, ArrowStyle, Background, CHART_BAR, CHART_BARS, CHART_OUTLINE, COLORBAR_TEXT_PT, ChartForm, ChartOrder, ChartOutline,
     ClassLabels, CoordFormat, ElementKind, ExtentIndicator, FeatureCounts, FontFamily, FrameShape, GRID_LABEL_PT, Grid, GridEdges,
-    GridKind, GridStyle, Guides, LAYOUT_TEXT_SIZE, LINE_SPACING, LayerNames, Layout, LegendFit, LegendLevel, LegendPatchShape, LegendSizes,
-    LegendStyles, LineDir, LineHead, MAX_CHART_BARS, MAX_CHART_DECIMALS, MAX_CHART_OUTLINE_WIDTH, MAX_COLORBAR_DECIMALS,
-    MAX_COLORBAR_TICKS, MAX_GRID_WIDTH, MAX_GUIDES, MAX_LEGEND_COLUMNS, MAX_LEGEND_LABEL_CHARS, MAX_LEGEND_LABELS, MAX_LINE_SPACING,
-    MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISION_VALUE, MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS, MAX_SECTIONS,
-    MAX_TICK_MM, MAX_UNIT_LABEL_CHARS, MIN_ELEMENT_MM, MIN_LINE_SPACING, MIN_SCALE_DIVISION_VALUE, MapSeries, Orientation, PAGES,
-    SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TABLE_TEXT_PT, TEXT_HALO_PT,
-    TextAlign, TextCase, TextHalo, TextVAlign, TickSide, UnitLabelPosition, fit_scale, line_angle, line_at_angle, line_length,
+    GridKind, GridStyle, Guides, LAYOUT_TEXT_SIZE, LINE_SPACING, LabelPosition, LayerNames, Layout, LegendFit, LegendLevel,
+    LegendPatchShape, LegendSizes, LegendStyles, LineDir, LineHead, MAX_CHART_BARS, MAX_CHART_DECIMALS, MAX_CHART_OUTLINE_WIDTH,
+    MAX_COLORBAR_DECIMALS, MAX_COLORBAR_TICKS, MAX_GRID_WIDTH, MAX_GUIDES, MAX_LEGEND_COLUMNS, MAX_LEGEND_LABEL_CHARS, MAX_LEGEND_LABELS,
+    MAX_LINE_SPACING, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISION_VALUE, MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS,
+    MAX_SECTIONS, MAX_TICK_MM, MAX_UNIT_LABEL_CHARS, MIN_ELEMENT_MM, MIN_LINE_SPACING, MIN_SCALE_DIVISION_VALUE, MapSeries, Orientation,
+    PAGES, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TABLE_TEXT_PT,
+    TEXT_HALO_PT, TextAlign, TextCase, TextHalo, TextVAlign, TickSide, UnitLabelPosition, fit_scale, line_angle, line_at_angle,
+    line_length,
 };
 use rustgis_map::report::StatKind;
 use rustgis_map::symbology::{Dash, MAX_DASH_STEP, MAX_DASH_STEPS};
@@ -109,7 +110,7 @@ pub fn commands() -> Vec<C> {
                 r#""veil"?: true (the default: when no shape of the legend fits, a map that runs on past the extent, with a long legend, has what is outside the extent veiled and its surrounds grouped there, at up to half the scale on a sheet) | false (never veiled, and drawn at its scale; the map may still move aside), "#,
                 r#""contextInLegend"?: false (the default: layers the placement takes as context around the data, polygons only outlined or, beside a layer drawn by classes or a raster, in one colour and running on past the frame, are left out of the legend, which a warning names) | true (the legend lists them), "#,
                 r#""northArrow"?: "auto" (the default: none when the extent spans 20° or more on its longer side, where the graticule gives north, which a warning says) | "always" | "none" | {"show"?: "auto" | "always", "style"?, "fill"?, "outline"? as layout.update takes a north arrow's}, "#,
-                r#""grid"?: "none" (no grid on the map frame, and no label strips inside it) | {a frame grid's options as layout.addElement takes them: type, crs, step, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, halo, haloColor, haloWidth; a graticule takes no crs, short or mgrs, a measured grid no format or hemisphere} over the default graticule (its step by the extent, labelled left and bottom, on a sheet all round); the label strips follow its labels, edges and labelSize (in points as given, not scaled with the sheet), and without a graticule the default reference names none and {grid} in a text reads "—", "#,
+                r#""grid"?: "none" (no grid on the map frame, and no label strips inside it) | {a frame grid's options as layout.addElement takes them: type, crs, step, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, labelPosition (only inside: the sheet leaves no room outside the frame), halo, haloColor, haloWidth; a graticule takes no crs, short or mgrs, a measured grid no format or hemisphere} over the default graticule (its step by the extent, labelled left and bottom, on a sheet all round); the label strips follow its labels, edges and labelSize (in points as given, not scaled with the sheet), and without a graticule the default reference names none and {grid} in a text reads "—", "#,
                 r#""scaleBar"?: "none" | {a scale bar's options as layout.update takes them: style, units, divisions, color, fill, textSize, decimals, subdivisions, divisionsBeforeZero, labelPosition, unitLabel, unitLabelPosition, fit, divisionValue; textSize in points as given, not scaled with the sheet} (none on a globe shown whole, whatever is asked), "#,
                 r#""legend"?: "none" (no legend; a colorbar keeps its box, and the answer's "legendColumns" is null) | {"title"?: text, "columns"?: 1 to 6 (that many; the placement picks 1 to 3 otherwise), "exclude"?: [layer names] (left out besides the context ones)}, "#,
                 r#""legendBox"?: "auto" (the default: over the map, the legend has no box where the map shows nothing under it but its light plain paper or water, with no layer, context, basemap shape or graticule line there and no veil; the answer's "legendBox" says whether it has one) | "always", "#,
@@ -220,6 +221,7 @@ pub fn commands() -> Vec<C> {
                 r##""align"?: "left"|"center"|"right", "##,
                 r##""letterSpacing"?: points, -5 to 50 (text, dynamicText), "##,
                 r##""rotation"?: degrees clockwise about the box's centre, 90 reading top to bottom and -90 bottom to top, kept within -180 to 180 (every kind but a map frame, a line and an arrow, which take none, nor does a grid, extent indicator or section), "##,
+                r##""anchor"?: {"frame": map frame id, "lon": degrees, "lat": degrees} (the centre of the element's box is drawn where that frame's map shows the point, so the element follows the map as the frame's centre, scale or bearing change; where the frame doesn't show the point the element isn't drawn; every kind but a map frame, a line, an arrow, a profile, a grid, an extent indicator or a section), "##,
                 r##""wrap"?: bool (text, dynamicText: broken into lines at spaces to fit the box's width when drawn, after its dynamic text is filled in, a word wider than the box broken across lines; default false, lines breaking only at the text's own line breaks; refused for other kinds), "##,
                 r##""halo"?: bool (grid: behind its labels and MGRS squares' names, default true, drawn as their usual white border; text, dynamicText: a halo behind its letters; scaleBar: behind its numbers and unit; northArrow: behind its N; kept as text in PDF and SVG; legend: behind all its texts, vector in PDF and SVG; default false), "haloColor"?: "#RRGGBB"|"#RRGGBBAA"|""|null (grid, text, dynamicText, scaleBar, northArrow, legend; ""/null: white or dark, whichever stands out from a text's or bar's "color", an arrow's "outline" or each level of a legend's texts), "haloWidth"?: points 0-10|null (grid, text, dynamicText, scaleBar, northArrow, legend: how far it reaches beyond the letters; default and null 1; held to its range; refused for other kinds), "##,
                 r##""valign"?: "top"|"middle"|"bottom" (text, dynamicText: where its block of lines sits down its box; default top; a block taller than its box is drawn from the top, its last lines left out, which a warning says; refused for other kinds), "##,
@@ -319,7 +321,7 @@ pub fn commands() -> Vec<C> {
                 r##""divisions"?: 1..10, at most 10 with divisionsBeforeZero together, more refused (scaleBar, whose "color" is its lines, dark divisions and labels, default #222222), "##,
                 r##""subdivisions"?: 0..10 (scaleBar: parts the first division after zero is cut into, not labelled; 0 or 1 leaves it whole), "##,
                 r##""divisionsBeforeZero"?: 0..2 (scaleBar: whole divisions left of zero, labelled with negatives, counted toward the ten in all with "divisions", more refused), "##,
-                r##""labelPosition"?: "above"|"below" (scaleBar: its division labels, default above), "##,
+                r##""labelPosition"?: "above"|"below" (scaleBar: its division labels, default above) or "inside"|"outside" (grid: its coordinate labels inside the map frame, the default, or on the page around it), "##,
                 r##""unitLabel"?: text, one line, up to 100 characters (scaleBar: the unit's name as printed, default its abbreviation; "" prints none), "##,
                 r##""unitLabelPosition"?: "afterLabels"|"afterBar"|"above"|"below" (scaleBar: default afterLabels, after the last label), "##,
                 r##""divisionValue"?: number|null (scaleBar: each division's length in the bar's units, metres with auto units, from 0.001 to 1e9: the bar has its divisions of exactly that length whatever its box's width, fit not read, and a bar longer than its box is drawn whole past its right edge with a warning giving the width it needs; null, the default, lets fit decide; refused for other kinds), "##,
@@ -350,6 +352,7 @@ pub fn commands() -> Vec<C> {
                 r##""align"?, "##,
                 r##""letterSpacing"?, "##,
                 r##""rotation"?: degrees clockwise, as in layout.addElement (refused for map frames, lines and arrows), "##,
+                r##""anchor"?: {"frame"?, "lon"?, "lat"?}|null (as in layout.addElement: the keys given over those it has, null for none; refused for map frames, lines, arrows and profiles), "##,
                 r##""wrap"?: bool (text, as in layout.addElement; refused for other elements), "##,
                 r##""halo"?: bool, "haloColor"?, "haloWidth"? (text, dynamicText, scaleBar, northArrow, legend, as in layout.addElement; turned off, its colour and width are kept; refused for other elements), "##,
                 r##""valign"?, "##,
@@ -467,8 +470,22 @@ pub fn commands() -> Vec<C> {
             if let Some(locked) = l.locked_in_removal(id).map(|e| e.id) {
                 unlocked(l, locked)?;
             }
+            // The elements that follow this frame keep the box they were set at, unanchored (#3925).
+            let unanchored: Vec<String> = l
+                .elements
+                .iter()
+                .filter(|e| e.id != id && e.kind.frame() != Some(id) && e.anchor.is_some_and(|a| a.frame == id))
+                .map(|e| format!("\"{}\" ({})", e.name, e.id))
+                .collect();
             if !l.remove(id) {
                 return Err(format!("no element {id}"));
+            }
+            if !unanchored.is_empty() {
+                let shown = unanchored.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+                let more = unanchored.len().saturating_sub(10);
+                let rest = if more > 0 { format!(" and {more} more") } else { String::new() };
+                let note = format!("Delete Element: {shown}{rest} followed the frame, and now keep the place they were set at, no longer anchored");
+                s.notify_loss(rustgis_data::loss::LossCode::DroppedAnchorUnlinked, note.into());
             }
             say_map_texts(s, &named);
             Ok(Value::Null)
@@ -484,6 +501,7 @@ pub fn commands() -> Vec<C> {
         C::new("layout.seriesRefresh", "Refresh Map Series", "Publish › Map Frames", |s, p| series_page(s, &json!({"layout": p.get("layout"), "page": "current"}))).inputs(series_page_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"layout"?}"#),
         C::new("layout.export", "Export Layout", "Publish › Output", |s, p| super::exports::write_here(s, p, "layout.export")).inputs(layout_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .export("Export Layout", export::export_work)
             .view()
             .params(r#"{"layout"?, "path": "*.png|*.pdf|*.svg" (PNG/SVG: current page; SVG: each element a group of its own; text and shapes as SVG, map frames and surrounds as vectors, rasters and tiles in them as pictures at dpi), "dpi"?: 72..600, "allPages"?: bool (PDF only; default true: every map series page, up to 500; false: the current page), "georeference"?: bool (PDF only; default true: map frames carry their coordinates, a GeoPDF; false: none), "pdf"?: {"layers"?: bool (default true: each element, and in a map frame each layer and its labels, a PDF layer that vector editors open as a layer; false: none), "text"?: "fonts" (default: text in its faces, embedded as subsets, editable in a vector editor; a face that can't be is set in outlines, and said)|"outlines" (glyphs as outlines, as print shops ask)}}"#),
         C::new("layout.save", "Save Layout File", "Publish › Save As", |s, p| {

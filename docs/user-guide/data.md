@@ -1616,9 +1616,22 @@ as below.
 Geoprocessing tools, other exports and
 **Load All Features** read the whole source. A GeoPackage, FlatGeobuf or GeoParquet file, or a
 Shapefile read in place, is read a chunk at a time, with no limit on its feature count, up to
-4 GiB of features in memory (1 GiB in the web app). Other sources (a large GeoJSON read in
-place, LAS/LAZ, databases, a file by its web address) are read at once, up to 2 million features
-(500,000 in the web app; a source that doesn't report its feature count must have fewer than
+a budget for the features in memory. On the desktop, **Automatic** plans for up to a quarter of
+the computer's memory, between 256 MiB and 4 GiB, taking into account what RustGIS already holds
+and how much memory is free. If total memory is unknown, Automatic uses 4 GiB on the desktop and
+1 GiB in the web app.
+
+Use **Settings › Performance › Whole-Read Memory** to set a custom cap in MiB for subsequent
+reads. The desktop planner can still use less than the cap. When it can't determine total memory, the
+cap can lower the 4 GiB fallback. The web app allows caps up to
+1,024 MiB to leave space for the rest of the app. The preference is kept with the app's settings.
+For a command-line invocation, use `--read-budget-mib N`. In Python use
+`rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.
+The Python setting applies to the whole process. Use `mib=None` to restore Automatic, or
+`s.run("gp.readBudget")` to see the current setting and budget.
+
+Other sources (a large GeoJSON read in place, LAS/LAZ, databases, a file by its web address)
+are read at once, up to 2 million features (500,000 in the web app; a source that doesn't report its feature count must have fewer than
 that, since a read that reaches the limit is refused). A source past its limit, memory or
 count, is refused rather than processed as a sample, and these limits also apply to a file added
 without streaming (`layer.addData` with `"stream": false`) or given to a geoprocessing tool as a
@@ -1692,6 +1705,18 @@ of value ranges isn't read, and is said). The band
 descriptions GDAL and rasterio write inside a GeoTIFF (its `GDAL_METADATA` tag) name its bands
 too, a sidecar's taking precedence; a table's names don't replace class names the GeoTIFF itself
 gives, or the sidecar's category names, and a table left unread that way is said.
+A band's scale and offset (GDAL's `scale` and `offset` items in the GeoTIFF's metadata, or
+`<Scale>` and `<Offset>` in its sidecar, which takes precedence) are applied as the raster is read:
+each value becomes `stored × scale + offset`, in the units the file says it means (WaPOR's
+evapotranspiration, stored in tenths of a millimetre, reads as millimetres), and the raster is
+`Float32`. Cells holding the no-data value keep it, and a value scaling takes onto it, or past the
+range of 32-bit floats, has no value and is said. A band whose values are classes or a colour
+table's indexes, every band of a raster with an alpha band, and a scale of 0 or one that isn't a
+number keep their stored values, and that is said. `"scaled": false` on Add Data and
+`layer.addUrl` keeps the stored values. A cloud-optimised GeoTIFF read in place keeps them too (its
+tiles are drawn as stored), and says so; a window of one (`"bbox"`) is scaled. A raster in a project
+saved before RustGIS applied scales opens as it was, with its stored values. A Zarr store's CF
+`scale_factor` and `add_offset` are applied as it is read, as before, whatever `"scaled"` says.
 Exporting a raster opened from an overview writes that overview; the results of adding and of
 exporting it (`layer.addData`, `share.exportRaster`) give the full size as `overviewOf`, so scripts
 and the MCP server see it too. A GeoTIFF read in place that is added before its overview is in
@@ -2180,7 +2205,13 @@ a few at a time, in the background.
 Stores are read in pure Rust, in the web app as well as on the desktop: Zarr 2 with consolidated
 metadata (`.zmetadata`, as xarray writes) and Zarr 3 (`zarr.json`, sharded arrays too), chunks
 compressed with blosc (LZ4, zlib or zstd, byte- or bit-shuffled), zlib, gzip, zstd or LZ4, of
-integer or float values, in C or Fortran order. A sharded array's shards are fetched whole, except in a window (below) and in a series at a point (`zarr.series`), which reads each shard's index and then only the chunk holding the cell, by range.
+integer or float values, in C or Fortran order. Zarr 2's numcodecs `shuffle` and
+`fixedscaleoffset` filters are undone (the latter as numcodecs does, `stored / scale + offset`,
+its stored type turned back into the array's float type, as NASA POWER's MERRA-2 stores use it;
+whole-number arrays, whose fractions numcodecs cuts off, aren't read). Values are rounded to the
+array's float type, the precision it states; one that would overflow it, or become 0, is an
+error naming the array. Other filters
+aren't read, and say so, naming the array. A sharded array's shards are fetched whole, except in a window (below) and in a series at a point (`zarr.series`), which reads each shard's index and then only the chunk holding the cell, by range.
 `_FillValue`, `missing_value` and a Zarr 2 array's fill value are no data; a Zarr 3 array's fill
 value isn't: chunks never written are left empty, but chunks missing from inside a shard show the
 fill value. `scale_factor` and `add_offset` are applied. The coordinates must be evenly spaced (a curvilinear grid isn't read);

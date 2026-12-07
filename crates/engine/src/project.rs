@@ -130,6 +130,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-scale-bar-division-value",
     "layout-element-rotation",
     "layout-grid-halo",
+    "layout-grid-labels-outside",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -171,6 +172,7 @@ pub const CAPABILITIES: &[&str] = &[
     "svg-markers",
     "label-duplicates",
     "label-stack",
+    "label-shrink",
     "layer-raster-mask",
     "layer-credit",
     "unique-keep-order",
@@ -198,6 +200,9 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-adapt",
     HEAT_MAP,
     "raster-relief-preset",
+    "raster-scaled",
+    POINT_CLUSTERS,
+    "layout-element-anchor",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -215,6 +220,9 @@ pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
 /// A point layer drawn as a heat map (`Aggregation::heat`, #882 piece 8b): an older reader would
 /// draw it as bins and save it so.
 pub(crate) const HEAT_MAP: &str = "heat-map";
+/// A point layer drawn as clusters (`Aggregation::cluster`, #882 piece 8c): an older reader would
+/// draw it as bins and save it so.
+pub(crate) const POINT_CLUSTERS: &str = "point-clusters";
 /// A layer or table keeping the explicit encoding used to read its dBASE text.
 pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
@@ -3048,6 +3056,11 @@ pub(crate) fn layout_notices(
         LossCode::ChangedRepaired,
         "{name}: MGRS labels turned off on {n} map frame grid(s) that weren't measured grids in a WGS 84 UTM zone (named by its EPSG code) {when} (in {places})",
         |r| r.mgrs_off,
+    );
+    say(
+        LossCode::ChangedRepaired,
+        "{name}: {n} map frame grid(s) with a label position that couldn't be read, left inside the frame, {when} (in {places})",
+        |r| r.label_positions_unread,
     );
     say(LossCode::DroppedReference, "{name}: the map series of {n} layout(s) removed, its map frame missing, {when} (in {places})", |r| {
         r.series_removed

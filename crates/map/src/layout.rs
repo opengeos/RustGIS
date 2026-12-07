@@ -145,6 +145,27 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
+/// A longitude and latitude on a map frame's map, which an element is anchored to (#3925).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Anchor {
+    /// The id of the map frame.
+    pub frame: u32,
+    pub lon: f64,
+    pub lat: f64,
+}
+
+impl Anchor {
+    /// The anchor with its point in range (longitude within a turn and a half either way, as a
+    /// frame's centre is, latitude within the poles), or none for a point that isn't a number.
+    pub fn clamped(self) -> Option<Anchor> {
+        (self.lon.is_finite() && self.lat.is_finite()).then(|| Anchor {
+            lon: self.lon.clamp(-540.0, 540.0),
+            lat: self.lat.clamp(-90.0, 90.0),
+            ..self
+        })
+    }
+}
+
 /// An element on the page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 // The derive writes inherent functions, which the impls below wrap to mark what a read leaves out.
@@ -172,6 +193,12 @@ pub struct Element {
     /// layouts saved before keep their bytes.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rotation: f64,
+    /// A place on a map frame's map that the centre of this element's box follows (#3925). The
+    /// box's `x` and `y` stay as they were set (the page doesn't draw it there); where the frame
+    /// doesn't show the place, the element isn't drawn. Left out when none, so a layout saved
+    /// before keeps its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Anchor>,
     pub kind: ElementKind,
     /// What the read of this element left out.
     #[serde(skip)]
@@ -574,6 +601,7 @@ impl Layout {
             locked: false,
             background: None,
             rotation: 0.0,
+            anchor: None,
             kind,
             font_unread: FontUnread::default(),
         });
@@ -630,6 +658,10 @@ impl Layout {
         let before = self.elements.len();
         self.elements.retain(|e| e.id != id && e.kind.frame() != Some(id));
         for e in &mut self.elements {
+            // An anchor to the frame goes; the element keeps the place its box was set at.
+            if e.anchor.is_some_and(|a| a.frame == id) {
+                e.anchor = None;
+            }
             let mut indicators = e.kind.extent_indicators();
             if indicators.iter().any(|i| i.of == id) {
                 indicators.retain(|i| i.of != id);
@@ -692,6 +724,7 @@ impl Layout {
         let mut next = self.elements.iter().map(|e| e.id).filter(|id| *id <= MAX_ID).max().unwrap_or(0).saturating_add(1);
         let mut changed = Vec::with_capacity(self.elements.len());
         let mut mgrs_off = 0usize;
+        let mut label_positions_unread = 0usize;
         let mut styles_unread = 0usize;
         let mut halos_unread = 0usize;
         let mut turns_dropped = 0usize;
@@ -806,6 +839,14 @@ impl Layout {
                             GridKind::Measured => step.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
                         };
                         g.tick_length = finite_or(g.tick_length, tick_length()).clamp(0.0, MAX_TICK_MM);
+                        if g.label_position == LabelPosition::Unread {
+                            g.label_position = LabelPosition::Inside;
+                            label_positions_unread = label_positions_unread.saturating_add(1);
+                            // (Counted and said on its own: not an adjusted element too.)
+                            if let ElementKind::MapFrame { grid: Some(b), .. } = &mut before.kind {
+                                b.label_position = LabelPosition::Inside;
+                            }
+                        }
                         // MGRS labels name a WGS 84 UTM zone's squares, on a measured grid: on a
                         // graticule, or with another system named (only a hand-edited file has
                         // either), they are left off, and counted on their own.
@@ -1019,6 +1060,10 @@ impl Layout {
             if e.kind.frame().is_some_and(|f| !frames.contains(&f)) {
                 continue;
             }
+            // An anchor follows a map frame that exists, on a kind that takes one.
+            let anchor = e.anchor.filter(|a| e.kind.takes_anchor() && frames.contains(&a.frame)).and_then(Anchor::clamped);
+            changed |= anchor != e.anchor;
+            e.anchor = anchor;
             // Counted of the elements kept, and said as a loss: not an adjusted element too.
             fonts_unread = fonts_unread.saturating_add(usize::from(std::mem::take(&mut e.font_unread.0)));
             if let Some(halo) = e.kind.halo_mut() {
@@ -1070,6 +1115,7 @@ impl Layout {
             page_adjusted: usize::from(page_adjusted),
             series_removed: usize::from(series_removed),
             mgrs_off,
+            label_positions_unread,
             styles_unread,
             halos_unread,
             turns_dropped,
@@ -1106,6 +1152,8 @@ pub struct LayoutRepairs {
     /// Map frames whose grid had MGRS labels on a graticule or over a system other than a WGS 84
     /// UTM zone, turned off.
     pub mgrs_off: usize,
+    /// Map frames whose grid's label position couldn't be read, left inside.
+    pub label_positions_unread: usize,
     /// Elements whose font name couldn't be kept as the file had it, left without one.
     pub fonts_unread: usize,
 }

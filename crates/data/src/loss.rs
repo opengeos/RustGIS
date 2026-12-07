@@ -95,11 +95,23 @@ loss_codes! {
         "Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.",
         "Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all."
     ),
+    DroppedGeoreference => (
+        "dropped.georeference",
+        Dropped,
+        "A GeoTIFF's embedded transform or coordinate system was set aside in favor of the corresponding value in its .aux.xml sidecar.",
+        "Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.",
+    ),
     DroppedValue => (
         "dropped.value",
         Dropped,
         "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
         "Correct the value in the source, or, on export, use a destination field that can hold it.",
+    ),
+    DroppedScale => (
+        "dropped.scale",
+        Dropped,
+        "A raster band's scale or offset was not applied, so its values are as stored rather than in the units the file says they mean. Examples are a band read with its stored values, a band whose values are indexes or classes, and a scale or offset that is not a usable number.",
+        "Multiply the values by the band's scale and add its offset (Raster Calculator), or fix the scale in the file's metadata or its .aux.xml sidecar.",
     ),
     DroppedSourceDetails => (
         "dropped.source-details",
@@ -202,6 +214,18 @@ loss_codes! {
         Dropped,
         "Part of a layout element lies past the page's edge, so the export cut it there, or the whole element is off the page and the export left it out.",
         "Move or resize the element so it lies inside the page, or make the page larger.",
+    ),
+    DroppedAnchored => (
+        "dropped.anchored",
+        Dropped,
+        "A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.",
+        "Move the frame's centre or change its scale so the place is inside it, change the element's anchor, or remove the anchor.",
+    ),
+    DroppedAnchorUnlinked => (
+        "dropped.anchor-unlinked",
+        Dropped,
+        "A layout element that followed a place on a map frame is no longer anchored, because the frame was deleted. It keeps the place its box was set at.",
+        "Anchor the element to another map frame, or move it to where it should be.",
     ),
     DroppedChartShape => (
         "dropped.chart-shape",

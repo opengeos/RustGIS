@@ -948,12 +948,10 @@ fn geometry_of(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> Option<c
 
 type GeometryKind = flatgeobuf::GeometryType;
 
-/// Whether a feature's geometry holds what flatgeobuf 6.0.1 reads from it, in it and in each of its
-/// parts: an even number of `xy` values, ring or line ends that never go back and stay within them,
-/// and a coordinate where a point is read. The reader indexes `xy` by the ends the file gives, and
-/// reads a point's first coordinate whatever `xy` holds; past the end, or on an end before the one
-/// before it, it panics, which the browser can't catch. A feature that fails this is skipped as
-/// unreadable, as one whose geometry the reader refuses. Found by fuzzing `read_layers` (#3006).
+/// Checks coordinate counts and ring or line ends before decoding geometry, including each
+/// nested part. The decoder follows the stored ends and takes only the first coordinate of a
+/// point. Check before decoding to bound nesting and reject malformed geometry, including a
+/// point with extra ordinates that would otherwise be dropped (#3006).
 fn geometry_fits(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> bool {
     // As the reader does: the file's type, or the feature's own when the file says Unknown.
     feature.fbs_feature().geometry().is_none_or(|g| {
@@ -982,9 +980,8 @@ fn geometry_part_fits(g: &flatgeobuf::Geometry<'_>, kind: GeometryKind, depth: u
     );
     if !from_parts {
         let values = g.xy().map_or(0, |xy| xy.len());
-        // Read in pairs. A point the reader would take its first pair of, past a stray value, is
-        // refused too: keeping it would drop that value without a word; refused, it is counted.
-        if !values.is_multiple_of(2) || (kind == K::Point && values < 2) {
+        // A point holds exactly one pair; the decoder only reads its first pair.
+        if !values.is_multiple_of(2) || (kind == K::Point && values != 2) {
             return false;
         }
         // Ends are read only for these kinds, and only when there are two or more of them.
@@ -1013,10 +1010,8 @@ fn geometry_part_fits(g: &flatgeobuf::Geometry<'_>, kind: GeometryKind, depth: u
 
 /// Whether a feature's property bytes hold what they say, laid out as FlatGeobuf has them: each a
 /// column index (`u16`), then the value, its width fixed by the column's type, or a `u32` length
-/// and that many bytes for text, JSON, date-times and binary. flatgeobuf 6.0.1 slices them as the
-/// file says and panics on a length past the end, which the browser can't catch; the fix
-/// (flatgeobuf#544) isn't released yet. A feature that fails this is skipped as unreadable, as one
-/// whose properties the reader refuses. Remove it once a release with that fix is used.
+/// and that many bytes for text, JSON, date-times and binary. A feature that fails this check
+/// is skipped as unreadable before any of its properties are processed.
 fn properties_fit(feature: &flatgeobuf::FgbFeature, kinds: &[ColumnType]) -> bool {
     let Some(bytes) = feature.fbs_feature().properties().map(|p| p.bytes()) else { return true };
     let mut at = 0usize;
@@ -1110,22 +1105,11 @@ pub fn write_in(ds: &crate::Dataset, crs: Crs) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Refuses to write FlatGeobuf in the browser, before the writer is made: its temporary file
-/// would reach `std::env::temp_dir`, which aborts the web app. (A flag rather than `#[cfg]`, so
-/// both cases are tested natively.)
-fn writable(browser: bool) -> Result<()> {
-    if browser {
-        return Err(DataError::Unsupported("FlatGeobuf in the browser".into()));
-    }
-    Ok(())
-}
-
 /// Writes FlatGeobuf with a spatial index to `out`, in `crs`'s coordinates: the features `feed`
 /// hands to the function it is given, a run at a time, their attributes named by `fields`.
 /// Returns how many were left out for having no geometry. The writer keeps each feature in a
-/// temporary file and only its index entry in memory, so a whole layer needn't be held. The
-/// writer needs that file whether or not it writes an index, and the web app has no files, so
-/// there a FlatGeobuf is refused rather than written.
+/// temporary file on native targets and holds the encoded features in memory on wasm. Index
+/// construction also holds bounds and an index entry per written feature on both targets.
 ///
 /// A point layer's file takes the type of its first point. Should a later one be of the other
 /// kind (a multipoint after points, or a point after multipoints), the export starts again
@@ -1147,6 +1131,35 @@ pub(crate) fn write_features(
     Err(DataError::Format("FlatGeobuf: the export didn't settle on a geometry type".into()))
 }
 
+/// The browser has no physical-memory figure for the planner. Use a fixed share of wasm
+/// memory for staging alongside the separate feature-read and download buffers.
+#[cfg(any(target_arch = "wasm32", test))]
+const STAGING_BUDGET: usize = 256 << 20;
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn stage_row(staging: usize, row_bytes: usize) -> Result<usize> {
+    // The encoder doesn't expose its staging size ahead of time. Allow twice the row
+    // estimate for the encoded data and buffer growth, plus 128 bytes for index bookkeeping.
+    let staging = staging.saturating_add(row_bytes.saturating_mul(2).saturating_add(128));
+    if staging > STAGING_BUDGET {
+        return Err(DataError::Format(
+            "FlatGeobuf: the layer exceeds the browser's 256 MiB writer memory budget; export a smaller layer or use the desktop app"
+                .into(),
+        ));
+    }
+    Ok(staging)
+}
+
+#[cfg(test)]
+#[test]
+fn browser_staging_accepts_its_limit_and_refuses_the_next_row() {
+    let full = stage_row((256 << 20) - 256, 64).unwrap();
+    assert_eq!(full, 256 << 20);
+    let error = stage_row(full, 1).unwrap_err().to_string();
+    assert!(error.contains("256 MiB writer memory budget"), "{error}");
+    assert!(stage_row(0, usize::MAX).is_err());
+}
+
 /// One run of [`write_features`], each feature's geometry type in the file when `mixed_points`:
 /// how many were left out, or `None` when a point layer turned out to mix points and
 /// multipoints and the export must start again so. With `mixed_points`, a point layer's
@@ -1163,12 +1176,13 @@ fn write_run(
 ) -> Result<Option<usize>> {
     use flatgeobuf::geozero::wkb::Wkb;
     use flatgeobuf::{FgbCrs, FgbWriter, FgbWriterOptions, GeometryType as G};
-    writable(cfg!(target_arch = "wasm32"))?;
     let ty = match geometry_type {
         GeometryType::Point => G::Unknown,
         GeometryType::Polyline => G::MultiLineString,
         GeometryType::Polygon => G::MultiPolygon,
-        GeometryType::None => return Err(DataError::Unsupported("a table without geometry as FlatGeobuf".into())),
+        GeometryType::None => {
+            return Err(DataError::Unsupported("a table without geometry as FlatGeobuf (export it to CSV instead)".into()));
+        }
     };
     let wkt = crate::raster::wkt::to_wkt(crs);
     let code = i32::from(crs.epsg());
@@ -1189,6 +1203,8 @@ fn write_run(
         w.add_column(&f.name, t, |_, c| c.nullable = true);
     }
     let (mut left_out, mut first_multi, mut again) = (0, None, false);
+    #[cfg(target_arch = "wasm32")]
+    let mut staging = 0usize;
     let fed = feed(&mut |features| {
         for feat in features {
             crate::progress::step(1)?;
@@ -1216,6 +1232,11 @@ fn write_run(
                     }
                     _ => {}
                 }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let row_bytes = crate::Features::held_bytes_for_rows(std::slice::from_ref(feat));
+                staging = stage_row(staging, row_bytes)?;
             }
             // Refuse an invalid date before writing its native column: otherwise another reader
             // could replace it with null, while this writer reported a successful, lossless export.
@@ -1396,11 +1417,10 @@ mod geometry_fits_tests {
         assert!(!odd(GeometryKind::LineString));
     }
 
-    /// A file whose point holds a third `xy` value reads through the layer reader without a
-    /// panic: the feature is skipped and counted (`skipped`, which the add says), its stray value
-    /// never dropped unsaid (#3017).
+    /// The layer reader keeps a point with one pair of ordinates and counts a point with
+    /// extra ordinates as skipped (#3017).
     #[test]
-    fn a_point_with_an_odd_xy_is_skipped_and_said() {
+    fn a_point_with_extra_ordinates_is_skipped_and_said() {
         use flatgeobuf::{Feature, FeatureArgs, Header, HeaderArgs};
         let mut fbb = FlatBufferBuilder::new();
         let name = fbb.create_string("p");
@@ -1416,15 +1436,17 @@ mod geometry_fits_tests {
         );
         fbb.finish_size_prefixed(header, None);
         let header = fbb.finished_data().to_vec();
-        let mut fbb = FlatBufferBuilder::new();
-        let xy = fbb.create_vector(&[1.0, 2.0, 3.0]);
-        let g = Geometry::create(&mut fbb, &GeometryArgs { xy: Some(xy), ..Default::default() });
-        let f = Feature::create(&mut fbb, &FeatureArgs { geometry: Some(g), ..Default::default() });
-        fbb.finish_size_prefixed(f, None);
-        let file = [&[b'f', b'g', b'b', flatgeobuf::VERSION, b'f', b'g', b'b', 0][..], &header, fbb.finished_data()].concat();
-        let (ds, report) = crate::io::read_bytes("p.fgb", &file).unwrap();
-        let kept = ds.features.iter().filter(|f| f.geometry.is_some()).count();
-        assert_eq!((kept, report.skipped), (0, 1), "{report:?}");
+        for (coords, expected) in [(&[1.0, 2.0][..], (1, 0)), (&[1.0, 2.0, 3.0][..], (0, 1)), (&[1.0, 2.0, 3.0, 4.0][..], (0, 1))] {
+            let mut fbb = FlatBufferBuilder::new();
+            let xy = fbb.create_vector(coords);
+            let g = Geometry::create(&mut fbb, &GeometryArgs { xy: Some(xy), ..Default::default() });
+            let f = Feature::create(&mut fbb, &FeatureArgs { geometry: Some(g), ..Default::default() });
+            fbb.finish_size_prefixed(f, None);
+            let file = [&[b'f', b'g', b'b', flatgeobuf::VERSION, b'f', b'g', b'b', 0][..], &header, fbb.finished_data()].concat();
+            let (ds, report) = crate::io::read_bytes("p.fgb", &file).unwrap();
+            let kept = ds.features.iter().filter(|f| f.geometry.is_some()).count();
+            assert_eq!((kept, report.skipped), expected, "{coords:?}: {report:?}");
+        }
     }
 
     /// Collections nested around a point are followed 32 levels deep and refused past that, so a
@@ -1500,14 +1522,6 @@ mod write_tests {
         assert!(header(4979));
         assert!(header(4326));
         assert!(!header(32611));
-    }
-
-    /// The browser refuses FlatGeobuf before the writer, whose temporary file aborted the web
-    /// app, is made; the desktop writes it.
-    #[test]
-    fn flatgeobuf_is_refused_in_the_browser_and_written_on_the_desktop() {
-        assert!(matches!(writable(true), Err(DataError::Unsupported(m)) if m.contains("browser")));
-        assert!(writable(false).is_ok());
     }
 
     /// A point layer with points and multipoints (as a GeoJSON file gives) is written whole,

@@ -921,6 +921,13 @@ impl ElementKind {
         !matches!(self, ElementKind::MapFrame { .. } | ElementKind::Line { .. })
     }
 
+    /// Whether an element of this kind can be anchored to a place on a map frame (#3925): not a
+    /// map frame or a line, which are placed by their own box and points, nor a profile, which
+    /// sits beside its frame.
+    pub fn takes_anchor(&self) -> bool {
+        !matches!(self, ElementKind::MapFrame { .. } | ElementKind::Line { .. } | ElementKind::Profile(_))
+    }
+
     /// Whether an element of this kind takes an ink (#2257): a legend, colorbar, table, chart or
     /// profile, whose text and lines are otherwise dark grey. The other kinds' colours are their own
     /// options.
@@ -1089,6 +1096,12 @@ impl ElementKind {
     /// draw its usual white border and save it again without.
     pub fn grid_uses_halo(&self) -> bool {
         matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.has_own_halo())
+    }
+
+    /// Whether this is a frame whose grid's labels are set outside it, drawn or off (#3847): an
+    /// older reader would draw them inside and save it again without.
+    pub fn grid_has_outside_position(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.label_position == LabelPosition::Outside)
     }
 
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it
