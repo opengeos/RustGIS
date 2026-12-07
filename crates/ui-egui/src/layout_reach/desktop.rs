@@ -159,6 +159,29 @@ fn surfaces() -> Vec<Surface> {
             None => Surface::new(format!("dialog {name}"), commands, move |a, _| a.dialogs.open == Some(*name)),
         });
     }
+    // The STAC Index menu's Custom formula dialog, open on the card of a listed item with bands.
+    all.push(
+        Surface::new("stac custom formula", vec![("ui.dialog", json!({"name": "stac"}))], |_, ctx| {
+            ctx.memory(|m| m.area_rect(Id::unique("stac_formula")).is_some())
+        })
+        .then(|app, _| {
+            use rustgis_engine::render::rustgis_tiles::stac;
+            let assets: serde_json::Map<String, Value> = ["red", "green", "nir"]
+                .iter()
+                .map(|b| {
+                    let asset = json!({"href": format!("https://scene.invalid/{b}.tif"), "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                        "eo:bands": [{"common_name": b}]});
+                    (b.to_string(), asset)
+                })
+                .collect();
+            let feature = json!({"type": "Feature", "id": "scene", "bbox": [0, 0, 1, 1], "properties": {"datetime": "2024-06-01T00:00:00Z"}, "assets": assets});
+            if let Ok(item) = stac::item_from_json(&feature, None) {
+                app.ui.stac.chosen = vec![item.pick(None).map(|a| a.key.clone()).unwrap_or_default()];
+                app.ui.stac.items = vec![item];
+                app.ui.stac.formula = Some(crate::stacformula::Dialog { item: 0, id: "scene".into(), ..Default::default() });
+            }
+        }),
+    );
     let table = ("table.open", json!({"layer": "Cities"}));
     let layout = ("layout.new", json!({"page": "a4", "template": "map"}));
     let designer = ("ui.modelDesigner", Value::Null);
