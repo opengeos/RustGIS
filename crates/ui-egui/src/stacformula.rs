@@ -131,15 +131,24 @@ pub(crate) fn offered(saved: &[(String, String)], bands: &[sb::Band]) -> Vec<(St
 /// own, with progress and Cancel in the Workflows pane, as a built-in index does.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add(app: &mut RustGisApp, item: &Item, name: &str, formula: &str) {
-    let layer: String = format!("{} {name}", item.id).chars().take(200).collect();
+    // Never cut: `problem` refused a name that would make the layer's over 200 characters.
+    let layer = format!("{} {name}", item.id);
     let p = json!({"item": stac::item_json(item), "formula": formula, "name": layer, "bbox": "view"});
     crate::analysispane::run_elsewhere(app, crate::stacui::BANDS_SECTION, "stac.addIndex", p);
 }
 
 /// What stops a formula from being added, or `None`: a name and a formula the item's bands can make.
 #[cfg(not(target_arch = "wasm32"))]
-fn problem(name: &str, text: &str, bands: &[sb::Band]) -> Option<String> {
+fn problem(id: &str, name: &str, text: &str, bands: &[sb::Band]) -> Option<String> {
     let name = name.trim();
+    // The layer is "<item id> <name>", and `stac.addIndex` refuses a name over 200 characters.
+    let layer = id.chars().count() + 1 + name.chars().count();
+    if layer > 200 {
+        return Some(i18n::fmt(
+            "The layer's name, the item's id and this name, is {n} characters: 200 is the most",
+            &[("n", &layer.to_string())],
+        ));
+    }
     if name.is_empty() {
         return Some(tl!("Give the formula a name").to_string());
     }
@@ -223,7 +232,7 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
                 ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("(nir - red) / (nir + red)").desired_width(300.0));
                 ui.end_row();
             });
-            let why = problem(&d.name, &d.text, &bands);
+            let why = problem(&d.id, &d.name, &d.text, &bands);
             // Said once something is typed: an empty dialog is not an error yet.
             if let Some(w) = why.as_ref().filter(|_| !d.name.trim().is_empty() || !d.text.trim().is_empty()) {
                 ui.colored_label(ui.visuals().error_fg_color, w);
@@ -297,13 +306,16 @@ mod tests {
     #[test]
     fn the_dialog_says_what_stops_a_formula_before_it_is_added() {
         let b = sb::bands(&item(&["red", "green", "nir"]));
-        assert!(problem("Mine", "(nir - red) / (nir + red)", &b).is_none());
-        assert!(problem(" ", "nir / red", &b).is_some_and(|w| w.contains("name")));
-        assert!(problem("NDVI", "nir / red", &b).is_some_and(|w| w.contains("built-in")));
-        assert!(problem("ndvi (vegetation)", "nir / red", &b).is_some_and(|w| w.contains("built-in")));
-        assert!(problem("Mine", "nir ^ 2", &b).is_some_and(|w| w.contains("'^'")));
-        assert!(problem("Mine", "(nir - swir16) / rededge", &b).is_some_and(|w| w.contains("swir16, rededge")));
-        assert!(problem(&"n".repeat(101), "nir / red", &b).is_some_and(|w| w.contains("100")));
+        assert!(problem("scene", "Mine", "(nir - red) / (nir + red)", &b).is_none());
+        assert!(problem("scene", " ", "nir / red", &b).is_some_and(|w| w.contains("name")));
+        assert!(problem("scene", "NDVI", "nir / red", &b).is_some_and(|w| w.contains("built-in")));
+        assert!(problem("scene", "ndvi (vegetation)", "nir / red", &b).is_some_and(|w| w.contains("built-in")));
+        assert!(problem("scene", "Mine", "nir ^ 2", &b).is_some_and(|w| w.contains("'^'")));
+        assert!(problem("scene", "Mine", "(nir - swir16) / rededge", &b).is_some_and(|w| w.contains("swir16, rededge")));
+        assert!(problem("scene", &"n".repeat(101), "nir / red", &b).is_some_and(|w| w.contains("100")));
+        // The layer is "<id> <name>": a long id and a long name can't be cut without a word, so it is refused.
+        assert!(problem(&"i".repeat(150), &"n".repeat(60), "nir / red", &b).is_some_and(|w| w.contains("200")));
+        assert!(problem(&"i".repeat(150), &"n".repeat(49), "nir / red", &b).is_none());
     }
 
     #[test]

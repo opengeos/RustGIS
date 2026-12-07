@@ -596,7 +596,17 @@ mod desktop {
             .min_by(|x, y| x.transform.pixel_width.abs().total_cmp(&y.transform.pixel_width.abs()))
             .ok_or("a stack needs at least one band")?;
         let (w, h) = (finest.width as usize, finest.height as usize);
-        let mut bands: Vec<Vec<f32>> = Vec::with_capacity(3);
+        // A formula reads up to 16 bands (a combination, 3), each an f32 copy held at once with the
+        // windows read: the cells it may hold are planned from the memory left, never below the default
+        // window's, and past them it says how to get under (a smaller area or a coarser cell).
+        let cells = w.saturating_mul(h);
+        if cells > rustgis_data::memory::planned(1 << 23, usize::MAX, 4 * (sources.len() as u64 + 1)) {
+            return Err(format!(
+                "{} bands of {w} by {h} cells need more memory than is free: zoom in or use a larger cell size",
+                sources.len()
+            ));
+        }
+        let mut bands: Vec<Vec<f32>> = Vec::with_capacity(sources.len());
         // Progress counts the rows of every band; each row looks at Cancel.
         rustgis_data::progress::begin(sources.len() * h);
         for (raster, band) in sources {
