@@ -51,7 +51,7 @@ impl MapOwner {
 
 #[derive(Default)]
 pub struct Dialogs {
-    /// How many times a dialog has been opened, so a window serving one dialog can tell it from the
+    /// How many times a dialog has been opened through [`Dialogs::open`], so a window serving one dialog can tell it from the
     /// next one that opens under the same name (the drawings of a drop, one after the other).
     pub(crate) opened: u64,
     pub(crate) point_read: Option<PointRead>,

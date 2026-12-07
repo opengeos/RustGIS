@@ -144,15 +144,15 @@ fn projected_only(target: Option<&(String, Offer)>) -> bool {
 /// a pick will change.
 fn window_title(target: Option<&(String, Offer)>) -> String {
     let what = match target.map(|(salt, _)| salt.as_str()) {
-        Some("addShapefile") => tl!("the Shapefile being added").to_string(),
-        Some("defineProjection") => tl!("the layer being defined").to_string(),
-        Some("projectProperties") => tl!("the project").to_string(),
-        Some("dxf") => tl!("the DXF being imported").to_string(),
-        Some("csv") => tl!("the CSV being imported").to_string(),
-        Some("environment") => tl!("the geoprocessing environment").to_string(),
-        Some("graticule") => tl!("the measured grid").to_string(),
-        Some("startProjection") => tl!("the start-up projection").to_string(),
-        Some("map") => tl!("the map").to_string(),
+        Some("addShapefile") => tl_raw!("the Shapefile being added").to_string(),
+        Some("defineProjection") => tl_raw!("the layer being defined").to_string(),
+        Some("projectProperties") => tl_raw!("the project").to_string(),
+        Some("dxf") => tl_raw!("the DXF being imported").to_string(),
+        Some("csv") => tl_raw!("the CSV being imported").to_string(),
+        Some("environment") => tl_raw!("the geoprocessing environment").to_string(),
+        Some("graticule") => tl_raw!("the measured grid").to_string(),
+        Some("startProjection") => tl_raw!("the start-up projection").to_string(),
+        Some("map") => tl_raw!("the map").to_string(),
         _ => return tl!("Coordinate Systems").to_string(),
     };
     crate::i18n::fmt("Coordinate system of {what}", &[("what", &what)])
@@ -177,6 +177,8 @@ pub(crate) fn show(ctx: &egui::Context, dialogs_opened: u64) {
         store(ctx, st);
         return;
     }
+    // Nothing else draws a frame when the dialog behind closes, so look again shortly.
+    ctx.request_repaint_after(std::time::Duration::from_millis(200));
     let t = Tokens::get(ctx);
     let only_projected = projected_only(st.target.as_ref());
     let key = Key { query: st.query.clone(), projected_only: only_projected };
