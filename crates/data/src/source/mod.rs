@@ -625,6 +625,19 @@ pub trait FeatureSource: Send + Sync {
             DrawRows::Ids(ids) => self.visit_ids_chunks(ids, bytes, visit),
         }
     }
+
+    /// Optional row-by-row traversal for whole materialization. Rows fit the declared
+    /// field width. Each callback also receives the bytes the decoder holds beside
+    /// the row, excluding storage the source already held before the read.
+    /// Check growing decoder workspace against `check_workspace` before allocating it.
+    /// A successful traversal returns the same summary as a whole chunk visit.
+    fn visit_whole_rows(
+        &self,
+        _check_workspace: &dyn Fn(usize) -> Result<()>,
+        _visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        None
+    }
     /// Whether [`FeatureSource::visit_ids_chunks`] is available.
     fn visits_ids(&self) -> bool {
         false
@@ -783,11 +796,21 @@ pub fn open_path(path: &Path, layer: Option<&str>) -> Result<Box<dyn FeatureSour
 /// Opens a linked file. GeoJSON reads properties by name and presents the saved names first.
 /// Formats with a declared column order retain that order.
 pub fn open_path_for_fields(path: &Path, layer: Option<&str>, saved: &[crate::Field]) -> Result<Box<dyn FeatureSource>> {
+    open_path_with_lidar_crs(path, layer, saved, None)
+}
+
+/// Opens a linked file, interpreting LAS/LAZ coordinates in the supplied CRS when given.
+pub fn open_path_with_lidar_crs(
+    path: &Path,
+    layer: Option<&str>,
+    saved: &[crate::Field],
+    lidar_crs: Option<crate::raster::Crs>,
+) -> Result<Box<dyn FeatureSource>> {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     match ext(path).as_str() {
         "parquet" | "geoparquet" => parquet::open_any_path(path, &name),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_path(path, &name)?)),
-        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_path(path, &name)?)),
+        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_path_with_crs(path, &name, lidar_crs)?)),
         #[cfg(not(target_arch = "wasm32"))]
         "gpkg" => Ok(Box::new(gpkg::GpkgSource::open(path, layer)?)),
         // Only large GeoJSON files are read in place (see `geojson`); `is_source_name` leaves
@@ -821,13 +844,23 @@ impl AsRef<[u8]> for Shared {
 
 /// Opens a file held in memory, sharing its bytes rather than copying them.
 pub fn open_shared(file_name: &str, bytes: std::sync::Arc<Vec<u8>>, layer: Option<&str>) -> Result<Box<dyn FeatureSource>> {
+    open_shared_with_lidar_crs(file_name, bytes, layer, None)
+}
+
+/// Opens a shared upload, interpreting LAS/LAZ coordinates in the supplied CRS when given.
+pub fn open_shared_with_lidar_crs(
+    file_name: &str,
+    bytes: std::sync::Arc<Vec<u8>>,
+    layer: Option<&str>,
+    lidar_crs: Option<crate::raster::Crs>,
+) -> Result<Box<dyn FeatureSource>> {
     let path = Path::new(file_name);
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     let bytes = Shared(bytes);
     match ext(path).as_str() {
         "parquet" | "geoparquet" => parquet::open_any_shared(bytes, &name),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_shared(bytes, &name)?)),
-        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_bytes(bytes.as_ref(), &name)?)),
+        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_bytes_with_crs(bytes.as_ref(), &name, lidar_crs)?)),
         // The desktop reads GeoPackages with SQLite (and its R-tree); the browser, which has no
         // SQLite, with the pure-Rust reader.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1269,6 +1302,20 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     if info.count.is_some_and(|n| n.saturating_mul(row_bytes) > budget) {
         return Err(too_large());
     }
+    let mut builder = crate::columns::ReadBuilder::new(&info.fields);
+    let limit = usize::try_from(budget).unwrap_or(usize::MAX);
+    let held = std::cell::Cell::new(builder.held_bytes());
+    let check_workspace = |scratch: usize| {
+        if held.get().saturating_add(scratch) > limit { Err(too_large()) } else { Ok(()) }
+    };
+    if let Some(batch) = src.visit_whole_rows(&check_workspace, &mut |f, decoder| {
+        builder.push(f.id, f.geometry, f.attrs, limit.saturating_sub(decoder), too_large)?;
+        held.set(builder.held_bytes());
+        Ok(())
+    }) {
+        let batch = batch?;
+        return Ok((batch, builder.finish()));
+    }
     // Each chunk is kept as columns as it comes (#2431), so the rows a chunk was read as are freed
     // before the next is read, and the layer is never held as rows and columns at once.
     let mut features = crate::Features::default();
@@ -1582,6 +1629,11 @@ pub(crate) struct GpkgSrs {
     pub(crate) definition: Option<String>,
     /// The WKT2 definition of the `gpkg_crs_wkt` extension (GeoPackage 1.2 and later).
     pub(crate) definition_12_063: Option<String>,
+    /// The coordinate epoch of the `gpkg_crs_wkt_1_1` extension (GeoPackage 1.4): the decimal year
+    /// the coordinates are valid at, in a system that moves with the ground, as the cell gives it
+    /// (a number written out, or text that may not be one). Not kept, which is said for any value
+    /// but null.
+    pub(crate) epoch: Option<String>,
 }
 
 /// A GeoPackage table's coordinate system, decided the same way on the desktop and in the browser
@@ -1607,6 +1659,13 @@ pub(crate) fn gpkg_reproject(srs_id: i64, row: Option<GpkgSrs>, notes: &mut crat
         Some(_) => None,
     };
     let what = format!("its coordinate system (srs_id {srs_id})");
+    if let Some(epoch) = row.as_ref().and_then(|r| r.epoch.as_deref()) {
+        let epoch = crate::raster::wkt::clip(epoch);
+        notes.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedEpoch,
+            format!("{what}: its coordinate epoch ({epoch}) isn't kept: positions are read as if the system didn't change over time"),
+        ));
+    }
     let declared = DeclaredCrs {
         what: &what,
         organization: row.as_ref().and_then(|r| r.organization.as_deref()),
