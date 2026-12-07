@@ -721,13 +721,37 @@ impl GpkgSource {
         // An upload's SQLite copy is generated; its bytes were supplied by the caller.
         let conn = if self.temp.is_some() { crate::provenance::without(|| open_db(path)) } else { open_db(path) }?;
         same_file()?;
-        let cache_bytes = if sink.is_whole() {
-            let cache_cap = PAGE_CACHE_KIB << 10;
-            // SQLite's logical page count includes committed WAL pages when the base file
-            // alone is smaller. Budget space for page bookkeeping beside the page payloads.
-            let db_size = |pragma| conn.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0)).ok().and_then(|v| usize::try_from(v).ok());
-            let page_bytes = db_size("page_count").zip(db_size("page_size")).map_or(cache_cap, |(n, size)| n.saturating_mul(size));
-            page_bytes.min(cache_cap).saturating_mul(2).saturating_add(64 << 10)
+        let workspace = sink.workspace_check();
+        // Keep the logical page count, including committed WAL pages, and the feature scan
+        // on one snapshot even while another connection writes.
+        let _snapshot = workspace.map(|_| conn.unchecked_transaction().map_err(err)).transpose()?;
+        let cache_bytes = if let Some(check) = workspace {
+            let pragma = |name| {
+                conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                    .map_err(err)
+            };
+            let page_size = pragma("page_size")?;
+            let page_bytes = pragma("page_count")?.saturating_mul(page_size);
+            let overhead = (64usize << 10).max(page_size.saturating_mul(4));
+            let cache_bytes = |kib| {
+                let cap = kib * 1024;
+                page_bytes.min(cap).saturating_mul(2).saturating_add(overhead)
+            };
+            let page_kib = (page_size >> 10).max(1);
+            let mut cache_kib = PAGE_CACHE_KIB;
+            // A caller with a small budget can scan a layer in a large file with a smaller
+            // page cache. Leave at least half the allowance for row decoding and columns
+            // when that is possible with at least one cached page.
+            while cache_kib > page_kib && check(cache_bytes(cache_kib).saturating_mul(2)).is_err() {
+                cache_kib = (cache_kib / 2).max(page_kib);
+            }
+            let bytes = cache_bytes(cache_kib);
+            check(bytes)?;
+            if cache_kib < PAGE_CACHE_KIB {
+                conn.pragma_update(None, "cache_size", -(cache_kib as i64)).map_err(err)?;
+            }
+            bytes
         } else {
             0
         };
@@ -738,7 +762,6 @@ impl GpkgSource {
         let width = self.info.fields.len();
         let mut out = Batch { complete: true, ..Batch::default() };
         let counts = sink.reserve_counts(width, [&mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8], cache_bytes)?;
-        let workspace = sink.workspace_check();
         if let Some(check) = workspace {
             let names = self
                 .info
@@ -1760,6 +1783,22 @@ fn not_gpkg(e: rusqlite::Error) -> DataError {
 mod tests {
     use super::source_date_epoch;
     use std::ffi::OsStr;
+
+    #[test]
+    fn a_small_layer_fits_beside_an_unrelated_large_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.gpkg");
+        let mut points = crate::Dataset::new("points", crate::GeometryType::Point, Vec::new());
+        points.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        super::write(&points, &path).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("CREATE TABLE attachment(data BLOB); INSERT INTO attachment VALUES (zeroblob(2097152));").unwrap();
+        drop(writer);
+
+        let source = super::GpkgSource::open(&path, Some("points")).unwrap();
+        let (loaded, _) = super::super::materialize_up_to(&source, 1 << 20, "small read budget").unwrap();
+        assert_eq!(loaded.features.len(), 1);
+    }
 
     /// Inspection, opening and later traversal all retain the one uploaded database.
     #[test]

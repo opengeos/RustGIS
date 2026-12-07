@@ -2299,6 +2299,7 @@ pub fn read_geojson_with_limit(text: &str, name: &str, bytes: usize) -> Result<(
 }
 
 fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<(Dataset, ReadReport)> {
+    check_geojson_root_nesting(text)?;
     let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
     let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
     let mut scan = CollectionScan { start: text.as_ptr() as usize, limit, ..CollectionScan::default() };
@@ -2323,6 +2324,53 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
             read_geojson_value_budget(serde_json::from_str(text).map_err(|e| DataError::Format(format!("GeoJSON: {e}")))?, name, budget)
         }
     }
+}
+
+/// The typed JSON parser limits recursion. Apply its bound before borrowing a foreign member's
+/// raw text, which serde_json would otherwise scan with a growing stack. Feature elements keep
+/// their existing behavior: a feature the typed decoder can't read is skipped and counted.
+fn check_geojson_root_nesting(text: &str) -> Result<()> {
+    const RECURSION_LIMIT: usize = 128;
+    if !text.trim_start_matches([' ', '\n', '\r', '\t']).starts_with('{') {
+        return Ok(());
+    }
+    let mut bytes = text.bytes().enumerate();
+    let mut depth = 0usize;
+    let mut key = "";
+    let mut features = false;
+    while let Some((at, byte)) = bytes.next() {
+        match byte {
+            b'"' => {
+                while let Some((end, quoted)) = bytes.next() {
+                    if quoted == b'\\' {
+                        bytes.next();
+                    } else if quoted == b'"' {
+                        if depth == 1 {
+                            key = text.get(at..=end).unwrap_or_default();
+                        }
+                        break;
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                if depth == 1 {
+                    // An escaped effective name needs at most six bytes per ASCII letter.
+                    features = key == "\"features\""
+                        || (key.len() <= 50 && key.contains('\\') && serde_json::from_str::<String>(key).is_ok_and(|s| s == "features"));
+                }
+                depth += 1;
+                if depth == RECURSION_LIMIT && !features {
+                    let before = text.get(..at).unwrap_or_default();
+                    let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                    let column = before.rsplit('\n').next().map_or(1, |line| line.len() + 1);
+                    return Err(DataError::Format(format!("GeoJSON: recursion limit exceeded at line {line} column {column}")));
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The longest `crs` name looked at; a longer one is reported, not parsed.
@@ -2564,22 +2612,32 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
         let mut rest = Map::new();
+        let mut root_bytes = 0usize;
         while let Some(key) = map.next_key::<String>()? {
             if key == "features" {
                 self.sink.restart();
                 map.next_value_seed(Features { sink: &mut *self.sink })?;
             } else if self.sink.budgets_root() {
                 let raw = map.next_value::<&'de serde_json::value::RawValue>()?;
-                let current = geojson_object_bytes(&rest);
                 let key_bytes = allocation_block(key.capacity());
-                let insert = json_map_blocks(rest.len().saturating_add(1)).saturating_sub(json_map_blocks(rest.len()));
+                let new_member = !rest.contains_key(&key);
+                let insert =
+                    if new_member { json_map_blocks(rest.len().saturating_add(1)).saturating_sub(json_map_blocks(rest.len())) } else { 0 };
                 if !self.sink.root_workspace(
-                    current.saturating_add(key_bytes).saturating_add(insert).saturating_add(json_decode_workspace(raw.get().as_bytes())),
+                    root_bytes.saturating_add(key_bytes).saturating_add(insert).saturating_add(json_decode_workspace(raw.get().as_bytes())),
                 ) {
                     return Err(serde::de::Error::custom("GeoJSON root memory"));
                 }
-                rest.insert(key, serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?);
-                if !self.sink.root_workspace(geojson_object_bytes(&rest)) {
+                let value = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                let value_bytes = geojson_decoded_bytes(&value);
+                let replaced = rest.insert(key, value);
+                let replaced_bytes = replaced.as_ref().map_or(0, geojson_decoded_bytes);
+                drop(replaced);
+                root_bytes = root_bytes.saturating_sub(replaced_bytes).saturating_add(value_bytes).saturating_add(insert);
+                if new_member {
+                    root_bytes = root_bytes.saturating_add(key_bytes);
+                }
+                if !self.sink.root_workspace(root_bytes) {
                     return Err(serde::de::Error::custom("GeoJSON root memory"));
                 }
             } else {
@@ -2795,8 +2853,8 @@ impl std::fmt::Write for TextSize {
 }
 
 /// Bounds the allocations of one parsed JSON value without constructing its tree. Arrays
-/// grow geometrically, objects have partially filled B-tree nodes, and an escaped string
-/// may leave serde_json's reusable buffer live beside its owned value.
+/// grow geometrically, objects have partially filled B-tree nodes, and serde_json's reusable
+/// buffer for escaped strings and long numeric significands remains live beside the tree.
 pub(crate) fn json_decode_workspace(raw: &[u8]) -> usize {
     #[derive(Clone, Copy)]
     struct Shape {
@@ -2806,7 +2864,7 @@ pub(crate) fn json_decode_workspace(raw: &[u8]) -> usize {
     }
 
     let mut stack = [Shape { array: false, slots: 0, value: false }; 128];
-    let (mut depth, mut bytes, mut resizing, mut escaped_text) = (0usize, 0usize, 0usize, 0usize);
+    let (mut depth, mut bytes, mut resizing, mut scratch_len) = (0usize, 0usize, 0usize, 0usize);
     let mut finish = |shape: Shape| {
         if shape.array {
             let entries = shape.slots.saturating_add(usize::from(shape.value));
@@ -2867,7 +2925,31 @@ pub(crate) fn json_decode_workspace(raw: &[u8]) -> usize {
                 let len = i.saturating_sub(start).saturating_sub(1);
                 strings = strings.saturating_add(allocation_block(len));
                 if escaped {
-                    escaped_text = escaped_text.max(len);
+                    scratch_len = scratch_len.max(len);
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                if let Some(parent) = parent {
+                    parent.value = true;
+                }
+                let start = i - 1;
+                while raw.get(i).is_some_and(|b| b.is_ascii_digit() || *b == b'.') {
+                    i += 1;
+                }
+                let len = i - start;
+                // With float_roundtrip, overflowing u64 makes serde_json buffer the
+                // significand's digits. Exponent digits are consumed without buffering.
+                if len >= 20 {
+                    scratch_len = scratch_len.max(len);
+                }
+                if matches!(raw.get(i), Some(b'e' | b'E')) {
+                    i += 1;
+                    if matches!(raw.get(i), Some(b'+' | b'-')) {
+                        i += 1;
+                    }
+                    while raw.get(i).is_some_and(u8::is_ascii_digit) {
+                        i += 1;
+                    }
                 }
             }
             b if b.is_ascii_whitespace() => {}
@@ -2881,8 +2963,8 @@ pub(crate) fn json_decode_workspace(raw: &[u8]) -> usize {
     for &shape in stack.get(..depth).unwrap_or_default() {
         finish(shape);
     }
-    // The scratch string can resize while every earlier string and container is live.
-    let scratch = allocation_block(escaped_text.saturating_mul(3).max(if escaped_text > 0 { 32 } else { 0 }));
+    // The shared scratch can resize while every earlier string and container is live.
+    let scratch = allocation_block(scratch_len.saturating_mul(3).max(if scratch_len > 0 { 32 } else { 0 }));
     bytes.saturating_add(strings).saturating_add(resizing).saturating_add(scratch)
 }
 
@@ -9526,6 +9608,30 @@ mod tests {
             let parsed: Json = serde_json::from_str(&raw).unwrap();
             assert!(json_decode_workspace(raw.as_bytes()) >= geojson_decoded_bytes(&parsed), "{raw}");
         }
+    }
+
+    #[test]
+    fn geojson_refuses_a_deep_foreign_member_before_borrowing_it() {
+        let nested = format!("{}0{}", "[".repeat(160), "]".repeat(160));
+        let text = format!("{{\"type\":\"FeatureCollection\",\"features\":[],\"foreign\":{nested}}}");
+        let typed = serde_json::from_str::<Json>(&text).unwrap_err();
+        let got = with_max_bytes(512, || read_geojson(&text, "deep")).unwrap_err();
+        assert_eq!(got.to_string(), format!("GeoJSON: {typed}"));
+
+        // A single bad feature is still skipped, also with an escaped collection key.
+        let features = format!(r#"{{"type":"FeatureCollection","\u0066eatures":[{nested}]}}"#);
+        let (layer, report) = read_geojson(&features, "deep feature").unwrap();
+        assert!(layer.features.is_empty());
+        assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn geojson_decode_budget_counts_long_significands() {
+        let long = format!("0.{}", "1234567890".repeat(32));
+        assert!(serde_json::from_str::<Json>(&long).unwrap().is_number());
+        let limit = 192;
+        assert!(CollectionScan::check_limit(limit, json_decode_workspace(long.as_bytes())).is_err());
+        assert!(CollectionScan::check_limit(limit, json_decode_workspace(b"0.123456789")).is_ok());
     }
 
     #[test]
