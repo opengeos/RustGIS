@@ -614,16 +614,13 @@ impl ParquetSource {
     /// that a box is present if and only if a non-empty geometry is present.
     fn needs_geometry_filter(&self, md: &ParquetMetaData, g: usize) -> bool {
         let Some(c) = self.covering else { return true };
-        !self.declared_covering
-            && c.into_iter()
-                .chain([self.geom_col])
-                .any(|i| md.row_group(g).columns().get(i).and_then(|col| col.statistics()).and_then(|s| s.null_count_opt()) != Some(0))
+        !self.declared_covering && c.into_iter().chain([self.geom_col]).any(|i| column_nulls(md, g, i) != Some(0))
     }
 
     /// Which rows of row group `g` have a bounding box meeting the native extent `e`, read from
-    /// the covering columns `c` alone. Null boxes cannot match a declared covering; inferred
-    /// bounds leave them for the geometry to decide.
-    fn covered_rows(&self, md: &ParquetMetaData, g: usize, e: &Extent, c: [usize; 4]) -> Result<Vec<bool>> {
+    /// the covering columns `c` alone. A complete extent read also checks rows with no box,
+    /// so the caller can account for missing geometry.
+    fn covered_rows(&self, md: &ParquetMetaData, g: usize, e: &Extent, c: [usize; 4], complete_extent: bool) -> Result<Vec<bool>> {
         let rg = self.reader.get_row_group(g).map_err(err)?;
         let n = self.rows_in(md, g);
         let cols: Vec<Vec<Option<f64>>> = c.iter().map(|&i| read_f64(rg.as_ref(), i, n)).collect::<Result<_>>()?;
@@ -645,7 +642,7 @@ impl ParquetSource {
         Ok((0..n)
             .map(|r| {
                 let [Some(min_x), Some(min_y), Some(max_x), Some(max_y)] = [v(0, r), v(1, r), v(2, r), v(3, r)] else {
-                    return !self.declared_covering;
+                    return complete_extent || !self.declared_covering;
                 };
                 let be = Extent::new(min_x, min_y, max_x, max_y);
                 be.is_empty() || be.intersects(e)
@@ -719,6 +716,10 @@ impl FeatureSource for ParquetSource {
             if self.needs_geometry_filter(md, g) {
                 return None;
             }
+            let rows = u64::try_from(md.row_group(g).num_rows()).ok()?;
+            if self.declared_covering && c.iter().all(|&i| column_nulls(md, g, i) == Some(rows)) {
+                return Some(bounds);
+            }
             Some(bounds.union(&group_extent(md, g, c)?))
         })
     }
@@ -769,10 +770,16 @@ impl ParquetSource {
             return Err(super::unbounded_count());
         }
         let rows_in = |g: usize| self.rows_in(md, g);
-        // Row groups whose bounding box meets the extent.
+        let all_boxes = |g, cols: [usize; 4]| cols.iter().all(|&i| column_nulls(md, g, i) == Some(0));
+        // A complete read also checks groups that may hold rows without a box. Even a group
+        // entirely outside the extent can contain a geometry-less row the tool must count.
         let mut groups: Vec<usize> = (0..md.num_row_groups())
             .filter(|&g| match (native, self.covering) {
-                (Some(e), Some(c)) => self.needs_geometry_filter(md, g) || group_extent(md, g, c).is_none_or(|ge| ge.intersects(&e)),
+                (Some(e), Some(c)) => {
+                    self.needs_geometry_filter(md, g)
+                        || complete_extent && !all_boxes(g, c)
+                        || group_extent(md, g, c).is_none_or(|ge| ge.intersects(&e))
+                }
                 _ => true,
             })
             .collect();
@@ -790,12 +797,7 @@ impl ParquetSource {
         // A row group wholly inside the extent with no null boxes: every row matches,
         // its covering unread. Unknown null counts must be checked in the covering.
         let inside = |g: usize| match (native, self.covering) {
-            (Some(e), Some(c)) => {
-                let all_boxes = c.iter().all(|&i| {
-                    md.row_group(g).columns().get(i).and_then(|col| col.statistics()).and_then(|s| s.null_count_opt()) == Some(0)
-                });
-                all_boxes && group_extent(md, g, c).is_some_and(|ge| contains(&e, &ge))
-            }
+            (Some(e), Some(c)) => all_boxes(g, c) && group_extent(md, g, c).is_some_and(|ge| contains(&e, &ge)),
             _ => true,
         };
         let mut thinned = 1usize;
@@ -891,7 +893,7 @@ impl ParquetSource {
             }
             keep.push(match (native, self.covering) {
                 (Some(_), Some(_)) if inside(g) => None,
-                (Some(e), Some(c)) => Some(self.covered_rows(md, g, &e, c)?),
+                (Some(e), Some(c)) => Some(self.covered_rows(md, g, &e, c, complete_extent)?),
                 _ => None,
             });
         }
@@ -1025,7 +1027,10 @@ impl ParquetSource {
                         }
                         None => None,
                     };
-                    if !geometry.as_ref().map_or(req.extent.is_none(), |g| g.inside) || !sample.wants() {
+                    let matches = geometry
+                        .as_ref()
+                        .map_or(complete_extent || req.extent.is_none(), |g| g.inside || complete_extent && g.geometry.coord_count() == 0);
+                    if !matches || !sample.wants() {
                         continue;
                     }
                     if complete_extent && sample.items.len() == limit {
@@ -1054,6 +1059,25 @@ impl ParquetSource {
                 // the attribute pass would refuse.
                 if checked {
                     crate::progress::check()?;
+                }
+                if complete_extent {
+                    // The columns and the row values coexist during conversion. Allow space
+                    // for both sets of values, date flags and the column headers before decoding.
+                    let fields = self.field_cols.len();
+                    let slots = mine
+                        .len()
+                        .saturating_mul(fields)
+                        .saturating_mul(2 * (std::mem::size_of::<Value>() + 1))
+                        .saturating_add(fields.saturating_mul(std::mem::size_of::<ColumnValues>()));
+                    let held_rows = sample.items.capacity().saturating_mul(std::mem::size_of::<Feature>()) as u64;
+                    if held.get().saturating_add(geometry_bytes).saturating_add(held_rows).saturating_add(slots as u64) > held_limit {
+                        return Err(area_too_large());
+                    }
+                    budget.charge(slots, "attribute storage").map_err(|_| {
+                        DataError::Format(format!(
+                            "GeoParquet: attribute storage exceeds the decoded-column budget in row group {g}; use a smaller clip area"
+                        ))
+                    })?;
                 }
                 let attrs: Vec<ColumnValues> =
                     self.field_cols.iter().map(|&c| read_values(rg.as_ref(), c, &chosen, &budget)).collect::<Result<_>>()?;
@@ -1176,7 +1200,7 @@ impl ParquetSource {
                 return Err(DataError::Format(format!("GeoParquet: row group {g} has columns shorter than its rows")));
             }
             let take = match area {
-                Some((e, c, ge)) if !ge.is_some_and(|ge| contains(&e, &ge)) => self.covered_rows(md, g, &e, c)?,
+                Some((e, c, ge)) if !ge.is_some_and(|ge| contains(&e, &ge)) => self.covered_rows(md, g, &e, c, false)?,
                 _ => vec![true; readable],
             };
             if !take.iter().any(|&t| t) {
@@ -2103,6 +2127,10 @@ fn number_stat(s: &Statistics, max: bool) -> Option<f64> {
         }),
         _ => stat(Some(s), max),
     }
+}
+
+fn column_nulls(md: &ParquetMetaData, group: usize, col: usize) -> Option<u64> {
+    md.row_groups().get(group)?.columns().get(col)?.statistics()?.null_count_opt()
 }
 
 /// A row group's bounding box from its covering statistics.
@@ -3309,6 +3337,49 @@ fn rows_held<T>(items: &[T], id: impl Fn(&T) -> u64, base: u64, rows: usize) -> 
 mod tests {
     use super::*;
     use parquet::column::page::{Page, PageMetadata, PageReader};
+
+    #[test]
+    fn clip_extent_read_keeps_geometry_less_rows_in_disjoint_groups() {
+        use crate::{Coord, Geometry};
+        let point = |id, x| Feature::new(id, Some(Geometry::Point(Coord::new(x, x))), Vec::new());
+        let missing = Feature::new(3, None, Vec::new());
+        let empty = Feature::new(5, Some(Geometry::MultiPoint(Vec::new())), Vec::new());
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+            add(&[point(1, 1.0)])?;
+            add(&[point(2, 10.0), missing.clone()])?;
+            add(&[point(4, 20.0), empty.clone()])?;
+            add(&[Feature::new(6, None, Vec::new())])
+        })
+        .unwrap();
+        let source = ParquetSource::open_bytes(bytes, "points").unwrap();
+        assert_eq!(source.complete_extent_bounds(), Some(Extent::new(1.0, 1.0, 20.0, 20.0)));
+        let req = Request { extent: Some(Extent::new(0.5, 0.5, 1.5, 1.5)), ..Request::all() };
+        let batch = source.read_complete_extent(&req).unwrap();
+        assert!(batch.complete);
+        assert_eq!(batch.features.into_iter().map(|row| row.id).collect::<Vec<_>>(), [1, 3, 6]);
+        assert_eq!(batch.skipped, 1, "the empty WKB is unreadable in a whole read too");
+        let view = source.read(&req).unwrap();
+        assert_eq!(view.features.into_iter().map(|row| row.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(view.skipped, 0);
+    }
+
+    #[test]
+    fn clip_extent_read_budgets_numeric_attributes_before_decoding() {
+        use crate::{Coord, Geometry};
+        let fields: Vec<_> = (0..64).map(|n| Field::new(format!("field_{n}"), FieldType::Integer)).collect();
+        let rows: Vec<_> = (1..=64)
+            .map(|id| Feature::new(id, Some(Geometry::Point(Coord::new(id as f64 / 64.0, 1.0))), vec![Value::Int(7); fields.len()]))
+            .collect();
+        let (bytes, _, _) = write_features(GeometryType::Point, &fields, Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap();
+        let budget = (rows.len() * fields.len() * std::mem::size_of::<Value>() + (32 << 10)) as u64;
+        let source = ParquetSource::open_bytes(bytes, "wide").unwrap().with_decoded_bytes(budget);
+        let read = |west| source.read_complete_extent(&Request { extent: Some(Extent::new(west, 0.5, 1.0, 1.5)), ..Request::all() });
+        let error = read(0.0).unwrap_err().to_string();
+        assert!(error.contains("attribute storage"), "{error}");
+        let small = read(0.95).unwrap();
+        assert!(small.complete);
+        assert_eq!(small.features.len(), 4);
+    }
 
     /// Pages handed out one by one, as a file's would be.
     struct Pages(std::vec::IntoIter<Page>);

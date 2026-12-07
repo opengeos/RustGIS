@@ -645,8 +645,8 @@ pub trait FeatureSource: Send + Sync {
     fn complete_extent_bounds(&self) -> Option<Extent> {
         None
     }
-    /// An extent read for a caller that needs every match in source order. A reader must refuse
-    /// an oversized read instead of returning a map-view sample.
+    /// Reads every match in source order and retains rows without geometry for the caller's
+    /// diagnostics. A reader must refuse an oversized read instead of returning a sample.
     fn read_complete_extent(&self, _req: &Request) -> Result<Batch> {
         Err(DataError::Unsupported("a complete read by extent from this source".into()))
     }
@@ -1086,8 +1086,8 @@ fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Re
     materialize_batch(src, batch, held)
 }
 
-/// Reads only the requested extent, with the whole reader's dataset and diagnostic handling.
-/// Unlike a viewport read this must return every matching feature, within the row and memory caps.
+/// Reads every matching feature and any rows without geometry, within the row and memory caps.
+/// Uses the whole reader's dataset and diagnostic handling.
 pub fn materialize_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Request) -> Result<(Dataset, ReadReport)> {
     let budget = read_budget::bytes();
     #[cfg(not(target_arch = "wasm32"))]

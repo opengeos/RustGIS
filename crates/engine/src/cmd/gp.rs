@@ -8576,6 +8576,7 @@ mod clip_read_tests {
                 vec![rustgis_data::Value::Int(n as i64 + 1)],
             );
         }
+        input.push(None, vec![rustgis_data::Value::Int(4)]);
         let crs = Crs::from_epsg(32631).unwrap();
         input.hold_in(crs).unwrap();
         let bytes = source::parquet::write_in(&input, crs).unwrap();
@@ -8626,13 +8627,13 @@ mod clip_read_tests {
         let mut whole = Session::new(crate::Project::default());
         whole.map_mut().add_dataset(mask);
         let input = narrowed.map().layer_by_name("Roads").unwrap().load_all().unwrap();
-        assert_eq!(input.features.len(), 3);
+        assert_eq!(input.features.len(), 4);
         whole.map_mut().add_dataset(input);
 
         let p = params();
         let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "clip");
         let (data, _) = streamed_inputs(narrowed.map(), spec, &p, false).unwrap();
-        assert_eq!(data["roads"].features.len(), 2);
+        assert_eq!(data["roads"].features.len(), 3);
         let cmd = json!({"tool": "clip", "params": p});
         narrowed.run("gp.run", &cmd).unwrap();
         whole.run("gp.run", &cmd).unwrap();
@@ -8643,6 +8644,9 @@ mod clip_read_tests {
         assert_eq!(a.coord_crs(), b.coord_crs());
         assert_eq!(a.features, b.features);
         assert_eq!(narrowed.notices, whole.notices);
+        assert!(narrowed.notices.iter().any(|n| {
+            n.loss() == Some(LossCode::DroppedFeature) && n.text.contains("1 feature(s) of 'Roads' left out: they have no geometry to clip")
+        }));
         assert!(narrowed.notices.iter().any(|n| n.text.contains("1 feature(s) of 'Mask' left out")));
     }
 
