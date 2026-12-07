@@ -600,14 +600,22 @@ pub(super) fn read_notices(s: &mut Session, name: &str, layer: &mut RasterLayer,
             .filter(|(i, m)| **m && r.rounded.get(*i).is_none_or(|n| *n == 0))
             .map(|(i, _)| (i + 1).to_string())
             .collect();
-        if !some.is_empty() && !layer.reads_in_place() {
-            s.say(rustgis_data::loss::Note::loss(
-                rustgis_data::loss::LossCode::ChangedRounded,
+        if !some.is_empty() {
+            let text = if layer.reads_in_place() {
+                // Of its overview: the finer levels the map and an export read round in more places.
+                format!(
+                    "{name}: some values of band(s) {} rounded in its {} × {} overview as it was read and scaled, so the map and an export, which read finer levels too, show rounded values there and in more places",
+                    some.join(", "),
+                    r.width,
+                    r.height
+                )
+            } else {
                 format!(
                     "{name}: some values of band(s) {} rounded as the file was read and scaled: pixels are held as 32-bit floats, exact for whole numbers up to 16,777,216 and to about 7 significant digits, so an export writes the rounded values",
                     some.join(", ")
-                ),
-            ));
+                )
+            };
+            s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedRounded, text));
         }
     }
 }
@@ -2910,6 +2918,42 @@ pub(crate) fn say_scaled(s: &mut Session, what: &str, counts: raster::ScaleCount
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A layer read in place whose overview has values rounded as they were read and again as they
+    /// were scaled (how many isn't known) says so as it is added, of its overview, with its code;
+    /// one with none says nothing of it.
+    #[test]
+    fn an_overview_rounded_twice_in_place_is_said() {
+        let said = |marked: bool| {
+            let mut overview = Raster::new(
+                "o",
+                2,
+                2,
+                vec![vec![1.0; 4]],
+                raster::GeoTransform { origin_x: 0., origin_y: 2., pixel_width: 1., pixel_height: -1. },
+                raster::Crs::LonLat,
+                None,
+                raster::ColorHint::Gray,
+                "Float32",
+            )
+            .unwrap();
+            overview.overview = Some((8, 8));
+            overview.rounded_some = if marked { vec![true] } else { Vec::new() };
+            let mut layer = rustgis_map::RasterLayer::tiled_file(overview, "/nowhere/aeti.tif".to_string());
+            assert!(layer.reads_in_place());
+            let mut s = Session::new(crate::Project::default());
+            let mark = s.notice_mark();
+            read_notices(&mut s, "aeti", &mut layer, None);
+            s.notices_since(mark)
+                .iter()
+                .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedRounded))
+                .map(|n| n.text.clone())
+                .collect::<Vec<_>>()
+        };
+        let marked = said(true);
+        assert!(marked.len() == 1 && marked[0].contains("2 × 2 overview") && marked[0].contains("scaled"), "{marked:?}");
+        assert!(said(false).is_empty());
+    }
 
     /// A point read in place is scaled by the scalings its header gave: a stored infinity stays,
     /// a value scaled past `f32`'s range or onto the no-data value has none and is counted, one
