@@ -410,7 +410,8 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                         let mut on = ink.is_some();
                         let hint = tl!("Its own colour for its text and lines; off, the default dark grey");
                         if ui.checkbox(&mut on, "").labelled_by(input_label.id).on_hover_text(hint).changed() {
-                            update(app, json!({"color": on.then(|| first_ink(&placed, &drawn).hex())}));
+                            let ink = on.then(|| ink_where_drawn(layout, &app.session.project.maps, &e).hex());
+                            update(app, json!({"color": ink}));
                         }
                         let Some(current) = ink else { return };
                         let mut c = crate::theme::c32(current);
@@ -536,6 +537,13 @@ pub(super) fn choice(ui: &mut Ui, salt: (&str, u32), label: egui::Id, current: &
         .response
         .labelled_by(label);
     picked
+}
+
+/// [`first_ink`] for `e` where the page draws it: an anchored element is read at the place its
+/// anchor gives it, over what is drawn there, the pictures' bytes still in the stored layout.
+pub(super) fn ink_where_drawn(layout: &Layout, maps: &[rustgis_engine::map::Map], e: &Element) -> rustgis_engine::map::Rgba {
+    let page = rustgis_engine::render::layout::anchored_page(layout, maps);
+    first_ink(&page, page.element(e.id).unwrap_or(e))
 }
 
 /// The ink an element starts with when Ink is turned on (#2257): white over what shows under its

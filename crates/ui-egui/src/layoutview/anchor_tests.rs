@@ -283,3 +283,22 @@ fn a_locked_frames_list_still_selects() {
     p.h.run_steps(3);
     assert_eq!(p.h.state().layout.selected, Some(p.pin));
 }
+
+/// The ink an element starts with is chosen from what shows where the page draws it: an anchored
+/// element over a dark box gets the light ink, though the box it was stored with is over white.
+#[test]
+fn the_first_ink_of_an_anchored_element_reads_what_is_under_where_it_is_drawn() {
+    let mut p = page(true);
+    let (cx, cy) = p.drawn();
+    let dark = json!({"layout": p.li, "kind": "rectangle", "x": cx - 20.0, "y": cy - 20.0, "w": 40, "h": 40, "fill": "#101010", "outline": "#101010"});
+    let id = p.h.state_mut().run("layout.addElement", dark).unwrap()["element"].as_u64().unwrap() as u32;
+    p.h.state_mut().run("layout.arrange", json!({"layout": p.li, "element": p.pin, "to": "front"})).unwrap();
+    p.h.run_steps(2);
+    assert_ne!(id, p.pin);
+    let app = p.h.state();
+    let l = &app.session.project.layouts[p.li];
+    let e = l.element(p.pin).unwrap();
+    let light = rustgis_engine::map::Rgba::rgb(0xFF, 0xFF, 0xFF);
+    assert_eq!(super::format::ink_where_drawn(l, &app.session.project.maps, e), light, "over the dark box");
+    assert_ne!(super::format::first_ink(l, e), light, "the stored box is over white paper");
+}

@@ -1061,8 +1061,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Tick **Anchor to map**, under **Visible** in the Format pane, with the element over the frame:
   it stays where it is drawn and is anchored to the place its centre shows. **Frame**,
   **Longitude** and **Latitude** then say where, and **X** and **Y** only show where the page draws
-  it. Drag the element to anchor it to the place it is dropped on (dropped where the frame shows no
-  place, it stays), drag a handle to size it about the anchor (the pointer's change counts on both
+  it. Drag an anchored element to move its anchor within its frame (dropped where the frame shows no
+  place, it stays where it was), drag a handle to size it about the anchor (the pointer's change counts on both
   sides), or use the arrow keys to nudge the anchor by the same distance on the page. Untick **Anchor to map**
   to leave the element where it is drawn. An element whose place the frame doesn't show (outside
   it, or off the Earth) isn't drawn, and the frame's **Anchored elements** section lists each of

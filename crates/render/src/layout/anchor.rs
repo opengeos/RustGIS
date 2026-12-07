@@ -45,8 +45,7 @@ pub fn anchored_at(layout: &Layout, maps: &[Map], e: &Element) -> Option<Anchore
     // 85 degrees at its edge, which would draw the element there. The place has to come back from the
     // map as it went, within 0.01 degrees: Eckert IV's inverse is off by 0.001 a thousandth short of
     // the pole.
-    let held =
-        m.projection.is_globe() || m.to_map(at).and_then(|mc| m.to_lonlat(mc)).is_some_and(|back| (back.y - anchor.lat).abs() < 1e-2);
+    let held = place_held(m, at);
     let shown = place_lonlat(m, &view, at, &ring, m.projection.is_globe())
         .filter(|_| held)
         .filter(|&(px, py)| (0.0..=fw).contains(&f64::from(px)) && (0.0..=fh).contains(&f64::from(py)));
@@ -54,6 +53,12 @@ pub fn anchored_at(layout: &Layout, maps: &[Map], e: &Element) -> Option<Anchore
         Some((px, py)) => Anchored::At(frame.x + f64::from(px) / PT_PER_MM - e.w / 2.0, frame.y + f64::from(py) / PT_PER_MM - e.h / 2.0),
         None => Anchored::Hidden,
     })
+}
+
+/// Whether `m`'s projection holds the place `at`: it comes back from the map as it went, within
+/// 0.01 degrees of latitude (a globe holds every place it shows).
+fn place_held(m: &Map, at: Coord) -> bool {
+    m.projection.is_globe() || m.to_map(at).and_then(|mc| m.to_lonlat(mc)).is_some_and(|back| (back.y - at.y).abs() < 1e-2)
 }
 
 /// The place (longitude, latitude) that frame `frame` of `layout` shows at the page point `at`
@@ -78,7 +83,7 @@ pub fn anchor_at_page(layout: &Layout, maps: &[Map], frame: u32, (x, y): (f64, f
     };
     // A place the projection can't hold comes back from it changed (Web Mercator past 85 degrees):
     // anchored there, the page would hide the element (see `anchored_at`).
-    let held = m.projection.is_globe() || m.to_map(at).and_then(|mc| m.to_lonlat(mc)).is_some_and(|back| (back.y - at.y).abs() < 1e-2);
+    let held = place_held(m, at);
     (at.x.is_finite() && at.y.is_finite() && held).then(|| Coord::new((at.x + 180.0).rem_euclid(360.0) - 180.0, at.y.clamp(-90.0, 90.0)))
 }
 
