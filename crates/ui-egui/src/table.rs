@@ -688,6 +688,19 @@ impl crate::detach::Part for Window {
     }
 }
 
+/// Detach, or Attach in the table's window: a window of its own, for a second monitor. Not in
+/// the touch interface.
+fn detach_button(app: &mut RustGisApp, ui: &mut Ui, in_window: bool) {
+    let (label, hover) = if in_window {
+        (tl!("Attach"), tl!("Put the table back under the map"))
+    } else {
+        (tl!("Detach"), tl!("Show the table in a window of its own"))
+    };
+    if app.chrome.is_none() && ui.add(egui::Button::new(egui::RichText::new(label).size(11.5))).on_hover_text(hover).clicked() {
+        let _ = app.run("ui.table.window", json!({"detached": !in_window}));
+    }
+}
+
 /// The table's header, toolbar and rows: in the panel under the map, or in its own window
 /// (`in_window`).
 fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: Option<u32>, t: &Tokens, pass: u64, in_window: bool) {
@@ -741,14 +754,10 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                 app.session.table_standalone = None;
                 app.table.editing = None;
             }
-            // A window of its own, for a second monitor: not in the touch interface.
-            let (label, hover) = if in_window {
-                (tl!("Attach"), tl!("Put the table back under the map"))
-            } else {
-                (tl!("Detach"), tl!("Show the table in a window of its own"))
-            };
-            if app.chrome.is_none() && ui.add(egui::Button::new(egui::RichText::new(label).size(11.5))).on_hover_text(hover).clicked() {
-                let _ = app.run("ui.table.window", json!({"detached": !in_window}));
+            // In its window, Attach is the way back and stays in sight by Close: the window is
+            // never so narrow that the row can't show its widest button beside them.
+            if in_window {
+                detach_button(app, ui, true);
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 crate::widgets::scrolling_row(ui, "table_toolbar", |ui| {
@@ -842,6 +851,11 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                         ui.add_space(6.0);
                     }
                     ui.add(egui::TextEdit::singleline(&mut app.table.filter).hint_text(tl!("Filter rows…")).desired_width(160.0));
+                    // Under the map, Detach ends the row rather than standing by Close: a table
+                    // narrowed by both panes still scrolls its widest button into view.
+                    if !in_window {
+                        detach_button(app, ui, false);
+                    }
                 });
             });
         });

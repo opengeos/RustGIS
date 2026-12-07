@@ -48,7 +48,7 @@ table is in use the arrow keys don't pan, turn or tilt the map or nudge a layout
 scroll the map or layout and they do again. While you type in a cell or in **Filter rows…**, the
 keys are the text box's. A shortcut you give an arrow key or Enter still runs its command.
 
-**Detach**, at the right of the table's toolbar, moves the table to a window of its own, for a
+**Detach**, after the filter box at the end of the table's toolbar, moves the table to a window of its own, for a
 second monitor: a system window on the desktop, a window inside the app in the browser. There it
 fills the window rather than a strip under the map, with the same layer or table, sorting, filter,
 current cell and selected rows. It is the same table, not a copy: a row selected in it is selected
