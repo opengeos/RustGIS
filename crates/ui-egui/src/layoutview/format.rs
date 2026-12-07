@@ -267,7 +267,7 @@ pub fn format(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let _ = app.run("layout.update", json!({"layout": li, "element": e.id, "locked": lock}));
             }
             ui.add_enabled_ui(!e.locked, |ui| properties(app, ui, &layout, li));
-            // Selecting one of them changes nothing of a locked frame.
+            // The list stays usable on a locked frame: selecting one of them changes nothing of it.
             if let Some(placed) = placed_layout(app, li) {
                 anchored_list(app, ui, &layout, &placed, e);
             }

@@ -33,23 +33,24 @@ pub fn anchored_at(layout: &Layout, maps: &[Map], e: &Element) -> Option<Anchore
     // A frame whose map isn't there shows nothing, and so shows no place.
     let Some(m) = map_index(maps, map).and_then(|i| maps.get(i)) else { return Some(Anchored::Hidden) };
     let camera = frame_camera(m, *center, *scale, *bearing, *pitch);
-    Some(match place_on_frame(m, frame, camera, Coord::new(anchor.lon, anchor.lat)) {
+    Some(match place_on_frame(m, frame, camera, center.x, Coord::new(anchor.lon, anchor.lat)) {
         Some((x, y)) => Anchored::At(x - e.w / 2.0, y - e.h / 2.0),
         None => Anchored::Hidden,
     })
 }
 
-/// Where `frame`, seen by `camera` of its map `m`, shows the place `c`: the page point in
+/// Where `frame`, seen by `camera` of its map `m` and centred on longitude `centre_lon` as stored
+/// (the middle's, where the camera's can't be turned back), shows the place `c`: the page point in
 /// millimetres, `None` where it shows none (outside it, off the Earth, or one the projection can't
 /// hold).
-fn place_on_frame(m: &Map, frame: &Element, camera: Camera, c: Coord) -> Option<(f64, f64)> {
+fn place_on_frame(m: &Map, frame: &Element, camera: Camera, centre_lon: f64, c: Coord) -> Option<(f64, f64)> {
     let (fw, fh) = (frame.w * PT_PER_MM, frame.h * PT_PER_MM);
     let view = View { width: fw, height: fh, pixels_per_point: 1.0, camera, sky: false };
     let ring = frame_outline_lonlat(m, &camera, fw, fh);
     // On a flat map the place is the copy of the world nearest the frame's centre: a frame centred
     // at 179 shows -179, which a Mercator projection puts 358 degrees to its west. The centre is the
     // camera's, which folds a longitude past 270 into the view (`frame_camera`).
-    let mid = m.to_lonlat(camera.center).map_or(0.0, |c| c.x);
+    let mid = m.to_lonlat(camera.center).map_or(centre_lon, |c| c.x);
     let lon = if m.projection.is_globe() { c.x } else { c.x + 360.0 * ((mid - c.x) / 360.0).round() };
     let at = Coord::new(lon, c.y);
     // A latitude the projection can't hold is no place on its map (see `place_held`).
@@ -98,7 +99,7 @@ pub fn anchor_at_page(layout: &Layout, maps: &[Map], frame: u32, (x, y): (f64, f
     // The place has to be shown where it was dropped: one the projection can't hold, or on a world
     // copy the page draws elsewhere (a frame showing more than one world draws a place on the copy
     // nearest its middle), would put the element somewhere else, or hide it.
-    let back = place_on_frame(m, frame, camera, place)?;
+    let back = place_on_frame(m, frame, camera, center.x, place)?;
     ((back.0 - x).abs() < 0.5 && (back.1 - y).abs() < 0.5).then_some(place)
 }
 

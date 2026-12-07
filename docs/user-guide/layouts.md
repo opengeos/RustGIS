@@ -1067,7 +1067,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   to leave the element where it is drawn. An element whose place the frame doesn't show (outside
   it, or off the Earth) isn't drawn, and the frame's **Anchored elements** section lists each of
   them as *not shown*, with a **Select** button for every anchored element. From a command:
-  `layout.update={"element":7,"anchor":{"frame":2,"lon":-74.08,"lat":4.6}}`, or `"anchor":null`, which only clears the anchor: the box stays where it is stored, so send `"x"` and `"y"` with it to keep the element where it is drawn.
+  `layout.update={"element":7,"anchor":{"frame":2,"lon":-74.08,"lat":4.6}}`, or `"anchor":null`,
+  which only clears the anchor: the box stays where it is stored, so send `"x"` and `"y"` with it
+  to keep the element where it is drawn.
 - **Rotation**: every element but a map frame, a line or an arrow turns with **Rotation**, under
   **Visible** in the Format pane, in degrees clockwise about the centre of its box, as a map frame's
   bearing turns: 90 reads a text top to bottom and -90 bottom to top, for a source line up the
