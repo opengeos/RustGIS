@@ -239,7 +239,7 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
     if let Some(name) = delete
         && let Err(e) = change(app, &|list| list.retain(|(n, _)| *n != name))
     {
-        app.ui.stac.error = Some(i18n::fmt("The formula was not forgotten: {why}", &[("why", &e)]));
+        app.session.notify(i18n::fmt("The formula was not forgotten: {why}", &[("why", &e)]), true);
     }
     if added {
         let (name, text) = (d.name.trim().to_string(), d.text.trim().to_string());
@@ -249,7 +249,8 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
             list.sort();
         };
         if let Err(e) = change(app, &put) {
-            app.ui.stac.error = Some(i18n::fmt("The formula was added but not remembered: {why}", &[("why", &e)]));
+            // A notice, not the pane's line: the dialog closes and Workflows opens, and the layer is added either way.
+            app.session.notify(i18n::fmt("The formula was added but not remembered: {why}", &[("why", &e)]), true);
         }
         add(app, &item, &name, &text);
         app.ui.stac.formula = None;
