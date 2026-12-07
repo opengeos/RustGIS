@@ -56,6 +56,28 @@ pub fn anchored_at(layout: &Layout, maps: &[Map], e: &Element) -> Option<Anchore
     })
 }
 
+/// The place (longitude, latitude) that frame `frame` of `layout` shows at the page point `at`
+/// (millimetres from the page's top left), the inverse of [`anchored_at`]: what an element dropped
+/// there is anchored to (#3925). `None` when the frame isn't there, its map isn't, or the point is
+/// outside the frame's box or shows no place on the Earth (off a globe's disc). Within -180 to 180.
+pub fn anchor_at_page(layout: &Layout, maps: &[Map], frame: u32, (x, y): (f64, f64)) -> Option<Coord> {
+    let frame = layout.element(frame)?;
+    let ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } = &frame.kind else { return None };
+    let m = maps.get(map_index(maps, map)?)?;
+    let camera = frame_camera(m, *center, *scale, *bearing, *pitch);
+    let (fw, fh) = (frame.w * PT_PER_MM, frame.h * PT_PER_MM);
+    let (px, py) = ((x - frame.x) * PT_PER_MM, (y - frame.y) * PT_PER_MM);
+    if !(0.0..=fw).contains(&px) || !(0.0..=fh).contains(&py) {
+        return None;
+    }
+    let at = if m.projection.is_globe() {
+        rustgis_map::globe::Globe::new(&camera, fw, fh).inverse(px, py)?
+    } else {
+        m.to_lonlat(camera.to_map(px, py, fw, fh))?
+    };
+    (at.x.is_finite() && at.y.is_finite()).then(|| Coord::new((at.x + 180.0).rem_euclid(360.0) - 180.0, at.y.clamp(-90.0, 90.0)))
+}
+
 /// [`with_anchors`] borrowing `layout` when none is anchored: the page as it is drawn, for what
 /// reads a box's place on it (#3925).
 pub fn anchored_page<'a>(layout: &'a Layout, maps: &[Map]) -> std::borrow::Cow<'a, Layout> {
