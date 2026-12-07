@@ -1016,7 +1016,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     let pane = crate::inuse::pane(app);
     // An element selected in the open layout, for the layout's own keys: here unless the layout is
     // in a window of its own.
-    let element = crate::layoutview::on_layout(app, pane) && app.layout.selected.is_some();
+    let element = element_in(app, pane);
     // The arrows nudge that element, unless the attribute table is in use: they are its cells'.
     let nudges = element && pane != Pane::Table;
     // What to run now, each with the pane that was in use as its key went down, and what to run
@@ -1078,9 +1078,9 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             if b.command == "select.all" && select_all_left_alone(app, key_pane, typing || text_field) {
                 continue;
             }
-            // Duplicating needs a selected layout element, and not a text field being typed in;
-            // otherwise the key is left alone.
-            if b.command == "layout.duplicateElement" && (!element || typing) {
+            // Duplicating needs a selected layout element where the key went down, and not a text
+            // field being typed in; otherwise the key is left alone.
+            if b.command == "layout.duplicateElement" && (!element_in(app, key_pane) || typing) {
                 continue;
             }
             // With a layout element selected, the arrows nudge it (below), whatever else they run;
@@ -1108,7 +1108,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             let press = crate::inuse::press(app, Key::Backspace, None);
             let key_pane = press.map_or(pane, |press| press.pane);
             // In the layer list only that press counts; for a layout's element, a repeat does too.
-            let takes = if key_pane == Pane::Layers { press.is_some() } else { element };
+            let takes = if key_pane == Pane::Layers { press.is_some() } else { element_in(app, key_pane) };
             if takes && i.consume_key(Modifiers::NONE, Key::Backspace) {
                 let (id, params) = ("edit.delete".to_string(), Value::Null);
                 if press.is_some_and(|press| press.after_click) {
@@ -1170,6 +1170,12 @@ fn nudge_keys(i: &mut egui::InputState, pane: Pane, run: &mut Vec<(String, Value
 /// Whether Undo takes off the last vertex of what is being drawn: a sketch on the map in view,
 /// not a layout (the keys of `pane` acting on it), Model Designer or first-person movement, with
 /// no text taking the keys.
+/// An element selected in the open layout, with `pane`'s keys acting on it: the layout is in the
+/// view, or `pane` is its window's.
+fn element_in(app: &RustGisApp, pane: Pane) -> bool {
+    crate::layoutview::on_layout(app, pane) && app.layout.selected.is_some()
+}
+
 fn sketch_takes_keys(app: &RustGisApp, pane: Pane, in_text: bool) -> bool {
     app.map.sketching() && !crate::layoutview::on_layout(app, pane) && !app.mb.shown() && !app.session.map().view.first_person && !in_text
 }
@@ -1193,7 +1199,7 @@ pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: 
     // No cell, box or menu has the keys: the window's own keys act on what it shows.
     let bare = !typing && !text_field && !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused()).is_none();
     let delete_here = matches!(pane, Pane::Table | Pane::Layout) && bare;
-    let element = crate::layoutview::on_layout(app, pane) && app.layout.selected.is_some();
+    let element = element_in(app, pane);
     let sketching = sketch_takes_keys(app, pane, typing || text_field);
     let mut run: Vec<(String, Value, Pane)> = Vec::new();
     let keymap = &app.ui.keymap;
@@ -1349,7 +1355,10 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         };
         if id == "tool.set" {
             app.map.cancel_sketch();
-            app.layout.cancel_tool();
+            // A layout in a window of its own keeps its drawing tool when Esc is the main window's.
+            if !crate::layoutview::detached(app) || pane == Pane::Layout {
+                app.layout.cancel_tool();
+            }
         }
         // An arrow key nudged the selected layout element (unless it's locked): a held key, or
         // taps close together, are one step to undo.

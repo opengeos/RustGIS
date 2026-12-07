@@ -223,8 +223,9 @@ fn window<P: Part>(app: &mut RustGisApp, ctx: &egui::Context) {
     let forward = P::forward(app);
     if ctx.embed_viewports() {
         // Within the app window that holds it, kept over the view where there is one, as the app
-        // window is resized too: the ribbon and the view's tabs stay in reach.
-        let area = app.ui.in_use.view().unwrap_or_else(|| ctx.content_rect().shrink2(egui::vec2(24.0, 48.0)));
+        // window is resized too: the ribbon and the view's tabs stay in reach. With no view drawn,
+        // the app window less 48 by 96 points, once `inside_the_app` takes its 24 off.
+        let area = app.ui.in_use.view().unwrap_or_else(|| ctx.content_rect().shrink2(egui::vec2(12.0, 36.0)));
         inside_the_app::<P>(app, ctx, area, forward);
         return;
     }

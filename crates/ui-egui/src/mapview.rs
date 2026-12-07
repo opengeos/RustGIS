@@ -3331,9 +3331,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // Arrow keys pan; Shift+Left and Shift+Right turn the map, Shift+Up and Shift+Down tilt it
     // (as in MapLibre). With Alt or Mod held the arrows are shortcuts (Alt+Shift+arrows move the
     // active layer in the Layers pane's outline, #836), not map moves. With the attribute table
-    // in use they move its current cell, and the map stays: held keys are read here, so the
-    // table taking the key presses wouldn't stop them.
-    if !ui.ctx().egui_wants_keyboard_input() && crate::inuse::pane(app) != crate::inuse::Pane::Table {
+    // in use they move its current cell, and with a layout's window in use (in the browser) its
+    // element, and the map stays: held keys are read here, so the table or the layout taking the
+    // key presses wouldn't stop them.
+    if !ui.ctx().egui_wants_keyboard_input() && !matches!(crate::inuse::pane(app), crate::inuse::Pane::Table | crate::inuse::Pane::Layout) {
         let (mut dx, mut dy, mut turn, mut tilt) = (0.0, 0.0, 0.0, 0.0);
         ui.input(|i| {
             if i.modifiers.alt || i.modifiers.command {
@@ -5215,7 +5216,9 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let room = (r.width() - 6.0 - 4.0 - NEW_TAB_W - 4.0).max(60.0);
     let p = &app.session.project;
     let model = model_tab_name(app);
-    let in_view = if app.mb.shown() { (2, 0) } else { app.session.active_layout.map_or((0, p.active_map), |i| (1, i)) };
+    // A layout in a window of its own isn't in view: the active map's tab is.
+    let layout = app.session.active_layout.filter(|_| !crate::layoutview::detached(app));
+    let in_view = if app.mb.shown() { (2, 0) } else { layout.map_or((0, p.active_map), |i| (1, i)) };
     // Where the tab in view starts in the row, and how wide it is: it moves when a tab before it
     // changes width, even when the row's total width doesn't (two names swapped across it).
     let tabs = p.maps.iter().enumerate().map(|(i, m)| ((0, i), &m.name));

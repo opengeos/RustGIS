@@ -283,3 +283,109 @@ fn another_maps_tab_keeps_the_layout_in_its_window() {
     assert!(WINDOW.with_borrow(|w| w.asked.iter().any(|(to, c)| *to == layout && *c == ViewportCommand::Focus)));
     assert!(page_in_window() && !page_in_main(&h));
 }
+
+#[test]
+fn the_main_windows_esc_leaves_the_layouts_drawing_tool() {
+    let (mut h, _) = harness(true);
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    h.state_mut().layout.navigate = true;
+    // Esc in the main window is the map's: the layout's window keeps navigating.
+    h.key_press(Key::Escape);
+    steps(&mut h);
+    assert!(h.state().layout.navigate);
+    // Put back in the view, the same Esc stops it.
+    run(&mut h, "ui.layout.window", json!({"detached": false}));
+    h.key_press(Key::Escape);
+    steps(&mut h);
+    assert!(!h.state().layout.navigate);
+}
+
+/// Inside the app: a press on the layout's window, where the page has nothing to pick, and the
+/// text selected again. The window's place.
+fn layout_in_use(h: &mut Harness<'static, RustGisApp>, text: u32) -> Rect {
+    run(h, "ui.layout.window", json!({"detached": true}));
+    let rect = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("detached_window", "layout")))).expect("the window was drawn");
+    click(h, rect.center() + egui::vec2(0.0, 40.0));
+    assert_eq!(crate::inuse::pane(h.state()), Pane::Layout);
+    h.state_mut().layout.selected = Some(text);
+    rect
+}
+
+fn click(h: &mut Harness<'static, RustGisApp>, at: Pos2) {
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(at));
+    h.event(button(true));
+    h.event(button(false));
+    steps(h);
+}
+
+#[test]
+fn inside_the_app_the_arrows_nudge_the_element_and_leave_the_map() {
+    let (mut h, text) = harness(false);
+    layout_in_use(&mut h, text);
+    let x = element_x(&h, text).unwrap();
+    let camera = |h: &Harness<'static, RustGisApp>| format!("{:?}", h.state().session.map().camera);
+    let before = camera(&h);
+    let arrow = |pressed| Event::Key { key: Key::ArrowRight, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    // Held over a few frames: the map reads held keys.
+    h.event(arrow(true));
+    steps(&mut h);
+    h.event(arrow(false));
+    steps(&mut h);
+    assert!(element_x(&h, text).unwrap() > x);
+    assert_eq!(camera(&h), before, "the map stays");
+}
+
+#[test]
+fn a_map_shortcut_doesnt_duplicate_the_element_of_a_layout_pressed_after_it() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let count = |h: &Harness<'static, RustGisApp>| {
+        let li = h.state().session.active_layout.unwrap();
+        h.state().session.project.layouts.get(li).map(|l| l.elements.len())
+    };
+    let before = count(&h);
+    // A press on the map, outside the window: the map is in use.
+    let view = h.state().ui.in_use.view().expect("the view was drawn");
+    let map = egui::pos2(view.left() + 4.0, view.bottom() - 4.0);
+    assert!(!rect.contains(map), "{map:?} in {rect:?}");
+    click(&mut h, map);
+    assert_eq!(crate::inuse::pane(h.state()), Pane::View);
+    h.state_mut().layout.selected = Some(text);
+    // Ctrl+D (⌘D) there, then, in the same frame, a press on the layout's window.
+    let ctrl_d = |pressed| Event::Key { key: Key::D, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+    let at = rect.center() + egui::vec2(0.0, 40.0);
+    // One frame's input: the harness's queued events come a frame each.
+    h.input_mut().events.extend([
+        ctrl_d(true),
+        ctrl_d(false),
+        Event::PointerMoved(at),
+        Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    h.step();
+    assert_eq!(crate::inuse::pane(h.state()), Pane::Layout);
+    assert_eq!(count(&h), before, "the map's Ctrl+D isn't the layout's");
+    // In the layout's window, it duplicates.
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    steps(&mut h);
+    h.state_mut().layout.selected = Some(text);
+    h.event(ctrl_d(true));
+    h.event(ctrl_d(false));
+    steps(&mut h);
+    assert_eq!(count(&h), before.map(|n| n + 1));
+}
+
+#[test]
+fn with_the_layout_out_the_tabs_follow_the_map_in_view() {
+    let (mut h, _) = harness(true);
+    for i in 0..20 {
+        run(&mut h, "map.new", json!({"name": format!("Map {i}")}));
+    }
+    run(&mut h, "layout.activate", json!({"name": "Sheet"}));
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    // The first map's tab, scrolled out of sight by the layout's at the row's end, comes back.
+    run(&mut h, "map.activate", json!({"name": "Map 0"}));
+    assert!(h.state().session.active_layout.is_some());
+    let tab = h.get_by_label("Map 0").rect();
+    assert!(tab.min.x >= 0.0 && tab.max.x <= 1000.0, "{tab:?}");
+}
