@@ -2143,23 +2143,32 @@ mod tests {
         rustgis_tiles::cog::forget_local_file(address);
     }
 
+    /// Run with a 96 MiB cache in a fresh process. A 48 MiB window holds twelve
+    /// of the tests' 60-band byte tiles, while a sixteen-tile read exceeds it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_with_small_tile_cache(name: &str) -> bool {
+        const CHILD: &str = "RUSTGIS_TEST_SMALL_TILE_CACHE";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .env(rustgis_data::memory::OVERRIDE, (384 << 20).to_string())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        false
+    }
+
     /// One halo cell fits twelve tiles; a second crosses into sixteen and forces a coarser level.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn output_bands_do_not_enlarge_the_interactive_relief_window() {
         use rustgis_data::raster::cog::{self, Example};
-        // The byte budget follows the host. Pin it at 96 MiB in a fresh process so the
-        // twelve 60-band byte tiles fit its 48 MiB window and sixteen do not.
-        const CHILD: &str = "RUSTGIS_TEST_RELIEF_WINDOW_BUDGET";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "raster::tests::output_bands_do_not_enlarge_the_interactive_relief_window"])
-                .env(CHILD, "1")
-                .env(rustgis_data::memory::OVERRIDE, (384 << 20).to_string())
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        if !test_with_small_tile_cache("raster::tests::output_bands_do_not_enlarge_the_interactive_relief_window") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -2353,15 +2362,18 @@ mod tests {
         rustgis_tiles::cog::forget_local_file(address);
     }
 
-    /// More decoded samples than one window allows, even though the output is
+    /// More decoded tile bytes than one window allows, even though the output is
     /// small. Interleaved unused bands count against the same tile budget.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn output_bands_complete_an_image_too_large_for_one_window() {
         use rustgis_data::raster::cog::{self, Example};
+        if !test_with_small_tile_cache("raster::tests::output_bands_complete_an_image_too_large_for_one_window") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("many.tif");
-        std::fs::write(&path, cog::example_with(&Example { size: 1024, tile: 256, bands: 33, ..Example::default() })).unwrap();
+        std::fs::write(&path, cog::example_with(&Example { size: 1024, tile: 256, bands: 60, ..Example::default() })).unwrap();
         let address = path.to_str().unwrap();
         let r = rustgis_tiles::cog::raster::overview_blocking(address).unwrap();
         assert!(r.width < 1024);
