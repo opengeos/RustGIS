@@ -103,6 +103,13 @@ fn pick_is_stale(picked_at: u64, pass: u64) -> bool {
 /// its dialog, so one is how long a closed dialog is still seen.
 const SEEN_PASSES: u64 = 1;
 
+/// Whether the box `salt` is drawn in a dialog, so another dialog opening ends its window: the
+/// analysis environment's box is in a pane, and the grid's and the start-up system's in menus of
+/// the ribbon, which another dialog opening leaves be.
+fn box_is_in_a_dialog(salt: &str) -> bool {
+    !matches!(salt, "environment" | "graticule" | "startProjection")
+}
+
 /// Whether the box the window serves stopped being drawn (its dialog closed or changed): nothing
 /// would collect a system taken, so the window closes instead of offering a **Use** that does nothing.
 fn target_is_gone(ctx: &egui::Context, target: Option<&(String, Offer)>) -> bool {
@@ -167,7 +174,8 @@ pub(crate) fn show(ctx: &egui::Context, dialogs_opened: u64) {
     }
     // Another dialog opened since the window did: its box is not the one that asked, though it may
     // share the name and keep drawing without a pass between.
-    if st.open && *st.dialog.get_or_insert(dialogs_opened) != dialogs_opened {
+    let in_a_dialog = st.target.as_ref().is_some_and(|(salt, _)| box_is_in_a_dialog(salt));
+    if st.open && in_a_dialog && *st.dialog.get_or_insert(dialogs_opened) != dialogs_opened {
         st.open = false;
     }
     if st.open && target_is_gone(ctx, st.target.as_ref()) {
@@ -392,6 +400,16 @@ mod tests {
         h.state_mut().dialogs.opened += 1;
         h.run_steps(2);
         assert!(!is_open(&h.ctx), "the next dialog's Use is not for the one that asked");
+    }
+
+    #[test]
+    fn a_pane_boxs_window_stays_when_a_dialog_opens() {
+        let mut h = window("environment", Offer::Projected, vec2(1400.0, 900.0));
+        h.run_steps(4);
+        h.state_mut().dialogs.opened += 1;
+        h.run_steps(3);
+        assert!(is_open(&h.ctx), "the box is still drawn: its search and choice are kept");
+        assert!(box_is_in_a_dialog("dxf") && box_is_in_a_dialog("projectProperties") && !box_is_in_a_dialog("environment"));
     }
 
     #[test]
