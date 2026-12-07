@@ -455,3 +455,105 @@ fn undo_pressed_in_the_layouts_window_is_the_projects_not_the_maps_sketch() {
     assert_eq!(h.state().map.sketch_len(), 2, "the sketch keeps its vertices");
     assert_eq!(element_x(&h, text), Some(x), "the project's last change is undone");
 }
+
+/// A line being drawn on the map, two vertices so far.
+fn sketch_on_the_map(h: &mut Harness<'static, RustGisApp>) {
+    for x in [0.0, 10.0] {
+        h.state_mut().map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(x, 0.0));
+    }
+}
+
+/// A point on the map, out of the layout's window at `rect`.
+fn on_the_map(h: &Harness<'static, RustGisApp>, rect: Rect) -> Pos2 {
+    let view = h.state().ui.in_use.view().expect("the view was drawn");
+    let map = egui::pos2(view.left() + 4.0, view.bottom() - 4.0);
+    assert!(!rect.contains(map), "{map:?} in {rect:?}");
+    map
+}
+
+fn key(key: Key, pressed: bool, repeat: bool, modifiers: Modifiers) -> Event {
+    Event::Key { key, physical_key: None, pressed, repeat, modifiers }
+}
+
+#[test]
+fn esc_in_the_layouts_window_leaves_the_maps_sketch() {
+    let (mut h, text) = harness(false);
+    layout_in_use(&mut h, text);
+    sketch_on_the_map(&mut h);
+    h.state_mut().layout.navigate = true;
+    h.key_press(Key::Escape);
+    steps(&mut h);
+    assert!(!h.state().layout.navigate, "the layout's Esc stops its navigation");
+    assert_eq!(h.state().map.sketch_len(), 2, "the map's sketch stays");
+}
+
+#[test]
+fn an_arrow_held_from_the_layout_doesnt_pan_the_map_after_a_press_on_it() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let map = on_the_map(&h, rect);
+    let camera = |h: &Harness<'static, RustGisApp>| format!("{:?}", h.state().session.map().camera);
+    h.event(key(Key::ArrowRight, true, false, Modifiers::NONE));
+    steps(&mut h);
+    let before = camera(&h);
+    // Still held, the map is pressed: the arrow stays the layout's.
+    click(&mut h, map);
+    assert_eq!(crate::inuse::pane(h.state()), Pane::View);
+    steps(&mut h);
+    assert_eq!(camera(&h), before, "the map stays");
+    h.event(key(Key::ArrowRight, false, false, Modifiers::NONE));
+    steps(&mut h);
+}
+
+#[test]
+fn two_undos_in_a_frame_each_go_to_their_own_pane() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let x = element_x(&h, text).unwrap();
+    let li = h.state().session.active_layout.unwrap();
+    run(&mut h, "layout.update", json!({"layout": li, "element": text, "x": x + 10.0}));
+    sketch_on_the_map(&mut h);
+    let map = on_the_map(&h, rect);
+    let at = rect.center() + egui::vec2(0.0, 40.0);
+    let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    // Undo on the map, then Undo in the layout's window, in one frame.
+    h.input_mut().events.extend([
+        Event::PointerMoved(map),
+        press(map, true),
+        press(map, false),
+        key(Key::Z, true, false, Modifiers::COMMAND),
+        key(Key::Z, false, false, Modifiers::COMMAND),
+        Event::PointerMoved(at),
+        press(at, true),
+        press(at, false),
+        key(Key::Z, true, false, Modifiers::COMMAND),
+        key(Key::Z, false, false, Modifiers::COMMAND),
+    ]);
+    steps(&mut h);
+    assert_eq!(h.state().map.sketch_len(), 1, "the map's Undo took one vertex");
+    assert_eq!(element_x(&h, text), Some(x), "the layout's Undo undid the project's change");
+}
+
+#[test]
+fn undo_held_from_the_layout_stays_the_projects_after_a_press_on_the_map() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let x = element_x(&h, text).unwrap();
+    let li = h.state().session.active_layout.unwrap();
+    run(&mut h, "layout.update", json!({"layout": li, "element": text, "x": x + 10.0}));
+    run(&mut h, "layout.update", json!({"layout": li, "element": text, "x": x + 20.0}));
+    sketch_on_the_map(&mut h);
+    let map = on_the_map(&h, rect);
+    h.event(key(Key::Z, true, false, Modifiers::COMMAND));
+    steps(&mut h);
+    assert_eq!(element_x(&h, text), Some(x + 10.0));
+    // Still held, the map is pressed; the key repeats.
+    click(&mut h, map);
+    assert_eq!(crate::inuse::pane(h.state()), Pane::View);
+    h.event(key(Key::Z, true, true, Modifiers::COMMAND));
+    steps(&mut h);
+    assert_eq!(h.state().map.sketch_len(), 2, "the map's sketch keeps its vertices");
+    assert_eq!(element_x(&h, text), Some(x), "the repeat undid the project's change");
+    h.event(key(Key::Z, false, false, Modifiers::COMMAND));
+    steps(&mut h);
+}

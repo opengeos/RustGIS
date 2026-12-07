@@ -3333,40 +3333,53 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // active layer in the Layers pane's outline, #836), not map moves. With the attribute table
     // in use they move its current cell, and with a layout's window in use (in the browser) its
     // element, and the map stays: held keys are read here, so the table or the layout taking the
-    // key presses wouldn't stop them.
-    if !ui.ctx().egui_wants_keyboard_input() && !matches!(crate::inuse::pane(app), crate::inuse::Pane::Table | crate::inuse::Pane::Layout) {
+    // key presses wouldn't stop them. Each arrow is the pane's it went down in, as it is held.
+    let now = crate::inuse::pane(app);
+    let map_owns = [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown]
+        .map(|key| !matches!(crate::inuse::held_in(app, key).unwrap_or(now), crate::inuse::Pane::Table | crate::inuse::Pane::Layout));
+    if !ui.ctx().egui_wants_keyboard_input() && map_owns.contains(&true) {
         let (mut dx, mut dy, mut turn, mut tilt) = (0.0, 0.0, 0.0, 0.0);
         ui.input(|i| {
+            // An arrow held down that is the map's.
+            let down = |key: egui::Key| {
+                let n = match key {
+                    egui::Key::ArrowLeft => 0,
+                    egui::Key::ArrowRight => 1,
+                    egui::Key::ArrowUp => 2,
+                    _ => 3,
+                };
+                i.key_down(key) && map_owns.get(n).copied().unwrap_or(false)
+            };
             if i.modifiers.alt || i.modifiers.command {
                 return;
             }
             // Ninety degrees a second, whatever the frame rate.
             let step = (f64::from(i.stable_dt) * 90.0).clamp(0.0, 15.0);
             if i.modifiers.shift && !planar_navigation {
-                if i.key_down(egui::Key::ArrowLeft) {
+                if down(egui::Key::ArrowLeft) {
                     turn -= step;
                 }
-                if i.key_down(egui::Key::ArrowRight) {
+                if down(egui::Key::ArrowRight) {
                     turn += step;
                 }
-                if i.key_down(egui::Key::ArrowUp) {
+                if down(egui::Key::ArrowUp) {
                     tilt += step / 2.0;
                 }
-                if i.key_down(egui::Key::ArrowDown) {
+                if down(egui::Key::ArrowDown) {
                     tilt -= step / 2.0;
                 }
                 return;
             }
-            if i.key_down(egui::Key::ArrowLeft) {
+            if down(egui::Key::ArrowLeft) {
                 dx += 12.0;
             }
-            if i.key_down(egui::Key::ArrowRight) {
+            if down(egui::Key::ArrowRight) {
                 dx -= 12.0;
             }
-            if i.key_down(egui::Key::ArrowUp) {
+            if down(egui::Key::ArrowUp) {
                 dy += 12.0;
             }
-            if i.key_down(egui::Key::ArrowDown) {
+            if down(egui::Key::ArrowDown) {
                 dy -= 12.0;
             }
         });

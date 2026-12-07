@@ -251,6 +251,12 @@ pub fn press(app: &RustGisApp, key: Key, chord: Option<Modifiers>) -> Option<Pre
     app.ui.in_use.presses.iter().find(matches).copied()
 }
 
+/// The `nth` press of `key` on this frame that isn't a held key's repeat, whatever its modifiers:
+/// presses of one key come in order, each with its own pane.
+pub fn nth_press(app: &RustGisApp, key: Key, nth: usize) -> Option<Press> {
+    app.ui.in_use.presses.iter().filter(|p| p.key == key).nth(nth).copied()
+}
+
 /// The pane that was in use as this frame's `nth` Copy, Cut or Paste came, and whether a click was
 /// under way then.
 pub fn clipboard(app: &RustGisApp, nth: usize) -> Option<(Pane, bool)> {

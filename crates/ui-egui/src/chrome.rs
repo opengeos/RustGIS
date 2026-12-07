@@ -1031,12 +1031,6 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     // A sketch on the map in view, not a layout, Model Designer or first-person movement, with no
     // text taking the keys: each key's, by the pane it went down in.
     let in_text = typing || text_field;
-    // Backspace, held or pressed, belongs to the pane it went down in: in the layer list it
-    // removes the layers picked there (below).
-    let backspace_pane = crate::inuse::press(app, Key::Backspace, None)
-        .map(|press| press.pane)
-        .or_else(|| crate::inuse::held_in(app, Key::Backspace))
-        .unwrap_or(pane);
     let keymap = &app.ui.keymap;
     ctx.input_mut(|i| {
         // While a line or polygon is being drawn, Backspace and Undo take its last vertex off, in
@@ -1047,13 +1041,20 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             let undo = |modifiers: Modifiers, key: Key| {
                 order.iter().find(|b| b.chord.key == key && modifiers.matches_logically(b.chord.modifiers())).is_some_and(|b| plain_undo(b))
             };
+            // How many presses of each key have come so far: each event is matched to its own.
+            let mut seen: Vec<Key> = Vec::new();
             i.events.retain(|e| {
-                let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
-                let key_pane = if *key == Key::Backspace {
-                    backspace_pane
+                let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = e else { return true };
+                // Pressed or held, a key belongs to the pane it went down in: Backspace in the
+                // layer list removes the layers picked there (below).
+                let press = if *repeat {
+                    None
                 } else {
-                    crate::inuse::press(app, *key, Some(*modifiers)).map_or(pane, |press| press.pane)
+                    let nth = seen.iter().filter(|k| *k == key).count();
+                    seen.push(*key);
+                    crate::inuse::nth_press(app, *key, nth)
                 };
+                let key_pane = press.map(|press| press.pane).or_else(|| crate::inuse::held_in(app, *key)).unwrap_or(pane);
                 if !sketch_takes_keys(app, key_pane, in_text) {
                     return true;
                 }
@@ -1376,9 +1377,16 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             id => id,
         };
         if id == "tool.set" {
+            // In the layout's window it stops the layout's tool alone, as the system window's own
+            // Esc does: the map's tool and sketch stay.
+            if pane == Pane::Layout {
+                app.layout.cancel_tool();
+                continue;
+            }
             app.map.cancel_sketch();
-            // A layout in a window of its own keeps its drawing tool when Esc is the main window's.
-            if !crate::layoutview::detached(app) || pane == Pane::Layout {
+            // A layout in a window of its own keeps its drawing tool when the key is the main
+            // window's.
+            if !crate::layoutview::detached(app) {
                 app.layout.cancel_tool();
             }
         }
