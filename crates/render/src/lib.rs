@@ -5269,6 +5269,7 @@ fn page_turn(labels_to: &Labels, ctx: &Ctx) -> f32 {
 /// How many of `ctx`'s pixels a pixel of the view shown spans on the ground: a tilted view's bands
 /// are each drawn at a scale of their own, so what is laid out on the page (displaced points'
 /// places) is stretched by this to land where the view shows it and the map's hit tests find it.
+/// (A layer with a reference scale also takes its size factor at the view's scale over the band's.)
 fn page_stretch(labels_to: &Labels, ctx: &Ctx) -> f32 {
     match labels_to {
         Labels::Tilted(to, _) if ctx.view.camera.res > 0.0 => (to.camera.res / ctx.view.camera.res) as f32,
@@ -7037,13 +7038,29 @@ fn render_frame(
                     layer_drew = true;
                 }
                 if let Some(d) = layer.displacement() {
+                    // Its symbols, where they are drawn, keep labels off as its points do.
+                    let gather_displaced = layer.labels.obstacle_weight > 0 && opacity > 0.0 && !display.paused;
+                    let mut marked = Vec::new();
                     displaced.draw(
                         if direct { &mut pm } else { &mut target },
                         ctx,
                         d,
                         page_turn(&labels_to, ctx),
-                        page_stretch(&labels_to, ctx),
+                        page_stretch(&labels_to, ctx) * layer.size_factor(label_scale) / layer.size_factor(scale),
+                        gather_displaced.then_some(&mut marked),
                     );
+                    let left = add_displaced_obstacles(
+                        marked,
+                        lid,
+                        layer.labels.obstacle_weight,
+                        &mut obstacle_cells,
+                        &mut label_obstacles,
+                        obstacles_before,
+                        &mut obstacle_room,
+                    );
+                    if left > 0 {
+                        approximations::obstacles_left_out(&layer.name, left);
+                    }
                     cpu_dirty = true;
                     layer_drew = true;
                 }
@@ -8807,13 +8824,29 @@ fn render_frame(
                 layer_drew = true;
             }
             if let Some(d) = layer.displacement() {
+                // Its symbols, where they are drawn, keep labels off as its points do.
+                let gather_displaced = layer.labels.obstacle_weight > 0 && opacity > 0.0 && !display.paused;
+                let mut marked = Vec::new();
                 displaced.draw(
                     if direct { &mut pm } else { &mut target },
                     ctx,
                     d,
                     page_turn(&labels_to, ctx),
-                    page_stretch(&labels_to, ctx),
+                    page_stretch(&labels_to, ctx) * layer.size_factor(label_scale) / layer.size_factor(scale),
+                    gather_displaced.then_some(&mut marked),
                 );
+                let left = add_displaced_obstacles(
+                    marked,
+                    lid,
+                    layer.labels.obstacle_weight,
+                    &mut obstacle_cells,
+                    &mut label_obstacles,
+                    obstacles_before,
+                    &mut obstacle_room,
+                );
+                if left > 0 {
+                    approximations::obstacles_left_out(&layer.name, left);
+                }
                 cpu_dirty = true;
                 layer_drew = true;
             }
@@ -10912,11 +10945,35 @@ fn blank_marker(marker: Marker) -> bool {
     matches!(marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none())
 }
 
+/// Displaced points' symbols, where [`effects::DisplacedGroups::draw`] drew them (`marked`), as
+/// obstacles to labels of layer `lid`'s weight, as its other points are: owned by no feature, since
+/// a displaced point's own label stays at its own place. Returns how many a full frame left out.
+fn add_displaced_obstacles(
+    marked: Vec<(f32, f32, f32)>,
+    lid: u32,
+    weight: u8,
+    cells: &mut ObstacleMerge,
+    list: &mut Vec<Obstacle>,
+    before: usize,
+    room: &mut Option<usize>,
+) -> usize {
+    let ask_from = obstacle_check_from();
+    let mut left = 0;
+    for (x, y, r) in marked {
+        let limit =
+            if before + list.len() < ask_from { usize::MAX } else { room.get_or_insert_with(obstacle_limit).saturating_sub(before) };
+        if !cells.add(list, Obstacle { owner: (lid, u64::MAX), x, y, r, weight }, limit) {
+            left += 1;
+        }
+    }
+    left
+}
+
 /// How far a marker reaches from its point, in points at its own size, as it is drawn: to its
 /// outline for a plain marker (an image that draws has none, and one that doesn't falls back to
 /// the circle, which does), by its marks when it has some. None where it shows nothing, so is in
 /// no label's way.
-fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) -> Option<f32> {
+pub(crate) fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) -> Option<f32> {
     if !marks.is_empty() {
         return Some(point_marks::reach(sym, marks));
     }

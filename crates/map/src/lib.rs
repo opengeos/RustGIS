@@ -4084,6 +4084,7 @@ impl Map {
         first_cluster: &mut Option<Vec<usize>>,
     ) -> Vec<(u32, usize)> {
         let (flat, key, camera, clip) = (self.flat(), self.projection.code(), self.camera, self.view_clip());
+        let on_globe = self.projection.is_globe();
         let mut out = Vec::new();
         // Top first, as drawn: a higher depth priority is above whatever the order.
         let mut order: Vec<usize> = (0..self.layers.len()).collect();
@@ -4104,7 +4105,7 @@ impl Map {
             // Clusters are drawn over the layer's points alone: a click on one reaches all its
             // points, which aren't drawn themselves. A displaced point is reached where its
             // symbol is drawn, not at its own place.
-            let groups = drawn_groups(l, &rows, &camera, scale, clip);
+            let groups = drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat));
             for (row, place, radius) in groups.displaced.iter().rev() {
                 if out.len() >= limit {
                     break;
@@ -4147,12 +4148,13 @@ impl Map {
     /// layer drawn with neither.
     pub fn clustered_rows(&mut self, id: u32, scale: f64) -> std::collections::HashSet<usize> {
         let (flat, key, camera, clip) = (self.flat(), self.projection.code(), self.camera, self.view_clip());
+        let on_globe = self.projection.is_globe();
         let Some(l) = self.layer_mut(id).filter(|l| l.clusters().is_some() || l.displacement().is_some()) else {
             return Default::default();
         };
         let rows = l.drawn_rows(scale);
         l.projected_in(&flat, &key);
-        drawn_groups(l, &rows, &camera, scale, clip).moved
+        drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat)).moved
     }
 
     /// View Clipping's centre (longitude/latitude) and distance in metres, when it is on: the
@@ -4171,6 +4173,7 @@ impl Map {
     /// shape whose kept box ([`Layer::projected_extents`]) misses it isn't read.
     pub fn hits_in(&mut self, e: &Extent, scale: f64) -> Vec<(u32, Vec<usize>)> {
         let (flat, key, camera, clip) = (self.flat(), self.projection.code(), self.camera, self.view_clip());
+        let on_globe = self.projection.is_globe();
         let mut out = Vec::new();
         for l in self.selectable_layers(scale) {
             // Only features drawn: the definition query and the display filters let them through.
@@ -4179,7 +4182,7 @@ impl Map {
             l.projected_in(&flat, &key);
             // A cluster the rectangle reaches brings all its points, a displaced point's symbol
             // its point (#882 piece 8c).
-            let groups = drawn_groups(l, &rows, &camera, scale, clip);
+            let groups = drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat));
             // The rectangle's place nearest a circle's middle lies within its radius. (An empty
             // rectangle, one the projection can't show, reaches none.)
             let reaches =
@@ -4244,7 +4247,16 @@ struct DrawnGroups {
     moved: std::collections::HashSet<usize>,
 }
 
-fn drawn_groups(l: &Layer, rows: &[bool], camera: &camera::Camera, scale: f64, clip: Option<(Coord, f64)>) -> DrawnGroups {
+/// `globe`: the flat projection of a map shown on the globe, whose renderer places a displaced
+/// point's symbol on the screen around where the globe shows its group's middle.
+fn drawn_groups(
+    l: &Layer,
+    rows: &[bool],
+    camera: &camera::Camera,
+    scale: f64,
+    clip: Option<(Coord, f64)>,
+    globe: Option<&projection::Flat>,
+) -> DrawnGroups {
     let (distance, cluster_size) = match (l.clusters(), l.displacement()) {
         (Some(c), _) => {
             let (distance, size) = c.drawn();
@@ -4296,15 +4308,31 @@ fn drawn_groups(l: &Layer, rows: &[bool], camera: &camera::Camera, scale: f64, c
         (None, Some(d)) => {
             // Each point's symbol placed around the middle on the page, as the renderer places it.
             let (_, _, gap, _) = d.drawn();
+            // The globe's sizes are relative to its centre of view: any view size does.
+            let sphere = globe.map(|f| (f, globe::Globe::new(camera, 1000.0, 1000.0)));
             let styler = l.styler(Some(scale));
             for (g, m) in grouped {
                 let sizes: Vec<f64> = m.iter().map(|&r| f64::from(styler.symbol(r).size).max(0.0)).collect();
                 let side = sizes.iter().copied().fold(0.0, f64::max);
                 let layout = effects::displaced_layout(m.len(), side, d.drawn_centre(), gap, d.placement);
                 let (mx, my) = g.middle();
-                let (u, v) = camera.ground_px(Coord::new(mx, my));
+                let middle = Coord::new(mx, my);
+                // Where a place `(dx, dy)` page pixels from the middle is on the map: on the globe
+                // through its screen, as drawn there, else through the camera's ground.
+                let shown = sphere.as_ref().and_then(|(f, gl)| Some((*f, gl, gl.forward(f.inverse(middle)?)?)));
+                let (u, v) = camera.ground_px(middle);
+                let place = |dx: f64, dy: f64| match &shown {
+                    Some((f, gl, (sx, sy))) => gl.inverse(sx + dx * factor, sy + dy * factor).and_then(|c| f.forward_checked(c)),
+                    None if sphere.is_some() => None,
+                    None => Some(camera.ground_to_map(u + dx * factor, v + dy * factor)),
+                };
                 for ((row, size), (dx, dy)) in m.iter().zip(sizes).zip(layout.offsets) {
-                    out.displaced.push((*row, camera.ground_to_map(u + dx * factor, v + dy * factor), size / 2.0 * res * factor));
+                    let Some(at) = place(dx, dy) else { continue };
+                    let radius = match &shown {
+                        Some(_) => place(dx + size / 2.0, dy).map_or(0.0, |r| (r.x - at.x).hypot(r.y - at.y)),
+                        None => size / 2.0 * res * factor,
+                    };
+                    out.displaced.push((*row, at, radius));
                 }
             }
         }

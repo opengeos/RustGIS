@@ -217,3 +217,61 @@ fn a_tilted_view_draws_the_places_where_a_click_finds_them() {
         assert!(like(c, own.fill), "{i} at {off:?}, shown at {:?}: {c:?}", (sx, sy));
     }
 }
+
+#[test]
+fn on_the_globe_a_click_finds_a_displaced_point_where_it_is_drawn() {
+    // Two points together at 45°E, seen from over (0, 0): their places are laid out on the screen
+    // around where the globe shows them, which the flat map's camera would put elsewhere.
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
+    let mut m = Map::new("Map");
+    m.basemap = rustgis_map::Basemap::Blank;
+    m.projection = rustgis_map::Projection::Globe;
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..2 {
+        ds.push(Some(Geometry::Point(Coord::new(45.0, 0.0))), vec![Value::Int(i)]);
+    }
+    let id = m.add_dataset(ds);
+    if let Some(l) = m.layer_mut(id) {
+        l.aggregation = Some(Aggregation { displacement: Some(d), ..Aggregation::bins(true, 24.0) });
+    }
+    let own = m.layers[0].symbol(0);
+    let layout = displaced_layout(2, f64::from(own.size), 0.0, 40.0, Placement::Ring);
+    let res = rustgis_geom::MERCATOR_R / 400.0;
+    let v = View { width: 800.0, height: 800.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), res), sky: false };
+    m.camera = v.camera;
+    let r = render(&mut m, &v).unwrap();
+    let globe = rustgis_map::globe::Globe::new(&v.camera, 800.0, 800.0);
+    let (sx, sy) = globe.forward(Coord::new(45.0, 0.0)).unwrap();
+    for (i, (dx, dy)) in layout.offsets.iter().enumerate() {
+        let (x, y) = (sx + dx, sy + dy);
+        let c = r.pixmap.pixels()[y.floor() as usize * 800 + x.floor() as usize];
+        // (The globe's shading darkens it off its centre of view.)
+        let near = c.red().abs_diff(own.fill.r()) < 40 && c.green().abs_diff(own.fill.g()) < 40 && c.blue().abs_diff(own.fill.b()) < 40;
+        assert!(near, "{i} drawn at {:?}: {c:?}", (x, y));
+        let p = rustgis_geom::lonlat_to_merc(globe.inverse(x, y).unwrap());
+        assert_eq!(m.hits_at(p, 1.0, 1e5, |_| true, false, 10), vec![(id, i)], "{i}");
+    }
+}
+
+#[test]
+fn a_tilted_view_with_a_reference_scale_draws_the_places_where_a_click_finds_them() {
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
+    let mut m = points(&[-1.0, 1.0], d);
+    let v = View { camera: Camera { pitch: 60.0, ..view(10.0).camera }, ..view(10.0) };
+    m.camera = v.camera;
+    let scale = m.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+    // Symbols half again as large as at the reference scale, at the view's scale.
+    m.layers[0].reference_scale = Some(scale * 1.5);
+    let factor = f64::from(m.layers[0].size_factor(scale));
+    assert!((factor - 1.5).abs() < 1e-6, "{factor}");
+    let own = m.layers[0].symbol(0);
+    let layout = displaced_layout(2, f64::from(own.size), 0.0, 40.0, Placement::Ring);
+    let r = render(&mut m, &v).unwrap();
+    for (i, off) in layout.offsets.iter().enumerate() {
+        let p = m.camera.ground_to_map(off.0 * factor, off.1 * factor);
+        assert_eq!(m.hits_at(p, 1.0, scale, |_| true, false, 10), vec![(m.layers[0].id, i)], "{i}");
+        let (sx, sy) = v.camera.to_screen(p, 200.0, 200.0);
+        let c = at(&r, (sx - 100.0, sy - 100.0));
+        assert!(like(c, own.fill), "{i} at {off:?}, shown at {:?}: {c:?}", (sx, sy));
+    }
+}

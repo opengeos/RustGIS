@@ -279,7 +279,17 @@ impl DisplacedGroups {
     /// symbol and each point's own symbol at its place, ringed in the selection's colour when it is
     /// selected. The places are `stretch` times as far apart in `ctx`'s pixels as on the page: a
     /// tilted view's band drawn at a scale of its own puts them where they are shown, and clicked.
-    pub fn draw(&self, pm: &mut Canvas, ctx: &Ctx, d: &rustgis_map::effects::Displacement, turn: f32, stretch: f32) {
+    /// Each point's symbol as drawn goes to `obstacles`, when given, as labels keep off it: where
+    /// it is (logical pixels) and how far its ink reaches (points, at its size factor).
+    pub fn draw(
+        &self,
+        pm: &mut Canvas,
+        ctx: &Ctx,
+        d: &rustgis_map::effects::Displacement,
+        turn: f32,
+        stretch: f32,
+        mut obstacles: Option<&mut Vec<(f32, f32, f32)>>,
+    ) {
         let Some(grouping) = &self.grouping else { return };
         let groups = grouping.groups();
         // Each group's points, in the order they joined it: by group, from where its run starts.
@@ -382,6 +392,12 @@ impl DisplacedGroups {
             for (p, off) in members.iter().zip(&layout.offsets) {
                 let Some((sym, marks, turn)) = style(p) else { continue };
                 let (px, py) = at(*off);
+                if let Some(list) = obstacles.as_deref_mut()
+                    && let Some(reach) = crate::marker_obstacle_reach(sym, marks, ppp)
+                {
+                    let pp = ctx.view.pixels_per_point as f32;
+                    list.push((px / pp, py / pp, reach * ppp / pp));
+                }
                 let halo = p.2.then_some(crate::SELECTION);
                 if crate::point_marks::plain(marks, *turn) && halo.is_none() {
                     // Stamped from the sprite the layer's own points use.
