@@ -2198,15 +2198,26 @@ fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, 
     let mut inputs = super::Inputs::layers(std::iter::empty());
     let path = Path::new(s_req(p, "path")?);
     if !cfg!(target_arch = "wasm32") && path.is_file() {
-        inputs.file_places = if delimited_or_workbook(path) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")) {
-            Some(vec![path.to_path_buf()])
-        } else if native_raster(path) {
-            raster_file_places(path, RASTER_FOLDER_LISTED)
-        } else {
-            super::whole::direct_file_places(path)
-        };
+        inputs.file_places = read_file_places(path);
     }
     Ok(inputs)
+}
+
+/// The files a read of the file at `path` opens, when RustGIS can list them before it runs.
+fn read_file_places(path: &Path) -> Option<Vec<std::path::PathBuf>> {
+    if delimited_or_workbook(path) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")) {
+        Some(vec![path.to_path_buf()])
+    } else if native_raster(path) {
+        raster_file_places(path, RASTER_FOLDER_LISTED)
+    } else {
+        super::whole::direct_file_places(path)
+    }
+}
+
+/// Whether Add Data with `"qgisStyle": false` lists every file it reads: the policy's refusal
+/// suggests that key only then, since for any other file it would still ask.
+pub(crate) fn lists_its_files_without_a_style(path: &Path) -> bool {
+    !cfg!(target_arch = "wasm32") && path.is_file() && read_file_places(path).is_some()
 }
 
 /// A raster RustGIS reads itself ([`rustgis_data::raster::READ_EXTENSIONS`]: not a PDF's page,

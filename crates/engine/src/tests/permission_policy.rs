@@ -2811,6 +2811,27 @@ fn permission_policy_full_access_reviews_and_runs_local_rasters_and_saves_alike(
         let script = Call::script(&format!("layer.addData {}", json!({"path": gpkg})));
         let error = s.run_scoped(scope.clone(), &script).unwrap_err();
         assert!(error.starts_with("line 1: 'layer.addData' was not run: a QGIS style"), "{error}");
+        // A format whose files RustGIS can't list asks with or without a style: the refusal
+        // doesn't suggest "qgisStyle": false, which wouldn't let it run.
+        let shp = dir.join("roads.shp");
+        std::fs::write(&shp, b"").unwrap();
+        for params in [json!({"path": shp}), json!({"path": shp, "qgisStyle": false})] {
+            let error = s.run_scoped(scope.clone(), &Call::command("layer.addData", params)).unwrap_err();
+            assert!(
+                error.contains("RustGIS can't list every file it would read or write before it runs") && !error.contains("qgisStyle"),
+                "{error}"
+            );
+        }
+        // A save whose file can't be told absent (a path under a file: not a folder, not "not
+        // found") counts as one there, and asks. Windows reports such a path as not found.
+        #[cfg(unix)]
+        {
+            let unclear = dir.join("new.rgis").join("inner.rgis");
+            let error = std::fs::symlink_metadata(&unclear).unwrap_err();
+            assert_ne!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+            let call = Call::command("project.saveAs", json!({"path": unclear}));
+            assert!(matches!(s.review(&scope, &call), Outcome::NeedsApproval(_)));
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2888,7 +2909,10 @@ fn permission_policy_full_access_save_over_another_file_asks() {
     let mine = dir.join("mine.rgis");
     let new = Call::command("project.saveAs", json!({"path": mine}));
     let error = s.run_scoped(ask, &new).unwrap_err();
-    assert!(error.contains("asks you first for any save (the assistant's Full access runs it for a new file") && !error.contains("rustgis-cli"), "{error}");
+    assert!(
+        error.contains("asks you first for any save (the assistant's Full access runs it for a new file") && !error.contains("rustgis-cli"),
+        "{error}"
+    );
     let error = s.run_scoped(standalone_ask, &new).unwrap_err();
     assert!(error.contains("asks you first for any save (this server runs it at --access full for a new file"), "{error}");
     // The open project's own file is saved again.

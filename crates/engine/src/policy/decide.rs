@@ -283,7 +283,8 @@ impl DecisionContext {
                     Some(path)
                         if node.id() == "layer.addData"
                             && crate::cmd::b(&node.params, "qgisStyle") != Some(false)
-                            && crate::cmd::qgis::takes_style_beside(std::path::Path::new(path)) =>
+                            && crate::cmd::qgis::takes_style_beside(std::path::Path::new(path))
+                            && crate::cmd::layer::lists_its_files_without_a_style(std::path::Path::new(path)) =>
                     {
                         format!(
                             "a QGIS style (.qml) beside {path} would be read too, and the pictures a style names may be anywhere on this computer; add it with \"qgisStyle\": false to leave the style unread"

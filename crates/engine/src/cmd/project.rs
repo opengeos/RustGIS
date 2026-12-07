@@ -1476,7 +1476,9 @@ fn saved_place(input: &super::InputContext<'_>, path: PathBuf) -> Option<Vec<Pat
         let mine = input.path.as_deref().and_then(|p| p.canonicalize().ok());
         mine.is_some() && path.canonicalize().ok() == mine
     };
-    (std::fs::symlink_metadata(&path).is_err() || own(&path)).then(|| vec![path])
+    // Only a file that is certainly not there is new: an error that can't tell counts as one there.
+    let absent = std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    (absent || own(&path)).then(|| vec![path])
 }
 
 #[cfg(test)]
