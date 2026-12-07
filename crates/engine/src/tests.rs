@@ -40668,9 +40668,17 @@ fn lidar_assigned_crs_places_linked_and_uploaded_points() {
 
         let saved = serde_json::to_value(&assigned.project).unwrap();
         assert!(saved["requires"].as_array().unwrap().contains(&json!("lidar-crs-override")));
-        let mut reopened = Session::new(Project::default());
-        reopened.run("project.openText", &json!({"text": saved.to_string()})).unwrap();
-        check_view(&mut reopened);
+        let project_path = dir.join("survey.rgis");
+        assigned.run("project.save", &json!({"path": project_path})).unwrap();
+        for (open, params) in [("project.open", json!({"path": project_path})), ("project.openText", json!({"text": saved.to_string()}))] {
+            let mut reopened = Session::new(Project::default());
+            reopened.run(open, &params).unwrap();
+            // No drawing loop has run in this session to install the source.
+            reopened.run("layer.zoomTo", &json!({"layer": "survey"})).unwrap();
+            let info = reopened.run("info.project", &json!({"nameFilter": "survey"})).unwrap();
+            assert_eq!(info["layers"][0]["features"], 2, "{command} via {open}: {info}");
+            check_view(&mut reopened);
+        }
     }
     // As with a Shapefile's .prj, an explicit CRS takes precedence over a GeoKey in the LAS.
     let mut vlr = [0u8; 78];

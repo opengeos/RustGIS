@@ -405,6 +405,25 @@ fn reset(s: &mut Session, p: Project) {
     // Kept until the command ends: a failure gives the project back with its history.
     s.put_aside();
     s.project = p;
+    // Install assigned point clouds before the next headless command needs their extent or count.
+    // Desktop sessions let the same background opens land as the map draws.
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.in_place_wait {
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut warnings = Vec::new();
+        for l in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+            if let Some(src) = l.source.as_mut().filter(|src| src.lidar_crs.is_some() && src.is_pending()) {
+                src.wait_open(deadline.saturating_duration_since(web_time::Instant::now()));
+                if !src.is_open() {
+                    let error = src.error.as_deref().unwrap_or("the point cloud is still opening");
+                    warnings.push(format!("{}: {error}", l.name));
+                }
+            }
+        }
+        for warning in warnings {
+            s.warn(warning);
+        }
+    }
     // Reads begun for the previous project aren't joined by the new one's layers.
     #[cfg(not(target_arch = "wasm32"))]
     s.zarr_reads.forget_shared(None);
