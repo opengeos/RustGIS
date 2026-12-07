@@ -442,6 +442,30 @@ pub fn refused_message(url: &str) -> String {
     }
 }
 
+/// The Earthdata data hosts that answer a web page's requests with the token: their preflight
+/// allows `Authorization`, and their answers carry CORS headers (checked 5 December 2026, #3884).
+/// The DAACs' file servers (TEA) answer the preflight with `405` and send no CORS headers, so no
+/// web page can read their files, with the token or without it.
+const PAGE_HOSTS: &[&str] = &["harmony.earthdata.nasa.gov"];
+
+/// Whether a web page can read `url` with the token: an Earthdata data host in [`PAGE_HOSTS`].
+pub fn answers_pages(url: &str) -> bool {
+    is_data_host(url) && https_host(url).is_some_and(|h| PAGE_HOSTS.contains(&h.as_str()))
+}
+
+/// What a web page's request to an Earthdata data host that doesn't answer pages says when the
+/// browser refuses it, instead of its message for any server: where to read the file (#3884).
+/// `None` for any other address.
+pub fn page_refused_message(url: &str) -> Option<String> {
+    if !is_data_host(url) || answers_pages(url) {
+        return None;
+    }
+    let host = https_host(url)?;
+    Some(format!(
+        "NASA's data server {host} doesn't accept requests from web pages: read these files in the desktop app or the command line"
+    ))
+}
+
 /// A CMR collection.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Collection {
@@ -843,6 +867,31 @@ mod tests {
         assert!(is_login("https://URS.Earthdata.nasa.gov:443/x"));
         assert!(is_login("https://uat.urs.earthdata.nasa.gov/x"));
         assert!(!is_login("https://data.lpdaac.earthdatacloud.nasa.gov/login"));
+    }
+
+    /// Harmony answers web pages; the DAACs' file servers don't, and their refusal says so (#3884).
+    #[test]
+    fn a_web_page_reads_harmony_and_is_told_where_to_read_the_rest() {
+        let harmony = "https://harmony.earthdata.nasa.gov/C1-ASF/ogc-api-coverages/1.0.0/collections/v/coverage/rangeset";
+        assert!(answers_pages(harmony) && answers_pages("https://Harmony.Earthdata.NASA.gov./x"));
+        assert_eq!(page_refused_message(harmony), None);
+        assert_eq!(
+            page_refused_message("https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMIT/a.nc").as_deref(),
+            Some(
+                "NASA's data server data.lpdaac.earthdatacloud.nasa.gov doesn't accept requests from web pages: read these files in the desktop app or the command line"
+            )
+        );
+        assert!(page_refused_message("https://cumulus.asf.earthdatacloud.nasa.gov/RTC/a.tif").is_some());
+        for other in [
+            "http://harmony.earthdata.nasa.gov/x",
+            "https://harmony.earthdata.nasa.gov.evil.com/x",
+            "https://cmr.earthdata.nasa.gov/search/granules.json",
+            "https://urs.earthdata.nasa.gov/oauth/authorize",
+            "https://example.org/a.tif",
+        ] {
+            assert!(!answers_pages(other), "{other}");
+            assert_eq!(page_refused_message(other), None, "{other}");
+        }
     }
 
     #[test]
