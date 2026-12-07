@@ -59,6 +59,12 @@ struct Explorer {
     /// The pass the system was taken in: a box that no longer draws never collects it, so it expires.
     picked_at: u64,
     found: Option<(Key, Arc<Vec<&'static Found>>)>,
+    /// The list before the center filter, kept while the search and the filters are the same: a
+    /// pan of the map only runs the center filter over it.
+    base: Option<(BaseKey, Arc<Vec<&'static Found>>)>,
+    /// How many times `base` was made (a test counts them).
+    #[cfg(test)]
+    base_builds: u32,
     focus_search: bool,
     /// Which opening of a dialog the box belongs to ([`crate::dialogs::Dialogs::opened`]), known
     /// once the window is first drawn; a different one is another dialog.
@@ -157,10 +163,25 @@ fn box_is_gone(seen: u64, pass: u64) -> bool {
     pass > seen + SEEN_PASSES
 }
 
-/// The systems that match `query`, as a box searches them, under the filters; blank lists every
-/// one. `projected_only`: degrees are left out whatever `kind` says. `covers`: only the systems
-/// whose area of use holds that `(lon, lat)`.
-fn matching(query: &str, kind: KindFilter, authority: Authority, projected_only: bool, covers: Option<(f64, f64)>) -> Vec<&'static Found> {
+/// What the list before the center filter was last made for.
+#[derive(Clone, PartialEq)]
+struct BaseKey {
+    query: String,
+    kind: KindFilter,
+    authority: Authority,
+    projected_only: bool,
+}
+
+/// The systems of `list` whose area of use holds `covers`, `(lon, lat)`; all of them when it is none.
+fn covering(list: &[&'static Found], covers: Option<(f64, f64)>) -> Vec<&'static Found> {
+    list.iter().copied().filter(|f| covers.is_none_or(|(lon, lat)| f.bounds.is_some_and(|b| holds(b, lon, lat)))).collect()
+}
+
+/// The search and the type, registry and projected filters, before the center filter: the costly
+/// part, which a pan of the map doesn't change.
+fn base_matching(key: &BaseKey) -> Vec<&'static Found> {
+    let BaseKey { query, kind, authority, projected_only } = key;
+    let (kind, authority, projected_only) = (*kind, *authority, *projected_only);
     let query = query.trim();
     let base: Vec<&'static Found> = if query.is_empty() {
         crs_search::catalog().collect()
@@ -179,7 +200,6 @@ fn matching(query: &str, kind: KindFilter, authority: Authority, projected_only:
             Authority::Esri => f.code.starts_with("ESRI:"),
         })
         .filter(|f| !projected_only || f.kind == Kind::Projected)
-        .filter(|f| covers.is_none_or(|(lon, lat)| f.bounds.is_some_and(|b| holds(b, lon, lat))))
         .collect()
 }
 
@@ -275,10 +295,6 @@ pub(crate) fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64
     if no_degrees && st.kind == KindFilter::Geographic {
         st.kind = KindFilter::All;
     }
-    // Off where the map has no center to test, so the box shows what the list does.
-    if center.is_none() {
-        st.covers_center = false;
-    }
     let key = Key {
         query: st.query.clone(),
         kind: st.kind,
@@ -295,8 +311,17 @@ pub(crate) fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64
         }) {
             st.scroll_top = true;
         }
+        let base_key = BaseKey { query: key.query.clone(), kind: key.kind, authority: key.authority, projected_only: key.projected_only };
+        if st.base.as_ref().is_none_or(|(k, _)| *k != base_key) {
+            #[cfg(test)]
+            {
+                st.base_builds += 1;
+            }
+            st.base = Some((base_key.clone(), Arc::new(base_matching(&base_key))));
+        }
+        let base = st.base.as_ref().map(|b| b.1.clone()).unwrap_or_default();
         let covers = key.covers.map(|(lon, lat)| (f64::from_bits(lon), f64::from_bits(lat)));
-        let rows = matching(&key.query, key.kind, key.authority, key.projected_only, covers);
+        let rows = covering(&base, covers);
         st.found = Some((key, Arc::new(rows)));
     }
     let list = st.found.as_ref().map(|f| f.1.clone()).unwrap_or_default();
@@ -356,7 +381,7 @@ const ROW_HEIGHT: f32 = 24.0;
 /// list moves under it.
 const ROWS_AROUND: usize = 12;
 
-fn left(ui: &mut Ui, st: &mut Explorer, list: &Arc<Vec<&'static Found>>, projected_only: bool, has_center: bool, t: &Tokens) {
+fn left(ui: &mut Ui, st: &mut Explorer, list: &Arc<Vec<&'static Found>>, no_degrees: bool, has_center: bool, t: &Tokens) {
     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
     let name = ui.label(egui::RichText::new(tl!("Search")).size(11.0).color(t.text_dim));
     let search = ui
@@ -374,7 +399,7 @@ fn left(ui: &mut Ui, st: &mut Explorer, list: &Arc<Vec<&'static Found>>, project
         ui.selectable_value(&mut st.kind, KindFilter::All, tl!("All"));
         // Degrees are no choice where only projected systems can be taken: listing them would only
         // offer an option that shows nothing.
-        if !projected_only {
+        if !no_degrees {
             ui.selectable_value(&mut st.kind, KindFilter::Geographic, tl!("Geographic"));
         }
         ui.selectable_value(&mut st.kind, KindFilter::Projected, tl!("Projected"));
@@ -388,8 +413,13 @@ fn left(ui: &mut Ui, st: &mut Explorer, list: &Arc<Vec<&'static Found>>, project
             ui.selectable_value(&mut st.authority, Authority::Esri, "ESRI");
         }
     });
-    // Off when the map has no center to test, so it never filters on a place nobody chose.
-    let covers = ui.add_enabled(has_center, egui::Checkbox::new(&mut st.covers_center, tl!("Cover the center of the map")));
+    // Off, and unticked, while the map has no center to test, so it never filters on a place nobody
+    // chose; the choice itself is kept for when the map has a center again.
+    let mut ticked = st.covers_center && has_center;
+    let covers = ui.add_enabled(has_center, egui::Checkbox::new(&mut ticked, tl!("Cover the center of the map")));
+    if has_center {
+        st.covers_center = ticked;
+    }
     if !has_center {
         covers.on_disabled_hover_text(tl!("The map has no center in longitude and latitude."));
     }
@@ -438,7 +468,8 @@ fn row_height(ui: &Ui) -> f32 {
 /// `first..last`.
 fn rows_in_view(min_y: f32, max_y: f32, stride: f32, total: usize) -> (usize, usize) {
     let first = ((min_y / stride).floor().max(0.0) as usize).saturating_sub(ROWS_AROUND).min(total);
-    let last = (((max_y / stride).ceil().max(0.0) as usize) + 1 + ROWS_AROUND).min(total);
+    // `as usize` saturates for an infinite bound: the sum must not overflow past it.
+    let last = ((max_y / stride).ceil().max(0.0) as usize).saturating_add(1 + ROWS_AROUND).min(total);
     (first, last.max(first))
 }
 
@@ -536,7 +567,8 @@ mod tests {
     use super::*;
 
     fn all(query: &str, kind: KindFilter, authority: Authority, projected_only: bool, covers: Option<(f64, f64)>) -> Vec<&'static Found> {
-        matching(query, kind, authority, projected_only, covers)
+        let key = BaseKey { query: query.to_string(), kind, authority, projected_only };
+        covering(&base_matching(&key), covers)
     }
 
     #[test]
@@ -631,7 +663,9 @@ mod tests {
         state.covers_center = true;
         store(&ticked.ctx, state);
         ticked.run_steps(4);
-        assert!(!load(&ticked.ctx).covers_center);
+        let state = load(&ticked.ctx);
+        assert!(state.covers_center, "the choice is kept");
+        assert!(state.found.as_ref().is_some_and(|(k, _)| k.covers.is_none()), "but it filters on nothing without a center");
     }
 
     #[test]
@@ -684,6 +718,57 @@ mod tests {
         drop(h);
         assert_eq!(heights.0, ROW_HEIGHT, "the row the list is made for, in the default theme");
         assert_eq!(heights.1, 40.0, "a theme with taller rows");
+    }
+
+    #[test]
+    fn a_pan_of_the_map_runs_only_the_center_filter_over_the_list_already_made() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let center = std::rc::Rc::new(std::cell::Cell::new(Some((7.45, 46.95))));
+        let mut h = window_over("projectProperties", Offer::All, "", vec2(1400.0, 900.0), center.clone());
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::TextInput, "Search").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::TextInput, "Search").type_text("zone");
+        h.run_steps(3);
+        h.get_by_label("Cover the center of the map").click();
+        h.run_steps(3);
+        let made = load(&h.ctx).base_builds;
+        let bern = load(&h.ctx).found.map(|f| f.1.len()).unwrap_or(0);
+        // A pan across the map: the search and its filters are not made again, the list follows the center.
+        for (lon, lat) in [(10.0, 47.0), (-100.0, 40.0), (151.2, -33.9), (7.45, 46.95)] {
+            center.set(Some((lon, lat)));
+            h.run_steps(2);
+        }
+        assert_eq!(load(&h.ctx).base_builds, made, "a pan doesn't search the catalog again");
+        assert_eq!(load(&h.ctx).found.map(|f| f.1.len()).unwrap_or(0), bern, "back at Bern, the list of Bern");
+        // The search changing does.
+        h.get_by_role_and_label(Role::TextInput, "Search").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::TextInput, "Search").type_text(" 32");
+        h.run_steps(3);
+        assert_eq!(load(&h.ctx).base_builds, made + 1);
+    }
+
+    #[test]
+    fn a_tick_kept_without_a_center_filters_again_when_the_map_has_one() {
+        let center = std::rc::Rc::new(std::cell::Cell::new(None));
+        let mut h = window_over("projectProperties", Offer::All, "", vec2(1400.0, 900.0), center.clone());
+        let mut state = load(&h.ctx);
+        state.covers_center = true;
+        store(&h.ctx, state);
+        h.run_steps(4);
+        assert!(load(&h.ctx).found.is_some_and(|(k, _)| k.covers.is_none()), "no center, nothing to test");
+        center.set(Some((7.45, 46.95)));
+        h.run_steps(3);
+        assert!(load(&h.ctx).found.is_some_and(|(k, _)| k.covers.is_some()), "the choice was kept");
+    }
+
+    #[test]
+    fn a_view_with_no_finite_extent_draws_no_more_than_the_list_has() {
+        assert_eq!(rows_in_view(0.0, f32::INFINITY, 30.0, 6000), (0, 6000));
+        assert_eq!(rows_in_view(f32::INFINITY, f32::INFINITY, 30.0, 6000), (6000, 6000));
+        assert_eq!(rows_in_view(f32::NAN, f32::NAN, 30.0, 6000).0, 0);
     }
 
     #[test]
@@ -819,6 +904,17 @@ mod tests {
         size: egui::Vec2,
         center: Option<(f64, f64)>,
     ) -> egui_kittest::Harness<'static, crate::RustGisApp> {
+        window_over(salt, offer, current, size, std::rc::Rc::new(std::cell::Cell::new(center)))
+    }
+
+    /// Like [`window_at`], the map's center read from `center` each pass, so a test can move it.
+    fn window_over(
+        salt: &'static str,
+        offer: Offer,
+        current: &'static str,
+        size: egui::Vec2,
+        center: std::rc::Rc<std::cell::Cell<Option<(f64, f64)>>>,
+    ) -> egui_kittest::Harness<'static, crate::RustGisApp> {
         let mut opened = false;
         egui_kittest::Harness::builder().with_size(size).with_max_steps(64).build_ui_state(
             move |ui, app: &mut crate::RustGisApp| {
@@ -831,7 +927,7 @@ mod tests {
                 }
                 let pass = ctx.cumulative_pass_nr();
                 ctx.data_mut(|d| d.insert_temp(seen_id(salt), pass));
-                show(&ctx, app.dialogs.opened, center);
+                show(&ctx, app.dialogs.opened, center.get());
             },
             crate::RustGisApp::with_sample(),
         )
