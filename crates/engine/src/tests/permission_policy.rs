@@ -2843,16 +2843,27 @@ fn permission_policy_full_access_save_over_another_file_asks() {
         );
     }
     assert_eq!(std::fs::read_to_string(&other).unwrap(), "{}");
-    // The file named is the one the save would replace, `.rgis` added; below Full access it is
-    // the same reason, since Full access would ask too.
+    // The file named is the one the save would replace, `.rgis` added; below Full access a new
+    // file asks too, so the refusal says what runs it.
     let standalone_ask =
         Scope::agent(AgentAccess::Level(AssistantAccess::Ask), false, "stdio", None, Arc::new(Live(AtomicBool::new(true))));
     let bare = Call::command("project.saveAs", json!({"path": dir.join("someone-else")}));
-    for scope in [&standalone, &standalone_ask] {
-        let error = s.run_scoped(scope.clone(), &bare).unwrap_err();
-        assert!(error.contains("someone-else.rgis already exists and isn't the open project's file; save to a new file"), "{error}");
-        assert!(!error.contains("--access full"), "{error}");
-    }
+    let error = s.run_scoped(standalone.clone(), &bare).unwrap_err();
+    assert!(error.contains("someone-else.rgis already exists and isn't the open project's file; save to a new file"), "{error}");
+    assert!(!error.contains("--access full"), "{error}");
+    let error = s.run_scoped(standalone_ask.clone(), &bare).unwrap_err();
+    assert!(
+        error.contains("someone-else.rgis already exists and isn't the open project's file, and this caller's access level asks you first for any save (this server runs it at --access full for a new file)")
+            && !error.contains("save to a new file"),
+        "{error}"
+    );
+    // A save with nowhere to go says so, and claims no file exists.
+    let error = s.run_scoped(standalone.clone(), &Call::command("project.save", json!({}))).unwrap_err();
+    assert!(
+        error.contains("this project hasn't been saved to a file yet; save it with project.saveAs and a path")
+            && !error.contains("already exists"),
+        "{error}"
+    );
     // A refusal for something other than files names the way out too.
     let error = s.run_scoped(assistant.clone(), &Call::command("plugin.install", json!({"path": dir.join("plugin.zip")}))).unwrap_err();
     assert!(error.ends_with("run it yourself in RustGIS. This call can't ask for your approval"), "{error}");
