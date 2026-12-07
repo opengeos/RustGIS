@@ -211,7 +211,6 @@ impl Dialogs {
 
     /// Opens a dialog on the current selection, capturing the target of CRS changes.
     pub fn open(&mut self, which: &str, s: &Session) -> Result<(), String> {
-        self.opened += 1;
         let active = s.active_layer.and_then(|id| s.map().layer(id));
         let name: &'static str = match which {
             "selectByAttributes" => "selectByAttributes",
@@ -276,7 +275,9 @@ impl Dialogs {
         if name == "selectByAttributes" && s.map().layers.is_empty() {
             return Err(tl!("the map has no layers").into());
         }
-        *self = Dialogs { open: Some(name), mode: "new", edit: which == "pgAddLayer", reset_collapse: true, ..Dialogs::default() };
+        // Each opening is counted, kept across the reset a new dialog starts from.
+        let opened = self.opened + 1;
+        *self = Dialogs { open: Some(name), mode: "new", edit: which == "pgAddLayer", reset_collapse: true, opened, ..Dialogs::default() };
         self.layer = active.or_else(|| s.map().layers.first()).map(|l| l.name.clone()).unwrap_or_default();
         match name {
             "defineProjection" => {
@@ -4621,6 +4622,22 @@ mod tests {
         h.run_steps(3);
         assert_eq!(h.state().session.map().projection.code(), "EPSG:3035");
         assert_eq!(h.state().dialogs.open, None);
+    }
+
+    /// Every opening of a dialog has its own number, the same dialog again included: the coordinate
+    /// systems window tells the drawings of a drop apart by it.
+    #[test]
+    fn each_opening_of_a_dialog_is_counted() {
+        let app = RustGisApp::with_sample();
+        let mut dialogs = Dialogs::default();
+        dialogs.open("addDxf", &app.session).unwrap();
+        let first = dialogs.opened;
+        dialogs.open("addDxf", &app.session).unwrap();
+        let second = dialogs.opened;
+        dialogs.open("projectProperties", &app.session).unwrap();
+        assert!(first < second && second < dialogs.opened, "{first} {second} {}", dialogs.opened);
+        assert!(dialogs.open("noSuchDialog", &app.session).is_err());
+        assert_eq!(dialogs.opened, second + 1, "a refused opening is not counted");
     }
 
     /// **Use** in the coordinate systems window only fills the map dialog's box: Enter on the
