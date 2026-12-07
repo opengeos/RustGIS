@@ -59,12 +59,14 @@ to commands. Editing tools, geoprocessing tools, directions and layout scale bar
 their own explicit unit controls.
 
 **Zoom To Layer** in a layer's right-click menu shows that layer's extent instead of the whole
-map. It works for feature and raster data, PMTiles archives, cloud-optimised GeoTIFFs, and service
-tile layers whose capabilities advertise geographic bounds, including WMS. WMS 1.3 geographic
+map. It works for feature and raster data, PMTiles archives, cloud-optimised GeoTIFFs, raster
+tile layers added by a TileJSON address (they use the document's `bounds`, unless the layer has
+its own), and service tile layers
+whose capabilities advertise geographic bounds, including WMS. WMS 1.3 geographic
 bounds and WMS 1.1 latitude/longitude bounds are inherited from parent layers when needed and
 saved with the project. Re-add a service layer saved by an older version to retain its bounds.
-Tile layers without known bounds (such as plain XYZ/TMS or MVT templates, styles and MBTiles
-archives) have no **Zoom To Layer** action unless bounds were supplied when adding them. A zoom to a
+Tile layers without known bounds (such as plain XYZ/TMS or MVT templates, vector TileJSON
+addresses, styles and MBTiles archives) have no **Zoom To Layer** action unless bounds were supplied when adding them. A zoom to a
 place the map's projection doesn't reach (wholly past Web Mercator's 85°, say) doesn't move the
 view to it, and says so.
 
@@ -547,7 +549,12 @@ The gallery also offers these tile layers.
 
 - **Raster tiles** from an XYZ or TMS template (`https://…/{z}/{x}/{y}.png`; `{-y}` for rows
   from the south, `{s}` for subdomains, `{q}` for Bing-style quadkeys) or a WMS through
-  `{bbox-epsg-3857}`. PNG, JPEG and WebP.
+  `{bbox-epsg-3857}`. PNG, JPEG and WebP. An address with no placeholder is read as a TileJSON
+  document, as a dynamic tile service answers for an item or a mosaic: the layer takes its tile
+  template (query parameters included), its zoom range and its credit, and Zoom To Layer its
+  `bounds` (a layer's own `bounds`, when it has them, take precedence). The document's `minzoom` and `maxzoom` replace the layer's zoom range
+  (`minZoom`, `maxZoom`); the layer's own stay only where the document names none. A layer's
+  `tms` and `subdomains` don't apply: the document's templates are used as they are.
 - **Vector tiles** (Mapbox Vector Tiles, `.pbf`) from a template or a TileJSON address, drawn in
   a built-in style that knows the OpenMapTiles, Protomaps and Shortbread schemas.
 - **PMTiles archives** (`.pmtiles`) of raster or vector tiles: a web address, read a tile at a
@@ -939,6 +946,16 @@ dialog, taking a system fills the box, and Apply or OK confirms the dialog; Ente
 full, such as `2263` or `EPSG:2263`, takes it and confirms the dialog at once. In the graticule and
 start-up menus a system taken applies at once; in the analysis environment, **Set Coordinate
 System** applies it.
+
+The globe button beside a box in a dialog or in the analysis environment opens the **Coordinate
+Systems** window, titled with what it sets (such as *Coordinate system of the project*). It searches
+the catalog by name, code, method or place, and lists every system when the search is empty.
+Choosing a system shows its name, code and type, and **Use** puts it in the box (it does not apply
+the dialog; press Apply or OK as usual). A box that takes only projected systems lists no geographic
+ones, and **Use** is off for a system it can't take. The window lists the catalog only: the map's
+own projections (such as Robinson or Equal Earth) stay in the Coordinate System dialog's box. The
+window closes with the dialog it serves. The boxes inside the graticule and start-up menus have no
+globe button yet.
 
 Enter in an empty box leaves it empty (no system, or the map's own for the measured grid) unless ↑
 or ↓ chose a row. A box for the map, the measured grid or the analysis environment lists projected
