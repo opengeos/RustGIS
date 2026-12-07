@@ -3060,15 +3060,19 @@ fn command_uses_dbf_encoding(id: &str, params: &Value) -> bool {
 }
 
 fn command_uses_lidar_crs_override(id: &str, params: &Value) -> bool {
+    use crate::cmd::layer::url_may_supply_lidar;
+    use rustgis_data::lidar::is_lidar_name;
+
     let text = |key| params.get(key).and_then(Value::as_str);
-    let name = match id {
+    let lidar = match id {
         "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_lidar_crs_override)),
-        "layer.addData" => text("path"),
-        "layer.addDataBytes" => text("fileName").and_then(crate::cmd::raster::bytes_file_name),
-        "layer.addUrl" | "layer.addDownload" => text("url").and_then(|url| url.split(['?', '#']).next()),
-        _ => None,
+        "layer.addData" => text("path").is_some_and(is_lidar_name),
+        "layer.addDataBytes" => text("fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(is_lidar_name),
+        "layer.addUrl" => text("url").is_some_and(url_may_supply_lidar),
+        "layer.addDownload" => url_may_supply_lidar(text("url").unwrap_or("data")),
+        _ => false,
     };
-    name.is_some_and(rustgis_data::lidar::is_lidar_name) && text("crs").is_some_and(|crs| !crs.trim().is_empty())
+    lidar && text("crs").is_some_and(|crs| !crs.trim().is_empty())
 }
 
 /// Only executable export options require the capability, not fields in unrelated data.
@@ -4126,6 +4130,24 @@ mod tests {
             let requires = needs.then(|| json!([crate::project::DBF_ENCODING]));
             for saved in saved_requires_of_inline(command, &params) {
                 assert_eq!(saved, requires, "{command} {params}");
+            }
+        }
+    }
+
+    #[test]
+    fn lidar_crs_capability_follows_content_sniffed_downloads() {
+        for (url, crs, needs) in [
+            ("https://example.org/download?id=1", "EPSG:31980", true),
+            ("https://example.org/survey.LAZ?download=1", "EPSG:31980", true),
+            ("https://example.org/survey.geojson", "EPSG:31980", false),
+            ("https://example.org/download?id=1", "", false),
+        ] {
+            let expected = needs.then(|| json!([crate::project::LIDAR_CRS_OVERRIDE]));
+            let params = json!({"url": url, "crs": crs});
+            for command in ["layer.addUrl", "layer.addDownload"] {
+                for saved in saved_requires_of_inline(command, &params) {
+                    assert_eq!(saved, expected, "{command} {params}");
+                }
             }
         }
     }

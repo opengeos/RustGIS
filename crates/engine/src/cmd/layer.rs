@@ -5707,9 +5707,18 @@ fn url_names_format(name: &str, ext: &str) -> bool {
 
 /// Without a recognized format in the address, the response may still be a dBASE file or ZIP.
 pub(crate) fn url_may_take_dbf_encoding(url: &str) -> bool {
+    url_may_supply(url, takes_dbf_encoding)
+}
+
+/// An unrecognized filename can still yield a LAS or LAZ download when its bytes identify it.
+pub(crate) fn url_may_supply_lidar(url: &str) -> bool {
+    url_may_supply(url, rustgis_data::lidar::is_lidar_name)
+}
+
+fn url_may_supply(url: &str, accepts_name: impl FnOnce(&str) -> bool) -> bool {
     let name = url_last_segment(url.trim());
     let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    takes_dbf_encoding(&name) || (!url_names_format(&name, &ext) && !rustgis_data::raster::is_jpeg2000_name(&name))
+    accepts_name(&name) || (!url_names_format(&name, &ext) && !rustgis_data::raster::is_jpeg2000_name(&name))
 }
 
 /// Identifies a bounded data download using the same filename and companion rules as its reader.
