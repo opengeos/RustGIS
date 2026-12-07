@@ -1070,14 +1070,16 @@ impl ParquetSource {
                         .saturating_mul(2 * (std::mem::size_of::<Value>() + 1))
                         .saturating_add(fields.saturating_mul(std::mem::size_of::<ColumnValues>()));
                     let held_rows = sample.items.capacity().saturating_mul(std::mem::size_of::<Feature>()) as u64;
-                    if held.get().saturating_add(geometry_bytes).saturating_add(held_rows).saturating_add(slots as u64) > held_limit {
-                        return Err(area_too_large());
-                    }
+                    let reserved = held.get().saturating_add(geometry_bytes).saturating_add(held_rows).saturating_add(slots as u64);
+                    let remaining = held_limit.checked_sub(reserved).ok_or_else(area_too_large)?;
                     budget.charge(slots, "attribute storage").map_err(|_| {
                         DataError::Format(format!(
                             "GeoParquet: attribute storage exceeds the decoded-column budget in row group {g}; use a smaller clip area"
                         ))
                     })?;
+                    // Decoded text and its row copies are live together. Bound the text as it is
+                    // decoded using what earlier groups and fixed storage have left of the cap.
+                    budget.left.set(budget.left.get().min(remaining / 2));
                 }
                 let attrs: Vec<ColumnValues> =
                     self.field_cols.iter().map(|&c| read_values(rg.as_ref(), c, &chosen, &budget)).collect::<Result<_>>()?;
@@ -3337,6 +3339,41 @@ fn rows_held<T>(items: &[T], id: impl Fn(&T) -> u64, base: u64, rows: usize) -> 
 mod tests {
     use super::*;
     use parquet::column::page::{Page, PageMetadata, PageReader};
+
+    #[test]
+    fn clip_extent_read_falls_back_when_a_local_area_exceeds_the_row_cap() {
+        use crate::{Coord, Geometry};
+        let rows: Vec<_> = [1.0, 2.0, 10.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| Feature::new(i as u64 + 1, Some(Geometry::Point(Coord::new(x, x))), Vec::new()))
+            .collect();
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap();
+        let source: Arc<dyn FeatureSource> = Arc::new(ParquetSource::open_bytes(bytes, "points").unwrap());
+        let req = Request { extent: Some(Extent::new(0.5, 0.5, 2.5, 2.5)), limit: 1, own: None };
+        let error = source.read_complete_extent(&req).unwrap_err().to_string();
+        assert!(error.contains("exceeds the 1 feature read limit"), "{error}");
+        let (dataset, report) = super::super::materialize_extent(&source, &req).unwrap();
+        assert_eq!(dataset.features.rows().map(|row| row.id()).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(report.skipped, 0);
+    }
+
+    #[test]
+    fn clip_extent_read_charges_text_against_remaining_memory() {
+        use crate::{Coord, Geometry};
+        let fields = [Field::new("text", FieldType::Text)];
+        let row = |id, x| Feature::new(id, Some(Geometry::Point(Coord::new(x, x))), vec![Value::Text("x".repeat(56 << 10))]);
+        let (bytes, _, _) = write_features(GeometryType::Point, &fields, Crs::LonLat, Vec::new(), &mut |add| {
+            add(&[row(1, 1.0)])?;
+            add(&[row(2, 2.0)])
+        })
+        .unwrap();
+        let source = ParquetSource::open_bytes(bytes, "text").unwrap().with_decoded_bytes(64 << 10);
+        let read = |east| source.read_complete_extent(&Request { extent: Some(Extent::new(0.5, 0.5, east, east)), ..Request::all() });
+        assert_eq!(read(1.5).unwrap().features.len(), 1);
+        let error = read(2.5).unwrap_err().to_string();
+        assert!(error.contains("row group 1") && error.contains("decoded-column budget"), "{error}");
+    }
 
     #[test]
     fn clip_extent_read_keeps_geometry_less_rows_in_disjoint_groups() {

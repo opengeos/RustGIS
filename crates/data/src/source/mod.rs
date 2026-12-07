@@ -1087,8 +1087,20 @@ fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Re
 }
 
 /// Reads every matching feature and any rows without geometry, within the row and memory caps.
-/// Uses the whole reader's dataset and diagnostic handling.
+/// An extent read can refuse a request a chunked whole read could satisfy: it has a row cap
+/// and holds read buffers across groups. On a source that can be walked, retry with the
+/// whole reader and its memory budget. Cancellation stops either path.
 pub fn materialize_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Request) -> Result<(Dataset, ReadReport)> {
+    match materialize_bounded_extent(src, req) {
+        Err(error) if src.visits_chunks() && !matches!(error, DataError::Cancelled) => {
+            crate::progress::check()?;
+            materialize(src.as_ref())
+        }
+        result => result,
+    }
+}
+
+fn materialize_bounded_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Request) -> Result<(Dataset, ReadReport)> {
     let budget = read_budget::bytes();
     #[cfg(not(target_arch = "wasm32"))]
     let batch = if let Some(file) = src.remote() {
