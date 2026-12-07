@@ -12,6 +12,8 @@ use serde_json::json;
 
 mod actions;
 #[cfg(test)]
+mod anchor_tests;
+#[cfg(test)]
 mod drawn_tests;
 mod format;
 mod handles;
