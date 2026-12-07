@@ -2680,8 +2680,14 @@ fn an_extent_layers_unplaced_vertices_are_said() {
     let mark = s.notice_mark();
     s.run("raster.rasterize", &json!({"layer": "Plot", "cellSize": 0.001, "crs": "EPSG:4326", "extent": "Clean", "name": "A"})).unwrap();
     assert!(said(&s, mark).iter().all(|n| !n.contains("left out of the grid's extent")), "{:?}", said(&s, mark));
+    let dropped = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedGeometry)).count()
+    };
+    assert_eq!(dropped(&s, mark), 0);
     let mark = s.notice_mark();
     s.run("raster.rasterize", &json!({"layer": "Plot", "cellSize": 0.001, "crs": "EPSG:4326", "extent": "Odd", "name": "B"})).unwrap();
+    // Coded, so `--strict`, Python and MCP see it.
+    assert_eq!(dropped(&s, mark), 1, "{:?}", said(&s, mark));
     assert!(
         said(&s, mark)
             .iter()
@@ -2716,6 +2722,11 @@ fn rasterize_says_the_vertices_left_out_of_its_extent() {
     s.run("raster.rasterize", &json!({"layer": "Plots", "crs": "EPSG:4326", "cellSize": 0.001, "name": "A"})).unwrap();
     let a = said(&s, mark);
     assert!(a.iter().any(|t| t.contains(&format!("Plots: 1 {left_out}"))), "{a:?}");
+    // Coded, so `--strict`, Python and MCP see it.
+    let dropped = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedGeometry)).count()
+    };
+    assert_eq!(dropped(&s, mark), 1, "{a:?}");
     let mark = s.notice_mark();
     s.run(
         "raster.rasterize",
@@ -2724,6 +2735,7 @@ fn rasterize_says_the_vertices_left_out_of_its_extent() {
     .unwrap();
     let b = said(&s, mark);
     assert!(!b.iter().any(|t| t.contains(left_out)), "{b:?}");
+    assert_eq!(dropped(&s, mark), 0, "{b:?}");
 }
 
 /// Clean input says nothing of places left out: points and a polygon held in UTM, all of which the

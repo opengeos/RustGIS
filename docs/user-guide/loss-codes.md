@@ -382,7 +382,7 @@ A more accurate datum transformation, usually a grid shift, wasn't available or 
 
 **Where you see it:** reading a `.prj` or other coordinate system definition that names a grid shift (NTv2, NADCON, GDAL's `PROJ4_GRIDS` or `+nadgrids`), gives a bound system without a transformation or with a time-specific one (EPSG method 1066), or gives a shift that is set aside for its code's; reprojecting a layer when a datum's best transformation needs a grid that isn't installed.
 
-**What to do:** Install or download the grid in Settings › Datum Grids, or give the coordinate system a transformation RustGIS applies, such as a TOWGS84 shift.
+**What to do:** For a datum's grid, install or download it in Settings › Datum Grids. A grid the file's own definition names isn't applied: give the layer its EPSG code, or a definition with a shift RustGIS applies.
 
 ### `approximated.curve` { #approximated.curve }
 

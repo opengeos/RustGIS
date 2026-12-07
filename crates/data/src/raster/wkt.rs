@@ -494,8 +494,9 @@ fn compatibility_and_dropped(text: &str, crs: Crs, whose: &str) -> Option<Note> 
     joined(projection_compatibility_note(text, crs).map(Note::plain), dropped)
 }
 
-/// `first` and `then` as one note, joined by "; ", with the loss either reports (the first's when
-/// both do), so a plain note joined to a loss keeps the loss's code.
+/// `first` and `then` as one note, joined by "; ". The first loss code wins: a plain note joined
+/// to a loss keeps the loss's code, and of two losses the first's is kept. No tally is kept, as the
+/// notes of reading a coordinate system carry none.
 pub(crate) fn joined(first: Option<Note>, then: Option<Note>) -> Option<Note> {
     match (first, then) {
         (Some(first), Some(then)) => {
@@ -1190,8 +1191,9 @@ fn bound(b: Node, depth: usize) -> Result<Node, String> {
     let geog = if crs.name.eq_ignore_ascii_case("GEOGCS") { Some(&mut crs) } else { crs.child_mut("GEOGCS") };
     // A source without a datum has nowhere to keep the shift: refused, not read without it.
     let datum = geog.and_then(|g| g.child_mut("DATUM")).ok_or("the bound coordinate system's source has no datum to give the shift to")?;
-    // The bound transformation replaces a `TOWGS84` the source (in WKT1) gives itself.
-    datum.items.retain(|i| !matches!(i, Item::Node(n) if n.name.eq_ignore_ascii_case("TOWGS84")));
+    // The bound transformation replaces a `TOWGS84` the source (in WKT1) gives itself, and a
+    // nested bound source's: what is said of the shift it replaces goes with it.
+    datum.items.retain(|i| !matches!(i, Item::Node(n) if n.name.eq_ignore_ascii_case("TOWGS84") || n.name == TIME_SPECIFIC));
     datum.items.push(Item::Node(Node { name: "TOWGS84".into(), items: towgs84.into_iter().map(Item::Num).collect() }));
     // Read as the coordinate frame shift, without the epoch it is specific to, which PROJ and
     // terrio-crs refuse ([`time_specific_as_frame`]); said by [`dropped_note`].
@@ -2896,6 +2898,19 @@ pub(crate) mod tests {
 
     /// A `TOWGS84` that isn't 3 or 7 numbers isn't applied, which is said, also where an EPSG
     /// code comes with the text; a usable one says nothing of it.
+    /// Joined notes keep the first loss code: a plain note's words before a loss keep the loss's
+    /// code, and of two losses the first's.
+    #[test]
+    fn joined_notes_keep_the_first_loss_code() {
+        let (plain, datum, shift) =
+            (Note::plain("a"), Note::loss(LossCode::ApproximatedDatum, "b"), Note::loss(LossCode::ApproximatedTransformation, "c"));
+        assert_eq!(joined(Some(datum.clone()), Some(shift.clone())), Some(Note::loss(LossCode::ApproximatedDatum, "b; c")));
+        assert_eq!(joined(Some(plain.clone()), Some(shift.clone())), Some(Note::loss(LossCode::ApproximatedTransformation, "a; c")));
+        assert_eq!(joined(Some(shift), Some(plain.clone())), Some(Note::loss(LossCode::ApproximatedTransformation, "c; a")));
+        assert_eq!(joined(None, Some(plain.clone())), Some(plain));
+        assert_eq!(joined(None, None), None);
+    }
+
     #[test]
     fn an_unusable_towgs84_is_said() {
         let with = |shift: &str| GEOG_4326.replace(r#"DATUM["D_WGS_1984","#, &format!(r#"DATUM["D_WGS_1984",TOWGS84[{shift}],"#));
@@ -5342,6 +5357,21 @@ pub(crate) mod tests {
                 let said = "the file's time-specific transformation to WGS 84 is applied as a fixed shift, whatever epoch it is valid at, so positions may be off by as much as the shift changes over time";
                 assert_eq!(note, Some(Note::loss(LossCode::ApproximatedTransformation, said)));
                 assert_eq!(read_wkt(&frame).unwrap().1, None);
+                // Bound again, by a coordinate frame shift that replaces it: nothing time-specific
+                // is left to say.
+                let datum_mark = |text: &str| {
+                    let root = tree(text).unwrap_or_else(|e| panic!("{e}"));
+                    mark(geogcs(&root).and_then(|g| g.child("DATUM")), TIME_SPECIFIC)
+                };
+                assert_eq!(datum_mark(&method(code)).as_deref(), Some("WGS 84"));
+                let nested = format!(
+                    r#"BOUNDCRS[SOURCECRS[{}],TARGETCRS[{WGS84_WKT2}],ABRIDGEDTRANSFORMATION["outer",METHOD["Coordinate Frame rotation (geog2D domain)",ID["EPSG",9607]],PARAMETER["X-axis translation",1,ID["EPSG",8605]],PARAMETER["Y-axis translation",2,ID["EPSG",8606]],PARAMETER["Z-axis translation",3,ID["EPSG",8607]]]]"#,
+                    method(code)
+                );
+                assert_eq!(datum_mark(&nested), None);
+                if let Ok((_, note)) = read_wkt(&nested) {
+                    assert!(!note.as_ref().is_some_and(|n| n.contains("time-specific")), "{note:?}");
+                }
                 // So with space before the brackets and keywords in small letters, as the parser
                 // allows.
                 let spaced = method(code).replace("ABRIDGEDTRANSFORMATION[", "abridgedTransformation [\n ").replace("METHOD[", "Method [");

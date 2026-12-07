@@ -13125,6 +13125,29 @@ mod tests {
         assert!(many >= few + 2, "{few} looks over 2 features, {many} over {}", 2 * LOOK_EVERY + 1);
     }
 
+    /// A coordinate system whose definition names a grid that isn't applied (UTM zone 17N on NAD 27,
+    /// bound to WGS 84 by NTv2 `conus`, as PROJ 9.8.1 writes it) is said in the tool's `losses`,
+    /// coded; the same system without the grid says nothing. IDW takes its system through
+    /// `raster_crs_in`, `projected_crs` and `in_its_units` to `note_loss`, as Kriging does, and
+    /// Kernel Density and XY Table To Point take the same note to `note_loss` more directly.
+    #[test]
+    fn a_tools_coordinate_system_with_an_unapplied_grid_is_a_coded_loss() {
+        const BOUND: &str = r#"BOUNDCRS[SOURCECRS[PROJCRS["unknown",BASEGEOGCRS["unknown",DATUM["North American Datum 1927",ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]],ID["EPSG",6267]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8901]]],CONVERSION["UTM zone 17N",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],PARAMETER["Longitude of natural origin",-81,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1],ID["EPSG",8805]],PARAMETER["False easting",500000,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]],ID["EPSG",16017]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1,ID["EPSG",9001]]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1,ID["EPSG",9001]]]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["unknown to WGS84",METHOD["NTv2",ID["EPSG",9615]],PARAMETERFILE["Latitude and longitude difference file","conus",ID["EPSG",8656]]]]"#;
+        let source = BOUND.split_once("SOURCECRS[").and_then(|(_, rest)| rest.split_once("],TARGETCRS[")).unwrap().0;
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for (i, (x, y)) in [(-81.0, 43.0), (-80.99, 43.0), (-81.0, 43.01), (-80.99, 43.01)].into_iter().enumerate() {
+            pts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float(i as f64)]);
+        }
+        let m = Map(HashMap::from([("pts".to_string(), pts)]));
+        let coded = |crs: &str| {
+            let p = serde_json::json!({"input": "pts", "field": "v", "pixelSize": 100, "crs": crs});
+            let r = crate::run("idwInterpolation", &m, &p).unwrap_or_else(|e| panic!("{e}"));
+            r.losses.iter().filter(|l| l.code == rustgis_data::loss::LossCode::ApproximatedTransformation).count()
+        };
+        assert_eq!(coded(BOUND), 1);
+        assert_eq!(coded(source), 0);
+    }
+
     #[test]
     fn idw_interpolation_writes_a_raster() {
         let m = inputs();

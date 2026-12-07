@@ -315,7 +315,7 @@ loss_codes! {
         "approximated.transformation",
         Approximated,
         "A more accurate datum transformation, usually a grid shift, wasn't available or wasn't applied, so a less accurate one, or none, was used; places may be off by up to the difference.",
-        "Install or download the grid in Settings › Datum Grids, or give the coordinate system a transformation RustGIS applies, such as a TOWGS84 shift."
+        "For a datum's grid, install or download it in Settings › Datum Grids. A grid the file's own definition names isn't applied: give the layer its EPSG code, or a definition with a shift RustGIS applies."
     ),
     ApproximatedCurve => (
         "approximated.curve",

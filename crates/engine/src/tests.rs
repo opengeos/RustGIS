@@ -61836,7 +61836,9 @@ fn polygons_burned_onto_a_chosen_grid() {
     assert_eq!((v["width"].as_u64(), v["height"].as_u64(), v["corner"].clone()), (Some(10), Some(10), json!([0.0, 10.0])), "{v}");
     assert_eq!(v["classes"], json!([{"code": 1, "value": "Argissolo"}, {"code": 2, "value": "Latossolo"}]));
     assert_eq!((v["features"].as_u64(), v["skipped"].clone()), (Some(2), json!({"noValue": 1})));
-    assert!(s.notices_since(mark).iter().any(|n| n.text == "soils: features skipped: 1 with no value"), "lossy input is said");
+    let skipped = |n: &&crate::Notice| n.text == "soils: features skipped: 1 with no value";
+    assert!(s.notices_since(mark).iter().filter(skipped).all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature)), "coded");
+    assert!(s.notices_since(mark).iter().any(|n| skipped(&n)), "lossy input is said");
     // 60 cells of the holed square and 36 of the other, 15 of them in both.
     assert_eq!(v["cells"].as_u64(), Some(81));
     let r = out_raster(&s, &v);
@@ -61913,8 +61915,11 @@ fn polygons_burned_onto_a_chosen_grid() {
         r.value(0, p.0.floor() as i64, p.1.floor() as i64)
     };
     assert_eq!((cell(1.5, 1.5), cell(9.0, 9.0), cell(3.8, 3.8)), (Some(2.0), Some(1.0), None), "{on}");
-    // The same crs and cellSize as a projection line up with it, without the template.
+    // The same crs and cellSize as a projection line up with it, without the template; with
+    // nothing skipped, rounded or left out, nothing is said as a loss.
+    let mark = s.notice_mark();
     let same = s.run("raster.rasterize", &json!({"layer": "soils", "crs": 3857, "cellSize": 50_000, "name": "same"})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
     assert_eq!((same["corner"][0].as_f64().unwrap() / 50_000.0).fract(), 0.0, "{same}");
 
     // Written to a file, as bytes with 0 for no-data.
@@ -61946,13 +61951,13 @@ fn polygons_burned_onto_a_chosen_grid() {
     assert!(e.contains("no-data value"), "{e}");
     let mark = s.notice_mark();
     let v = s.run("raster.rasterize", &json!({"layer": "big", "field": "clay", "nodata": -1, "cellSize": 1, "name": "rounded"})).unwrap();
-    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    let said: Vec<(String, Option<rustgis_data::loss::LossCode>)> =
+        s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
     assert_eq!((v["features"].as_u64(), v["skipped"].clone()), (Some(1), json!({"noCell": 1})), "{v}");
-    assert!(said.iter().any(|n| n == "big: 2 value(s) of clay rounded to the raster's 32-bit pixels"), "{said:?}");
-    assert!(
-        said.iter().any(|n| n == "big: features skipped: 1 that hold no cell centre (narrower than a cell, or off the grid)"),
-        "{said:?}"
-    );
+    let rounded = "big: 2 value(s) of clay rounded to the raster's 32-bit pixels";
+    assert!(said.iter().any(|(n, code)| n == rounded && *code == Some(rustgis_data::loss::LossCode::ChangedRounded)), "{said:?}");
+    let no_cell = "big: features skipped: 1 that hold no cell centre (narrower than a cell, or off the grid)";
+    assert!(said.iter().any(|(n, code)| n == no_cell && *code == Some(rustgis_data::loss::LossCode::DroppedFeature)), "{said:?}");
     // A template read from its overview: its grid is taken, and said.
     let mut over = Raster::new("over", 20, 20, vec![vec![1.0; 400]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
     over.overview = Some((80, 80));

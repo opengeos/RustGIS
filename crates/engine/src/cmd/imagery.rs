@@ -774,13 +774,15 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             })?;
             if unsized_by > 0 && !extent_given {
                 notes.push((
-                    format!(
+                    rustgis_data::loss::Note::loss(
+                        rustgis_data::loss::LossCode::DroppedGeometry,
+                        format!(
                         "{ln}: {unsized_by} {} that can't be placed in longitude/latitude {} left out of the grid's extent: check {} coordinates and the layer's coordinate system",
                         if unsized_by == 1 { "vertex" } else { "vertices" },
                         if unsized_by == 1 { "was" } else { "were" },
                         if unsized_by == 1 { "its" } else { "their" }
-                    )
-                    .into(),
+                    ),
+                    ),
                     false,
                 ));
             }
@@ -808,7 +810,13 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                 "cellSize": [grid.cell_x, grid.cell_y], "corner": [grid.min_x, grid.max_y], "features": burned.burned, "cells": burned.cells,
             });
             if rounded > 0 {
-                notes.push((format!("{ln}: {rounded} value(s) of {what} rounded to the raster's 32-bit pixels").into(), false));
+                notes.push((
+                    rustgis_data::loss::Note::loss(
+                        rustgis_data::loss::LossCode::ChangedRounded,
+                        format!("{ln}: {rounded} value(s) of {what} rounded to the raster's 32-bit pixels"),
+                    ),
+                    false,
+                ));
             }
             let skipped =
                 [("noValue", no_value), ("noPolygon", no_polygon), ("unplaced", burned.unplaced.len()), ("noCell", burned.missed)];
@@ -835,7 +843,13 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                 if burned.missed > 0 {
                     why.push(format!("{} that hold no cell centre (narrower than a cell, or off the grid)", burned.missed));
                 }
-                notes.push((format!("{ln}: features skipped: {}", why.join(", ")).into(), false));
+                notes.push((
+                    rustgis_data::loss::Note::loss(
+                        rustgis_data::loss::LossCode::DroppedFeature,
+                        format!("{ln}: features skipped: {}", why.join(", ")),
+                    ),
+                    false,
+                ));
             }
             // Whole numbers few enough to list are classes, drawn with unique values.
             let distinct = out.bands.first().is_some_and(|b| b.stats.categories.is_some());
@@ -1095,13 +1109,15 @@ impl Bounds {
                 }
                 if unplaced > 0 {
                     notes.push((
-                        format!(
+                        rustgis_data::loss::Note::loss(
+                            rustgis_data::loss::LossCode::DroppedGeometry,
+                            format!(
                             "{name}: {unplaced} {} that can't be placed in longitude/latitude {} left out of the grid's extent: check {} coordinates and the layer's coordinate system",
                             if unplaced == 1 { "vertex" } else { "vertices" },
                             if unplaced == 1 { "was" } else { "were" },
                             if unplaced == 1 { "its" } else { "their" }
-                        )
-                        .into(),
+                        ),
+                        ),
                         false,
                     ));
                 }
