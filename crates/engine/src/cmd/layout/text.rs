@@ -315,19 +315,15 @@ pub(in crate::cmd::layout) fn say_text_statistics(s: &mut Session, li: usize, id
     }
 }
 
-/// What the element `id` of the layout `li` loses of its text on the page its series shows, as
-/// an export at 300 dpi measures it ([`rustgis_render::layout::text_loss`]).
-pub(in crate::cmd::layout) fn text_fit_loss(s: &mut Session, li: usize, id: u32) -> Option<rustgis_render::layout::TextLoss> {
-    text_fit_losses(s, li, &[id]).into_iter().next()
-}
-
 /// Whether `kind` is a text that shows the page's number or name, so it needs the series.
 fn reads_page_token(kind: &ElementKind) -> bool {
     matches!(kind, ElementKind::Text { text, .. }
         if rustgis_map::layout::PAGE_TOKENS.iter().any(|(token, _)| *token != "{layout}" && text.contains(token)))
 }
 
-/// [`text_fit_loss`] for each of the elements `ids` that is there, from one placement of the layout.
+/// What each of the elements `ids` that is there loses of its text on the page its series shows, as
+/// an export at 300 dpi measures it ([`rustgis_render::layout::text_losses_of`]), from one placement
+/// of the layout.
 pub(crate) fn text_fit_losses(s: &mut Session, li: usize, ids: &[u32]) -> Vec<rustgis_render::layout::TextLoss> {
     let Some(l) = s.project.layouts.get(li) else { return Vec::new() };
     let ids: Vec<u32> = ids.iter().copied().filter(|&id| l.element(id).is_some()).collect();
