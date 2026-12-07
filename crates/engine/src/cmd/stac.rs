@@ -1089,52 +1089,68 @@ pub(crate) type CubeMade = (StacCube, Vec<(String, bool)>);
 /// for within the request context it was started in, `done` given the cube and its notices to say
 /// (the session isn't held while it reads). Once `stop` is set no document or header is asked for, and `done`
 /// gets "cancelled".
+#[cfg(test)]
 pub(crate) fn stac_cube_with_callbacks(s: &mut Session, p: &Value, stop: std::sync::Arc<Stop>, done: StepsDone<CubeMade>) {
-    let plan = match cube_plan(s, p) {
-        Ok(plan) => plan,
-        Err(e) => return done(Err(e)),
-    };
-    let still = crate::render::rustgis_tiles::cache::current_still();
-    let search = plan.search.clone();
-    let heard = stop.clone();
-    search.items_with_callbacks(
-        heard,
-        Box::new(move |found| {
-            // Cancelled while the search was under way: what it found isn't looked at (an s3://
-            // file's bucket isn't probed for its region).
-            if stop.is_stopped() {
-                return done(Err("cancelled".into()));
-            }
-            let mut said = Vec::new();
-            let heard = stop.clone();
-            #[cfg(not(target_arch = "wasm32"))]
-            let region_of = region_finder(Some(&heard), crate::render::rustgis_tiles::cache::probe_blocking);
-            #[cfg(target_arch = "wasm32")]
-            let region_of = region_finder(Some(&heard));
-            let built = match plan.built(found, &mut |why| said.push((why, true)), &region_of) {
-                Ok(built) => built,
-                // A search cut short by the Cancel finds less, or nothing: the build is cancelled.
-                Err(e) => return done(Err(if stop.is_stopped() { "cancelled".into() } else { e })),
-            };
-            crate::render::rustgis_tiles::cache::with_optional_still(still, || {
-                read_with_callbacks(
-                    BuildSteps { built, made: None },
-                    stop,
-                    Box::new(move |r| {
-                        done(r.map(|(cube, notes)| {
-                            said.extend(notes.into_iter().map(|n| (n, false)));
-                            (cube, said)
-                        }))
-                    }),
-                )
-            });
-        }),
-    );
+    match cube_plan(s, p) {
+        Ok(plan) => plan.build_with_callbacks(stop, done),
+        Err(e) => done(Err(e)),
+    }
+}
+
+/// A STAC collection's cube asked for (#3883): what [`stac_cube_with_callbacks`] reads from the
+/// session, before anything is read, so the rest can be taken later without it
+/// ([`CubePlan::build_with_callbacks`]).
+pub(crate) fn stac_cube_asked(s: &mut Session, p: &Value) -> Result<CubePlan, String> {
+    cube_plan(s, p)
+}
+
+impl CubePlan {
+    /// The cube built with callbacks: its search, then its first headers, each asked for within
+    /// the request context this is called in; `done` given the cube and its notices to say.
+    pub(crate) fn build_with_callbacks(self, stop: std::sync::Arc<Stop>, done: StepsDone<CubeMade>) {
+        let plan = self;
+        let still = crate::render::rustgis_tiles::cache::current_still();
+        let search = plan.search.clone();
+        let heard = stop.clone();
+        search.items_with_callbacks(
+            heard,
+            Box::new(move |found| {
+                // Cancelled while the search was under way: what it found isn't looked at (an s3://
+                // file's bucket isn't probed for its region).
+                if stop.is_stopped() {
+                    return done(Err("cancelled".into()));
+                }
+                let mut said = Vec::new();
+                let heard = stop.clone();
+                #[cfg(not(target_arch = "wasm32"))]
+                let region_of = region_finder(Some(&heard), crate::render::rustgis_tiles::cache::probe_blocking);
+                #[cfg(target_arch = "wasm32")]
+                let region_of = region_finder(Some(&heard));
+                let built = match plan.built(found, &mut |why| said.push((why, true)), &region_of) {
+                    Ok(built) => built,
+                    // A search cut short by the Cancel finds less, or nothing: the build is cancelled.
+                    Err(e) => return done(Err(if stop.is_stopped() { "cancelled".into() } else { e })),
+                };
+                crate::render::rustgis_tiles::cache::with_optional_still(still, || {
+                    read_with_callbacks(
+                        BuildSteps { built, made: None },
+                        stop,
+                        Box::new(move |r| {
+                            done(r.map(|(cube, notes)| {
+                                said.extend(notes.into_iter().map(|n| (n, false)));
+                                (cube, said)
+                            }))
+                        }),
+                    )
+                });
+            }),
+        );
+    }
 }
 
 /// A cube asked for, read from the session before anything is read (#3883): its parameters, its
 /// area and bands, and its search.
-struct CubePlan {
+pub(crate) struct CubePlan {
     mask: Option<super::cube_mask::Mask>,
     size: Option<f64>,
     average: bool,

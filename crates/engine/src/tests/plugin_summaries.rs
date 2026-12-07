@@ -377,3 +377,85 @@ fn a_first_date_of_several_bands_plans_one_output() {
     assert_eq!(planned(&mut s, "mean"), 16 * 3 * 8, "a band each");
     assert_eq!(planned(&mut s, "firstDate"), 16 * 8, "one for all three");
 }
+
+/// In the browser, which has no thread to read on, a plugin's summary of a collection is left too
+/// and run with callbacks once its call is kept (#3883): the call answers pending, the read is
+/// under way for the plugin's command with its progress, and the command runs again once it has
+/// landed, adding the layer as one undo step; a trend too. Two left by one call run one after the
+/// other. Cancelled, the read is the call's error.
+#[test]
+fn a_plugins_summary_in_the_browser_is_run_with_callbacks() {
+    let mut s = world();
+    s.set_cubes_with_callbacks(true);
+    plugin("eng-summary-callbacks", &["edit", "files", "network"]);
+    fetch_mode(true, true);
+    let api = collection(4);
+    let (undo, layers) = (s.undo.len(), s.map().layers.len());
+    let p = json!({"op": "cube.reduce", "params": reduce(&api, "mean")});
+    assert_eq!(
+        s.run_leaving_downloads("plugin:eng-summary-callbacks/f", &p).unwrap(),
+        json!({"pending": true, "reading": ["cube.reduce"]})
+    );
+    assert_eq!((s.undo.len(), s.map().layers.len()), (undo, layers), "nothing added, and no undo step");
+    assert_eq!(s.plugin_summaries().len(), 1);
+    let ran = ran_again(&mut s);
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    let answer = ran[0].1.as_ref().unwrap();
+    assert_eq!(answer["dates"], 4, "{answer}");
+    assert_eq!(first_cell(&s, &answer["layers"][0]), 25.0, "the mean of 10, 20, 30 and 40");
+    assert_eq!((s.undo.len(), s.map().layers.len()), (undo + 1, layers + 1), "one layer, one undo step");
+    assert!(s.plugin_summaries().is_empty() && !s.plugin_retries_waiting());
+    // The same summary waited for, as the desktop's command line reads it: the same cells.
+    s.set_cubes_with_callbacks(false);
+    let waited = s.run("plugin:eng-summary-callbacks/f", &p).unwrap();
+    let cells = |s: &Session, id: &Value| {
+        let l = s.map().layer(u32::try_from(id.as_u64().unwrap()).unwrap()).unwrap();
+        l.raster.as_ref().unwrap().data.as_ref().unwrap().bands[0].data.clone()
+    };
+    assert_eq!(cells(&s, &answer["layers"][0]), cells(&s, &waited["layers"][0]));
+    s.set_cubes_with_callbacks(true);
+    // A trend, its four layers.
+    let t = json!({"op": "cube.trend", "params": {"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46],
+        "start": "2024-01-01", "end": "2024-12-31", "test": "original"}});
+    assert_eq!(s.run_leaving_downloads("plugin:eng-summary-callbacks/f", &t).unwrap()["pending"], true);
+    let ran = ran_again(&mut s);
+    let trend = ran[0].1.as_ref().unwrap();
+    assert_eq!(trend["layers"].as_array().map(Vec::len), Some(4), "{trend}");
+    // Cancelled once under way: the call's error, and nothing added.
+    let layers = s.map().layers.len();
+    let q = json!({"op": "cube.reduce", "params": reduce(&api, "max")});
+    assert_eq!(s.run_leaving_downloads("plugin:eng-summary-callbacks/f", &q).unwrap()["pending"], true);
+    let id = s.plugin_summaries()[0].id;
+    s.cancel_plugin_summary(id);
+    let ran = ran_again(&mut s);
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(ran[0].1.as_ref().is_err_and(|e| e.contains("cube.reduce was cancelled")), "{:?}", ran[0].1);
+    assert_eq!(s.map().layers.len(), layers, "nothing added");
+    rustgis_plugins::unload("eng-summary-callbacks");
+}
+
+/// Two summaries one plugin call leaves in the browser are run with callbacks one after the other,
+/// the second started once the first has landed, and the command runs again once, when both have.
+#[test]
+fn two_summaries_in_the_browser_run_one_after_the_other() {
+    let mut s = world();
+    s.set_cubes_with_callbacks(true);
+    fetch_mode(true, true);
+    let api = collection(3);
+    let id = "eng-summary-callbacks-two";
+    let calls = [json!({"op": "cube.reduce", "params": reduce(&api, "min")}), json!({"op": "cube.reduce", "params": reduce(&api, "max")})];
+    let wasm = rustgis_plugins::testing::wasm_with_host_calls(&calls);
+    let manifest = rustgis_plugins::testing::manifest(id, &["edit", "files", "network"]);
+    let package = rustgis_plugins::testing::zip_of(&[("plugin.json", manifest.as_bytes()), ("plugin.wasm", &wasm)]);
+    rustgis_plugins::load(rustgis_plugins::Package::from_zip(&package).unwrap(), "test").unwrap();
+    let (undo, layers) = (s.undo.len(), s.map().layers.len());
+    let answer = s.run_leaving_downloads(&format!("plugin:{id}/f"), &json!({})).unwrap();
+    assert_eq!(answer, json!({"pending": true, "reading": ["cube.reduce", "cube.reduce"]}));
+    assert_eq!(s.plugin_summaries().len(), 2);
+    let ran = ran_again(&mut s);
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    let max = ran[0].1.as_ref().unwrap();
+    assert_eq!(first_cell(&s, &max["layers"][0]), 30.0, "{max}");
+    assert_eq!((s.undo.len(), s.map().layers.len()), (undo + 1, layers + 2));
+    rustgis_plugins::unload(id);
+}

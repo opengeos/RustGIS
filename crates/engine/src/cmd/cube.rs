@@ -306,24 +306,52 @@ pub fn cube_with_callbacks(
     stop: Arc<Stop>,
     done: Then<(Arc<dyn TimeCube>, Vec<(String, bool)>)>,
 ) {
-    let collection = (|| -> Result<bool, String> {
-        date_list(p)?;
-        let collection = matches!(cube_choice(s, p)?, CubeChoice::Collection);
-        if collection {
-            many_bands(p, needs)?;
-        }
-        Ok(collection)
-    })();
-    match collection {
+    match cube_asked(s, p, needs) {
+        Ok(asked) => asked.build(stop, done),
         Err(e) => done(Err(e)),
-        Ok(true) => super::stac::stac_cube_with_callbacks(
-            s,
-            p,
-            stop,
-            Box::new(move |r| done(r.map(|(cube, said)| (Arc::new(cube) as Arc<dyn TimeCube>, said)))),
-        ),
-        Ok(false) => done(cube_from(s, p, needs).map(|cube| (cube.into(), Vec::new()))),
     }
+}
+
+/// A cube asked for (#3883): what building it reads from the session, read before anything else
+/// is, so it can be built later without the session. A stack's or a Zarr store's is had at once.
+pub(crate) enum CubeAsked {
+    Had(Arc<dyn TimeCube>),
+    Collection(Box<super::stac::CubePlan>),
+}
+
+/// The cube `p` asks for, as [`cube_from`] reads it, a STAC collection's left to build
+/// ([`CubeAsked::build`]).
+pub(crate) fn cube_asked(s: &mut Session, p: &Value, needs: Needs) -> Result<CubeAsked, String> {
+    date_list(p)?;
+    if !matches!(cube_choice(s, p)?, CubeChoice::Collection) {
+        return Ok(CubeAsked::Had(cube_from(s, p, needs)?.into()));
+    }
+    many_bands(p, needs)?;
+    Ok(CubeAsked::Collection(Box::new(super::stac::stac_cube_asked(s, p)?)))
+}
+
+impl CubeAsked {
+    /// The cube, a collection's built with callbacks ([`cube_with_callbacks`]).
+    pub(crate) fn build(self, stop: Arc<Stop>, done: Then<(Arc<dyn TimeCube>, Vec<(String, bool)>)>) {
+        match self {
+            CubeAsked::Had(cube) => done(Ok((cube, Vec::new()))),
+            CubeAsked::Collection(plan) => {
+                plan.build_with_callbacks(stop, Box::new(move |r| done(r.map(|(cube, said)| (Arc::new(cube) as Arc<dyn TimeCube>, said)))))
+            }
+        }
+    }
+}
+
+/// What a run with callbacks made: its outputs, how many dates it read, and what building its
+/// cube had to say, a warning or not each.
+pub(crate) type Ran = (Vec<Raster>, usize, Vec<(String, bool)>);
+
+/// A run with callbacks' plan, known once its cube is built: its steps, for a progress bar, and
+/// about the bytes its layers will hold (0 until then).
+#[derive(Default)]
+pub(crate) struct Planned {
+    pub(crate) total: AtomicUsize,
+    pub(crate) bytes: std::sync::atomic::AtomicU64,
 }
 
 /// Whether `"assets"`, several bands, can be asked of a collection's cube for `needs`: a summary's,
@@ -1347,12 +1375,51 @@ pub fn trend_start(s: &mut Session, p: &Value) -> Result<TrendRun, String> {
 /// ([`cube_with_callbacks`]), `done` given the run and what building it had to say. The browser
 /// can't wait for a collection's search and headers.
 pub fn trend_start_with_callbacks(s: &mut Session, p: &Value, stop: Arc<Stop>, done: Then<(TrendRun, Vec<(String, bool)>)>) {
-    let ask = match trend_ask(p) {
-        Ok(ask) => ask,
-        Err(e) => return done(Err(e)),
-    };
+    match trend_asked(s, p) {
+        Ok(asked) => asked.start(stop, done),
+        Err(e) => done(Err(e)),
+    }
+}
+
+/// `cube.trend` asked for (#3883): its parameters and what its cube reads from the session, read
+/// before anything else is, so the run can start later without the session.
+pub(crate) struct TrendAsked {
+    ask: TrendAsk,
+    cube: CubeAsked,
+}
+
+/// Reads `cube.trend`'s parameters and asks for its cube ([`cube_asked`]).
+pub(crate) fn trend_asked(s: &mut Session, p: &Value) -> Result<TrendAsked, String> {
+    let ask = trend_ask(p)?;
     let p = ask.p.clone();
-    cube_with_callbacks(s, &p, TREND, stop, Box::new(move |r| done(r.and_then(|(cube, said)| Ok((ask.run_of(cube)?, said))))));
+    Ok(TrendAsked { cube: cube_asked(s, &p, TREND)?, ask })
+}
+
+impl TrendAsked {
+    /// Builds the cube with callbacks: `done` given the run and what building it said.
+    pub(crate) fn start(self, stop: Arc<Stop>, done: Then<(TrendRun, Vec<(String, bool)>)>) {
+        let ask = self.ask;
+        self.cube.build(stop, Box::new(move |r| done(r.and_then(|(cube, said)| Ok((ask.run_of(cube)?, said))))));
+    }
+
+    /// Builds the cube and runs the trend with callbacks ([`TrendRun::run_with_callbacks`]):
+    /// once the run is had, `planned` set to its steps and the bytes its layers will hold; `progress`
+    /// counted as it reads.
+    pub(crate) fn run_with_callbacks(self, stop: Arc<Stop>, progress: Arc<AtomicUsize>, planned: Arc<Planned>, done: Then<Ran>) {
+        let heard = stop.clone();
+        self.start(
+            stop,
+            Box::new(move |r| match r {
+                Err(e) => done(Err(e)),
+                Ok((run, said)) => {
+                    planned.total.store(run.total(), Ordering::Relaxed);
+                    planned.bytes.store(run.output_bytes(), Ordering::Relaxed);
+                    let dates = run.dates();
+                    Arc::new(run).run_with_callbacks(heard, progress, Box::new(move |out| done(out.map(|rasters| (rasters, dates, said)))));
+                }
+            }),
+        );
+    }
 }
 
 /// `cube.trend`'s parameters, read before its cube.
@@ -1463,6 +1530,13 @@ fn trend_cmd(s: &mut Session, p: &Value) -> CmdResult {
     // A plugin's command the app runs reads a STAC collection off the frame (#3183), with the
     // panes' bound, as the Workflows pane's thread does.
     if let Some(left) = super::plugins::summary::left(s, "cube.trend", p, |s| {
+        // Where the app has no thread to wait on (the browser), run with callbacks once kept.
+        if s.cubes_with_callbacks {
+            let asked = trend_asked(s, p)?;
+            return Ok(super::plugins::summary::Work::with_callbacks(move |stop, progress, planned, done| {
+                asked.run_with_callbacks(stop, progress, planned, done)
+            }));
+        }
         let run = trend_start(s, p)?;
         Ok(super::plugins::summary::Work::new(run.total(), run.dates(), run.output_bytes(), move |cancel, done| run.run(cancel, done)))
     }) {
@@ -3027,12 +3101,51 @@ pub fn reduce_start(s: &mut Session, p: &Value) -> Result<ReduceRun, String> {
 /// [`reduce_start`] with callbacks (#3883): a STAC collection's cube built with callbacks
 /// ([`cube_with_callbacks`]), `done` given the run and what building it had to say.
 pub fn reduce_start_with_callbacks(s: &mut Session, p: &Value, stop: Arc<Stop>, done: Then<(ReduceRun, Vec<(String, bool)>)>) {
-    let ask = match reduce_ask(p) {
-        Ok(ask) => ask,
-        Err(e) => return done(Err(e)),
-    };
+    match reduce_asked(s, p) {
+        Ok(asked) => asked.start(stop, done),
+        Err(e) => done(Err(e)),
+    }
+}
+
+/// `cube.reduce` asked for (#3883): its parameters and what its cube reads from the session, read
+/// before anything else is, so the run can start later without the session.
+pub(crate) struct ReduceAsked {
+    ask: ReduceAsk,
+    cube: CubeAsked,
+}
+
+/// Reads `cube.reduce`'s parameters and asks for its cube ([`cube_asked`]).
+pub(crate) fn reduce_asked(s: &mut Session, p: &Value) -> Result<ReduceAsked, String> {
+    let ask = reduce_ask(p)?;
     let p = ask.p.clone();
-    cube_with_callbacks(s, &p, SUMMARY, stop, Box::new(move |r| done(r.and_then(|(cube, said)| Ok((ask.run_of(cube)?, said))))));
+    Ok(ReduceAsked { cube: cube_asked(s, &p, SUMMARY)?, ask })
+}
+
+impl ReduceAsked {
+    /// Builds the cube with callbacks: `done` given the run and what building it said.
+    pub(crate) fn start(self, stop: Arc<Stop>, done: Then<(ReduceRun, Vec<(String, bool)>)>) {
+        let ask = self.ask;
+        self.cube.build(stop, Box::new(move |r| done(r.and_then(|(cube, said)| Ok((ask.run_of(cube)?, said))))));
+    }
+
+    /// Builds the cube and runs the summary with callbacks ([`ReduceRun::run_with_callbacks`]):
+    /// once the run is had, `planned` set to its steps and the bytes its layers will hold; `progress`
+    /// counted as it reads.
+    pub(crate) fn run_with_callbacks(self, stop: Arc<Stop>, progress: Arc<AtomicUsize>, planned: Arc<Planned>, done: Then<Ran>) {
+        let heard = stop.clone();
+        self.start(
+            stop,
+            Box::new(move |r| match r {
+                Err(e) => done(Err(e)),
+                Ok((run, said)) => {
+                    planned.total.store(run.total(), Ordering::Relaxed);
+                    planned.bytes.store(run.output_bytes(), Ordering::Relaxed);
+                    let dates = run.dates();
+                    Arc::new(run).run_with_callbacks(heard, progress, Box::new(move |out| done(out.map(|rasters| (rasters, dates, said)))));
+                }
+            }),
+        );
+    }
 }
 
 /// `cube.reduce`'s parameters, read before its cube.
@@ -3160,6 +3273,13 @@ impl ReduceAsk {
 fn reduce_cmd(s: &mut Session, p: &Value) -> CmdResult {
     // A plugin's command the app runs reads a STAC collection off the frame (#3183).
     if let Some(left) = super::plugins::summary::left(s, "cube.reduce", p, |s| {
+        // Where the app has no thread to wait on (the browser), run with callbacks once kept.
+        if s.cubes_with_callbacks {
+            let asked = reduce_asked(s, p)?;
+            return Ok(super::plugins::summary::Work::with_callbacks(move |stop, progress, planned, done| {
+                asked.run_with_callbacks(stop, progress, planned, done)
+            }));
+        }
         let run = reduce_start(s, p)?;
         Ok(super::plugins::summary::Work::new(run.total(), run.dates(), run.output_bytes(), move |cancel, done| run.run(cancel, done)))
     }) {

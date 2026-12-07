@@ -19,7 +19,7 @@
 //! command line, scripts, the assistant and Python wait for it, as before, and layers, bands and
 //! Zarr stores, quick to read, are read where the call is made.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustgis_data::memory;
@@ -40,7 +40,25 @@ const SUMMARY: &str = "summary";
 
 /// What a summary's thread does: the slices read and folded, `done` counting them and `cancel`
 /// stopping it between them.
-type Run = Box<dyn FnOnce(&AtomicBool, &AtomicUsize) -> Result<Vec<Raster>, String> + Send>;
+type Waited = Box<dyn FnOnce(&AtomicBool, &AtomicUsize) -> Result<Vec<Raster>, String> + Send>;
+
+/// A summary run with callbacks, where the app has no thread for it (the browser, #3883): its cube
+/// built and its slices read and folded as their reads answer; `done` counting them, its plan set
+/// once its cube is built, and `done` given what it made.
+type Started = Box<
+    dyn FnOnce(
+            Arc<super::super::cube::Stop>,
+            Arc<AtomicUsize>,
+            Arc<super::super::cube::Planned>,
+            super::super::cube::Then<super::super::cube::Ran>,
+        ) + Send,
+>;
+
+/// How a summary runs: on a thread of its own, waiting for its reads, or with callbacks.
+enum Run {
+    Waited(Waited),
+    Started(Started),
+}
 
 /// A summary (or a trend) prepared on the session: it reads nothing more of it, so it runs on any
 /// thread.
@@ -60,7 +78,21 @@ impl Work {
         bytes: u64,
         run: impl FnOnce(&AtomicBool, &AtomicUsize) -> Result<Vec<Raster>, String> + Send + 'static,
     ) -> Work {
-        Work { total, dates, bytes, run: Box::new(run) }
+        Work { total, dates, bytes, run: Run::Waited(Box::new(run)) }
+    }
+
+    /// A run with callbacks (#3883), started once the call is kept: its steps, dates and bytes
+    /// known once its cube is built.
+    pub(crate) fn with_callbacks(
+        start: impl FnOnce(
+            Arc<super::super::cube::Stop>,
+            Arc<AtomicUsize>,
+            Arc<super::super::cube::Planned>,
+            super::super::cube::Then<super::super::cube::Ran>,
+        ) + Send
+        + 'static,
+    ) -> Work {
+        Work { total: 0, dates: 0, bytes: 0, run: Run::Started(Box::new(start)) }
     }
 }
 
@@ -89,12 +121,32 @@ pub(crate) struct Reading {
     command: &'static str,
     /// The plugin command it is read for.
     owner: String,
-    total: usize,
-    /// About the bytes its layers will hold.
-    bytes: u64,
-    cancel: Arc<AtomicBool>,
+    /// Its steps, and about the bytes its layers will hold: a run with callbacks' once its cube
+    /// is built.
+    planned: Arc<super::super::cube::Planned>,
+    stop: Arc<super::super::cube::Stop>,
     done: Arc<AtomicUsize>,
     slot: Arc<Mutex<Option<Result<Held, String>>>>,
+    /// A run with callbacks not started yet: they are run one after another ([`TURN`]'s part).
+    waiting: Arc<Mutex<Option<(Started, Option<cache::Still>, rustgis_data::diagnostics::Capture)>>>,
+    /// Whether it is a run with callbacks that has started.
+    started: Arc<AtomicBool>,
+}
+
+impl Reading {
+    /// Its steps (at least one; a run with callbacks' known once its cube is built).
+    fn total(&self) -> usize {
+        self.planned.total.load(Ordering::Relaxed).max(1)
+    }
+}
+
+/// What a summary made put in its `slot`, its layers made there (their GeoTIFFs written, so its
+/// command's run again only adds them) and counted in what the app holds as they are put in, under
+/// its lock: a new read's plan finds them there or still to come, never both (`reading_and_held`).
+fn fill(slot: &Mutex<Option<Result<Held, String>>>, out: Result<super::super::cube::Ran, String>) {
+    let out = out.and_then(|(rasters, dates, said)| made(rasters).map(|(layers, bytes)| (layers, bytes, dates, said)));
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(out.map(|(layers, bytes, dates, said)| Held { layers, dates, said, _holding: memory::Holding::of(bytes) }));
 }
 
 /// What a summary's thread made: its layers (with their names) and how many dates, and its part of
@@ -102,6 +154,8 @@ pub(crate) struct Reading {
 pub(crate) struct Held {
     layers: Vec<(String, RasterLayer)>,
     dates: usize,
+    /// What building its cube had to say (a run with callbacks'), said when its command adds it.
+    said: Vec<(String, bool)>,
     _holding: memory::Holding,
 }
 
@@ -158,12 +212,12 @@ fn asked(command: &str, p: &Value) -> Value {
     json!({SUMMARY: command, "params": p})
 }
 
-/// Whether `command` with `p` leaves its read off the frame: a plugin's call the app runs (on the
-/// desktop) that reads a STAC collection, by itself or through a catalogue's entry.
+/// Whether `command` with `p` leaves its read off the frame: a plugin's call the app runs that
+/// reads a STAC collection, by itself or through a catalogue's entry. On the desktop the read runs
+/// on a thread of its own; in the browser, with callbacks (#3883).
 fn defers(s: &Session, p: &Value) -> bool {
     let given = |p: &Value, k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    cfg!(not(target_arch = "wasm32"))
-        && s.leave_downloads
+    s.leave_downloads
         && s.call_requests.is_some()
         && crate::cmd::cube_catalog::with_entry(p).is_ok_and(|p| given(&p, "collection") && !given(&p, "layers"))
 }
@@ -199,6 +253,13 @@ impl Session {
         let asked = asked(command, p);
         if let Some((answer, added)) = self.rerun_answer(&asked) {
             let held = answer.and_then(|_| added.summary.ok_or_else(|| format!("{command}: nothing was read")))?;
+            for (text, warning) in &held.0.said {
+                if *warning {
+                    self.warn(text.clone());
+                } else {
+                    self.notify(text.clone(), false);
+                }
+            }
             return super::super::cube::add_output_layers(self, &held.0.layers, held.0.dates);
         }
         // Asked for already in this call, or by a run before it for the same caller: that read,
@@ -264,9 +325,9 @@ impl Session {
             .map(|r| UnderWay {
                 id: r.n,
                 command: r.owner.clone(),
-                done: r.done.load(Ordering::Relaxed).min(r.total),
-                total: r.total,
-                cancelled: r.cancel.load(Ordering::Relaxed),
+                done: r.done.load(Ordering::Relaxed).min(r.total()),
+                total: r.total(),
+                cancelled: r.stop.is_stopped(),
             })
             .collect()
     }
@@ -275,7 +336,7 @@ impl Session {
     /// was cancelled.
     pub fn cancel_plugin_summary(&mut self, id: u64) {
         if let Some(r) = self.url_waits.summaries.iter().find(|r| r.n == id) {
-            r.cancel.store(true, Ordering::Relaxed);
+            r.stop.cancel();
         }
     }
 
@@ -303,51 +364,94 @@ impl Session {
 
 impl super::fetch::UrlWaits {
     /// Starts reading `left` off the frame for plugin command `owner`, after the summaries
-    /// started before it.
+    /// started before it: on a thread of its own, or, run with callbacks, once those before it
+    /// have landed ([`UrlWaits::start_next_summary`]).
     pub(crate) fn read_summary(&mut self, left: Left, owner: &str) {
         let Left { n, command, work, still, capture } = left;
         let Work { total, dates, bytes, run } = work;
+        let planned = super::super::cube::Planned { total: AtomicUsize::new(total), bytes: AtomicU64::new(bytes) };
         let reading = Reading {
             n,
             command,
             owner: owner.to_string(),
-            total: total.max(1),
-            bytes,
-            cancel: Arc::default(),
+            planned: Arc::new(planned),
+            stop: Arc::default(),
             done: Arc::default(),
             slot: Arc::default(),
+            waiting: Arc::default(),
+            started: Arc::default(),
         };
-        let (cancel, done, slot) = (reading.cancel.clone(), reading.done.clone(), reading.slot.clone());
-        let spawned = std::thread::Builder::new().name("cube summary".into()).spawn(move || {
-            let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-            let out = if cancel.load(Ordering::Relaxed) {
-                Err(cancelled(command))
-            } else {
-                // A bug in the read, as one in a tool, must not take the app down.
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    cache::with_optional_still(still, || {
-                        let _diagnostics = capture.enter();
-                        run(&cancel, &done)
-                    })
-                }))
-                .unwrap_or_else(|_| Err(format!("{command} failed unexpectedly")));
-                if cancel.load(Ordering::Relaxed) { Err(cancelled(command)) } else { r }
-            };
-            // Its layers made here too, their GeoTIFFs written: the run again only adds them.
-            let out = out.and_then(made);
-            // Counted in what the app holds as they are put in the slot, under its lock: a new
-            // read's plan finds them there or still to come, never both (`reading_and_held`).
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            *slot = Some(out.map(|(layers, bytes)| Held { layers, dates, _holding: memory::Holding::of(bytes) }));
-        });
-        if let Err(e) = spawned {
-            *reading.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!("{command} couldn't start: {e}")));
+        match run {
+            Run::Waited(run) => {
+                let (stop, done, slot) = (reading.stop.clone(), reading.done.clone(), reading.slot.clone());
+                let spawned = std::thread::Builder::new().name("cube summary".into()).spawn(move || {
+                    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+                    let cancel = stop.flag();
+                    let out = if cancel.load(Ordering::Relaxed) {
+                        Err(cancelled(command))
+                    } else {
+                        // A bug in the read, as one in a tool, must not take the app down.
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            cache::with_optional_still(still, || {
+                                let _diagnostics = capture.enter();
+                                run(cancel, &done)
+                            })
+                        }))
+                        .unwrap_or_else(|_| Err(format!("{command} failed unexpectedly")));
+                        if cancel.load(Ordering::Relaxed) { Err(cancelled(command)) } else { r }
+                    };
+                    fill(&slot, out.map(|rasters| (rasters, dates, Vec::new())));
+                });
+                if let Err(e) = spawned {
+                    *reading.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!("{command} couldn't start: {e}")));
+                }
+                self.summaries.push(reading);
+            }
+            Run::Started(start) => {
+                *reading.waiting.lock().unwrap_or_else(|e| e.into_inner()) = Some((start, still, capture));
+                self.summaries.push(reading);
+                self.start_next_summary();
+            }
         }
-        self.summaries.push(reading);
     }
 
-    /// Lands the summaries read by now. One whose command gave up is dropped, and forgotten.
+    /// Starts the first summary run with callbacks waiting its turn, unless one is under way: they
+    /// read and fold one after another, as the threads' summaries take [`TURN`] in turn.
+    pub(crate) fn start_next_summary(&self) {
+        let under_way = |r: &Reading| r.started.load(Ordering::Relaxed) && r.slot.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        if self.summaries.iter().any(under_way) {
+            return;
+        }
+        let Some(r) = self.summaries.iter().find(|r| r.waiting.lock().unwrap_or_else(|e| e.into_inner()).is_some()) else {
+            return;
+        };
+        let Some((start, still, capture)) = r.waiting.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        r.started.store(true, Ordering::Relaxed);
+        let (command, stop, slot) = (r.command, r.stop.clone(), r.slot.clone());
+        if stop.is_stopped() {
+            return fill(&slot, Err(cancelled(command)));
+        }
+        let heard = stop.clone();
+        cache::with_optional_still(still, || {
+            let _diagnostics = capture.enter();
+            start(
+                stop,
+                r.done.clone(),
+                r.planned.clone(),
+                Box::new(move |out| fill(&slot, if heard.is_stopped() { Err(cancelled(command)) } else { out })),
+            );
+        });
+    }
+
+    /// Lands the summaries read by now, and starts the next run with callbacks. One whose command
+    /// gave up is dropped, and forgotten.
     pub(super) fn summaries_in(&mut self) {
+        self.summaries_landed();
+        self.start_next_summary();
+    }
+
+    /// Lands the summaries read by now.
+    fn summaries_landed(&mut self) {
         for r in std::mem::take(&mut self.summaries) {
             let out = r.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             let Some(out) = out else {
@@ -355,7 +459,7 @@ impl super::fetch::UrlWaits {
                 continue;
             };
             // Cancelled after its thread had finished, it is cancelled all the same.
-            let out = if r.cancel.load(Ordering::Relaxed) { Err(cancelled(r.command)) } else { out };
+            let out = if r.stop.is_stopped() { Err(cancelled(r.command)) } else { out };
             match out {
                 Ok(held) => {
                     self.land(r.n, Ok(json!({})), super::fetch::Added::of_summary(Summary(Arc::new(held))));
@@ -370,7 +474,11 @@ impl super::fetch::UrlWaits {
     /// now, read together under their slots' locks: one whose layers are made is counted in what
     /// the app holds, and not again among those still being read.
     pub(super) fn reading_and_held(&self) -> (u64, u64) {
-        let slots: Vec<_> = self.summaries.iter().map(|r| (r.bytes, r.slot.lock().unwrap_or_else(|e| e.into_inner()))).collect();
+        let slots: Vec<_> = self
+            .summaries
+            .iter()
+            .map(|r| (r.planned.bytes.load(Ordering::Relaxed), r.slot.lock().unwrap_or_else(|e| e.into_inner())))
+            .collect();
         let reading = slots.iter().filter(|(_, slot)| slot.is_none()).map(|(bytes, _)| bytes).sum();
         (reading, memory::held())
     }
@@ -383,7 +491,7 @@ impl super::fetch::UrlWaits {
     /// Stops every summary being read: their project is gone (replaced, or closed).
     pub(crate) fn stop_every_summary(&self) {
         for r in &self.summaries {
-            r.cancel.store(true, Ordering::Relaxed);
+            r.stop.cancel();
         }
     }
 
@@ -391,7 +499,7 @@ impl super::fetch::UrlWaits {
     /// go back to `kept`, from before it.
     pub(crate) fn stop_summaries_beside(&self, kept: &Self) {
         for r in self.summaries.iter().filter(|r| !kept.summarising(r.n)) {
-            r.cancel.store(true, Ordering::Relaxed);
+            r.stop.cancel();
         }
     }
 
@@ -405,7 +513,7 @@ impl super::fetch::UrlWaits {
         self.summaries.retain(|r| {
             let keep = wanted(r.n);
             if !keep {
-                r.cancel.store(true, Ordering::Relaxed);
+                r.stop.cancel();
             }
             keep
         });
@@ -445,7 +553,7 @@ mod tests {
         while waits.summaries[0].slot.lock().unwrap().is_none() && started.elapsed() < web_time::Duration::from_secs(30) {
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the read ends on its thread
         }
-        waits.summaries[0].cancel.store(true, Ordering::Relaxed);
+        waits.summaries[0].stop.cancel();
         waits.summaries_in();
         let landed = waits.landed.iter().find(|(m, ..)| *m == 1).map(|(_, _, answer, _)| answer.clone());
         assert_eq!(landed, Some(Err("cube.reduce was cancelled".to_string())));
@@ -487,6 +595,47 @@ mod tests {
         drop(turn);
     }
 
+    /// Summaries run with callbacks (the browser's, #3883) run one after another: the second
+    /// starts once the first has landed, and one cancelled before its turn never starts, landing as
+    /// cancelled.
+    #[test]
+    fn summaries_with_callbacks_take_their_turns() {
+        type Answer = super::super::super::cube::Then<super::super::super::cube::Ran>;
+        let mut waits = super::super::fetch::UrlWaits::default();
+        let started: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
+        let left = |n: u64| {
+            let (started, answers) = (started.clone(), answers.clone());
+            let work = Work::with_callbacks(move |_, _, planned, done| {
+                planned.total.store(2, Ordering::Relaxed);
+                started.lock().unwrap().push(n);
+                answers.lock().unwrap().push(done);
+            });
+            Left { n, command: "cube.reduce", work, still: None, capture: rustgis_data::diagnostics::Capture::current() }
+        };
+        for n in 1..=3 {
+            waits.wait(n, asked("cube.reduce", &json!({"n": n})));
+            waits.read_summary(left(n), "plugin:p/f");
+        }
+        assert_eq!(*started.lock().unwrap(), vec![1], "the first starts; the others wait their turn");
+        waits.summaries.iter().find(|r| r.n == 3).unwrap().stop.cancel();
+        waits.summaries_in();
+        assert_eq!(*started.lock().unwrap(), vec![1], "the first is still under way");
+        let first = answers.lock().unwrap().pop().unwrap();
+        first(Ok((Vec::new(), 2, Vec::new())));
+        waits.summaries_in();
+        assert_eq!(*started.lock().unwrap(), vec![1, 2], "the second starts once the first has landed");
+        let second = answers.lock().unwrap().pop().unwrap();
+        second(Ok((Vec::new(), 2, Vec::new())));
+        waits.summaries_in();
+        waits.summaries_in();
+        assert_eq!(*started.lock().unwrap(), vec![1, 2], "the cancelled one never starts");
+        let landed = |n: u64| waits.landed.iter().find(|(m, ..)| *m == n).map(|(_, _, answer, _)| answer.clone());
+        assert!(landed(1).is_some_and(|a| a.is_ok()) && landed(2).is_some_and(|a| a.is_ok()));
+        assert_eq!(landed(3), Some(Err("cube.reduce was cancelled".to_string())));
+        assert!(waits.summaries.is_empty());
+    }
+
     /// A summary read off the frame lands for the command waiting for it, a cancelled one as its
     /// error; one no command waits for any more is stopped.
     #[test]
@@ -507,7 +656,7 @@ mod tests {
         waits.read_summary(left(1, work(Vec::new())), "plugin:p/f");
         waits.read_summary(left(2, work(Vec::new())), "plugin:p/f");
         waits.read_summary(left(3, work(Vec::new())), "plugin:p/g");
-        waits.summaries.iter().find(|r| r.n == 2).unwrap().cancel.store(true, Ordering::Relaxed);
+        waits.summaries.iter().find(|r| r.n == 2).unwrap().stop.cancel();
         waits.stop_summaries(|n| n != 3);
         assert_eq!(waits.summaries.len(), 2);
         drop(turn);
