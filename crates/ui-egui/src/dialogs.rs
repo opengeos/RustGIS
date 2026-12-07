@@ -4300,8 +4300,7 @@ mod tests {
         assert_eq!(h.state().session.map().layer(id).unwrap().name, "Renamed");
     }
 
-    /// A dialog opened from the keyboard (Enter on a focused ribbon button) starts with nothing
-    /// focused: the next Enter runs it, rather than pressing the button again (#2599).
+    /// The coordinate systems window takes the map's center only where the map has one.
     #[test]
     fn the_coordinate_systems_window_gets_the_map_center_only_where_it_has_one() {
         let mut app = crate::RustGisApp::with_sample();
@@ -4316,6 +4315,8 @@ mod tests {
         assert_eq!(explorer_center(app.session.map()), None);
     }
 
+    /// A dialog opened from the keyboard (Enter on a focused ribbon button) starts with nothing
+    /// focused: the next Enter runs it, rather than pressing the button again (#2599).
     #[test]
     fn a_dialog_opened_from_the_keyboard_takes_the_next_enter() {
         use egui::accesskit::Role;
