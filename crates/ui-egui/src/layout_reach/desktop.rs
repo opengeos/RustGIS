@@ -159,9 +159,9 @@ fn surfaces() -> Vec<Surface> {
             None => Surface::new(format!("dialog {name}"), commands, move |a, _| a.dialogs.open == Some(*name)),
         });
     }
-    // The STAC Index menu's Custom formula dialog, open on the card of a listed item with bands.
+    // The STAC Index menu's Custom formula dialog, a window of its own, open for a listed item with bands.
     all.push(
-        Surface::new("stac custom formula", vec![("ui.dialog", json!({"name": "stac"}))], |_, ctx| {
+        Surface::new("stac custom formula", vec![], |_, ctx| {
             ctx.memory(|m| m.area_rect(Id::unique("stac_formula")).is_some())
         })
         .then(|app, _| {

@@ -8844,6 +8844,9 @@ impl RustGisApp {
         layoutview::save_drafts(self);
         graphicformat::save_draft(self);
         dialogs::show(self, &ctx);
+        // The Custom formula dialog of a STAC card: its own window, open while its listing is.
+        #[cfg(not(target_arch = "wasm32"))]
+        stacformula::dialog(self, &ctx);
         layerchooser::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {
             analysispane::script_details(self, &ctx);

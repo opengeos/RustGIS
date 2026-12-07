@@ -2438,7 +2438,6 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
         {
             app.ui.stac.formula = Some(crate::stacformula::Dialog { item: i, id: item.id.clone(), ..Default::default() });
         }
-        crate::stacformula::dialog(app, ui.ctx());
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (formula, custom);
