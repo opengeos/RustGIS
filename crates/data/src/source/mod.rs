@@ -1629,6 +1629,9 @@ pub(crate) struct GpkgSrs {
     pub(crate) definition: Option<String>,
     /// The WKT2 definition of the `gpkg_crs_wkt` extension (GeoPackage 1.2 and later).
     pub(crate) definition_12_063: Option<String>,
+    /// The coordinate epoch of the `gpkg_crs_wkt_1_1` extension (GeoPackage 1.4): the decimal year
+    /// the coordinates are valid at, in a system that moves with the ground. Not kept, which is said.
+    pub(crate) epoch: Option<f64>,
 }
 
 /// A GeoPackage table's coordinate system, decided the same way on the desktop and in the browser
@@ -1654,6 +1657,14 @@ pub(crate) fn gpkg_reproject(srs_id: i64, row: Option<GpkgSrs>, notes: &mut crat
         Some(_) => None,
     };
     let what = format!("its coordinate system (srs_id {srs_id})");
+    if let Some(epoch) = row.as_ref().and_then(|r| r.epoch).filter(|e| e.is_finite()) {
+        notes.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedEpoch,
+            format!(
+                "{what} gives a coordinate epoch ({epoch}), which isn't kept: positions are read as if the system didn't change over time"
+            ),
+        ));
+    }
     let declared = DeclaredCrs {
         what: &what,
         organization: row.as_ref().and_then(|r| r.organization.as_deref()),
