@@ -15,6 +15,7 @@ use std::sync::Arc;
 /// The most rows a part holds: about 100 KB per column of values, small enough that one edit copies
 /// little, large enough that a layer of half a million rows is a hundred-odd parts.
 pub(crate) const PART: usize = 4096;
+const FIRST_READ_ROWS: usize = 4;
 
 /// Up to [`PART`] consecutive rows.
 #[derive(Clone, Debug)]
@@ -223,10 +224,34 @@ pub(crate) struct ReadBuilder {
 impl ReadBuilder {
     pub(crate) fn new(fields: &[crate::Field]) -> Self {
         let table = Table { ncols: fields.len(), ..Table::default() };
-        let held = allocation_block(size_of::<Table>() + 2 * size_of::<usize>())
+        Self { table, held: Self::empty_bytes() }
+    }
+
+    pub(crate) fn empty_bytes() -> usize {
+        allocation_block(size_of::<Table>() + 2 * size_of::<usize>())
             .saturating_add(allocation_block(size_of::<usize>()))
-            .saturating_add(allocation_block(2 * size_of::<usize>()));
-        Self { table, held }
+            .saturating_add(allocation_block(2 * size_of::<usize>()))
+    }
+
+    /// The first part and its index, with the old index still live during growth.
+    /// A reader adds the input row and its geometry and text payload to this amount.
+    pub(crate) fn first_part_bytes(width: usize) -> usize {
+        Self::empty_bytes()
+            .saturating_add(Self::row_buffers(FIRST_READ_ROWS, width))
+            .saturating_add(Self::part_metadata(width))
+            .saturating_add(allocation_block(next_index_capacity(0).saturating_mul(size_of::<Part>())))
+            .saturating_add(allocation_block(next_index_capacity(1).saturating_mul(size_of::<usize>())))
+    }
+
+    fn row_buffers(rows: usize, width: usize) -> usize {
+        allocation_block(rows.saturating_mul(size_of::<u64>()))
+            .saturating_add(allocation_block(rows.saturating_mul(size_of::<Option<Geometry>>())))
+            .saturating_add(width.saturating_mul(allocation_block(rows.saturating_mul(size_of::<Value>()))))
+    }
+
+    fn part_metadata(width: usize) -> usize {
+        let arc = allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>());
+        arc.saturating_mul(width.saturating_add(2)).saturating_add(allocation_block(width.saturating_mul(size_of::<Arc<Vec<Value>>>())))
     }
 
     pub(crate) fn held_bytes(&self) -> usize {
@@ -262,17 +287,12 @@ impl ReadBuilder {
         let tail = table.parts.last().filter(|p| p.len() < PART);
         // The builder reserves all buffers in a part to the same row count.
         let old_rows = tail.map_or(0, |p| p.ids.capacity());
-        let rows = tail.map_or(4, |p| if p.len() == old_rows { grown_capacity(p.len()) } else { old_rows });
+        let rows = tail.map_or(FIRST_READ_ROWS, |p| if p.len() == old_rows { grown_capacity(p.len()) } else { old_rows });
         let new_part = tail.is_none();
-        let buffers = |n: usize| {
-            allocation_block(n.saturating_mul(size_of::<u64>()))
-                .saturating_add(allocation_block(n.saturating_mul(size_of::<Option<Geometry>>())))
-                .saturating_add(width.saturating_mul(allocation_block(n.saturating_mul(size_of::<Value>()))))
-        };
         let mut added = 0;
         let mut resizing = 0;
         if rows > old_rows {
-            added = buffers(rows).saturating_sub(buffers(old_rows));
+            added = Self::row_buffers(rows, width).saturating_sub(Self::row_buffers(old_rows, width));
             // Only one buffer is reallocated at a time. The other old buffers
             // are already counted in their old or new size.
             let slot = size_of::<Option<Geometry>>().max(size_of::<Value>()).max(size_of::<u64>());
@@ -281,10 +301,7 @@ impl ReadBuilder {
         let part_capacity = table.parts.capacity();
         let index_capacity = table.starts.capacity();
         if new_part {
-            let arc = allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>());
-            added = added
-                .saturating_add(arc.saturating_mul(width.saturating_add(2)))
-                .saturating_add(allocation_block(width.saturating_mul(size_of::<Arc<Vec<Value>>>())));
+            added = added.saturating_add(Self::part_metadata(width));
             for (len, capacity, slot) in
                 [(table.parts.len(), part_capacity, size_of::<Part>()), (table.starts.len(), index_capacity, size_of::<usize>())]
             {
