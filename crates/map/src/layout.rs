@@ -56,6 +56,8 @@ pub const PAGE_TOKENS: &[(&str, &str)] =
 
 /// The smallest element side, in mm: thin enough for a hairline rule (a 0.05 mm rectangle).
 pub const MIN_ELEMENT_MM: f64 = 0.05;
+/// The most a side of an element's box can be (mm).
+pub const MAX_ELEMENT_MM: f64 = 5000.0;
 
 /// The largest element id a layout keeps (imported ones above it are renumbered).
 const MAX_ID: u32 = 1_000_000;
@@ -371,7 +373,7 @@ impl Element {
 
 /// A side of an element's box (mm) held within what one can be.
 fn element_side(mm: f64) -> f64 {
-    finite_or(mm, 1.0).clamp(MIN_ELEMENT_MM, 5000.0)
+    finite_or(mm, 1.0).clamp(MIN_ELEMENT_MM, MAX_ELEMENT_MM)
 }
 
 /// An angle in degrees as a text's `rotation` keeps it: within -180..=180 (450 is 90, 270 is -90),

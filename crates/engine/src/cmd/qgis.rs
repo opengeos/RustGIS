@@ -1572,6 +1572,12 @@ impl Tables {
     }
 }
 
+/// How far a widened table's width can run: to its page's edge along its top, no narrower than it
+/// is, and no wider than an element can be (the columns counted as drawn are those it then holds).
+fn table_room(across: f64, w: f64) -> f64 {
+    across.max(w).min(rustgis_map::layout::MAX_ELEMENT_MM)
+}
+
 /// The QGIS layout's attribute tables against the layers of `map` they list: a column that isn't
 /// a field of its layer is left out, a field kept as the layer spells it; a table of a layer that
 /// isn't a feature layer of the map, or with no column left, is left out; a sort by what isn't a
@@ -1654,7 +1660,7 @@ fn land_tables(
             // Up to its page's edge along its top (its right one, upright), no narrower than it is:
             // the columns past it are listed but not drawn (the renderer draws those that fit, at
             // least one).
-            let room = across.max(w);
+            let room = table_room(across, w);
             tables.widened += usize::from(room > w + 1e-6);
             // As the renderer fits them: by a column's own width (the hair over is for `need`).
             let fit = ((room + 1e-6) / rustgis_map::layout::table_column_mm(*text_size)).floor().max(1.0) as usize;
@@ -3420,6 +3426,21 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table widened to hold its columns runs no further than an element can be, so the columns
+    /// counted as drawn are those the element holds: 18 columns of 100 pt on a page wider than 5 m
+    /// fit 16, not 18.
+    #[test]
+    fn a_widened_table_is_held_within_an_element() {
+        use rustgis_map::layout::{MAX_ELEMENT_MM, table_column_mm};
+        let column = table_column_mm(100.0);
+        let room = table_room(6000.0, 100.0);
+        assert!((room - MAX_ELEMENT_MM).abs() < 1e-9, "{room}");
+        assert_eq!(((room + 1e-6) / column).floor() as usize, 16);
+        // Within an element's limit, the page's edge decides; never narrower than it is.
+        assert!((table_room(300.0, 100.0) - 300.0).abs() < 1e-9);
+        assert!((table_room(50.0, 100.0) - 100.0).abs() < 1e-9);
+    }
 
     /// A style beside a file of many tables names the first few layers in its notice and counts
     /// the rest.
