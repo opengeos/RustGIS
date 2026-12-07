@@ -270,9 +270,17 @@ pub fn adds_layers(name: &str) -> bool {
 /// Files read asynchronously (browser uploads, drops) waiting to be opened: (file name, bytes).
 pub type Inbox = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
 
-/// Starts the name of a file the web shell's `"text"` picker (Add Delimited Text) put in the
-/// inbox, so the dialog's options go with that file and no other (a drop, another picker).
+/// Starts the name of a delimited-text picker answer from a shell that snapshots the options
+/// with the request, as the phone shell does.
 pub const DELIMITED_PICK: &str = "\u{1}delimited:";
+
+/// A browser delimited-text answer followed by its request ID, a colon, and the file name.
+pub const DELIMITED_REQUEST_PICK: &str = "\u{1}delimited-request:";
+
+fn delimited_request(name: &str) -> Option<(u64, &str)> {
+    let (id, name) = name.strip_prefix(DELIMITED_REQUEST_PICK)?.split_once(':')?;
+    Some((id.parse().ok()?, name))
+}
 
 /// Marks files returned by the source-CRS picker, so its override never applies to a drop or
 /// another picker. Several selected Shapefiles share the same import options.
@@ -1349,6 +1357,8 @@ pub struct UiState {
     /// Add Delimited Text, for the file being picked (web): `null` opens its dialog for the file,
     /// a script's options are read with it.
     pub pending_csv: Option<Value>,
+    /// The last browser delimited-text picker request.
+    csv_request: u64,
     /// Import DXF options by picker request (web): `null` opens the dialog; a script's options
     /// are read with its drawing even when other pickers finish first.
     pub pending_dxf: std::collections::BTreeMap<u64, Value>,
@@ -1618,6 +1628,7 @@ impl Default for UiState {
             web_file: None,
             opening_file: false,
             pending_csv: None,
+            csv_request: 0,
             pending_dxf: Default::default(),
             next_dxf: 0,
             pending_shapefile: None,
@@ -3052,8 +3063,8 @@ impl RustGisApp {
         self.open_bytes_with(name, bytes, None)
     }
 
-    /// Opens a file from the inbox: one the `"text"` picker marked ([`DELIMITED_PICK`]) opens Add
-    /// Delimited Text for it, or is read with a script's options; one the tool file picker marked
+    /// Opens a file from the inbox. Delimited-text picks open Add Delimited Text or use options
+    /// supplied by the request. A file the tool file picker marked
     /// ([`TOOL_FILE_PICK`]) goes to the Tools pane. Source-CRS picks carry [`SHAPEFILE_PICK`];
     /// shortcut picks carry [`SHORTCUT_PICK`] and open the validated merge preview; script picks
     /// carry [`SCRIPT_PICK`] and open in the Script pane; marker picks carry [`MARKER_PICK`] and
@@ -3132,19 +3143,27 @@ impl RustGisApp {
                 self.import_dxf_bytes(name, bytes, options)
             };
         }
-        match name.strip_prefix(DELIMITED_PICK) {
-            // A picker whose upload was refused opens nothing; its request's options end with it.
-            // An empty answer clears `pending_csv` whatever it holds, so a shell that sends it
-            // must not race a newer Add Delimited Text request.
-            Some("") => {
-                self.ui.pending_csv = None;
-                Ok(Value::Null)
+        if name.starts_with(DELIMITED_REQUEST_PICK) {
+            let (id, name) = delimited_request(name).ok_or(tl!("Invalid Add Delimited Text picker request"))?;
+            if id != self.ui.csv_request || self.ui.pending_csv.is_none() {
+                if !name.is_empty() {
+                    self.session.notify(tl!("The Add Delimited Text request for this file is no longer active."), false);
+                }
+                return Ok(Value::Null);
             }
-            Some(name) => match self.ui.pending_csv.take() {
-                Some(Value::Null) => dialogs::open_csv(self, name, dialogs::CsvSource::Bytes(bytes.to_vec())),
-                csv => self.open_bytes_with(name, bytes, csv),
-            },
-            None => self.open_bytes(name, bytes),
+            return self.open_delimited_pick(name, bytes);
+        }
+        if let Some(name) = name.strip_prefix(DELIMITED_PICK) {
+            return self.open_delimited_pick(name, bytes);
+        }
+        self.open_bytes(name, bytes)
+    }
+
+    fn open_delimited_pick(&mut self, name: &str, bytes: &[u8]) -> Result<Value, String> {
+        match self.ui.pending_csv.take() {
+            _ if name.is_empty() => Ok(Value::Null),
+            Some(Value::Null) => dialogs::open_csv(self, name, dialogs::CsvSource::Bytes(bytes.to_vec())),
+            csv => self.open_bytes_with(name, bytes, csv),
         }
     }
 
@@ -5599,7 +5618,12 @@ impl RustGisApp {
                     if let Some(snapshot) = &self.services.open_options {
                         snapshot(&self.ui);
                     }
-                    open("text");
+                    if cfg!(target_arch = "wasm32") {
+                        self.ui.csv_request = self.ui.csv_request.wrapping_add(1);
+                        open(&format!("text:{}", self.ui.csv_request));
+                    } else {
+                        open("text");
+                    }
                 } else if let Some(path) = dialogs::pick_open(
                     &["csv", "tsv", "txt", "dat", "gz", "xlsx", "xlsm", "xlsb", "xls", "ods"],
                     tl!("Delimited text and spreadsheets"),
@@ -8618,7 +8642,7 @@ impl RustGisApp {
                 // kinds keep theirs: SCRIPT, SHAPEFILE, MARKER, ASSISTANT, TOOL_FILE and SHORTCUT
                 // answers end no request, `pending_shapefile` is read without being taken, and
                 // marker ids are checked when an answer lands.
-                if name.starts_with(DELIMITED_PICK) {
+                if name.starts_with(DELIMITED_PICK) || delimited_request(&name).is_some_and(|(id, _)| id == self.ui.csv_request) {
                     self.ui.pending_csv = None;
                 } else if !name.starts_with('\u{1}') {
                     self.ui.pending_open = None;
@@ -12948,6 +12972,31 @@ mod peer_output_tests {
         assert!(notices.iter().any(|n| n.text.contains("Another file wasn't opened")), "got: {notices:?}");
         assert_eq!(h.state().session.map().layers.len(), layers, "nothing is added to the project about to be replaced");
         assert_eq!(h.state().session.map().name, "Unsaved Map");
+    }
+
+    #[test]
+    fn browser_delimited_picker_ignores_stale_files_and_refusals() {
+        let mut app = RustGisApp::new(Session::new(Project::default()));
+        let options = json!({"x": "lon", "y": "lat"});
+        app.ui.csv_request = 2;
+        app.ui.pending_csv = Some(options.clone());
+        let csv = b"lon,lat\n1,2\n";
+
+        app.open_picked(&format!("{DELIMITED_REQUEST_PICK}1:"), &[]).unwrap();
+        app.open_picked(&format!("{DELIMITED_REQUEST_PICK}1:stale.csv"), csv).unwrap();
+        assert_eq!(app.ui.pending_csv, Some(options));
+        assert!(app.session.map().layers.is_empty());
+
+        app.open_picked(&format!("{DELIMITED_REQUEST_PICK}2:current.csv"), csv).unwrap();
+        assert!(app.ui.pending_csv.is_none());
+        assert_eq!(app.session.map().layers.len(), 1);
+        assert_eq!(app.session.map().layers.first().map(|layer| layer.name.as_str()), Some("current"));
+
+        app.ui.csv_request = 3;
+        app.ui.pending_csv = Some(Value::Null);
+        app.open_picked(&format!("{DELIMITED_REQUEST_PICK}3:"), &[]).unwrap();
+        assert!(app.ui.pending_csv.is_none());
+        assert!(app.dialogs.open.is_none());
     }
 
     /// A project arriving in the inbox after data opens first: the data isn't added to the
