@@ -117,12 +117,9 @@ pub(super) fn drag_landing(
 /// change of size on both sides, about the centre it keeps on its anchor (#3925). Any other box
 /// is `r`.
 fn about_anchor(e: &Element, handle: Option<usize>, r: Box4) -> Box4 {
-    if handle.is_none() || e.anchor.is_none() {
-        return r;
-    }
+    let (Some(hd), Some(_)) = (handle, e.anchor) else { return r };
     // `r` has the handle's side past the opposite one turned back (`resized` takes the width's
     // absolute value): past it, the element is as small as it goes, not growing again.
-    let hd = handle.unwrap_or_default();
     let flipped_x =
         if matches!(hd, 2..=4) { (r.0 - e.x).abs() > 1e-9 } else { matches!(hd, 0 | 6 | 7) && (r.0 + r.2 - e.x - e.w).abs() > 1e-9 };
     let flipped_y =

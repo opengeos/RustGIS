@@ -32,8 +32,8 @@ mod tests;
 
 pub(crate) use actions::locked_delete;
 use actions::*;
-pub(crate) use anchored::nudged;
 use anchored::*;
+pub(crate) use anchored::{nudged, say_no_place};
 pub use format::format;
 #[cfg(test)]
 use format::*;
