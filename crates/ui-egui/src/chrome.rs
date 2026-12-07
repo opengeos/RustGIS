@@ -1439,6 +1439,17 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             let _ = app.run("ui.dialog", json!({"name": dialog}));
             continue;
         }
+        // In a layer's table, Delete is the toolbar's Delete selected rows: never a layout's
+        // element or the vertex being edited.
+        if pane == Pane::Table && id == "edit.delete" && !targeted_delete && app.session.table_layer.is_some() {
+            match why_disabled(app, id) {
+                Some(why) => cannot_run(app, tl_raw!("Delete"), tl_raw!(why)),
+                None => {
+                    let _ = app.run_by_user(id, p);
+                }
+            }
+            continue;
+        }
         // With Edit Vertices, Delete removes the chosen vertex rather than the feature.
         if id == "edit.delete"
             && !targeted_delete

@@ -526,10 +526,25 @@ impl RustGisApp {
     }
 }
 
-/// Whether part `P`'s system window opens this frame at a saved position.
+/// Whether part `P`'s system window may open this frame at a saved position: also while it has
+/// nothing to show yet, as what it shows (a table) may be opened later in the same frame.
 fn opening<P: Part>(app: &RustGisApp) -> bool {
     let w = P::state_ref(app);
-    w.out && w.placed.is_none() && w.saved.is_some_and(|s| s.pos.is_some()) && P::shown(app)
+    w.out && w.placed.is_none() && w.saved.is_some_and(|s| s.pos.is_some())
+}
+
+/// Tries once more, until `deadline`, to save the windows' settings left while another copy of
+/// the app had them busy, as the app closes. Whether some are still left.
+pub(crate) fn save_at_exit(app: &mut RustGisApp, deadline: web_time::Instant) -> bool {
+    while !app.ui.detached.pending.is_empty() {
+        flush(app);
+        if app.ui.detached.pending.is_empty() || web_time::Instant::now() >= deadline {
+            break;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    !app.ui.detached.pending.is_empty()
 }
 
 #[cfg(test)]

@@ -318,8 +318,8 @@ fn a_window_off_every_monitor_opens_over_the_main_window() {
     let stored = json!({"table": {"out": true, "x": 2000.0, "y": 80.0, "w": 700.0, "h": 400.0}}).to_string();
     let saved = Arc::new(Mutex::new(Vec::new()));
     let app = with_prefs(&saved, Some(&stored));
-    // No table to show yet: no window to place.
-    assert!(!app.wants_monitors());
+    // No table to show yet, but one may be opened later in the frame: the monitors are asked for.
+    assert!(app.wants_monitors());
     let (mut h, _) = harness(app, true);
     // The harness's first frames were in-app windows: the system window opens now.
     h.state_mut().table.window.forget_place_for_tests();
@@ -441,4 +441,55 @@ fn another_copys_parts_are_kept_as_it_saved_them() {
     let now: Value = serde_json::from_str(&stored.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).unwrap_or_default();
     assert_eq!(now["table"]["out"], json!(true));
     assert_eq!(now["script"]["x"], json!(5.0), "the other copy's Script window is kept");
+}
+
+#[test]
+fn delete_in_a_layers_table_window_deletes_rows_not_the_layouts_element() {
+    let (mut h, id) = harness(RustGisApp::with_sample(), true);
+    run(&mut h, "layout.new", json!({"page": "a4", "template": "map"}));
+    let layout = h.state().session.active_layout.expect("a layout open");
+    let element = h.state().session.project.layouts.get(layout).and_then(|l| l.elements.first()).map(|e| e.id).expect("an element");
+    h.state_mut().layout.selected = Some(element);
+    h.state_mut().session.run("edit.enable", &json!({"on": true})).unwrap();
+    h.state_mut().session.run("select.rows", &json!({"layer": id, "rows": [0], "mode": "new"})).unwrap();
+    run(&mut h, "ui.table.window", json!({"detached": true}));
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(h.state().session.map().layer(id).unwrap().dataset.features.len(), 2);
+    let elements = h.state().session.project.layouts.get(layout).map_or(0, |l| l.elements.len());
+    assert!(
+        h.state().session.project.layouts.get(layout).is_some_and(|l| l.elements.iter().any(|e| e.id == element)),
+        "{elements} elements"
+    );
+}
+
+#[test]
+fn settings_left_busy_are_tried_again_as_the_app_closes() {
+    let busy = Arc::new(Mutex::new(true));
+    let stored = Arc::new(Mutex::new(String::new()));
+    let (wait, keep) = (busy.clone(), stored.clone());
+    let services = crate::Services {
+        update_pref: Some(Box::new(move |_, f| {
+            if *wait.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                return crate::PrefUpdate::Busy;
+            }
+            let mut now = keep.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match f(Some(&now)) {
+                Some(v) => {
+                    *now = v;
+                    crate::PrefUpdate::Saved
+                }
+                None => crate::PrefUpdate::Unchanged,
+            }
+        })),
+        ..crate::Services::default()
+    };
+    let (mut h, _) = harness(RustGisApp::with_sample().with_services(services), true);
+    run(&mut h, "ui.table.window", json!({"detached": true}));
+    // Still busy as it closes: said.
+    h.state_mut().save_prefs_at_exit(std::time::Duration::from_millis(60));
+    assert!(h.state().session.notices_since(0).iter().any(|n| n.text.contains("weren't saved")));
+    *busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    h.state_mut().save_prefs_at_exit(std::time::Duration::from_millis(60));
+    let now: Value = serde_json::from_str(&stored.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).unwrap_or_default();
+    assert_eq!(now["table"]["out"], json!(true));
 }
