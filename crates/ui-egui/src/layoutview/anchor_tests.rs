@@ -326,3 +326,18 @@ fn an_anchored_element_resizes_only_the_sides_its_handle_sizes() {
     let (_, _, w, _) = super::about_anchor(&e, Some(3), (x, y, 2.0, 10.0), (0.2, 0.0));
     assert!((w - 2.0).abs() < 1e-9, "w {w}: its least size");
 }
+
+/// The change a thin anchored element's handle makes follows the line it snapped to, not the
+/// pointer's raw offset.
+#[test]
+fn a_snapped_handle_gives_the_change_to_the_line() {
+    let p = page(true);
+    let mut e = p.element(p.pin);
+    (e.x, e.y, e.w, e.h) = (10.0, 20.0, 1.0, 1.0);
+    // The right-hand middle handle (3) at x = 11, snapped to a line at 12.5: moved 1.5, not the 0.9 asked.
+    assert_eq!(super::snapped_change(&e, Some(3), (0.9, 0.3), Some(12.5), None), (1.5, 0.3));
+    // The top-left corner (0) at (10, 20), snapped on y to 19: moved -1 on y, x as asked.
+    assert_eq!(super::snapped_change(&e, Some(0), (-0.4, 0.2), None, Some(19.0)), (-0.4, -1.0));
+    // No snap: the pointer's.
+    assert_eq!(super::snapped_change(&e, Some(3), (0.9, 0.3), None, None), (0.9, 0.3));
+}

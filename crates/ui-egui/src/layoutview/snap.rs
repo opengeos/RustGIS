@@ -111,7 +111,17 @@ pub(super) fn drag_landing(
     let b = e.bounds();
     let (r, sx, sy) = landing(b, handle, d, lines.as_ref().map(|l| (l, tol)));
     let r = if handle.is_none() { (e.x + r.0 - b.0, e.y + r.1 - b.1, e.w, e.h) } else { r };
-    Some((id, about_anchor(e, handle, r, d), sx, sy))
+    Some((id, about_anchor(e, handle, r, snapped_change(e, handle, d, sx, sy)), sx, sy))
+}
+
+/// The change (mm) a handle's drag by `d` makes of the edges `handle` moves of `e`, as snapped:
+/// to the line `sx` or `sy` it snapped to, when it did, else as the pointer asked.
+pub(super) fn snapped_change(e: &Element, handle: Option<usize>, d: (f64, f64), sx: Option<f64>, sy: Option<f64>) -> (f64, f64) {
+    let Some(hd) = handle else { return d };
+    // The edge the handle moves on each axis, where it was.
+    let edge_x = if matches!(hd, 2..=4) { e.x + e.w } else { e.x };
+    let edge_y = if matches!(hd, 4..=6) { e.y + e.h } else { e.y };
+    (sx.map_or(d.0, |line| line - edge_x), sy.map_or(d.1, |line| line - edge_y))
 }
 
 /// `r`, the box a handle's drag by `d` (mm, in the element's own axes) gave `e`, for an anchored
