@@ -16,7 +16,7 @@ pub(super) fn long_commands(boundaries: bool) {
     std::fs::create_dir_all(&dir.0).unwrap();
     let out = |f: &str| dir.0.join(f).display().to_string();
     // The reads made ahead that run here, checked at the end against every one there is
-    // (`reads::IN_BACKGROUND` and the table edits).
+    // (declared reads and table edits).
     let covered = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let read = |fixture: &Session, command: &'static str, p: &Value| {
         covered.borrow_mut().insert(command);
@@ -252,6 +252,15 @@ pub(super) fn long_commands(boundaries: bool) {
             read(&s, "layer.addData", &json!({"path": path}));
             limit.set(before);
         });
+    }
+    {
+        use base64::Engine;
+        let cloud = super::las_bytes(&[(1000.0, 1500.0, 300.0, 2)]);
+        let path = out("survey.las");
+        std::fs::write(&path, &cloud).unwrap();
+        read(&s, "layer.addData", &json!({"path": path, "crs": "EPSG:3857"}));
+        let data = base64::engine::general_purpose::STANDARD.encode(cloud);
+        read(&s, "layer.addDataBytes", &json!({"fileName": "survey.las", "data": data, "crs": "EPSG:3857"}));
     }
     // Past the first few thousand features, the GeoJSON scan looks at Cancel again.
     let many: Vec<Value> = (0..4097)
@@ -532,12 +541,16 @@ pub(super) fn long_commands(boundaries: bool) {
     for (command, why) in exempt {
         assert!(!covered.contains(command), "{command} is run here: take it out of the exemptions ({why})");
     }
-    let registered = crate::cmd::reads::IN_BACKGROUND.iter().map(|(c, _)| *c).chain(table_edits).collect::<std::collections::BTreeSet<_>>();
+    let registered = crate::cmd::all()
+        .into_iter()
+        .filter_map(|spec| spec.off_the_window.read().is_some().then_some(spec.id))
+        .chain(table_edits)
+        .collect::<std::collections::BTreeSet<_>>();
     let known = covered.iter().copied().chain(exempt.iter().map(|(c, _)| *c)).collect::<std::collections::BTreeSet<_>>();
     // The boundary sweep leaves out the reads that keep first-check coverage only, so the first-check
     // run is the one that must reach every read.
     if !boundaries {
-        assert_eq!(known, registered, "a command read ahead (reads::IN_BACKGROUND) is run here, or exempted with the reason it isn't");
+        assert_eq!(known, registered, "a declared read-ahead command is run here, or exempted with the reason it isn't");
     }
 }
 
@@ -651,7 +664,7 @@ fn session(fixture: &Session) -> Session {
             && let (Some(path), Some(data)) = (&raster.path, &mut raster.data)
             && let Some(revision) = rustgis_data::raster::FileRevision::of(std::path::Path::new(path))
         {
-            std::sync::Arc::make_mut(data).set_source_revision(revision);
+            std::sync::Arc::make_mut(data).set_embedded_source_revision(revision);
         }
     }
     s.active_layout = fixture.active_layout;

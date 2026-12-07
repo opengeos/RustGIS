@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 
 use rustgis_analysis::{network, rasterops};
+#[cfg(not(target_arch = "wasm32"))]
+use rustgis_data::raster::pam;
 use rustgis_data::raster::{Crs, Raster};
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
 use rustgis_geom::{Coord, Extent};
@@ -12,12 +14,28 @@ use serde_json::{Value, json};
 
 use super::{b, f, ps};
 use crate::project::{Model, ModelStep};
-use crate::{CmdResult, CommandSpec as C, OffTheWindow, Session};
+use crate::{CmdResult, CommandSpec as C, OffTheWindow, OnACopy, Session};
+
+#[cfg(target_arch = "wasm32")]
+use super::reads::{no_read as prepare_model, no_read as prepare_script};
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_model(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    // Scoped callers keep their admitted session: the copy has native authority.
+    Ok(ctx.native.then(|| ahead_on_copy(s, ctx.command, p)).into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_script(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    script_ahead(s, p, ctx.native).map(Into::into)
+}
 
 /// Registers workflow and raster commands with the parameter help used by command clients.
 pub fn commands() -> Vec<C> {
     vec![
-        C::new("gp.env", "Environments", "Analyze › Geoprocessing", environments).inputs(environment_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
+        C::new("gp.env", "Environments", "Analyze › Geoprocessing", environments).inputs(environment_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .params(
             r#"{"extent"?: "view"|"full"|layer name|[minLon, minLat, maxLon, maxLat]|null, "crs"?: projected coordinate system ("EPSG:32616") rasters are made in|null (none: the layer's projected system, else degrees), "cellSize"?: in degrees, or in the units of the crs when one is set|null}"#,
         ),
         // A setting of the whole process, not of the project: no undo step, and `Reserved`, so the
@@ -35,6 +53,8 @@ pub fn commands() -> Vec<C> {
         C::new("model.save", "Save Model", "Analyze › Geoprocessing", save_model).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved))
             .params(r#"{"name": model (made if new), "graph": graph (as model.new), "rename"?: new name, "imported"?: bool (from a file: its tools may not touch files; a model from a file stays one)}"#),
         C::new("model.run", "Run Model", "Analyze › Geoprocessing", run_model).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Automation))
+            .on_a_copy(OnACopy::Yes)
+            .read_ahead("Run Model", false, prepare_model)
             .params(r#"{"name"?: model (default: the last), "graph"?: run this graph instead (as model.new)}"#),
         C::new("model.validate", "Validate Model", "Analyze › Geoprocessing", |s, p| {
             let (_, g, _) = model_graph(s, p)?;
@@ -58,6 +78,7 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"name": model}"#),
         C::new("script.run", "Run Script", "Analyze › Geoprocessing", run_script).roles(&[crate::ParamRole { key: "script", role: crate::Role::Script }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Automation))
+            .read_ahead("Run Script", true, prepare_script)
             .params(r#"{"script": "one command per line: id {json}; # comments"}"#),
         C::new("raster.function", "Raster Functions", "Analyze › Raster", raster_function).inputs(function_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Raster Functions", function_work)
@@ -107,6 +128,8 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number}"#),
         C::new("data.similar", "Embeddings", "Analyze › Workflows", super::similar::run).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .read_ahead("Find Similar", true, |s, p, _| Ok(super::similar::ahead(s, p).into()))
             .params(r#"{"layer"?, "row"?: number (zero-based whole number; selected feature when omitted or null), "fields"?: [numeric fields], "count"?: number (whole number 1 to 1000; default 10), "select"?: bool}"#),
         C::new("data.convert", "Data Interop", "Analyze › Workflows", convert).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Data Interop", convert_work)
@@ -175,17 +198,28 @@ impl Input {
         if let Some((name, path)) = self.file()
             && RUN_READS.with(|r| r.borrow().is_some())
         {
+            // In the units the layer holds: the file's read in those units is kept for the run.
+            let scaled = !self.held.applied_scales.is_empty();
+            let key = if scaled { format!("{path}#scaled") } else { path.to_owned() };
             let kept = RUN_READS.with(|r| {
-                r.borrow().as_ref().and_then(|read| read.iter().find(|k| k.path.as_deref() == Some(path)).and_then(|k| k.kept.clone()))
+                r.borrow().as_ref().and_then(|reads| {
+                    reads
+                        .iter()
+                        .filter(|read| read.path.as_deref() == Some(key.as_str()))
+                        .find_map(|read| read.kept.as_ref().filter(|(raster, _)| self.held.matches_original_source(raster)).cloned())
+                })
             });
             let (raster, count) = match kept {
-                Some(k) => k,
+                Some(k) => {
+                    self.held.check_original_file(std::path::Path::new(path)).map_err(|e| format!("{name}: {e}"))?;
+                    k
+                }
                 None => {
-                    let (raster, count) = super::gp::read_tiled(name, path)?;
-                    let note = super::gp::ReadNote::of(name, &raster);
+                    let (raster, count, lost) = super::gp::read_tiled(name, path, &self.held)?;
+                    let note = super::gp::ReadNote::of(name, &raster).losses(lost);
                     RUN_READS.with(|r| {
                         if let Some(read) = r.borrow_mut().as_mut() {
-                            read.push(RunRead { path: Some(path.to_owned()), kept: Some((raster.clone(), count.clone())), note });
+                            read.push(RunRead { path: Some(key), kept: Some((raster.clone(), count.clone())), note });
                         }
                     });
                     (raster, count)
@@ -216,10 +250,10 @@ impl Input {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((name, path)) = self.file()
             && RUN_READS.with(|r| r.borrow().is_some())
-            && let Some((read, count)) = super::gp::read_tiled_part(name, path, part, share, &self.held)?
+            && let Some((read, count, lost)) = super::gp::read_tiled_part(name, path, part, share, &self.held)?
         {
             let rustgis_data::raster::PartRead { raster, at, grid, bounds, full } = read;
-            let note = super::gp::ReadNote::of_part(name, &raster, (grid.1, grid.2), full);
+            let note = super::gp::ReadNote::of_part(name, &raster, (grid.1, grid.2), full).losses(lost);
             return Ok(Read { raster: std::sync::Arc::new(raster), _count: Some(count), place: Some(Place { at, grid, bounds, note }) });
         }
         #[cfg(target_arch = "wasm32")]
@@ -281,12 +315,29 @@ impl std::ops::Deref for Read {
     }
 }
 
+/// Counts for the run what putting a block of layer `name`'s file in physical units took away
+/// (a reader a block at a time, [`super::in_blocks`]), and whether it rounded values it had
+/// rounded as they were read (`some`: how many isn't known), said once for the run with what the
+/// run says of the files it read ([`reading_files`]). Nothing outside a run, or when nothing was.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn scaled_in_run(name: &str, counts: rustgis_data::raster::ScaleCounts, some: bool) {
+    if counts.notes().is_empty() && !some {
+        return;
+    }
+    RUN_READS.with(|r| {
+        if let Some(read) = r.borrow_mut().as_mut() {
+            read.push(RunRead { path: None, kept: None, note: super::gp::ReadNote::rounded(name, 0).losses(counts).some(some) });
+        }
+    });
+}
+
 /// A raster file read in place that a run read ([`RUN_READS`]): its path (`None` for a part of it,
 /// [`Input::read_part`], which no other input takes), the raster read and its count in
 /// [`rustgis_data::memory::held`], kept for the run's other inputs naming the file (not a part's),
 /// and what the run says of it.
 #[cfg(not(target_arch = "wasm32"))]
 struct RunRead {
+    /// The file's path, with `#scaled` for a read in physical units.
     path: Option<String>,
     kept: Option<(std::sync::Arc<Raster>, std::sync::Arc<rustgis_data::memory::Holding>)>,
     note: super::gp::ReadNote,
@@ -345,14 +396,19 @@ pub(crate) fn reading_files(name: &str, work: impl FnOnce() -> Result<Made, Stri
         let made = made?;
         let read: Vec<super::gp::ReadNote> = read.into_iter().map(|r| r.note).collect();
         let notes: Vec<String> = super::gp::tiled_read_notes(&read, "its").into_iter().map(|n| format!("{name}: {n}")).collect();
-        if notes.is_empty() {
+        let losses = super::gp::tiled_read_losses(&read);
+        if notes.is_empty() && losses.is_empty() {
             return Ok(made);
         }
+        let name = name.to_string();
         let then = made.then;
         Ok(Made {
             then: Some(Box::new(move |s: &mut Session, v: &mut Value| {
                 for note in notes {
                     s.notify(note, false);
+                }
+                for lost in losses {
+                    s.notify_loss(lost.code, format!("{name}: {}", lost.text).into());
                 }
                 if let Some(then) = then {
                     then(s, v);
@@ -481,6 +537,17 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
         Some((file, said)) => {
             let dest = file.destination().to_path_buf();
             let path = dest.display().to_string();
+            // Check again at installation because a companion can appear after staging.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let revision = pam::Revision::of(&dest)
+                    .map_err(|e| format!("{path}: could not check for an .aux.xml sidecar ({e}). Choose another output name and retry"))?;
+                if revision != pam::Revision::embedded_only() {
+                    return Err(format!(
+                        "{path}: an .aux.xml sidecar appeared during writing. Move it aside or choose another output name and retry"
+                    ));
+                }
+            }
             file.commit()
                 .map_err(|e| if said.is_empty() { format!("{path}: {e}") } else { format!("{path}: {e} ({})", said.join("; ")) })?;
             #[cfg(not(target_arch = "wasm32"))]
@@ -500,15 +567,14 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
     Ok(v)
 }
 
-/// `layer`, made to read the file just installed at `dest`: one read in place pairs its reads of
-/// the file with the file as installed, as one added from it does, so a command can read it at
-/// once.
+/// Records the installed TIFF and the verified absence of companions for layers sourced from
+/// that file. A layer with embedded bytes reads those bytes for its original grid.
 #[cfg(not(target_arch = "wasm32"))]
 fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rustgis_map::RasterLayer {
-    if layer.tiled
-        && let (Some(revision), Some(held)) = (rustgis_data::raster::FileRevision::of(dest), layer.data.as_mut())
+    if layer.path.as_deref().map(std::path::Path::new) == Some(dest)
+        && let (Some(revision), Some(data)) = (rustgis_data::raster::FileRevision::of(dest), layer.data.as_mut())
     {
-        std::sync::Arc::make_mut(held).set_source_revision(revision);
+        std::sync::Arc::make_mut(data).set_embedded_source_revision(revision);
     }
     layer
 }
@@ -1321,62 +1387,19 @@ fn check_prepared_prefix(s: &Session, lines: &[(usize, String, Value)]) -> Resul
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// The commands a script's line may run on a copy of the session ([`runs_on_a_copy`]): those
-/// whose results are taken (a tool, a model, a batch) and those that change only what the taking compares
-/// by value (a selection, a layer's name or query, topology rules, the environment, the projection).
-/// A line that makes rows of its own (a layer edit, a layer from a selection) isn't one. Table edits are the
-/// exception: their rows are recorded and taken, so later tools retain their shared input.
-pub(crate) const ON_A_COPY: &[&str] = &[
-    "project.coordinateSystem",
-    "edit.enable",
-    "edit.setValue",
-    "edit.addFeature",
-    "edit.addField",
-    "edit.deleteField",
-    "edit.convertField",
-    "edit.calculateField",
-    "model.run",
-    "gp.batch",
-    "gp.run",
-    "gp.spatialJoin",
-    "gp.zonalStats",
-    "gp.env",
-    "data.similar",
-    "topology.rules",
-    "topology.validate",
-    "select.all",
-    "select.atPoint",
-    "select.byAttributes",
-    "select.byPolygon",
-    "select.byRadius",
-    "select.byRect",
-    "select.clear",
-    "select.rows",
-    "select.switch",
-    "layer.remove",
-    "layer.rename",
-    "layer.definitionQuery",
-    "layer.select",
-    "map.projection",
-    "raster.spectral",
-];
-
-#[cfg(not(target_arch = "wasm32"))]
-/// Whether a script's line runs on a copy of the session ([`ahead_on_copy`]): one of
-/// [`ON_A_COPY`], naming no file: run twice, none changes anything outside the session. Any
-/// other line stops the copy there, Add Data and Load All among them (they would read their
-/// files and servers twice).
+/// Whether a script line can run on a copy of the session ([`ahead_on_copy`]).
+/// The first line ineligible for the copy runs on the live session.
 fn runs_on_a_copy(s: &Session, id: &str, params: &Value) -> bool {
-    if id == "raster.imageGrid" {
-        return true; // Header results are recorded on the worker and consumed once at landing.
-    }
     if super::edit::table_edit_in_background(id).is_some() {
         return params.get("table").is_some_and(|t| !t.is_null()) && params.get("layer").is_none_or(Value::is_null);
     }
-    // A model's own tools are checked as they run, and so are a batch's: a batch writes no file
-    // (it runs tools that add layers), and the files it reads are read once, on the copy, for the
-    // run here to take ([`super::gp::FilesAhead`]). Any other line by what its parameters name.
-    ON_A_COPY.contains(&id) && (matches!(id, "model.run" | "gp.batch") || !super::items::touches_files(s, id, params))
+    match super::spec(id).map(|spec| spec.on_a_copy).unwrap_or(OnACopy::No) {
+        OnACopy::No => false,
+        // The nested tools of a model or batch are checked as they run. Grid headers and
+        // batch input files are read on the copy and taken during replay.
+        OnACopy::Yes => true,
+        OnACopy::UnlessItTouchesFiles => !super::items::touches_files(s, id, params),
+    }
 }
 
 fn run_model_here(s: &mut Session, p: &Value) -> CmdResult {

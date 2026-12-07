@@ -99,9 +99,35 @@ pub(crate) type LandedRead = Box<(rustgis_data::Dataset, rustgis_data::ReadRepor
 #[derive(Clone, Copy)]
 pub(crate) enum OffTheWindow {
     None,
-    TableEdit { name: &'static str, handler: cmd::edit::TableHandler },
+    TableEdit { name: &'static str, handler: cmd::edit::TableHandler, read: Option<cmd::reads::ReadSpec> },
+    Read(cmd::reads::ReadSpec),
     Export { name: &'static str, start: cmd::exports::Start },
     Raster { name: &'static str, start: cmd::workflows::Start },
+}
+
+impl OffTheWindow {
+    pub(crate) const fn read(self) -> Option<cmd::reads::ReadSpec> {
+        match self {
+            Self::Read(read) => Some(read),
+            Self::TableEdit { read, .. } => read,
+            _ => None,
+        }
+    }
+}
+
+/// Whether a script can run a command on a copy and replay the line on the live session.
+/// The copy can run a line whose results replay takes, or one that changes only state compared by
+/// value, such as a selection or definition query. Layer edits make their own rows on each run.
+/// Standalone table edits record their result and have a separate selector check.
+#[derive(Clone, Copy)]
+pub(crate) enum OnACopy {
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Run on the live session, subject to the standalone table rule.
+    No,
+    /// Replay takes the recorded work. Models and batches still check the tools they run.
+    Yes,
+    /// Check the invocation with the file and authority classifier before running on the copy.
+    UnlessItTouchesFiles,
 }
 
 /// A command.
@@ -133,6 +159,8 @@ pub struct CommandSpec {
     /// whole when it fails, since a plugin may handle the error and go on.
     pub(crate) atomic: bool,
     pub(crate) off_the_window: OffTheWindow,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) on_a_copy: OnACopy,
 }
 
 fn always(_: &Session) -> Option<&'static str> {
@@ -173,12 +201,31 @@ impl CommandSpec {
             transition: None,
             atomic: false,
             off_the_window: OffTheWindow::None,
+            #[cfg(not(target_arch = "wasm32"))]
+            on_a_copy: OnACopy::No,
         }
     }
     /// A table write prepared on a worker, with its progress label and a handler that runs
     /// on a session containing only the input table.
     pub(crate) const fn table_edit(mut self, name: &'static str, handler: cmd::edit::TableHandler) -> Self {
-        self.off_the_window = OffTheWindow::TableEdit { name, handler };
+        self.off_the_window = OffTheWindow::TableEdit { name, handler, read: self.off_the_window.read() };
+        self
+    }
+    /// Declares the preparation, label and worker-start fallback for a read before the command.
+    pub(crate) const fn read_ahead(mut self, name: &'static str, refuses_without_thread: bool, ahead: cmd::reads::Ahead) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = refuses_without_thread;
+        let read = cmd::reads::ReadSpec {
+            name,
+            #[cfg(not(target_arch = "wasm32"))]
+            refuses_without_thread,
+            ahead,
+        };
+        self.off_the_window = match self.off_the_window {
+            // Adding a feature can prepare an elevation read or a standalone table write.
+            OffTheWindow::TableEdit { name, handler, .. } => OffTheWindow::TableEdit { name, handler, read: Some(read) },
+            _ => OffTheWindow::Read(read),
+        };
         self
     }
     /// An export's progress label and the preparation function that captures its inputs.
@@ -190,6 +237,18 @@ impl CommandSpec {
     pub(crate) const fn raster(mut self, name: &'static str, start: cmd::workflows::Start) -> Self {
         self.off_the_window = OffTheWindow::Raster { name, start };
         self
+    }
+    /// Declares whether the script worker can run this command on a session copy.
+    pub(crate) const fn on_a_copy(self, mode: OnACopy) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self { on_a_copy: mode, ..self }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = mode;
+            self
+        }
     }
     /// See [`CommandSpec::atomic`].
     pub(crate) const fn atomic(mut self) -> Self {
@@ -964,11 +1023,10 @@ pub struct Session {
     /// (`map.addTiles` with `"view": true`), or a PMTiles/MBTiles archive whose bounds it goes to, and the
     /// camera and owning map instance then: moved or switched since, the map stays.
     pub style_view: Option<(rustgis_map::TileLayer, Camera, u64)>,
-    /// Whether a command waits for the overview of a raster read in place (natively, at most two
-    /// minutes; the browser never waits): the command line, Python and tests do, so a result is
-    /// complete; the desktop app doesn't, as its commands run on the window's own thread, and the
-    /// layer lands as the map draws (failing is said then, and read again: see
-    /// [`Session::read_in_place_again`]).
+    /// Whether commands wait for in-place raster overviews and assigned point cloud opens.
+    /// The command line, Python and tests wait, with bounded waits on native targets.
+    /// Desktop and browser sessions take the results as the map draws. Failed raster reads
+    /// can retry through [`Session::read_in_place_again`].
     pub in_place_wait: bool,
     /// Whether commands run on the desktop window's own thread, which draws nothing until each
     /// answers: a plugin command there is held to the usual two minutes, whatever longer
@@ -2144,7 +2202,8 @@ impl Session {
             // Native sessions without a drawing loop recover their own failed overviews.
             // Named callers and sealed completions do not initiate unrelated maintenance.
             if native_maintenance && s.read_in_place_again() {
-                s.wait_in_place_reads();
+                let settled = s.wait_in_place_reads();
+                return result.and_then(|value| settled.map(|()| value));
             }
             result
         })
@@ -3372,12 +3431,51 @@ impl Session {
         }
     }
 
+    /// Installs point clouds whose assigned CRS requires an asynchronous reopen. Headless
+    /// sessions need their extents and counts immediately. Window sessions take the opens as
+    /// they draw. All pending point clouds share one deadline.
+    fn wait_in_place_point_clouds(project: &mut Project, in_place_wait: bool) -> Result<Vec<String>, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if in_place_wait {
+            use rustgis_data::source::remote::{check_still, current_still};
+
+            let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
+            let mut warnings = Vec::new();
+            let still = current_still();
+            for l in project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+                if let Some(src) = l.source.as_mut().filter(|src| src.reopens_assigned_point_cloud() && !src.is_open() && src.is_pending())
+                {
+                    let result = src.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now()));
+                    // Revocation fails the command. An unreadable or timed-out layer is reported.
+                    check_still(&still)?;
+                    if let Err(error) = result {
+                        warnings.push(format!("{}: {error}", l.name));
+                    }
+                }
+            }
+            return Ok(warnings);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (project, in_place_wait);
+        Ok(Vec::new())
+    }
+
+    /// Finishes the background source and raster reads started by an import where the session
+    /// waits for them. A window session installs those results as the map draws.
+    pub(crate) fn wait_in_place_reads(&mut self) -> Result<(), String> {
+        for warning in Self::wait_in_place_point_clouds(&mut self.project, self.in_place_wait)? {
+            self.warn(warning);
+        }
+        self.wait_in_place_raster_reads();
+        Ok(())
+    }
+
     /// Waits for the overviews of the rasters read in place that a project, an import or a layer
     /// file began reading together (see [`crate::project::read_in_place`]), where the session
     /// waits for them ([`Session::in_place_wait`]: natively, two minutes at most for all); where
     /// it doesn't, they land as the map draws. Failing is the layer's to say (see
     /// [`Session::notice_landed_rasters`]).
-    pub(crate) fn wait_in_place_reads(&mut self) {
+    pub(crate) fn wait_in_place_raster_reads(&mut self) {
         if !self.in_place_wait {
             return;
         }
@@ -4272,6 +4370,23 @@ impl Session {
         if let Some(notice) = self.undo_memory.trim(&self.project, &mut self.undo, &mut self.redo) {
             self.notify_text(notice, false);
         }
+    }
+
+    /// Waits for a pending restore before moving the history stacks so revocation leaves them intact.
+    pub(crate) fn move_history(&mut self, redo: bool) -> CmdResult {
+        let steps = if redo { &mut self.redo } else { &mut self.undo };
+        let Some((project, ..)) = steps.last_mut() else {
+            return Err(if redo { "nothing to redo" } else { "nothing to undo" }.into());
+        };
+        for warning in Self::wait_in_place_point_clouds(project, self.in_place_wait)? {
+            self.warn(warning);
+        }
+        if redo {
+            self.redo();
+        } else {
+            self.undo();
+        }
+        Ok(Value::Null)
     }
 
     /// Restores the newest Undo snapshot, keeping the outgoing project's allocations for Redo.

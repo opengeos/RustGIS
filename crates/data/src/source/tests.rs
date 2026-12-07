@@ -2691,6 +2691,41 @@ fn shapefile_text_keeps_its_leading_spaces_and_counts_null_markers() {
     assert!(whole_report.messages.iter().chain(&report.messages).all(|m| !m.contains("written as Null")), "{:?}", report.messages);
 }
 
+#[test]
+fn shapefile_in_place_counts_invalid_encoding_without_counting_literal_replacement() {
+    let mut ds = Dataset::new("codes", GeometryType::Point, vec![Field::new("code", FieldType::Text)]);
+    let bom = "\u{feff}city";
+    let replacement = "\u{fffd}";
+    for (i, text) in [bom, replacement, "broken"].into_iter().enumerate() {
+        ds.push(Some(Geometry::Point(Coord::new(i as f64, 0.0))), vec![Value::Text(text.into())]);
+    }
+    let p = dir().join("shp-character-encoding.shp");
+    write_shapefile(&ds, &p);
+    let (_, clean) = materialize(open_path(&p, None).unwrap().as_ref()).unwrap();
+    let changed = crate::loss::LossCode::ChangedEncoding;
+    assert!(clean.messages.iter().all(|m| m.loss != Some(changed)), "{:?}", clean.messages);
+
+    let dbf = p.with_extension("dbf");
+    let mut bytes = std::fs::read(&dbf).unwrap();
+    let at = bytes.windows(6).position(|field| field == b"broken").unwrap();
+    // The second invalid byte follows the NUL terminator and isn't part of the value.
+    bytes[at..at + 6].copy_from_slice(b"\xff\0\xff   ");
+    std::fs::write(dbf, bytes).unwrap();
+
+    let source = open_path(&p, None).unwrap();
+    let batch = source.read(&Request::all()).unwrap();
+    assert_eq!(batch.not_utf8, [1]);
+    assert_eq!(batch.features[0].attrs, [Value::Text(bom.into())]);
+    assert_eq!(batch.features[1].attrs, [Value::Text(replacement.into())]);
+    assert_eq!(batch.features[2].attrs, [Value::Text(replacement.into())]);
+
+    let (chunked, report) = materialize(source.as_ref()).unwrap();
+    assert_eq!(chunked.features, batch.features.into());
+    let notes: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(changed)).collect();
+    assert_eq!(notes.len(), 1, "{:?}", report.messages);
+    assert!(notes[0].contains("1 text"), "{notes:?}");
+}
+
 /// A `.dbf` number that isn't finite (nan or inf) is read as empty in place as it is whole, and
 /// said as `dropped.value` both ways; a blank one isn't counted.
 #[test]
@@ -3808,6 +3843,40 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
 }
 
 #[test]
+fn shapefile_draw_chunks_preserve_positions_and_exact_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draw.shp");
+    let mut ds = Dataset::new(
+        "draw",
+        GeometryType::Point,
+        vec![Field::new("unused", FieldType::Text), Field::new("label", FieldType::Text), Field::new("tail", FieldType::Text)],
+    );
+    let values = vec![Value::Text("first".into()), Value::Text("label".into()), Value::Text("last".into())];
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), values.clone());
+    write_shapefile(&ds, &path);
+    let source = shp::ShpSource::open_path(&path, "draw").unwrap();
+    let request = Request::all();
+    let read = |which, fields: &[usize]| {
+        let mut rows = Vec::new();
+        let summary = source
+            .visit_draw_chunks(which, Some(fields), 1024, &mut |chunk| {
+                rows.extend(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert!(summary.complete);
+        assert_eq!(summary.matched, 1);
+        rows.pop().unwrap().into_parts()
+    };
+    let (id, geometry, attrs) = read(DrawRows::Request(&request), &[1]);
+    assert_eq!(id, 1);
+    assert_eq!(geometry, Some(Geometry::Point(Coord::new(1.0, 2.0))));
+    assert_eq!(attrs, [Value::Null, Value::Text("label".into())]);
+    assert!(read(DrawRows::Ids(&[id]), &[]).2.is_empty());
+    assert_eq!(source.read(&request).unwrap().features.remove(0).into_parts().2, values);
+}
+
+#[test]
 fn shapefile_complete_chunks_keep_all_rows_order_attributes_and_budget() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chunks.shp");
@@ -3819,6 +3888,11 @@ fn shapefile_complete_chunks_keep_all_rows_order_attributes_and_budget() {
     let source = shp::ShpSource::open_path(&path, "chunks").unwrap();
     let expected = source.read(&Request::all()).unwrap();
     assert!(source.streams_chunks());
+    // The shape and attribute read buffers alone take 2 MiB, before any rows are kept.
+    assert!(matches!(materialize_up_to(&source, 2 << 20, "test budget"), Err(DataError::Format(e)) if e == "test budget"));
+    let (whole, report) = materialize_up_to(&source, 4 << 20, "test budget").unwrap();
+    assert_eq!(whole.features.to_rows(), expected.features);
+    assert!(report.messages.is_empty());
     for budget in [256, 1024, 8192] {
         let mut rows = Vec::new();
         let mut calls = 0;

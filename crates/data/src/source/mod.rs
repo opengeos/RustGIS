@@ -548,6 +548,14 @@ fn dense_one_based_prefix(rows: &[Feature]) -> Option<WindowRowOrder> {
     rows.iter().enumerate().all(|(i, row)| row.id == i as u64 + 1).then_some(WindowRowOrder::IdsStartingAt(1))
 }
 
+/// Which rows a streamed drawing needs, in source order.
+pub enum DrawRows<'a> {
+    Whole,
+    Request(&'a Request),
+    Sample(&'a Request),
+    Ids(&'a [u64]),
+}
+
 /// A vector data source read in place.
 pub trait FeatureSource: Send + Sync {
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
@@ -593,6 +601,42 @@ pub trait FeatureSource: Send + Sync {
     /// may include rows skipped or deleted).
     fn visit_chunks(&self, _extent: Option<Extent>, _bytes: usize, _visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         Err(DataError::Unsupported("a source that can't be read a chunk at a time".into()))
+    }
+    /// Count the index candidates for a draw request when the source can count and then
+    /// sample the same candidates by its boxes, without decoding feature rows.
+    fn count_draw_candidates(&self, _req: &Request) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Reads a disposable render pass. `fields` lists the needed attribute positions in
+    /// ascending order. A provider that skips attributes leaves their positions null or
+    /// absent at the end of the row. A provider that implements `count_draw_candidates`
+    /// also honours a finite request limit. Ordinary reads still decode every attribute.
+    fn visit_draw_chunks(
+        &self,
+        rows: DrawRows<'_>,
+        _fields: Option<&[usize]>,
+        bytes: usize,
+        visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
+    ) -> Result<Batch> {
+        match rows {
+            DrawRows::Whole => self.visit_chunks(None, bytes, visit),
+            DrawRows::Request(req) | DrawRows::Sample(req) => self.visit_request_chunks(req, bytes, visit),
+            DrawRows::Ids(ids) => self.visit_ids_chunks(ids, bytes, visit),
+        }
+    }
+
+    /// Optional row-by-row traversal for whole materialization. Rows fit the declared
+    /// field width. Each callback also receives the bytes the decoder holds beside
+    /// the row, excluding storage the source already held before the read.
+    /// Check growing decoder workspace against `check_workspace` before allocating it.
+    /// A successful traversal returns the same summary as a whole chunk visit.
+    fn visit_whole_rows(
+        &self,
+        _check_workspace: &dyn Fn(usize) -> Result<()>,
+        _visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        None
     }
     /// Whether [`FeatureSource::visit_ids_chunks`] is available.
     fn visits_ids(&self) -> bool {
@@ -640,6 +684,15 @@ pub trait FeatureSource: Send + Sync {
     /// kept in longitude/latitude, as it reads.
     fn reads_own_box(&self) -> bool {
         false
+    }
+    /// Bounds in the source's own coordinates for a complete extent read, when supported.
+    fn complete_extent_bounds(&self) -> Option<Extent> {
+        None
+    }
+    /// Reads every match in source order and retains rows without geometry for the caller's
+    /// diagnostics. A reader must refuse an oversized read instead of returning a sample.
+    fn read_complete_extent(&self, _req: &Request) -> Result<Batch> {
+        Err(DataError::Unsupported("a complete read by extent from this source".into()))
     }
     /// The window's ordering, when it proves the positions of its rows in the whole layer.
     /// Physical record positions alone are insufficient when earlier records can be skipped.
@@ -743,11 +796,21 @@ pub fn open_path(path: &Path, layer: Option<&str>) -> Result<Box<dyn FeatureSour
 /// Opens a linked file. GeoJSON reads properties by name and presents the saved names first.
 /// Formats with a declared column order retain that order.
 pub fn open_path_for_fields(path: &Path, layer: Option<&str>, saved: &[crate::Field]) -> Result<Box<dyn FeatureSource>> {
+    open_path_with_lidar_crs(path, layer, saved, None)
+}
+
+/// Opens a linked file, interpreting LAS/LAZ coordinates in the supplied CRS when given.
+pub fn open_path_with_lidar_crs(
+    path: &Path,
+    layer: Option<&str>,
+    saved: &[crate::Field],
+    lidar_crs: Option<crate::raster::Crs>,
+) -> Result<Box<dyn FeatureSource>> {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     match ext(path).as_str() {
         "parquet" | "geoparquet" => parquet::open_any_path(path, &name),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_path(path, &name)?)),
-        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_path(path, &name)?)),
+        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_path_with_crs(path, &name, lidar_crs)?)),
         #[cfg(not(target_arch = "wasm32"))]
         "gpkg" => Ok(Box::new(gpkg::GpkgSource::open(path, layer)?)),
         // Only large GeoJSON files are read in place (see `geojson`); `is_source_name` leaves
@@ -781,13 +844,23 @@ impl AsRef<[u8]> for Shared {
 
 /// Opens a file held in memory, sharing its bytes rather than copying them.
 pub fn open_shared(file_name: &str, bytes: std::sync::Arc<Vec<u8>>, layer: Option<&str>) -> Result<Box<dyn FeatureSource>> {
+    open_shared_with_lidar_crs(file_name, bytes, layer, None)
+}
+
+/// Opens a shared upload, interpreting LAS/LAZ coordinates in the supplied CRS when given.
+pub fn open_shared_with_lidar_crs(
+    file_name: &str,
+    bytes: std::sync::Arc<Vec<u8>>,
+    layer: Option<&str>,
+    lidar_crs: Option<crate::raster::Crs>,
+) -> Result<Box<dyn FeatureSource>> {
     let path = Path::new(file_name);
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     let bytes = Shared(bytes);
     match ext(path).as_str() {
         "parquet" | "geoparquet" => parquet::open_any_shared(bytes, &name),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_shared(bytes, &name)?)),
-        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_bytes(bytes.as_ref(), &name)?)),
+        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_bytes_with_crs(bytes.as_ref(), &name, lidar_crs)?)),
         // The desktop reads GeoPackages with SQLite (and its R-tree); the browser, which has no
         // SQLite, with the pure-Rust reader.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1058,7 +1131,6 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
 /// A complete read. A caller's own limit includes its refusal text and covers sources that can
 /// only be walked by extent, and sources that must be measured after a read at once.
 fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Result<(Dataset, ReadReport)> {
-    let info = src.info();
     let (batch, held) = if src.visits_chunks() || (limit.is_some() && src.visits_extent_chunks()) {
         let (budget, refusal) = match limit {
             Some((budget, refusal)) => (budget, Some(refusal)),
@@ -1075,6 +1147,56 @@ fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Re
         }
         (batch, None)
     };
+    materialize_batch(src, batch, held)
+}
+
+/// Reads every matching feature and any rows without geometry, within the row and memory caps.
+/// An extent read can refuse a request a chunked whole read could satisfy: it has a row cap
+/// and holds read buffers across groups. On a source that can be walked, retry with the
+/// whole reader and its memory budget. Cancellation stops either path.
+pub fn materialize_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Request) -> Result<(Dataset, ReadReport)> {
+    match materialize_bounded_extent(src, req) {
+        Err(error) if src.visits_chunks() && !matches!(error, DataError::Cancelled) => {
+            crate::progress::check()?;
+            materialize(src.as_ref())
+        }
+        result => result,
+    }
+}
+
+fn materialize_bounded_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Request) -> Result<(Dataset, ReadReport)> {
+    let budget = read_budget::bytes();
+    #[cfg(not(target_arch = "wasm32"))]
+    let batch = if let Some(file) = src.remote() {
+        let (src, req) = (src.clone(), *req);
+        let probe = crate::progress::current();
+        remote::drive_blocking(
+            file,
+            std::sync::Arc::new(move || {
+                // A range can resume the read on the fetcher's thread.
+                let _progress = crate::progress::install(probe.clone());
+                src.read_complete_extent(&req)
+            }),
+        )?
+    } else {
+        src.read_complete_extent(req)?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let batch = src.read_complete_extent(req)?;
+    if !batch.complete || batch.features.len() > MAX_LIMIT {
+        return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)));
+    }
+    if chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64 > budget {
+        return Err(DataError::Format(format!(
+            "{}: the requested area exceeds the feature memory budget; use a smaller clip area",
+            src.info().name
+        )));
+    }
+    materialize_batch(src.as_ref(), batch, None)
+}
+
+fn materialize_batch(src: &dyn FeatureSource, batch: Batch, held: Option<crate::Features>) -> Result<(Dataset, ReadReport)> {
+    let info = src.info();
     let Batch { features, skipped, unread_dates, rounded_dates, null_text, notes, not_utf8, .. } = batch;
     let mut ds = Dataset::new(info.name.clone(), info.geometry_type, info.fields.clone());
     ds.crs = info.coordinate_system();
@@ -1179,6 +1301,20 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     // rows: a file's header can claim any count.
     if info.count.is_some_and(|n| n.saturating_mul(row_bytes) > budget) {
         return Err(too_large());
+    }
+    let mut builder = crate::columns::ReadBuilder::new(&info.fields);
+    let limit = usize::try_from(budget).unwrap_or(usize::MAX);
+    let held = std::cell::Cell::new(builder.held_bytes());
+    let check_workspace = |scratch: usize| {
+        if held.get().saturating_add(scratch) > limit { Err(too_large()) } else { Ok(()) }
+    };
+    if let Some(batch) = src.visit_whole_rows(&check_workspace, &mut |f, decoder| {
+        builder.push(f.id, f.geometry, f.attrs, limit.saturating_sub(decoder), too_large)?;
+        held.set(builder.held_bytes());
+        Ok(())
+    }) {
+        let batch = batch?;
+        return Ok((batch, builder.finish()));
     }
     // Each chunk is kept as columns as it comes (#2431), so the rows a chunk was read as are freed
     // before the next is read, and the layer is never held as rows and columns at once.

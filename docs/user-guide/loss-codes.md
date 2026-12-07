@@ -64,6 +64,14 @@ Copyright text could not be read or written in a raster's tag, or differs from t
 
 **What to do:** Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all.
 
+### `dropped.georeference` { #dropped.georeference }
+
+A GeoTIFF's embedded transform or coordinate system was set aside in favor of the corresponding value in its .aux.xml sidecar.
+
+**Where you see it:** adding a local GeoTIFF whose sidecar and embedded georeferencing differ.
+
+**What to do:** Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.
+
 ### `dropped.value` { #dropped.value }
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
@@ -383,6 +391,12 @@ A raster's overview values were used instead of full-resolution samples.
 **Where you see it:** reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
 
 **What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter.
+
+### `approximated.feature-sample` { #approximated.feature-sample }
+
+The map drew a sample of the features in view.
+
+**What to do:** Zoom in to see all features.
 
 ### `approximated.resolution` { #approximated.resolution }
 

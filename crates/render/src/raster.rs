@@ -368,6 +368,31 @@ pub(crate) fn draw_in_place(
     draw_in_place_region(pm, address, r, style, stats, view, opacity, full_res, place, light, None)
 }
 
+/// `part` of a file read in place (a window of its bands, from the stored tiles) in the units of
+/// its overview `r`: when the overview was put in physical units
+/// ([`Raster::applied_scales`](rustgis_data::raster::Raster::applied_scales)), each band scaled
+/// by `scalings`, the scale and offset the header the window was read with gives it (so a file
+/// rewritten since is drawn as it now says), and typed as the overview is, so a stretch, classes
+/// and identify see the values in the same units, and the tile cache keeps one stored copy.
+/// Nothing for an overview left as stored. It runs where the map is drawn, on the UI thread in
+/// the desktop app, as the window is assembled: its work grows with the window, which is the
+/// view's size, not with the file. Values scaled onto the no-data value aren't counted: drawing
+/// isn't a data path, and they are drawn as no-data, as they are read whole.
+fn in_overview_units(part: &mut Raster, r: &Raster, scalings: &[Option<rustgis_data::raster::pam::Scaling>]) {
+    if r.applied_scales.is_empty() {
+        return;
+    }
+    let nd = part.nodata.map(|v| v as f32);
+    let whole = !part.data_type.starts_with("Float");
+    for (band, s) in part.bands.iter_mut().zip(scalings) {
+        if let Some(s) = s {
+            rustgis_data::raster::scale_part(&mut band.data, *s, whole, nd);
+        }
+    }
+    part.data_type.clone_from(&r.data_type);
+    part.sample_bits = r.sample_bits;
+}
+
 fn draw_in_place_region(
     pm: &mut Pixmap,
     address: &str,
@@ -417,7 +442,7 @@ fn draw_in_place_region(
         let zoomed_in = in_view(r, view, place, pm.width(), pm.height(), full_res).is_some_and(|w| !w.held_resolves_view());
         return if zoomed_in { Err(TURNED.into()) } else { Ok(false) };
     }
-    let info = match rustgis_tiles::cog::info(address) {
+    let info = match rustgis_tiles::cog::info_for_display(address, r) {
         Ok(Some(info)) => info,
         Ok(None) => {
             if band.is_none() {
@@ -535,7 +560,7 @@ fn draw_in_place_region(
                     *cols = (cols.0.max(whole_cols.0), cols.1.min(whole_cols.1));
                 }
             }
-            cols.iter().all(|cols| rustgis_tiles::cog::raster::fits(address, level, *cols, rows, &read)).then_some((cols, rows))
+            cols.iter().all(|cols| rustgis_tiles::cog::raster::fits_with_info(&info, level, *cols, rows, &read)).then_some((cols, rows))
         };
         let full = pad(l);
         if let Some((cols, rows)) = part(full) {
@@ -579,10 +604,13 @@ fn draw_in_place_region(
     // Each strip read from the tiles kept, the missing ones asked for.
     let (mut strips, mut pending, mut failed) = (Vec::new(), false, false);
     for cols in cols {
-        match rustgis_tiles::cog::raster::window(address, level, cols, rows, &read, color.clone()) {
-            Ok(w) => {
+        match rustgis_tiles::cog::raster::window_with_info(&info, address, level, cols, rows, &read, color.clone()) {
+            Ok(mut w) => {
                 pending |= w.pending;
                 failed |= w.failed;
+                if let Some(part) = w.raster.as_mut() {
+                    in_overview_units(part, r, &w.scalings);
+                }
                 strips.push(w.raster);
             }
             Err(e) => {
@@ -2243,6 +2271,7 @@ mod tests {
             )
             .unwrap();
             raster.overview = Some((4097, 4097));
+            raster.set_embedded_source_revision(rustgis_data::raster::FileRevision::of(&path).unwrap());
             assert!(!rustgis_tiles::cog::raster::fits(address, 1, (0, 2049), (0, 2049), &[0]));
 
             let nw = lonlat_to_merc(Coord::new(10., 46.));
@@ -2314,6 +2343,7 @@ mod tests {
         let mut raster =
             Raster::new("held", 1, 4, vec![vec![23.0; 4]], transform, info.layout.crs, None, ColorHint::Gray, "UInt8").unwrap();
         raster.overview = Some((1, 64));
+        raster.set_embedded_source_revision(rustgis_data::raster::FileRevision::of(&path).unwrap());
         let style = RasterStyle::default_for(&raster);
         let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
         let view = View { width: 33.0, height: 65.0, pixels_per_point: 1.0, camera: Camera::new(center, res), sky: false };

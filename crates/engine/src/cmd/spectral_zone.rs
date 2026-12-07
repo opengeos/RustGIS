@@ -215,16 +215,21 @@ struct Scan {
     count: u64,
     rounded: u64,
     checks: u8,
+    /// In the units of the layer's overview, as identify gives them.
+    units: crate::cmd::raster::InUnits,
 }
 impl Scan {
     fn start(plan: Plan, info: Arc<cog::Info>) -> Result<Self, String> {
+        info.check_displayed(&plan.raster)?;
         if info.layout.bands.max(1) != plan.raster.band_count() || info.layout.crs != plan.raster.crs {
             return Err("the source grid changed; reload the raster".into());
         }
         let reader = cog::area::Reader::new(info.clone(), plan.path.clone())?;
         let planning = Some(Planning::new(&plan)?);
         let setup = rasterops::ZonalSetup::new(&plan.raster, plan.crs)?;
+        let units = crate::cmd::raster::InUnits::of(Some(&plan.raster));
         Ok(Self {
+            units,
             sums: vec![0.; plan.raster.band_count()],
             plan,
             info,
@@ -283,7 +288,8 @@ impl Scan {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn answer(&mut self, tile: cog::area::Tile) -> Result<(), String> {
+    fn answer(&mut self, mut tile: cog::area::Tile) -> Result<(), String> {
+        self.units.raster(&mut tile.raster, &self.info.layout);
         let (sums, n, rounded) =
             self.setup
                 .sums_in(&tile.raster, &self.plan.rings, (&self.info.layout.transform, tile.origin), &|b, i| tile.rounded_at(b, i))?;
@@ -309,14 +315,14 @@ impl Scan {
             value["wavelengths"] = json!(self.plan.raster.bands.iter().map(|b| b.wavelength).collect::<Vec<_>>());
             value["wavelengthUnit"] = json!("nm");
         }
-        Ok(spectral_point::Prepared::zone(self.plan.source, self.plan.identity, self.plan.name, value, self.rounded))
+        Ok(spectral_point::Prepared::zone(self.plan.source, self.plan.identity, self.plan.name, value, self.rounded, self.units.counts()))
     }
 }
 impl Plan {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn read(self) -> Result<spectral_point::Prepared, String> {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        let info = cog::area::info_blocking(&self.path)?;
+        let info = cog::area::info_for_display_blocking(&self.path, &self.raster)?;
         let mut scan = Scan::new(self, info)?;
         while let Some(index) = scan.next()? {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -542,7 +548,13 @@ fn pump(shared: &Arc<Mutex<Pending>>) {
                 let scheduler = {
                     let mut state = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     match cache::check_still(&state.still).and(answer) {
-                        Ok(tile) => state.reducing = Some(Reducing::new(tile)),
+                        Ok(mut tile) => {
+                            // In the units of the layer's overview, as identify gives them.
+                            if let Some(scan) = state.scan.as_mut() {
+                                scan.units.raster(&mut tile.raster, &scan.info.layout);
+                            }
+                            state.reducing = Some(Reducing::new(tile));
+                        }
                         Err(error) => state.error = Some(error),
                     }
                     state.waiting = false;
@@ -573,6 +585,16 @@ fn pump(shared: &Arc<Mutex<Pending>>) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    // These fixtures supply their own held grids. Pair them with the source written for the scan.
+    fn write_source(s: &mut Session, layer: u32, path: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let path = std::path::Path::new(path);
+        std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+        let revision = rustgis_data::raster::FileRevision::of(path).ok_or("no source revision")?;
+        let held = s.map_mut().layer_mut(layer).and_then(|l| l.raster.as_mut()).and_then(|r| r.data.as_mut()).ok_or("no held raster")?;
+        Arc::make_mut(held).set_source_revision(revision);
+        Ok(())
+    }
+
     fn zone(s: &mut Session) -> u32 {
         let ring =
             |x0, y0, x1, y1| vec![Coord::new(x0, y0), Coord::new(x1, y0), Coord::new(x1, y1), Coord::new(x0, y1), Coord::new(x0, y0)];
@@ -600,7 +622,7 @@ mod tests {
             "Float32",
         )
         .unwrap();
-        std::fs::write(&path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
+        write_source(&mut s, id, &path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
         let polygon = zone(&mut s);
         let square = |x: f64, y: f64| {
             vec![vec![
@@ -658,7 +680,7 @@ mod tests {
                 "Float32",
             )
             .unwrap();
-            std::fs::write(&path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
+            write_source(&mut s, id, &path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
             zone(&mut s);
             let mut plan = prepare(&s, &json!({"layer":id,"zone":"zone"})).unwrap();
             if parts == 1 {
@@ -717,7 +739,7 @@ mod tests {
             "Float32",
         )
         .unwrap();
-        std::fs::write(path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
+        write_source(&mut s, id, &path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
         let mut data = Dataset::new("turns", GeometryType::Polygon, vec![]);
         data.push(
             Some(Geometry::Polygon(vec![vec![vec![
@@ -781,7 +803,7 @@ mod tests {
             no_overviews: true,
             ..Default::default()
         });
-        std::fs::write(&path, bytes).unwrap();
+        write_source(&mut s, id, &path, bytes).unwrap();
         let mut data = Dataset::new("rounding", GeometryType::Polygon, vec![]);
         data.crs = Some(Crs::LonLat);
         for col in [0, 1] {
@@ -916,7 +938,7 @@ mod tests {
             "Float32",
         )
         .unwrap();
-        std::fs::write(&path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
+        write_source(&mut s, id, &path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
         let ring =
             |x0, y0, x1, y1| vec![Coord::new(x0, y0), Coord::new(x1, y0), Coord::new(x1, y1), Coord::new(x0, y1), Coord::new(x0, y0)];
         let mut data = Dataset::new("edge", GeometryType::Polygon, vec![]);
@@ -969,7 +991,7 @@ mod tests {
             "Float32",
         )
         .unwrap();
-        std::fs::write(&path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
+        write_source(&mut s, id, &path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
         let left = transform.to_world(514.5, 0.5).x;
         let right = transform.to_world(515.5, 0.5).x;
         let mut data = Dataset::new("centres", GeometryType::Polygon, vec![]);
