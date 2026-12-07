@@ -343,7 +343,7 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
     };
     // Where the page draws it, for an element anchored to a place: its box stored isn't.
     let Some(placed) = placed_layout(app, li) else { return };
-    let drawn = placed.element(id).cloned().unwrap_or_else(|| e.clone());
+    let drawn = placed.element(id).unwrap_or(&e);
     crate::textform::section(ui, "Element", |ui| {
         egui::Grid::new(("layout_props", id)).num_columns(2).min_col_width(crate::textform::LABEL_W).spacing(vec2(8.0, 6.0)).show(
             ui,
@@ -380,7 +380,7 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                 }
                 ui.end_row();
                 if e.kind.takes_anchor() {
-                    anchor_rows(app, ui, layout, li, &e, &drawn, &update);
+                    anchor_rows(app, ui, layout, li, &e, drawn, &update);
                 }
                 if e.kind.takes_rotation() {
                     rotation_row(app, ui, li, &e, &update);

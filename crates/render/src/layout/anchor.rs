@@ -64,7 +64,8 @@ fn place_held(m: &Map, at: Coord) -> bool {
 /// The place (longitude, latitude) that frame `frame` of `layout` shows at the page point `at`
 /// (millimetres from the page's top left), the inverse of [`anchored_at`]: what an element dropped
 /// there is anchored to (#3925). `None` when the frame isn't there, its map isn't, or the point is
-/// outside the frame's box or shows no place on the Earth (off a globe's disc). Within -180 to 180.
+/// outside the frame's box, shows no place on the Earth (off a globe's disc, or a tilted frame's
+/// sky), or shows one its projection can't hold (Web Mercator past 85 degrees). Within -180 to 180.
 pub fn anchor_at_page(layout: &Layout, maps: &[Map], frame: u32, (x, y): (f64, f64)) -> Option<Coord> {
     let frame = layout.element(frame)?;
     let ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } = &frame.kind else { return None };
