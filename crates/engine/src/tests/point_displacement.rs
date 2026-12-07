@@ -145,8 +145,27 @@ fn a_rectangle_selects_displaced_points() {
         {"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[40.0,0.0]}}]}"#;
     s.run("layer.addDataText", &json!({"fileName": "wells.geojson", "text": geojson})).unwrap();
     s.run("layer.aggregation", &json!({"layer": "wells", "shape": "displacement"})).unwrap();
-    s.run("select.byRect", &json!({"minLon": 9.0, "minLat": -1.0, "maxLon": 11.0, "maxLat": 1.0})).unwrap();
-    assert_eq!(s.map().layer_by_name("wells").unwrap().selection, vec![0, 1]);
+    // 10 km a pixel at the two wells: their symbols are drawn far from where they are.
+    let res = 10_000.0;
+    s.map_mut().camera = rustgis_map::camera::Camera::new(rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(10.0, 0.0)), res);
+    let size = f64::from(s.map().layer_by_name("wells").unwrap().symbol(0).size);
+    let d = Displacement::default();
+    let layout = rustgis_map::effects::displaced_layout(2, size, d.drawn_centre(), 0.0, Placement::Ring);
+    // A box (degrees) around a place `(dx, dy)` page pixels from the wells, `half` pixels a side.
+    let around = |(dx, dy): (f64, f64), half: f64| {
+        let middle = rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(10.0, 0.0));
+        let a = rustgis_geom::merc_to_lonlat(rustgis_geom::Coord::new(middle.x + (dx - half) * res, middle.y - (dy + half) * res));
+        let b = rustgis_geom::merc_to_lonlat(rustgis_geom::Coord::new(middle.x + (dx + half) * res, middle.y - (dy - half) * res));
+        json!({"minLon": a.x, "minLat": a.y, "maxLon": b.x, "maxLat": b.y})
+    };
+    let selected = |s: &mut Session, rect: serde_json::Value| {
+        s.run("select.byRect", &rect).unwrap();
+        s.map().layer_by_name("wells").unwrap().selection.clone()
+    };
+    // Over the second well's symbol: that well alone.
+    assert_eq!(selected(&mut s, around(layout.offsets[1], 1.0)), vec![1], "{layout:?}");
+    // Over where both wells are, between their symbols: neither.
+    assert_eq!(selected(&mut s, around((0.0, 0.0), 0.5)), Vec::<usize>::new());
 }
 
 /// Displacement edited by hand out of range opens drawing, held to its ranges, and says so.

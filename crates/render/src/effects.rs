@@ -271,9 +271,11 @@ impl DisplacedGroups {
     }
 
     /// Draws the groups of more than one point as `d` sets them, on the page as QGIS draws them
-    /// (not turned with a turned view): the ring or the grid's lines, the centre symbol and each
-    /// point's own symbol at its place, ringed in the selection's colour when it is selected.
-    pub fn draw(&self, pm: &mut Canvas, ctx: &Ctx, d: &rustgis_map::effects::Displacement) {
+    /// (not turned with a turned view: the layout is turned by `turn`, radians clockwise, to stand
+    /// upright in it, where the map's hit tests find it): the ring or the grid's lines, the centre
+    /// symbol and each point's own symbol at its place, ringed in the selection's colour when it is
+    /// selected.
+    pub fn draw(&self, pm: &mut Canvas, ctx: &Ctx, d: &rustgis_map::effects::Displacement, turn: f32) {
         let Some(grouping) = &self.grouping else { return };
         let groups = grouping.groups();
         // Each group's points, in the order they joined it: by group, from where its run starts.
@@ -298,6 +300,7 @@ impl DisplacedGroups {
         let (_, ring_width, gap, _) = d.drawn();
         let centre = d.drawn_centre();
         let ppp = ctx.ppp;
+        let (sin, cos) = turn.sin_cos();
         let (w, h) = (pm.width() as f32, pm.height() as f32);
         // The largest symbol of all, for a group's reach before its layout is worked out.
         let largest = self.styles.iter().map(|(s, ..)| f64::from(s.size).max(0.0)).fold(0.0, f64::max);
@@ -314,7 +317,8 @@ impl DisplacedGroups {
             };
             let (x, y) = ctx.px(m);
             // Off the image by more than the group can reach: nothing to draw, nor to lay out.
-            let reach = (rustgis_map::effects::displaced_reach(g.count as usize, largest, centre, gap, d.placement) + ring_width) as f32
+            let reach = (rustgis_map::effects::displaced_reach(g.count as usize, largest, centre, gap, d.placement).max(centre / 2.0)
+                + ring_width) as f32
                 * ppp
                 + 4.0;
             if !(x.is_finite() && y.is_finite()) || x < -reach || y < -reach || x > w + reach || y > h + reach {
@@ -326,7 +330,10 @@ impl DisplacedGroups {
             let style = |p: &(u32, u32, bool)| self.styles.get(p.1 as usize);
             let side = members.iter().filter_map(|p| style(p)).map(|(s, ..)| f64::from(s.size).max(0.0)).fold(0.0, f64::max);
             let layout = rustgis_map::effects::displaced_layout(members.len(), side, centre, gap, d.placement);
-            let at = |(dx, dy): (f64, f64)| (x + dx as f32 * ppp, y + dy as f32 * ppp);
+            let at = |(dx, dy): (f64, f64)| {
+                let (dx, dy) = (dx as f32 * ppp, dy as f32 * ppp);
+                (x + dx * cos - dy * sin, y + dx * sin + dy * cos)
+            };
             if let Some(colour) = d.ring.filter(|_| ring_width > 0.0) {
                 // A ring's outline is stroked once for its radius and filled at each group's middle:
                 // stroking it anew for each group took most of a frame of many groups.

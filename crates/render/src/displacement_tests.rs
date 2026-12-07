@@ -52,14 +52,19 @@ fn a_group_is_drawn_around_its_middle_with_its_own_symbols() {
         gap: 10.0,
         ..Displacement::default()
     };
-    // Three points 2 px apart: one group, and one 80 px off, alone.
+    // Three points 2 px apart: one group, and one 80 px off, alone. Each its own colour.
     let mut m = points(&[-2.0, 0.0, 2.0, 80.0], d.clone());
+    let l = &mut m.layers[0];
+    let all = vec![true; l.dataset.features.len()];
+    l.renderer = rustgis_map::Renderer::unique(&l.dataset, &all, "n", rustgis_map::Ramp::Ember, l.symbol(0)).unwrap();
+    let fills: Vec<Rgba> = (0..4).map(|r| m.layers[0].symbol(r).fill).collect();
+    assert!(fills.iter().enumerate().all(|(i, f)| !fills[..i].contains(f)), "{fills:?}");
     let own = m.layers[0].symbol(0);
     let r = render(&mut m, &view(10.0)).unwrap();
     let layout = displaced_layout(3, f64::from(own.size), d.drawn_centre(), 10.0, Placement::Ring);
     // Each point's own symbol at its place: the first below the middle, the others counter-clockwise.
     for (i, off) in layout.offsets.iter().enumerate() {
-        assert!(like(at(&r, *off), own.fill), "{i} at {off:?}: {:?} {:?}", at(&r, *off), own.fill);
+        assert!(like(at(&r, *off), fills[i]), "{i} at {off:?}: {:?} {:?}", at(&r, *off), fills[i]);
     }
     assert!(layout.offsets[0].1 > 0.0 && layout.offsets[1].0 > 0.0, "{layout:?}");
     // The centre symbol at the middle, over where the points are.
@@ -69,7 +74,41 @@ fn a_group_is_drawn_around_its_middle_with_its_own_symbols() {
     let left = at(&r, (-ring, 0.0));
     assert!(left.green() > 120 && left.red() < 100, "{left:?} at {ring}");
     // The point alone keeps its place.
-    assert!(like(at(&r, (80.0, 0.0)), own.fill));
+    assert!(like(at(&r, (80.0, 0.0)), fills[3]));
+}
+
+#[test]
+fn a_displaced_points_label_stays_at_its_own_place() {
+    // 30 px apart, as close as their labels fit side by side, within 40 points of each other.
+    let d = Displacement { distance: 40.0, ..Displacement::default() };
+    let mut m = points(&[-15.0, 15.0], d);
+    let l = &mut m.layers[0];
+    l.labels.enabled = true;
+    l.labels.default.field = "n".into();
+    let r = render(&mut m, &view(10.0)).unwrap();
+    // Both labelled, though their symbols are drawn displaced.
+    let mut texts: Vec<&str> = r.labels.iter().map(|l| l.text.as_str()).collect();
+    texts.sort_unstable();
+    assert_eq!(texts, ["0", "1"], "{:?}", r.labels.iter().map(|l| (&l.text, l.x, l.y)).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_turned_view_keeps_the_layout_upright_where_a_click_finds_it() {
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 10.0, ..Displacement::default() };
+    let mut m = points(&[-2.0, 2.0], d);
+    let own = m.layers[0].symbol(0);
+    let size = f64::from(own.size);
+    let layout = displaced_layout(2, size, 0.0, 10.0, Placement::Ring);
+    let v = View { camera: Camera { bearing: 90.0, ..view(10.0).camera }, ..view(10.0) };
+    m.camera = v.camera;
+    let r = render(&mut m, &v).unwrap();
+    // The first still below the middle on the page, the second above it.
+    for (i, off) in layout.offsets.iter().enumerate() {
+        assert!(like(at(&r, *off), own.fill), "{i} at {off:?}: {:?}", at(&r, *off));
+        // And a click there, through the turned camera, finds it.
+        let p = m.camera.ground_to_map(off.0, off.1);
+        assert_eq!(m.hits_at(p, 1.0, 1e5, |_| true, false, 10), vec![(m.layers[0].id, i)], "{i}");
+    }
 }
 
 #[test]

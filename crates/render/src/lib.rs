@@ -5178,6 +5178,16 @@ fn upright_turn(labels_to: &Labels, ctx: &Ctx) -> f32 {
     }
 }
 
+/// How far what is laid out on the page must be turned (radians, clockwise) to stand upright in
+/// the view the frame is shown in: a turned view's frame, and a tilted view's bands, are drawn
+/// facing north and turned into place. None for a frame shown as drawn.
+fn page_turn(labels_to: &Labels, ctx: &Ctx) -> f32 {
+    match labels_to {
+        Labels::Turned(to) | Labels::Tilted(to, _) => (to.camera.bearing - ctx.view.camera.bearing).to_radians() as f32,
+        _ => 0.0,
+    }
+}
+
 /// A view turned to a bearing, on the CPU: the map is drawn facing north over the box around
 /// the turned view, then turned into place. Labels are placed in the turned view and drawn
 /// upright, as MapLibre keeps them.
@@ -6407,6 +6417,9 @@ fn render_frame(
             } else {
                 layer.projected_extents()
             };
+            // The rows whose labels and diagrams are drawn, when they aren't those whose symbols
+            // are (`rows`): a displaced point's stay at its own place.
+            let mut text_rows: Option<Vec<bool>> = None;
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             if let Some(c) = layer.clusters() {
@@ -6419,7 +6432,9 @@ fn render_frame(
                 clusters.add(&geoms, &mut rows, points * view.camera.res, globe.is_some().then_some(&flat), fill, |r| picked.contains(&r));
                 cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
             } else if let Some(d) = layer.displacement() {
-                // Grouped as clusters are; each point keeps its own symbol, marks and turn.
+                // Grouped as clusters are; each point keeps its own symbol, marks and turn. Only its
+                // symbol moves: its label and diagram stay at its own place, as QGIS keeps them.
+                text_rows = Some(rows.clone());
                 let (points, ..) = d.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let style = |r: usize| {
@@ -6566,7 +6581,7 @@ fn render_frame(
             let chart_at = |row: usize| -> Option<(f32, f32, Vec<(f64, rustgis_map::Rgba)>, f64)> {
                 let (d, fields, r) = diagram.as_ref()?;
                 let g = geoms.get(row).copied().flatten()?;
-                if rows.get(row) != Some(&true) {
+                if text_rows.as_deref().unwrap_or(&rows).get(row) != Some(&true) {
                     return None;
                 }
                 let e = extents.get(row).copied().unwrap_or_else(|| g.extent());
@@ -6799,7 +6814,7 @@ fn render_frame(
                     layer_drew = true;
                 }
                 if let Some(d) = layer.displacement() {
-                    displaced.draw(if direct { &mut pm } else { &mut target }, ctx, d);
+                    displaced.draw(if direct { &mut pm } else { &mut target }, ctx, d, page_turn(&labels_to, ctx));
                     cpu_dirty = true;
                     layer_drew = true;
                 }
@@ -7355,7 +7370,7 @@ fn render_frame(
                     .collect();
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
-                    if rows.get(row) != Some(&true) {
+                    if text_rows.as_deref().unwrap_or(&rows).get(row) != Some(&true) {
                         continue;
                     }
                     let Some(c) = g.label_point() else { continue };
@@ -8607,7 +8622,7 @@ fn render_frame(
                 layer_drew = true;
             }
             if let Some(d) = layer.displacement() {
-                displaced.draw(if direct { &mut pm } else { &mut target }, ctx, d);
+                displaced.draw(if direct { &mut pm } else { &mut target }, ctx, d, page_turn(&labels_to, ctx));
                 cpu_dirty = true;
                 layer_drew = true;
             }

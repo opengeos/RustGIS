@@ -1191,7 +1191,8 @@ points are grouped as clusters are (above). A group's points are placed as QGIS 
 on one **Ring** around the middle (the first below it, the others in turn counter-clockwise), on
 **Concentric rings** around the center symbol, each holding as many as fit, or on a **Grid** filled
 row by row, its places joined by lines. A ring grows with the number of points and the group's
-largest symbol, so they don't overlap; concentric rings draw the outermost one. A
+largest symbol; symbols turned or not round may still touch unless a gap is set. Concentric rings
+draw the outermost one. A
 point with no other near it is drawn where it is. A displaced point keeps its own symbol, size,
 marks and turn; its label and diagram stay at its own place, as in QGIS. Clicking a displaced
 point's symbol identifies or selects that point, as a selection rectangle reaching it does, and a
