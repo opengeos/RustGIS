@@ -15,7 +15,7 @@ use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp
 use crate::columns::CellBytes;
 use crate::io::{
     FeatureSink, Schema, declared_crs, geojson_attrs, geojson_decoded_bytes, geojson_geometry, geojson_geometry_workspace, geojson_has_z,
-    json_decode_workspace, latitude_past_poles, swapped_latitude_note,
+    json_decode_workspace, json_decode_workspace_bound, latitude_past_poles, swapped_latitude_note,
 };
 use crate::{DataError, Feature, GeometryType, Result};
 use rustgis_geom::Extent;
@@ -365,7 +365,12 @@ impl GeoJsonSource {
                     buf = Vec::new();
                 }
                 if size > buf.capacity() {
-                    rows.check_workspace(block(f.capacity()).saturating_add(block(buf.capacity())).saturating_add(block(size)))?;
+                    let new_workspace = block(f.capacity()).saturating_add(block(size));
+                    if rows.check_workspace(new_workspace.saturating_add(block(buf.capacity()))).is_err() {
+                        // The next record overwrites all of the previous text.
+                        buf = Vec::new();
+                        rows.check_workspace(new_workspace)?;
+                    }
                     buf.try_reserve_exact(size - buf.len()).map_err(|_| bad("not enough memory for a feature's text"))?;
                 }
             }
@@ -374,10 +379,14 @@ impl GeoJsonSource {
                 continue;
             }
             let buffers = block(f.capacity()).saturating_add(block(buf.capacity()));
+            let raw = place_text(&buf);
             if rows.is_whole() {
-                rows.check_workspace(buffers.saturating_add(json_decode_workspace(place_text(&buf))))?;
+                let check = |decode| rows.check_workspace(buffers.saturating_add(decode));
+                if check(json_decode_workspace_bound(raw.len())).is_err() {
+                    check(json_decode_workspace(raw))?;
+                }
             }
-            let Ok(mut json) = serde_json::from_slice::<Json>(place_text(&buf)) else {
+            let Ok(mut json) = serde_json::from_slice::<Json>(raw) else {
                 batch.skipped += 1;
                 continue;
             };
@@ -459,7 +468,8 @@ impl FeatureSource for GeoJsonSource {
     /// Reads a bounded sample; when native bounds are refused, filters geometry before sampling,
     /// counting records and checking Cancel between them. A whole read (no extent, every match:
     /// Add Data loading the file) counts and looks at Cancel likewise; other reads look at Cancel
-    /// every [`PACE`] features.
+    /// every [`PACE`] features. Samples use this row cap. The linked whole reader applies
+    /// its separate workspace budget in [`Self::visit_rows`].
     fn read(&self, req: &Request) -> Result<Batch> {
         self.read_sample(req, |_| Ok(()))
     }
@@ -795,6 +805,38 @@ impl FeatureSink for InText<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geojson_whole_read_releases_previous_text_when_growth_needs_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.geojson");
+        let first = " ".repeat(330 << 10);
+        let second = " ".repeat(480 << 10);
+        std::fs::write(
+            &path,
+            format!(r#"{{"type":"FeatureCollection","features":[{{{first}"geometry":null}},{{{second}"geometry":null}}]}}"#),
+        )
+        .unwrap();
+        let source = GeoJsonSource::open_path(&path, "records").unwrap();
+        // The file buffer and either record fit, while both records together do not.
+        let (_, features) = super::super::read_chunks(&source, (BUFFER + (600 << 10)) as u64, None).unwrap();
+        assert_eq!(features.len(), 2);
+    }
+
+    #[test]
+    fn geojson_whole_read_releases_spare_nested_text_capacity_between_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.geojson");
+        let cell = serde_json::json!(vec!["x".repeat(1024); 63]);
+        let row = format!(r#"{{"geometry":null,"properties":{{"nested":{cell}}}}}"#);
+        let records = [row.as_str(); 12].join(",");
+        std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{records}]}}"#)).unwrap();
+        let source = GeoJsonSource::open_path(&path, "records").unwrap();
+        let (_, features) = super::super::read_chunks(&source, 2 << 20, None).unwrap();
+        assert_eq!(features.len(), 12);
+        let expected = crate::Value::Text(cell.to_string());
+        assert_eq!(features.value(11, 0), &expected);
+    }
 
     #[test]
     fn a_sample_attribute_refusal_ends_the_read() {

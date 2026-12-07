@@ -2942,24 +2942,44 @@ pub(crate) fn geojson_attrs(f: &mut Json, fields: &[Field], check: impl Fn(usize
     Ok(attrs)
 }
 
-/// Writes nested text once while growth fits. Near the budget, try the exact serialized
-/// length so a value that fits in one allocation can still be read.
+/// Writes nested text once while growth fits, then releases spare capacity before retaining it.
+/// Only a value that cannot grow or be compacted within the budget is serialized again.
 fn geojson_nested_text(value: &Json, check: impl Fn(usize) -> Result<()>) -> Result<String> {
+    let no_memory = |_| DataError::Format("not enough memory for a GeoJSON attribute".into());
     let mut writer = GeoJsonText { bytes: Vec::new(), check: &check, needs_exact: false };
-    match serde_json::to_writer(&mut writer, value) {
-        Ok(()) => String::from_utf8(writer.bytes).map_err(bad_geojson_value),
-        Err(_) if writer.needs_exact => {
-            drop(writer);
+    let known_size = match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => {
+            let size = writer.bytes.len();
+            let exact = allocation_block(size);
+            let grown = allocation_block(writer.bytes.capacity());
+            if grown <= exact {
+                return String::from_utf8(writer.bytes).map_err(bad_geojson_value);
+            }
+            if check(grown.saturating_add(exact)).is_ok() {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(size).map_err(no_memory)?;
+                bytes.extend_from_slice(&writer.bytes);
+                return String::from_utf8(bytes).map_err(bad_geojson_value);
+            }
+            Some(size)
+        }
+        Err(_) if writer.needs_exact => None,
+        Err(error) => return Err(bad_geojson_value(error)),
+    };
+    drop(writer);
+    let size = match known_size {
+        Some(size) => size,
+        None => {
             let mut size = TextSize::default();
             serde_json::to_writer(&mut size, value).map_err(bad_geojson_value)?;
-            check(allocation_block(size.0))?;
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(size.0).map_err(|_| DataError::Format("not enough memory for a GeoJSON attribute".into()))?;
-            serde_json::to_writer(&mut bytes, value).map_err(bad_geojson_value)?;
-            String::from_utf8(bytes).map_err(bad_geojson_value)
+            size.0
         }
-        Err(error) => Err(bad_geojson_value(error)),
-    }
+    };
+    check(allocation_block(size))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(no_memory)?;
+    serde_json::to_writer(&mut bytes, value).map_err(bad_geojson_value)?;
+    String::from_utf8(bytes).map_err(bad_geojson_value)
 }
 
 struct GeoJsonText<'a> {
@@ -3150,11 +3170,15 @@ pub(crate) fn json_decode_workspace(raw: &[u8]) -> usize {
 /// entry costs at most four JSON slots including spare capacity, plus that much again for
 /// growth. An object entry costs at most one B-tree node. Each such entry and each string
 /// consumes an input byte, and string contents together fit in the length of the input.
-fn json_decode_workspace_within(raw: &[u8], available: usize) -> usize {
+pub(crate) fn json_decode_workspace_bound(len: usize) -> usize {
     let array = allocation_block(4 * size_of::<Json>()).saturating_mul(2);
     let strings = allocation_block(1).saturating_add(1);
-    let scratch = allocation_block(raw.len().saturating_mul(3).max(32));
-    let bound = raw.len().saturating_mul(array.saturating_add(json_map_blocks(1)).saturating_add(strings)).saturating_add(scratch);
+    let scratch = allocation_block(len.saturating_mul(3).max(32));
+    len.saturating_mul(array.saturating_add(json_map_blocks(1)).saturating_add(strings)).saturating_add(scratch)
+}
+
+fn json_decode_workspace_within(raw: &[u8], available: usize) -> usize {
+    let bound = json_decode_workspace_bound(raw.len());
     if bound <= available { bound } else { json_decode_workspace(raw) }
 }
 
