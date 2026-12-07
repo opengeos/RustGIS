@@ -696,7 +696,7 @@ impl Source<'_> {
         if r.overview.is_some() || ax > cols.0 || ay > rows.0 || ax + r.width < cols.1 || ay + r.height < rows.1 {
             return Err(format!("{}: a block of its file couldn't be read at its full size", self.layer));
         }
-        super::workflows::scaled_in_run(self.layer, lost);
+        super::workflows::scaled_in_run(self.layer, lost, read.raster.rounded_some.contains(&true));
         Ok((read, count, lost))
     }
 

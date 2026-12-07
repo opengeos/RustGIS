@@ -278,16 +278,17 @@ impl std::ops::Deref for Read {
 }
 
 /// Counts for the run what putting a block of layer `name`'s file in physical units took away
-/// (a reader a block at a time, [`super::in_blocks`]), said once for the run with what the run
-/// says of the files it read ([`reading_files`]). Nothing outside a run, or when nothing was.
+/// (a reader a block at a time, [`super::in_blocks`]), and whether it rounded values it had
+/// rounded as they were read (`some`: how many isn't known), said once for the run with what the
+/// run says of the files it read ([`reading_files`]). Nothing outside a run, or when nothing was.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn scaled_in_run(name: &str, counts: rustgis_data::raster::ScaleCounts) {
-    if counts.notes().is_empty() {
+pub(crate) fn scaled_in_run(name: &str, counts: rustgis_data::raster::ScaleCounts, some: bool) {
+    if counts.notes().is_empty() && !some {
         return;
     }
     RUN_READS.with(|r| {
         if let Some(read) = r.borrow_mut().as_mut() {
-            read.push(RunRead { path: None, kept: None, note: super::gp::ReadNote::rounded(name, 0).losses(counts) });
+            read.push(RunRead { path: None, kept: None, note: super::gp::ReadNote::rounded(name, 0).losses(counts).some(some) });
         }
     });
 }

@@ -363,3 +363,23 @@ impl Drop for BlocksPast {
         crate::cmd::in_blocks::BLOCKS_PAST.with(|c| c.set(None));
     }
 }
+
+/// A file too large to read whole, read a block at a time by a raster function, whose values were
+/// rounded as they were read and again as they were scaled, says so, though how many isn't known.
+#[test]
+fn values_rounded_twice_in_blocks_are_said() {
+    let d = dir("twice-blocks");
+    let path = d.0.join("wide.tif");
+    let e = Example { size: 2048, tile: 512, wide: true, scaled: true, scale: Some(0.3), ..Example::default() };
+    std::fs::write(&path, example_with(&e)).unwrap();
+    let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(4_100_000));
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "name": "aeti"})).unwrap();
+    assert!(raster(&s, "aeti").tiled && raster(&s, "aeti").scaled);
+    let input = crate::cmd::workflows::Input::of(&s, "aeti").unwrap();
+    assert!(crate::cmd::in_blocks::plan_read(&input).is_some(), "read a block at a time");
+    let mark = s.notice_mark();
+    s.run("raster.function", &json!({"layer": "aeti", "function": "threshold", "band": 1, "value": 0, "name": "out"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("rounded") && n.text.contains("how many isn't known")), "{notices:?}");
+}

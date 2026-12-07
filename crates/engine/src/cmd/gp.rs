@@ -1776,6 +1776,12 @@ impl ReadNote {
         self
     }
 
+    /// With some values rounded that its count doesn't hold (how many isn't known).
+    pub(crate) fn some(mut self, some: bool) -> ReadNote {
+        self.some = some;
+        self
+    }
+
     /// With what putting its values in physical units took away.
     pub(crate) fn losses(mut self, losses: rustgis_data::raster::ScaleCounts) -> ReadNote {
         self.losses = losses;
