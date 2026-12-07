@@ -410,7 +410,14 @@ fn is_source_target_error(error: &str) -> bool {
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     // From the app's first frame, so a dialog's first frame has the focus it began with.
     record_focus_at_pass_start(ctx);
-    crate::crsexplorer::show(ctx, app.dialogs.opened);
+    // The map's center in longitude and latitude, for the window's filter on what covers it: none
+    // where the view has no such point (the inverse fails) or the map is on another body, whose
+    // places no Earth system's area holds.
+    let center = {
+        let map = app.session.map();
+        map.body().is_earth().then(|| map.to_lonlat(map.camera.center)).flatten().map(|c| (c.x, c.y))
+    };
+    crate::crsexplorer::show(ctx, app.dialogs.opened, center);
     let Some(which) = app.dialogs.open else { return };
     if which == "calculateGeometry" {
         crate::geometrycalc::show(app, ctx);
