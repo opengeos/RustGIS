@@ -2194,16 +2194,14 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
 /// The files a local file's reader reads: List Layers in File's, and Add Data's before its style.
 /// Binds readers whose paths are fixed once the input file is known. Folder-based readers can
 /// discover additional files, even when the folder's name ends in a data file's extension.
-fn file_inputs(context: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::Inputs::layers(std::iter::empty());
     let path = Path::new(s_req(p, "path")?);
     if !cfg!(target_arch = "wasm32") && path.is_file() {
         inputs.file_places = if delimited_or_workbook(path) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")) {
             Some(vec![path.to_path_buf()])
         } else if native_raster(path) {
-            // The policy lets the user's own call read any file, so their Add Data doesn't list the
-            // folder where it is dispatched; the read does that in the background.
-            if context.policy_user() { None } else { raster_file_places(path) }
+            raster_file_places(path, RASTER_FOLDER_LISTED)
         } else {
             super::whole::direct_file_places(path)
         };
@@ -2219,23 +2217,52 @@ fn native_raster(path: &Path) -> bool {
         .is_some_and(|ext| rustgis_data::raster::READ_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
+/// The most entries of a raster's folder [`raster_file_places`] looks through.
+const RASTER_FOLDER_LISTED: usize = 100_000;
+
 /// The files a native raster read opens: the raster and the files of its base name beside it, in
 /// whichever case the folder spells them (its `.aux.xml`, world file and `.prj`). A sidecar made
-/// later is in the same folder, which the raster's own path binds (#3985). `None` for a folder too
-/// large to list.
-fn raster_file_places(path: &Path) -> Option<Vec<std::path::PathBuf>> {
-    const MAX_LISTED: usize = 100_000;
-    let stem = format!("{}.", path.file_stem()?.to_string_lossy().to_lowercase());
+/// later is in the same folder, which the raster's own path binds (#3985). `None`, so the call
+/// asks, for a folder of more than `max` entries or one that can't be listed. A call resolves its
+/// inputs several times (review, plan, admission): the last listing is kept while the folder's
+/// modification time is unchanged, so one call lists the folder once.
+fn raster_file_places(path: &Path, max: usize) -> Option<Vec<std::path::PathBuf>> {
+    type Listed = (std::path::PathBuf, std::time::SystemTime, usize, Option<Vec<std::path::PathBuf>>);
+    static LAST: std::sync::Mutex<Option<Listed>> = std::sync::Mutex::new(None);
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut places = vec![path.to_path_buf()];
+    let modified = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let (Some(modified), Some((at, when, limit, places))) = (modified, last.as_ref())
+        && at == path
+        && *when == modified
+        && *limit == max
+    {
+        return places.clone();
+    }
+    let places = list_raster_files(path, dir, max);
+    *last = modified.map(|modified| (path.to_path_buf(), modified, max, places.clone()));
+    places
+}
+
+/// [`raster_file_places`], listed.
+fn list_raster_files(path: &Path, dir: &Path, max: usize) -> Option<Vec<std::path::PathBuf>> {
+    // Each letter in lower case on its own, not by its neighbours (Rust's `to_lowercase` writes a
+    // final sigma differently), so a name differing only in case is always matched.
+    let folded = |name: &str| name.chars().flat_map(char::to_lowercase).collect::<String>();
+    let stem = folded(&format!("{}.", path.file_stem()?.to_string_lossy()));
+    let mut places = Vec::new();
     for (listed, entry) in std::fs::read_dir(dir).ok()?.enumerate() {
-        if listed >= MAX_LISTED {
+        if listed >= max {
             return None;
         }
-        let entry = entry.ok()?;
-        if entry.file_name().to_string_lossy().to_lowercase().starts_with(&stem) {
-            places.push(dir.join(entry.file_name()));
+        let name = entry.ok()?.file_name();
+        if folded(&name.to_string_lossy()).starts_with(&stem) {
+            places.push(dir.join(name));
         }
+    }
+    // A raster listed under another spelling than the one given is still checked as given.
+    if !places.iter().any(|p| p == path) {
+        places.insert(0, path.to_path_buf());
     }
     Some(places)
 }
@@ -9866,6 +9893,34 @@ pub(crate) fn external_dataset_selector(command: &str) -> bool {
 mod tests {
     use crate::Session;
     use serde_json::json;
+
+    /// A native raster's files are it and the files of its base name beside it, each once, in any
+    /// case; a folder past the limit leaves them unlisted, so the call asks (#3985).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_rasters_files_are_it_and_its_sidecars() {
+        let dir = std::env::temp_dir().join(format!("rustgis-raster-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tif = dir.join("dem.tif");
+        for name in ["dem.tif", "DEM.TFW", "dem.tif.aux.xml", "dem2.tif", "other.prj"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        let mut places = super::raster_file_places(&tif, 10).unwrap();
+        places.sort();
+        let mut expected = [dir.join("DEM.TFW"), dir.join("dem.tif"), dir.join("dem.tif.aux.xml")];
+        expected.sort();
+        assert_eq!(places, expected);
+        // Five entries: past a limit of four, nothing is listed.
+        assert_eq!(super::raster_file_places(&tif, 4), None);
+        assert!(super::native_raster(&tif) && !super::native_raster(&dir.join("map.pdf")));
+        // A final capital sigma lowers the same in the raster's name and its sidecar's.
+        let greek = dir.join("ΟΣ.png");
+        std::fs::write(&greek, "x").unwrap();
+        std::fs::write(dir.join("ΟΣ.pgw"), "x").unwrap();
+        assert!(super::raster_file_places(&greek, 10).unwrap().contains(&dir.join("ΟΣ.pgw")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A style beside a file reads more than the file's own files (the style and the pictures it
     /// names), and one may be written after the add is approved, so Add Data lists its files only

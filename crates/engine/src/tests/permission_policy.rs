@@ -2761,6 +2761,80 @@ fn permission_policy_assistant_full_access_asks_about_unbound_file_operations() 
     }
 }
 
+/// A local GeoTIFF and a new project file run at Full access, in the review the assistant's and the
+/// relay's cards come from as in the run; what still asks is refused with its step, the file that
+/// held it back and the way out (#3985).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_full_access_reviews_and_runs_local_rasters_and_saves_alike() {
+    let mut s = world();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data");
+    let dir = std::env::temp_dir().join(format!("rustgis-policy-3985-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (dem, gpkg) = (dir.join("dem.tif"), dir.join("sample.gpkg"));
+    std::fs::copy(data.join("dem.tif"), &dem).unwrap();
+    std::fs::copy(data.join("sample.gpkg"), &gpkg).unwrap();
+    std::fs::write(
+        dir.join("dem.tfw"),
+        "1
+0
+0
+-1
+0
+0
+",
+    )
+    .unwrap();
+    let (full, _) = full_and_ask(39851);
+    for scope in [full, outside_agent(AssistantAccess::Full)] {
+        let calls = [
+            ("layer.addData", json!({"path": dem, "qgisStyle": false})),
+            ("project.saveAs", json!({"path": dir.join("new.rgis")})),
+            ("project.save", Value::Null),
+        ];
+        for (id, params) in calls {
+            let call = Call::command(id, params);
+            // Reviewed with nothing pushed, as the assistant and the relay review a call.
+            assert!(matches!(s.review(&scope, &call), Outcome::Allowed), "{id}");
+            s.run_scoped(scope.clone(), &call).unwrap();
+        }
+        let style = Call::command("layer.addData", json!({"path": gpkg}));
+        let error = s.run_scoped(scope.clone(), &style).unwrap_err();
+        assert!(
+            error.starts_with("'layer.addData' was not run: a QGIS style (.qml) beside ")
+                && error.contains("sample.gpkg")
+                && error.contains("add it with \"qgisStyle\": false"),
+            "{error}"
+        );
+        // A script's line that asks is named, with its reason.
+        let script = Call::script(&format!("layer.addData {}", json!({"path": gpkg})));
+        let error = s.run_scoped(scope.clone(), &script).unwrap_err();
+        assert!(error.starts_with("line 1: 'layer.addData' was not run: a QGIS style"), "{error}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save into RustGIS's own plugin folder still asks at Full access, and the refusal names it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_full_access_refusal_names_a_protected_file() {
+    if isolate_process_test("tests::permission_policy::permission_policy_full_access_refusal_names_a_protected_file") {
+        return;
+    }
+    let mut s = world();
+    let protected = rustgis_plugins::store::dir().unwrap();
+    std::fs::create_dir_all(&protected).unwrap();
+    let path = protected.join("project.rgis");
+    let error = s.run_scoped(outside_agent(AssistantAccess::Full), &Call::command("project.saveAs", json!({"path": path}))).unwrap_err();
+    assert!(!path.exists());
+    assert!(
+        error.starts_with("'project.saveAs' was not run: ")
+            && error.contains("project.rgis is in, or links into, RustGIS's own settings, data or plugin folders"),
+        "{error}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn permission_policy_assistant_full_access_checks_protected_path_ancestors() {

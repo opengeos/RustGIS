@@ -198,11 +198,27 @@ pub(super) fn reason(effects: Effects) -> &'static str {
     }
 }
 /// Why an operation that asks was not run where nothing can ask for approval (the standalone MCP
-/// server, a run with no approval to consume): what held it back, and what lets it run (#3985).
-pub(super) fn unasked(scope: &Scope, node: &Node, context: &DecisionContext) -> String {
+/// server, a run with no approval to consume): the step that asks, what held it back, and what lets
+/// it run (#3985).
+pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &DecisionContext) -> String {
+    /// The deepest step of `n` that doesn't run as it is: a script's or a task's line, not the script.
+    fn asking<'a>(s: &Session, scope: &Scope, n: &'a Node, context: &DecisionContext) -> Option<&'a Node> {
+        n.children
+            .iter()
+            .find_map(|c| asking(s, scope, c, context))
+            .or_else(|| (decide(s, scope, n, context).ok() != Some(Decision::Allow)).then_some(n))
+    }
+    /// The principal an imported item or a plugin narrows: whose access level the step is held to.
+    fn principal(k: &Kind) -> &Kind {
+        match k {
+            Kind::Item { within, .. } | Kind::Plugin { within, .. } => principal(within),
+            other => other,
+        }
+    }
+    let node = asking(s, scope, root, context).unwrap_or(root);
     let id = node.id();
     let full = matches!(
-        scope.kind,
+        principal(&scope.kind),
         Kind::Assistant(AssistantAccess::Full)
             | Kind::Agent { access: AgentAccess::Level(AssistantAccess::Full) | AgentAccess::CliYes | AgentAccess::Full, .. }
     );
@@ -220,23 +236,24 @@ pub(super) fn unasked(scope: &Scope, node: &Node, context: &DecisionContext) -> 
     } else {
         reason(node.effects).into()
     };
-    format!("'{id}' was not run: {why}. Nothing here can ask for your approval")
+    let line = node.line.map(|line| format!("line {line}: ")).unwrap_or_default();
+    format!("{line}'{id}' was not run: {why}. Nothing here can ask for your approval")
 }
 
 impl DecisionContext {
     /// The file an operation is held back by at Full access, and how to let it through.
-    fn held_files(&self, _node: &Node) -> Option<String> {
+    fn held_files(&self, node: &Node) -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use super::protected_files::{Held, held_place};
-            Some(match held_place(_node, &self.protected_roots) {
+            Some(match held_place(node, &self.protected_roots) {
                 Held::No => return None,
                 Held::Unlisted => {
-                    let path = _node.params.get("path").and_then(serde_json::Value::as_str);
+                    let path = crate::cmd::ps(&node.params, "path");
                     match path {
                         Some(path)
-                            if _node.id() == "layer.addData"
-                                && _node.params.get("qgisStyle").and_then(serde_json::Value::as_bool) != Some(false)
+                            if node.id() == "layer.addData"
+                                && crate::cmd::b(&node.params, "qgisStyle") != Some(false)
                                 && crate::cmd::qgis::takes_style_beside(std::path::Path::new(path)) =>
                         {
                             format!(
@@ -246,12 +263,18 @@ impl DecisionContext {
                         _ => "RustGIS can't list every file it would read or write before it runs; run it in the RustGIS app or with rustgis-cli run".into(),
                     }
                 }
-                Held::UnknownRoots => "RustGIS couldn't list its own settings and plugin folders to check the files against".into(),
-                Held::Protected(path) => format!("{} is in, or links into, RustGIS's own settings, data or plugin folders", path.display()),
+                Held::UnknownRoots => "RustGIS couldn't list its own settings and plugin folders to check the files against; run it in the RustGIS app or with rustgis-cli run".into(),
+                Held::Protected(path) => format!(
+                    "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or run it in the RustGIS app",
+                    path.display()
+                ),
             })
         }
         #[cfg(target_arch = "wasm32")]
-        None
+        {
+            let _ = node;
+            None
+        }
     }
 }
 

@@ -392,8 +392,8 @@ per result. Read large documentation results in sections or continue with `next_
 The standalone stdio server starts at **Ask**. Choose a level with `--access ask`,
 `--access project` or `--access full`. Start it with `--project path/to/atlas.rgis` to give
 Project folder a saved project. At Full access, adding a local file whose reads RustGIS can list
-in advance (a GeoTIFF with its `.aux.xml`, world file and `.prj`, a GeoPackage, a CSV) and saving a
-`.rgis` run without approval, as in `rustgis-cli run`. The standalone server can't ask for
+in advance (a GeoTIFF with its `.aux.xml`, world file and `.prj`, a CSV, or a GeoPackage with
+`"qgisStyle": false`) and saving a `.rgis` run without approval, as in `rustgis-cli run`. The standalone server can't ask for
 approval, so it returns an error wherever the level still requires it. The error names the file
 that held the call back and what lets it run. For example, Add Data also reads a QGIS style (`.qml`)
 beside the file, and a style can name pictures anywhere, so Add Data asks unless you pass
