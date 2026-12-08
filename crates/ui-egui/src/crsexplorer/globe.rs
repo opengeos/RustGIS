@@ -134,9 +134,11 @@ type Rings = std::sync::Arc<Vec<Vec<(f32, f32)>>>;
 /// for a picture this size). Read again when the worldview changes (its text is another one), not
 /// on every frame.
 fn world() -> Rings {
-    use rustgis_engine::sample::{COUNTRIES, Detail, View as Worldview, text, worldview};
+    use rustgis_engine::sample::{Detail, View as Worldview, text, worldview};
     static WORLD: std::sync::Mutex<Option<((usize, usize), Rings)>> = std::sync::Mutex::new(None);
-    let source = text(Worldview::new(worldview(), Detail::Simplified)).unwrap_or(COUNTRIES);
+    // None when only the original detail of this worldview is in memory: no land lines, never the
+    // borders of another worldview.
+    let source = text(Worldview::new(worldview(), Detail::Simplified)).unwrap_or("");
     let key = (source.as_ptr() as usize, source.len());
     let mut held = WORLD.lock().unwrap_or_else(|e| e.into_inner());
     match &*held {
