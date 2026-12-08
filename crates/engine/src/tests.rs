@@ -58896,7 +58896,7 @@ fn a_cog_window_comes_in_as_a_raster() {
     // An address that names another kind of file is refused before anything is fetched.
     let before = sent.load(std::sync::atomic::Ordering::Relaxed);
     for (url, ext) in
-        [(format!("{base}/roads.geojson"), "geojson"), (format!("{base}/a.FGB?x=1"), "fgb"), (format!("{base}/t.pmtiles"), "pmtiles")]
+        [(format!("{base}/roads.geojson"), "geojson"), (format!("{base}/a.GPKG?x=1"), "gpkg"), (format!("{base}/t.pmtiles"), "pmtiles")]
     {
         let e = s.run("layer.addUrl", &json!({"url": url, "bbox": [10.25, 45.5, 10.5, 45.75]})).unwrap_err();
         assert!(e.contains(&format!("this address names a .{ext} file")), "{e}");
