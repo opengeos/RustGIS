@@ -2641,7 +2641,8 @@ impl<'a> RootInput<'a> {
     }
 
     /// Measures the raw-capture stack and bounds the foreign member's depth using
-    /// the typed decoder's limit. The visitor checks Cancel between members.
+    /// the typed decoder's limit. Scanning one foreign member does not check
+    /// Cancel. The visitor checks between members.
     fn raw_depth(&self) -> Result<usize> {
         let bytes = self.text.as_bytes().get(self.next..).unwrap_or_default();
         // Serde is already inside the root object.
@@ -2788,18 +2789,10 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
         let mut rest = Map::new();
         let mut root_bytes = 0usize;
         let mut key_scratch = 0usize;
-        let mut captured_features = None;
         let budgeted = self.sink.budgets_root();
         loop {
             let raw_key = budgeted.then(|| self.root.next_key()).flatten();
             if let Some((raw, end)) = raw_key {
-                // Raw-captured features share the key scratch too. Measure their
-                // maximum depth only when there is another root member to size.
-                if let Some(start) = captured_features.take() {
-                    let array = self.root.text.as_bytes().get(start..self.root.next).unwrap_or_default();
-                    let depth = json_container_depth(array, usize::MAX).unwrap_or(usize::MAX);
-                    key_scratch = json_raw_scratch(key_scratch, depth.saturating_sub(1)).0;
-                }
                 let (len, capacity, scratch_peak) = json_root_key_workspace(raw, key_scratch, end.is_some());
                 key_scratch = capacity;
                 let owned = allocation_block(len).saturating_add(allocation_block(capacity));
@@ -2827,13 +2820,13 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                     return Err(serde::de::Error::custom("GeoJSON root memory"));
                 }
                 self.sink.restart();
-                let start = self.root.next;
-                map.next_value_seed(Features {
+                let depth = map.next_value_seed(Features {
                     sink: &mut *self.sink,
                     failure: &mut *self.failure,
                     root: budgeted.then_some(&mut self.root),
+                    scratch_capacity: key_scratch,
                 })?;
-                captured_features = budgeted.then_some(start);
+                key_scratch = json_raw_scratch(key_scratch, depth).0;
             } else if budgeted {
                 let depth = self.root.raw_depth().map_err(|error| {
                     *self.failure = Some(error);
@@ -2889,26 +2882,28 @@ struct Features<'a, 'input> {
     sink: &'a mut dyn FeatureSink,
     failure: &'a mut Option<DataError>,
     root: Option<&'a mut RootInput<'input>>,
+    scratch_capacity: usize,
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for Features<'_, '_> {
-    type Value = ();
+    type Value = usize;
 
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<usize, D::Error> {
         d.deserialize_seq(self)
     }
 }
 
 impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
-    type Value = ();
+    type Value = usize;
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("an array of features")
     }
 
     /// Hands each element to the sink as its text, ending with an error once the sink is stopped.
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<usize, A::Error> {
         let mut last = None;
+        let mut deepest = self.scratch_capacity.saturating_add(1);
         loop {
             // In-place sinks already check Cancel as their scan advances.
             if self.root.is_some()
@@ -2919,6 +2914,13 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
             }
             let Some(raw) = seq.next_element::<&'de serde_json::value::RawValue>()? else { break };
             last = Some(raw.get());
+            // RawValue has already validated this element. Its deepest open
+            // container cannot exceed half its bytes. Measure only elements
+            // that might grow the retained scratch.
+            if self.root.is_some() && raw.get().len() / 2 > deepest {
+                let depth = json_container_depth(raw.get().as_bytes(), usize::MAX).unwrap_or(usize::MAX);
+                deepest = deepest.max(depth);
+            }
             if let Err(error) = self.sink.feature(raw.get()) {
                 *self.failure = Some(error);
                 return Err(serde::de::Error::custom("GeoJSON feature read"));
@@ -2931,7 +2933,7 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
         if let Some(root) = self.root {
             root.after_features(last);
         }
-        Ok(())
+        Ok(deepest)
     }
 }
 
