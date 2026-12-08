@@ -72101,6 +72101,7 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
             false,
         ),
         ("UnlabelledThree", tiff(3, ColorHint::Gray, &[], &[], &[]), rgb(0, 1, 2), false),
+        ("PhotometricRgb", tiff(4, ColorHint::Rgb { alpha: false }, &[], &[], &[]), rgb(0, 1, 2), false),
         ("Unlabelled", tiff(4, ColorHint::Gray, &[], &[], &[]), rgb(0, 1, 2), true),
         ("Numbered", tiff(4, ColorHint::Gray, &["B1", "B2", "B3", "B4"], &[], &[]), rgb(0, 1, 2), true),
     ] {
@@ -72439,9 +72440,24 @@ fn mosaics_keep_agreed_rgb_interpretations_and_report_differences() {
             let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
             let r = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
             assert_eq!(r.bands[0].rgb_channel, expected, "{command} must keep only agreed RGB interpretations");
-            let losses =
-                s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedValue) && n.text.contains("RGB interpretation"));
-            assert_eq!(losses.count(), usize::from(expected.is_none()), "{command}");
+            let losses: Vec<_> = s
+                .notices_since(mark)
+                .iter()
+                .filter(|n| n.loss() == Some(LossCode::DroppedValue) && n.text.contains("RGB interpretation"))
+                .collect();
+            assert_eq!(losses.len(), usize::from(expected.is_none()), "{command}");
+            if let [loss] = losses.as_slice() {
+                let translated = loss
+                    .translated(|key, args| {
+                        if args.contains(&("count", "1")) {
+                            "one RGB role omitted".into()
+                        } else {
+                            args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+                        }
+                    })
+                    .unwrap();
+                assert!(translated.ends_with("one RGB role omitted"), "{command}: {translated}");
+            }
         }
     }
 }

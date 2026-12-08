@@ -2578,7 +2578,7 @@ impl Tiles {
     /// The mosaic, named `given` or after its first input; what it has to say goes to `notes`. Its
     /// inputs' rows are counted, each band's, and Cancel is looked at about every [`MOSAIC_PIECE`]
     /// cells copied; measuring the result ([`Raster::new`]'s statistics) doesn't look.
-    fn join(self, given: String, notes: &mut Notes, losses: &mut Vec<rustgis_data::loss::Note>) -> Result<Raster, String> {
+    fn join(self, given: String, notes: &mut Notes, losses: &mut Vec<rustgis_data::loss::Note>) -> Result<(Raster, usize), String> {
         let Tiles { rs, places, from: (c0, r0), to: (c1, r1), .. } = self;
         let first = rs.first().ok_or("a mosaic needs two or more rasters")?;
         let (w, h) = (c1 - c0, r1 - r0);
@@ -2659,11 +2659,10 @@ impl Tiles {
             })
             .collect();
         losses.extend(super::raster::loss_lines(credits));
-        let (channels, colour_loss) = mosaic_rgb_channels(&rs, out.band_count());
+        let (channels, dropped_colours) = mosaic_rgb_channels(&rs, out.band_count());
         for (band, channel) in out.bands.iter_mut().zip(channels) {
             band.rgb_channel = channel;
         }
-        losses.extend(colour_loss.map(|loss| loss.prefixed(&out.name)));
         // Cells rounded when an input was read may be among those the mosaic keeps.
         out.keep_rounded_marks(rs.iter().map(|r| &**r));
         let other: Vec<&str> =
@@ -2681,7 +2680,7 @@ impl Tiles {
                 format!("{}: band names, classes or wavelengths other than {}'s, which the mosaic keeps", other.join(", "), first.name);
             notes.push((note, false));
         }
-        Ok(out)
+        Ok((out, dropped_colours))
     }
 }
 
@@ -2749,8 +2748,10 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
         let mut coded_said: Vec<String> = coded.iter().map(|n| n.text.clone()).collect();
         let made = (|| -> Result<super::workflows::Made, String> {
             // The inputs are let go of once joined, before the file is written.
-            let out = tiles.join(given, &mut notes, &mut coded)?;
-            coded_said = coded.iter().map(|n| n.text.clone()).collect();
+            let (out, dropped_colours) = tiles.join(given, &mut notes, &mut coded)?;
+            let colour_loss = (dropped_colours > 0).then(|| named_mosaic_colour_loss(&out.name, mosaic_colour_loss(dropped_colours)));
+            coded_said =
+                coded.iter().map(|n| n.text.clone()).chain(colour_loss.iter().map(crate::notice_text::NoticeText::english)).collect();
             let name = out.name.clone();
             // Written beside it, the file is put in its place as the layer is added: a run cancelled
             // before then leaves the file there as it was.
@@ -2764,6 +2765,9 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             let then: super::workflows::Then = Box::new(move |s: &mut Session, _: &mut Value| {
                 for note in coded {
                     s.say(note);
+                }
+                if let Some(message) = colour_loss {
+                    s.notify_loss(rustgis_data::loss::LossCode::DroppedValue, message);
                 }
                 say(s, notes);
                 for note in written {
@@ -3348,7 +3352,7 @@ fn mosaic(s: &mut Session, p: &Value) -> CmdResult {
 
 /// A mosaic keeps a band's RGB interpretation only when all its inputs agree, since any of
 /// them can supply the pixels. Count bands whose interpretations had to be omitted.
-fn mosaic_rgb_channels(inputs: &[Arc<Raster>], bands: usize) -> (Vec<Option<raster::RgbChannel>>, Option<rustgis_data::loss::Note>) {
+fn mosaic_rgb_channels(inputs: &[Arc<Raster>], bands: usize) -> (Vec<Option<raster::RgbChannel>>, usize) {
     let mut dropped = 0;
     let channels = (0..bands)
         .map(|index| {
@@ -3362,13 +3366,18 @@ fn mosaic_rgb_channels(inputs: &[Arc<Raster>], bands: usize) -> (Vec<Option<rast
             }
         })
         .collect();
-    let loss = (dropped > 0).then(|| {
-        rustgis_data::loss::Note::loss(
-            rustgis_data::loss::LossCode::DroppedValue,
-            format!("{dropped} band(s) have no RGB interpretation in the mosaic because the inputs differ"),
-        )
-    });
-    (channels, loss)
+    (channels, dropped)
+}
+
+fn mosaic_colour_loss(count: usize) -> crate::notice_text::NoticeText {
+    crate::notice_text::NoticeText::format(
+        "{count} band(s) have no RGB interpretation in the mosaic because the inputs differ",
+        [("count", count.to_string().into())],
+    )
+}
+
+fn named_mosaic_colour_loss(name: &str, message: crate::notice_text::NoticeText) -> crate::notice_text::NoticeText {
+    crate::notice_text::NoticeText::format("{name}: {message}", [("name", name.to_string().into()), ("message", message)])
 }
 
 /// What a workspace's mosaic reads of the session (its images and options), and the work that
@@ -3468,11 +3477,12 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         messages
             .push(format!("{differ} band(s) have no wavelength in the mosaic: the images don't all give the same one (or some give none)"));
     }
-    let (rgb_channels, colour_loss) = mosaic_rgb_channels(&imgs, nb);
+    let (rgb_channels, dropped_colours) = mosaic_rgb_channels(&imgs, nb);
+    let colour_loss = (dropped_colours > 0).then(|| mosaic_colour_loss(dropped_colours));
     let mut extra = json!({ "crs": crs.label() });
     if !messages.is_empty() || colour_loss.is_some() {
         extra["messages"] =
-            json!(messages.iter().map(String::as_str).chain(colour_loss.iter().map(|note| note.as_str())).collect::<Vec<_>>());
+            json!(messages.iter().cloned().chain(colour_loss.iter().map(crate::notice_text::NoticeText::english)).collect::<Vec<_>>());
     }
     Ok(Box::new(move || {
         if let Some(first) = imgs.first()
@@ -3512,7 +3522,7 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         let then: Option<super::workflows::Then> = (!messages.is_empty() || colour_loss.is_some()).then(|| {
             Box::new(move |s: &mut Session, _: &mut Value| {
                 if let Some(message) = colour_loss {
-                    s.say(message.prefixed(&name));
+                    s.notify_loss(rustgis_data::loss::LossCode::DroppedValue, named_mosaic_colour_loss(&name, message));
                 }
                 for message in messages {
                     s.notify(format!("{name}: {message}"), false);

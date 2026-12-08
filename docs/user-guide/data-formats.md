@@ -193,9 +193,11 @@ for the nearest central wavelength in that channel's visible range. RustGIS fill
 channels from the available data bands. The composite uses the default raster stretch and
 resampling settings. With the built-in stretch preference, a UInt8 RGB raster using bands 1, 2
 and 3 displays its stored channel values without percent clipping. A different default stretch
-applies to that composite too. With no colour information, the first three
-data bands are shown as red, green and blue, skipping alpha. A fallback with partial colour
-metadata or four or more bands is reported as [`assumed.band-colours`](loss-codes.md#assumed.band-colours).
+applies to that composite too. The standard band order of an RGB-photometric TIFF is a declared
+interpretation. When RustGIS fills one or more channels from the available bands, it reports
+[`assumed.band-colours`](loss-codes.md#assumed.band-colours) for a raster that has some colour metadata
+or four or more bands. Three data bands with no colour information use conventional RGB order
+without a notice.
 Band numbers in names such as B4 do not identify a colour. When Add Data adds a raster from a file,
 its `rgb` result lists the one-based red, green and blue band numbers, or is null when there is no
 RGB mapping yet.
