@@ -2303,7 +2303,7 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
     let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
     let mut scan = CollectionScan { start: text.as_ptr() as usize, limit, paste_budget: budget, ..CollectionScan::default() };
     match stream_features(text, &mut scan) {
-        Ok(rest) => match rest.get("type").and_then(Json::as_str) {
+        Ok((rest, members)) => match rest.get("type").and_then(Json::as_str) {
             Some("FeatureCollection") => {
                 if let Some(error) = scan.refused.take() {
                     return Err(error);
@@ -2327,6 +2327,7 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                     );
                     ds.features = columns.builder.finish();
                     let mut report = geojson_report(skipped);
+                    members.report(&mut report.messages);
                     let declared = declared_crs(&rest, &mut report.messages)?;
                     return settle_geojson(ds, report, declared, columns.zm);
                 }
@@ -2336,7 +2337,9 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                         .map(|value| (GeoJsonRow::Raw(value), 0))
                         .ok_or_else(|| DataError::Format("GeoJSON: a feature could not be read a second time".into()))
                 });
-                finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)
+                let (ds, mut report) = finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)?;
+                members.report(&mut report.messages);
+                Ok((ds, report))
             }
             Some(_) => {
                 drop(scan);
@@ -2350,7 +2353,7 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
         Err(GeoJsonStreamError::Syntax(error)) if error.is_syntax() || error.is_eof() => {
             Err(DataError::Format(format!("GeoJSON: {error}")))
         }
-        // Not an object, or "features" not an array: read whole, as before.
+        // Preserve the whole-document diagnostic for other input shapes.
         Err(GeoJsonStreamError::Syntax(error)) => {
             drop(error);
             drop(scan);
@@ -2569,15 +2572,47 @@ pub(crate) trait FeatureSink {
     }
 }
 
+/// Counts array entries even if the sink couldn't decode or retain them.
+#[derive(Default)]
+pub(crate) struct FeatureMembers {
+    last: Option<u64>,
+    dropped: Option<u64>,
+}
+
+impl FeatureMembers {
+    pub(crate) fn record(&mut self, count: u64) {
+        if let Some(previous) = self.last.replace(count) {
+            self.dropped = Some(self.dropped.unwrap_or(0) + previous);
+        }
+    }
+
+    pub(crate) fn report(&self, notes: &mut crate::loss::Notes) {
+        use crate::loss::{LossCode, Note};
+        let Some(dropped) = self.dropped else { return };
+        let message = "Repeated GeoJSON \"features\" member: kept the last member";
+        notes.insert(
+            0,
+            match dropped {
+                0 => Note::plain(message),
+                1 => Note::loss(LossCode::DroppedFeature, format!("{message} and dropped 1 earlier feature")),
+                n => Note::loss(LossCode::DroppedFeature, format!("{message} and dropped {n} earlier features")),
+            },
+        );
+    }
+}
+
 pub(crate) enum GeoJsonStreamError {
     Syntax(serde_json::Error),
     Read(DataError),
 }
 
 /// Reads a GeoJSON document's top level, handing each element of `"features"` to `sink` as it is
-/// read; returns the other members. Fails for a document that isn't an object, or whose
-/// `"features"` isn't an array.
-pub(crate) fn stream_features(text: &str, sink: &mut dyn FeatureSink) -> std::result::Result<Map<String, Json>, GeoJsonStreamError> {
+/// read. Returns the other members and the counts for any overwritten array. Linked reads
+/// require an array. The eager reader also accepts a non-array member as an empty collection.
+pub(crate) fn stream_features(
+    text: &str,
+    sink: &mut dyn FeatureSink,
+) -> std::result::Result<(Map<String, Json>, FeatureMembers), GeoJsonStreamError> {
     use serde::de::DeserializeSeed;
     let mut de = serde_json::Deserializer::from_str(text);
     let mut failure = None;
@@ -2785,7 +2820,7 @@ fn json_root_key_workspace(mut raw: &[u8], mut capacity: usize, closed: bool) ->
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for Streamed<'_> {
-    type Value = Map<String, Json>;
+    type Value = (Map<String, Json>, FeatureMembers);
 
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
         d.deserialize_map(self)
@@ -2793,7 +2828,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for Streamed<'_> {
 }
 
 impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
-    type Value = Map<String, Json>;
+    type Value = (Map<String, Json>, FeatureMembers);
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("a GeoJSON object")
@@ -2801,6 +2836,7 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
 
     fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
         let mut rest = Map::new();
+        let mut members = FeatureMembers::default();
         let mut root_bytes = 0usize;
         let mut key_scratch = 0usize;
         let budgeted = self.sink.budgets_root();
@@ -2826,20 +2862,24 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                 map.next_value::<()>()?;
                 return Err(serde::de::Error::custom("GeoJSON root member"));
             }
-            if key == "features" {
+            let features = key == "features";
+            if features {
+                self.sink.restart();
+            }
+            if features && (!budgeted || self.root.text.as_bytes().get(self.root.next) == Some(&b'[')) {
                 // Release the owned name before scanning the feature array.
                 drop(key);
                 if budgeted && let Err(error) = self.sink.root_workspace(root_bytes.saturating_add(allocation_block(key_scratch))) {
                     *self.failure = Some(error);
                     return Err(serde::de::Error::custom("GeoJSON root memory"));
                 }
-                self.sink.restart();
                 let start = self.root.next;
-                let longest = map.next_value_seed(Features {
+                let (longest, count) = map.next_value_seed(Features {
                     sink: &mut *self.sink,
                     failure: &mut *self.failure,
                     root: budgeted.then_some(&mut self.root),
                 })?;
+                members.record(count);
                 if budgeted {
                     let suffix = self.root.text.get(self.root.next..).unwrap_or_default().trim_start_matches([' ', '\t', '\r', '\n']);
                     if suffix.starts_with(',') {
@@ -2866,6 +2906,9 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                     }
                 }
             } else if budgeted {
+                if features {
+                    members.record(0);
+                }
                 let depth = self.root.raw_depth().map_err(|error| {
                     *self.failure = Some(error);
                     serde::de::Error::custom("GeoJSON root nesting")
@@ -2911,7 +2954,7 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                 rest.insert(key, map.next_value()?);
             }
         }
-        Ok(rest)
+        Ok((rest, members))
     }
 }
 
@@ -2923,24 +2966,25 @@ struct Features<'a, 'input> {
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for Features<'_, '_> {
-    type Value = usize;
+    type Value = (usize, u64);
 
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<usize, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
         d.deserialize_seq(self)
     }
 }
 
 impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
-    type Value = usize;
+    type Value = (usize, u64);
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("an array of features")
     }
 
     /// Hands each element to the sink as its text, ending with an error once the sink is stopped.
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<usize, A::Error> {
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
         let mut last = None;
         let mut longest = 0;
+        let mut count = 0;
         loop {
             // In-place sinks already check Cancel as their scan advances.
             if self.root.is_some()
@@ -2950,6 +2994,7 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
                 return Err(serde::de::Error::custom("cancelled"));
             }
             let Some(raw) = seq.next_element::<&'de serde_json::value::RawValue>()? else { break };
+            count += 1;
             last = Some(raw.get());
             if self.root.is_some() {
                 longest = longest.max(raw.get().len());
@@ -2966,7 +3011,7 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
         if let Some(root) = self.root {
             root.after_features(last);
         }
-        Ok(longest)
+        Ok((longest, count))
     }
 }
 
@@ -10563,9 +10608,39 @@ mod tests {
     #[test]
     fn geojson_fallback_uses_the_last_features_member() {
         let text = r#"{"type":"FeatureCollection","features":[{"properties":{"discard":1},"geometry":null}],"features":null,"features":[{"properties":{"keep":2},"geometry":null}],"foreign":[1,2,3]}"#;
-        let (layer, _) = read_geojson_with_limit(text, "fallback", 16 << 10).unwrap();
+        let (layer, report) = read_geojson_with_limit(text, "fallback", 16 << 10).unwrap();
+        assert!(
+            report.messages.iter().any(
+                |note| note.loss == Some(crate::loss::LossCode::DroppedFeature) && note.as_str().ends_with("dropped 1 earlier feature")
+            )
+        );
         assert_eq!(layer.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["keep"]);
         assert_eq!(layer.features.value(0, 0), &Value::Int(2));
+    }
+
+    #[test]
+    fn geojson_reports_overwritten_features() {
+        let clean = r#"{"type":"FeatureCollection","features":[{"geometry":null,"properties":{"id":3}}]}"#;
+        let duplicate =
+            r#"{"type":"FeatureCollection","features":[{},{}],"features":[{}],"featur\u0065s":[{"geometry":null,"properties":{"id":3}}]}"#;
+        for (text, lost) in [(clean, None), (duplicate, Some(3))] {
+            let (_, eager) = read_geojson(text, "points").unwrap();
+            let (_, paste) = read_geojson_with_limit(text, "points", 16 << 10).unwrap();
+            let bytes = text.as_bytes();
+            let (from_bytes, browser) = read_bytes("points.geojson", bytes).unwrap();
+            let zip = crate::zip::write(&[("points.geojson".into(), bytes.to_vec())]).unwrap();
+            let (_, archive) = read_bytes("points.zip", &zip).unwrap();
+            assert_eq!(from_bytes.features.len(), 1);
+            assert_eq!(from_bytes.value(0, 0), &Value::Int(3));
+
+            for report in [eager, paste, browser, archive] {
+                let expected = lost.map(|count| {
+                    format!("Repeated GeoJSON \"features\" member: kept the last member and dropped {count} earlier features")
+                });
+                let notes = report.messages.iter().filter(|note| note.loss == Some(crate::loss::LossCode::DroppedFeature));
+                assert_eq!(notes.map(|note| note.as_str()).collect::<Vec<_>>(), expected.as_deref().into_iter().collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]
@@ -10611,8 +10686,11 @@ mod tests {
     fn geojson_review_boundary_charges_only_the_kept_features_array() {
         let features = vec![r#"{"geometry":null}"#; 600].join(",");
         let replaced = format!(r#"{{"type":"FeatureCollection","features":[{features}],"features":[]}}"#);
-        let (ds, _) = read_geojson_with_limit(&replaced, "last array", 16 << 10).unwrap();
+        let (ds, report) = read_geojson_with_limit(&replaced, "last array", 16 << 10).unwrap();
         assert!(ds.features.is_empty());
+        assert!(report.messages.iter().any(
+            |note| note.loss == Some(crate::loss::LossCode::DroppedFeature) && note.as_str().ends_with("dropped 600 earlier features")
+        ));
         let kept = format!(r#"{{"type":"FeatureCollection","features":[{features}]}}"#);
         assert!(read_geojson_with_limit(&kept, "last array", 16 << 10).unwrap_err().to_string().contains("memory budget"));
     }
