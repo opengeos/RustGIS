@@ -3898,7 +3898,10 @@ mod tests {
             raster(6, ColorHint::Rgb { alpha: true }),
         ] {
             assert!(written_bands(&r, 0).len() < r.band_count());
-            let back = read(std::io::Cursor::new(write_all(&r).unwrap()), "r").unwrap();
+            let bytes = write_all(&r).unwrap();
+            let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(&bytes)).unwrap();
+            assert_eq!(decoder.find_tag_unsigned::<u16>(tiff::tags::Tag::Compression).unwrap(), Some(8), "all-band fallback is Deflate");
+            let back = read(std::io::Cursor::new(bytes), "r").unwrap();
             assert_eq!((back.band_count(), &back.color), (r.band_count(), &r.color));
             assert!((0..r.band_count()).all(|b| back.bands[b].data == r.bands[b].data), "{:?}", r.color);
         }

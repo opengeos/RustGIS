@@ -58690,6 +58690,16 @@ fn a_cog_window_comes_in_as_a_raster() {
     // A non-RGB window also saves all its data bands when the COG writer would omit one.
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|n| n.contains("the COG writer cannot keep every band")), "{said:?}");
+    let mut translated = s.notices_since(mark).iter().filter_map(|n| {
+        n.translated(|key, args| {
+            if key == "the COG writer cannot keep every band of this window" {
+                "kept the extra bands in a strip file".into()
+            } else {
+                args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+            }
+        })
+    });
+    assert!(translated.any(|text| text.contains("kept the extra bands in a strip file")));
     let w2 = raster(&s, "Two");
     assert_eq!((w2.band_count(), w2.value(0, 10, 5), w2.value(1, 10, 5)), (2, Some(15.0), Some(25.0)));
     assert!(!matches!(w2.color, ColorHint::Palette(_)), "{:?}", w2.color);
@@ -72131,8 +72141,10 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
         ..Default::default()
     });
     let alpha = base64::engine::general_purpose::STANDARD.encode(alpha);
+    let mark = s.notice_mark();
     let result = s.run("layer.addDataBytes", &json!({"fileName": "Alpha.tif", "data": alpha})).unwrap();
     assert_eq!(result["rgb"], json!([1, 3, 4]), "the fallback skips band 2 alpha");
+    assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::AssumedBandColours)));
     let mark = s.notice_mark();
     let mut interpretations = Vec::new();
     for (cmd, params) in [
@@ -72337,6 +72349,13 @@ fn multiband_rasters_keep_pending_rgb_on_reopen() {
     let notes: Vec<_> = reopened.notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedBandColours)).collect();
     assert_eq!(notes.len(), 1);
     assert!(notes[0].text.starts_with("1 raster layer(s)"));
+
+    let saved = serde_json::to_string(&reopened.project).unwrap();
+    let mut restored = Session::new(Project::default());
+    restored.run("project.openText", &json!({"text": saved})).unwrap();
+    let raster = restored.map().layer_by_name("Pending").unwrap().raster.as_ref().unwrap();
+    assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
+    assert!(restored.notices.iter().all(|n| n.loss() != Some(LossCode::AssumedBandColours)));
 }
 
 #[test]

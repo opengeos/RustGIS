@@ -448,7 +448,7 @@ The file does not say which coordinate system its coordinates are in, or says on
 
 RustGIS chose bands for the RGB display of a raster because its metadata did not identify all three colour channels.
 
-**Where you see it:** adding a raster with no explicit style when a channel falls back to an available band, and the raster has four or more bands or some colour metadata. The standard band order of an RGB-photometric TIFF is a declared interpretation. A three-band raster with no colour information, including channel wavelengths, uses conventional RGB order without a notice.
+**Where you see it:** adding a raster with no explicit style when a channel falls back to an available band, and the raster has four or more bands or some colour metadata. The standard band order of an RGB-photometric TIFF is a declared interpretation. A three-band raster with no colour information, including channel wavelengths, uses conventional RGB order without a notice. Reopening a project uses its saved mapping without repeating the notice.
 
 **What to do:** Choose the intended red, green and blue bands in the Symbology pane or with the Band Combination command.
 

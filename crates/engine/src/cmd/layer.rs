@@ -6521,7 +6521,7 @@ fn read_grib_rows_until(asked: &WindowAsked, rows: &RowsAsked, stop: &std::sync:
     let mut layer = rustgis_map::RasterLayer::from_written(r, format!("{stem}.tif"), bytes);
     // Where the cells came from, saved with them: the address, the range and the box.
     layer.rows = Some(rustgis_map::RowsOf { url: url.to_string(), bytes: [range.0, range.1], bbox });
-    Ok(CogWindow { name, layer, notes: vec![note], answer: None })
+    Ok(CogWindow { name, layer, notes: vec![note.into()], answer: None })
 }
 
 /// Whether a Shapefile's part other than its `.dbf` can be done without: it isn't there (404 or
@@ -7312,7 +7312,7 @@ pub struct CogWindow {
     name: String,
     layer: rustgis_map::RasterLayer,
     /// What to say of it, once the layer has its name.
-    notes: Vec<String>,
+    notes: Vec<crate::notice_text::NoticeText>,
     /// What the command answers of the read (`"window"`): a cloud-optimised GeoTIFF's columns,
     /// rows, level and cell size; none for a GRIB record's rows, which the notes say.
     answer: Option<Value>,
@@ -7780,22 +7780,24 @@ pub(crate) fn window_layer(asked: &WindowAsked, read: WindowRaster) -> Result<Co
     let name = asked.name.clone().unwrap_or_else(|| cog_name(shown));
     // A COG is preferred when its writer keeps all the bands. A plain GeoTIFF can carry
     // extra bands as stored, including any the user will select after the project reopens.
+    use crate::notice_text::NoticeText;
     use rustgis_data::raster::{cogwrite, geotiff};
     let cog = match cogwrite::bands_written(&r, 0) {
-        Ok(bands) if bands.len() == r.band_count() => cogwrite::write(&r, 0),
-        Ok(_) => Err(rustgis_data::DataError::Format("the COG writer cannot keep every band of this window".into())),
-        Err(why) => Err(why),
+        Ok(bands) if bands.len() == r.band_count() => cogwrite::write(&r, 0).map_err(|why| why.to_string().into()),
+        Ok(_) => Err(NoticeText::term("the COG writer cannot keep every band of this window")),
+        Err(why) => Err(why.to_string().into()),
     };
     let (bytes, plain) = match cog {
         Ok(bytes) => (bytes, None),
         Err(why) => {
             let bytes = geotiff::write_all(&r).map_err(|e| named(e.to_string()))?;
             let note = if matches!(r.color, rustgis_data::raster::ColorHint::Palette(_)) {
-                format!(
-                    "saved in the project as a plain GeoTIFF without its colour table ({why}): drawn in its colours now, it opens grey once the project is reopened"
+                NoticeText::format(
+                    "saved in the project as a plain GeoTIFF without its colour table ({why}): drawn in its colours now, it opens grey once the project is reopened",
+                    [("why", why)],
                 )
             } else {
-                format!("saved in the project as a plain GeoTIFF, not a cloud-optimised one ({why})")
+                NoticeText::format("saved in the project as a plain GeoTIFF, not a cloud-optimised one ({why})", [("why", why)])
             };
             (bytes, Some(note))
         }
@@ -7805,10 +7807,10 @@ pub(crate) fn window_layer(asked: &WindowAsked, read: WindowRaster) -> Result<Co
     } else {
         rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)
     };
-    let mut notes = vec![read];
+    let mut notes = vec![read.into()];
     notes.extend(plain);
-    notes.extend(finer);
-    notes.extend(edges);
+    notes.extend(finer.map(NoticeText::from));
+    notes.extend(edges.into_iter().map(NoticeText::from));
     let answer = json!({"columns": columns, "rows": rows, "level": level, "cellSize": cell_size});
     Ok(CogWindow { name, layer, notes, answer: Some(answer) })
 }
@@ -8014,7 +8016,10 @@ fn add_window(s: &mut Session, p: &Value, read: CogWindow) -> CmdResult {
     let mut out = super::raster::add_file_raster(s, &name, layer, b(p, "zoom"), None)?;
     let added = s.active_layer.and_then(|id| s.map().layer(id)).map(|l| l.name.clone()).unwrap_or(name);
     for note in notes {
-        s.notify(format!("{added}: {note}"), false);
+        s.notify_text(
+            crate::notice_text::NoticeText::format("{name}: {message}", [("name", added.clone().into()), ("message", note)]),
+            false,
+        );
     }
     if let Some(answer) = answer {
         out["window"] = answer;

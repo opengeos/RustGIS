@@ -296,9 +296,10 @@ impl Layout {
     /// Whether opening a window can expose band metadata omitted by the tile layer.
     pub fn has_tile_band_metadata(&self) -> bool {
         self.described.iter().chain(self.sidecar.as_deref()).any(|pam| {
-            pam.bands
-                .iter()
-                .any(|b| b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some() || b.rgb_channel().is_some())
+            pam.bands.iter().any(|b| {
+                (1..=self.bands).contains(&b.band)
+                    && (b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some() || b.rgb_channel().is_some())
+            })
         })
     }
 
@@ -1747,6 +1748,19 @@ pub(crate) mod tests {
         match layout(&s).unwrap() {
             Parse::Done(l) => (s, l),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn tile_metadata_notice_only_covers_bands_a_window_can_read() {
+        let (_, mut layout) = layout_of(&example(64, 16));
+        for (band, available) in [(2, false), (1, true)] {
+            let sidecar = super::super::pam::parse(&format!(
+                r#"<PAMDataset><PAMRasterBand band="{band}"><Description>Elevation</Description></PAMRasterBand></PAMDataset>"#
+            ))
+            .unwrap();
+            layout.sidecar = Some(Arc::new(sidecar));
+            assert_eq!(layout.has_tile_band_metadata(), available);
         }
     }
 

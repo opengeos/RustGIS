@@ -81,7 +81,8 @@ impl PamBand {
             Some(BandColour::Gray) => self.band == 1 && !palette && matches!(colour, super::ColorHint::Gray | super::ColorHint::GrayAlpha),
             Some(BandColour::Alpha) => Some(self.band) == alpha,
             Some(BandColour::Palette) => self.band == 1 && palette,
-            Some(BandColour::Rgb(_) | BandColour::Undefined) => true,
+            Some(BandColour::Rgb(_)) => Some(self.band) != alpha,
+            Some(BandColour::Undefined) => true,
             None => false,
         }
     }
@@ -2231,6 +2232,31 @@ mod tests {
     fn sidecar_names() {
         let p = sidecar_paths(Path::new("/d/scene.tif"));
         assert_eq!(p, vec![PathBuf::from("/d/scene.tif.aux.xml"), PathBuf::from("/d/scene.aux.xml")]);
+    }
+
+    #[test]
+    fn pam_rejects_an_rgb_role_on_alpha() {
+        use crate::loss::LossCode;
+        use crate::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let colour = ColorHint::Rgb { alpha: true };
+        for (role, expected_loss) in [("Red", true), ("Green", true), ("Blue", true), ("Alpha", false)] {
+            let mut r = Raster::new("rgba", 2, 2, vec![vec![255.0; 4]; 4], gt, Crs::LonLat, None, colour.clone(), "UInt8").unwrap();
+            let pam =
+                parse(&format!(r#"<PAMDataset><PAMRasterBand band="4"><ColorInterp>{role}</ColorInterp></PAMRasterBand></PAMDataset>"#))
+                    .unwrap();
+            r.apply_tiff_pam(&pam);
+            assert_eq!(r.bands[3].rgb_channel, None, "a PAM RGB role cannot replace alpha");
+            assert_eq!(
+                r.lost.iter().filter(|n| n.loss == Some(LossCode::DroppedValue) && n.text.contains("colour interpretation")).count(),
+                usize::from(expected_loss),
+                "{role}"
+            );
+            let saved = geotiff::write_all(&r).unwrap();
+            let back = geotiff::read(std::io::Cursor::new(saved), "saved").unwrap();
+            assert_eq!(back.color, colour);
+            assert_eq!(back.bands[3].rgb_channel, None);
+        }
     }
 
     #[test]
