@@ -163,12 +163,12 @@ fn places_but(
     let along = f64::from(m.offset_along) * ppp;
     let shows = |p: (f64, f64)| near.contains(p) && !but.is_some_and(|b| b.contains(p));
     let mut capped = false;
-    let push = |out: &mut Vec<_>, capped: &mut bool, p: ((f64, f64), (f64, f64))| {
+    let push = |out: &mut Vec<_>, left_out: &mut bool, p: ((f64, f64), (f64, f64))| {
         if shows(p.0) {
             if out.len() < room {
                 out.push(p);
             } else {
-                *capped = true;
+                *left_out = true;
             }
         }
     };
@@ -538,9 +538,12 @@ mod tests {
         use rustgis_map::{Basemap, Camera, Map, Rgba};
         // Lines sweeping `n` times across a 120 by 100 point map, 100 points a sweep, between 40
         // points below its centre and 40 above: 200 marks a sweep, at a mark every half point.
-        // `two`: two strokes of marks; at their own `levels`, with the first line selected.
-        let said = |lines: &[u32], two: bool, levels: bool| {
+        // A feature with no shape first, for a line's row not to be its place among those drawn.
+        // `two`: two strokes of marks, at their own `levels`. `seen`: the layer's opacity, whole or
+        // none. `selected`: the rows selected, the first line's being 1.
+        let said = |lines: &[u32], two: bool, levels: bool, seen: bool, selected: &[usize]| {
             let mut d = Dataset::new("line", GeometryType::Polyline, Vec::new());
+            d.push(None, Vec::new());
             for &n in lines {
                 let at = |i: u32| (if i.is_multiple_of(2) { -50.0 } else { 50.0 }, f64::from(i) * 80.0 / f64::from(n) - 40.0);
                 let pts = (0..=n).map(at).map(|(x, y)| rustgis_geom::merc_to_lonlat(Coord::new(x * 20.0, y * 20.0))).collect();
@@ -557,22 +560,33 @@ mod tests {
             if two {
                 layer.line_strokes = vec![LineStroke { level: Some(0), ..stroke }, LineStroke { level: Some(1), ..stroke }];
                 layer.stroke_levels = levels;
-                layer.selection = if levels { vec![0] } else { Vec::new() };
             }
+            layer.selection = selected.to_vec();
+            layer.transparency = if seen { 0.0 } else { 100.0 };
             let camera = Camera { center: Coord::new(0.0, 0.0), res: 20.0, bearing: 0.0, pitch: 0.0 };
             let view = crate::View { width: 120.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
             let (_, said) = crate::shadows_said(|| crate::render_pixmap(&mut map, &view).unwrap());
             said.notices.into_iter().map(|n| n.text).collect::<Vec<_>>()
         };
         // 1,000 marks: all drawn.
-        assert_eq!(said(&[5], false, false), Vec::<String>::new());
+        let none = Vec::<String>::new();
+        assert_eq!(said(&[5], false, false, true, &[]), none);
         // Two lines of 25,000 marks and one of 1,000: two lines said, in one notice.
         let capped = "line: 2 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
-        assert_eq!(said(&[125, 5, 125], false, false), vec![capped.to_string()]);
+        assert_eq!(said(&[125, 5, 125], false, false, true, &[]), vec![capped.to_string()]);
         // Still one each with two strokes of marks, drawn together or a level at a time with the
         // first line's highlight over it: not one a stroke, a level or a drawing.
-        assert_eq!(said(&[125, 5, 125], true, false), vec![capped.to_string()]);
-        assert_eq!(said(&[125, 5, 125], true, true), vec![capped.to_string()]);
+        assert_eq!(said(&[125, 5, 125], true, false, true, &[1]), vec![capped.to_string()]);
+        assert_eq!(said(&[125, 5, 125], true, true, true, &[1]), vec![capped.to_string()]);
+        // A layer wholly transparent shows only a selected line's marks, its highlight drawing them
+        // over it: only that line is said, whether its strokes are drawn together or by level, and
+        // none with only the line of 1,000 selected, or none.
+        let one = capped.replace("line: 2 line(s)", "line: 1 line(s)");
+        for (two, levels) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(said(&[125, 5, 125], two, levels, false, &[]), none, "{two} {levels}");
+            assert_eq!(said(&[125, 5, 125], two, levels, false, &[2]), none, "{two} {levels}");
+            assert_eq!(said(&[125, 5, 125], two, levels, false, &[1]), vec![one.clone()], "{two} {levels}");
+        }
     }
 
     #[test]

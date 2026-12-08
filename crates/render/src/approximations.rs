@@ -522,7 +522,8 @@ fn solid_dashes_text(name: &str, n: u32) -> String {
 /// line ([`crate::line_markers::MAX_MARKS`]): on the map, or past its edge for its drop shadow.
 /// Its callers call it once for a line however many of its strokes, or of its symbol levels, left
 /// marks out, and not for a selected line's highlight, which draws the line again: the notice
-/// counts lines.
+/// counts lines. A line of a layer wholly transparent is counted only when selected, as only its
+/// highlight shows its marks.
 pub(crate) fn marks_capped() {
     CAPPED_MARKS.with(|c| c.set(c.get().saturating_add(1)));
 }
