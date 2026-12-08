@@ -438,6 +438,16 @@ impl ClassLosses {
     }
 }
 
+/// The raw and retained feature layers Import Styles takes, matched by name: normalization may
+/// reorder a map's layers, so position alone would pair the wrong ones.
+fn pairs_for_styles<'a>(raw: &'a [Layer], retained: &'a [rustgis_map::Layer]) -> Vec<(&'a Layer, &'a rustgis_map::Layer)> {
+    retained
+        .iter()
+        .filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None)
+        .filter_map(|l| raw.iter().find(|r| r.name == l.name).map(|r| (r, l)))
+        .collect()
+}
+
 /// Count what the raw layers hold against what the read labels kept; one notice per kind, each
 /// naming the item read (`name`) and what it was (`what`: "the project", "the map file", ...).
 fn count<'a>(
@@ -815,8 +825,7 @@ pub(super) fn notices_for_maps(
             .iter()
             .take(project.maps.len())
             .zip(project.maps.iter())
-            .flat_map(|(raw_map, map)| raw_map.layers.iter().zip(map.layers.iter()))
-            .filter(|(_, l)| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None)
+            .flat_map(|(raw_map, map)| pairs_for_styles(&raw_map.layers, &map.layers))
             .collect();
         let raw = pairs.iter().map(|(raw, _)| *raw);
         let retained = pairs.iter().map(|(_, l)| &l.labels);
@@ -857,9 +866,17 @@ pub(super) fn notices_for_maps(
 /// The same audit for a map file read on its own; unreadable label settings give no notice
 /// (the map itself was read, so its labels were too). Diagram and reference scale notices only
 /// with `diagrams` (an import that takes the layers whole, not only their styles).
-pub(crate) fn map_notices(text: &str, map: &rustgis_map::Map, diagrams: bool) -> Vec<ReadNotice> {
+pub(crate) fn map_notices(text: &str, map: &rustgis_map::Map, diagrams: bool, styles_only: bool) -> Vec<ReadNotice> {
     // The layers' own state still says whether a diagram is hidden when the audit can't read them.
-    let Ok(raw) = serde_json::from_str::<Map>(text) else { return only(as_notices(hidden(map.layers.iter())), diagrams) };
+    let Ok(raw) = serde_json::from_str::<Map>(text) else {
+        return if styles_only { Vec::new() } else { only(as_notices(hidden(map.layers.iter())), diagrams) };
+    };
+    if styles_only {
+        let pairs = pairs_for_styles(&raw.layers, &map.layers);
+        let mut notices = count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), &map.name, "the imported styles");
+        notices.extend(as_notices(unfollowed_guides_of(pairs.iter().map(|(_, l)| (map, *l)))));
+        return only(notices, false);
+    }
     let mut notices = count(raw.layers.iter(), map.layers.iter().map(|l| &l.labels), &map.name, "the map file");
     if diagrams {
         notices.extend(as_notices(refused_reference_scales(raw.layers.iter())));
@@ -937,8 +954,20 @@ pub(crate) fn added_guide_notices(map: &rustgis_map::Map, ids: &[u32]) -> Vec<St
 
 /// The same audit for a layer file holding a group (#2870), whose `layers` are read as a map
 /// file's are; `name` is the group's.
-pub(crate) fn group_file_notices(text: &str, layers: &[rustgis_map::Layer], name: &str, diagrams: bool) -> Vec<ReadNotice> {
-    let Ok(raw) = serde_json::from_str::<Map>(text) else { return only(as_notices(hidden(layers.iter())), diagrams) };
+pub(crate) fn group_file_notices(
+    text: &str,
+    layers: &[rustgis_map::Layer],
+    name: &str,
+    diagrams: bool,
+    styles_only: bool,
+) -> Vec<ReadNotice> {
+    let Ok(raw) = serde_json::from_str::<Map>(text) else {
+        return if styles_only { Vec::new() } else { only(as_notices(hidden(layers.iter())), diagrams) };
+    };
+    if styles_only {
+        let pairs = pairs_for_styles(&raw.layers, layers);
+        return only(count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), name, "the imported styles"), false);
+    }
     let mut notices = count(raw.layers.iter(), layers.iter().map(|l| &l.labels), name, "the layer file");
     if diagrams {
         notices.extend(as_notices(refused_reference_scales(raw.layers.iter())));
@@ -948,8 +977,16 @@ pub(crate) fn group_file_notices(text: &str, layers: &[rustgis_map::Layer], name
 }
 
 /// The same audit for a layer file read on its own.
-pub(crate) fn layer_notices(text: &str, layer: &rustgis_map::Layer, diagrams: bool) -> Vec<ReadNotice> {
-    let Ok(raw) = serde_json::from_str::<Layer>(text) else { return only(as_notices(hidden(std::iter::once(layer))), diagrams) };
+pub(crate) fn layer_notices(text: &str, layer: &rustgis_map::Layer, diagrams: bool, styles_only: bool) -> Vec<ReadNotice> {
+    let Ok(raw) = serde_json::from_str::<Layer>(text) else {
+        return if styles_only { Vec::new() } else { only(as_notices(hidden(std::iter::once(layer))), diagrams) };
+    };
+    if styles_only {
+        if layer.is_raster() || layer.geometry_type() == rustgis_data::GeometryType::None {
+            return Vec::new();
+        }
+        return only(count(std::iter::once(&raw), std::iter::once(&layer.labels), &layer.name, "the imported styles"), false);
+    }
     let mut notices = count(std::iter::once(&raw), std::iter::once(&layer.labels), &layer.name, "the layer file");
     if diagrams {
         notices.extend(as_notices(refused_reference_scales(std::iter::once(&raw))));

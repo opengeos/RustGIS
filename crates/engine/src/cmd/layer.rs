@@ -5400,7 +5400,7 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
     if layer.dataset.source.as_deref().is_some_and(|source| source.starts_with("geolibre-pending:")) {
         return Err("a layer file cannot contain runtime GeoLibre download reservations".into());
     }
-    for notice in crate::project::label_losses::layer_notices(text, &layer, true) {
+    for notice in crate::project::label_losses::layer_notices(text, &layer, true, false) {
         s.say_read(notice);
     }
     for (code, text) in crate::project::label_losses::shadow_notices(std::iter::once(&layer)) {
