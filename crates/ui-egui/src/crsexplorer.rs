@@ -144,9 +144,24 @@ pub(crate) fn open_for(ctx: &egui::Context, salt: &str, offer: Offer, current: &
     store(ctx, state);
 }
 
-/// Stars `code`, or takes its star off; whether it is starred after. Codes are compared without
-/// regard to case, as the catalog reads them.
+/// `codes` as the catalog spells them (`EPSG 2056` is `EPSG:2056`), each system once; a code the
+/// catalog doesn't list (a newer RustGIS's) is kept as it was.
+fn canonical(codes: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for code in codes {
+        let code = crs_search::lookup(code).map_or(code.as_str(), |f| f.code.as_str());
+        if !is_listed(&out, code) {
+            out.push(code.to_string());
+        }
+    }
+    out
+}
+
+/// Stars `code`, or takes its star off; whether it is starred after. A system saved in another
+/// spelling is the same system, so it is taken off together with the catalog's.
 pub(crate) fn toggle(favorites: &mut Vec<String>, code: &str) -> bool {
+    *favorites = canonical(favorites);
+    let code = crs_search::lookup(code).map_or(code, |f| f.code.as_str());
     match favorites.iter().position(|c| c.eq_ignore_ascii_case(code)) {
         Some(at) => {
             favorites.remove(at);
@@ -351,8 +366,6 @@ fn window_title(target: Option<&(String, Offer)>) -> String {
 fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, favorites: &[String], recent: &[String]) -> Actions {
     let center = center.filter(|(lon, lat)| lon.is_finite() && lat.is_finite());
     let mut st = load(ctx);
-    st.favorites = favorites.to_vec();
-    st.recent = recent.to_vec();
     if st.picked.is_some() && pick_is_stale(st.picked_at, ctx.cumulative_pass_nr()) {
         st.picked = None;
     }
@@ -369,6 +382,9 @@ fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, fa
         store(ctx, st);
         return Actions::default();
     }
+    // Only while the window is open: the catalog isn't read before it is wanted.
+    st.favorites = canonical(favorites);
+    st.recent = recent.to_vec();
     // Nothing else draws a frame when the dialog behind closes, so look again shortly.
     ctx.request_repaint_after(std::time::Duration::from_millis(200));
     let t = Tokens::get(ctx);
@@ -1221,6 +1237,12 @@ mod tests {
         assert_eq!(favorites, ["EPSG:3857"]);
         assert!(toggle(&mut favorites, "ESRI:102033"));
         assert_eq!(favorites, ["EPSG:3857", "ESRI:102033"]);
+        // A system saved in another spelling is the same one: starring or unstarring it by the
+        // catalog's code finds it, and a code the catalog doesn't list stays.
+        let mut saved = vec!["EPSG 2056".to_string(), "EPSG:99999999".to_string()];
+        assert!(!toggle(&mut saved, "EPSG:2056"), "taken off, not added again");
+        assert_eq!(saved, ["EPSG:99999999"]);
+        assert_eq!(canonical(&["epsg: 3857".to_string(), "EPSG:3857".to_string()]), ["EPSG:3857"]);
         // The catalog isn't read here, at start-up: a code it doesn't list is kept as it was.
         assert_eq!(crate::crspicker::from_pref("epsg:2056\nEPSG:2056\nEPSG:99999999"), ["epsg:2056", "EPSG:99999999"]);
     }
@@ -1294,6 +1316,18 @@ mod tests {
         store(&h.ctx, state);
         h.run_steps(4);
         assert!(h.query_by_label("No favourite matches.").is_some());
+    }
+
+    #[test]
+    fn a_favorite_saved_in_another_spelling_shows_as_starred_and_unstars_with_one_click() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = window_on("projectProperties", Offer::All, "EPSG:2056", vec2(1400.0, 900.0));
+        h.state_mut().ui.favorite_crs = vec!["EPSG 2056".to_string()];
+        h.run_steps(4);
+        // The card of EPSG:2056 knows it is a favourite, and one click takes it off.
+        h.get_by_label("Remove from Favourites").click();
+        h.run_steps(4);
+        assert!(h.state().ui.favorite_crs.is_empty(), "{:?}", h.state().ui.favorite_crs);
     }
 
     #[test]
