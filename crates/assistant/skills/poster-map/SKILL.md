@@ -61,10 +61,11 @@ named source or a calculation from the data.
 
 1. Pick portrait for a tall subject and landscape for a wide one, within the requested
    format. Set a local projected CRS with `map.projection` where one fits the study area.
-2. Build the page yourself: `layout.new` with `"template": "blank"`, not `layout.publication`,
+2. Build the page yourself: `layout.new` with `"template": "blank"` and the chosen `page` and
+   `orientation` (or `width` and `height`), not `layout.publication`,
    whose sheet adds a reference block and a row of figures under the map. Add a `rectangle`
    with `x` and `y` 0, `w` and `h` the page size, and `fill` and `outline` in the ground colour
-   (without a box it becomes an inset neatline with a dark outline), then one main map frame
+   (given none of `x`, `y`, `w` or `h`, it becomes an inset neatline with a dark outline), then one main map frame
    with `layout.addFrame`. Give the frame most of the page; an art print can run it to the page edge.
 3. Use the returned frame ID in `layout.update`. Set `center` on the subject and `scale` so the
    subject nearly reaches the frame along its limiting dimension. Start from the denominator
@@ -103,9 +104,10 @@ named source or a calculation from the data.
 - **Layer figures**. When the finding compares a few groups or places, show it as a chart
   rather than a list of numbers: `layout.addElement` with `kind` set to `chart`, in a quiet
   corner of the frame or a slim band under it. Keep it to a few meaningful bars. Use `group`
-  and `statistic` for category totals or comparisons. A chart counts the whole layer (after
-  its filter), not only what the frame shows, so filter the layer when the chart must cover
-  just the mapped area. Colour the bars as the map does with `classes` true, or set
+  and `statistic` for category totals or comparisons. A chart counts the rows of the layer's
+  `layer.definitionQuery`, not the frame's extent, display filters or time window, and only
+  the loaded part of a streamed layer (run `layer.loadAll` first). When its figures must
+  match the map, put the map's conditions in the definition query, or use verified figures. Colour the bars as the map does with `classes` true, or set
   `barColor` to the accent, with light ink (`color`) on dark pages. See the chart section of
   the layout guide for styling.
 - **Figures outside layers**. For a few verified nonnegative values, draw `rectangle` bars
