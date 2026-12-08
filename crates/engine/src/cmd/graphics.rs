@@ -33,7 +33,7 @@ pub fn commands() -> Vec<C> {
             .when(super::need_selection)
             .params(r##"{"fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "text"?: string}"##),
         C::new("graphics.edit", "Edit Graphic", "Edit › Graphics", edit).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r##"{"layer": graphics layer, "row": number, "points"?: [[lon, lat]] (a point or a text: where it sits), "move"?: {"from": [lon, lat], "to": [lon, lat]} (any graphic: every point goes by what the map shows between the two places, as when it is dragged; not with points), "text"?: string, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number}"##,
+            r##"{"layer": graphics layer, "row": number, "points"?: [[lon, lat]] (a point or a text: where it sits), "move"?: {"from": [lon, lat], "to": [lon, lat]} (any graphic: every point goes by what the map shows between the two places, as when it is dragged; on the globe and a regional or polar view, longitudes more than half a turn apart are read the short way round; not with points), "text"?: string, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number}"##,
         ),
         C::new("graphics.keepTool", "Keep the last tool active", "Edit › Graphics", |s, p| {
             s.keep_tool = b(p, "on").unwrap_or(!s.keep_tool);
@@ -693,11 +693,16 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     let plane = Plane::view(s);
     let custom = matches!(plane, Plane::View { flat: rustgis_map::projection::Flat::Custom(_), .. });
     // The 360° of longitude a projection that draws the world once shows, from its edge back a whole
-    // turn. Web Mercator repeats the world, and a regional or polar view has no edge: none there.
+    // turn. Web Mercator and a regional or polar view have no edge: none there.
     let world = match &plane {
         Plane::View { flat: rustgis_map::projection::Flat::Custom(p), .. } => p.edge().map(|e| e.lon - 360.0),
         _ => None,
     };
+    // Where a longitude and the same a whole turn on are one place: the globe (its plane is Web
+    // Mercator's), and a regional or polar view, whose projection reads them alike. Flat Web Mercator
+    // draws each longitude at its own place, a world apart (the map pans past 180°, where a cursor
+    // reports 181°), and a graphic once, at the longitude it is stored at.
+    let turns_alike = world.is_none() && (custom || s.map().projection == rustgis_map::globe::Projection::Globe);
     let seam = "this map draws the world once: a move across its edge, or from a place already past it, is refused";
     let here = "the map doesn't show where the graphic is moved from or to";
     let (mut from, mut to) = (from, to);
@@ -716,16 +721,19 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
                 to.x = from.x;
             }
         }
-        // On a map that repeats the world, two longitudes more than half a turn apart are read the
-        // short way round: a cursor over the antimeridian reports 179° and then -179°, two degrees
-        // east and not a world away.
-        None => {
+        // Where a whole turn is the same place, two longitudes more than half a turn apart are read
+        // the short way round: a cursor over the antimeridian of the globe reports 179° and then
+        // -179°, two degrees east and not a world away.
+        None if turns_alike => {
             let turns = ((to.x - from.x) / 360.0).round();
             // What is left past the whole turns, a rounding's worth of it taken for none (typed
             // decimals a turn apart, such as 153.8 and 513.8, subtract to 360 less an ulp): the same place.
             let rest = (to.x - from.x) - 360.0 * turns;
             to.x = from.x + if turns != 0.0 && rest.abs() < 1e-9 { 0.0 } else { rest };
         }
+        // Flat Web Mercator: the drag is what is given, so the place grabbed lands where it is
+        // dropped, however far.
+        None => {}
     }
     // Past the latitude the map draws a place is squashed against it, not kept (85.05° on Web
     // Mercator, the pole elsewhere): refused whether the grab is there, the graphic starts there or
@@ -789,30 +797,31 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
         }
         Coord::new(x - k, n.y)
     });
-    // The longitudes a move leaves would grow with every move on a map that repeats the world, and a
-    // world drawn once centred elsewhere keeps the copy a shape was stored in: past what `graphics.add`
-    // keeps (540°) the shape is brought back by whole turns, one for every vertex so it keeps its
-    // width, the same place on every map. A shape wider than 720° can't be brought within the bound
-    // and is left as the best single turn leaves it.
-    let done = {
-        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
-        done.for_each_coord(|c| {
-            if c.is_finite() {
-                (lo, hi) = (lo.min(c.x), hi.max(c.x));
-            }
-        });
-        if lo < -540.0 || hi > 540.0 {
-            let turns = 360.0 * (((lo + hi) / 2.0) / 360.0).round();
-            done.map_coords(&|c: Coord| if c.is_finite() { Coord::new(c.x - turns, c.y) } else { c })
-        } else {
-            done
-        }
-    };
     match off.get() {
-        0 => Ok(Some(done)),
-        1 => Err("part of the graphic would fall where the map doesn't show it".into()),
-        _ => Err(seam.into()),
+        0 => {}
+        1 => return Err("part of the graphic would fall where the map doesn't show it".into()),
+        _ => return Err(seam.into()),
     }
+    // The longitudes a move leaves would grow with every move where a whole turn is the same place,
+    // and a world drawn once centred elsewhere keeps the copy a shape was stored in: past what
+    // `graphics.add` keeps (540°) the shape is brought back by whole turns, one for every vertex so it
+    // keeps its width, the same place on those maps. A shape wider than 720° may not fit within the
+    // bound, and is left as the best single turn leaves it. On flat Web Mercator a turn is a world away
+    // on the screen, so a move that would carry a graphic past the bound is refused there.
+    let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+    done.for_each_coord(|c| {
+        if c.is_finite() {
+            (lo, hi) = (lo.min(c.x), hi.max(c.x));
+        }
+    });
+    if lo >= -540.0 && hi <= 540.0 {
+        return Ok(Some(done));
+    }
+    if world.is_none() && !turns_alike {
+        return Err("the move would carry the graphic past 540° of longitude, further than a graphic is kept".into());
+    }
+    let turns = 360.0 * (((lo + hi) / 2.0) / 360.0).round();
+    Ok(Some(done.map_coords(&|c: Coord| if c.is_finite() { Coord::new(c.x - turns, c.y) } else { c })))
 }
 
 /// The whole turns, in degrees, that bring longitude `x` into the 360° that start at `lo`; a place

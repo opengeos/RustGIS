@@ -12,6 +12,12 @@ fn session() -> Session {
     s
 }
 
+fn globe() -> Session {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "globe"})).unwrap();
+    s
+}
+
 fn add(s: &mut Session, shape: &str, points: Value) -> (u32, usize) {
     let r = s.run("graphics.add", &json!({"shape": shape, "points": points})).unwrap();
     (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize)
@@ -157,10 +163,11 @@ fn a_move_past_the_edge_mercator_draws_is_refused() {
     assert_eq!((coords(&s, g), s.undo_depth()), before);
 }
 
-/// A cursor over the seam reports 179° and then -179°: that is two degrees east, not a world away.
+/// A cursor over the seam of the globe reports 179° and then -179°: that is two degrees east, not a
+/// world away.
 #[test]
-fn a_move_across_the_antimeridian_goes_the_short_way() {
-    let mut s = session();
+fn a_move_across_the_antimeridian_goes_the_short_way_on_the_globe() {
+    let mut s = globe();
     let g = add(&mut s, "point", json!([[179.0, 10.0]]));
     let before = coords(&s, g);
     s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap();
@@ -246,10 +253,10 @@ fn a_failed_move_and_style_step_leaves_the_shape_as_it_was() {
     assert_eq!(coords(&s, g), before);
 }
 
-/// `from` and `to` a whole turn apart are the same place: no distance, no step, no drift.
+/// `from` and `to` a whole turn apart are the same place on the globe: no distance, no step, no drift.
 #[test]
-fn a_move_of_a_whole_turn_is_a_move_of_no_distance() {
-    let mut s = session();
+fn a_move_of_a_whole_turn_is_a_move_of_no_distance_on_the_globe() {
+    let mut s = globe();
     let g = add(&mut s, "point", json!([[9.1, 0.0]]));
     s.mark_saved();
     let before = (coords(&s, g), s.undo_depth());
@@ -271,11 +278,11 @@ fn a_drag_from_edge_to_edge_of_a_world_drawn_once_carries_a_point_across() {
     assert!((at.x - (-179.0)).abs() < 1e-3 && (at.y - 10.0).abs() < 1e-3, "{at:?}");
 }
 
-/// `from` and `to` a whole turn apart are the same place whichever way their difference rounds:
-/// no step, whatever the longitude.
+/// `from` and `to` a whole turn apart are the same place on the globe whichever way their difference
+/// rounds: no step, whatever the longitude.
 #[test]
-fn a_whole_turn_is_no_distance_for_any_longitude() {
-    let mut s = session();
+fn a_whole_turn_is_no_distance_for_any_longitude_on_the_globe() {
+    let mut s = globe();
     let g = add(&mut s, "point", json!([[9.1, 0.0]]));
     s.mark_saved();
     let before = (coords(&s, g), s.undo_depth());
@@ -307,7 +314,7 @@ fn a_point_on_the_edge_of_a_world_projection_moves_inward() {
 /// 513.8 differ by 360 less an ulp) are still the same place: no step, no drift.
 #[test]
 fn a_whole_turn_typed_in_decimals_is_no_distance_even_when_it_does_not_subtract_to_360() {
-    let mut s = session();
+    let mut s = globe();
     let g = add(&mut s, "point", json!([[9.1, 0.0]]));
     s.mark_saved();
     let before = (coords(&s, g), s.undo_depth());
@@ -434,10 +441,10 @@ fn a_result_on_the_edge_of_a_world_drawn_once_is_refused() {
 }
 
 /// Stored longitudes don't grow with every move: past 540° (what `graphics.add` keeps) a shape is
-/// brought back by whole turns, the same place on a map that repeats the world.
+/// brought back by whole turns, the same place on the globe.
 #[test]
-fn moves_on_web_mercator_do_not_carry_the_longitudes_past_what_add_keeps() {
-    let mut s = session();
+fn moves_on_the_globe_do_not_carry_the_longitudes_past_what_add_keeps() {
+    let mut s = globe();
     let g = add(&mut s, "rectangle", json!([[170.0, 10.0], [175.0, 14.0]]));
     let mut at = 172.5;
     for _ in 0..8 {
@@ -495,10 +502,10 @@ fn a_whole_turn_typed_in_decimals_is_no_distance_on_a_world_drawn_once() {
 }
 
 /// The longitudes a move leaves are within the 540° `graphics.add` keeps, for the whole shape: a line
-/// from 530° to 539° moved east is brought back by one turn, both ends together.
+/// from 530° to 539° moved east on the globe is brought back by one turn, both ends together.
 #[test]
 fn a_shape_whose_far_end_passes_540_is_brought_back_whole() {
-    let mut s = session();
+    let mut s = globe();
     let g = add(&mut s, "line", json!([[530.0, 0.0], [539.0, 0.0]]));
     s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [0.0, 0.0], "to": [5.0, 0.0]}})).unwrap();
     let xs: Vec<f64> = coords(&s, g).iter().map(|c| c.x).collect();
@@ -558,4 +565,189 @@ fn a_long_drag_and_the_drag_back_bring_the_shape_home() {
     s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [100.0, 0.0], "to": [-100.0, 0.0]}})).unwrap();
     let home = coords(&s, g)[0];
     assert!((home.x - start.x).abs() < 1e-3 && (home.y - start.y).abs() < 1e-3, "{start:?} → {home:?}");
+}
+
+/// The rules a move keeps on every map, for every shape and every drag, instead of one case at a time.
+/// The contract itself: every vertex of a move that is made goes by what the map shows between the
+/// two places, in the map's plane (on the globe, a whole turn round it is the same place), so a point
+/// grabbed lands where it is dropped and a shape is not torn on the map it is moved on. A point at
+/// the grab is not refused where the map shows both places (but on the edge of a world drawn once,
+/// or past the latitude Web Mercator draws). A refusal writes nothing; a move that is made is one
+/// Undo step that Undo takes back and Redo puts again; what it stores is finite and within what
+/// `graphics.add` keeps; and the drag back, when it is made, brings the shape home exactly.
+#[test]
+fn every_move_keeps_the_rules_on_every_map_for_every_shape() {
+    let maps: [(Value, f64); 13] = [
+        (json!({"type": "EPSG:3857"}), 0.0),
+        (json!({"type": "EPSG:3857"}), 30.0),
+        (json!({"type": "globe"}), 0.0),
+        (json!({"type": "robinson"}), 0.0),
+        (json!({"type": "robinson", "lon_0": 150}), 0.0),
+        (json!({"type": "robinson", "lon_0": 180}), 0.0),
+        (json!({"type": "equalEarth"}), 0.0),
+        (json!({"type": "EPSG:32662"}), 0.0),
+        (json!({"type": "EPSG:3031"}), 0.0),
+        (json!({"type": "local:180,0"}), 0.0),
+        (json!({"type": "EPSG:2056"}), 30.0),
+        (json!({"type": "EPSG:32633"}), 0.0),
+        (json!({"type": "usaAlbers"}), 0.0),
+    ];
+    let shapes: [(&str, Value); 10] = [
+        ("point", json!([[9.0, 46.5]])),
+        ("point", json!([[-170.0, 80.0]])),
+        ("point", json!([[179.0, 10.0]])),
+        ("point", json!([[-350.0, 10.0]])),
+        ("line", json!([[170.0, 0.0], [178.0, 5.0]])),
+        ("rectangle", json!([[8.0, 46.0], [10.0, 47.0]])),
+        ("rectangle", json!([[178.0, 10.0], [182.0, 14.0]])),
+        ("rectangle", json!([[-182.0, 10.0], [-178.0, 14.0]])),
+        ("rectangle", json!([[100.0, -60.0], [120.0, -50.0]])),
+        ("polygon", json!([[-10.0, -84.0], [10.0, -84.0], [10.0, -80.0], [-10.0, -80.0]])),
+    ];
+    let drags: [([f64; 2], [f64; 2]); 16] = [
+        ([0.0, 0.0], [1.0, 0.0]),
+        ([9.0, 46.0], [10.0, 46.5]),
+        ([-100.0, 0.0], [100.0, 0.0]),
+        ([-100.0, 40.0], [100.0, 40.0]),
+        ([-100.0, 40.0], [-90.0, 42.0]),
+        ([179.0, 10.0], [-179.0, 10.0]),
+        ([179.0, 10.0], [181.0, 10.0]),
+        ([0.0, 0.0], [0.0, 5.0]),
+        ([170.0, 0.0], [175.0, 0.0]),
+        ([0.0, 80.0], [3.0, 80.0]),
+        ([150.0, 20.0], [-150.0, 20.0]),
+        ([10.0, 10.0], [10.000_000_001, 10.0]),
+        ([9.1, 5.0], [369.1, 5.0]),
+        ([0.0, 0.0], [180.0, 0.0]),
+        ([0.0, -70.0], [90.0, -70.0]),
+        ([0.0, -82.0], [170.0, -82.0]),
+    ];
+    let world = 2.0 * std::f64::consts::PI * rustgis_geom::MERCATOR_R;
+    let (mut broken, mut made, mut refused) = (Vec::new(), 0, 0);
+    for (map, bearing) in &maps {
+        // Each shape, and a point at the place grabbed.
+        let cases = shapes.iter().map(|(k, p)| (*k, p.clone(), false));
+        for (from, to) in &drags {
+            for (shape, points, at_grab) in cases.clone().chain(std::iter::once(("point", json!([from]), true))) {
+                let mut s = session();
+                s.run("map.projection", map).unwrap();
+                s.run("map.setBearing", &json!({"bearing": bearing})).unwrap();
+                let globe = s.map().projection == rustgis_map::globe::Projection::Globe;
+                let flat = s.map().flat();
+                let edge = match &flat {
+                    rustgis_map::projection::Flat::Custom(p) => p.edge().map(|e| e.lon),
+                    rustgis_map::projection::Flat::Mercator => None,
+                };
+                let custom = matches!(flat, rustgis_map::projection::Flat::Custom(_));
+                let Ok(r) = s.run("graphics.add", &json!({"shape": shape, "points": points})) else { continue };
+                let g = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+                let (before, depth) = (coords(&s, g), s.undo_depth());
+                let name = format!("{map} {bearing} {shape} {points} {from:?}->{to:?}");
+                let (from_c, to_c) = (Coord::new(from[0], from[1]), Coord::new(to[0], to[1]));
+                let shown = |c: Coord| flat.forward_checked(c).is_some() && (custom || c.y.abs() <= rustgis_geom::MAX_LAT);
+                let on_edge = edge.is_some_and(|e| ((to_c.x - e + 180.0).rem_euclid(360.0) - 180.0).abs() < 1e-6);
+                let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": from, "to": to}}));
+                let done = match r {
+                    Err(e) => {
+                        refused += 1;
+                        if (coords(&s, g), s.undo_depth()) != (before.clone(), depth) {
+                            broken.push(format!("{name}: a refusal wrote"));
+                        }
+                        if at_grab && shown(from_c) && shown(to_c) && !on_edge {
+                            broken.push(format!("{name}: a point at the grab refused where the map shows both places: {e}"));
+                        }
+                        continue;
+                    }
+                    Ok(done) => done,
+                };
+                let after = coords(&s, g);
+                if done["moved"] != 1 {
+                    if (after.clone(), s.undo_depth()) != (before.clone(), depth) {
+                        broken.push(format!("{name}: no distance wrote"));
+                    }
+                    continue;
+                }
+                made += 1;
+                if s.undo_depth() != depth + 1 {
+                    broken.push(format!("{name}: not one Undo step"));
+                }
+                if after.iter().any(|c| !c.x.is_finite() || !c.y.is_finite() || c.x.abs() > 540.0 + 1e-6 || c.y.abs() > 90.0) {
+                    broken.push(format!("{name}: stored out of range {after:?}"));
+                }
+                // Every vertex goes by the drag in the map's plane.
+                match flat.forward_checked(from_c).zip(flat.forward_checked(to_c)) {
+                    None => broken.push(format!("{name}: made where the map doesn't show a place of the drag")),
+                    Some((a, b)) => {
+                        for (o, n) in before.iter().zip(&after) {
+                            let (Some(o), Some(n)) = (flat.forward_checked(*o), flat.forward_checked(*n)) else {
+                                broken.push(format!("{name}: a vertex the map doesn't show {o:?} -> {n:?}"));
+                                continue;
+                            };
+                            let (mut ex, ey) = (n.x - (o.x + b.x - a.x), n.y - (o.y + b.y - a.y));
+                            if globe {
+                                ex -= world * (ex / world).round();
+                            }
+                            let reach = 2.0 * (1e-6 * n.x.abs().max(n.y.abs())).max(1e-3);
+                            if ex.abs() > reach || ey.abs() > reach {
+                                broken.push(format!("{name}: a vertex didn't go by the drag ({ex}, {ey}) {before:?} -> {after:?}"));
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Undo takes back what the move did, and Redo puts it again.
+                s.run("edit.undo", &Value::Null).unwrap();
+                if coords(&s, g) != before {
+                    broken.push(format!("{name}: undo did not restore"));
+                }
+                s.run("edit.redo", &Value::Null).unwrap();
+                if coords(&s, g) != after {
+                    broken.push(format!("{name}: redo did not put it again"));
+                }
+                // The drag back, when it is made, brings the shape home.
+                if s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": to, "to": from}})).is_ok() {
+                    let home = coords(&s, g);
+                    let same = home.len() == before.len()
+                        && home.iter().zip(&before).all(|(h, b)| (h.x - b.x).abs() < 1e-3 && (h.y - b.y).abs() < 1e-3);
+                    if !same {
+                        broken.push(format!("{name}: not home after the drag back {before:?} -> {home:?}"));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("moves made {made}, refused {refused}, broken {}", broken.len());
+    assert!(broken.is_empty(), "{} of the rules broken:\n{}", broken.len(), broken.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+}
+
+/// Flat Web Mercator draws a graphic once, at the longitude it is stored at, and each longitude at its
+/// own place (the map pans past 180°, where a cursor reports 181°): a drag of more than half a turn,
+/// from the Americas to Asia on the world view, lands where it is dropped, not a world west of it.
+#[test]
+fn a_long_drag_on_flat_web_mercator_lands_where_it_is_dropped() {
+    let mut s = session();
+    let g = add(&mut s, "rectangle", json!([[-110.0, 30.0], [-90.0, 45.0]]));
+    let before = coords(&s, g);
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [-100.0, 40.0], "to": [100.0, 40.0]}})).unwrap();
+    let after = coords(&s, g);
+    assert!(
+        after.iter().zip(&before).all(|(b, a)| (b.x - a.x - 200.0).abs() < 1e-6 && (b.y - a.y).abs() < 1e-6),
+        "{before:?} -> {after:?}"
+    );
+    // A cursor past the seam reports 181°: the point grabbed at 179° lands there.
+    let p = add(&mut s, "point", json!([[179.0, 10.0]]));
+    s.run("graphics.edit", &json!({"layer": p.0, "row": p.1, "move": {"from": [179.0, 10.0], "to": [181.0, 10.0]}})).unwrap();
+    assert!((coords(&s, p)[0].x - 181.0).abs() < 1e-6, "{:?}", coords(&s, p));
+}
+
+/// On flat Web Mercator a whole turn is a world away on the screen: a move that would carry a graphic
+/// past the 540° `graphics.add` keeps is refused, not brought back a world from where it was dropped.
+#[test]
+fn a_move_past_540_on_flat_web_mercator_is_refused() {
+    let mut s = session();
+    let g = add(&mut s, "line", json!([[530.0, 0.0], [539.0, 0.0]]));
+    let before = (coords(&s, g), s.undo_depth());
+    let err = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [0.0, 0.0], "to": [5.0, 0.0]}})).unwrap_err();
+    assert!(err.contains("past 540"), "{err}");
+    assert_eq!((coords(&s, g), s.undo_depth()), before);
 }
