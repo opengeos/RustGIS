@@ -519,7 +519,8 @@ fn solid_dashes_text(name: &str, n: u32) -> String {
 }
 
 /// A line of the layer being drawn ([`layer`]) had marks left out, past what a stroke draws on a
-/// line ([`crate::line_markers::MAX_MARKS`]): on the map, or past its edge for its drop shadow.
+/// line ([`crate::line_markers::MAX_MARKS`]): on the map, or past its edge for its drop shadow or
+/// outer glow.
 /// Its callers call it once for a line however many of its strokes, or of its symbol levels, left
 /// marks out, and not for a selected line's highlight, which draws the line again: the notice
 /// counts lines. A line of a layer wholly transparent is counted only when selected, as only its
@@ -545,39 +546,41 @@ fn note_capped_marks(name: Option<&str>, n: u32) {
     note(
         key,
         format!(
-            "{name}: {n} line(s) have more marks than are drawn, as a stroke draws at most {},{:03} marks on a line, those past the map's edge for a drop shadow included; zooming in, or a longer interval between marks placed at an interval, may draw them all",
+            "{name}: {n} line(s) have more marks than are drawn, as a stroke draws at most {},{:03} marks on a line, those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all",
             max / 1000,
             max % 1000
         ),
     );
 }
 
-/// Layer `name`'s drop shadow (#3734) wasn't drawn: the pictures it is cast with couldn't be
-/// allocated.
-pub(crate) fn shadow_left_out(name: &str) {
+/// Layer `name`'s drop shadow or outer glow (#3734), `what` ([`crate::shadow::Beneath::what`]),
+/// wasn't drawn: the pictures it is cast with couldn't be allocated.
+pub(crate) fn shadow_left_out(name: &str, what: &str) {
+    let (isnt, it_is) = if what.contains(" and ") { ("aren't", "they are") } else { ("isn't", "it is") };
     note(
         format!("{name} shadow"),
         format!(
-            "{name}: its drop shadow isn't drawn, as there isn't memory for the pictures it is cast with; a smaller export or view may draw it"
+            "{name}: its {what} {isnt} drawn, as there isn't memory for the pictures {it_is} cast with; a smaller export or view may draw it"
         ),
     );
 }
 
-/// Layer `name`'s heat map casts no drop shadow (#3734) from its heat just past the map's edge:
-/// the grid over the pad round the map couldn't be held, and a point's heat reaches the pad.
-pub(crate) fn heat_shadow_short(name: &str) {
+/// Layer `name`'s heat map casts no drop shadow or outer glow (#3734), `what`, from its heat just
+/// past the map's edge: the grid over the pad round the map couldn't be held, and a point's heat
+/// reaches the pad.
+pub(crate) fn heat_shadow_short(name: &str, what: &str) {
     note(
         format!("{name} shadow heat"),
         format!(
-            "{name}: its heat just past the map's edge casts no drop shadow, as there isn't memory for it; a smaller export or view may draw it"
+            "{name}: its heat just past the map's edge casts no {what}, as there isn't memory for it; a smaller export or view may draw it"
         ),
     );
 }
 
 /// Layer `name`'s extrusions, stood up in a tilted view apart from its flat drawing, cast none of
-/// its drop shadow (#3734).
-pub(crate) fn shadow_not_stood_up(name: &str) {
-    note(format!("{name} shadow tilted"), format!("{name}: its extrusions cast no drop shadow in a tilted view; the flat map draws it"));
+/// its drop shadow or outer glow (#3734), `what`.
+pub(crate) fn shadow_not_stood_up(name: &str, what: &str) {
+    note(format!("{name} shadow tilted"), format!("{name}: its extrusions cast no {what} in a tilted view; the flat map draws it"));
 }
 
 /// Layer `name`'s clusters or displaced groups (#882 piece 8c) left `n` of its points ungrouped,

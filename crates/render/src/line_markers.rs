@@ -294,7 +294,7 @@ pub(crate) enum Pass {
 /// the strokes.
 ///
 /// Gives whether marks that show were left out past [`MAX_MARKS`] (#4079): on the map, or past its
-/// edge where they cast its drop shadow.
+/// edge where they cast its drop shadow or outer glow.
 #[expect(clippy::too_many_arguments, reason = "the marks, the stroke they come with and the pass they are drawn in")]
 pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], m: &LineMarkers, color: Rgba, width: f32, offset: f32, ppp: f32, pass: Pass) -> bool {
     let picture = drawn_picture(m);
@@ -572,7 +572,7 @@ mod tests {
         let none = Vec::<String>::new();
         assert_eq!(said(&[5], false, false, true, &[]), none);
         // Two lines of 25,000 marks and one of 1,000: two lines said, in one notice.
-        let capped = "line: 2 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
+        let capped = "line: 2 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
         assert_eq!(said(&[125, 5, 125], false, false, true, &[]), vec![capped.to_string()]);
         // Still one each with two strokes of marks, drawn together or a level at a time with the
         // first line's highlight over it: not one a stroke, a level or a drawing.

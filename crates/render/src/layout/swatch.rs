@@ -375,7 +375,7 @@ mod tests {
         };
         let none = Vec::<String>::new();
         assert_eq!(said(1_000.0, 1.0, (10.0, 10.0)), none);
-        let capped = "Lines outside any layer: 1 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
+        let capped = "Lines outside any layer: 1 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
         assert_eq!(said(100_000.0, 1.0, (10.0, 10.0)), vec![capped.to_string()]);
         assert_eq!(said(100_000.0, 0.0, (10.0, 10.0)), none);
         // Past the left edge, about 27,000 of its marks still on the canvas: said. Past the right
