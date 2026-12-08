@@ -13,7 +13,8 @@ pub(crate) struct Window;
 
 /// The Format pane's width beside the sheet, as the main window's right pane opens.
 const FORMAT_WIDTH: f32 = 320.0;
-/// The narrowest it is, as the main window's right pane: wider than any one of its controls.
+/// The narrowest it is where the window has the room, as the main window's right pane: wider
+/// than any one of its controls.
 const FORMAT_MIN: f32 = 260.0;
 
 impl crate::detach::Part for Window {
@@ -65,9 +66,11 @@ impl crate::detach::Part for Window {
             .fill(t.pane)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                // The pane first, so the sheet takes the room left of it: at most half the window,
-                // but never under `FORMAT_MIN`, as the main window's right pane. A window squeezed
-                // into a small view (the browser's) gives the sheet less instead.
+                // The pane first, so the sheet takes the room left of it: half the window at most,
+                // but at least `FORMAT_MIN`, as the main window's right pane, while the window has
+                // that much room, even if that is more than half. A window squeezed into a small
+                // view (the browser's) gives the sheet less, and below `FORMAT_MIN` gives the pane
+                // all of it and the sheet none.
                 let room = ui.available_width();
                 let max = (room / 2.0).max(FORMAT_MIN).min(room);
                 egui::Panel::right("layout_window_format")
