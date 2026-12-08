@@ -2957,7 +2957,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                                 app.ws.task_step = 0;
                                 // An edit open on another task's step mustn't be saved into this one.
                                 app.ws.task_edit = None;
-                                app.ui.right = Some(RightPane::Tasks);
+                                app.ui.open_right(RightPane::Tasks);
                             }
                             resp.context_menu(|ui| {
                                 if ui.button(tl!("Run All Steps")).clicked() {
