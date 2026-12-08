@@ -19,6 +19,8 @@ Read the brief and inspect the available layers and fields, then pick one mode a
   for a wall, or an atlas page. The map carries the page: a short plain or evocative title,
   at most three lines of other text plus the source line, a legend only when the map can't
   be read without one, no headline figures.
+- When a brief asks for both, such as a wall poster that compares regions, make an
+  infographic with the art print's restraint, unless the brief stresses a minimal print.
 
 Either way, look for the spatial pattern worth showing, such as a cluster, a change over
 time, or a difference between places, and bring in a second layer when it helps the reader
@@ -45,9 +47,11 @@ named source or a calculation from the data.
   the highest classes. Increase width and brightness with the measure. Enable
   `layer.strokeLevels` and give the halos lower `level`s than the cores across classes so
   the cores stay legible at junctions.
-- **Dense points**. Small bright markers with `layer.blend` set to `screen` show accumulation
-  on dark ground. When the marks merge into a mass, use `layer.aggregation` and say what the
-  bins measure. For a light ground, try translucent marks.
+- **Dense points**. Small bright translucent markers glow on dark ground, and `layer.blend`
+  set to `screen` lightens the layer against it. Screen applies to the layer as a whole, so
+  overlapping markers within it don't add up: when how many points fall in a place matters,
+  or the marks merge into a mass, use `layer.aggregation` and say what the bins measure. For
+  a light ground, try translucent marks.
 - **Texture**. Reach for `layer.fillLayers` for a texture tied to the subject, such as a
   shapeburst along coasts. Use `layer.mask` to keep an effect inside the study area.
 
@@ -102,7 +106,8 @@ named source or a calculation from the data.
   and `text` labels. Pick a common zero baseline and a positive scale maximum at least as
   large as the largest value. Set bar length to available length × value ÷ scale maximum.
   For columns, set `h` to that length and `y` to baseline minus `h`. Label values and units,
-  placing a zero label at the baseline. Reuse the map's accent on the bar that supports the title.
+  placing a zero label at the baseline. Draw no rectangle for a zero value: a rectangle
+  needs a height above zero. Reuse the map's accent on the bar that supports the title.
 
 ## 6. Look, fix, look again
 
