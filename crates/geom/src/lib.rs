@@ -663,15 +663,12 @@ fn pole_sine(lat1: f64, lat2: f64) -> Option<f64> {
 /// Heap scratch for measuring one ring, counting each buffer with the caller's allocator
 /// estimate. With full turns, the outer step list and the ambiguity check's list can both
 /// remain live while the authalic calculation builds another list and its candidates.
-pub fn wgs84_ring_scratch_bytes(ring: &[Coord], reproject: bool, block: impl Fn(usize) -> usize) -> usize {
-    if ring.len() < 3 {
+pub fn wgs84_ring_scratch_bytes(vertices: usize, block: impl Fn(usize) -> usize) -> usize {
+    if vertices < 3 {
         return 0;
     }
-    let steps = block(ring.len().saturating_mul(size_of::<(f64, bool)>()));
-    if !reproject && ring_has_short_lon_steps(ring) {
-        return steps.saturating_mul(2);
-    }
-    let candidates = block(ring.len().saturating_mul(size_of::<(f64, Option<f64>)>()));
+    let steps = block(vertices.saturating_mul(size_of::<(f64, bool)>()));
+    let candidates = block(vertices.saturating_mul(size_of::<(f64, Option<f64>)>()));
     steps.saturating_mul(3).saturating_add(candidates)
 }
 

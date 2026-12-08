@@ -2288,9 +2288,9 @@ pub(crate) fn layer_calculation_bytes(
     p: &Json,
     budget: &mut crate::undo_memory::Budget,
     below: u64,
-) -> Option<u64> {
+) -> rustgis_data::Result<Option<u64>> {
     if layer.edit_versions().is_some() || layer.time.is_some() {
-        return None;
+        return Ok(None);
     }
     calculation_bytes(&layer.dataset, p, Some(&layer.selection), budget, below)
 }
@@ -2302,10 +2302,10 @@ pub(crate) fn calculation_bytes(
     selection: Option<&[usize]>,
     budget: &mut crate::undo_memory::Budget,
     below: u64,
-) -> Option<u64> {
-    let field = field_in(&ds.fields, ps(p, "field")?).ok()??;
-    if ds.fields.get(field)?.ty == FieldType::Text {
-        return None;
+) -> rustgis_data::Result<Option<u64>> {
+    let Some(field) = ps(p, "field").and_then(|name| field_in(&ds.fields, name).ok().flatten()) else { return Ok(None) };
+    if ds.fields.get(field).is_none_or(|field| field.ty == FieldType::Text) {
+        return Ok(None);
     }
     let n = selection.filter(|rows| !rows.is_empty()).map_or(ds.features.len(), |rows| rows.len());
     let buffer = |item: usize| crate::undo_memory::block(n.saturating_mul(item));
@@ -2315,23 +2315,26 @@ pub(crate) fn calculation_bytes(
     let result_buffers = rows.saturating_add(results);
     let write_buffers = changes.saturating_add(results.max(rows));
     if (result_buffers.max(write_buffers) as u64) >= below {
-        return None;
+        return Ok(None);
     }
     // The initial row indexes are consumed by evaluate. Layer rules collect their own after
     // the result buffer is gone; the larger of the two can overlap the column and changes.
     let column = ds.features.column_write_bytes(field, |piece| budget.piece_bytes(&piece));
     let write_peak = column.saturating_add(write_buffers);
-    if write_peak as u64 >= below {
-        return None;
-    }
-    // Scan the expression's inputs only while an estimate smaller than the row copy is possible.
-    let scratch = calculation_scratch(ds, ps(p, "expression")?.trim())?;
-    Some(write_peak.max(result_buffers.saturating_add(scratch)) as u64)
+    let Some(expression) = ps(p, "expression").filter(|_| (write_peak as u64) < below) else {
+        return Ok(None);
+    };
+    // Scan the expression's inputs only while a smaller estimate can still fit.
+    let scratch_limit = below.saturating_sub(result_buffers as u64);
+    let Some(scratch) = calculation_scratch(ds, expression.trim(), scratch_limit)? else {
+        return Ok(None);
+    };
+    Ok(Some(write_peak.max(result_buffers.saturating_add(scratch)) as u64))
 }
 
 /// Check the expression tree without running the area validation pass. The evaluator borrows or
 /// copies fixed-width values. Measurements process one geometry at a time.
-fn calculation_scratch(ds: &Dataset, text: &str) -> Option<usize> {
+fn calculation_scratch(ds: &Dataset, text: &str, below: u64) -> rustgis_data::Result<Option<usize>> {
     use rustgis_data::query::{Expr, Var, parse_fields};
 
     fn numeric(e: &Expr, fields: &mut std::collections::BTreeSet<usize>, measure: &mut Option<rustgis_data::Measure>) -> bool {
@@ -2357,9 +2360,9 @@ fn calculation_scratch(ds: &Dataset, text: &str) -> Option<usize> {
     let mut measure = None;
     // The legacy calculator can interpret these literals as existing fields.
     if ["true", "false", "null"].iter().any(|name| ds.field_index(name).is_some())
-        || !numeric(&parse_fields(text, ds).ok()?, &mut fields, &mut measure)
+        || !parse_fields(text, ds).is_ok_and(|e| numeric(&e, &mut fields, &mut measure))
     {
-        return None;
+        return Ok(None);
     }
     if measure == Some(rustgis_data::Measure::Area) {
         // If area validation fails, the legacy calculator may read a field or quoted text.
@@ -2371,22 +2374,38 @@ fn calculation_scratch(ds: &Dataset, text: &str) -> Option<usize> {
                 || operand.parse::<f64>().is_ok_and(f64::is_finite)
                 || Calc::field(ds, operand).is_some()
         }) {
-            return None;
+            return Ok(None);
         }
     }
     for field in fields {
-        if !ds.fields.get(field)?.ty.is_numeric()
-            || ds.features.column(field).any(|value| !matches!(value, Value::Null | Value::Int(_) | Value::Float(_)))
-        {
-            return None;
+        if !ds.fields.get(field).is_some_and(|field| field.ty.is_numeric()) {
+            return Ok(None);
+        }
+        for (i, value) in ds.features.column(field).enumerate() {
+            if i.is_multiple_of(1024) {
+                rustgis_data::progress::check()?;
+            }
+            if !matches!(value, Value::Null | Value::Int(_) | Value::Float(_)) {
+                return Ok(None);
+            }
         }
     }
-    Some(if measure.is_some() {
+    let mut scratch = 0;
+    if measure.is_some() {
         let reproject = ds.coord_crs() != rustgis_data::raster::Crs::LonLat;
-        ds.features.rows().filter_map(|row| row.geometry()).map(|g| g.wgs84_measure_scratch_bytes(reproject)).max().unwrap_or(0)
-    } else {
-        0
-    })
+        for (i, row) in ds.features.rows().enumerate() {
+            if i.is_multiple_of(1024) {
+                rustgis_data::progress::check()?;
+            }
+            if let Some(geometry) = row.geometry() {
+                scratch = scratch.max(geometry.wgs84_measure_scratch_bytes(reproject)?);
+                if scratch as u64 >= below {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(scratch))
 }
 
 /// Sets a field from an expression, on the selected rows or all of them (all of a standalone

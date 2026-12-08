@@ -2587,11 +2587,13 @@ impl Session {
                     .all(|map| map.layers.iter().all(|layer| layer.design.is_empty()))
             {
                 match table {
-                    Some(t) => self.project.table(t).and_then(|t| cmd::edit::calculation_bytes(&t.dataset, params, None, budget, below)),
-                    None => edit_layer.and_then(|l| cmd::edit::layer_calculation_bytes(l, params, budget, below)),
+                    Some(t) => {
+                        self.project.table(t).map_or(Ok(None), |t| cmd::edit::calculation_bytes(&t.dataset, params, None, budget, below))
+                    }
+                    None => edit_layer.map_or(Ok(None), |l| cmd::edit::layer_calculation_bytes(l, params, budget, below)),
                 }
             } else {
-                None
+                Ok(None)
             }
         };
         let target = match table {
@@ -2625,13 +2627,9 @@ impl Session {
                 prepared_column_bytes,
                 stamp: self.history_stamp(),
             })),
-            Err(undo_memory::NoRoom { held, usable, free, calculation }) => {
-                let (why, charge) = match calculation {
-                    Some(bytes) => ("the edit needs working memory for the calculation and its Undo snapshot", bytes),
-                    None => (why, full_copy),
-                };
-                let size = undo_memory::size_said(charge);
-                let held_by = if calculation.is_some() { "the open layers, tables and history" } else { "the open layers and tables" };
+            Err(undo_memory::RoomError::Estimate(err)) => Err(err.to_string()),
+            Err(undo_memory::RoomError::NoRoom { held, usable, free }) => {
+                let size = undo_memory::size_said(full_copy);
                 match free {
                     Some(free) => Err(format!(
                         "{label}: not enough memory to edit {name}: {why} (about {size}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
@@ -2639,7 +2637,7 @@ impl Session {
                         undo_memory::size_said(self.undo_memory.memory.map_or(0, rustgis_data::memory::margin)),
                     )),
                     None => Err(format!(
-                        "{label}: not enough memory to edit {name}: {why} (about {size}), and {held_by} already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
+                        "{label}: not enough memory to edit {name}: {why} (about {size}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
                         undo_memory::size_said(held),
                         undo_memory::size_said(usable),
                     )),

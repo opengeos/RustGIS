@@ -650,9 +650,9 @@ impl Budget {
         undo: &mut Vec<Step>,
         redo: &mut Vec<Step>,
         copy: u64,
-        calculation: impl FnOnce(&mut Self, u64) -> Option<u64>,
+        calculation: impl FnOnce(&mut Self, u64) -> rustgis_data::Result<Option<u64>>,
         state: u64,
-    ) -> Result<(Option<Aside>, u64), NoRoom> {
+    ) -> Result<(Option<Aside>, u64), RoomError> {
         let Some(memory) = self.memory else { return Ok((None, copy)) };
         let Some(usable) = rustgis_data::memory::usable(Some(memory)) else { return Ok((None, copy)) };
         let running = self.in_flight.load(Ordering::Relaxed);
@@ -670,25 +670,23 @@ impl Budget {
         if fits(before, copy) {
             return Ok((None, copy));
         }
+        // The largest copy that fits beside everything held now.
+        let room = usable.saturating_sub(before.saturating_add(running));
+        let room = free.map_or(room, |free| room.min(free.saturating_sub(margin)));
         // The Undo snapshot also clones the live project's owned buffers, including selections.
         let snapshot = live_buffers as u64;
-        if let Some(charge) =
-            calculation(self, copy.saturating_sub(snapshot)).map(|bytes| bytes.saturating_add(snapshot)).filter(|&bytes| bytes < copy)
+        let below = copy.min(room.saturating_add(1)).saturating_sub(snapshot);
+        if below > 0
+            && let Some(bytes) = calculation(self, below).map_err(RoomError::Estimate)?
+            && bytes < below
         {
-            if fits(before, charge) {
-                return Ok((None, charge));
-            }
-            let free = if planned(before, charge) { free } else { None };
-            return Err(NoRoom { held: before.saturating_add(running), usable, free, calculation: Some(charge) });
+            return Ok((None, bytes.saturating_add(snapshot)));
         }
         let open = self.held_with_live_buffers(live, &[], &[], live_buffers);
         if !fits(open, copy) {
             let free = if planned(open, copy) { free } else { None };
-            return Err(NoRoom { held: open.saturating_add(running), usable, free, calculation: None });
+            return Err(RoomError::NoRoom { held: open.saturating_add(running), usable, free });
         }
-        // The largest copy that fits beside everything held now.
-        let room = usable.saturating_sub(before.saturating_add(running));
-        let room = free.map_or(room, |free| room.min(free.saturating_sub(margin)));
         let mut aside = Aside { room, ..Aside::default() };
         while !fits(self.held_with_live_buffers(live, undo, redo, live_buffers), copy) {
             if !redo.is_empty() {
@@ -785,16 +783,10 @@ pub(crate) fn free_on_copy(slot: &AsideSlot) -> Box<dyn FnOnce()> {
     Box::new(move || drop(slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()))
 }
 
-/// Why the allocation cannot fit ([`Budget::make_room`]): what RustGIS holds (including edits
-/// in flight and any history this edit must retain), what it plans to use, and what the computer
-/// has free when that is what refuses it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NoRoom {
-    pub(crate) held: u64,
-    pub(crate) usable: u64,
-    pub(crate) free: Option<u64>,
-    /// Calculation peak used for admission.
-    pub(crate) calculation: Option<u64>,
+/// Before a copy starts, its estimate was interrupted or the full copy could not fit.
+pub(crate) enum RoomError {
+    Estimate(rustgis_data::DataError),
+    NoRoom { held: u64, usable: u64, free: Option<u64> },
 }
 
 /// A background edit's copy, counted as held while it runs ([`Budget::reserve`]).
@@ -1724,7 +1716,7 @@ mod tests {
                 // An empty selection processes every row. That no longer fits this budget.
                 s.map_mut().layers[0].selection.clear();
                 let err = read_land(&mut s, read).unwrap_err();
-                assert!(err.contains("working memory"), "{err}");
+                assert!(err.contains("the edit copies its rows"), "{err}");
                 assert_eq!(s.undo_depth(), 0);
                 assert!(s.map().layers[0].dataset.features.shares(&before));
                 s.map_mut().layers[0].selection = vec![0];
@@ -1814,7 +1806,7 @@ mod tests {
     }
 
     #[test]
-    fn calculate_field_refuses_if_only_releasing_history_would_make_room() {
+    fn calculate_field_numeric_falls_back_to_the_full_copy_history_release() {
         let mut s = session(64 << 10);
         let field = s.map_mut().layers[0].dataset.ensure_field("score", FieldType::Double);
         s.undo_memory.limit = 1 << 30;
@@ -1822,23 +1814,22 @@ mod tests {
         for c in 'b'..='m' {
             edit(&mut s, &c.to_string().repeat(64 << 10));
         }
-        s.run("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.undo_depth(), 11);
-        assert!(s.can_redo());
+        assert_eq!(s.undo_depth(), 12);
 
         let open = s.undo_memory.held(&s.project, &[], &[]);
-        let with_history = s.undo_memory.held(&s.project, &s.undo, &s.redo);
-        let usable = open + (16 << 10);
-        assert!(with_history > usable);
+        let held = s.undo_memory.held(&s.project, &s.undo, &s.redo);
         let rows = s.map().layers[0].dataset.features.clone();
-        assert!(open + s.undo_memory.rows_bytes(&rows) > usable);
-        s.undo_memory.memory = Some((usable * 4).div_ceil(3));
+        assert!(open + s.undo_memory.rows_bytes(&rows) < held);
+        // No edit fits beside the history as it stands, but main's copy fits after release.
+        s.undo_memory.memory = Some((held * 4).div_ceil(3));
+        let mark = s.notice_mark();
         let p = json!({"layer": "rows", "field": "score", "expression": "2.5"});
-        let err = s.run("edit.calculateField", &p).unwrap_err();
+        s.run("edit.calculateField", &p).unwrap();
 
-        assert!(err.contains("layers, tables and history"), "{err}");
-        assert_eq!(s.undo_depth(), 11);
-        assert!(s.can_redo());
+        assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Float(2.5));
+        assert!(s.undo_depth() < 13);
+        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("dropped to make room for edits")));
+        s.run("edit.undo", &json!({})).unwrap();
         assert!(s.map().layers[0].dataset.features.shares(&rows));
         assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Null);
     }
@@ -1888,12 +1879,12 @@ mod tests {
         use rustgis_data::Geometry;
         use rustgis_geom::Coord;
 
-        for longitude in [180.0, 10.0] {
+        for (longitude, rings_half_len) in [(180.0, 2048), (10.0, 1024)] {
             let mut s = session(1 << 20);
             let layer = &mut s.map_mut().layers[0];
             layer.dataset.geometry_type = GeometryType::Polygon;
             let field = layer.dataset.ensure_field("score", FieldType::Double);
-            let latitudes = (0..2048).map(|i| -90.0 + 180.0 * f64::from(i) / 2047.0);
+            let latitudes = (0..rings_half_len).map(|i| -90.0 + 180.0 * f64::from(i) / f64::from(rings_half_len - 1));
             let ring =
                 latitudes.clone().map(|y| Coord::new(-longitude, y)).chain(latitudes.rev().map(|y| Coord::new(longitude, y))).collect();
             layer.dataset.features.set_geometry(0, Some(Geometry::Polygon(vec![vec![ring]])));
@@ -1904,10 +1895,18 @@ mod tests {
             let p = json!({"layer": "rows", "field": "score", "expression": "$perimeter"});
             if longitude == 180.0 {
                 let err = s.run("edit.calculateField", &p).unwrap_err();
-                assert!(err.contains("working memory for the calculation"), "{err}");
+                assert!(err.contains("the edit copies its rows"), "{err}");
                 assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Null);
                 assert_eq!(s.undo_depth(), 0);
             } else {
+                let control = rustgis_analysis::control::Control::cancelled_at_look(1);
+                let err = rustgis_analysis::run_under("Calculate Field", &control, || {
+                    let layer = s.map().layers[0].id;
+                    s.room_for_edit("edit.calculateField", true, "Calculate Field", Some(layer), None, &p).map(|_| ())
+                })
+                .unwrap_err();
+                assert!(err.contains("was cancelled"), "{err}");
+                assert_eq!(s.undo_depth(), 0);
                 s.run("edit.calculateField", &p).unwrap();
                 assert!(s.map().layers[0].dataset.features.value(0, field).as_f64().unwrap() > 0.0);
             }
