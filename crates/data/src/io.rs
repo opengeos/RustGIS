@@ -2308,7 +2308,8 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                 if let Some(error) = scan.refused.take() {
                     return Err(error);
                 }
-                // The streaming deserializer has released its key scratch.
+                // Only the returned root members remain live. The sink's running
+                // total also included the deserializer's now-released key scratch.
                 scan.direct.make_room(limit, geojson_object_bytes(&rest).saturating_add(allocation_block(name.len())));
                 if let DirectGeoJson::Building(columns) = &scan.direct
                     && !columns.fits_schema(&scan.summary.schema)
@@ -2603,7 +2604,14 @@ struct RootInput<'a> {
 impl<'a> RootInput<'a> {
     fn next_key(&self) -> Option<(&'a [u8], Option<usize>)> {
         let bytes = self.text.as_bytes();
-        let key = self.next + bytes.get(self.next..)?.iter().position(|b| !b.is_ascii_whitespace() && !matches!(b, b'{' | b','))?;
+        let non_space = |b: &u8| !matches!(b, b' ' | b'\n' | b'\r' | b'\t');
+        let separator = self.next + bytes.get(self.next..)?.iter().position(non_space)?;
+        let expected = if self.next == 0 { b'{' } else { b',' };
+        if bytes.get(separator) != Some(&expected) {
+            return None;
+        }
+        let after_separator = separator + 1;
+        let key = after_separator + bytes.get(after_separator..)?.iter().position(non_space)?;
         if bytes.get(key) != Some(&b'"') {
             return None;
         }
@@ -2687,7 +2695,8 @@ fn json_string_end(bytes: &[u8], mut at: usize) -> Option<usize> {
 /// and decoded escape to its scratch vector, which also retains its prior capacity.
 fn json_root_key_workspace(mut raw: &[u8], mut capacity: usize, closed: bool) -> (usize, usize, usize) {
     let mut peak = allocation_block(capacity);
-    let Some(mut escape) = raw.iter().position(|&b| b == b'\\') else {
+    let special = |&b: &u8| b == b'\\' || b < b' ';
+    let Some(mut escape) = raw.iter().position(special) else {
         return (if closed { raw.len() } else { 0 }, capacity, peak);
     };
     let mut len = 0usize;
@@ -2702,21 +2711,33 @@ fn json_root_key_workspace(mut raw: &[u8], mut capacity: usize, closed: bool) ->
     };
     let hex = |bytes: &[u8]| bytes.iter().try_fold(0_u32, |n, &b| char::from(b).to_digit(16).map(|digit| n * 16 + digit));
     loop {
+        if raw.get(escape) != Some(&b'\\') {
+            return (0, capacity, peak);
+        }
         append(escape, escape);
         let tail = raw.get(escape + 1..).unwrap_or_default();
-        let (encoded, decoded) = if tail.first() == Some(&b'u') {
-            match tail.get(1..5).and_then(hex) {
-                Some(0xd800..=0xdbff) => (11, 4),
-                Some(cp) => (5, char::from_u32(cp).map_or(3, char::len_utf8)),
-                None => (5, 3),
-            }
-        } else {
-            (1, usize::from(!tail.is_empty()))
+        let (encoded, decoded) = match tail.first() {
+            Some(b'u') => match tail.get(1..5).and_then(hex) {
+                Some(0xd800..=0xdbff) => {
+                    let low = tail.get(5..).and_then(|pair| pair.strip_prefix(br"\u")).and_then(|digits| digits.get(..4)).and_then(hex);
+                    if !matches!(low, Some(0xdc00..=0xdfff)) {
+                        return (0, capacity, peak);
+                    }
+                    (11, 4)
+                }
+                Some(cp) => match char::from_u32(cp) {
+                    Some(ch) => (5, ch.len_utf8()),
+                    None => return (0, capacity, peak),
+                },
+                None => return (0, capacity, peak),
+            },
+            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => (1, 1),
+            _ => return (0, capacity, peak),
         };
         // Serde reserves space for four bytes before writing a non-ASCII code point.
         append(decoded, if decoded > 1 { 4 } else { decoded });
         raw = tail.get(encoded..).unwrap_or_default();
-        let Some(next) = raw.iter().position(|&b| b == b'\\') else {
+        let Some(next) = raw.iter().position(special) else {
             // Serde reaches EOF without copying a final run when there is no closing quote.
             if closed {
                 append(raw.len(), raw.len());
@@ -2771,6 +2792,7 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                 return Err(serde::de::Error::custom("GeoJSON root member"));
             }
             if key == "features" {
+                // Release the owned name before scanning the feature array.
                 drop(key);
                 if budgeted && let Err(error) = self.sink.root_workspace(root_bytes.saturating_add(allocation_block(key_scratch))) {
                     *self.failure = Some(error);
@@ -10219,6 +10241,27 @@ mod tests {
             let expected = serde_json::from_str::<Json>(&text).unwrap_err();
             assert!(expected.is_eof());
             let error = read_geojson_with_limit(&text, "key", 1024).unwrap_err();
+            assert_eq!(error.to_string(), format!("GeoJSON: {expected}"));
+        }
+    }
+
+    #[test]
+    fn geojson_reports_a_bad_separator_before_sizing_the_next_key() {
+        let text = format!(r#"{{"type":"FeatureCollection",,"{}":false}}"#, "x".repeat(4096));
+        let expected = serde_json::from_str::<Json>(&text).unwrap_err();
+        assert!(expected.is_syntax());
+        let error = read_geojson_with_limit(&text, "key", 1024).unwrap_err();
+        assert_eq!(error.to_string(), format!("GeoJSON: {expected}"));
+    }
+
+    #[test]
+    fn geojson_reports_eof_before_reserving_an_incomplete_unicode_escape() {
+        let prefix = r"\n".repeat(8189);
+        for suffix in [r"\u", r"\ud83d\udc"] {
+            let text = format!(r#"{{"{prefix}{suffix}"#);
+            let expected = serde_json::from_str::<Json>(&text).unwrap_err();
+            assert!(expected.is_eof());
+            let error = read_geojson_with_limit(&text, "key", 20 << 10).unwrap_err();
             assert_eq!(error.to_string(), format!("GeoJSON: {expected}"));
         }
     }
