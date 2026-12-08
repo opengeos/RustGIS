@@ -508,6 +508,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-element-rotation", command_uses_element_rotation),
     ("layout-grid-halo", command_uses_grid_halo),
     ("layout-grid-labels-outside", command_puts_grid_labels_outside),
+    ("layout-grid-step-y", command_gives_grid_step_y),
     ("blank-paper", command_uses_blank_paper),
     ("blank-paper-white", command_uses_white_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
@@ -544,6 +545,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-stack", command_stacks_labels),
     ("label-shrink", command_shrinks_labels),
     ("layer-raster-mask", command_masks_by_raster),
+    ("layer-shadow", command_casts_shadow),
     ("tile-resampling", command_resamples_tiles),
     ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
@@ -760,6 +762,16 @@ fn command_sets_layer_credit(id: &str, params: &Value) -> bool {
     match id {
         "layer.credit" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_layer_credit)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.shadow` step, whatever it sets (a shadow or none): an older reader has no such
+/// command, so the step would fail where it runs (#3734).
+fn command_casts_shadow(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.shadow" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_shadow)),
         _ => false,
     }
 }
@@ -2077,6 +2089,27 @@ fn command_uses_grid_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+fn grids_with_step_y(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.grid_has_step_y()
+}
+
+/// A layout command that gives a grid a step across (`stepY`, in a grid's own keys or a `"grid"`
+/// object): an older reader ignores or refuses it and draws one step both ways. Any value but
+/// `null` counts, 0 too, which an older reader doesn't read either.
+fn command_gives_grid_step_y(id: &str, params: &Value) -> bool {
+    let gives = |p: &Value| p.get("stepY").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            // (Even with "off": an older reader refuses an unknown key before it reads that.)
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid")) && gives(params)
+        }
+        "layout.update" | "layout.publication" => params.get("grid").is_some_and(gives),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"step_y"], grids_with_step_y),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_gives_grid_step_y)),
+        _ => false,
+    }
+}
+
 fn grids_with_labels_outside(e: &rustgis_map::layout::Element) -> bool {
     e.kind.grid_has_outside_position()
 }
@@ -2634,6 +2667,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (grib_rows(layer), "grib-rows-source"),
         // Masked by a raster's values (#3147): an older reader would draw it whole and save it so.
         (layer.raster_mask.is_some(), "layer-raster-mask"),
+        // A drop shadow (#3734): an older reader would draw the layer without it and save it so.
+        (layer.shadow.is_some(), "layer-shadow"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
         (raster_scaled(layer), "raster-scaled"),
@@ -2675,6 +2710,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
+    let mut shadow = false;
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -2752,6 +2788,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         rows |= map.layers.iter().any(grib_rows);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
+        shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
         scaled |= map.layers.iter().any(raster_scaled);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
@@ -2791,6 +2828,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (zarr, "zarr-window"),
         (rows, "grib-rows-source"),
         (raster_mask, "layer-raster-mask"),
+        (shadow, "layer-shadow"),
         (credit, "layer-credit"),
         (scaled, "raster-scaled"),
         (class_order, UNIQUE_KEEP_ORDER),
@@ -2965,6 +3003,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(turned_elements), "layout-element-rotation"),
         (elements().any(grids_with_halo), "layout-grid-halo"),
         (elements().any(grids_with_labels_outside), "layout-grid-labels-outside"),
+        (elements().any(grids_with_step_y), "layout-grid-step-y"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -3517,6 +3556,9 @@ mod tests {
             "layout-grid-labels-outside" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "grid", "labelPosition": "outside"})).unwrap();
             }
+            "layout-grid-step-y" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "grid", "step": 10, "stepY": 5})).unwrap();
+            }
             "label-obstacles" if wanted => {
                 let points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
                 let id = s.map_mut().add_dataset(points);
@@ -3553,6 +3595,7 @@ mod tests {
             "layout-element-rotation",
             "layout-grid-halo",
             "layout-grid-labels-outside",
+            "layout-grid-step-y",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -4348,6 +4391,8 @@ mod tests {
             (&["layer-raster-mask"], "layer.mask", json!({"mask": {"raster": "Slope", "min": 25}})),
             (&[], "layer.mask", json!({"mask": "Countries"})),
             (&[], "layer.mask", json!({"mask": null})),
+            (&["layer-shadow"], "layer.shadow", json!({"dx": 2})),
+            (&["layer-shadow"], "layer.shadow", json!({"off": true})),
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
@@ -4367,6 +4412,7 @@ mod tests {
             (&["layout-element-anchor"], "layout.addElement", json!({"kind": "rectangle", "anchor": {"frame": 1, "lon": 0, "lat": 0}})),
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
+            (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {

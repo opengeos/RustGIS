@@ -954,7 +954,7 @@ fn write(s: &mut Session, path: PathBuf) -> CmdResult {
 
 /// `path` as the project file a save writes (`.rgis` added when it has no extension), refused
 /// when it names another kind of file.
-fn project_path(path: PathBuf) -> Result<PathBuf, String> {
+pub(crate) fn project_path(path: PathBuf) -> Result<PathBuf, String> {
     let path = if path.extension().is_none() { path.with_extension(crate::project::EXTENSION) } else { path };
     if !crate::project::is_project_file(&path.to_string_lossy()) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -1434,26 +1434,74 @@ fn label_classes_set(labels: &rustgis_map::Labeling) -> bool {
         || d.where_.as_deref().is_some_and(|w| !w.trim().is_empty())
 }
 
-/// Save uses the explicit string path, otherwise the current native project path.
+/// Save uses the explicit string path, otherwise the current native project path. Its errors
+/// mustn't depend on the disk: the policy gives them below Full access too ([`saved_place`]).
 fn save_path(input: &impl super::InputSource, p: &Value) -> Result<PathBuf, String> {
     let context = input.input_context();
     let s = &context;
     match super::ps(p, "path") {
         Some(x) => Ok(PathBuf::from(x)),
-        None => s.path.clone().ok_or_else(|| "this project hasn't been saved yet; use Save As".into()),
+        None => s.path.clone().ok_or_else(|| "this project hasn't been saved yet; use Save As (project.saveAs with a path)".into()),
     }
 }
 /// Binds the full exported project and the same implicit destination used by Save.
 fn save_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::items::project_inputs(input, p)?;
-    inputs.state = json!({"path":save_path(input,p)?});
+    let path = save_path(input, p)?;
+    // A path that isn't UTF-8 is bound as its lossy text: `json!` of the path itself would panic.
+    inputs.state = json!({ "path": path.to_string_lossy() });
+    saved_place(input, &mut inputs, path);
     Ok(inputs)
 }
 /// Save As requires its explicit path; there is no stored-path fallback.
 fn save_as_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::items::project_inputs(input, p)?;
-    inputs.state = json!({"path":ps(p,"path").ok_or("path is required")?});
+    let path = ps(p, "path").ok_or("path is required")?;
+    inputs.state = json!({ "path": path });
+    saved_place(input, &mut inputs, PathBuf::from(path));
     Ok(inputs)
+}
+
+/// The file a save to `path` writes: `.rgis` added when it has none ([`project_path`]).
+pub(crate) fn saved_file(path: PathBuf) -> PathBuf {
+    project_path(path.clone()).unwrap_or(path)
+}
+
+/// Binds the file a save writes ([`write`]). Its temporary copy goes in the same folder, and a
+/// link there is followed: the policy's check of this path covers both. Left unlisted, so the
+/// save asks at Full access, with the reason, unless the file is new or the open project's own,
+/// which is what `rustgis-cli run --save` writes (#3985).
+fn saved_place(input: &super::InputContext<'_>, inputs: &mut super::Inputs, named: PathBuf) {
+    use super::Unlisted;
+    let path = saved_file(named.clone());
+    // A name a project can't take is refused as such, whatever is on disk: the save refuses it too.
+    // Every refusal here is decided without the disk: the policy gives it below Full access too.
+    // No file is given for it, so its place (protected, a broken link) doesn't replace the reason.
+    if let Err(refused) = project_path(named) {
+        inputs.unlisted = Unlisted::Refused(refused);
+        return;
+    }
+    inputs.file_given = Some(path.clone());
+    // The browser binds no files (the policy holds none back there): its disk isn't probed.
+    if cfg!(target_arch = "wasm32") {
+        inputs.file_places = Some(vec![path]);
+        return;
+    }
+    let mine = input.path.as_deref().map(|p| p.canonicalize().ok());
+    // Only a file that is certainly not there is new: an error that can't tell counts as one there.
+    let unlisted = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Unlisted::Unchecked(path.clone())),
+        Ok(_) => match (path.canonicalize(), mine) {
+            (Ok(file), Some(Some(mine))) if file == mine => None,
+            (Err(_), _) | (_, Some(None)) => Some(Unlisted::Unchecked(path.clone())),
+            _ => Some(Unlisted::Replaces(path.clone())),
+        },
+    };
+    match unlisted {
+        None => inputs.file_places = Some(vec![path]),
+        Some(unlisted) => inputs.unlisted = unlisted,
+    }
 }
 
 #[cfg(test)]

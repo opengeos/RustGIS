@@ -1290,6 +1290,9 @@ pub struct UiState {
     /// The coordinate systems last chosen in a coordinate system box, the latest first
     /// (`crspicker::RECENT_PREF`).
     pub recent_crs: Vec<String>,
+    /// The coordinate systems starred in the coordinate systems window, in the order they were
+    /// starred (`crsexplorer::FAVORITES_PREF`).
+    pub favorite_crs: Vec<String>,
     /// Start-up preference: the extent the map opens on, `[minLon, minLat, maxLon, maxLat]`;
     /// `None` for the full extent.
     pub start_extent: Option<[f64; 4]>,
@@ -1606,6 +1609,7 @@ impl Default for UiState {
             start_projection_input: String::new(),
             graticule_crs_input: String::new(),
             recent_crs: Vec::new(),
+            favorite_crs: Vec::new(),
             start_extent: None,
             start_view: None,
             ribbon_minimized: false,
@@ -2404,6 +2408,13 @@ impl RustGisApp {
             .load_pref
             .as_ref()
             .and_then(|load| load(crspicker::RECENT_PREF))
+            .map(|v| crspicker::from_pref(&v))
+            .unwrap_or_default();
+        self.ui.favorite_crs = self
+            .services
+            .load_pref
+            .as_ref()
+            .and_then(|load| load(crsexplorer::FAVORITES_PREF))
             .map(|v| crspicker::from_pref(&v))
             .unwrap_or_default();
         // The parts of the main window that were in windows of their own, and where.
@@ -3593,6 +3604,12 @@ impl RustGisApp {
         }
     }
 
+    /// Stars `code`, or takes its star off, and keeps the list.
+    pub(crate) fn toggle_favorite_crs(&mut self, code: &str) {
+        crsexplorer::toggle(&mut self.ui.favorite_crs, code);
+        self.save_pref(crsexplorer::FAVORITES_PREF, &self.ui.favorite_crs.join("\n"));
+    }
+
     /// Forgets the recently used coordinate systems.
     pub(crate) fn clear_recent_crs(&mut self) {
         self.ui.recent_crs.clear();
@@ -4263,6 +4280,11 @@ impl RustGisApp {
         // Opened again while it is in a window of its own, the table's window comes forward.
         if id == "table.open" {
             self.table.window.forward = true;
+        }
+        // So does the layout's, the same layout opened again while it is in its window (another
+        // one opened brings it forward too: `layoutview::show_window`).
+        if id == "layout.activate" {
+            self.layout.window.forward = true;
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.session.statistics_need_read_ahead(self.reads_off_frame);
@@ -5105,6 +5127,11 @@ impl RustGisApp {
                 return Err(tl!("The attribute table goes to a window of its own only in the desktop interface.").to_string());
             }
             "ui.table.window" => detach::command::<table::Window>(self, p)?,
+            // The touch interface shows a layout in its own view, with no window for it.
+            "ui.layout.window" if self.chrome.is_some() => {
+                return Err(tl!("A layout goes to a window of its own only in the desktop interface.").to_string());
+            }
+            "ui.layout.window" => detach::command::<layoutview::Window>(self, p)?,
             // The Directions pane; with "from"/"to" (and "via", "mode"), opened on that route.
             "ui.pane.directions" if p.get("from").is_some() || p.get("to").is_some() => navui::open_with(self, p),
             "ui.pane.directions" => toggle_right(&mut self.ui, RightPane::Directions),
@@ -5281,7 +5308,10 @@ impl RustGisApp {
             // Adds a file as a drop or Add Data does: one holding several layers asks which (#934).
             "ui.addFile" => {
                 let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).ok_or("path is required")?;
-                return layerchooser::add_file(self, path);
+                // The file `layer.addData` will read (#3390), so the layers listed are that file's.
+                let given = json!({"path": path});
+                let path = self.session.command_paths("layer.addData", &given)["path"].as_str().unwrap_or(path).to_string();
+                return layerchooser::add_file(self, &path);
             }
             // Whether a file holding several layers asks which to add.
             "ui.askLayers" => {
@@ -8878,9 +8908,7 @@ impl RustGisApp {
         if self.definition_query_count.as_ref().is_some_and(|(pass, _)| *pass != ctx.cumulative_pass_nr()) {
             self.definition_query_count = None;
         }
-        // Text typed into a layout element's field, or a text graphic's, the Format pane no
-        // longer shows.
-        layoutview::save_drafts(self);
+        // Text typed into a text graphic's field the Format pane no longer shows.
         graphicformat::save_draft(self);
         dialogs::show(self, &ctx);
         // The Custom formula dialog of a STAC card: its own window, open while its listing is.
@@ -8892,6 +8920,10 @@ impl RustGisApp {
         }
         scriptwindow::show(self, &ctx);
         table::show_window(self, &ctx);
+        layoutview::show_window(self, &ctx);
+        // Text typed into a layout element's field the Format pane no longer shows: after the
+        // layout's window, which draws that pane beside the sheet while the layout is in it.
+        layoutview::save_drafts(self);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);

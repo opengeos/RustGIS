@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 
 use crate::{Project, Session, sample};
 
+#[path = "tests/drop_shadow.rs"]
+mod drop_shadow;
 #[path = "tests/raster_palette.rs"]
 mod raster_palette;
 
@@ -268,6 +270,8 @@ mod layout_publication_moves;
 
 #[path = "tests/layer_ids.rs"]
 mod layer_ids;
+#[path = "tests/zip_geotiff.rs"]
+mod zip_geotiff;
 
 #[path = "tests/layout_table.rs"]
 mod layout_table;
@@ -324,6 +328,8 @@ mod layout_legend_halo;
 /// The halo behind a layout grid's labels.
 #[path = "tests/layout_grid_halo.rs"]
 mod layout_grid_halo;
+#[path = "tests/layout_grid_step_y.rs"]
+mod layout_grid_step_y;
 
 /// A layout grid's labels outside its map frame (#3847).
 #[path = "tests/layout_grid_labels_outside.rs"]
@@ -375,15 +381,28 @@ fn world() -> Session {
     s
 }
 
+/// `name` in the temporary folder, in full: an agent's relative path is refused while the
+/// project isn't saved (#3390).
+fn temp_path(name: &str) -> String {
+    std::env::temp_dir().join(name).display().to_string()
+}
+
 /// Runs a test that owns process-wide state in a fresh instance of the test executable.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn isolate_process_test(name: &str) -> bool {
+    isolate_process_test_with(name, &[])
+}
+
+/// [`isolate_process_test`], the fresh instance started with `vars` set in its environment.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn isolate_process_test_with(name: &str, vars: &[(&str, &std::path::Path)]) -> bool {
     if std::env::var("RUSTGIS_ISOLATED_SCENARIO").as_deref() == Ok(name) {
         return false;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name])
         .env("RUSTGIS_ISOLATED_SCENARIO", name)
+        .envs(vars.iter().copied())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -8507,6 +8526,34 @@ fn missing_datum_grids_are_said_from_a_background_export_and_counted() {
     s.notice_landed_rasters();
     s.run("map.zoomIn", &json!({})).unwrap();
     assert!(grid(&s, mark).is_empty());
+}
+
+/// A missing datum grid a frame found inside its once-a-second wait is said before a caller that
+/// reports one command's losses (the AI Assistant, MCP) takes its mark, so it isn't counted as a
+/// loss of the next command, which didn't cause it.
+#[test]
+fn a_missing_grid_a_frame_found_is_not_the_next_commands_loss() {
+    let approximated = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation)).count()
+    };
+    let mut s = world();
+    let start = s.notice_mark();
+    // A map drawn in NAD27's UTM before any command, by a frame that came within a second of the
+    // last check: what it found waits.
+    s.project.maps[0].projection = rustgis_map::Projection::Custom("EPSG:26717".into());
+    assert!(crate::cmd::share::map_png(&mut s, Some(200.0), Some(150.0), None).unwrap().len() > 100);
+    s.grid_notes_checked = Some(web_time::Instant::now());
+    s.notice_landed_rasters();
+    // A caller reporting the next command's losses settles first, then takes its mark.
+    s.settle_notices();
+    let mark = s.notice_mark();
+    assert_eq!(approximated(&s, start), 1, "said before the mark: {:?}", s.notices);
+    s.run("map.zoomIn", &json!({})).unwrap();
+    assert_eq!(approximated(&s, mark), 0, "not the zoom's: {:?}", s.notices_since(mark));
+    // With nothing owed, settling says nothing.
+    let mark = s.notice_mark();
+    s.settle_notices();
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
 }
 
 #[test]
@@ -21160,6 +21207,22 @@ fn a_coded_domain_refuses_codes_it_would_leave_out() {
         Some(rustgis_map::design::DomainKind::Coded(pairs)) => assert_eq!(pairs.len(), 2),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn contingent_values_refuse_more_combinations_than_they_hold() {
+    let mut s = world();
+    s.run("layer.template", &json!({"template": "routes", "name": "Roads"})).unwrap();
+    s.run("edit.addField", &json!({"layer": "Roads", "name": "kind", "type": "long"})).unwrap();
+    let combos: Vec<Value> = (0..100_001).map(|i| json!([i, "paved"])).collect();
+    let p = json!({"layer": "Roads", "name": "Big", "fields": ["kind", "surface"], "combos": combos});
+    let err = s.run("data.contingentValues", &p).unwrap_err();
+    assert_eq!(err, "contingent values hold at most 100000 combinations, not 100001");
+    assert!(s.map().layer_by_name("Roads").unwrap().design.contingent.is_empty(), "nothing is kept, not the first 100000");
+    // At the limit, every combination is kept.
+    let combos: Vec<Value> = (0..100_000).map(|i| json!([i, "paved"])).collect();
+    s.run("data.contingentValues", &json!({"layer": "Roads", "name": "Big", "fields": ["kind", "surface"], "combos": combos})).unwrap();
+    assert_eq!(s.map().layer_by_name("Roads").unwrap().design.contingent[0].combos.len(), 100_000);
 }
 
 #[test]

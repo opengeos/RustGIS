@@ -119,6 +119,7 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `terrain-block-walls-top` (the band along the top of its walls from a second layer),
 `layer-raster-mask` (a layer masked by a raster's values, stored as `raster_mask` or set by a saved
 `layer.mask` step whose `"mask"` is an object),
+`layer-shadow` (a vector layer's drop shadow, stored as `shadow` or set by a saved `layer.shadow` step),
 `layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
@@ -449,6 +450,13 @@ script with either, require it when they give `"labelPosition": "outside"`; a sa
 `layout.import` or `report.existingTemplate` requires it when the layout text it carries inline
 holds `"label_position": "outside"`; one that names a file by `path` isn't read, and what it
 brings in requires the capability once it is in the project.
+
+Projects with a map frame whose grid has a step across of its own (`step_y`, written only then)
+require `layout-grid-step-y`, so an older reader refuses them instead of drawing one step both ways
+and saving the grid again without it (#4019). A saved `layout.addElement` for a grid, and a saved
+`layout.update` or `layout.publication` with a `"grid"` object, require it when they give `stepY`
+(`null` doesn't); a saved `layout.import` or `report.existingTemplate` requires it when the layout
+text it carries inline holds `"step_y"`.
 
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the
