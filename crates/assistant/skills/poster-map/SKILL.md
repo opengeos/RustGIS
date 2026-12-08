@@ -63,9 +63,10 @@ named source or a calculation from the data.
 
 1. Pick portrait for a tall subject and landscape for a wide one, within the requested
    format. Set a local projected CRS with `map.projection` where one fits the study area.
-2. Build the page yourself: `layout.new` with `"template": "blank"` and the chosen `page`
-   and `orientation` (or `width` and `height`), not `layout.publication`, whose sheet adds a
-   reference block and a row of figures under the map. Add a `rectangle` with `x` and `y` 0,
+2. Build the page yourself: `layout.new` with `"template": "blank"`, the chosen `page` (or
+   `width` and `height`) and always its `orientation`, which otherwise turns a tall page
+   landscape. Skip `layout.publication`, whose sheet adds a reference block and a row of
+   figures under the map. Add a `rectangle` with `x` and `y` 0,
    `w` and `h` the page size, and `fill` and `outline` in the ground colour (given none of
    `x`, `y`, `w` or `h`, it becomes an inset neatline with a dark outline), then one main
    map frame with `layout.addFrame`. Give the frame most of the page; an art print can run
