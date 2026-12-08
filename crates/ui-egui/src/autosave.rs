@@ -75,6 +75,13 @@ pub struct Recovery {
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
     state: u64,
+    /// A small versioned entry can refer to a saved project instead of embedding its JSON.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_stamp: Option<rustgis_engine::data::provenance::FileStamp>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    scheduled: bool,
 }
 
 /// Where a shell keeps the recovery copy. Writing and clearing may happen in the background, but
@@ -135,6 +142,14 @@ pub trait RecoveryStore {
     /// A session with no durable base needs its first copy before journal entries can land.
     #[cfg(not(target_arch = "wasm32"))]
     fn first_copy_requested(&self) -> bool {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn uses_saved_project(&self) -> bool {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn tracks_saved_project(&self) -> bool {
         false
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -244,6 +259,10 @@ pub(crate) fn load(app: &mut RustGisApp) {
     let minutes = app.services.load_pref.as_ref().and_then(|load| load(MINUTES_PREF)).and_then(|v| v.trim().parse::<u32>().ok());
     // A stored value out of range (edited by hand) means the default.
     app.autosave.minutes = minutes.filter(|m| u64::from(*m) <= MAX_MINUTES).unwrap_or(DEFAULT_MINUTES);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.session.capture_recovery_file = app.services.recovery.as_ref().is_some_and(|store| store.tracks_saved_project());
+    }
     next_offer(app);
 }
 
@@ -296,6 +315,9 @@ fn changed_since(r: &Recovery) -> bool {
     let Some(path) = &r.path else { return false };
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if let Some(stamp) = &r.file_stamp {
+            return !std::fs::metadata(path).is_ok_and(|meta| stamp.matches_metadata(&meta));
+        }
         let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).is_some_and(|d| d.as_secs() > r.time)
     }
@@ -369,7 +391,11 @@ fn tick_at(app: &mut RustGisApp, ctx: Option<&egui::Context>, now: Instant) {
     // (including Undo and Redo) need another copy.
     let state = if phone { app.session.state() } else { app.session.revision };
     let changed = app.autosave.written != Some(state);
-    if !forced && !changed && !app.autosave.failed {
+    #[cfg(not(target_arch = "wasm32"))]
+    let check_saved_file = !phone && store.uses_saved_project();
+    #[cfg(target_arch = "wasm32")]
+    let check_saved_file = false;
+    if !forced && !changed && !app.autosave.failed && !check_saved_file {
         return;
     }
     if let Some(ctx) = ctx.filter(|_| !forced) {
@@ -394,7 +420,10 @@ fn tick_at(app: &mut RustGisApp, ctx: Option<&egui::Context>, now: Instant) {
         if forced {
             app.autosave.last_forced = Some(now);
         }
-        store.write(app.session.project.clone(), about(app));
+        let description = about(app);
+        #[cfg(not(target_arch = "wasm32"))]
+        let description = Recovery { scheduled: true, ..description };
+        store.write(app.session.project.clone(), description);
     }
     app.autosave.written = Some(state);
     app.autosave.failed = false;
@@ -531,14 +560,36 @@ fn start_replay(app: &mut RustGisApp, source: ReplaySource, offered: Recovery) {
     let slot = crate::Slot::default();
     let base_only = app.autosave.offer_base_only;
     let original = offered.path.as_deref().and_then(|path| rustgis_engine::observe::Observation::source(path).ok());
+    app.autosave.changed_since = changed_since(&offered);
+    app.autosave.offer_error = None;
     let warned_about_original = app.autosave.changed_since;
     let (out, control, about) = (slot.clone(), ctl.clone(), offered.clone());
     crate::work_off_frame("rustgis-recovery-replay", &slot, move || {
         let finish = || {
             let _probe = control::install_progress(Some(control.clone()));
-            let text = folder::read_copy(&source.path)?;
-            let mut s = rustgis_engine::cmd::project::recovery_base(&text, about.package.is_some())?;
-            drop(text);
+            let mut s = if let Some(stamp) = &about.file_stamp {
+                use rustgis_engine::data::provenance::StampedReadError;
+                folder::verify_description(&source.path, &about)?;
+                let path = about.path.as_deref().map(std::path::Path::new).ok_or_else(folder::damaged_copy)?;
+                let bytes = stamp.read_verified(path, rustgis_engine::project::max_bytes()).map_err(|e| {
+                    match e {
+                        StampedReadError::Unavailable => {
+                            tl!("The project file couldn't be opened. Put it back where it was and try again.")
+                        }
+                        StampedReadError::Changed => tl!("The project file changed. Put back the original file to restore these edits."),
+                        StampedReadError::TooLarge => tl!("The project file is too large to open on this computer."),
+                        StampedReadError::Cancelled => tl!("Restoring was cancelled."),
+                    }
+                    .to_string()
+                })?;
+                let text = String::from_utf8(bytes).map_err(|_| folder::damaged_copy())?;
+                let mut session = rustgis_engine::cmd::project::recovery_base_in(&text, false, path.parent())?;
+                session.project.name.clone_from(&about.name);
+                session
+            } else {
+                let text = folder::read_copy(&source.path)?;
+                rustgis_engine::cmd::project::recovery_base(&text, about.package.is_some())?
+            };
             if control.is_cancelled() {
                 return Err(String::from("you cancelled").into());
             }
@@ -549,6 +600,11 @@ fn start_replay(app: &mut RustGisApp, source: ReplaySource, offered: Recovery) {
             } else {
                 match journal::replay(&source.dir, &about, &mut s, &control) {
                     Ok(replay) => replay,
+                    Err(journal::ReplayError::Unavailable) if about.file_stamp.is_some() => {
+                        return Err(ReplayFailure::Open(
+                            tl!("The unsaved changes couldn't be read. Open the project and do your changes again.").to_string(),
+                        ));
+                    }
                     Err(journal::ReplayError::Unavailable) => return Err(ReplayFailure::JournalUnavailable),
                     Err(journal::ReplayError::Newer) => {
                         return Err(ReplayFailure::Open(tl!("These changes need a newer version of RustGIS.").to_string()));
@@ -608,6 +664,7 @@ fn finish_replay(app: &mut RustGisApp) {
     match landed {
         Ok(replay) => {
             use crate::i18n::fmt;
+            let used_saved_file = job.offered.file_stamp.is_some();
             complete_recovery(app, job.offered);
             // Restored in full: the notice from `complete_recovery` says so, with nothing to ask.
             if let Some(stopped) = replay.stopped {
@@ -627,7 +684,10 @@ fn finish_replay(app: &mut RustGisApp) {
                 app.session.notify_recovery_stopped(notice);
                 app.autosave.replay_summary = Some(shown);
             }
-            if app.autosave.minutes > 0
+            // The saved file and its journal already keep this result. A new edit asks for
+            // a fresh base, or the user can save directly, even when a full copy won't fit.
+            if !used_saved_file
+                && app.autosave.minutes > 0
                 && let Some(store) = &app.services.recovery
             {
                 store.write(app.session.project.clone(), about(app));
@@ -771,6 +831,18 @@ pub(crate) fn offer(app: &mut RustGisApp, ctx: &egui::Context) {
             && app.autosave.changed_since
             && !app.autosave.phone
         {
+            #[cfg(not(target_arch = "wasm32"))]
+            if r.file_stamp.is_some() {
+                if app.autosave.offer_error.is_none() {
+                    ui.label(egui::RichText::new(tl!("Put back the original project file to restore these edits.")).color(t.red));
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new(crate::i18n::fmt("{file} has been changed since. Saving will replace it.", &[("file", f)]))
+                        .color(t.red),
+                );
+            }
+            #[cfg(target_arch = "wasm32")]
             ui.label(
                 egui::RichText::new(crate::i18n::fmt("{file} has been changed since. Saving will replace it.", &[("file", f)]))
                     .color(t.red),
@@ -794,14 +866,18 @@ pub(crate) fn offer(app: &mut RustGisApp, ctx: &egui::Context) {
         let base_only = app.autosave.offer_base_only;
         #[cfg(target_arch = "wasm32")]
         let base_only = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let retry = r.file_stamp.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let retry = false;
         if base_only {
             ui.label(tl!("Some changes couldn't be read. You can still restore the last autosave."));
         }
         let restore = if base_only { tl!("Restore autosave") } else { tl!("Restore") };
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true), |ui| {
-            // A copy that didn't open isn't offered again; Discard and Later remain.
-            if app.autosave.offer_error.is_none()
+            // A user can put back a missing or changed project file and retry.
+            if (app.autosave.offer_error.is_none() || retry)
                 && !blocked
                 && crate::widgets::dialog_button(ui, restore, Some(t.accent), vec2(84.0, 28.0)).clicked()
             {
@@ -859,6 +935,7 @@ mod folder {
     const JOURNAL_LIVE: &str = "autosave.journal-recovery";
     const JOURNAL_EXTENSION: &str = ".journal-recovery";
     const COPY_VERSION: u32 = 1;
+    const FILE_COPY_VERSION: u32 = 2;
     /// Copies earlier runs left are `recovered-<n>.recovery`.
     const PENDING_PREFIX: &str = "recovered-";
     const EXTENSION: &str = ".recovery";
@@ -868,6 +945,18 @@ mod folder {
     const MAX_HEADER: u64 = 64 * 1024;
 
     type Snapshot = (Box<Project>, Recovery);
+    enum Seed {
+        Copy(Snapshot),
+        File(Recovery, rustgis_engine::journal::PendingFileStamp),
+    }
+
+    fn has_saved_file(about: &Recovery) -> bool {
+        about
+            .file_stamp
+            .as_ref()
+            .zip(about.path.as_ref())
+            .is_some_and(|(stamp, path)| std::fs::metadata(path).is_ok_and(|meta| stamp.matches_metadata(&meta)))
+    }
     type Pending = Arc<Mutex<Option<Snapshot>>>;
 
     /// What the background thread is asked to do, in order.
@@ -876,7 +965,7 @@ mod folder {
         Checkpoint(Pending),
         Clear,
         EnableJournal,
-        JournalEntry(journal::Queued, bool, Option<Snapshot>),
+        JournalEntry(journal::Queued, bool, u64, Option<Seed>),
         JournalGap,
         Remove(PathBuf),
         Adopt { path: PathBuf, journal: bool },
@@ -933,6 +1022,7 @@ mod folder {
     struct WriterStatus {
         force: AtomicBool,
         first_copy: AtomicBool,
+        file_base: AtomicBool,
         copies: AtomicUsize,
         journal_budget: Arc<AtomicUsize>,
         unreadable: Mutex<(u32, u32)>,
@@ -973,6 +1063,10 @@ mod folder {
         }
 
         fn open_with_journal(dir: &Path, journal: bool) -> Result<FolderStore, String> {
+            Self::open_with_writer(dir, journal, write)
+        }
+
+        fn open_with_writer(dir: &Path, journal: bool, write_copy: WriteCopy) -> Result<FolderStore, String> {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             // The copies hold the project's data: this user's only.
             #[cfg(unix)]
@@ -1026,7 +1120,7 @@ mod folder {
             let (worker_dir, worker_error, worker_wake, worker_status) = (dir.to_path_buf(), error.clone(), wake.clone(), status.clone());
             std::thread::Builder::new()
                 .name("autosave".into())
-                .spawn(move || work_with(&worker_dir, &rx, &worker_error, &worker_wake, &worker_status, write))
+                .spawn(move || work_with(&worker_dir, &rx, &worker_error, &worker_wake, &worker_status, write_copy))
                 .map_err(|e| format!("could not start autosave: {e}"))?;
             Ok(FolderStore {
                 jobs: Arc::new(Mutex::new(Queue { jobs, latest: None, gap: false })),
@@ -1106,7 +1200,7 @@ mod folder {
     }
 
     fn check_copy_version(path: &Path, about: &Recovery) -> Result<(), CopyVersion> {
-        if about.copy_version.is_some_and(|version| version > COPY_VERSION)
+        if about.copy_version.is_some_and(|version| version > FILE_COPY_VERSION)
             || about
                 .copy_rustgis
                 .as_ref()
@@ -1114,8 +1208,18 @@ mod folder {
         {
             return Err(CopyVersion::Newer);
         }
-        if is_pending(path, JOURNAL_EXTENSION)
-            && (about.copy_version != Some(COPY_VERSION)
+        let journal_copy = is_pending(path, JOURNAL_EXTENSION) || path.file_name().is_some_and(|n| n == JOURNAL_LIVE);
+        if about.file_stamp.is_some()
+            && (!journal_copy
+                || !about
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_absolute() && rustgis_engine::project::is_project_file(p) && about.package.is_none()))
+        {
+            return Err(CopyVersion::Damaged);
+        }
+        if journal_copy
+            && (about.copy_version != Some(if about.file_stamp.is_some() { FILE_COPY_VERSION } else { COPY_VERSION })
                 || about.copy_rustgis.as_deref().and_then(rustgis_engine::plugins::manifest::version_parts).is_none()
                 || about.journal.is_none())
         {
@@ -1178,7 +1282,10 @@ mod folder {
         let write_base = |project, mut about: Recovery| {
             let mut next = journal::Writer::default();
             about.journal = Some(next.anchor(dir, about.state));
-            let result = next.start(dir).map_err(|e| e.to_string()).and_then(|()| write(project, &about));
+            let result = next.start(dir).map_err(|e| e.to_string()).and_then(|()| match project {
+                Some(project) => write(project, &about),
+                None => write_description(dir, about, ""),
+            });
             if let Err(e) = result {
                 next.reset(dir);
                 Err(e)
@@ -1215,6 +1322,7 @@ mod folder {
         let mut journal_enabled = false;
         let mut has_base = false;
         let mut requested_base = false;
+        let mut saved_base: Option<Recovery> = None;
         // Entries ahead of the next snapshot stay charged to the journal's queue budget.
         // That snapshot includes them. Entries queued behind it still need to be appended.
         let mut before_base = Vec::new();
@@ -1251,11 +1359,19 @@ mod folder {
             // A panic in a job (serializing a hostile project, say) is told like a failure and the
             // thread goes on: autosave must not stop without a word (see `Session::run`).
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+                // A frame can queue a copy before the first edit's file base lands. Recheck in
+                // FIFO order so a healthy file base doesn't get replaced by that queued copy.
+                Job::Write(_, about)
+                    if about.scheduled
+                        && skipped.is_none()
+                        && has_base
+                        && !status.force.load(Ordering::Acquire)
+                        && saved_base.as_ref().is_some_and(|base| base.state == about.state && has_saved_file(base)) => {}
                 Job::Write(project, about) => {
                     status.first_copy.store(false, Ordering::Release);
                     let earlier = skipped.take();
                     let write = |project, about: Recovery| {
-                        if journal_enabled { write_base(project, about).map(Some) } else { write(project, &about).map(|()| None) }
+                        if journal_enabled { write_base(Some(project), about).map(Some) } else { write(project, &about).map(|()| None) }
                     };
                     let (landed, newest) = match write(*project, about) {
                         Ok(written) => (Some(written), true),
@@ -1279,6 +1395,8 @@ mod folder {
                             journal = next;
                             has_base = synced;
                             if synced {
+                                saved_base = None;
+                                status.file_base.store(false, Ordering::Release);
                                 before_base.clear();
                                 requested_base = false;
                                 clean_retired(&mut retired);
@@ -1313,21 +1431,33 @@ mod folder {
                     }
                     status.force.store(false, Ordering::Release);
                     status.first_copy.store(false, Ordering::Release);
+                    status.file_base.store(false, Ordering::Release);
+                    saved_base = None;
                     has_base = false;
                     requested_base = false;
                     before_base.clear();
                     leftover.drain(..).for_each(|p| remove_copy(dir, &p));
                 }
                 Job::EnableJournal => journal_enabled = true,
-                Job::JournalEntry(record, checkpoint, seed) => {
+                Job::JournalEntry(record, checkpoint, after, seed) => {
                     if checkpoint {
                         request_copy();
                     }
-                    if let Some((project, about)) = seed.filter(|_| !has_base) {
-                        match write_base(*project, about) {
+                    let seed = seed.filter(|_| !has_base).and_then(|seed| match seed {
+                        Seed::Copy((project, about)) => Some((Some(*project), about)),
+                        Seed::File(mut about, stamp) => {
+                            about.file_stamp = stamp.wait();
+                            has_saved_file(&about).then_some((None, about))
+                        }
+                    });
+                    if let Some((project, about)) = seed {
+                        let stamp = project.is_none().then(|| about.clone());
+                        match write_base(project, about) {
                             Ok((next, synced)) => {
                                 journal = next;
                                 has_base = synced;
+                                saved_base = stamp.filter(|_| synced);
+                                status.file_base.store(saved_base.is_some(), Ordering::Release);
                             }
                             Err(e) => fail(fmt("The first recovery copy couldn't be saved. {error}", &[("error", &e)])),
                         }
@@ -1335,9 +1465,18 @@ mod folder {
                     if !has_base {
                         before_base.push(record);
                         request_first_copy(&mut requested_base);
-                    } else if let Err(e) = journal.append(dir, &record.bytes) {
-                        fail(fmt("The latest changes couldn't be recorded. {error}", &[("error", &e)]));
-                        request_copy();
+                    } else {
+                        match journal.append(dir, &record.bytes) {
+                            Ok(()) => {
+                                if let Some(base) = &mut saved_base {
+                                    base.state = after;
+                                }
+                            }
+                            Err(e) => {
+                                fail(fmt("The latest changes couldn't be recorded. {error}", &[("error", &e)]));
+                                request_copy();
+                            }
+                        }
                     }
                 }
                 Job::JournalGap => {
@@ -1360,6 +1499,8 @@ mod folder {
                     has_base = false;
                     requested_base = false;
                     status.first_copy.store(false, Ordering::Release);
+                    status.file_base.store(false, Ordering::Release);
+                    saved_base = None;
                     before_base.clear();
                     leftover.push(path);
                 }
@@ -1397,8 +1538,12 @@ mod folder {
         let (text, report) = project.recovery_text_with_report()?;
         let mut about = about.clone();
         about.notices.extend(report.notices());
+        write_description(dir, about, &text)
+    }
+
+    fn write_description(dir: &Path, mut about: Recovery, text: &str) -> Result<(), String> {
         let name = if about.journal.is_some() {
-            about.copy_version = Some(COPY_VERSION);
+            about.copy_version = Some(if about.file_stamp.is_some() { FILE_COPY_VERSION } else { COPY_VERSION });
             about.copy_rustgis = Some(env!("CARGO_PKG_VERSION").into());
             JOURNAL_LIVE
         } else {
@@ -1474,7 +1619,14 @@ mod folder {
         /// Read here, on the caller's thread (the user is waiting for it), at most a project's
         /// largest size; a copy cut short or not text is refused with why.
         fn read_pending(&self) -> Result<String, String> {
-            let path = self.list().first().map(|(p, _)| p.clone()).ok_or("there is no unsaved work to recover")?;
+            let path = {
+                let waiting = self.list();
+                let (path, about) = waiting.first().ok_or("there is no unsaved work to recover")?;
+                if about.file_stamp.is_some() {
+                    return Err(tl!("Use Restore to recover these changes from the project file.").to_string());
+                }
+                path.clone()
+            };
             read_copy(&path)
         }
 
@@ -1515,14 +1667,27 @@ mod folder {
                         queue.send(Job::Clear);
                     }
                     Recorded::Entry { bytes, checkpoint, before } => {
-                        let seed = std::mem::take(&mut seed_untitled).then(|| session.recovery_before(before)).flatten();
+                        let untitled = std::mem::take(&mut seed_untitled);
                         if let Some(record) = journal::Queued::new(bytes, &budget) {
-                            let seed = seed.map(|project| {
+                            let seed = if let Some((path, name, stamp)) = session.recovery_file(before) {
+                                Some(Seed::File(
+                                    Recovery {
+                                        name: name.into(),
+                                        path: Some(path.into()),
+                                        time: super::now_secs(),
+                                        state: before,
+                                        ..Recovery::default()
+                                    },
+                                    stamp.clone(),
+                                ))
+                            } else if let Some(project) = untitled.then(|| session.recovery_before(before)).flatten() {
                                 let about =
                                     Recovery { name: project.name.clone(), time: super::now_secs(), state: before, ..Recovery::default() };
-                                (Box::new(project.clone()), about)
-                            });
-                            queue.send(Job::JournalEntry(record, checkpoint, seed));
+                                Some(Seed::Copy((Box::new(project.clone()), about)))
+                            } else {
+                                None
+                            };
+                            queue.send(Job::JournalEntry(record, checkpoint, session.state(), seed));
                         } else if !queue.gap {
                             queue.send(Job::JournalGap);
                             queue.gap = true;
@@ -1555,6 +1720,14 @@ mod folder {
             self.status.first_copy.load(Ordering::Acquire)
         }
 
+        fn uses_saved_project(&self) -> bool {
+            self.status.file_base.load(Ordering::Acquire)
+        }
+
+        fn tracks_saved_project(&self) -> bool {
+            self.journal
+        }
+
         fn copy_pending(&self) -> bool {
             self.journal && self.status.copies.load(Ordering::Acquire) != 0
         }
@@ -1563,6 +1736,22 @@ mod folder {
         fn set_wake(&self, wake: Box<dyn Fn() + Send + Sync>) {
             *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
         }
+    }
+
+    pub(super) fn damaged_copy() -> String {
+        tl!("The saved copy of your changes is damaged.").to_string()
+    }
+
+    pub(super) fn verify_description(path: &Path, expected: &Recovery) -> Result<(), String> {
+        let current = describe(path);
+        check_copy_version(path, &current).map_err(|reason| match reason {
+            CopyVersion::Newer => tl!("These changes need a newer version of RustGIS.").to_string(),
+            CopyVersion::Damaged => damaged_copy(),
+        })?;
+        if &current != expected {
+            return Err(damaged_copy());
+        }
+        Ok(())
     }
 
     pub(super) fn read_copy(path: &Path) -> Result<String, String> {
@@ -1796,7 +1985,7 @@ mod folder {
             assert!(FolderStore::open(dir.path()).unwrap().pending().is_none());
 
             let future = dir.path().join("recovered-9.journal-recovery");
-            let about = Recovery { copy_version: Some(super::COPY_VERSION + 1), ..latest };
+            let about = Recovery { copy_version: Some(super::FILE_COPY_VERSION + 1), ..latest };
             let text = format!("{}\n{{}}", serde_json::to_string(&about).unwrap());
             std::fs::write(&future, &text).unwrap();
             assert!(super::read_copy(&future).unwrap_err().contains("newer version"));
@@ -1925,6 +2114,175 @@ mod folder {
         }
 
         #[test]
+        fn saved_file_journal_recovers_when_the_full_copy_cannot_be_written() {
+            use crate::{RustGisApp, Services};
+            use serde_json::{Value, json};
+
+            for saved_in_app in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join("Survey.rgis");
+                let dir = temp.path().join("recovery");
+                let app_with_store = || {
+                    let store = FolderStore::open_with_writer(&dir, true, newer_fails).unwrap();
+                    RustGisApp::new(Session::new(Project::new("Survey")))
+                        .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() })
+                };
+                let mut app = app_with_store();
+                if saved_in_app {
+                    app.run("project.saveAs", json!({"path":path})).unwrap();
+                } else {
+                    Project::new("Survey").save(&path).unwrap();
+                    app.run("project.open", json!({"path":path})).unwrap();
+                }
+                app.start_recovery_journal();
+                app.run("project.rename", json!({"name":"newer edits"})).unwrap();
+                let store = app.services.recovery.as_ref().unwrap();
+                // A frame can queue its normal copy before the writer sees the file seed.
+                store.write(app.session.project.clone(), Recovery { scheduled: true, ..super::super::about(&app) });
+                store.flush();
+                let live = dir.join(JOURNAL_LIVE);
+                assert!(store.uses_saved_project());
+                let header = super::describe(&live);
+                assert!(header.file_stamp.is_some());
+                assert!(super::check_copy_version(&dir.join("recovered-2.recovery"), &header).is_err());
+                assert!(std::fs::metadata(&live).unwrap().len() < 1024);
+                let text = std::fs::read_to_string(&live).unwrap();
+                store.write(app.session.project.clone(), super::super::about(&app));
+                store.flush();
+                assert!(store.take_error().unwrap().contains("too large"));
+                assert_eq!(std::fs::read_to_string(&live).unwrap(), text);
+                drop(app);
+
+                let mut app = app_with_store();
+                assert!(app.services.recovery.as_ref().unwrap().read_pending().is_err());
+                app.run("ui.recover", Value::Null).unwrap();
+                wait_for_restore(&mut app);
+                assert_eq!(app.session.project.name, "newer edits");
+                assert!(app.session.dirty());
+                assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
+                assert!(app.autosave.replay_summary.is_none());
+                app.services.recovery.as_ref().unwrap().flush();
+                assert!(!live.exists(), "restoring the file journal needs no replacement copy yet");
+            }
+        }
+
+        #[test]
+        fn a_missing_or_changed_saved_project_keeps_its_unsaved_changes_for_retry() {
+            use crate::{RustGisApp, Services};
+            use serde_json::{Value, json};
+
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("Survey.rgis");
+            let moved = temp.path().join("moved");
+            let dir = temp.path().join("recovery");
+            let app_with_store = || {
+                let store = FolderStore::open_desktop(&dir).unwrap();
+                RustGisApp::new(Session::new(Project::new("Survey")))
+                    .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() })
+            };
+            let mut app = app_with_store();
+            app.run("project.saveAs", json!({"path":path})).unwrap();
+            app.start_recovery_journal();
+            app.run("project.rename", json!({"name":"Unsaved survey"})).unwrap();
+            app.services.recovery.as_ref().unwrap().flush();
+            drop(app);
+
+            let mut app = app_with_store();
+            {
+                use rustgis_engine::{analysis::control, data::provenance::StampedReadError};
+                let stamp = app.autosave.offer.as_ref().unwrap().file_stamp.as_ref().unwrap();
+                let cancelled = control::Control::stoppable();
+                cancelled.cancel();
+                let _probe = control::install_progress(Some(cancelled));
+                assert_eq!(stamp.read_verified(&path, u64::MAX), Err(StampedReadError::Cancelled));
+            }
+            let original_journal = app.autosave.offer.as_ref().unwrap().journal.unwrap();
+            let journal = dir.join(format!("commands-{}.journal", original_journal.id));
+            let held_journal = dir.join("held-journal");
+            std::fs::rename(&path, &moved).unwrap();
+            app.run("ui.recover", Value::Null).unwrap();
+            wait_for_restore(&mut app);
+            assert!(app.autosave.offer_error.as_ref().unwrap().contains("couldn't be opened"));
+            assert!(app.autosave.offer.is_some() && !app.session.dirty());
+            std::fs::rename(&moved, &path).unwrap();
+
+            // Preserve size and time so only the digest can detect the changed bytes.
+            let original = std::fs::read(&path).unwrap();
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let mut changed = original.clone();
+            changed.push(b' ');
+            changed.remove(0);
+            let write = |bytes: &[u8]| {
+                std::fs::write(&path, bytes).unwrap();
+                std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+            };
+            write(&changed);
+            let stamp = app.autosave.offer.as_ref().unwrap().file_stamp.as_ref().unwrap();
+            assert!(stamp.matches_metadata(&std::fs::metadata(&path).unwrap()));
+            app.run("ui.recover", Value::Null).unwrap();
+            wait_for_restore(&mut app);
+            assert!(app.autosave.offer_error.as_ref().unwrap().contains("The project file changed"));
+            assert!(app.autosave.offer.is_some() && !app.session.dirty());
+
+            write(&original);
+            std::fs::rename(&journal, &held_journal).unwrap();
+            app.run("ui.recover", Value::Null).unwrap();
+            wait_for_restore(&mut app);
+            assert!(app.autosave.offer_error.as_ref().unwrap().contains("The unsaved changes couldn't be read"));
+            assert!(app.autosave.offer.is_some() && !app.autosave.offer_base_only);
+            std::fs::rename(&held_journal, &journal).unwrap();
+            use egui_kittest::kittest::Queryable;
+            let mut harness =
+                egui_kittest::Harness::builder().allow_missing_glyphs().build_ui_state(|ui, app| super::super::offer(app, ui.ctx()), app);
+            harness.get_by_role_and_label(egui::Role::Button, "Restore").click();
+            harness.run();
+            let app = harness.state_mut();
+            wait_for_restore(app);
+            assert_eq!(app.session.project.name, "Unsaved survey");
+            assert!(app.session.dirty());
+            app.services.recovery.as_ref().unwrap().flush();
+        }
+
+        #[test]
+        fn a_saved_file_that_moves_while_editing_falls_back_to_a_full_copy() {
+            use crate::{RustGisApp, Services};
+            use serde_json::json;
+
+            for (before_edit, remove_file) in [(true, true), (false, true), (false, false)] {
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join("Survey.rgis");
+                let dir = temp.path().join("recovery");
+                let store = FolderStore::open_desktop(&dir).unwrap();
+                let mut app = RustGisApp::new(Session::new(Project::new("Survey")))
+                    .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() });
+                app.run("project.saveAs", json!({"path":path})).unwrap();
+                app.start_recovery_journal();
+                if before_edit {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                app.run("project.rename", json!({"name":"Unsaved survey"})).unwrap();
+                let store = app.services.recovery.as_ref().unwrap();
+                store.flush();
+                if before_edit {
+                    assert!(store.first_copy_requested());
+                } else if remove_file {
+                    assert!(store.uses_saved_project());
+                    std::fs::remove_file(&path).unwrap();
+                } else {
+                    // Fall back also if project state advanced outside the recorded commands.
+                    assert!(store.uses_saved_project());
+                    app.session.on_journal = None;
+                    app.session.run("project.rename", &json!({"name":"Unrecorded survey"})).unwrap();
+                }
+                store.write(app.session.project.clone(), Recovery { scheduled: true, ..super::super::about(&app) });
+                store.flush();
+                let copy = dir.join(JOURNAL_LIVE);
+                assert!(super::describe(&copy).file_stamp.is_none());
+                assert!(super::read_copy(&copy).unwrap().contains(app.session.project.name.as_str()));
+            }
+        }
+
+        #[test]
         fn an_edit_right_after_save_gets_a_base_even_during_the_copy_cooldown() {
             use crate::{RustGisApp, Services};
             use serde_json::{Value, json};
@@ -1938,6 +2296,8 @@ mod folder {
                     .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() })
             };
             let mut app = app_with_store();
+            // Exercise the full-copy fallback's cooldown path.
+            app.session.capture_recovery_file = false;
             app.start_recovery_journal();
             let start = Instant::now();
             let ctx = egui::Context::default();

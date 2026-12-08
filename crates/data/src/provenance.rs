@@ -339,6 +339,89 @@ fn modified_ns(metadata: Option<&Metadata>) -> Option<String> {
     })
 }
 
+/// Identity of the exact bytes used to open or save a project. Stored only in desktop recovery
+/// metadata, so old readers can continue to use the ordinary project format.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    size: u64,
+    modified_ns: String,
+    sha256: [u8; 32],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StampedReadError {
+    Unavailable,
+    Changed,
+    TooLarge,
+    Cancelled,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileStamp {
+    pub fn matches_metadata(&self, meta: &Metadata) -> bool {
+        meta.is_file() && self.size == meta.len() && modified_ns(Some(meta)).as_ref() == Some(&self.modified_ns)
+    }
+
+    /// Hashes the buffer already required for project I/O, without a second file read or copy.
+    pub fn from_bytes(meta: &Metadata, bytes: &[u8]) -> Option<Self> {
+        if !meta.is_file() || meta.len() != bytes.len() as u64 {
+            return None;
+        }
+        let modified_ns = modified_ns(Some(meta))?;
+        let mut digest = sha2::Sha256::new();
+        for chunk in bytes.chunks(1 << 20) {
+            crate::progress::check().ok()?;
+            digest.update(chunk);
+        }
+        Some(Self { size: meta.len(), modified_ns, sha256: digest.finalize().into() })
+    }
+
+    /// Reads and verifies once on one handle, returning the verified bytes to the parser.
+    pub fn read_verified(&self, path: &Path, max: u64) -> Result<Vec<u8>, StampedReadError> {
+        use StampedReadError::{Cancelled, Changed, TooLarge, Unavailable};
+        use std::io::Read as _;
+        crate::progress::check().map_err(|_| Cancelled)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let mut file = options.open(path).map_err(|_| Unavailable)?;
+        if !self.matches_metadata(&file.metadata().map_err(|_| Unavailable)?) {
+            return Err(Changed);
+        }
+        if self.size > max {
+            return Err(TooLarge);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(usize::try_from(self.size).map_err(|_| TooLarge)?).map_err(|_| TooLarge)?;
+        let mut digest = sha2::Sha256::new();
+        let mut block = [0; 64 << 10];
+        crate::progress::begin(usize::try_from(self.size.div_ceil(block.len() as u64)).map_err(|_| TooLarge)?);
+        let mut remaining = self.size;
+        while remaining > 0 {
+            crate::progress::check().map_err(|_| Cancelled)?;
+            let n = remaining.min(block.len() as u64) as usize;
+            let part = block.get_mut(..n).ok_or(Changed)?;
+            file.read_exact(part).map_err(|_| Changed)?;
+            digest.update(&*part);
+            bytes.extend_from_slice(part);
+            remaining -= n as u64;
+            crate::progress::step(1).map_err(|_| Cancelled)?;
+        }
+        let extra = file.read(&mut [0]).map_err(|_| Unavailable)?;
+        if extra != 0 || !self.matches_metadata(&file.metadata().map_err(|_| Unavailable)?) || digest.finalize()[..] != self.sha256 {
+            return Err(Changed);
+        }
+        crate::progress::check().map_err(|_| Cancelled)?;
+        Ok(bytes)
+    }
+}
+
 /// Reuses a digest an existing reader already computed; this adds no hashing or file read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn hashed(path: &Path, metadata: Option<&Metadata>, sha256: String) {

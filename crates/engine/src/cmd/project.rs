@@ -425,6 +425,10 @@ fn reset(s: &mut Session, mut p: Project) -> Result<(), String> {
     // Kept until the command ends: a failure gives the project back with its history.
     s.put_aside();
     s.project = p;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.recovery_file = None;
+    }
     for warning in warnings {
         s.warn(warning);
     }
@@ -809,6 +813,8 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
     // What it names is held within this as it is read, before anything it names is read.
     let reach = s.file_reach(p);
     let defer_point_clouds = defer_point_clouds(s);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut stamp = None;
     let proj = (|| -> Result<_, String> {
         if is_field {
             let bytes = crate::project::read_file(&path, MAX_PACKAGE)?;
@@ -821,7 +827,14 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
             let (proj, named) = Project::from_import_json_within(&super::items::package_text(&bytes)?, None, reach, defer_point_clouds)?;
             Ok((proj, named, Vec::new()))
         } else {
-            let (proj, named) = Project::load_within(&path, Some(reach), defer_point_clouds)?;
+            let (proj, named) = Project::load_observed(&path, Some(reach), defer_point_clouds, |meta, bytes| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if s.capture_recovery_file && s.policy_user() && crate::project::is_project_file(&path.to_string_lossy()) {
+                    stamp = meta.and_then(|meta| crate::journal::PendingFileStamp::start(s.recovery_stamp_busy.clone(), meta, bytes));
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = (meta, bytes);
+            })?;
             Ok((proj, named, Vec::new()))
         }
     })();
@@ -855,6 +868,8 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
         s.opened_package = Some(origin);
         s.path = None;
     } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        s.remember_recovery_file(&origin, stamp);
         s.path = Some(origin);
     }
     s.notify(format!("Opened {}", s.project.name), false);
@@ -931,7 +946,14 @@ fn open_text(s: &mut Session, p: &Value) -> CmdResult {
 /// activation belong to the live session, after the desktop accepts the replay result.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn recovery_base(text: &str, package: bool) -> Result<Session, String> {
-    let (project, named) = Project::from_import_json_within(text, None, crate::render::rustgis_tiles::address::Reach::Local, false)?;
+    recovery_base_in(text, package, None)
+}
+
+/// Parses the verified file buffer with the same recovery restrictions, resolving relative
+/// paths from the original project folder.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn recovery_base_in(text: &str, package: bool, dir: Option<&std::path::Path>) -> Result<Session, String> {
+    let (project, named) = Project::from_import_json_within(text, dir, crate::render::rustgis_tiles::address::Reach::Local, false)?;
     let mut s = Session::new(project);
     s.log.set_on(false);
     let legacy_field = package && legacy_field_package(&s.project);
@@ -951,6 +973,17 @@ fn write(s: &mut Session, path: PathBuf) -> CmdResult {
     let path = project_path(path)?;
     let destination = std::path::absolute(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     let construction_notes = s.construction_output_notes()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let report = if s.capture_recovery_file && s.policy_user() {
+        let (report, stamp) = s.project.save_stamped(&destination, s.recovery_stamp_busy.clone())?;
+        s.remember_recovery_file(&destination, stamp);
+        report
+    } else {
+        let report = s.project.save(&destination)?;
+        s.remember_recovery_file(&destination, None);
+        report
+    };
+    #[cfg(target_arch = "wasm32")]
     let report = s.project.save(&destination)?;
     let stripped = report.layer_addresses();
     s.mark_saved();

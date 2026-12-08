@@ -2091,6 +2091,23 @@ impl Project {
         Ok(stripped)
     }
 
+    /// Uses the same staged output as a normal save. Only the desktop recovery owner opts in
+    /// to hashing the serialized bytes already in the save buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn save_stamped(
+        &mut self,
+        path: &Path,
+        busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(crate::durable::Report, Option<crate::journal::PendingFileStamp>), String> {
+        let (text, report) = self.saved_text(path.parent())?;
+        let save_error = |e| format!("could not save {}: {e}", path.display());
+        let staged = rustgis_data::io::stage_atomic(path, text.as_bytes()).map_err(save_error)?;
+        let meta = staged.output_metadata().ok();
+        staged.commit().map_err(save_error)?;
+        let stamp = meta.and_then(|meta| crate::journal::PendingFileStamp::start(busy, meta, text.into_bytes()));
+        Ok((report, stamp))
+    }
+
     /// Reads a project from its JSON text (a browser upload).
     pub fn from_json(text: &str) -> Result<Project, String> {
         Self::read_json(text, true, None, true, None, None, false).map(|(p, _)| p)
@@ -2315,6 +2332,17 @@ impl Project {
     /// [`Project::load`], holding what the file names within `held`, as
     /// [`Project::from_json_within`].
     pub(crate) fn load_within(path: &Path, held: Option<Reach>, defer_point_clouds: bool) -> Result<(Project, Named), String> {
+        Self::load_observed(path, held, defer_point_clouds, |_, _| {})
+    }
+
+    /// Opens as usual, allowing the desktop recovery owner to identify the read buffer on
+    /// the original handle. The buffer is moved into the parser.
+    pub(crate) fn load_observed(
+        path: &Path,
+        held: Option<Reach>,
+        defer_point_clouds: bool,
+        observed: impl FnOnce(Option<std::fs::Metadata>, Vec<u8>),
+    ) -> Result<(Project, Named), String> {
         let max = max_bytes();
         // Past the limit: said with its size and the limit here, before anything is read.
         if let Ok(meta) = std::fs::metadata(path)
@@ -2342,10 +2370,13 @@ impl Project {
                 limit_said(max)
             ));
         }
-        let bytes = read_file(path, max)?;
+        let (bytes, file) = read_file_and_handle(path, max)?;
+        let meta = file.metadata().ok();
         let text = String::from_utf8(bytes).map_err(|_| format!("{} isn't a RustGIS project", path.display()))?;
         let dir = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
-        Self::read_json(&text, true, dir.as_deref(), true, None, held, defer_point_clouds)
+        let project = Self::read_json(&text, true, dir.as_deref(), true, None, held, defer_point_clouds)?;
+        observed(meta, text.into_bytes());
+        Ok(project)
     }
 }
 
@@ -2384,6 +2415,10 @@ pub(crate) fn read_in_place(m: &mut Map) {
 /// `/dev/zero` reports no size and never ends, and opening a named pipe waits for a writer.
 /// Reading stops a byte past `max`, so a file growing as it is read can't exhaust memory either.
 pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    read_file_and_handle(path, max).map(|(bytes, _)| bytes)
+}
+
+fn read_file_and_handle(path: &Path, max: u64) -> Result<(Vec<u8>, std::fs::File), String> {
     use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
@@ -2402,7 +2437,7 @@ pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
         return Err(too_large());
     }
     rustgis_data::provenance::buffer(path, &file, &bytes);
-    Ok(bytes)
+    Ok((bytes, file))
 }
 
 fn empty_map() -> &'static Map {

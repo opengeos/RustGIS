@@ -237,6 +237,85 @@ pub enum Recorded {
 /// Installed only by the native shell that owns recovery.
 pub type Observe = Box<dyn FnMut(&Session, Recorded) + Send>;
 
+/// The local project file that supplied a saved state. The stamp comes from the bytes and
+/// handle used by the original open or save.
+pub(crate) struct SavedBase {
+    pub(crate) state: u64,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) name: String,
+    pub(crate) stamp: PendingFileStamp,
+}
+
+/// The recovery writer can wait for the digest without making a window wait for it.
+#[derive(Clone)]
+pub struct PendingFileStamp(std::sync::Arc<std::sync::Mutex<StampState>>);
+
+type FileStamp = rustgis_data::provenance::FileStamp;
+
+enum StampState {
+    Pending(std::sync::mpsc::Receiver<Option<FileStamp>>),
+    Ready(Option<FileStamp>),
+}
+
+impl PendingFileStamp {
+    pub(crate) fn start(busy: std::sync::Arc<std::sync::atomic::AtomicBool>, meta: std::fs::Metadata, bytes: Vec<u8>) -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Hand off the existing file buffer. While a hash owns that buffer, a second
+        // overlapping open or save uses ordinary recovery copies instead.
+        struct Permit(std::sync::Arc<AtomicBool>);
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        let permit = Permit(busy);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("rustgis-recovery-fingerprint".into())
+            .spawn(move || {
+                let stamp = FileStamp::from_bytes(&meta, &bytes);
+                drop(bytes);
+                drop(permit);
+                let _ = send.send(stamp);
+            })
+            .ok()?;
+        Some(Self(std::sync::Arc::new(std::sync::Mutex::new(StampState::Pending(receive)))))
+    }
+
+    /// Used only by the recovery writer, off the window thread.
+    pub fn wait(&self) -> Option<FileStamp> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let StampState::Pending(receive) = &*state {
+            *state = StampState::Ready(receive.recv().ok().flatten());
+        }
+        match &*state {
+            StampState::Ready(stamp) => stamp.clone(),
+            StampState::Pending(_) => None,
+        }
+    }
+}
+
+impl Session {
+    pub(crate) fn remember_recovery_file(&mut self, path: &std::path::Path, stamp: Option<PendingFileStamp>) {
+        self.recovery_file =
+            stamp.map(|stamp| SavedBase { state: self.state, path: path.to_owned(), name: self.project.name.clone(), stamp });
+    }
+
+    /// File-backed recovery is only valid at the exact state supplied by a successful open
+    /// or save, and only when its path can be kept without private details.
+    pub fn recovery_file(&self, state: u64) -> Option<(&str, &str, &PendingFileStamp)> {
+        let base = self.recovery_file.as_ref().filter(|b| b.state == state && self.path.as_ref() == Some(&b.path))?;
+        let path = base.path.to_str()?;
+        (path.len() <= 4096
+            && matches!(
+                crate::project_log::journal_privacy("project.open", &serde_json::json!({"path": path})),
+                crate::project_log::JournalPrivacy::Checked
+            ))
+        .then_some((path, &base.name, &base.stamp))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Record<P> {
     command: String,
