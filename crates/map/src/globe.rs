@@ -391,12 +391,13 @@ impl Globe {
         }
         // A great circle through two places at latitude φ, a width apart, peaks at
         // atan(tan φ / cos(width / 2)). An edge between places of two latitudes spans at most the
-        // box's width in longitude and bows less than the one at the farther latitude from the
-        // equator, so the box's own edges bound them all.
+        // box's width in longitude, and it peaks no higher than the bow of its endpoint farther
+        // from the equator, so the box's own latitudes bound every edge.
         let k = (e.width() / 2.0).to_radians().cos();
         let bow = |lat: f64| {
             let t = lat.to_radians().tan();
-            // A width of 180° sends every edge over the pole (at latitude 0, either one will do).
+            // A width of 180° sends every edge over the pole (at latitude 0, either one will do);
+            // 1e-9 keeps `t / k` away from a cos(width / 2) too near zero to divide by.
             if k > 1e-9 { (t / k).atan().to_degrees() } else { 90.0_f64.copysign(t) }
         };
         let (min_y, max_y) = (e.min_y.min(bow(e.min_y)), e.max_y.max(bow(e.max_y)));
@@ -804,29 +805,27 @@ mod tests {
 
     #[test]
     fn a_wide_features_edge_that_curves_into_view_is_not_culled() {
-        use rustgis_geom::Extent;
         // The south edge from (-89, -15) to (89, -15) is a great circle through about 86° S.
         let wide = Extent::new(-89.0, -15.0, 89.0, 75.0);
         let seen_from = |lon: f64, lat: f64| at(lon, lat, 20_000.0).may_see(&wide);
         assert!(seen_from(180.0, -30.0), "the edge's pole side is in view");
         assert!(!seen_from(180.0, 0.0), "nothing of it is within the horizon");
         // Kept as before: a view from which the box's own places are in view.
-        assert!(seen_from(160.0, -30.0));
+        assert!(seen_from(160.0, -30.0), "its own places are in view");
         // The edge's point nearest the pole is really on the visible side from there.
-        assert!(at(180.0, -30.0, 20_000.0).forward(Coord::new(0.0, -86.27)).is_some());
+        assert!(at(180.0, -30.0, 20_000.0).forward(Coord::new(0.0, -86.27)).is_some(), "the edge's peak is on the visible side");
         // The same box mirrored to the north.
         let north = Extent::new(-89.0, -75.0, 89.0, 15.0);
         assert!(at(180.0, 30.0, 20_000.0).may_see(&north), "the north-side box is in view");
         // Turned and tilted views, and a box 180° wide (its edges reach the pole), as before.
-        assert!(turned(180.0, -30.0, 40.0, 30.0).may_see(&wide));
+        assert!(turned(180.0, -30.0, 40.0, 30.0).may_see(&wide), "a turned and tilted view sees it");
         let half = Extent::new(-90.0, 0.0, 90.0, 40.0);
         assert!(at(180.0, 60.0, 20_000.0).may_see(&half), "the pole is in view");
-        assert!(!at(0.0, -60.0, 20_000.0).may_see(&Extent::new(170.0, 0.0, 180.0, 1.0)));
+        assert!(!at(0.0, -60.0, 20_000.0).may_see(&Extent::new(170.0, 0.0, 180.0, 1.0)), "a small box behind the globe is culled");
     }
 
     #[test]
     fn no_edge_between_places_of_a_box_is_culled_while_in_view() {
-        use rustgis_geom::Extent;
         let boxes = [
             Extent::new(-89.0, -15.0, 89.0, 75.0),
             Extent::new(-85.0, 10.0, 85.0, 60.0),
@@ -851,7 +850,7 @@ mod tests {
                     for a in places {
                         for b in places {
                             let from = g.to_view(a);
-                            let in_view = densify(from, g.to_view(b), 0.02).iter().any(|p| p[2] > g.horizon());
+                            let in_view = std::iter::once(from).chain(densify(from, g.to_view(b), 0.02)).any(|p| p[2] > g.horizon());
                             assert!(!in_view || g.may_see(&e), "{e:?} from {lon}, {lat}: edge {a:?} to {b:?}");
                         }
                     }
