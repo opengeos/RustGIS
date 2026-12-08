@@ -196,8 +196,9 @@ pub fn start() {
                             app.session.notify(format!("?stac={}", message_with_address(url, &e)), true);
                         }
                         if stac.len() > 1 {
-                            app.session
-                                .notify(format!("only the first ?stac= link is opened ({} more were left out)", stac.len() - 1), false);
+                            let more = (stac.len() - 1).to_string();
+                            let text = rustgis_ui_egui::i18n::fmt("Only the first ?stac= link is opened ({n} more were left out).", &[("n", &more)]);
+                            app.session.notify(text, false);
                         }
                         let mut style_view = project.is_none() && !placed;
                         for (key, kind) in [("style", Some("style")), ("tiles", None)] {

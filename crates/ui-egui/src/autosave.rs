@@ -624,7 +624,7 @@ mod folder {
             std::thread::Builder::new()
                 .name("autosave".into())
                 .spawn(move || work(&worker_dir, &rx, &worker_error, &worker_wake))
-                .map_err(|e| format!("could not start autosave: {e}"))?;
+                .map_err(|e| crate::i18n::fmt("Could not start autosave: {error}", &[("error", &e.to_string())]))?;
             Ok(FolderStore { jobs: Mutex::new(Queue { jobs, latest: None }), waiting: Mutex::new(waiting), error, wake })
         }
 
@@ -781,7 +781,7 @@ mod folder {
                 Job::Adopt(path) => {
                     if let Err(e) = std::fs::rename(&path, dir.join(LIVE)) {
                         leftover.push(path);
-                        fail(format!("could not keep the recovered copy: {e}"));
+                        fail(crate::i18n::fmt("Could not keep the recovered copy: {error}", &[("error", &e.to_string())]));
                     }
                 }
                 Job::Flush(done) => {
