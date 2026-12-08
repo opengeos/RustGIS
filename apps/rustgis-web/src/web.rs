@@ -135,7 +135,11 @@ pub fn start() {
                     // `?lang=de` picks the interface language for this visit.
                     if let Some(code) = q.trim_start_matches('?').split('&').find_map(|kv| kv.strip_prefix("lang=")) {
                         match rustgis_ui_egui::i18n::Lang::from_code(code) {
-                            Some(l) => app.ui.language = l.code().to_string(),
+                            Some(l) => {
+                                app.ui.language = l.code().to_string();
+                                // Notices built from here, the `?stac=` one included, use the language asked for.
+                                rustgis_ui_egui::i18n::set_current(l);
+                            }
                             None => log::warn!("?lang={code}: no such interface language; following the browser's"),
                         }
                     }

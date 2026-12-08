@@ -194,11 +194,6 @@ mod prefs {
         }
     }
 
-    /// The saved interface language, before the app reads all preferences in `with_services`.
-    pub fn language() -> Option<String> {
-        read().get("language").and_then(Value::as_str).map(str::to_string)
-    }
-
     /// The desktop's keychain and the preference hooks over `prefs.json`; saves report through
     /// [`saved`].
     pub fn services() -> Services {
@@ -807,9 +802,9 @@ impl App {
 }
 
 /// Chooses the interface language before anything on this thread speaks: the autosave worker
-/// takes its language when its store opens, before `with_services` reads the same preference.
-fn choose_startup_language(app: &mut RustGisApp) {
-    if let Some(language) = prefs::language() {
+/// takes its language when its store opens, before `with_services` reads the rest.
+fn choose_startup_language(app: &mut RustGisApp, saved: Option<String>) {
+    if let Some(language) = saved {
         app.ui.language = language;
     }
     rustgis_ui_egui::i18n::set_current(app.chosen_lang());
@@ -927,7 +922,8 @@ fn main() -> eframe::Result {
     // Without the marker to itself, a run can't tell whether another copy uses the folder: it
     // doesn't autosave, and says why. The autosave worker takes its language when its store
     // opens, which is before `with_services` reads the preference: choose it first.
-    choose_startup_language(&mut app);
+    let startup_language = services.load_pref.as_ref().and_then(|load| load("language"));
+    choose_startup_language(&mut app, startup_language);
     let no_autosave = match &marker {
         Ok(m) if m.locked() => match recovery_store(rustgis_engine::data::dirs::app_data_dir()) {
             Ok(store) => {
@@ -1080,8 +1076,10 @@ mod tests {
             let dir = prefs::dir().unwrap();
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(rustgis_engine::prefs::FILE), r#"{"language":"de"}"#).unwrap();
+            let services = prefs::services();
+            let saved = services.load_pref.as_ref().and_then(|load| load("language"));
             let mut app = super::RustGisApp::with_sample();
-            super::choose_startup_language(&mut app);
+            super::choose_startup_language(&mut app, saved);
             assert_eq!(rustgis_ui_egui::i18n::current().code(), "de");
             return;
         }
