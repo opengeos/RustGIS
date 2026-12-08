@@ -747,10 +747,13 @@ pub(super) fn notices_for_maps(
 ) -> Result<Vec<(ReadPart, ReadNotice)>, String> {
     let file: File = serde_json::from_str(text).map_err(|e| format!("could not read project label settings: {e}"))?;
     if styles_only {
-        // Import Styles takes the map layers' labels alone, not `styles` or offline snapshots.
+        // Import Styles takes the map layers' labels alone, not `styles` or offline snapshots;
+        // it does take their guides, so a guide the map can't follow is still said.
         let raw = file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers);
         let retained = project.maps.iter().flat_map(|m| &m.layers).map(|l| &l.labels);
-        return Ok(count(raw, retained, &project.name, "the imported styles"));
+        let mut notices = count(raw, retained, &project.name, "the imported styles");
+        notices.extend(as_notices(unfollowed_guides(project.maps.iter())));
+        return Ok(notices);
     }
     if maps_only {
         let raw = file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers);

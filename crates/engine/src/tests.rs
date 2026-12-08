@@ -7131,6 +7131,27 @@ fn a_limited_map_import_says_a_guide_it_cant_follow() {
     assert!(said.iter().any(|n| n.contains("guide") && n.contains("Nowhere")), "{said:?}");
 }
 
+/// Import Styles takes each layer's labels and guides: a guide its map can't follow is still
+/// said, while a clean project's style import stays quiet.
+#[test]
+fn style_import_says_a_guide_it_cant_follow() {
+    let mut s = world();
+    let clean = serde_json::to_string(&s.project).unwrap();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Lakes").unwrap().labels.default.guide =
+        Some(crate::map::LabelGuide { layer: "Nowhere".into(), field: None });
+    let damaged = serde_json::to_string(&s.project).unwrap();
+    let said = |text: &str| {
+        let mut t = Session::new(Project::default());
+        let mark = t.notice_mark();
+        t.run("style.import", &json!({"text": text})).unwrap();
+        let said: Vec<String> = t.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        said.into_iter().filter(|n| n.contains("label guide")).collect::<Vec<_>>()
+    };
+    assert!(said(&clean).is_empty());
+    let notes = said(&damaged);
+    assert!(notes.len() == 1 && notes[0].contains("'Nowhere'"), "{notes:?}");
+}
+
 #[test]
 fn rivers_are_labelled_along_their_lines_in_italics() {
     let mut s = world();
