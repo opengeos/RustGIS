@@ -329,7 +329,7 @@ fn a_move_across_the_centre_of_a_regional_view_is_made() {
     let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 0.0], "to": [-179.0, 0.0]}}));
     assert!(r.is_ok(), "{r:?}");
     let at = coords(&s, g)[0];
-    assert!((at.x - (-178.5)).abs() < 0.01 || (at.x - 181.5).abs() < 0.01, "{at:?}");
+    assert!((at.x - 181.5).abs() < 1e-3 && at.y.abs() < 1e-3, "kept in the copy nearest where it started: {at:?}");
 }
 
 /// A step of a script or a plugin that moves nothing is no edit of the enclosing command, as for

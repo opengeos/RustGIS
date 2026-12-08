@@ -820,7 +820,7 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
 fn into_world(lo: f64, x: f64) -> f64 {
     let u = (x - lo) / 360.0;
     // The projection keeps a longitude within 5.7e-11° past its edge as it is, and reads any further as the
-    // opposite edge: no more room than that.
+    // opposite edge: the room here is 1e-13 of a turn (3.6e-11°), under that.
     if (-1e-13..=1.0 + 1e-13).contains(&u) { 0.0 } else { -360.0 * u.floor() }
 }
 
