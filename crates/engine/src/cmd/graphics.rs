@@ -706,11 +706,13 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
         // what is given, even one of more than half a turn (a point at 80° goes most of the way
         // across such a map for a drag at the equator).
         Some(lo) => {
-            from.x += into_world(lo, from.x);
-            to.x += into_world(lo, to.x);
+            let (kf, kt) = (into_world(lo, from.x), into_world(lo, to.x));
+            from.x += kf;
+            to.x += kt;
             // The same place a whole turn apart (typed decimals such as 153.8 and 513.8 are a
-            // rounding apart once each is put in the world): no distance.
-            if (to.x - from.x).abs() < 1e-9 {
+            // rounding apart once each is put in the world): no distance. Only when a whole turn was
+            // taken off one of them: a real drag of a hair is a move.
+            if kf != kt && (to.x - from.x).abs() < 1e-9 {
                 to.x = from.x;
             }
         }
@@ -787,11 +789,12 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
         }
         Coord::new(x - k, n.y)
     });
-    // Without an edge (Web Mercator, a regional or polar view) the longitudes a move leaves would
-    // grow with every move: past what `graphics.add` keeps (540°) the shape is brought back by whole
-    // turns, the same place on a map that repeats the world.
-    let done = if world.is_none() {
-        // The extent of its longitudes, whole: one turn for every vertex, so the shape keeps its width.
+    // The longitudes a move leaves would grow with every move on a map that repeats the world, and a
+    // world drawn once centred elsewhere keeps the copy a shape was stored in: past what `graphics.add`
+    // keeps (540°) the shape is brought back by whole turns, one for every vertex so it keeps its
+    // width, the same place on every map. A shape wider than 720° can't be brought within the bound
+    // and is left as the best single turn leaves it.
+    let done = {
         let (mut lo, mut hi) = (f64::MAX, f64::MIN);
         done.for_each_coord(|c| {
             if c.is_finite() {
@@ -804,8 +807,6 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
         } else {
             done
         }
-    } else {
-        done
     };
     match off.get() {
         0 => Ok(Some(done)),
@@ -818,7 +819,9 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
 /// on the far edge counts as in.
 fn into_world(lo: f64, x: f64) -> f64 {
     let u = (x - lo) / 360.0;
-    if (-1e-9..=1.0 + 1e-9).contains(&u) { 0.0 } else { -360.0 * u.floor() }
+    // The projection keeps a longitude within 5.7e-11° past its edge as it is, and reads any further as the
+    // opposite edge: no more room than that.
+    if (-1e-13..=1.0 + 1e-13).contains(&u) { 0.0 } else { -360.0 * u.floor() }
 }
 
 /// Sets the style (and a text graphic's text) of one graphic, or else of the selected ones.

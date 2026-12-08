@@ -505,3 +505,57 @@ fn a_shape_whose_far_end_passes_540_is_brought_back_whole() {
     assert!(xs.iter().all(|x| x.abs() <= 540.0), "{xs:?}");
     assert!((xs[1] - xs[0] - 9.0).abs() < 1e-6, "its width is what it was: {xs:?}");
 }
+
+/// A vertex a hair past the far edge of a world drawn once (180.0000002°) is drawn on its west edge by
+/// the projection: it is in another copy of the world than its neighbour at 179°, and the move is
+/// refused rather than writing a one degree line as a 359° band.
+#[test]
+fn a_vertex_a_hair_past_the_edge_is_in_the_other_copy_and_the_move_is_refused() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+    let g = add(&mut s, "line", json!([[179.0, 0.0], [180.000_000_2, 0.0]]));
+    let before = (coords(&s, g), s.undo_depth());
+    let err = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [0.0, 0.0], "to": [0.5, 0.0]}})).unwrap_err();
+    assert!(err.contains("its edge"), "{err}");
+    assert_eq!((coords(&s, g), s.undo_depth()), before);
+}
+
+/// A real drag of a hair on a world drawn once is a move, not "no distance": only a whole turn
+/// taken off one end counts as none.
+#[test]
+fn a_hair_of_a_real_drag_on_a_world_drawn_once_is_not_swallowed() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "EPSG:32662"})).unwrap();
+    let g = add(&mut s, "point", json!([[9.1, 0.0]]));
+    let r =
+        s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [10.0, 0.0], "to": [10.000_000_000_5, 0.0]}})).unwrap();
+    assert_eq!(r["moved"], 1, "{r}");
+    assert!(coords(&s, g)[0].x > 9.1, "{:?}", coords(&s, g));
+}
+
+/// A world drawn once centred elsewhere keeps what it stores within the 540° `graphics.add` keeps:
+/// the shape goes back by whole turns, whichever copy of the world it was stored in.
+#[test]
+fn a_world_centred_elsewhere_keeps_the_stored_longitudes_within_540() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "robinson", "lon_0": 150})).unwrap();
+    let g = add(&mut s, "point", json!([[-539.0, 10.0]]));
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [181.0, 0.0], "to": [100.0, 0.0]}})).unwrap();
+    let at = coords(&s, g)[0];
+    assert!(at.x.abs() <= 540.0, "{at:?}");
+}
+
+/// The drag a long way round and back is the identity: the place grabbed is dropped where it was.
+#[test]
+fn a_long_drag_and_the_drag_back_bring_the_shape_home() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+    let g = add(&mut s, "point", json!([[-170.0, 46.5]]));
+    let start = coords(&s, g)[0];
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [-100.0, 0.0], "to": [100.0, 0.0]}})).unwrap();
+    let away = coords(&s, g)[0];
+    assert!((away.x - start.x).abs() > 100.0, "it went a long way: {away:?}");
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [100.0, 0.0], "to": [-100.0, 0.0]}})).unwrap();
+    let home = coords(&s, g)[0];
+    assert!((home.x - start.x).abs() < 1e-3 && (home.y - start.y).abs() < 1e-3, "{start:?} → {home:?}");
+}
