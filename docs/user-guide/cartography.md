@@ -1236,7 +1236,8 @@ at the export's resolution; a PDF or SVG keeps the layer as vectors over one pic
 unless something else already makes the layer a picture there (a mask, for one). Features just
 outside the map's edge cast their shadows onto it, except a water layer's shore band and, in a PDF
 or SVG, what is drawn there as pixels (a shapeburst fill, a heat map); a heat map without the memory
-for its heat past the edge casts none from there, and says so. A tilted view's extrusions cast none (the frame says so). `layer.shadow` sets it (`dx`, `dy`, `blur`, `color`, `opacity`; `"off": true` removes it,
+for its heat past the edge casts none from there, and says so, and a hexagon bin that reaches onto
+the map with all its points past the edge is left out, as without a shadow, and casts none. A tilted view's extrusions cast none (the frame says so). `layer.shadow` sets it (`dx`, `dy`, `blur`, `color`, `opacity`; `"off": true` removes it,
 and clears one saved with a raster layer, which casts none).
 
 ## Graphics

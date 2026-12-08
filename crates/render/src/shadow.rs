@@ -523,7 +523,14 @@ mod tests {
         PAD_LIMIT.with(|l| l.set(None));
         let at = |pm: &Pixmap, x: u32| pm.pixel(x, 50).map_or(0, |p| i32::from(p.red()));
         assert!((60..120).all(|x| (at(&shaded, x) - at(&plain, x)).abs() <= 2), "no shadow from past the edge");
-        assert!(format!("{said:?}").contains("any heat just past the map's edge casts no drop shadow"), "{said:?}");
+        assert!(format!("{said:?}").contains("its heat just past the map's edge casts no drop shadow"), "{said:?}");
+        // Heat that doesn't reach the pad (20 points in from the left edge, the pad on the right)
+        // loses nothing: nothing is said.
+        PAD_LIMIT.with(|l| l.set(Some(5_000)));
+        with_and_without_a_shadow(points_at(&[-40.0]), |l| l.aggregation = Some(heat.clone()));
+        let said = crate::approximations::take();
+        PAD_LIMIT.with(|l| l.set(None));
+        assert!(!format!("{said:?}").contains("casts no drop shadow"), "{said:?}");
     }
 
     /// A cluster 30 points past the map's right edge casts its shadow onto it, on pixels and in a

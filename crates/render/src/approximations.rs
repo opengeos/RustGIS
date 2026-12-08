@@ -474,14 +474,13 @@ pub(crate) fn shadow_left_out(name: &str) {
     );
 }
 
-/// Layer `name`'s heat map casts no drop shadow (#3734) from any heat just past the map's edge:
-/// the grid over the pad round the map couldn't be held. It is said before the points are in,
-/// so whether there is heat there isn't known.
+/// Layer `name`'s heat map casts no drop shadow (#3734) from its heat just past the map's edge:
+/// the grid over the pad round the map couldn't be held, and a point's heat reaches the pad.
 pub(crate) fn heat_shadow_short(name: &str) {
     note(
         format!("{name} shadow heat"),
         format!(
-            "{name}: any heat just past the map's edge casts no drop shadow, as there isn't memory for it; a smaller export or view may draw it"
+            "{name}: its heat just past the map's edge casts no drop shadow, as there isn't memory for it; a smaller export or view may draw it"
         ),
     );
 }

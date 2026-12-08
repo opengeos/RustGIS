@@ -6891,14 +6891,16 @@ fn render_frame(
                         if heat_grid.is_none() {
                             // Over the pad too, on pixels, for the heat just past the map to cast
                             // its shadow onto it.
-                            let (grid, short) = effects::HeatGrid::padded((w, h), radius_px as f32, dest.pad(), &layer.name);
-                            heat_grid = grid;
-                            // Not kept so: a frame drawn from the kept layer wouldn't say it.
-                            shadow_left_out |= short;
+                            heat_grid = effects::HeatGrid::padded((w, h), radius_px as f32, dest.pad());
                         }
                         // (`heat_env` is there whenever the layer has a heat map.)
                         if let (Some(grid), Some(env)) = (&mut heat_grid, &heat_env) {
                             add_heat(grid, ctx, ds_ptr, &geoms, &rows, heat.weight.as_deref(), env);
+                            if grid.heat_past() {
+                                approximations::heat_shadow_short(&layer.name);
+                                // Not kept so: a frame drawn from the kept layer wouldn't say it.
+                                shadow_left_out = true;
+                            }
                         }
                     } else {
                         bins.add((w, h), ctx, &geoms, &rows, a);

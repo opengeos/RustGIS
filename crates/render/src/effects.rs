@@ -251,6 +251,11 @@ pub(crate) struct HeatGrid {
     /// The columns and rows over the map itself (first and past the last), where the densest
     /// cell is looked for.
     map: (usize, usize, usize, usize),
+    /// When the grid couldn't cover a drop shadow's pad round the map: the padded picture's
+    /// left, top, right and bottom edges, and the map's width and height, in pixels.
+    lacks_pad: Option<[f32; 6]>,
+    /// Whether a point's heat reached that pad, so it casts no shadow there.
+    heat_past: bool,
 }
 
 impl HeatGrid {
@@ -280,6 +285,8 @@ impl HeatGrid {
             weights: vec![0.0; n],
             origin: (0.0, 0.0),
             map: (0, 0, cols, rows),
+            lacks_pad: None,
+            heat_past: false,
         })
     }
 
@@ -287,28 +294,34 @@ impl HeatGrid {
     /// (a drop shadow's), so the map's cells, and the densest of them, are those without it. The
     /// pad's cells come on top of [`HEAT_CELLS`], 12 bytes each as drawn, and with the pad's own
     /// pixels within its budget (`shadow::pad_limit`, 4 bytes a pixel); past it, the grid is the
-    /// map's alone and layer `name` is said to cast no shadow from its heat past the edge, which
-    /// the second value tells.
-    pub(crate) fn padded(size: (u32, u32), radius_px: f32, pad: crate::shadow::Pad, name: &str) -> (Option<HeatGrid>, bool) {
-        let Some(g) = HeatGrid::new(size, radius_px) else { return (None, false) };
+    /// map's alone, and [`HeatGrid::heat_past`] tells whether a point's heat reached the pad.
+    pub(crate) fn padded(size: (u32, u32), radius_px: f32, pad: crate::shadow::Pad) -> Option<HeatGrid> {
+        let g = HeatGrid::new(size, radius_px)?;
         if pad.is_none() {
-            return (Some(g), false);
+            return Some(g);
         }
         let whole = |p: u32| (p as f32 / g.step).ceil() as usize;
         let (left, top) = (whole(pad.left), whole(pad.top));
         let (cols, rows) = (g.cols + left + whole(pad.right), g.rows + top + whole(pad.bottom));
-        let pixels = pad
-            .around(size.0, size.1)
-            .map_or(usize::MAX, |(pw, ph)| (pw as usize * ph as usize).saturating_sub(size.0 as usize * size.1 as usize));
+        let pixels = pad.around(size.0, size.1).map_or(usize::MAX, |(pw, ph)| {
+            (pw as usize).saturating_mul(ph as usize).saturating_sub((size.0 as usize).saturating_mul(size.1 as usize))
+        });
         let fits = (cols + 2 * g.reach)
             .checked_mul(rows + 2 * g.reach)
             .filter(|n| (n - g.weights.len()).saturating_mul(3).saturating_add(pixels) <= crate::shadow::pad_limit());
         let Some(n) = fits else {
-            crate::approximations::heat_shadow_short(name);
-            return (Some(g), true);
+            let (w, h) = (size.0 as f32, size.1 as f32);
+            let edges = [-(pad.left as f32), -(pad.top as f32), w + pad.right as f32, h + pad.bottom as f32, w, h];
+            return Some(HeatGrid { lacks_pad: Some(edges), ..g });
         };
         let origin = (left as f32 * g.step, top as f32 * g.step);
-        (Some(HeatGrid { cols, rows, weights: vec![0.0; n], origin, map: (left, top, left + g.cols, top + g.rows), ..g }), false)
+        Some(HeatGrid { cols, rows, weights: vec![0.0; n], origin, map: (left, top, left + g.cols, top + g.rows), ..g })
+    }
+
+    /// Whether, on a grid that couldn't cover a drop shadow's pad ([`HeatGrid::padded`]), a
+    /// point's heat reached the pad: its heat just past the map's edge casts no shadow.
+    pub(crate) fn heat_past(&self) -> bool {
+        self.heat_past
     }
 
     /// Adds the points of the rows `rows` keeps, each by its weight (`weight(row)`; None, no
@@ -340,6 +353,27 @@ impl HeatGrid {
                 // The pad's whole cells added after rounding, so a point falls in the map's cell
                 // it does without the pad.
                 let (i, j) = ((x / step + m).round() + self.map.0 as f32, (y / step + m).round() + self.map.1 as f32);
+                // Without the pad: whether the point's heat (the radius round it) reaches the pad,
+                // the padded picture past the map.
+                if let Some([x0, y0, x1, y1, w, h]) = self.lacks_pad
+                    && !self.heat_past
+                    && x.is_finite()
+                    && y.is_finite()
+                {
+                    let r = self.radius * step;
+                    // The pad's sides, each a rectangle (empty where it pads nothing).
+                    let sides = [(x0, y0, 0.0, y1), (w, y0, x1, y1), (0.0, y0, w, 0.0), (0.0, h, w, y1)];
+                    let near = |&(left, top, right, bottom): &(f32, f32, f32, f32)| {
+                        let (dx, dy) = ((left - x).max(x - right).max(0.0), (top - y).max(y - bottom).max(0.0));
+                        left < right && top < bottom && dx * dx + dy * dy < r * r
+                    };
+                    if sides.iter().any(near) {
+                        if wt.get_or_insert_with(|| weight(row).filter(|w| w.is_finite() && *w > 0.0)).is_none() {
+                            break;
+                        }
+                        self.heat_past = true;
+                    }
+                }
                 if !(i.is_finite() && j.is_finite()) || i < 0.0 || j < 0.0 || i >= across as f32 || j >= down as f32 {
                     continue;
                 }
