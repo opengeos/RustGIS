@@ -808,12 +808,19 @@ pub(super) fn notices_for_maps(
 ) -> Result<Vec<(ReadPart, ReadNotice)>, String> {
     let file: File = serde_json::from_str(text).map_err(|e| format!("could not read project label settings: {e}"))?;
     if styles_only {
-        // Import Styles takes the map layers' labels alone, not `styles` or offline snapshots;
+        // Import Styles takes the feature layers' labels alone, not `styles` or offline snapshots;
         // it does take their guides, so a guide the map can't follow is still said.
-        let raw = file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers);
-        let retained = project.maps.iter().flat_map(|m| &m.layers).map(|l| &l.labels);
+        let pairs: Vec<(&Layer, &rustgis_map::Layer)> = file
+            .maps
+            .iter()
+            .take(project.maps.len())
+            .zip(project.maps.iter())
+            .flat_map(|(raw_map, map)| raw_map.layers.iter().zip(map.layers.iter()))
+            .filter(|(_, l)| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None)
+            .collect();
+        let raw = pairs.iter().map(|(raw, _)| *raw);
+        let retained = pairs.iter().map(|(_, l)| &l.labels);
         let mut notices = count(raw, retained, &project.name, "the imported styles");
-        // Only the layers Import Styles takes (feature layers with styles) can carry a guide.
         let labelled = project.maps.iter().flat_map(|m| {
             m.layers.iter().filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None).map(move |l| (m, l))
         });
