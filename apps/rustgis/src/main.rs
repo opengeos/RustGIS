@@ -1068,7 +1068,9 @@ mod tests {
     use eframe::wgpu::Backends;
 
     /// The autosave store opens before `with_services` reads the preference: the startup choice
-    /// must already be the saved one.
+    /// must already be the saved one. The worker's use of the language it is given is covered by
+    /// `rustgis_ui_egui::autosave::tests::the_worker_follows_a_language_change`; this test keeps
+    /// the order that matters here, which a store opened in a test would not exercise.
     #[test]
     fn the_startup_language_is_the_saved_one() {
         const CHILD: &str = "RUSTGIS_TEST_STARTUP_LANGUAGE";

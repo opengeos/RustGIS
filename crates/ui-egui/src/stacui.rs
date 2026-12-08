@@ -212,6 +212,9 @@ pub struct State {
     api_from_document: bool,
     pub error: Option<String>,
     pub info: Option<String>,
+    /// A linked item's or collection's address while its "Opening …" line waits to be formatted:
+    /// the interface language may still be waiting for fonts that can draw it.
+    opening: Option<String>,
 }
 
 impl State {
@@ -280,6 +283,7 @@ impl Default for State {
             api_from_document: false,
             error: None,
             info: None,
+            opening: None,
         }
     }
 }
@@ -625,6 +629,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     {
         app.ui.stac.waiting = None;
         app.ui.stac.info = None;
+        app.ui.stac.opening = None;
         return;
     }
     let Some((_, slot)) = &app.ui.stac.waiting else { return };
@@ -1046,7 +1051,8 @@ pub fn open_link(app: &mut RustGisApp, url: &str) -> Result<(), String> {
     let address = rustgis_engine::service_logins::request(&mut app.session, None, url)?;
     let slot = fetch(&address, false);
     app.ui.stac.error = None;
-    app.ui.stac.info = Some(i18n::fmt("Opening {url}…", &[("url", url)]));
+    app.ui.stac.info = None;
+    app.ui.stac.opening = Some(url.to_string());
     app.ui.stac.waiting = Some((Asked::Link { url: url.to_string(), opened: app.session.opened }, slot));
     Ok(())
 }
@@ -1054,6 +1060,7 @@ pub fn open_link(app: &mut RustGisApp, url: &str) -> Result<(), String> {
 /// A linked document: an item is shown and its default asset added; a collection is chosen in the
 /// dialog, with its API, ready to search.
 fn landed_link(app: &mut RustGisApp, requested_url: &str, r: Result<cache::Fetched, String>) {
+    app.ui.stac.opening = None;
     let fetched = match r {
         Ok(f) => f,
         Err(e) => {
@@ -1296,6 +1303,7 @@ fn drop_listing(st: &mut State) {
     // or a link being opened keeps its own.
     if st.waiting.is_none() {
         st.info = None;
+        st.opening = None;
     }
 }
 
@@ -1541,7 +1549,16 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) {
     if let Some(e) = &app.ui.stac.error {
         ui.label(egui::RichText::new(e).color(t.red));
     }
-    if let Some(i) = &app.ui.stac.info {
+    // A linked item's "Opening …" is formatted here, not when the link was taken: the interface
+    // language may still be waiting for fonts that can draw it.
+    let opening = app
+        .ui
+        .stac
+        .opening
+        .as_ref()
+        .filter(|_| matches!(app.ui.stac.waiting.as_ref(), Some((Asked::Link { .. }, _))))
+        .map(|url| i18n::fmt("Opening {url}…", &[("url", url)]));
+    if let Some(i) = app.ui.stac.info.as_deref().or(opening.as_deref()) {
         ui.label(egui::RichText::new(i).weak());
     }
     results(app, ui);

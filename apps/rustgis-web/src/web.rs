@@ -132,14 +132,12 @@ pub fn start() {
                             log::warn!("?gpu: {e}");
                         }
                     }
-                    // `?lang=de` picks the interface language for this visit.
+                    // `?lang=de` picks the interface language for this visit. The first frame's
+                    // font gate switches to it when it can be drawn, so startup text stays in the
+                    // language that is readable now.
                     if let Some(code) = q.trim_start_matches('?').split('&').find_map(|kv| kv.strip_prefix("lang=")) {
                         match rustgis_ui_egui::i18n::Lang::from_code(code) {
-                            Some(l) => {
-                                app.ui.language = l.code().to_string();
-                                // Notices built from here, the `?stac=` one included, use the language asked for.
-                                rustgis_ui_egui::i18n::set_current(l);
-                            }
+                            Some(l) => app.ui.language = l.code().to_string(),
                             None => log::warn!("?lang={code}: no such interface language; following the browser's"),
                         }
                     }
