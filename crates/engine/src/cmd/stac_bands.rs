@@ -553,7 +553,7 @@ mod desktop {
             let values = held.saturating_add(widest.saturating_mul(self.picked as u64 + 1));
             if values > self.limit as u64 {
                 return Err(format!(
-                    "{} bands over windows of up to {widest} cells need more memory than is free: zoom in or use a larger cell size",
+                    "{} band(s) over windows of up to {widest} cells need more memory than is free: zoom in or use a larger cell size",
                     self.picked
                 ));
             }

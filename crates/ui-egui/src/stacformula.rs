@@ -196,7 +196,7 @@ fn names(bands: &[sb::Band]) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
     let Some(mut d) = app.ui.stac.formula.clone() else { return };
-    // Borrowed, not copied, on each frame: an item carries its footprint. It is cloned only to be added.
+    // The item isn't cloned each frame (it carries its footprint), only to be added; its bands are listed afresh.
     let Some(bands) = app.ui.stac.items.get(d.item).filter(|i| i.id == d.id).map(sb::bands) else {
         app.ui.stac.formula = None;
         return;
@@ -224,7 +224,8 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
                                 }
                             }
                         });
-                        let known = list.iter().find(|(n, _)| *n == d.name.trim());
+                        // Only the saved formula the fields show: a typed name alone deletes nothing.
+                        let known = list.iter().find(|(n, f)| *n == d.name.trim() && f == d.text.trim());
                         if ui
                             .add_enabled(known.is_some(), egui::Button::new(tl!("Delete")))
                             .on_hover_text(tl!("Forget this saved formula"))
@@ -286,8 +287,8 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
                 list.sort();
             };
             if let Err(e) = change(app, &put) {
-                // A notice, not the pane's line: the dialog closes and Workflows opens, and the layer is added either way.
-                app.session.notify(i18n::fmt("The formula was added but not remembered: {why}", &[("why", &e)]), true);
+                // A notice, not the pane's line: the dialog closes and Workflows opens, and the run goes on either way.
+                app.session.notify(i18n::fmt("The index was started, but the formula was not remembered: {why}", &[("why", &e)]), true);
             }
             app.ui.stac.formula = None;
             return;

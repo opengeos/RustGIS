@@ -325,7 +325,8 @@ pub fn formula(text: &str) -> Result<Formula, String> {
         return Err(format!("unexpected {} in the formula", shown(t)));
     }
     // The band math takes 2,000 characters; a number written out in full (`1e-300`) can pass that.
-    if expression.len() > 1900 {
+    // It counts them without the spaces, as here.
+    if expression.chars().filter(|c| !c.is_whitespace()).count() > 1900 {
         return Err("the formula is too long once its numbers are written out in full".into());
     }
     Ok(Formula { names, expression: expression.trim_end().to_string() })
@@ -977,6 +978,8 @@ mod tests {
         assert!(said("1e999 * nir").contains("isn't a number"));
         assert!(said(&format!("{}nir{}", "(".repeat(60), ")".repeat(60))).contains("nest too deeply"));
         assert!(said(&"nir+".repeat(400)).contains("longer than 1000"));
+        // 963 characters, within the limit: the separating spaces of the band math aren't counted.
+        assert!(formula(&format!("nir{}", "+1".repeat(480))).is_ok());
         let many: Vec<String> = (0..=MAX_FORMULA_BANDS).map(|i| format!("b{i}x")).collect();
         assert!(said(&many.join(" + ")).contains("more than 16 bands"));
         assert!(said(&"1e-300 * nir + ".repeat(7)).contains("ends too soon"));
