@@ -1111,16 +1111,22 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
 }
 
 /// Refuses a `--save` path before the session starts, rather than after the agent's work: one
-/// that isn't a project file, and an existing file other than the project the session opened
-/// (`--project`), which the save would overwrite.
+/// that names a folder rather than a file (#4045), one that isn't a project file, and an existing
+/// file other than the project the session opened (`--project`), which the save would overwrite.
 fn save_target(path: &str, opened: Option<&str>) -> Result<(), String> {
-    // A folder (`.`, `..`, `out/`, `out/.`, `~`) names no file to save to; refused before serving,
-    // not after the agent's work (#4045). Its last part is read as typed, since `Path` drops a
-    // trailing `.`.
+    // A folder (`.`, `..`, `out/`, `out/.`, `~`) names no file. Its last part is read as typed,
+    // since `Path` drops a trailing `.`; `out/~` is a file named `~`.
     let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
     let last = path.rsplit(separators).next().unwrap_or(path);
-    if matches!(last, "" | "." | ".." | "~") {
+    if matches!(last, "" | "." | "..") || path == "~" {
         let folder = path.trim_end_matches(separators);
+        let folder = if folder.is_empty() && !path.is_empty() {
+            ""
+        } else if folder.is_empty() {
+            "."
+        } else {
+            folder
+        };
         return Err(format!("mcp --save {path}: name the project file to save to, such as {folder}/session.rgis"));
     }
     // The file the save will write: `~` is the home folder (#3390).

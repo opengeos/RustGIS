@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// database's `database`, `layer.addPhotos`'s `folder`, a mosaic's `inputs`, a tool's `output`)
 /// are left as given for now, from the working folder: the docs and the MCP instructions ask for
 /// them in full.
-pub(crate) fn file_keys(id: &str) -> &'static [&'static str] {
+fn file_keys(id: &str) -> &'static [&'static str] {
     match id {
         // `dir` is the folder an import's relative data paths start from.
         "project.importQgis" | "project.importGeolibre" => &["path", "dir"],
