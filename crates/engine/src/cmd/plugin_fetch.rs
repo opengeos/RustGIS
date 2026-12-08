@@ -1043,6 +1043,7 @@ fn asked_by(asked: &Value, params: &Value) -> bool {
     // The rows of a box of a range (`"bbox"` with `"bytes"`, #3055) come back with their box marked
     // (`"window"`, as the app reads them off the frame), or as asked: the range with another box,
     // or with none (the whole record), isn't it, nor is a box for a range asked without one.
+    // A vector area comes back with its original box on the download parameters.
     let boxed = |q: &Value| {
         q.get("window")
             .and_then(|w| w.get("bbox"))
@@ -1050,7 +1051,9 @@ fn asked_by(asked: &Value, params: &Value) -> bool {
             .filter(|b| !b.is_null() && b.as_bool() != Some(false))
             .cloned()
     };
-    let boxes = range.is_none() || boxed(asked) == boxed(params);
+    let vector =
+        asked.get("url").and_then(Value::as_str).is_some_and(rustgis_data::source::is_remote_name) && super::b(asked, "cog") != Some(true);
+    let boxes = (range.is_none() && !vector) || boxed(asked) == boxed(params);
     // ... and nothing it passes on that wasn't asked for (another import of the address).
     given && boxes && params.as_object().is_none_or(|p| p.iter().all(|(k, v)| k == "url" || !passed_on(k, v) || o.get(k) == Some(v)))
 }

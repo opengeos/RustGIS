@@ -454,6 +454,9 @@ pub fn open(app: &mut RustGisApp, s: &Source) -> Result<(), String> {
             {
                 p["coverageCrs"] = json!(crs);
             }
+            if let Some(bbox) = text(x, "bbox") {
+                p["bbox"] = serde_json::from_str(bbox).map_err(|_| tl!("The saved area coordinates are invalid").to_string())?;
+            }
             app.run("ui.addUrl", p).map(|_| ())
         }
         "tiles" => {

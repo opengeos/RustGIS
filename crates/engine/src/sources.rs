@@ -1346,8 +1346,14 @@ pub fn added_by(id: &str, p: &Value) -> Option<Source> {
             {
                 extra.insert("coverageCrs".into(), json!(crs));
             }
+            let url = text(p, "url")?;
+            if crate::cmd::layer::vector_url_extent(p, url).is_ok_and(|e| e.is_some())
+                && let Some(bbox) = p.get("bbox")
+            {
+                extra.insert("bbox".into(), json!(bbox.to_string()));
+            }
             let extra = if extra.is_empty() { Value::Null } else { Value::Object(extra) };
-            Some(src("url", text(p, "url")?, text(p, "name"), extra))
+            Some(src("url", url, text(p, "name"), extra))
         }
         "map.addTiles" => {
             let url = text(p, "url")?;

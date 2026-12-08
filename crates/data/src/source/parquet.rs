@@ -624,7 +624,7 @@ impl ParquetSource {
     /// Which rows of row group `g` have a bounding box meeting the native extent `e`, read from
     /// the covering columns `c` alone. A complete extent read also checks rows with no box,
     /// so the caller can account for missing geometry.
-    fn covered_rows(&self, md: &ParquetMetaData, g: usize, e: &Extent, c: [usize; 4], complete_extent: bool) -> Result<Vec<bool>> {
+    fn covered_rows(&self, md: &ParquetMetaData, g: usize, e: &Extent, c: [usize; 4], keep_unlocated: bool) -> Result<Vec<bool>> {
         let rg = self.reader.get_row_group(g).map_err(err)?;
         let n = self.rows_in(md, g);
         let cols: Vec<Vec<Option<f64>>> = c.iter().map(|&i| read_f64(rg.as_ref(), i, n)).collect::<Result<_>>()?;
@@ -646,7 +646,7 @@ impl ParquetSource {
         Ok((0..n)
             .map(|r| {
                 let [Some(min_x), Some(min_y), Some(max_x), Some(max_y)] = [v(0, r), v(1, r), v(2, r), v(3, r)] else {
-                    return complete_extent || !self.declared_covering;
+                    return keep_unlocated || !self.declared_covering;
                 };
                 let be = Extent::new(min_x, min_y, max_x, max_y);
                 be.is_empty() || be.intersects(e)
@@ -729,11 +729,15 @@ impl FeatureSource for ParquetSource {
     }
 
     fn read_complete_extent(&self, req: &Request) -> Result<Batch> {
-        self.read_batch(req, true)
+        self.read_batch(req, true, true)
+    }
+
+    fn read_url_area(&self, req: &Request) -> Result<Batch> {
+        self.read_batch(req, true, false)
     }
 
     fn read(&self, req: &Request) -> Result<Batch> {
-        self.read_batch(req, false)
+        self.read_batch(req, false, false)
     }
 
     fn remote(&self) -> Option<Arc<Remote>> {
@@ -769,7 +773,7 @@ impl ParquetSource {
     /// and fields before sampling matches; a refused view therefore scans the selected file.
     /// Complete extent reads never thin groups or rows. They use the whole-read budget for
     /// feature storage and check Cancel between groups and rows as in an unbounded scan.
-    fn read_batch(&self, req: &Request, complete_extent: bool) -> Result<Batch> {
+    fn read_batch(&self, req: &Request, complete_extent: bool, keep_unlocated: bool) -> Result<Batch> {
         self.attribute();
         let decoded = std::cell::LazyCell::new(|| self.decoded_limit());
         let limit = clamp_limit(req.limit);
@@ -779,7 +783,7 @@ impl ParquetSource {
             return Err(DataError::Format("GeoParquet: a complete extent read needs source bounds and a positive feature limit".into()));
         }
         let checked = complete_extent || (req.extent.is_some() && native.is_none());
-        let area_too_large = || DataError::Format("GeoParquet: the requested area exceeds the read budget; use a smaller clip area".into());
+        let area_too_large = || DataError::Format("GeoParquet: the requested area exceeds the read budget; use a smaller box".into());
         let feature_budget = std::cell::LazyCell::new(super::read_budget::bytes);
         // Preserve ordinary candidate counts; a refused view needs a geometry scan to count.
         if limit == 0 && req.extent.is_some() && native.is_none() {
@@ -793,7 +797,7 @@ impl ParquetSource {
             .filter(|&g| match (native, self.covering) {
                 (Some(e), Some(c)) => {
                     self.needs_geometry_filter(md, g)
-                        || complete_extent && !all_boxes(g, c)
+                        || keep_unlocated && !all_boxes(g, c)
                         || group_extent(md, g, c).is_none_or(|ge| ge.intersects(&e))
                 }
                 _ => true,
@@ -909,7 +913,7 @@ impl ParquetSource {
             }
             keep.push(match (native, self.covering) {
                 (Some(_), Some(_)) if inside(g) => None,
-                (Some(e), Some(c)) => Some(self.covered_rows(md, g, &e, c, complete_extent)?),
+                (Some(e), Some(c)) => Some(self.covered_rows(md, g, &e, c, keep_unlocated)?),
                 _ => None,
             });
         }
@@ -1045,12 +1049,14 @@ impl ParquetSource {
                     };
                     let matches = geometry
                         .as_ref()
-                        .map_or(complete_extent || req.extent.is_none(), |g| g.inside || complete_extent && g.geometry.coord_count() == 0);
+                        .map_or(keep_unlocated || req.extent.is_none(), |g| g.inside || keep_unlocated && g.geometry.coord_count() == 0);
                     if !matches || !sample.wants() {
                         continue;
                     }
                     if complete_extent && sample.items.len() == limit {
-                        return Err(DataError::Format(format!("GeoParquet: the requested area exceeds the {limit} feature read limit")));
+                        return Err(DataError::Format(format!(
+                            "GeoParquet: the requested area exceeds the {limit} feature read limit; use a smaller box"
+                        )));
                     }
                     let feature =
                         Feature { id: base.saturating_add(r as u64 + 1), geometry: geometry.map(|p| p.geometry), attrs: Vec::new() };
@@ -1090,7 +1096,7 @@ impl ParquetSource {
                     let remaining = held_limit.checked_sub(reserved).ok_or_else(area_too_large)?;
                     budget.charge(slots, "attribute storage").map_err(|_| {
                         DataError::Format(format!(
-                            "GeoParquet: attribute storage exceeds the decoded-column budget in row group {g}; use a smaller clip area"
+                            "GeoParquet: attribute storage exceeds the decoded-column budget in row group {g}; use a smaller box"
                         ))
                     })?;
                     // Decoded text and its row copies are live together. Bound the text as it is
@@ -3464,6 +3470,24 @@ fn rows_held<T>(items: &[T], id: impl Fn(&T) -> u64, base: u64, rows: usize) -> 
 mod tests {
     use super::*;
     use parquet::column::page::{Page, PageMetadata, PageReader};
+
+    #[test]
+    fn url_area_ignores_unlocated_rows_and_refuses_an_oversized_match_set() {
+        let point = |id, x| Feature::new(id, Some(crate::Geometry::Point(crate::Coord::new(x, x))), Vec::new());
+        let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+            add(&[point(1, 1.0), Feature::new(2, None, Vec::new())])?;
+            add(&[point(3, 10.0)])?;
+            add(&[point(4, 20.0)])
+        })
+        .unwrap();
+        let src = ParquetSource::open_bytes(bytes, "areas").unwrap();
+        let request = |max| Request { extent: Some(Extent::new(0.0, 0.0, max, max)), limit: 1, own: None };
+        let batch = src.read_url_area(&request(2.0)).unwrap();
+        assert!(batch.complete);
+        assert_eq!(batch.features.iter().map(|f| f.id).collect::<Vec<_>>(), [1]);
+        let error = src.read_url_area(&request(11.0)).unwrap_err().to_string();
+        assert!(error.contains("exceeds the 1 feature read limit; use a smaller box"), "{error}");
+    }
 
     #[test]
     fn clip_extent_read_falls_back_when_a_local_area_exceeds_the_row_cap() {

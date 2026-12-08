@@ -972,6 +972,19 @@ rustgis-cli run --cmd 'layer.addData={"path":"stores.csv"}' --cmd 'layer.geocode
 The addresses are sent to the geocoder's server, so the [AI Assistant](assistant.md) asks before
 it geocodes, and plugins need the network permission.
 
+## Read an area from a web file
+
+In **Home › Add › Add Data › From URL…**, enter the address of an indexed FlatGeobuf or a
+GeoParquet with a bbox covering. To load an ordinary vector layer for analysis or editing,
+fill in **Area** with four comma-separated coordinates in the file's coordinate system.
+RustGIS fetches byte ranges from the server and keeps whole features whose bounds touch the box.
+Use a smaller box if the read exceeds its feature or memory limit. If the server cannot serve
+byte ranges or the file lacks a spatial index or covering, RustGIS tries a bounded whole
+download and then reads the box. The notice tells you when it downloaded the whole file.
+
+The CLI, Python and command tools take the same coordinates in `layer.addUrl` as
+`"bbox": [minX, minY, maxX, maxY]`. Leave out the box to open the file for drawing by view.
+
 ## S3 buckets
 
 An `s3://bucket/key` address works wherever data is added by its address: **Home › Add › Add Data ›

@@ -705,6 +705,10 @@ pub trait FeatureSource: Send + Sync {
     fn read_complete_extent(&self, _req: &Request) -> Result<Batch> {
         Err(DataError::Unsupported("a complete read by extent from this source".into()))
     }
+    /// Reads a complete box for Add From URL. Unlocated rows do not match an area.
+    fn read_url_area(&self, req: &Request) -> Result<Batch> {
+        self.read_complete_extent(req)
+    }
     /// The window's ordering, when it proves the positions of its rows in the whole layer.
     /// Physical record positions alone are insufficient when earlier records can be skipped.
     fn window_row_order(&self, _batch: &Batch) -> Option<WindowRowOrder> {
@@ -944,6 +948,89 @@ pub fn open_url_blocking(url: &str) -> Result<Box<dyn FeatureSource>> {
     let file = remote::file(url);
     let f = file.clone();
     remote::drive_blocking(file, std::sync::Arc::new(move || open_file_now(f.clone())))
+}
+
+/// Reads an ordinary vector dataset within a box in the file's coordinates. The range driver
+/// retries the reader as bytes land, on the fetcher's callback thread or the browser event loop.
+pub fn read_url_extent(url: &str, extent: Extent, done: Box<dyn FnOnce(Result<(Dataset, ReadReport)>) + Send>) {
+    let file = remote::file(url);
+    let input = file.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let progress = crate::progress::current();
+    #[cfg(target_arch = "wasm32")]
+    let progress = None;
+    remote::drive(
+        file,
+        std::sync::Arc::new(move || {
+            read_area_with_progress(progress.clone(), || {
+                let src = open_file_now(input.clone())?;
+                read_area(src.as_ref(), extent, true)
+            })
+        }),
+        done,
+    );
+}
+
+/// Reads the same area after a server or file that cannot be read by range was downloaded.
+pub fn read_downloaded_extent(url: &str, bytes: Vec<u8>, extent: Extent) -> Result<(Dataset, ReadReport)> {
+    read_area_with_progress(None, || {
+        let name = url_name(url);
+        let path = crate::login_address::inner(crate::s3_address::inner(url)).split(['?', '#']).next().unwrap_or(url);
+        if path.to_ascii_lowercase().ends_with(".fgb") {
+            read_area(&fgb::FgbSource::open_bytes(bytes, &name)?, extent, false)
+        } else {
+            read_area(&parquet::ParquetSource::open_bytes(bytes, &name)?, extent, false)
+        }
+    })
+}
+
+fn read_area_with_progress(
+    progress: Option<std::sync::Arc<dyn crate::progress::Probe>>,
+    read: impl FnOnce() -> Result<(Dataset, ReadReport)>,
+) -> Result<(Dataset, ReadReport)> {
+    struct AreaProgress {
+        still: Option<remote::Still>,
+        progress: Option<std::sync::Arc<dyn crate::progress::Probe>>,
+    }
+    impl crate::progress::Probe for AreaProgress {
+        fn cancelled(&self) -> bool {
+            self.still.as_ref().is_some_and(|still| !still()) || self.progress.as_ref().is_some_and(|p| p.cancelled())
+        }
+        fn begin(&self, total: u64) {
+            if let Some(p) = &self.progress {
+                p.begin(total);
+            }
+        }
+        fn advance(&self, n: u64) {
+            if let Some(p) = &self.progress {
+                p.advance(n);
+            }
+        }
+    }
+    let probe = AreaProgress { still: remote::current_still(), progress };
+    let _guard = crate::progress::install(Some(std::sync::Arc::new(probe)));
+    crate::progress::check()?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|payload| Err(DataError::Format(crate::incident::bug("Reading the area", payload.as_ref()))))
+}
+
+fn read_area(src: &dyn FeatureSource, extent: Extent, ranged: bool) -> Result<(Dataset, ReadReport)> {
+    let req = Request { extent: Some(extent), own: Some((src.coord_crs(), extent)), limit: MAX_LIMIT };
+    let batch = src.read_url_area(&req)?;
+    let (ds, mut report) = finish_extent(src, batch, read_budget::bytes())?;
+    if report.skipped > 0 {
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedFeature,
+            format!("{}: {} unreadable rows were left out of the area read", ds.name, report.skipped),
+        ));
+    }
+    let method = if ranged { "read by range" } else { "read after downloading the whole file" };
+    let count = ds.features.len();
+    let noun = if count == 1 { "feature" } else { "features" };
+    report
+        .messages
+        .push(crate::loss::Note::plain(format!("{}: {count} {noun} {method}; the layer holds only the requested area", ds.name)));
+    Ok((ds, report))
 }
 
 /// What reads a Parquet table by its web address, by range with only the columns `fields` names
@@ -1207,16 +1294,20 @@ fn materialize_bounded_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Req
     };
     #[cfg(target_arch = "wasm32")]
     let batch = src.read_complete_extent(req)?;
+    finish_extent(src.as_ref(), batch, budget)
+}
+
+fn finish_extent(src: &dyn FeatureSource, batch: Batch, budget: u64) -> Result<(Dataset, ReadReport)> {
     if !batch.complete || batch.features.len() > MAX_LIMIT {
         return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)));
     }
     if chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64 > budget {
         return Err(DataError::Format(format!(
-            "{}: the requested area exceeds the feature memory budget; use a smaller clip area",
+            "{}: the requested area exceeds the feature memory budget; use a smaller box",
             src.info().name
         )));
     }
-    materialize_batch(src.as_ref(), batch, None)
+    materialize_batch(src, batch, None)
 }
 
 fn materialize_batch(src: &dyn FeatureSource, batch: Batch, held: Option<crate::Features>) -> Result<(Dataset, ReadReport)> {
