@@ -1419,9 +1419,18 @@ mod tests {
     fn ods_error_cell_text_counts_against_the_expansion_limit() {
         let xml = r#"<table:table table:name="S"><table:table-row><table:table-cell office:string-value="message"/></table:table-row><table:table-row><table:table-cell office:string-value="" calcext:value-type="error"><text:p>bad<text:s text:c="2"/>value</text:p></table:table-cell></table:table-row></table:table>"#;
         assert!(ods::check(xml.as_bytes(), 2, 12).unwrap_err().to_string().contains("too large"));
+        // The cell reads as an error value, as in an Excel file: empty, and its row of nothing
+        // else left out, each said with its loss code.
         let (ds, report) = read(&ods(xml), "book", None, &CsvOptions::default()).unwrap();
-        assert_eq!(ds.value(0, 0), &Value::Text("bad  value".into()));
-        assert!(report.messages.is_empty());
+        assert_eq!(ds.features.len(), 0);
+        let notes: Vec<_> = report.messages.iter().map(|n| (n.text.as_str(), n.loss)).collect();
+        assert_eq!(
+            notes,
+            [
+                ("1 spreadsheet error cell was read as empty, in 'message'", Some(crate::loss::LossCode::DroppedValue)),
+                ("1 otherwise empty row with error cells was omitted", Some(crate::loss::LossCode::DroppedFeature)),
+            ]
+        );
     }
 
     #[test]
@@ -1542,6 +1551,11 @@ mod tests {
             e[..utf16.len()].copy_from_slice(&utf16);
             e[64..66].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
             e[66] = kind;
+            // No siblings; the root's one child is the workbook stream.
+            let child = if kind == 5 { 1 } else { u32::MAX };
+            e[68..72].copy_from_slice(&u32::MAX.to_le_bytes());
+            e[72..76].copy_from_slice(&u32::MAX.to_le_bytes());
+            e[76..80].copy_from_slice(&child.to_le_bytes());
             e[116..120].copy_from_slice(&start.to_le_bytes());
             e[120..124].copy_from_slice(&len.to_le_bytes());
             e
