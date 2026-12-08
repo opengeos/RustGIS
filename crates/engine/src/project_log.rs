@@ -206,19 +206,42 @@ fn review_value(v: &Value, depth: usize) -> Result<Value, String> {
     })
 }
 
-/// Check a bounded recovery payload without storing its redacted projection.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn needs_private_parameters(id: &str, params: &Value) -> bool {
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum JournalPrivacy {
+    Checked,
+    Unchecked,
+    Credential,
+}
+
+/// Check a bounded recovery payload without using the display log's clipping.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn journal_privacy(id: &str, params: &Value) -> JournalPrivacy {
+    use JournalPrivacy::{Checked, Credential, Unchecked};
     let (changed, report) = crate::roles::command(id, params, 0);
-    fn opaque(value: &Value) -> bool {
+    if changed.is_some() || redacted(params) != *params {
+        return Credential;
+    }
+    // In-memory text uploads can be inspected after decoding. Binary data can hide secrets
+    // from the shared text checks, so leave it to the recovery copy.
+    fn encoded(value: &Value, upload: bool) -> JournalPrivacy {
+        use base64::Engine as _;
         match value {
-            Value::String(text) => is_document(text) || is_base64(text),
-            Value::Object(values) => values.values().any(opaque),
-            Value::Array(values) => values.iter().any(opaque),
-            _ => false,
+            Value::String(text) if upload || is_base64(text) => {
+                let body = text.strip_prefix("data:").and_then(|r| r.split_once(";base64,")).map_or(text.as_str(), |(_, body)| body);
+                let decoded =
+                    base64::engine::general_purpose::STANDARD.decode(body.trim()).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+                let Some(decoded) = decoded.filter(|s| !s.contains('\0')) else { return Unchecked };
+                let v = Value::String(decoded);
+                if redacted(&v) == v { Checked } else { Credential }
+            }
+            Value::Object(values) => values.iter().map(|(key, v)| encoded(v, upload && key == "data")).max().unwrap_or(Checked),
+            Value::Array(values) => values.iter().map(|v| encoded(v, false)).max().unwrap_or(Checked),
+            _ => Checked,
         }
     }
-    changed.is_some() || report.unchecked > 0 || opaque(params) || redacted(params) != *params
+    let encoded = encoded(params, id == "layer.addDataBytes");
+    encoded.max(if report.unchecked > 0 { Unchecked } else { Checked })
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -110,6 +110,10 @@ pub trait RecoveryStore {
     fn adopt_pending(&self);
     /// Why the last copy couldn't be written, once.
     fn take_error(&self) -> Option<String>;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_unreadable(&self) -> (u32, u32) {
+        (0, 0)
+    }
     /// Gives the store a way to wake the interface when a copy fails in the background, so the
     /// failure is told on an idle window too. A store that fails only when asked needs none.
     fn set_wake(&self, _wake: Box<dyn Fn() + Send + Sync>) {}
@@ -254,6 +258,24 @@ pub(crate) fn next_offer(app: &mut RustGisApp) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.autosave.offer_base_only = false;
+        let (newer, damaged) = store.map_or((0, 0), |s| s.take_unreadable());
+        use crate::i18n::fmt;
+        if newer != 0 {
+            let notice = if newer == 1 {
+                tl!("One copy of unsaved changes needs a newer version of RustGIS to restore.").to_string()
+            } else {
+                fmt("{count} copies of unsaved changes need a newer version of RustGIS to restore.", &[("count", &newer.to_string())])
+            };
+            app.session.notify_recovery_stopped(notice);
+        }
+        if damaged != 0 {
+            let notice = if damaged == 1 {
+                tl!("One copy of unsaved changes is damaged.").to_string()
+            } else {
+                fmt("{count} copies of unsaved changes are damaged.", &[("count", &damaged.to_string())])
+            };
+            app.session.notify_recovery_stopped(notice);
+        }
     }
 }
 
@@ -863,6 +885,7 @@ mod folder {
     struct WriterStatus {
         force: AtomicBool,
         copies: AtomicUsize,
+        unreadable: Mutex<(u32, u32)>,
     }
 
     /// A recovery folder. A copy is one file: a line of JSON describing it ([`Recovery`]), then the
@@ -927,9 +950,14 @@ mod folder {
             // Newest first; copies of the same second by name, the later set aside first.
             waiting.sort_by(|a, b| b.1.time.cmp(&a.1.time).then_with(|| b.0.cmp(&a.0)));
             let mut known = 0;
+            let mut unreadable = (0u32, 0u32);
             waiting.retain(|(path, about)| {
-                if !supported(path, about) {
-                    return true;
+                if let Err(reason) = check_copy_version(path, about) {
+                    match reason {
+                        CopyVersion::Newer => unreadable.0 = unreadable.0.saturating_add(1),
+                        CopyVersion::Damaged => unreadable.1 = unreadable.1.saturating_add(1),
+                    }
+                    return false;
                 }
                 known += 1;
                 if known > MAX_WAITING {
@@ -942,7 +970,7 @@ mod folder {
             let (jobs, rx) = channel();
             let error: Arc<Mutex<Option<String>>> = Arc::default();
             let wake: Wake = Arc::default();
-            let status = Arc::new(WriterStatus::default());
+            let status = Arc::new(WriterStatus { unreadable: Mutex::new(unreadable), ..WriterStatus::default() });
             let (worker_dir, worker_error, worker_wake, worker_status) = (dir.to_path_buf(), error.clone(), wake.clone(), status.clone());
             std::thread::Builder::new()
                 .name("autosave".into())
@@ -1020,16 +1048,26 @@ mod folder {
         Recovery { time, ..Recovery::default() }
     }
 
-    fn supported(path: &Path, about: &Recovery) -> bool {
-        if is_pending(path, JOURNAL_EXTENSION) && (about.copy_version.is_none() || about.copy_rustgis.is_none() || about.journal.is_none())
-        {
-            return false;
-        }
-        about.copy_version.is_none_or(|version| version == COPY_VERSION)
-            && about
+    enum CopyVersion {
+        Newer,
+        Damaged,
+    }
+
+    fn check_copy_version(path: &Path, about: &Recovery) -> Result<(), CopyVersion> {
+        if about.copy_version.is_some_and(|version| version > COPY_VERSION)
+            || about
                 .copy_rustgis
                 .as_ref()
-                .is_none_or(|version| !rustgis_engine::plugins::manifest::version_cmp(version, env!("CARGO_PKG_VERSION")).is_gt())
+                .is_some_and(|version| rustgis_engine::plugins::manifest::version_cmp(version, env!("CARGO_PKG_VERSION")).is_gt())
+        {
+            return Err(CopyVersion::Newer);
+        }
+        if is_pending(path, JOURNAL_EXTENSION)
+            && (about.copy_version != Some(COPY_VERSION) || about.copy_rustgis.is_none() || about.journal.is_none())
+        {
+            return Err(CopyVersion::Damaged);
+        }
+        Ok(())
     }
 
     /// How the background thread writes a copy (a test can make one fail).
@@ -1098,6 +1136,9 @@ mod folder {
             }
         };
         let mut journal = journal::Writer::default();
+        // A directory sync failed after installing a copy. Its predecessor can still be
+        // the one that survives a crash until a later checkpoint is durable.
+        let mut retired = Vec::new();
         let mut journal_enabled = false;
         let mut has_base = false;
         let mut requested_base = false;
@@ -1157,9 +1198,13 @@ mod folder {
                             durable = synced;
                             if synced {
                                 journal.reset(dir);
+                                retired.drain(..).for_each(|anchor| journal::remove(dir, anchor));
                                 remove_copy(dir, &live);
-                            } else if let Err(e) = journal.stop(dir) {
-                                log::warn!("autosave: could not record the gap: {e}");
+                            } else {
+                                if let Err(e) = journal.stop(dir) {
+                                    log::warn!("autosave: could not record the gap: {e}");
+                                }
+                                retired.extend(journal.existing_anchor());
                             }
                             journal = next;
                             has_base = true;
@@ -1188,6 +1233,9 @@ mod folder {
                 Job::Clear => {
                     clear_live(journal_enabled || adopted_journal_copy);
                     journal.reset(dir);
+                    if !retired.is_empty() && journal::sync_folder(dir).is_ok() {
+                        retired.drain(..).for_each(|anchor| journal::remove(dir, anchor));
+                    }
                     status.force.store(false, Ordering::Release);
                     has_base = false;
                     leftover.drain(..).for_each(|p| remove_copy(dir, &p));
@@ -1196,6 +1244,9 @@ mod folder {
                     status.force.store(false, Ordering::Release);
                     clear_live(true);
                     journal.reset(dir);
+                    if !retired.is_empty() && journal::sync_folder(dir).is_ok() {
+                        retired.drain(..).for_each(|anchor| journal::remove(dir, anchor));
+                    }
                     journal_enabled = true;
                     has_base = false;
                     requested_base = false;
@@ -1372,6 +1423,10 @@ mod folder {
         fn take_error(&self) -> Option<String> {
             self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
         }
+        fn take_unreadable(&self) -> (u32, u32) {
+            std::mem::take(&mut *self.status.unreadable.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+
         fn observe_commands(&self, session: &rustgis_engine::Session) -> Option<rustgis_engine::journal::Observe> {
             if !self.journal {
                 return None;
@@ -1456,9 +1511,10 @@ mod folder {
         let mut text = String::from_utf8(bytes).map_err(|_| "the recovery copy isn't text".to_string())?;
         let header = text.find('\n').filter(|n| *n < MAX_HEADER as usize).ok_or("the recovery copy is incomplete")?;
         let about = serde_json::from_str::<Recovery>(&text[..header]).unwrap_or_default();
-        if !supported(path, &about) {
-            return Err(tl!("These changes need a newer version of RustGIS.").to_string());
-        }
+        check_copy_version(path, &about).map_err(|reason| match reason {
+            CopyVersion::Newer => tl!("These changes need a newer version of RustGIS.").to_string(),
+            CopyVersion::Damaged => tl!("The saved copy of your changes is damaged.").to_string(),
+        })?;
         text.drain(..=header);
         Ok(text)
     }
@@ -1665,6 +1721,19 @@ mod folder {
             std::fs::write(&future, &text).unwrap();
             assert!(super::read_copy(&future).unwrap_err().contains("newer version"));
             assert_eq!(std::fs::read_to_string(&future).unwrap(), text);
+
+            let damaged = dir.path().join("recovered-10.journal-recovery");
+            std::fs::write(&damaged, "{garbled").unwrap();
+            drop(store);
+            let restarted = FolderStore::open_desktop(dir.path()).unwrap();
+            assert_eq!(restarted.waiting(), 1);
+            assert_eq!(restarted.take_unreadable(), (1, 1));
+            assert_eq!(restarted.take_unreadable(), (0, 0));
+            assert!(restarted.read_pending().is_ok());
+            restarted.discard_pending();
+            restarted.flush();
+            assert_eq!(std::fs::read_to_string(&future).unwrap(), text);
+            assert_eq!(std::fs::read_to_string(&damaged).unwrap(), "{garbled");
         }
 
         /// A skipped copy is written when the newer one that replaced it fails, and

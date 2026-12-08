@@ -30,6 +30,7 @@ enum Stop {
     Context,
     View,
     Clipboard,
+    UncheckedData,
 }
 
 #[derive(Deserialize, PartialEq, Serialize)]
@@ -61,10 +62,64 @@ struct Context {
     layers: Vec<u32>,
     /// Selections are view state, so selecting features does not need its own journal record.
     selected: Vec<(u32, Vec<usize>)>,
+    #[serde(default)]
+    view: Option<ViewContext>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ViewContext {
+    size: (f64, f64),
+    cameras: Vec<rustgis_map::Camera>,
+    tiles: Vec<Vec<usize>>,
+    presentation: Option<usize>,
+    report: Option<usize>,
+    notebook: Option<usize>,
+}
+
+impl ViewContext {
+    fn take(s: &Session) -> Self {
+        Self {
+            size: s.view_size,
+            cameras: s.project.maps.iter().map(|map| map.camera).collect(),
+            tiles: s
+                .project
+                .maps
+                .iter()
+                .map(|map| map.tiles.iter().enumerate().filter_map(|(i, tile)| tile.selected.then_some(i)).collect())
+                .collect(),
+            presentation: s.active_presentation,
+            report: s.active_report,
+            notebook: s.active_notebook,
+        }
+    }
+
+    fn apply(self, s: &mut Session) {
+        s.view_size = self.size;
+        s.active_presentation = self.presentation;
+        s.active_report = self.report;
+        s.active_notebook = self.notebook;
+        for ((map, camera), picked) in s.project.maps.iter_mut().zip(self.cameras).zip(self.tiles) {
+            map.camera = camera;
+            let mut picked = picked.into_iter().peekable();
+            for (i, tile) in map.tiles.iter_mut().enumerate() {
+                tile.selected = picked.next_if_eq(&i).is_some();
+            }
+        }
+    }
 }
 
 impl Context {
     fn of(s: &Session) -> Option<Self> {
+        // Selection commands can consume UI picks in another map as well. This context
+        // only captures feature selections in the active map.
+        if s.project
+            .maps
+            .iter()
+            .enumerate()
+            .any(|(i, map)| i != s.project.active_map && map.layers.iter().any(|layer| !layer.selection.is_empty()))
+        {
+            return None;
+        }
         let mut remaining = ENTRY_BYTES / 8;
         let mut selected = Vec::new();
         for layer in &s.map().layers {
@@ -80,10 +135,22 @@ impl Context {
             editing: s.map().editing.settings.enabled,
             layers: s.selected_layers().into_iter().filter(|id| s.map().layer(*id).is_some()).collect(),
             selected,
+            view: Some(ViewContext::take(s)),
         })
     }
 
     fn apply(self, s: &mut Session) -> Result<PreviousContext, &'static str> {
+        if self.view.as_ref().is_some_and(|view| {
+            let count = s.project.maps.len();
+            view.cameras.len() != count
+                || view.tiles.len() != count
+                || view.size.0 <= 0.0
+                || view.size.1 <= 0.0
+                || view.cameras.iter().any(|camera| camera.res <= 0.0)
+        }) {
+            return Err("the map view is missing");
+        }
+        let previous_view = self.view.as_ref().map(|_| ViewContext::take(s));
         let map = s.project.maps.get_mut(self.map).ok_or("the map is missing")?;
         if self.layer.is_some_and(|id| map.layer(id).is_none())
             || self.selected.iter().any(|(id, rows)| map.layer(*id).is_none_or(|l| rows.iter().any(|row| *row >= l.dataset.features.len())))
@@ -99,6 +166,7 @@ impl Context {
             editing: std::mem::replace(&mut map.editing.settings.enabled, self.editing),
             layers: std::mem::take(&mut s.layer_selection),
             selection_of: s.layer_selection_of,
+            view: previous_view,
             selected: map
                 .layers
                 .iter_mut()
@@ -114,6 +182,9 @@ impl Context {
         s.project.active_map = self.map;
         s.set_layer_selection(self.layers, self.layer);
         s.active_layout = self.layout.filter(|i| *i < s.project.layouts.len());
+        if let Some(view) = self.view {
+            view.apply(s);
+        }
         Ok(previous)
     }
 }
@@ -127,6 +198,7 @@ struct PreviousContext {
     editing: bool,
     layers: Vec<u32>,
     selection_of: Option<u32>,
+    view: Option<ViewContext>,
     selected: Vec<(u32, Vec<usize>)>,
 }
 
@@ -147,6 +219,9 @@ impl PreviousContext {
         s.project.open_layout = self.open_layout;
         s.layer_selection = self.layers;
         s.layer_selection_of = self.selection_of;
+        if let Some(view) = self.view {
+            view.apply(s);
+        }
     }
 }
 
@@ -247,22 +322,29 @@ impl Before {
         };
         // Check size before applying the log's document-aware redactors, which inspect full text.
         record.inputs = rustgis_data::provenance::current();
+        use crate::project_log::JournalPrivacy;
         record.stop = if !bounded_depth(params, 0, &mut (ENTRY_BYTES / 2)) || encode(params).is_err() {
             Some(Stop::Size)
-        } else if crate::project_log::needs_private_parameters(id, params)
-            || record.inputs.iter().any(crate::project_log::private_fingerprint)
-        {
+        } else if record.inputs.iter().any(crate::project_log::private_fingerprint) {
             Some(Stop::Credential)
-        } else if self.caller != Caller::User
-            || reaches_outside(s, id, params) && !verified_read(id, params, &record.inputs, record.read_without_style)
-        {
-            Some(Stop::External)
-        } else if let Some(stop) = transient_input(id, params, self.map_uses_view) {
-            Some(stop)
-        } else if outcome.is_err() || self.context.is_none() || params.get("ran").is_some() || id == "gp.finish" {
-            Some(Stop::Context)
         } else {
-            None
+            match crate::project_log::journal_privacy(id, params) {
+                JournalPrivacy::Credential => Some(Stop::Credential),
+                JournalPrivacy::Unchecked => Some(Stop::UncheckedData),
+                JournalPrivacy::Checked => {
+                    if self.caller != Caller::User
+                        || reaches_outside(s, id, params) && !verified_read(id, params, &record.inputs, record.read_without_style)
+                    {
+                        Some(Stop::External)
+                    } else if let Some(stop) = transient_input(id, params, self.map_uses_view) {
+                        Some(stop)
+                    } else if outcome.is_err() || self.context.is_none() || params.get("ran").is_some() || id == "gp.finish" {
+                        Some(Stop::Context)
+                    } else {
+                        None
+                    }
+                }
+            }
         };
         if record.stop.is_none() {
             record.parameters = params;
@@ -299,6 +381,7 @@ fn transient_input(id: &str, p: &Value, map_uses_view: bool) -> Option<Stop> {
         "layout.addFrame" | "layout.publication" => Some(Stop::View),
         "layout.new" if text("template").unwrap_or("map") != "blank" => Some(Stop::View),
         "map.new" if map_uses_view => Some(Stop::View),
+        "layer.paste" => Some(Stop::Clipboard),
         "edit.paste" | "edit.pasteSpecial" if text("text").is_none_or(|t| t.trim().is_empty()) => Some(Stop::Clipboard),
         _ => None,
     }
@@ -448,6 +531,7 @@ impl Replay {
         match stop {
             Some(Stop::View) => return Err(refuse("it used the map view at the time")),
             Some(Stop::Clipboard) => return Err(refuse("it used what was copied at the time")),
+            Some(Stop::UncheckedData) => return Err(refuse("it used data that couldn't be kept safely")),
             Some(_) => return Err(refuse("it wasn't recorded in full")),
             None => {}
         }
@@ -459,6 +543,9 @@ impl Replay {
             return Err(refuse("it wasn't recorded in full"));
         };
         let (id, mut params) = (spec.id, record.parameters);
+        if context.view.is_none() {
+            return Err(refuse("it wasn't recorded in full"));
+        }
         if record.before != self.previous {
             return Err(refuse("an earlier change is missing"));
         }
@@ -584,6 +671,48 @@ mod tests {
         old_record["command"] = json!("edit.paste");
         old_record["stop"] = Value::Null;
         assert!(replay.step(&mut restored, &encode(&old_record).unwrap()).err().unwrap().reason.contains("copied"));
+    }
+
+    #[test]
+    fn replay_uses_the_live_view_and_checks_uploaded_data_and_the_layer_clipboard() {
+        use base64::Engine as _;
+        let mut live = Session::new(Project::default());
+        let mut restored = Session::new(live.project.clone());
+        let mut replay = Replay::new(live.state(), &restored);
+        let captured = Arc::new(Mutex::new(None));
+        let out = captured.clone();
+        live.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        let entry = || {
+            let Recorded::Entry { bytes, checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+            (bytes, checkpoint)
+        };
+
+        live.map_mut().camera.res *= 0.5;
+        live.run("bookmark.add", &json!({"name":"Here"})).unwrap();
+        replay.step(&mut restored, &entry().0).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert_eq!(restored.map().bookmarks[0].camera, live.map().bookmarks[0].camera);
+
+        let geojson = format!(
+            r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{{"description":"{}"}},"geometry":{{"type":"Point","coordinates":[1,2]}}}}]}}"#,
+            "a harmless document ".repeat(20)
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&geojson);
+        for (command, params) in [
+            ("layer.addDataText", json!({"fileName":"Text.geojson","text":geojson})),
+            ("layer.addDataBytes", json!({"fileName":"Bytes.geojson","data":encoded})),
+        ] {
+            live.run(command, &params).unwrap();
+            let (bytes, checkpoint) = entry();
+            assert!(!checkpoint, "{}", String::from_utf8_lossy(&bytes));
+            replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
+        }
+        assert_eq!(restored.map().layers.len(), 2);
+        live.run("layer.copy", &json!({"layer":"Text"})).unwrap();
+        live.run("layer.paste", &Value::Null).unwrap();
+        let (bytes, checkpoint) = entry();
+        assert!(checkpoint);
+        assert!(replay.step(&mut restored, &bytes).err().unwrap().reason.contains("copied"));
+        assert_eq!(restored.map().layers.len(), 2);
     }
 
     #[test]

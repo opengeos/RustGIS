@@ -126,6 +126,10 @@ impl Writer {
         Anchor { id: self.id, position: self.position, state }
     }
 
+    pub(super) fn existing_anchor(&self) -> Option<Anchor> {
+        (self.id != 0).then_some(Anchor { id: self.id, position: self.position, state: 0 })
+    }
+
     pub(super) fn reset(&mut self, dir: &Path) {
         self.file = None;
         if self.id != 0 {
