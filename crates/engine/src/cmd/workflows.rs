@@ -755,7 +755,7 @@ pub(crate) fn raster_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
     s.next_pending = s.next_pending.wrapping_add(1);
     let id = s.next_pending;
     s.raster_runs.push((id, continuation.clone()));
-    Ok(RasterRun { id, name, work, map: s.map().instance_id(), continuation, capture_inputs: s.log.on() })
+    Ok(RasterRun { id, name, work, map: s.map().instance_id(), continuation, capture_inputs: s.capture_project_inputs() })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2556,6 +2556,8 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
             rustgis_map::rows::Rows::Subset(rows) => rows,
         };
         let report = network::within_report(&l.dataset, &rows, at, radius);
+        // A search cancelled inside the layer gave an empty report: never answer or select from it.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let (near, n) = (report.rows, report.bounded);
         invalid.push((l.name.clone(), report.invalid_latitudes, report.missing_coordinates));
         if n > 0 {

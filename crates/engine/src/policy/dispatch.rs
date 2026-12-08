@@ -9,6 +9,15 @@ use crate::{CmdResult, CommandSpec, Session};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const JOURNAL_EXTERNAL: &str = "it reads or writes outside the project";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn journal_external(node: &Node, reads_local: bool) -> bool {
+    let effects = if reads_local { node.effects.without_files() } else { node.effects };
+    effects.reaches_outside_project() || node.children.iter().any(|child| journal_external(child, false))
+}
+
 pub(crate) enum Txn {
     Own,
     Shared,
@@ -293,12 +302,16 @@ impl Session {
                             crate::cmd::imagery::check_spectral_landing(s, &params)?;
                         }
                         crate::cmd::surface::check_landing(s, command, &params)?;
-                        if let Some(target) = crate::cmd::surface::prepared_target(s.read_ahead.as_ref())? {
+                        let mut landing_layer = crate::cmd::surface::prepared_target(s.read_ahead.as_ref())?;
+                        if crate::cmd::reads::is_layer_calculation(command, &params) {
+                            landing_layer = Some(Some(s.layer_id(&params)?));
+                        }
+                        if let Some(target) = landing_layer {
                             s.reclaim_rooms();
                             let pending = s.room_pending();
                             let spec = s.registry.get(command).ok_or("no such command")?;
                             let label = spec.label;
-                            if let Some(current) = s.room_for_edit(command, true, label, target, None)? {
+                            if let Some(current) = s.room_for_edit(command, true, label, target, None, &params)? {
                                 if pending && current.count > 0 {
                                     s.put_back(&current, true, true);
                                     return Err(format!(
@@ -421,6 +434,20 @@ impl Session {
     /// Native completion helpers may resume an owner only at a root ingress.
     pub(crate) fn policy_ingress_idle(&self) -> bool {
         self.policy.scopes.is_empty()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn journal_caller(&self, id: &str) -> crate::journal::Caller {
+        use crate::journal::Caller;
+        if id.starts_with(rustgis_plugins::PREFIX) {
+            return Caller::Plugin;
+        }
+        match self.policy.scopes.last().map(|s| &s.kind) {
+            None | Some(Kind::User) => Caller::User,
+            Some(Kind::Assistant(_)) => Caller::Assistant,
+            Some(Kind::Agent { .. }) => Caller::Agent,
+            Some(Kind::Plugin { .. }) => Caller::Plugin,
+            Some(Kind::Item { .. } | Kind::Peer) => Caller::Imported,
+        }
     }
     /// Whether the active scope is an agent's ([`Kind::is_agent`]).
     pub(crate) fn policy_agent(&self) -> bool {
@@ -918,6 +945,12 @@ impl Session {
             return Err(why);
         }
         let op = self.authorize_unchecked(id, params)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(check) = &self.journal_replay
+            && journal_external(&op.node, check.inputs.is_some() && self.depth == 0 && id == "layer.addData")
+        {
+            return Err(JOURNAL_EXTERNAL.into());
+        }
         if let Some(why) = self.extensions().blocks(op.node.id()) {
             return Err(why);
         }
@@ -1089,6 +1122,10 @@ impl Session {
     }
     /// The sole Handler call seam; preserves transaction ownership and provenance rollback.
     pub(crate) fn invoke(&mut self, op: Authorized<CommandOp>, txn: Txn) -> CmdResult {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.depth == 0 && self.on_journal.is_some() {
+            self.journal_command_caller = Some(self.journal_caller(op.node.id()));
+        }
         let result = self.invoke_unfloored(op, txn);
         // Whatever the command replaced, new features stay above the ids field packages hold: here,
         // where every command runs (a script's or a task's lines too), so the next one allocates
@@ -1162,6 +1199,24 @@ impl Session {
                             .map_err(|e| crate::durable::generated_text(&e));
                         if let Ok(value) = &result {
                             s.trust_after(spec.id, &params, value, editor);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if s.journal_replay.is_some() && spec.mutates && rustgis_data::progress::check().is_err() {
+                                return Err("you cancelled".into());
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if s.depth == 1
+                                && spec.mutates
+                                && s.journal_replay.as_ref().is_some_and(|expected| expected.shape != crate::journal::Shape::of(&s.project))
+                            {
+                                return Err("it gave a different result this time".into());
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if s.depth == 1
+                                && let Some(inputs) = s.journal_replay.as_ref().and_then(|check| check.inputs.as_ref())
+                                && rustgis_data::provenance::current() != *inputs
+                            {
+                                return Err("it read different data this time".into());
+                            }
                         }
                         result
                     })

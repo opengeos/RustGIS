@@ -1501,6 +1501,11 @@ impl Ctx<'_> {
     /// offset: a dense point layer otherwise fills and strokes a path for every point.
     fn stamp(&self, pm: &mut Canvas, c: Coord, s: &Symbol) {
         let (x, y) = self.px(c);
+        self.stamp_px(pm, x, y, s);
+    }
+
+    /// [`Ctx::stamp`] at a place on the picture, in its pixels.
+    pub(crate) fn stamp_px(&self, pm: &mut Canvas, x: f32, y: f32, s: &Symbol) {
         if !x.is_finite() || !y.is_finite() {
             return; // behind the globe
         }
@@ -2448,14 +2453,14 @@ pub(crate) fn flush_acc(pm: &mut Pixmap, cmds: &mut Vec<gpu_scene::DrawCmd>, dir
     Some(())
 }
 
-/// Draws layer `name`'s drop shadow, if it has one, under what `target` holds of it (its features,
-/// bins or heat map, extrusions, shore band); when the pictures it needs can't be allocated, the
-/// layer is left without it, that is said, and it gives `false`.
-fn cast_shadow(target: &mut Canvas, shadow: Option<&rustgis_map::effects::DropShadow>, name: &str, ppp: f32) -> bool {
-    if let Some(s) = shadow
-        && !shadow::under(target, s, ppp)
+/// Draws layer `name`'s drop shadow and outer glow, if it has them, under what `target` holds of
+/// it (its features, bins or heat map, extrusions, shore band); when the pictures they need can't
+/// be allocated, the layer is left without them, that is said, and it gives `false`.
+fn cast_shadow(target: &mut Canvas, beneath: Option<shadow::Beneath>, name: &str, ppp: f32) -> bool {
+    if let Some(b) = beneath
+        && !shadow::under(target, b, ppp)
     {
-        approximations::shadow_left_out(name);
+        approximations::shadow_left_out(name, b.what());
         return false;
     }
     true
@@ -4136,7 +4141,7 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
             && l.mask.is_none()
             && l.raster_mask.is_none()
             && l.blend == rustgis_map::effects::Blend::Normal
-            && l.shadow.is_none_or(|s| !s.drawn().shows())
+            && shadow::Beneath::of(l.shadow, l.glow).is_none()
             && map.swipe.is_none_or(|(id, _)| id != l.id)
             && l.aggregation.is_none()
             && !l.graphics
@@ -4488,7 +4493,7 @@ fn stands_up(map: &Map, layer: &rustgis_map::Layer) -> bool {
         && layer.mask.is_none()
         && layer.raster_mask.is_none()
         && layer.blend == rustgis_map::effects::Blend::Normal
-        && layer.shadow.is_none_or(|s| !s.drawn().shows())
+        && shadow::Beneath::of(layer.shadow, layer.glow).is_none()
         && map.swipe.is_none_or(|(id, _)| id != layer.id)
         // Marks and turned markers stay on the ground, drawn as the flat map draws them.
         && !layer.has_strokes()
@@ -5101,9 +5106,10 @@ fn extrusions_tilted(
         if opacity <= 0.0 {
             continue;
         }
-        // Stood up apart from the layer's flat drawing, they cast none of its drop shadow (#3734).
-        if layer.shadow.is_some_and(|s| s.drawn().shows()) {
-            approximations::shadow_not_stood_up(&layer.name);
+        // Stood up apart from the layer's flat drawing, they cast none of its drop shadow or glow
+        // (#3734).
+        if let Some(b) = shadow::Beneath::of(layer.shadow, layer.glow) {
+            approximations::shadow_not_stood_up(&layer.name, b.what());
         }
         let mut rows = layer.drawn_rows_with(scale, env);
         // A masked or swiped layer's features stand up where its ground shows them.
@@ -5297,6 +5303,37 @@ fn upright_turn(labels_to: &Labels, ctx: &Ctx) -> f32 {
     match labels_to {
         Labels::Turned(to) => (to.camera.bearing - ctx.view.camera.bearing).to_radians() as f32,
         _ => 0.0,
+    }
+}
+
+/// How far what is laid out on the page must be turned (radians, clockwise) to stand upright in
+/// the view the frame is shown in: a turned view's frame, and a tilted view's bands, are drawn
+/// facing north and turned into place. None for a frame shown as drawn.
+fn page_turn(labels_to: &Labels, ctx: &Ctx) -> f32 {
+    match labels_to {
+        Labels::Turned(to) | Labels::Tilted(to, _) => (to.camera.bearing - ctx.view.camera.bearing).to_radians() as f32,
+        _ => 0.0,
+    }
+}
+
+/// How many of `ctx`'s pixels a pixel of the view shown spans on the ground: a tilted view's bands
+/// are each drawn at a scale of their own, so what is laid out on the page (displaced points'
+/// places) is stretched by this to land where the view shows it and the map's hit tests find it.
+/// (A layer with a reference scale also takes its size factor at the view's scale over the band's.)
+fn page_stretch(labels_to: &Labels, ctx: &Ctx) -> f32 {
+    match labels_to {
+        Labels::Tilted(to, _) if ctx.view.camera.res > 0.0 => (to.camera.res / ctx.view.camera.res) as f32,
+        _ => 1.0,
+    }
+}
+
+/// The map units a pixel of the view shown, which the map's hit tests group clusters and displaced
+/// points by: a tilted view's bands each have their own, so grouping by a band's would group the
+/// same points otherwise from band to band and from a click.
+fn page_res(labels_to: &Labels, view: &View) -> f64 {
+    match labels_to {
+        Labels::Turned(to) | Labels::Tilted(to, _) => to.camera.res,
+        _ => view.camera.res,
     }
 }
 
@@ -6209,10 +6246,10 @@ fn render_frame_attempt(
         let opacity = layer.opacity() * group_opacity.get(&layer.id).copied().unwrap_or(1.0);
         let mask = masks.iter().find(|(id, _)| *id == layer.id).map(|(_, m)| m);
         let (blend, layer_blend) = (blend_mode(layer.blend), layer.blend);
-        // A vector layer's drop shadow (#3734), cast from its own drawing: none from one that
-        // shows nothing (no opacity, or a colour with no alpha), nor under a layer that shows
-        // nothing, so neither is drawn on a canvas of its own for it.
-        let mut drop_shadow = layer.shadow.filter(|s| layer.raster.is_none() && opacity > 0.0 && s.drawn().shows());
+        // A vector layer's drop shadow and outer glow (#3734), cast from its own drawing: none from
+        // one that shows nothing (no opacity, or a colour with no alpha), nor under a layer that
+        // shows nothing, so neither is drawn on a canvas of its own for it.
+        let mut drop_shadow = if layer.raster.is_none() && opacity > 0.0 { shadow::Beneath::of(layer.shadow, layer.glow) } else { None };
         // Drawn on its own and composited when it is see-through, masked, blended or casts a
         // shadow.
         let mut offscreen =
@@ -6584,14 +6621,14 @@ fn render_frame_attempt(
         // can't be, the layer is drawn as without the shadow, which is said.
         let size_factor = layer.size_factor(scale);
         let pad =
-            drop_shadow.filter(|_| !records).map_or(crate::shadow::Pad::default(), |s| crate::shadow::Pad::of(&s, ctx.ppp * size_factor));
+            drop_shadow.filter(|_| !records).map_or(crate::shadow::Pad::default(), |s| crate::shadow::Pad::of(s, ctx.ppp * size_factor));
         // A recording draws as far past its canvas as the pad (pictures it keeps, the replay the
         // shadow is cast from): within what memory allows, checked before anything is drawn.
         let reserved = drop_shadow
-            .filter(|s| !records || crate::shadow::pad_fits(w, h, crate::shadow::Pad::of(s, ctx.ppp * size_factor)))
+            .filter(|s| !records || crate::shadow::pad_fits(w, h, crate::shadow::Pad::of(*s, ctx.ppp * size_factor)))
             .and_then(|_| crate::shadow::try_padded(w, h, pad));
-        if drop_shadow.is_some() && reserved.is_none() {
-            approximations::shadow_left_out(&layer.name);
+        if let Some(b) = drop_shadow.filter(|_| reserved.is_none()) {
+            approximations::shadow_left_out(&layer.name, b.what());
             shadow_left_out = true;
             drop_shadow = None;
             // Drawn on its own only for its shadow: drawn directly instead.
@@ -6607,12 +6644,12 @@ fn render_frame_attempt(
             (false, ..) => Canvas::new(1, 1)?,
         };
         if let Some(s) = drop_shadow.filter(|_| records) {
-            target.keep_past(crate::shadow::Pad::of(&s, ctx.ppp * size_factor));
+            target.keep_past(crate::shadow::Pad::of(s, ctx.ppp * size_factor));
         }
         // How far past the map, in map units, the layer's features are drawn: as far as their
         // shadows reach onto it.
         let shadow_px = drop_shadow.map_or(0.0, |s| {
-            let p = crate::shadow::Pad::of(&s, ctx.ppp * size_factor);
+            let p = crate::shadow::Pad::of(s, ctx.ppp * size_factor);
             f64::from(p.left.max(p.top).max(p.right).max(p.bottom))
         });
         let shadow_reach = shadow_px * map_per_px;
@@ -6624,6 +6661,8 @@ fn render_frame_attempt(
         // Its clusters (#882 piece 8c), gathered over all its parts, and the colour of its first
         // symbol, which a cluster of points of more than one colour takes.
         let mut clusters = effects::ClusterGroups::default();
+        // Or its points displaced around their groups' middles.
+        let mut displaced = effects::DisplacedGroups::default();
         let mut cluster_base: Option<Rgba> = None;
         // Only selected geometry is retained; paint directly after the whole layer to avoid
         // a second full-size canvas and transparent-intermediate rounding differences.
@@ -6682,7 +6721,7 @@ fn render_frame_attempt(
             None => e.intersects(&ctx.cull),
         };
         // An extruded layer's diagrams, drawn on a sheet of their own until the spool has drawn its
-        // polygons.
+        // polygons, and a displaced layer's until its displaced points are drawn.
         let mut extruded_charts: Option<Canvas> = None;
         // Its label candidates, kept for a frame keeping pictures (a layer read from its source has
         // no look to tell they still stand): taken from a kept frame of the same view when the layer
@@ -6708,8 +6747,11 @@ fn render_frame_attempt(
             let chunk_style_env = style_env.at_row_offset(row_offset);
             let chunk_label_env = label_env.at_row_offset(row_offset);
             // The definition query and the display filters that apply at this scale (a feature draws
-            // only if it matches all of them).
-            let mut rows = layer.drawn_rows_with(scale, &chunk_env);
+            // only if it matches all of them). A tilted view's band groups clusters and displaced
+            // points of those the view shown draws, at its scale, as a click finds them.
+            let grouped = layer.clusters().is_some() || layer.displacement().is_some();
+            let rows_scale = if grouped { label_scale } else { scale };
+            let mut rows = layer.drawn_rows_with(rows_scale, &chunk_env);
             // View clipping: features entirely beyond the distance from the view's centre are left
             // out; one reaching into it (its box's nearest point within the distance) still draws.
             if let Some((centre, d)) = clip {
@@ -6797,6 +6839,9 @@ fn render_frame_attempt(
             } else {
                 layer.projected_extents()
             };
+            // The rows left out of `rows` to be drawn displaced, ascending: their labels and
+            // diagrams are drawn still, at the point's own place.
+            let mut displaced_rows: Vec<usize> = Vec::new();
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             if let Some(c) = layer.clusters() {
@@ -6806,8 +6851,27 @@ fn render_frame_attempt(
                 let (points, _) = c.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let fill = |r: usize| styler.symbol(r).fill;
-                clusters.add(&geoms, &mut rows, points * view.camera.res, globe.is_some().then_some(&flat), fill, |r| picked.contains(&r));
+                clusters.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), fill, |r| {
+                    picked.contains(&r)
+                });
                 cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
+            } else if let Some(d) = layer.displacement() {
+                // Grouped as clusters are; each point keeps its own symbol, marks and turn. Only its
+                // symbol moves: its label and diagram stay at its own place, as QGIS keeps them.
+                let (points, ..) = d.drawn();
+                let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
+                // Laid out by the symbols' sizes in the view shown, as a click finds them: a tilted
+                // view's band styles them at its own scale (`@map_scale`) to draw them.
+                let shown_styler = matches!(labels_to, Labels::Tilted(..)).then(|| layer.styler_with(chunk_label_env.clone()));
+                let style = |r: usize| {
+                    let (sym, strokes) = styler.style(r);
+                    let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
+                    (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size)
+                };
+                displaced_rows =
+                    displaced.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), style, |r| {
+                        picked.contains(&r)
+                    });
             }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
             // aggregation, extrusion or per-row graphics (an inert aggregation/extrusion on the
@@ -6946,7 +7010,7 @@ fn render_frame_attempt(
             let chart_at = |row: usize| -> Option<(f32, f32, Vec<(f64, rustgis_map::Rgba)>, f64)> {
                 let (d, fields, r) = diagram.as_ref()?;
                 let g = geoms.get(row).copied().flatten()?;
-                if rows.get(row) != Some(&true) {
+                if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
                     return None;
                 }
                 let e = extents.get(row).copied().unwrap_or_else(|| g.extent());
@@ -6981,11 +7045,18 @@ fn render_frame_attempt(
                             heat.drawn_radius() * ctx.ppp as f64
                         };
                         if heat_grid.is_none() {
-                            heat_grid = effects::HeatGrid::new((w, h), radius_px as f32);
+                            // Over the pad too, on pixels, for the heat just past the map to cast
+                            // its shadow onto it.
+                            heat_grid = effects::HeatGrid::padded((w, h), radius_px as f32, dest.pad());
                         }
                         // (`heat_env` is there whenever the layer has a heat map.)
                         if let (Some(grid), Some(env)) = (&mut heat_grid, &heat_env) {
                             add_heat(grid, ctx, ds_ptr, &geoms, &rows, heat.weight.as_deref(), env);
+                            if grid.heat_past() {
+                                approximations::heat_shadow_short(&layer.name, drop_shadow.map_or("drop shadow", |b| b.what()));
+                                // Not kept so: a frame drawn from the kept layer wouldn't say it.
+                                shadow_left_out = true;
+                            }
                         }
                     } else {
                         bins.add((w, h), ctx, &geoms, &rows, a);
@@ -7090,8 +7161,12 @@ fn render_frame_attempt(
                             let e = g.extent();
                             let (x0, y0) = ctx.px(Coord::new(e.min_x, e.max_y));
                             let (x1, y1) = ctx.px(Coord::new(e.max_x, e.min_y));
-                            let (pw, ph) = (dest.width() as f32, dest.height() as f32);
-                            if x0.max(x1) >= 0.0 && x0.min(x1) <= pw && y0.max(y1) >= 0.0 && y0.min(y1) <= ph {
+                            // As far past the map as its shadow reaches onto it.
+                            let past = dest.drawn_past();
+                            let (left, top) = (-(past.left as f32), -(past.top as f32));
+                            let (right, bottom) =
+                                (dest.width().saturating_add(past.right) as f32, dest.height().saturating_add(past.bottom) as f32);
+                            if x0.max(x1) >= left && x0.min(x1) <= right && y0.max(y1) >= top && y0.min(y1) <= bottom {
                                 picture::draw(dest, ds_ptr, row, (x0, y0, x1, y1), if direct { opacity } else { 1.0 });
                             }
                             continue;
@@ -7158,7 +7233,19 @@ fn render_frame_attempt(
                     // Not on an extruded layer in the tilt drape: at rest the tilted view stands
                     // its polygons up and shows no chart, so a moving view shows none either.
                     let tilted_extrusion = extrude.is_some() && matches!(labels_to, Labels::Shared);
-                    if !tilted_extrusion {
+                    if !tilted_extrusion && layer.displacement().is_some() {
+                        // Over the displaced points' symbols, which are drawn once all the layer's
+                        // points are in: on a sheet of their own laid over them then.
+                        if extruded_charts.is_none() && (0..geoms.len()).any(|row| chart_at(row).is_some()) {
+                            extruded_charts = Some(
+                                dest.sub(dest.width(), dest.height())
+                                    .ok_or_else(|| rustgis_data::DataError::Format("cannot allocate the layer's diagrams".into()))?,
+                            );
+                        }
+                        if let Some(sheet) = &mut extruded_charts {
+                            draw_diagrams(sheet);
+                        }
+                    } else if !tilted_extrusion {
                         draw_diagrams(dest);
                     }
                     dest.end_bands();
@@ -7175,6 +7262,23 @@ fn render_frame_attempt(
                 }
                 if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
                     clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
+                    approximations::grouping_left_out(&layer.name, clusters.room.left_out());
+                    cpu_dirty = true;
+                    layer_drew = true;
+                }
+                if let Some(d) = layer.displacement() {
+                    let place = DisplacedPage {
+                        turn: page_turn(&labels_to, ctx),
+                        stretch: page_stretch(&labels_to, ctx) * layer.size_factor(label_scale) / layer.size_factor(scale),
+                        obstacles: opacity > 0.0 && !display.paused,
+                    };
+                    let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
+                    draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room, mask);
+                    // The layer's diagrams over them.
+                    if let Some(sheet) = extruded_charts.take() {
+                        let dest = if direct { &mut pm } else { &mut target };
+                        dest.place(sheet, Transform::identity(), 1.0, rustgis_map::effects::Blend::Normal, None);
+                    }
                     cpu_dirty = true;
                     layer_drew = true;
                 }
@@ -7185,7 +7289,7 @@ fn render_frame_attempt(
                     layer_drew = true;
                 }
                 if !direct {
-                    shadow_left_out |= !cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
+                    shadow_left_out |= !cast_shadow(&mut target, drop_shadow, &layer.name, ctx.ppp);
                     // The pad its shadow was cast from cut off.
                     let no_target = || rustgis_data::DataError::Format("cannot allocate render target".into());
                     let empty = Canvas::new(1, 1).ok_or_else(no_target)?;
@@ -7735,7 +7839,7 @@ fn render_frame_attempt(
                     .collect();
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
-                    if rows.get(row) != Some(&true) {
+                    if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
                         continue;
                     }
                     let Some(c) = g.label_point() else { continue };
@@ -8957,7 +9061,8 @@ fn render_frame_attempt(
             *failed_source = Some(layer.instance_id());
             return None;
         }
-        if let Some(sheet) = extruded_charts {
+        // A displaced layer's diagrams go over its displaced points, below.
+        if let Some(sheet) = extruded_charts.take_if(|_| layer.displacement().is_none()) {
             let dest = if direct { &mut pm } else { &mut target };
             dest.place(sheet, Transform::identity(), 1.0, rustgis_map::effects::Blend::Normal, None);
         }
@@ -8967,6 +9072,23 @@ fn render_frame_attempt(
             }
             if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
                 clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
+                approximations::grouping_left_out(&layer.name, clusters.room.left_out());
+                cpu_dirty = true;
+                layer_drew = true;
+            }
+            if let Some(d) = layer.displacement() {
+                let place = DisplacedPage {
+                    turn: page_turn(&labels_to, ctx),
+                    stretch: page_stretch(&labels_to, ctx) * layer.size_factor(label_scale) / layer.size_factor(scale),
+                    obstacles: opacity > 0.0 && !display.paused,
+                };
+                let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
+                draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room, mask);
+                // The layer's diagrams over them.
+                if let Some(sheet) = extruded_charts.take() {
+                    let dest = if direct { &mut pm } else { &mut target };
+                    dest.place(sheet, Transform::identity(), 1.0, rustgis_map::effects::Blend::Normal, None);
+                }
                 cpu_dirty = true;
                 layer_drew = true;
             }
@@ -8977,7 +9099,7 @@ fn render_frame_attempt(
                 layer_drew = true;
             }
             if !direct {
-                shadow_left_out |= !cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
+                shadow_left_out |= !cast_shadow(&mut target, drop_shadow, &layer.name, ctx.ppp);
                 // The pad its shadow was cast from cut off.
                 let target = target.into_map()?;
                 if target.is_recording() {
@@ -10988,7 +11110,7 @@ struct LabelGrid {
 }
 
 impl LabelGrid {
-    const MARGIN: f32 = 512.0;
+    pub(crate) const MARGIN: f32 = 512.0;
 
     fn new(w: f32, h: f32) -> LabelGrid {
         let (w, h) = (if w.is_finite() { w.clamp(1.0, 1e5) } else { 1.0 }, if h.is_finite() { h.clamp(1.0, 1e5) } else { 1.0 });
@@ -11070,11 +11192,61 @@ fn blank_marker(marker: Marker) -> bool {
     matches!(marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none())
 }
 
+/// Where a layer's displaced points are laid out on the frame ([`effects::DisplacedGroups::draw`]):
+/// turned by `turn` and `stretch` times as far apart as on the page; `obstacles` when their symbols
+/// may keep labels off (the layer shows and the map isn't paused).
+#[derive(Clone, Copy)]
+struct DisplacedPage {
+    turn: f32,
+    stretch: f32,
+    obstacles: bool,
+}
+
+/// Draws layer `lid`'s displaced points and makes their symbols, where they are drawn, obstacles to
+/// labels of the layer's weight, as its other points are: owned by no feature, since a displaced
+/// point's own label stays at its own place. `room` is the frame's obstacles: their cells, their
+/// list, how many came before this frame's and the room left; what a full frame leaves out is said.
+/// A symbol the layer's `mask` (or swipe) shows none of keeps no label off, as its other points.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the drawing's and the frame's obstacle room, shared by the two places a layer's displaced points are drawn"
+)]
+fn draw_displaced(
+    displaced: &effects::DisplacedGroups,
+    pm: &mut Canvas,
+    ctx: &Ctx,
+    layer: &rustgis_map::Layer,
+    lid: u32,
+    d: &rustgis_map::effects::Displacement,
+    place: DisplacedPage,
+    room: (&mut ObstacleMerge, &mut Vec<Obstacle>, usize, &mut Option<usize>),
+    mask: Option<&tiny_skia::Mask>,
+) {
+    approximations::grouping_left_out(&layer.name, displaced.room.left_out());
+    let weight = layer.labels.obstacle_weight;
+    let mut marked = Vec::new();
+    displaced.draw(pm, ctx, d, place.turn, place.stretch, (place.obstacles && weight > 0).then_some(&mut marked));
+    let (cells, list, before, room) = room;
+    let ask_from = obstacle_check_from();
+    let mut left = 0;
+    let px_per_point = ctx.view.pixels_per_point;
+    for (x, y, r) in marked.into_iter().filter(|&(x, y, r)| mask.is_none_or(|m| mask_shows(m, x, y, r, px_per_point).0)) {
+        let limit =
+            if before + list.len() < ask_from { usize::MAX } else { room.get_or_insert_with(obstacle_limit).saturating_sub(before) };
+        if !cells.add(list, Obstacle { owner: (lid, u64::MAX), x, y, r, weight }, limit) {
+            left += 1;
+        }
+    }
+    if left > 0 {
+        approximations::obstacles_left_out(&layer.name, left);
+    }
+}
+
 /// How far a marker reaches from its point, in points at its own size, as it is drawn: to its
 /// outline for a plain marker (an image that draws has none, and one that doesn't falls back to
 /// the circle, which does), by its marks when it has some. None where it shows nothing, so is in
 /// no label's way.
-fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) -> Option<f32> {
+pub(crate) fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) -> Option<f32> {
     if !marks.is_empty() {
         return Some(point_marks::reach(sym, marks));
     }
@@ -20882,6 +21054,8 @@ mod heat_tests;
 
 #[cfg(test)]
 mod cluster_tests;
+#[cfg(test)]
+mod displacement_tests;
 
 #[cfg(test)]
 mod budget_tests;

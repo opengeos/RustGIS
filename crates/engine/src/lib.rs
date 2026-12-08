@@ -17,6 +17,8 @@ pub mod extensions;
 pub mod geometry_calc;
 pub mod grids;
 pub mod image_grid;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod journal;
 pub mod model;
 mod notice_text;
 #[cfg(not(target_arch = "wasm32"))]
@@ -742,16 +744,15 @@ impl Notice {
     }
 }
 
-/// One counted, already-redacted loss, independent of the changes a command can roll back.
+/// One counted loss, independent of the changes a command can roll back.
 struct LossNotice {
     code: Option<rustgis_data::loss::LossCode>,
     template: &'static str,
     count: u32,
-    text: rustgis_data::diagnostics::Redacted,
     source: Option<&'static str>,
 }
 
-/// At most 256 KiB of redacted text per outer command (32 kinds, redaction's 8 KiB bound).
+/// At most 32 counted kinds per outer command.
 /// Further losses are counted in one overflow notice rather than silently discarded.
 const MAX_LOSS_NOTICE_KINDS: usize = 32;
 
@@ -1204,6 +1205,14 @@ pub struct Session {
     /// The top-level command running, as the messages it says remember it, and how many have run.
     run: Option<rustgis_data::diagnostics::Run>,
     runs: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub on_journal: Option<journal::Observe>,
+    #[cfg(not(target_arch = "wasm32"))]
+    journal_group: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    journal_replay: Option<journal::Check>,
+    #[cfg(not(target_arch = "wasm32"))]
+    journal_command_caller: Option<journal::Caller>,
     /// Told of each top-level command run as it starts, and with `None` as it ends: the desktop app
     /// notes it in its run marker, so a run that ends without closing can say what it was doing.
     pub on_run: Option<Box<dyn FnMut(Option<&rustgis_data::diagnostics::Run>) + Send>>,
@@ -1759,6 +1768,14 @@ impl Session {
             run: None,
             runs: 0,
             on_run: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            on_journal: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            journal_group: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            journal_replay: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            journal_command_caller: None,
             restorable: 0,
             published_syncs: Vec::new(),
             actor: None,
@@ -2237,11 +2254,31 @@ impl Session {
         })
     }
 
+    /// Background inputs must reach the journal even when the user turned the audit log off.
+    pub fn capture_project_inputs(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.on_journal.is_some() {
+            return true;
+        }
+        self.log.on()
+    }
+
     /// Shared command bookkeeping for ordinary dispatch and execution of an already pinned retry.
     /// Trims history once after both the command and its maintenance have recorded their steps.
     pub(crate) fn command_epilogue(&mut self, id: &str, params: &Value, run: impl FnOnce(&mut Self) -> CmdResult) -> CmdResult {
         let outermost = self.depth == 0;
-        let _inputs = (outermost && self.log.on()).then(rustgis_data::provenance::Capture::start);
+        #[cfg(not(target_arch = "wasm32"))]
+        let journal = outermost
+            .then(|| {
+                self.journal_command_caller = None;
+                journal::Before::capture(self, id, params)
+            })
+            .flatten();
+        #[cfg(not(target_arch = "wasm32"))]
+        let journal_inputs = journal.is_some() || self.journal_replay.as_ref().is_some_and(|check| check.inputs.is_some());
+        #[cfg(target_arch = "wasm32")]
+        let journal_inputs = false;
+        let _inputs = (outermost && (self.log.on() || journal_inputs)).then(rustgis_data::provenance::Capture::start);
         let _diagnostic_scope = self.requests_into.as_ref().map_or_else(|| self.diagnostics.enter(), |c| c.enter());
         let source = self.registry.get(id).map(|spec| spec.id).or_else(|| id.starts_with(rustgis_plugins::PREFIX).then_some("Plugin"));
         // Restored on every path, including panics outside `guarded`, so a later notice is not
@@ -2346,6 +2383,10 @@ impl Session {
                     log::warn!("the session log has no entry for {id}: writing it failed unexpectedly");
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(journal) = journal {
+                journal.record(self, id, params, &res);
+            }
             // A refused command is said once, without secrets, as the front ends show it.
             if let Err(error) = &res {
                 let text = Session::redacted(error);
@@ -2434,7 +2475,7 @@ impl Session {
         }
         let op = self.authorize(id, params)?;
         // After authorizing: an edit refused there (an Assistant call not approved) costs no history.
-        let room = match self.room_for_edit(id, mutates, label, target, table) {
+        let room = match self.room_for_edit(id, mutates, label, target, table, params) {
             Ok(room) => room,
             Err(e) => {
                 self.notify(e.clone(), true);
@@ -2565,8 +2606,9 @@ impl Session {
         id: &str,
         mutates: bool,
         label: &str,
-        layer: Option<u32>,
+        layer_id: Option<u32>,
         table: Option<u32>,
+        params: &Value,
     ) -> Result<Option<RoomMade>, String> {
         // Paste Special makes its own layer; an alias changes only fields. Neither copies rows.
         if !(mutates && edits_features(id))
@@ -2576,10 +2618,25 @@ impl Session {
         {
             return Ok(None);
         }
-        let layer = layer.and_then(|id| self.map().layer(id)).filter(|l| !l.is_streamed());
+        let edit_layer = layer_id.and_then(|id| self.project.map().layer(id)).filter(|l| !l.is_streamed());
+        let calculation = |budget: &mut undo_memory::Budget, below| {
+            // The Undo snapshot clones design data even for layers the calculation does not edit.
+            if cmd::reads::is_layer_calculation(id, params)
+                && self
+                    .project
+                    .maps
+                    .iter()
+                    .chain(self.project.offline_areas.iter().map(|area| &area.data))
+                    .all(|map| map.layers.iter().all(|layer| layer.design.is_empty()))
+            {
+                edit_layer.map_or(Ok(None), |layer| cmd::edit::layer_calculation_bytes(layer, params, budget, below))
+            } else {
+                Ok(None)
+            }
+        };
         let target = match table {
             Some(t) => self.project.table(t).map(|t| (t.dataset.name.clone(), t.dataset.features.clone(), false)),
-            None => layer.map(|l| (l.name.clone(), l.dataset.features.clone(), l.edit_versions().is_some())),
+            None => edit_layer.map(|l| (l.name.clone(), l.dataset.features.clone(), l.edit_versions().is_some())),
         };
         let Some((name, features, versioned)) = target else { return Ok(None) };
         let keys =
@@ -2595,11 +2652,11 @@ impl Session {
             "edit.deleteField" => (features.column_edit_bytes(false) as u64, "the edit copies the table indexes"),
             _ => (self.undo_memory.rows_bytes(&features), "the edit copies its rows"),
         };
-        let copy = edit_bytes.saturating_add(keys);
+        let full_copy = edit_bytes.saturating_add(keys);
         let prepared_column_bytes = if keys > 0 && id == "edit.addField" { edit_bytes } else { 0 };
         drop(features);
-        match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, copy, self.state) {
-            Ok(aside) => Ok(Some(RoomMade {
+        match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, full_copy, calculation, self.state) {
+            Ok((aside, copy)) => Ok(Some(RoomMade {
                 count: aside.as_ref().map_or(0, undo_memory::Aside::len),
                 slot: std::sync::Arc::new(std::sync::Mutex::new(aside)),
                 name,
@@ -2607,18 +2664,22 @@ impl Session {
                 prepared_column_bytes,
                 stamp: self.history_stamp(),
             })),
-            Err(undo_memory::NoRoom { free: Some(free), .. }) => Err(format!(
-                "{label}: not enough memory to edit {name}: {why} (about {}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
-                undo_memory::size_said(copy),
-                undo_memory::size_said(free),
-                undo_memory::size_said(self.undo_memory.memory.map_or(0, rustgis_data::memory::margin)),
-            )),
-            Err(undo_memory::NoRoom { held, usable, free: None }) => Err(format!(
-                "{label}: not enough memory to edit {name}: {why} (about {}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
-                undo_memory::size_said(copy),
-                undo_memory::size_said(held),
-                undo_memory::size_said(usable),
-            )),
+            Err(undo_memory::RoomError::Estimate(err)) => Err(err.to_string()),
+            Err(undo_memory::RoomError::NoRoom { held, usable, free }) => {
+                let size = undo_memory::size_said(full_copy);
+                match free {
+                    Some(free) => Err(format!(
+                        "{label}: not enough memory to edit {name}: {why} (about {size}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
+                        undo_memory::size_said(free),
+                        undo_memory::size_said(self.undo_memory.memory.map_or(0, rustgis_data::memory::margin)),
+                    )),
+                    None => Err(format!(
+                        "{label}: not enough memory to edit {name}: {why} (about {size}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
+                        undo_memory::size_said(held),
+                        undo_memory::size_said(usable),
+                    )),
+                }
+            }
         }
     }
 
@@ -3337,6 +3398,7 @@ impl Session {
             self.notify_text(message, true);
         }
         let (mut lost, mut held, mut failed, mut dropped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut assumed_rgb = 0u32;
         for m in &mut self.project.maps {
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
@@ -3349,6 +3411,7 @@ impl Session {
                 }
                 let (in_place, tiled) = (rl.reads_in_place(), rl.tiled);
                 lost.extend(rl.lost_unsaid().into_iter().map(|what| (l.name.clone(), what)));
+                assumed_rgb = assumed_rgb.saturating_add(u32::from(rl.assumed_rgb_unsaid()));
                 let Some(d) = rl.pixels_unsaid() else { continue };
                 if let Some(what) = in_place.then(|| in_place_overview(&d, tiled)).flatten() {
                     held.push((l.name.clone(), what));
@@ -3382,15 +3445,15 @@ impl Session {
                 let mut hits = Vec::new();
                 for address in std::iter::once(&t.url).chain(back) {
                     let file = cog::split(address).0;
-                    if t.headers_said.iter().any(|f| f == file) || hits.iter().any(|(f, _, _): &(String, _, _)| f == file) {
+                    if t.headers_said.iter().any(|f| f == file) || hits.iter().any(|(f, _, _, _): &(String, _, _, _)| f == file) {
                         continue;
                     }
                     let Some(info) = cog::info_landed(address) else { continue };
-                    hits.push((file.to_string(), cmd::layer::cog_tile_where(t, address), info));
+                    hits.push((file.to_string(), cmd::layer::cog_tile_where(t, address), info, cog::split(address).1));
                 }
-                for (file, shown, info) in hits {
+                for (file, shown, info, look) in hits {
                     t.headers_said.push(file);
-                    lost.extend(cmd::layer::cog_tile_losses(&info).into_iter().map(|line| (shown.clone(), line)));
+                    lost.extend(cmd::layer::cog_tile_losses(&info, &look).into_iter().map(|line| (shown.clone(), line)));
                 }
                 if look_back {
                     // Kept while unsaid and shown now (its read may start as it is drawn), being
@@ -3404,6 +3467,11 @@ impl Session {
         }
         // What a header left out, as adding the layer says it (one notice a kind, with counts).
         cmd::raster::say_losses(self, lost);
+        self.notify_counted(
+            Some(rustgis_data::loss::LossCode::AssumedBandColours),
+            "{n} raster layer(s) use an assumed RGB mapping. See the band choices in Symbology.",
+            assumed_rgb,
+        );
         // The browser uses its own trust; only native clients can fall back.
         #[cfg(not(target_arch = "wasm32"))]
         self.notice_trust();
@@ -4097,14 +4165,13 @@ impl Session {
         if count == 0 {
             return;
         }
-        let text = |n: u32| Self::redacted(&template.replace("{n}", &n.to_string()));
         if self.depth == 0 {
-            self.publish_counted(text(count), code, self.diagnostic_source);
+            let text = notice_text::NoticeText::format(template, [("n", count.to_string().into())]);
+            self.publish_counted(text, code, self.diagnostic_source);
         } else if let Some(loss) = self.loss_notices.iter_mut().find(|loss| loss.code == code && loss.template == template) {
             loss.count = loss.count.saturating_add(count);
-            loss.text = text(loss.count);
         } else if self.loss_notices.len() < MAX_LOSS_NOTICE_KINDS {
-            self.loss_notices.push(LossNotice { code, template, count, text: text(count), source: self.diagnostic_source });
+            self.loss_notices.push(LossNotice { code, template, count, source: self.diagnostic_source });
         } else if let Some(over) = self.loss_notice_overflow.iter_mut().find(|(c, _)| *c == code) {
             over.1 = over.1.saturating_add(count);
         } else {
@@ -4115,12 +4182,16 @@ impl Session {
     /// Publishes and empties runtime notices after outermost cleanup, retaining the originating command.
     fn flush_loss_notices(&mut self) {
         for loss in std::mem::take(&mut self.loss_notices) {
-            self.publish_counted(loss.text, loss.code, loss.source);
+            let text = notice_text::NoticeText::format(loss.template, [("n", loss.count.to_string().into())]);
+            self.publish_counted(text, loss.code, loss.source);
         }
         for (code, n) in std::mem::take(&mut self.loss_notice_overflow) {
             match code {
                 Some(code) => {
-                    let text = Self::redacted(&format!("{n} further {} occurrence(s) could not be described", code.spec().id));
+                    let text = notice_text::NoticeText::format(
+                        "{n} further {code} occurrence(s) could not be described",
+                        [("n", n.to_string().into()), ("code", code.spec().id.to_string().into())],
+                    );
                     self.publish_counted(text, Some(code), self.diagnostic_source);
                 }
                 None => self.warn(format!("{n} further counted notice occurrence(s) could not be described")),
@@ -4128,15 +4199,14 @@ impl Session {
         }
     }
 
-    fn publish_counted(
-        &mut self,
-        text: rustgis_data::diagnostics::Redacted,
-        code: Option<rustgis_data::loss::LossCode>,
-        source: Option<&'static str>,
-    ) {
+    fn publish_counted(&mut self, text: notice_text::NoticeText, code: Option<rustgis_data::loss::LossCode>, source: Option<&'static str>) {
         use rustgis_data::diagnostics::Severity;
         let severity = if code.is_some() { Severity::Warning } else { Severity::Info };
-        self.publish_notice(text, severity, source, None, false, code);
+        let english = text.english();
+        let redacted = Self::redacted(&english);
+        // A counted template can itself contain text that must be redacted before publication.
+        let localized = (redacted.as_str() == english).then_some(text);
+        self.publish_notice(redacted, severity, source, localized, false, code);
     }
 
     fn notice_redacted(&mut self, text: rustgis_data::diagnostics::Redacted, severity: rustgis_data::diagnostics::Severity) {

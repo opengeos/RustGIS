@@ -101,6 +101,12 @@ loss_codes! {
         "A GeoTIFF's embedded transform or coordinate system was set aside in favor of the corresponding value in its .aux.xml sidecar.",
         "Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.",
     ),
+    DroppedTileBandMetadata => (
+        "dropped.tile-band-metadata",
+        Dropped,
+        "A GeoTIFF drawn as a tile layer leaves out its band names, class names, wavelengths or RGB colour interpretations.",
+        "Add the GeoTIFF with a bounding box to read a window with its band metadata."
+    ),
     DroppedValue => (
         "dropped.value",
         Dropped,
@@ -112,6 +118,12 @@ loss_codes! {
         Dropped,
         "A raster band's scale or offset was not applied, so its values are as stored rather than in the units the file says they mean. Examples are a band read with its stored values, a band whose values are indexes or classes, and a scale or offset that is not a usable number.",
         "Multiply the values by the band's scale and add its offset (Raster Calculator), or fix the scale in the file's metadata or its .aux.xml sidecar.",
+    ),
+    DroppedRecoveryCommands => (
+        "dropped.recovery-commands",
+        Dropped,
+        "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.",
+        "Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.",
     ),
     DroppedSourceDetails => (
         "dropped.source-details",
@@ -170,7 +182,7 @@ loss_codes! {
     DroppedFeature => (
         "dropped.feature",
         Dropped,
-        "Whole features, rows or items were left out because they could not be read or are not supported.",
+        "Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON \"features\" member.",
         "Correct those features in the source, or read the source in the way the notice suggests."
     ),
     DroppedGeometry => (
@@ -335,6 +347,12 @@ loss_codes! {
         "The map drew a sample of the features in view.",
         "Zoom in to see all features.",
     ),
+    ApproximatedGrouping => (
+        "approximated.grouping",
+        Approximated,
+        "Some points of a clustered or displaced layer were drawn alone at their own place, because a view groups only as many points as memory allows.",
+        "Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped."
+    ),
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,
@@ -358,6 +376,12 @@ loss_codes! {
         Assumed,
         "The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).",
         "Give the coordinate system the coordinates are in (\"crs\" when adding the data, or Define Projection)."
+    ),
+    AssumedBandColours => (
+        "assumed.band-colours",
+        Assumed,
+        "RustGIS chose bands for the RGB display of a raster because its metadata did not identify all three colour channels.",
+        "Choose the intended red, green and blue bands in the Symbology pane or with the Band Combination command."
     ),
     AssumedEncoding => (
         "assumed.encoding",

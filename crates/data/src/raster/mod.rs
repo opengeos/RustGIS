@@ -690,6 +690,34 @@ pub fn scale_part(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32
     scale_values(data, s, whole, nd)
 }
 
+/// Why a band's scale and offset aren't applied, if they aren't: its values are indexes (of a
+/// colour table, or classes that are named), the raster has an alpha band (whose range follows the
+/// stored type), or the scale can't be ([`pam::Scaling::refused`]).
+pub(crate) fn unscaled_because(palette: bool, classes: bool, alpha: bool, s: &pam::Scaling) -> Option<&'static str> {
+    if palette {
+        Some("its values are indexes of a colour table")
+    } else if classes {
+        Some("its values are classes, which are named")
+    } else if alpha {
+        Some("the raster has an alpha band, whose range follows the stored type")
+    } else {
+        s.refused()
+    }
+}
+
+/// What says band `i` (from 0) is left as stored, `from` giving it scale `s`, and why.
+pub(crate) fn scale_refused(from: &str, i: usize, s: pam::Scaling, why: &str) -> crate::loss::Note {
+    crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedScale,
+        format!("{from}: band {} isn't scaled ({}), as {why}: its values are as stored", i + 1, s.describe()),
+    )
+}
+
+/// The part of the applied note that says band `i` (from 0) is scaled by `s`, as `from` gives it.
+pub(crate) fn scale_applied(from: &str, i: usize, s: pam::Scaling) -> String {
+    format!("band {} {} ({})", i + 1, s.describe(), from.trim_start_matches("its "))
+}
+
 /// `stats` of a band scaled by `s`, as whole-band statistics for [`BandStats::of_band`] (a
 /// reduced overview's stand-ins): `None` when it counted no value, or when scaling can take a
 /// value in its range off the band (past `f32`'s range, or onto the no-data value `nd`), as the
@@ -942,6 +970,8 @@ pub(crate) const NODATA_WHOLE_CASES: &[(&str, [i64; 4], u64, u64)] = &[
 #[derive(Clone)]
 pub struct Band {
     pub name: String,
+    /// An explicit RGB channel from GDAL band metadata, separate from its description.
+    pub rgb_channel: Option<RgbChannel>,
     pub data: Vec<f32>,
     pub stats: BandStats,
     /// The names of the band's classes, by value, from GDAL's `.aux.xml` sidecar (see
@@ -952,7 +982,41 @@ pub struct Band {
     pub wavelength: Option<f64>,
 }
 
+/// A colour interpretation or literal band name identifying one visible channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RgbChannel {
+    Red,
+    Green,
+    Blue,
+}
+
+impl RgbChannel {
+    /// Recognizes whole colour names, independent of case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("red") {
+            Some(Self::Red)
+        } else if name.eq_ignore_ascii_case("green") {
+            Some(Self::Green)
+        } else if name.eq_ignore_ascii_case("blue") {
+            Some(Self::Blue)
+        } else {
+            None
+        }
+    }
+}
+
 impl Band {
+    /// Copies the band's description, colour interpretation and wavelength to its counterpart.
+    /// The result has its own pixels and statistics. Callers keep class names separately
+    /// when their operation preserves the classes.
+    pub fn copy_identity_from(&mut self, source: &Self) {
+        let Self { name, rgb_channel, wavelength, data: _, stats: _, classes: _ } = source;
+        self.name.clone_from(name);
+        self.rgb_channel = *rgb_channel;
+        self.wavelength = *wavelength;
+    }
+
     /// The name of the class of value `v`: `None` when `v` isn't a whole number or has no name.
     pub fn class_name(&self, v: f64) -> Option<&str> {
         if v < 0.0 || v.fract() != 0.0 {
@@ -1118,13 +1182,14 @@ pub(crate) fn band_name_of(r: &Raster, band: usize) -> Option<&str> {
 }
 
 /// GDAL's metadata tag (42112) for the bands `bands` of `r`, written as samples in that order:
-/// their names and wavelengths, and the first one's class names. Both GeoTIFF writers take it
-/// from here.
+/// their names, RGB interpretations and wavelengths, and the first band's class names.
+/// Both GeoTIFF writers take it from here.
 pub(crate) fn gdal_metadata_of(r: &Raster, bands: &[usize]) -> Option<String> {
     let names: Vec<Option<&str>> = bands.iter().map(|b| band_name_of(r, *b)).collect();
     let wavelengths: Vec<Option<f64>> = bands.iter().map(|b| r.bands.get(*b).and_then(|b| b.wavelength)).collect();
     let first = bands.first().and_then(|b| r.bands.get(*b)).map_or(&[][..], |b| &b.classes[..]);
-    pam::gdal_metadata(&names, first, &wavelengths)
+    let colours: Vec<_> = bands.iter().map(|b| r.bands.get(*b).and_then(|b| b.rgb_channel)).collect();
+    pam::gdal_metadata(&names, first, &wavelengths, &colours)
 }
 
 /// Text for a TIFF ASCII tag, which holds 7-bit ASCII only: control characters (a NUL would end
@@ -1262,7 +1327,14 @@ impl Raster {
             .into_iter()
             .zip(stats)
             .enumerate()
-            .map(|(i, (data, stats))| Band { name: format!("Band {}", i + 1), stats, data, classes: Vec::new(), wavelength: None })
+            .map(|(i, (data, stats))| Band {
+                name: format!("Band {}", i + 1),
+                stats,
+                data,
+                classes: Vec::new(),
+                wavelength: None,
+                rgb_channel: None,
+            })
             .collect();
         let mut r = Raster {
             name: name.into(),
@@ -1321,13 +1393,19 @@ impl Raster {
         use crate::loss::{LossCode, Note};
         // Each with its code, named by where it came from.
         self.lost.extend(pam.lost.iter().map(|l| l.clone().prefixed(from)));
-        // Names and wavelengths for bands the raster doesn't have have nowhere to go, nor do scales.
+        self.lost.extend(pam.unapplied_colours(&self.color, matches!(self.color, ColorHint::Palette(_)), self.bands.len(), from));
+        // Band metadata for bands the raster doesn't have has nowhere to go.
         let outside_bands = || pam.bands.iter().filter(|b| b.band == 0 || b.band > self.bands.len());
-        let beyond = outside_bands().filter(|b| b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some()).count();
+        let beyond = outside_bands()
+            .filter(|b| b.description.is_some() || b.rgb_channel().is_some() || !b.categories.is_empty() || b.wavelength.is_some())
+            .count();
         if beyond > 0 {
             self.lost.push(Note::loss(
                 LossCode::DroppedValue,
-                format!("{from}: names or wavelengths for {beyond} band(s) it doesn't have (it has {}) left out", self.bands.len()),
+                format!(
+                    "{from}: names, RGB channels or wavelengths for {beyond} band(s) it doesn't have (it has {}) left out",
+                    self.bands.len()
+                ),
             ));
         }
         let scales_beyond = outside_bands().filter(|b| b.scaling().is_some()).count();
@@ -1405,6 +1483,8 @@ impl Raster {
         let mut unused_tables = 0usize;
         // Worked out before the bands change, as a colour band's take its alpha band's values.
         let (alpha, opaque) = (self.color.alpha(self.bands.len()), alpha_max(&self.data_type));
+        let alpha_band = alpha.as_ref().map(|(index, _)| index + 1);
+        let palette = matches!(self.color, ColorHint::Palette(_));
         let mut measured: Vec<Option<BandStats>> = (0..self.bands.len())
             .map(|i| {
                 let stored = pam.band(i + 1).and_then(|p| p.stats).filter(|_| overview);
@@ -1417,6 +1497,9 @@ impl Raster {
             let p = pam.band(i + 1);
             if let Some(d) = p.and_then(|p| p.description.as_ref()) {
                 band.name = d.clone();
+            }
+            if let Some(p) = p.filter(|p| p.accepts_colour(&self.color, palette, alpha_band)) {
+                band.rgb_channel = p.rgb_channel();
             }
             // A table's names don't replace those the file's own metadata gave.
             if let Some(p) = p.filter(|p| !p.categories.is_empty()) {
@@ -1534,20 +1617,8 @@ impl Raster {
         for (i, given) in pending.into_iter().enumerate().take(n) {
             let Some((scaling, from)) = given else { continue };
             let Some(band) = self.bands.get_mut(i) else { continue };
-            let why = if palette {
-                Some("its values are indexes of a colour table")
-            } else if !band.classes.is_empty() {
-                Some("its values are classes, which are named")
-            } else if alpha.is_some() {
-                Some("the raster has an alpha band, whose range follows the stored type")
-            } else {
-                scaling.refused()
-            };
-            if let Some(why) = why {
-                refused.push(crate::loss::Note::loss(
-                    crate::loss::LossCode::DroppedScale,
-                    format!("{from}: band {} isn't scaled ({}), as {why}: its values are as stored", i + 1, scaling.describe()),
-                ));
+            if let Some(why) = unscaled_because(palette, !band.classes.is_empty(), alpha.is_some(), &scaling) {
+                refused.push(scale_refused(&from, i, scaling, why));
                 continue;
             }
             let counts = scale_values(&mut band.data, scaling, whole, nd);
@@ -1575,7 +1646,7 @@ impl Raster {
             landed += counts.landed;
             overflowed += counts.overflowed;
             underflowed += counts.underflowed;
-            applied.push(format!("band {} {} ({})", i + 1, scaling.describe(), from.trim_start_matches("its ")));
+            applied.push(scale_applied(&from, i, scaling));
             // Its statistics, again: an overview's range, mean and spread from its whole band's,
             // unless scaling took some of its values away.
             let stored = (self.overview.is_some() && counts.removed() == 0).then(|| scaled_stats(&band.stats, scaling, nd)).flatten();
@@ -3435,7 +3506,8 @@ pub(crate) mod tests {
         assert!(
             one.lost.iter().any(|note| {
                 note.loss == Some(crate::loss::LossCode::DroppedValue)
-                    && note.text == "its .aux.xml sidecar: names or wavelengths for 1 band(s) it doesn't have (it has 1) left out"
+                    && note.text
+                        == "its .aux.xml sidecar: names, RGB channels or wavelengths for 1 band(s) it doesn't have (it has 1) left out"
             }),
             "{:?}",
             one.lost
@@ -3819,6 +3891,27 @@ pub(crate) mod tests {
         let error = pixels.check_original_file(&cache).unwrap_err();
         assert!(error.contains("no verified original file revision"), "{error}");
         assert!(!error.contains("file changed"), "{error}");
+    }
+
+    #[test]
+    fn sidecar_colour_overrides_an_embedded_rgb_role() {
+        let transform = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let embedded =
+            pam::parse_gdal_metadata(r#"<GDALMetadata><Item name="COLORINTERP" sample="0" role="colorinterp">Red</Item></GDALMetadata>"#)
+                .unwrap();
+        for (record, expected, loss) in [
+            ("<ColorInterp>Gray</ColorInterp>", None, false),
+            ("<Description>NIR</Description>", Some(RgbChannel::Red), false),
+            ("<ColorInterp>Alpha</ColorInterp>", Some(RgbChannel::Red), true),
+        ] {
+            let mut raster =
+                Raster::new("sidecar", 2, 2, vec![vec![40.0; 4]; 3], transform, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+            raster.apply_pam(&embedded, pam::GDAL_METADATA);
+            let sidecar = pam::parse(&format!(r#"<PAMDataset><PAMRasterBand band="1">{record}</PAMRasterBand></PAMDataset>"#)).unwrap();
+            raster.apply_tiff_pam(&sidecar);
+            assert_eq!(raster.bands[0].rgb_channel, expected, "the accepted sidecar Gray clears an embedded RGB interpretation");
+            assert_eq!(raster.lost.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedValue)), loss);
+        }
     }
 }
 

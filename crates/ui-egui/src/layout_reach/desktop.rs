@@ -191,6 +191,11 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("pane Script, long script", vec![("ui.pane.script", Value::Null)], |a, _| a.ui.right == Some(RightPane::Script)));
     all.push(Surface::new("Script window", vec![("ui.script.window", json!({"detached": true}))], |a, _| a.workflow.script_window.out));
     all.push(Surface::new("table window", vec![table.clone(), ("ui.table.window", json!({"detached": true}))], |a, _| a.table.window.out));
+    // A right pane in a window of its own: the Symbology pane, one of the fullest.
+    let symbology_out = ("ui.pane.window", json!({"pane": "Symbology", "detached": true}));
+    all.push(Surface::new("Symbology window", vec![cities.clone(), symbology.clone(), symbology_out], |a, _| {
+        a.ui.pane_out(RightPane::Symbology)
+    }));
     all.push(Surface::new("layout window", vec![layout.clone(), ("ui.layout.window", json!({"detached": true}))], |a, _| {
         a.layout.window.out && a.session.active_layout.is_some()
     }));
@@ -242,6 +247,13 @@ fn surfaces() -> Vec<Surface> {
             }
         }),
     );
+    all.push(
+        Surface::new("recovery progress", vec![], |app, _| crate::autosave::replay_in_progress(app))
+            .then(|app, _| crate::autosave::show_replay_progress_for_layout_test(app)),
+    );
+    all.push(Surface::new("recovery result", vec![], |app, _| app.autosave.replay_summary.is_some()).then(|app, _| {
+        app.autosave.replay_summary = Some("Changes before “Add Feature” are back. Do that step and any after it again.".into());
+    }));
     all.push(Surface::new("assistant offer", vec![("ui.pane.assistant", Value::Null)], |a, _| {
         a.ui.right == Some(RightPane::Assistant) && a.connect.detected.as_ref().is_some_and(|names| !names.is_empty())
     }));

@@ -469,6 +469,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "table.statistics") => tl_raw!("Column Statistics"),
         (true, "data.similar") => tl_raw!("Find Similar"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
+        (true, "select.byRadius") => tl_raw!("Select by Radius"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
         (true, "service.add") => tl_raw!("Add Service Layer"),
@@ -660,12 +661,12 @@ fn scan(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Strin
         }
     }
     asked.params = params.clone();
-    let log_inputs = app.session.log.on();
+    let capture_inputs = app.session.capture_project_inputs();
     let diagnostics = app.session.diagnostics.capture();
     let spawn = || {
         std::thread::Builder::new().name(name.into()).spawn(move || {
             let _diagnostics = diagnostics.enter();
-            let scanned = reads::scan_import(&params, &ctl, log_inputs);
+            let scanned = reads::scan_import(&params, &ctl, capture_inputs);
             *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scanned);
         })
     };

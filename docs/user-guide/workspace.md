@@ -85,8 +85,8 @@ need them again when reopened. User notes, feature data and opaque content are p
 Review addresses and preserved content before sharing a file; see
 [Sharing projects and generated items](https://github.com/opengeos/RustGIS/blob/main/SECURITY.md#sharing-projects-and-generated-items)
 for the supported scope.
-A cloud-optimised GeoTIFF's look in its address (`#bands=…`, `#range=…`, `#dequantize=aef`, a data
-cube's fixed range too) is saved; any other `#` part isn't.
+A cloud-optimised GeoTIFF's look in its address (`#bands=…`, `#range=…`, `#dequantize=aef`,
+`#scaled=1`, a data cube's fixed range too) is saved; any other `#` part isn't.
 
 ### Autosave and recovery
 
@@ -99,12 +99,22 @@ does. It is kept in the `recovery` folder of the app's
 [data folder](../installation.md#settings-data-and-cache-folders), not beside your project.
 Saving, opening or starting another project, and choosing **Don't Save** when you quit remove it.
 
-If RustGIS crashes, is closed by the system or loses power, the next launch asks **Recover unsaved
-work?** and says how old the copy is.
+The first edit after opening or saving a project starts a recovery copy right away. Between
+copies, the desktop keeps a record of each change as you make it, in the same folder. After a
+crash, RustGIS uses it to bring back the changes made since the last copy, up to the last one
+written to disk. The record holds no passwords. Saving clears it.
 
-- **Recover** opens the work unsaved, under its file's name, so **Save** writes it back to that
-  file. RustGIS warns you if the file was changed after the copy was made. A project that was never
-  saved stays untitled, and **Save** asks where to write it.
+If RustGIS crashes, is closed by the system or loses power, the next launch asks **Restore unsaved
+changes?**
+
+- **Restore** opens the work unsaved, under its file's name, so **Save** writes it back to that
+  file. RustGIS warns you if the file was changed since. A project that was never saved stays
+  untitled. **Cancel** while it restores keeps what is back so far, and **Undo** steps back
+  through the restored changes. If some changes can't be restored, do the step RustGIS names, and
+  any after it, again. If it names no step, do your last changes again. **Messages** says why,
+  such as a step that used a password or other private detail, or read or wrote outside the project.
+  Copies skipped because they are damaged or need a newer version stay on disk.
+  If the original file changes while restoring, **Save** asks for a new destination.
 - **Discard** deletes the copy.
 - **Later** keeps the copy for the next launch.
 
@@ -621,6 +631,40 @@ The left pane has tabs for **Layers**, **Browser** and **Data Sources**. Right-h
 such as **Tools**, **Symbology**, **Labeling**, **Format** and **AI Assistant** remain open as
 tabs: select a tab to bring it forward, or its × to close it. Right-click a tab to close it,
 the other panes or all panes; an overflow menu lists tabs that do not fit.
+
+### A pane in a window of its own
+
+**Detach**, in a tab's right-click menu, moves that pane to a window of its own, for a second
+monitor: a system window on the desktop, a window inside the app in the browser. Its tab closes in
+the right pane, and with no other tab open the map takes the room. Several panes can be out at
+once, each in its own window. It is the same pane, not a copy: a symbology change made in its
+window shows on the map at once. **Attach**, at the top of the window, or closing the window, puts
+the pane back as a tab, at the place its tab had when it left (last, after a restart). With
+several panes out, the place is counted among the tabs open when each left, so panes put back
+one by one can come back in another order. Closing the pane (its command, or `ui.pane.window`,
+with `{"close": true}`) closes its window, with no tab. The tab strip's **Close**, **Close
+Others**, **Close All** and the × at its end close tabs: a pane in its window stays out, and
+closes with its window. `ui.pane.window` does either:
+`{"pane": "Symbology", "detached": true}` or `false`, and without `"detached"` the other of the
+two. The panes that go to a window are **AI Assistant** (`Assistant`), **Symbology**,
+**Labeling**, **Tools** (`Geoprocessing`), **Layer Properties** (`LayerProperties`),
+**History**, **Bookmarks**, **SQL** (`Sql`), **Notebook**, **Report**, **Presentation**,
+**Infographics**, **Shared Items** (`Shares`), **Tasks**, **Workflow Manager** (`Jobs`),
+**Profile**, **Diagnostic Monitor** (`Diagnostics`) and **Messages** (`DiagnosticLog`). The ones
+that follow the map's tools or a choice made in the main window (Annotate, Editing, Data Design,
+Directions, Workflows, Web Data, Format, Time Series, Script, which has its own window, and a
+plugin's panel) stay in the right pane.
+
+Opening a pane that is in its window, from the ribbon or Command Search, brings its window forward
+instead of opening a tab, even with no layer selected for Symbology, Labeling or Layer Properties.
+A saved pane set gives no tab to a pane that is in its window. Turning the AI Assistant extension
+off closes its window. While the File menu is open, the pane windows are hidden, as the right
+pane is. In the desktop window the shortcuts with Ctrl (⌘) work as in the app and
+other keys stay in the window. A modal dialog, a question or the command search comes up in the
+main window, which comes forward; the pane's window waits, greyed, and says why. Which panes are
+out, and where each desktop window was and how large, are kept in your settings, not in the
+project, and come back the next time RustGIS starts; a window whose place is off every monitor
+opens over the main window. The touch interface has no pane windows.
 
 Right-click a map or layout tab (or its entry in Browser) to **Rename**, **Duplicate**,
 **Move Up**, **Move Down** or **Delete** it. The map's entry at the top of the Layers pane has

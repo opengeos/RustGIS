@@ -360,7 +360,7 @@ fields, calculates field [expressions](expressions.md) and opens **Calculate Geo
 The geometry calculator fills a new double field or an existing numeric field with area,
 perimeter, length or point X/Y, for all or selected features. Point coordinates can be WGS 84
 degrees or a supported projected EPSG system's units. Areas, perimeters and lengths measure on
-the WGS 84 ellipsoid; how full-turn rings (globe-wide bands) and rings split at the antimeridian
+the WGS 84 ellipsoid, or planar in a projected system given as `epsg` (see [Editing](editing.md)); how full-turn rings (globe-wide bands) and rings split at the antimeridian
 are measured, and the exception for polar rings, are under
 [Geoprocessing](analysis.md#geoprocessing-tools).
 See [Editing](editing.md) for field
@@ -1720,8 +1720,16 @@ spectral profiles and the tools that read its file all give the values in physic
 window of one (`"bbox"`) is scaled as well. A raster from a web service (Add Service Layer: a
 GeoTIFF answer or a WCS coverage) and a raster a geoprocessing tool, a GeoLibre tool or a plugin
 makes are scaled in the same way; `"scaled": false` on `service.add` keeps a service's stored values.
-A dated series, a data cube's file and embeddings, drawn as tile layers, keep their stored values,
-and say so. A raster in a project saved before RustGIS
+A dated series and a data cube's file, drawn as tile layers, keep their stored values and say so,
+unless `"scaled": true` on Add Data or `layer.addUrl` asks for physical units: the map then draws
+their values scaled, and their stretch and a `range` given with it are in those units. Tile layers
+have no identify. The `map.setTiles` command switches one with `"scaled"`, putting its
+fixed range in the new units. Without a `range` given, that is refused, saying why, when its bands
+shown are scaled differently, its scale is negative, its dates are files of their own (each may
+have its own scale) or its file's header isn't read yet; a `range` given with `"scaled"` is taken
+as is. A layer on the stretch read from its file switches always. A project saved with one drawn
+in physical units requires `raster-scaled`. Embeddings keep their stored values, since they are
+dequantised from them. A raster in a project saved before RustGIS
 applied scales (to a raster read in place, before it applied them to those) opens as it was, with
 its stored values. A Zarr store's CF
 `scale_factor` and `add_offset` are applied as it is read, as before, whatever `"scaled"` says.
@@ -2180,8 +2188,10 @@ your own way, style one with the Stretch symbology, then click **Save as Default
 alike, take its color scheme, inversion, stretch type and
 resampling (a Custom Min/Max stretch is in one raster's own units, so it can't be saved). **Reset
 Default** goes back to the grey stretch. The app keeps the setting with its preferences, for every
-project; colour images, rasters with their own color table and rasters of a few categories keep
-their own look. Scripts use `raster.setDefaultStyle`, e.g.
+project. New file layers that use default RGB take the stretch and resampling settings. With the
+built-in stretch preference, an RGB-photometric UInt8 raster using bands 1, 2 and 3 displays its
+stored values without percent clipping.
+Palette and classified layers keep their default styles. Scripts use `raster.setDefaultStyle`, e.g.
 `{"ramp": "Viridis", "invert": false, "stretch": "standardDeviation", "n": 2, "resampling": "bilinear"}`,
 `{"fromLayer": true}` or `{"reset": true}`; with no parameters it returns the current setting.
 

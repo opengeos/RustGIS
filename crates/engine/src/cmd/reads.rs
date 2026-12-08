@@ -213,7 +213,7 @@ impl ReadAhead {
     /// An edit's copy is checked against memory here, with the session's history as it is now and
     /// the copies of edits still running counted (#2431): refused when it can't fit, or with
     /// older history set aside for it, freed on the worker just before it copies. Height-only
-    /// surface reads keep no destination rows and check their current copy when they land.
+    /// surface reads and inline layer calculations check their current memory needs when they land.
     pub fn refresh_table_input(self, s: &mut Session) -> Result<Self, String> {
         self.owner.check()?;
         let mut ahead = self.refresh_input(s)?;
@@ -224,15 +224,15 @@ impl ReadAhead {
     fn make_room(&mut self, s: &mut Session) -> Result<(), String> {
         let CommandOp::Registered { spec, params } = self.op.op() else { return Ok(()) };
         s.reclaim_rooms();
-        // Heights retain no destination rows: measure the current copy only when they land.
-        if self.work.as_ref().is_some_and(|work| super::surface::is_prepared_key(&work.key)) {
+        // Heights retain no destination rows, and a layer calculation uses the selection at landing.
+        if self.work.as_ref().is_some_and(|work| super::surface::is_prepared_key(&work.key)) || is_layer_calculation(spec.id, params) {
             return Ok(());
         }
         let table = s.named_table(spec, params);
         let layer =
             if spec.id == "edit.addPoint" { super::edit::point_target(s, params)? } else { s.layer_id(params).ok().or(s.active_layer) };
         let pending = s.room_pending();
-        let Some(room) = s.room_for_edit(spec.id, spec.mutates, spec.label, layer, table)? else { return Ok(()) };
+        let Some(room) = s.room_for_edit(spec.id, spec.mutates, spec.label, layer, table, params)? else { return Ok(()) };
         if pending && room.count > 0 {
             // One edit's history out at a time, so each goes back in its place.
             s.put_back(&room, true, true);
@@ -373,20 +373,25 @@ pub fn read_ahead(s: &mut Session, command: &str, p: &Value) -> Result<ReadAhead
     s.start_read(command, p)
 }
 
+/// Layer calculations have no worker and use the selection from the live layer at landing.
+pub(crate) fn is_layer_calculation(command: &str, params: &Value) -> bool {
+    command == "edit.calculateField" && params.get("table").is_none_or(Value::is_null)
+}
+
 /// An import of a QGIS project's first part, which the desktop app makes on a thread of its own
 /// before [`read_ahead_scanned`] (`control` stops it): its file read and parsed and the web
 /// addresses its layers name found, so that the window opens their logins and starts the import
 /// without reading the file. Its failure (a file that isn't a project, too large) is the import's.
-/// With `log_inputs` (the session's processing log on: `Session::log`), the files it reads (the
-/// project's, its markers' images) are kept for the import to log as its inputs.
+/// With `capture_inputs`, the files it reads (the project's, its markers' images) go to the
+/// session log or recovery journal.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn scan_import(
     p: &Value,
     control: &std::sync::Arc<rustgis_analysis::control::Control>,
-    log_inputs: bool,
+    capture_inputs: bool,
 ) -> Result<super::qgis::ImportScan, String> {
     let mut scanned = Err(String::new());
-    let capture = log_inputs.then(rustgis_data::provenance::Capture::start);
+    let capture = capture_inputs.then(rustgis_data::provenance::Capture::start);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rustgis_analysis::run_under("Import QGIS Project", control, || {
             scanned = super::qgis::scan(p);
@@ -472,7 +477,7 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
         identify,
         table,
         preview: None,
-        capture_inputs: s.log.on(),
+        capture_inputs: s.capture_project_inputs(),
         room: None,
         reservation: None,
         rows,
