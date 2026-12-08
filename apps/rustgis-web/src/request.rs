@@ -91,9 +91,11 @@ pub(crate) fn redirects_for(earthdata: bool, others: bool, url: &str) -> Redirec
 
 /// Whether a `status` answer from `answered` is Earthdata Login asking for the token, or refusing
 /// it: a 401 from an Earthdata data host to a request the token goes with (`carries`: neither bare
-/// nor carrying a connection's login), with a token kept or not, as on the desktop. A bare request
-/// (a plugin's `host.fetch`) or one with a login never takes the token, so its 401 stays the
-/// server's (#3884).
+/// nor carrying a connection's login), with a token kept or not. A bare request (a plugin's
+/// `host.fetch`) or one with a login never takes the token here, so its 401 stays the server's.
+/// The desktop differs: it blames the token for a 401 to any request that isn't anonymous
+/// (`!prepared.anonymous` in `cache.rs`), one with a login (it sends the token alongside) or
+/// signed for S3 included; the web app sends the token with neither (#3884).
 pub(crate) fn earthdata_refused(status: u16, carries: bool, answered: &str) -> bool {
     status == 401 && carries && rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::earthdata::is_data_host(answered)
 }
@@ -108,7 +110,7 @@ pub(crate) fn earthdata_refused(status: u16, carries: bool, answered: &str) -> b
 ///   checked against the request's reach before its bytes are used.
 /// - Any other credential (a login, a signature, an ArcGIS or Copernicus token): `error`, so it
 ///   never leaves its server.
-pub(crate) fn redirects(authenticated: bool, earthdata_only: bool) -> Redirects {
+fn redirects(authenticated: bool, earthdata_only: bool) -> Redirects {
     match (authenticated, earthdata_only) {
         (_, true) => Redirects::Follow,
         (true, false) => Redirects::Refuse,

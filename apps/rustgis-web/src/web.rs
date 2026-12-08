@@ -758,7 +758,7 @@ async fn fetch_reached(
     diagnostics.omit_statuses(omit);
     let answer = async {
         use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{address, cache, copernicus, earthdata, logins};
-        let (promise, abort, range, tail, max, url, bound, authenticated, follows, token) = crate::request::prepare_and_send(
+        let (promise, abort, range, tail, max, url, bound, authenticated, follows, carries) = crate::request::prepare_and_send(
             &still,
             || async {
                 let window = web_sys::window().ok_or("no window")?;
@@ -866,8 +866,8 @@ async fn fetch_reached(
                 let follows = redirects == crate::request::Redirects::Follow;
                 Ok((window, normalized.href(), init, abort, range, tail, max, destination, bound.to_string(), authenticated, follows, !bare && login.is_none()))
             },
-            |(window, request, init, abort, range, tail, max, url, bound, authenticated, follows, token)| {
-                (window.fetch_with_str_and_init(&request, &init), abort, range, tail, max, url, bound, authenticated, follows, token)
+            |(window, request, init, abort, range, tail, max, url, bound, authenticated, follows, carries)| {
+                (window.fetch_with_str_and_init(&request, &init), abort, range, tail, max, url, bound, authenticated, follows, carries)
             },
         )
         .await?;
@@ -926,7 +926,7 @@ async fn fetch_reached(
                 return Err(copernicus::refused_message(&url));
             }
             // As on the desktop, by the address that answered: a presigned hop isn't NASA's.
-            if crate::request::earthdata_refused(resp.status(), token, reached.as_deref().unwrap_or(&url)) {
+            if crate::request::earthdata_refused(resp.status(), carries, reached.as_deref().unwrap_or(&url)) {
                 return Err(earthdata::refused_message(&url));
             }
             if !resp.ok() {
@@ -1181,13 +1181,13 @@ async fn head(
                 Ok(Some((window, request, init, destination, authenticated, follows, !prepared.anonymous && login.is_none())))
             },
             |request| {
-                request.map(|(window, request, init, url, authenticated, follows, token)| {
-                    (window.fetch_with_str_and_init(&request, &init), url, authenticated, follows, token)
+                request.map(|(window, request, init, url, authenticated, follows, carries)| {
+                    (window.fetch_with_str_and_init(&request, &init), url, authenticated, follows, carries)
                 })
             },
         )
         .await?;
-        let Some((promise, reached, authenticated, follows, token)) = sent else { return Ok(cache::Head::default()) };
+        let Some((promise, reached, authenticated, follows, carries)) = sent else { return Ok(cache::Head::default()) };
         let err = |e: wasm_bindgen::JsValue| {
             if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
         };
@@ -1220,7 +1220,7 @@ async fn head(
                 None
             };
             // As the GET does, by the address that answered: a presigned hop isn't NASA's.
-            if crate::request::earthdata_refused(resp.status(), token, answered.as_deref().unwrap_or(&reached)) {
+            if crate::request::earthdata_refused(resp.status(), carries, answered.as_deref().unwrap_or(&reached)) {
                 return Err(earthdata::refused_message(&reached));
             }
             if !resp.ok() {
