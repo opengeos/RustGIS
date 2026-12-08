@@ -911,6 +911,8 @@ mod folder {
         force: AtomicBool,
         copies: AtomicUsize,
         unreadable: Mutex<(u32, u32)>,
+        #[cfg(test)]
+        sync_copy: Option<fn(&Path) -> std::io::Result<()>>,
     }
 
     /// A recovery folder. A copy is one file: a line of JSON describing it ([`Recovery`]), then the
@@ -1138,6 +1140,9 @@ mod folder {
                 remove_copy(dir, &journal_live);
             }
         };
+        let sync_copy = journal::sync_folder;
+        #[cfg(test)]
+        let sync_copy = status.sync_copy.unwrap_or(sync_copy);
         let write_base = |project, mut about: Recovery| {
             let mut next = journal::Writer::default();
             about.journal = Some(next.anchor(dir, about.state));
@@ -1148,7 +1153,7 @@ mod folder {
             } else {
                 // The atomic writer syncs the file, but its directory sync is best effort.
                 // A failed sync can leave either copy after a crash, so keep both journals.
-                let durable = match journal::sync_folder(dir) {
+                let durable = match sync_copy(dir) {
                     Ok(()) => true,
                     Err(e) => {
                         if let Err(gap) = next.stop() {
@@ -1804,6 +1809,56 @@ mod folder {
             assert_eq!(super::describe(&dir.path().join(JOURNAL_LIVE)).name, "Next");
             assert!(status.force.load(super::Ordering::Acquire));
             assert!(error.into_inner().unwrap().unwrap().contains("older recovery journal"));
+        }
+
+        #[test]
+        fn a_copy_directory_sync_failure_preserves_both_journals_until_a_durable_checkpoint() {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let error = Mutex::new(None);
+            let wake = Arc::default();
+            let status = super::WriterStatus {
+                sync_copy: Some(|dir| {
+                    if super::describe(&dir.join(JOURNAL_LIVE)).name == "Unsynced" {
+                        return Err(std::io::Error::other("test directory sync failure"));
+                    }
+                    super::journal::sync_folder(dir)
+                }),
+                ..Default::default()
+            };
+            let journal_files = |anchor: super::journal::Anchor| {
+                [dir.join(format!("commands-{}.journal", anchor.id)), dir.join(format!("commands-{}.gap", anchor.id))]
+            };
+
+            std::thread::scope(|scope| {
+                let (tx, rx) = channel();
+                let (error, wake, status) = (&error, &wake, &status);
+                scope.spawn(move || work_with(dir, &rx, error, wake, status, super::write));
+                tx.send(Job::JournalBase).unwrap();
+                let checkpoint = |name: &str| {
+                    tx.send(Job::Write(Box::new(Project::new(name)), Recovery { name: name.into(), ..Recovery::default() })).unwrap();
+                    let (done, wait) = channel();
+                    tx.send(Job::Flush(done)).unwrap();
+                    // test-wait: each checkpoint must finish before inspecting its files.
+                    wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    let copy = super::describe(&dir.join(JOURNAL_LIVE));
+                    assert_eq!(copy.name, name);
+                    journal_files(copy.journal.unwrap())
+                };
+
+                let initial = checkpoint("Initial");
+                assert!(initial.iter().all(|p| p.is_file()));
+                let unsynced = checkpoint("Unsynced");
+                assert!(initial.iter().chain(&unsynced).all(|p| p.is_file()));
+                assert!(status.force.load(super::Ordering::Acquire));
+                assert!(error.lock().unwrap().take().unwrap().contains("test directory sync failure"));
+
+                let durable = checkpoint("Durable");
+                assert!(durable.iter().all(|p| p.is_file()));
+                assert!(initial.iter().chain(&unsynced).all(|p| !p.exists()));
+                assert!(!status.force.load(super::Ordering::Acquire));
+                assert!(error.lock().unwrap().is_none());
+            });
         }
 
         /// A skipped copy is written when the newer one that replaced it fails, and
