@@ -133,16 +133,21 @@ impl<'de> Visitor<'de> for ExpressionMap {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         // Serde also reads `LabelBy` from a positional array (text, size, color, angle). More than
-        // four elements don't read as a class at all, so there is no expression loss to count.
+        // four elements don't read as a class at all; consume them so the rest of the project
+        // still parses. The reader drops that class's expressions silently; #4053 tracks it.
         let mut latest = [false; 4];
         let mut n = 0usize;
+        let mut too_many = false;
         while let Some(value) = seq.next_element::<LongExpression>()? {
             if let Some(slot) = latest.get_mut(n) {
                 *slot = value.0;
             } else {
-                return Ok(LongExpressions(0));
+                too_many = true;
             }
             n = n.saturating_add(1);
+        }
+        if too_many {
+            return Ok(LongExpressions(0));
         }
         Ok(LongExpressions(latest.into_iter().filter(|over| *over).count()))
     }

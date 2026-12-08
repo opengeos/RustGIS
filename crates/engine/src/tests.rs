@@ -12053,6 +12053,11 @@ fn opening_says_an_over_long_expression_in_a_positional_label_by() {
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].text.contains("1 label expression(s) longer than 10000 characters dropped"), "{said:?}");
+    // A six-element array doesn't read as a class; it must not stop the project opening, and the
+    // audit leaves its whole class to the reader.
+    project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null, "extra", "more"]);
+    let s = Session::new(Project::from_json(&project.to_string()).unwrap());
+    assert!(!s.notices.iter().any(|n| n.text.contains("label expression")));
 }
 
 /// How much of its line a fitted label is spread over (#2265): `stretch` on the text symbol,
