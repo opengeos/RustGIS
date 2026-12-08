@@ -1240,6 +1240,19 @@ for its heat past the edge casts none from there, and says so, and a hexagon bin
 the map with all its points past the edge is left out, as without a shadow, and casts none. A tilted view's extrusions cast none (the frame says so). `layer.shadow` sets it (`dx`, `dy`, `blur`, `color`, `opacity`; `"off": true` removes it,
 and clears one saved with a raster layer, which casts none).
 
+A feature layer can also have an **Outer Glow** (**Style › Drawing Effects › Outer Glow**): a soft
+halo round its features, widened by a **Spread** and softened by a **Blur** (both in points), with
+an **Opacity** and a **Colour** (white, at 90%, by default), so a small coloured symbol reads over
+any part of an aerial photo, or a line glows on a dark basemap. It is drawn just beneath the layer
+and over its drop shadow, each cast from the layer's own features, and everything said above of
+the shadow holds for it: labels cast none, the layer's transparency, blend and mask apply to it,
+a PDF or SVG keeps it as one more picture under the layer's vectors, and features just outside the
+map's edge cast theirs onto it. A see-through layer is widened at its own opacity; a part of it
+fainter than half its most opaque one (a line thinner than half a pixel) is blurred but not
+widened. When there isn't memory for one of them, the layer is drawn without both, and the frame
+says so. `layer.glow` sets it (`spread`, `blur`, `color`, `opacity`; `"off": true` removes it, and
+clears one saved with a raster layer, which casts none).
+
 ## Graphics
 
 **Edit › Graphics** draws shapes in a graphics layer (**Home › Add › Add Data › Graphics Layer**, or

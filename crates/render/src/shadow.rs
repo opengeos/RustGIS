@@ -1,57 +1,147 @@
-//! A vector layer's drop shadow (#3734): cast from what the layer drew, offset, blurred and
-//! tinted, and drawn just beneath it, so the layer's opacity, blend and mask apply to the two
-//! together. Labels are drawn apart from the layer, and cast none; a diagram's value text is drawn
-//! with its chart, on the layer, and casts one with it.
+//! A vector layer's drop shadow and outer glow (#3734): cast from what the layer drew, the
+//! shadow offset, the glow widened by its spread, each blurred and tinted, and drawn just beneath
+//! it (the glow over the shadow), so the layer's opacity, blend and mask apply to them together.
+//! Labels are drawn apart from the layer, and cast none; a diagram's value text is drawn with its
+//! chart, on the layer, and casts one with it.
 //!
-//! Features just past the map's edges cast their shadows onto it: on pixels the layer is drawn
-//! with a [`Pad`] round the map, as far as an offset brings a feature toward it and the blur
-//! reaches, and the pad is cut off once the shadow is cast; a recording keeps those features as
-//! they are drawn (a picture of one, a conical gradient's, kept as far past the canvas).
+//! Features just past the map's edges cast their shadows and glows onto it: on pixels the layer
+//! is drawn with a [`Pad`] round the map, as far as an offset brings a feature toward it, a glow
+//! widens it and the blur reaches, and the pad is cut off once they are cast; a recording keeps
+//! those features as they are drawn (a picture of one, a conical gradient's, kept as far past the
+//! canvas).
 //!
-//! On pixels the shadow goes under the layer's pixels. On a recording (a vector PDF or SVG) the
-//! layer's drawing is drawn back onto pixels (the canvas's own, empty once placed, or a picture
-//! with the pad round it) to cast it, and the shadow is kept as one picture beneath the layer's
-//! vectors, which stay vectors. What a recording draws as pixels (a shapeburst, a heat map) is
-//! cut to its canvas, so past the edge it casts none.
+//! On pixels they go under the layer's pixels. On a recording (a vector PDF or SVG) the layer's
+//! drawing is drawn back onto pixels (the canvas's own, empty once placed, or a picture with the
+//! pad round it) to cast them, and each is kept as one picture beneath the layer's vectors, which
+//! stay vectors. What a recording draws as pixels (a shapeburst, a heat map) is cut to its canvas,
+//! so past the edge it casts none.
 //!
 //! Memory: the layer's picture with its pad, reserved without aborting, the pixels the pad adds
 //! within what memory allows (a recording's pad too, before anything is drawn past its canvas);
-//! past it the layer is drawn without its shadow, and that is said. The shadow is worked out
-//! over what the layer drew, moved and grown by the blur, as far as the blur reaches past the
-//! map: an `f32` alpha grid (4 bytes a pixel) and the shadow's picture, cut to the map (4 more).
-//! For a layer covering the whole frame that is about two frame-sized pictures more, held while
-//! the layer is drawn; each is reserved without aborting.
+//! past it the layer is drawn without them, and that is said. Each is worked out in turn over
+//! what the layer drew, moved, widened and grown by the blur, as far as the blur reaches past the
+//! map: an `f32` alpha grid (4 bytes a pixel) and the picture, cut to the map (4 more); a glow's
+//! spread takes a second `f32` grid (4 bytes a pixel) before the picture is made. For a layer
+//! covering the whole frame that is about two frame-sized pictures more for each, held while the
+//! layer is drawn; each is reserved without aborting.
 
-use rustgis_map::effects::DropShadow;
+use rustgis_map::Rgba;
+use rustgis_map::effects::{DropShadow, OuterGlow};
 use tiny_skia::{BlendMode, IntSize, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
 
 use crate::canvas::Canvas;
 
-/// Draws `s`'s shadow under what `target` holds, `ppp` pixels to a point. False when the
-/// pictures it needs can't be allocated (the layer is then left without it); true otherwise,
-/// a shadow that wouldn't show (nothing drawn, no opacity, all of it off the canvas) included.
+/// What a layer draws beneath itself: its outer glow and its drop shadow, those that show.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Beneath {
+    pub shadow: Option<DropShadow>,
+    pub glow: Option<OuterGlow>,
+}
+
+impl Beneath {
+    /// A layer's shadow and glow, each only if it shows; `None` when neither does.
+    pub(crate) fn of(shadow: Option<DropShadow>, glow: Option<OuterGlow>) -> Option<Beneath> {
+        let b = Beneath { shadow: shadow.filter(|s| s.drawn().shows()), glow: glow.filter(|g| g.drawn().shows()) };
+        (b.shadow.is_some() || b.glow.is_some()).then_some(b)
+    }
+
+    /// Each as it is cast, held to its range: the glow first, nearest the layer.
+    fn casts(self) -> impl Iterator<Item = Spec> {
+        self.glow.as_ref().map(Spec::from).into_iter().chain(self.shadow.as_ref().map(Spec::from))
+    }
+
+    /// What a notice calls it.
+    pub(crate) fn what(self) -> &'static str {
+        match (self.shadow, self.glow) {
+            (Some(_), Some(_)) => "drop shadow and outer glow",
+            (None, Some(_)) => "outer glow",
+            _ => "drop shadow",
+        }
+    }
+}
+
+impl From<&DropShadow> for Beneath {
+    fn from(s: &DropShadow) -> Beneath {
+        Beneath { shadow: Some(*s), glow: None }
+    }
+}
+
+impl From<&OuterGlow> for Beneath {
+    fn from(g: &OuterGlow) -> Beneath {
+        Beneath { shadow: None, glow: Some(*g) }
+    }
+}
+
+/// One effect beneath a layer as it is cast, in points: moved by (`dx`, `dy`), widened by
+/// `spread`, blurred by `blur`, painted in `color` at `opacity`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Spec {
+    dx: f64,
+    dy: f64,
+    spread: f64,
+    blur: f64,
+    color: Rgba,
+    opacity: f64,
+}
+
+impl From<&DropShadow> for Spec {
+    /// Held to its range ([`DropShadow::drawn`]).
+    fn from(s: &DropShadow) -> Spec {
+        let s = s.drawn();
+        Spec { dx: s.dx, dy: s.dy, spread: 0.0, blur: s.blur, color: s.color, opacity: s.opacity }
+    }
+}
+
+impl From<&OuterGlow> for Spec {
+    /// Held to its range ([`OuterGlow::drawn`]).
+    fn from(g: &OuterGlow) -> Spec {
+        let g = g.drawn();
+        Spec { dx: 0.0, dy: 0.0, spread: g.spread, blur: g.blur, color: g.color, opacity: g.opacity }
+    }
+}
+
+/// Draws `b` (a shadow, a glow or both) under what `target` holds, `ppp` pixels to a point, each
+/// cast from the layer's own drawing, the glow over the shadow. False when the pictures one needs
+/// can't be allocated (the layer is then left without both); true otherwise, one that wouldn't
+/// show (nothing drawn, no opacity, all of it off the canvas) included.
 ///
 /// A canvas drawing pixels holds the map with a pad around it ([`Canvas::padded`]), where the
-/// layer's features just past the map's edge are drawn, so their shadows fall onto it; a recording
-/// keeps them as they are drawn, and is drawn back onto pixels with that pad.
-pub(crate) fn under(target: &mut Canvas, s: &DropShadow, ppp: f32) -> bool {
-    let pad = if target.is_recording() { Pad::of(s, ppp) } else { target.pad() };
-    let cast = if target.is_recording() {
+/// layer's features just past the map's edge are drawn, so what they cast falls onto it; a
+/// recording keeps them as they are drawn, and is drawn back onto pixels with that pad.
+pub(crate) fn under(target: &mut Canvas, b: impl Into<Beneath>, ppp: f32) -> bool {
+    let b = b.into();
+    let pad = if target.is_recording() { Pad::of(b, ppp) } else { target.pad() };
+    // Both or neither: once one can't be cast, the other isn't worked out.
+    let cast_all = |drawn: &Pixmap| {
+        let mut all = Vec::new();
+        for s in b.casts() {
+            let c = cast(drawn, s, ppp, pad);
+            let stop = matches!(c, Cast::NoMemory);
+            all.push(c);
+            if stop {
+                break;
+            }
+        }
+        all
+    };
+    let casts = if target.is_recording() {
         // `None`: a picture the replay needs couldn't be allocated.
-        target.with_replayed(pad, |drawn| cast(drawn, s, ppp, pad)).unwrap_or(Cast::NoMemory)
+        target.with_replayed(pad, cast_all).unwrap_or_else(|| vec![Cast::NoMemory])
     } else {
-        cast(target.pixels(), s, ppp, pad)
+        cast_all(target.pixels())
     };
-    let (shadow, x, y) = match cast {
-        Cast::Shadow { pixmap, x, y } => (pixmap, x, y),
-        Cast::Nothing => return true,
-        Cast::NoMemory => return false,
-    };
-    if target.is_recording() {
-        target.keep_beneath(shadow.as_ref(), x - pad.left as i32, y - pad.top as i32);
-    } else {
-        let beneath = PixmapPaint { blend_mode: BlendMode::DestinationOver, ..PixmapPaint::default() };
-        target.pixels().draw_pixmap(x, y, shadow.as_ref(), &beneath, Transform::identity(), None);
+    if casts.iter().any(|c| matches!(c, Cast::NoMemory)) {
+        return false;
+    }
+    // The glow first, just beneath the layer, then the shadow beneath both.
+    for c in casts {
+        let Cast::Shadow { pixmap, x, y } = c else { continue };
+        if target.is_recording() {
+            target.keep_beneath(pixmap.as_ref(), x - pad.left as i32, y - pad.top as i32);
+        } else {
+            let beneath = PixmapPaint { blend_mode: BlendMode::DestinationOver, ..PixmapPaint::default() };
+            target.pixels().draw_pixmap(x, y, pixmap.as_ref(), &beneath, Transform::identity(), None);
+        }
     }
     true
 }
@@ -68,10 +158,17 @@ pub(crate) struct Pad {
 }
 
 impl Pad {
-    /// `s`'s, `ppp` pixels to a point (held to its range, as it is drawn).
-    pub(crate) fn of(s: &DropShadow, ppp: f32) -> Pad {
-        let s = s.drawn();
-        let (_, spread) = blur_reach(s.blur, ppp);
+    /// `b`'s, `ppp` pixels to a point (held to its range, as it is drawn): on each side, the
+    /// furthest its shadow or its glow reaches.
+    pub(crate) fn of(b: impl Into<Beneath>, ppp: f32) -> Pad {
+        b.into().casts().fold(Pad::default(), |p, s| {
+            let q = Pad::of_one(s, ppp);
+            Pad { left: p.left.max(q.left), top: p.top.max(q.top), right: p.right.max(q.right), bottom: p.bottom.max(q.bottom) }
+        })
+    }
+
+    fn of_one(s: Spec, ppp: f32) -> Pad {
+        let spread = reach(s, ppp);
         // A feature past the left edge is brought onto the map by an offset to the right.
         let side = |d: f32| {
             let reach = d.max(0.0) + spread as f32;
@@ -100,6 +197,19 @@ fn blur_reach(blur: f64, ppp: f32) -> (usize, i64) {
     (radius, spread)
 }
 
+/// A spread of `spread` points in pixels, `ppp` to a point.
+fn spread_px(spread: f64, ppp: f32) -> f32 {
+    (spread as f32 * ppp).max(0.0)
+}
+
+/// How far, in pixels, `s` reaches past what was drawn, beside its offset: its spread (a pixel
+/// more for the edge a disc's cover fades over) and its blur's.
+fn reach(s: Spec, ppp: f32) -> i64 {
+    let widened = spread_px(s.spread, ppp);
+    let widened = if widened > 0.0 { widened.ceil() as i64 + 1 } else { 0 };
+    widened + blur_reach(s.blur, ppp).1
+}
+
 /// What [`cast`] makes.
 pub(crate) enum Cast {
     /// The shadow's picture, to be drawn with its top left at (`x`, `y`) on the canvas.
@@ -113,14 +223,14 @@ pub(crate) enum Cast {
     NoMemory,
 }
 
-/// The shadow `drawn` (a layer's picture) casts: its alpha moved by the offset, blurred over the
-/// blur and painted in the shadow's colour at its opacity, `ppp` pixels to a point, on a picture
-/// cut to where it falls on the canvas. It is blurred before being cut, so a shadow moved off the
-/// canvas still spreads back onto it. Settings out of range (a file edited by hand) are drawn held
-/// to it ([`DropShadow::drawn`]). The map is `drawn` but for `pad` around it ([`Pad`]): what is
-/// drawn there casts its shadow onto the map, and the shadow is cut to the map.
-pub(crate) fn cast(drawn: &Pixmap, s: &DropShadow, ppp: f32, pad: Pad) -> Cast {
-    let s = s.drawn();
+/// What `drawn` (a layer's picture) casts: its alpha moved by the offset, widened by the spread
+/// ([`widen`]), blurred over the blur and painted in the colour at its opacity, `ppp` pixels to a
+/// point, on a picture cut to where it falls on the canvas. It is blurred before being cut, so a
+/// shadow moved off the canvas still spreads back onto it. Settings out of range (a file edited
+/// by hand) are drawn held to it ([`DropShadow::drawn`], [`OuterGlow::drawn`]). The map is `drawn`
+/// but for `pad` around it ([`Pad`]): what is drawn there casts onto the map, cut to the map.
+pub(crate) fn cast(drawn: &Pixmap, s: impl Into<Spec>, ppp: f32, pad: Pad) -> Cast {
+    let s = s.into();
     let [r, g, b, a] = s.color.0;
     let strength = s.opacity as f32 * f32::from(a) / 255.0;
     if strength <= 0.0 {
@@ -128,14 +238,16 @@ pub(crate) fn cast(drawn: &Pixmap, s: &DropShadow, ppp: f32, pad: Pad) -> Cast {
     }
     let Some((x0, y0, x1, y1)) = drawn_bounds(drawn) else { return Cast::Nothing };
     let (dx, dy) = (s.dx as f32 * ppp, s.dy as f32 * ppp);
-    let (radius, spread) = blur_reach(s.blur, ppp);
+    let (radius, _) = blur_reach(s.blur, ppp);
+    // How far it reaches past what was drawn, beside the offset: the spread and the blur.
+    let spread = reach(s, ppp);
     let (w, h) = (i64::from(drawn.width()), i64::from(drawn.height()));
     // The map's first and last column and row on the picture.
     let (mx0, my0) = (i64::from(pad.left), i64::from(pad.top));
     let (mx1, my1) = (w - 1 - i64::from(pad.right), h - 1 - i64::from(pad.bottom));
     // The grid it is worked out on: what was drawn, moved (a pixel more each way for the step
-    // between pixels) and grown by the spread, and no further past the map than the spread,
-    // beyond which nothing blurs back onto it.
+    // between pixels) and grown by the spread and the blur, and no further past the map than
+    // that, beyond which nothing reaches back onto it.
     let lo = |v: usize, d: f32| (v as f32 + d).floor() as i64 - 1 - spread;
     let hi = |v: usize, d: f32| (v as f32 + d).ceil() as i64 + 1 + spread;
     let (gx0, gy0) = (lo(x0, dx).max(mx0 - spread), lo(y0, dy).max(my0 - spread));
@@ -176,6 +288,10 @@ pub(crate) fn cast(drawn: &Pixmap, s: &DropShadow, ppp: f32, pad: Pad) -> Cast {
     if crate::cancel::requested() {
         return Cast::Nothing;
     }
+    let widened = spread_px(s.spread, ppp);
+    if widened > 0.0 && !widen(&mut alpha, bw, bh, widened) {
+        return Cast::NoMemory;
+    }
     if radius > 0 {
         crate::gradient_fill::blur(&mut alpha, bw, bh, radius);
     }
@@ -196,6 +312,97 @@ pub(crate) fn cast(drawn: &Pixmap, s: &DropShadow, ppp: f32, pad: Pad) -> Cast {
         }
     }
     Cast::Shadow { pixmap: out, x: ox0 as i32, y: oy0 as i32 }
+}
+
+/// Widens the shapes on `alpha` (a `w` × `h` grid) by `r` pixels: each cell takes at least the
+/// cover of a disc of that radius round the nearest cell at least half as opaque as the grid's
+/// most opaque one, times that alpha, from its exact distance to it (Felzenszwalb and
+/// Huttenlocher's distance transform: down the columns, then along the rows). So a translucent
+/// layer is widened at its own alpha; a part fainter than half its most opaque one (a line
+/// thinner than half a pixel, a fainter feature beside an opaque one) is blurred but not
+/// widened. False when its distance grid (4 bytes a cell, within what [`grid_limit`] counted for
+/// the picture made after it) can't be reserved.
+fn widen(alpha: &mut [f32], w: usize, h: usize, r: f32) -> bool {
+    let mut d: Vec<f32> = Vec::new();
+    if d.try_reserve_exact(alpha.len()).is_err() {
+        return false;
+    }
+    let top = alpha.iter().copied().fold(0.0f32, f32::max);
+    d.extend(alpha.iter().map(|&a| if a > 0.0 && a >= top * 0.5 { 0.0 } else { f32::INFINITY }));
+    let n = w.max(h);
+    let mut line = Line { f: vec![0.0; n], out: vec![0.0; n], v: vec![0; n], z: vec![0.0; n + 1] };
+    for x in 0..w {
+        for (y, f) in line.f.iter_mut().take(h).enumerate() {
+            *f = d.get(y * w + x).copied().map_or(f64::INFINITY, f64::from);
+        }
+        line.squared_distances(h);
+        for (y, v) in line.out.iter().take(h).enumerate() {
+            if let Some(c) = d.get_mut(y * w + x) {
+                *c = *v as f32;
+            }
+        }
+    }
+    for row in d.chunks_exact_mut(w) {
+        for (f, c) in line.f.iter_mut().zip(row.iter()) {
+            *f = f64::from(*c);
+        }
+        line.squared_distances(w);
+        for (c, v) in row.iter_mut().zip(&line.out) {
+            *c = *v as f32;
+        }
+    }
+    for (a, d2) in alpha.iter_mut().zip(&d) {
+        *a = a.max((r + 1.0 - d2.sqrt()).clamp(0.0, 1.0) * top);
+    }
+    true
+}
+
+/// The scratch of one line of [`widen`]'s distance transform.
+struct Line {
+    /// The squared distances along the line so far (infinite: no cell to measure from).
+    f: Vec<f64>,
+    /// The squared distances it gives.
+    out: Vec<f64>,
+    /// The cells whose parabolas make the lower envelope, and where each takes over.
+    v: Vec<usize>,
+    z: Vec<f64>,
+}
+
+impl Line {
+    /// The lower envelope of the parabolas rooted at the first `n` cells' `f`, read at each cell
+    /// into `out` (infinite on a line with no finite cell).
+    fn squared_distances(&mut self, n: usize) {
+        let Line { f, out, v, z } = self;
+        let at = |q: usize| f.get(q).copied().unwrap_or(f64::INFINITY);
+        let mut k = 0usize;
+        let mut any = false;
+        for q in (0..n).filter(|&q| at(q).is_finite()) {
+            if !any {
+                (v[0], z[0], z[1], any) = (q, f64::NEG_INFINITY, f64::INFINITY, true);
+                continue;
+            }
+            let meet = |p: usize| ((at(q) + (q as f64).powi(2)) - (at(p) + (p as f64).powi(2))) / (2.0 * (q as f64 - p as f64));
+            let mut s = meet(v[k]);
+            while k > 0 && s <= z[k] {
+                k -= 1;
+                s = meet(v[k]);
+            }
+            k += 1;
+            (v[k], z[k], z[k + 1]) = (q, s, f64::INFINITY);
+        }
+        if !any {
+            out.iter_mut().take(n).for_each(|o| *o = f64::INFINITY);
+            return;
+        }
+        k = 0;
+        for (q, o) in out.iter_mut().take(n).enumerate() {
+            while z[k + 1] < q as f64 {
+                k += 1;
+            }
+            let p = v[k];
+            *o = (q as f64 - p as f64).powi(2) + at(p);
+        }
+    }
 }
 
 /// The cells of the grid a shadow is worked out on when the memory isn't known.
@@ -910,5 +1117,150 @@ mod tests {
         let [Item::Image(pic), Item::Fill { .. }] = items.as_slice() else { panic!("a picture, then the square as a path") };
         // Cropped to the shadow: the square moved by 4 px, 20 px across.
         assert_eq!((pic.pixels.width, pic.pixels.height), (20, 20));
+    }
+
+    /// A glow of `spread` px, no blur, opaque white.
+    fn white_glow(spread: f64) -> OuterGlow {
+        OuterGlow { spread, blur: 0.0, opacity: 1.0, ..OuterGlow::default() }
+    }
+
+    /// The colour at (`x`, `y`) of `pm` placed over black.
+    fn over_black(pm: &Pixmap, x: u32, y: u32) -> Option<(u8, u8, u8)> {
+        pm.pixel(x, y).map(|p| (p.red(), p.green(), p.blue()))
+    }
+
+    /// The issue's case: a red point with a white glow over a black map lights the pixels round
+    /// the marker, as far as the spread, on every side alike, and leaves the marker red.
+    #[test]
+    fn a_glow_lights_round_a_red_point_and_leaves_it_red() {
+        let mut c = Canvas::new(60, 60).unwrap();
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(255, 0, 0, 255));
+        let disc = PathBuilder::from_circle(30.0, 30.0, 6.0).unwrap();
+        c.fill_path(&disc, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        assert!(under(&mut c, &white_glow(3.0), 1.0));
+        let pm = c.into_pixmap();
+        assert_eq!(over_black(&pm, 30, 30), Some((255, 0, 0)), "the marker stays red");
+        // 2 px past the disc's edge on each side, lit white; 5 px past it, still black.
+        for (x, y) in [(38, 30), (21, 30), (30, 38), (30, 21)] {
+            assert_eq!(over_black(&pm, x, y), Some((255, 255, 255)), "lit at ({x}, {y})");
+        }
+        for (x, y) in [(41, 30), (18, 30), (30, 41), (30, 18)] {
+            assert_eq!(alpha(&pm, x, y), 0, "dark at ({x}, {y})");
+        }
+    }
+
+    /// A translucent layer is widened at its own alpha: a 40% fill's glow spreads round it.
+    #[test]
+    fn a_translucent_layer_is_widened_at_its_alpha() {
+        let mut c = Canvas::new(60, 60).unwrap();
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(0, 0, 0, 102));
+        c.fill_path(
+            &PathBuilder::from_rect(Rect::from_xywh(20.0, 20.0, 20.0, 20.0).unwrap()),
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+        assert!(under(&mut c, &white_glow(4.0), 1.0));
+        let pm = c.into_pixmap();
+        assert_eq!(alpha(&pm, 16, 30), 102, "4 px beside a side, at the fill's alpha");
+        assert_eq!(alpha(&pm, 14, 30), 0);
+    }
+
+    /// The spread widens a shape by a disc, not a square: beside a square's side it reaches its
+    /// full width, past its corner it rounds off. In points, as a shadow's offset is.
+    #[test]
+    fn a_glow_spreads_round_and_in_points() {
+        let mut c = square_on(Canvas::new(60, 60).unwrap());
+        assert!(under(&mut c, &white_glow(4.0), 1.0));
+        let pm = c.into_pixmap();
+        assert_eq!(alpha(&pm, 16, 30), 255, "4 px beside a side");
+        assert_eq!(alpha(&pm, 16, 16), 0, "4 px across and up from the corner, past the disc");
+        assert_eq!(alpha(&pm, 18, 17), 255, "within it");
+        assert!((1..255).contains(&alpha(&pm, 17, 17)), "its edge, smooth");
+        // At 2 pixels a point, 2 points are 4 pixels.
+        let mut c = square_on(Canvas::new(60, 60).unwrap());
+        assert!(under(&mut c, &white_glow(2.0), 2.0));
+        let pm = c.into_pixmap();
+        assert_eq!((alpha(&pm, 16, 30), alpha(&pm, 15, 30)), (255, 0));
+    }
+
+    /// With both, the glow lies over the shadow, each cast from the layer alone: beside the
+    /// square, the glow's white; further along the offset, the shadow's black, which the glow
+    /// isn't cast from.
+    #[test]
+    fn the_glow_lies_over_the_shadow() {
+        let mut c = square_on(Canvas::new(60, 60).unwrap());
+        let shadow = DropShadow { dx: 8.0, dy: 0.0, blur: 0.0, opacity: 1.0, ..DropShadow::default() };
+        assert!(under(&mut c, Beneath { shadow: Some(shadow), glow: Some(white_glow(2.0)) }, 1.0));
+        let pm = c.into_pixmap();
+        assert_eq!(over_black(&pm, 41, 30), Some((255, 255, 255)), "the glow, over the shadow");
+        assert_eq!((over_black(&pm, 46, 30), alpha(&pm, 46, 30)), (Some((0, 0, 0)), 255), "the shadow");
+        assert_eq!(alpha(&pm, 51, 30), 0, "no glow round the shadow");
+    }
+
+    /// A glow pads the map on every side, as far as its spread and blur reach.
+    #[test]
+    fn a_glow_pads_every_side() {
+        let p = Pad::of(&white_glow(3.0), 1.0);
+        assert_eq!((p.left, p.top, p.right, p.bottom), (5, 5, 5, 5));
+        let shadow = DropShadow { dx: 10.0, dy: 0.0, blur: 0.0, ..DropShadow::default() };
+        let both = Pad::of(Beneath { shadow: Some(shadow), glow: Some(white_glow(3.0)) }, 1.0);
+        assert_eq!((both.left, both.top, both.right, both.bottom), (11, 5, 5, 5), "the furthest of the two on each side");
+    }
+
+    /// In a recording, the layer stays vectors over two pictures: the shadow's beneath the glow's,
+    /// each cropped to what it casts.
+    #[test]
+    fn a_recording_keeps_the_layer_over_its_shadow_and_glow() {
+        let mut c = square_on(Canvas::recording(60, 60).unwrap());
+        assert!(under(&mut c, Beneath { shadow: Some(hard()), glow: Some(white_glow(2.0)) }, 1.0));
+        let (_, _, items) = c.into_drawing().unwrap().finish();
+        use crate::vector::Item;
+        let [Item::Image(shadow), Item::Image(glow), Item::Fill { .. }] = items.as_slice() else {
+            panic!("the shadow, the glow, then the square as a path")
+        };
+        assert_eq!((shadow.pixels.width, shadow.pixels.height), (20, 20));
+        assert_eq!((glow.pixels.width, glow.pixels.height), (24, 24), "2 px round the square");
+    }
+
+    /// Without the memory for one of them, neither is drawn and it is said left out.
+    #[test]
+    fn a_glow_past_the_memory_planned_leaves_both_out() {
+        let mut c = square_on(Canvas::new(60, 60).unwrap());
+        let before = c.pixmap().clone();
+        GRID_LIMIT.with(|l| l.set(Some(30 * 30)));
+        // The shadow's grid fits (22 × 22 cells); the glow's (32 × 32) doesn't.
+        let left_out = !under(&mut c, Beneath { shadow: Some(hard()), glow: Some(white_glow(4.0)) }, 1.0);
+        GRID_LIMIT.with(|l| l.set(None));
+        assert!(left_out);
+        assert_eq!(c.pixmap().data(), before.data());
+    }
+
+    /// End to end: a point's glow lights the map round its marker, and a point just past the
+    /// map's right edge lights the edge, as the pad round the map holds it.
+    #[test]
+    fn a_glow_is_drawn_round_the_marker_and_from_past_the_edge() {
+        use rustgis_data::Coord;
+        use rustgis_map::{Basemap, Camera, Map};
+        let mut map = Map::new("Map");
+        map.basemap = Basemap::Blank;
+        map.graticule = false;
+        let id = map.add_dataset(points_at(&[0.0, 66.0]));
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 20.0, bearing: 0.0, pitch: 0.0 };
+        let view = crate::View { width: 120.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        let plain = crate::render_pixmap(&mut map, &view).unwrap();
+        assert!(!holds_a_picture(&crate::render_drawing(&mut map, &view).unwrap().finish().2), "no picture without a glow");
+        let blue = rustgis_map::Rgba::rgb(0, 0, 255);
+        map.layer_mut(id).unwrap().glow = Some(OuterGlow { spread: 10.0, blur: 0.0, color: blue, opacity: 1.0 });
+        let glowed = crate::render_pixmap(&mut map, &view).unwrap();
+        let rgb = |pm: &Pixmap, x: u32| over_black(pm, x, 50);
+        assert_eq!(rgb(&glowed, 60), rgb(&plain, 60), "the marker keeps its colour");
+        let lit = |x: u32| rgb(&plain, x) != Some((0, 0, 255)) && rgb(&glowed, x) == Some((0, 0, 255));
+        assert!((61..80).any(lit), "lit round the marker");
+        assert!(lit(119), "lit at the edge by the point past it");
+        assert!(holds_a_picture(&crate::render_drawing(&mut map, &view).unwrap().finish().2), "kept as a picture in a recording");
     }
 }

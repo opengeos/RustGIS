@@ -546,6 +546,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-shrink", command_shrinks_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("layer-shadow", command_casts_shadow),
+    ("layer-glow", command_casts_glow),
     ("tile-resampling", command_resamples_tiles),
     ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
@@ -772,6 +773,16 @@ fn command_casts_shadow(id: &str, params: &Value) -> bool {
     match id {
         "layer.shadow" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_shadow)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.glow` step, whatever it sets (a glow or none): an older reader has no such
+/// command, so the step would fail where it runs (#3734).
+fn command_casts_glow(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.glow" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_glow)),
         _ => false,
     }
 }
@@ -2669,6 +2680,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.raster_mask.is_some(), "layer-raster-mask"),
         // A drop shadow (#3734): an older reader would draw the layer without it and save it so.
         (layer.shadow.is_some(), "layer-shadow"),
+        // An outer glow (#3734): an older reader would draw the layer without it and save it so.
+        (layer.glow.is_some(), "layer-glow"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
         (raster_scaled(layer), "raster-scaled"),
@@ -2710,7 +2723,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
-    let mut shadow = false;
+    let (mut shadow, mut glow) = (false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -2789,6 +2802,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
+        glow |= map.layers.iter().any(|layer| layer.glow.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
         scaled |= map.layers.iter().any(raster_scaled);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
@@ -2829,6 +2843,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (rows, "grib-rows-source"),
         (raster_mask, "layer-raster-mask"),
         (shadow, "layer-shadow"),
+        (glow, "layer-glow"),
         (credit, "layer-credit"),
         (scaled, "raster-scaled"),
         (class_order, UNIQUE_KEEP_ORDER),
@@ -4393,6 +4408,8 @@ mod tests {
             (&[], "layer.mask", json!({"mask": null})),
             (&["layer-shadow"], "layer.shadow", json!({"dx": 2})),
             (&["layer-shadow"], "layer.shadow", json!({"off": true})),
+            (&["layer-glow"], "layer.glow", json!({"spread": 2})),
+            (&["layer-glow"], "layer.glow", json!({"off": true})),
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
