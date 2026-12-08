@@ -190,12 +190,15 @@ struct ChartAhead {
 impl ChartAhead {
     /// Whether it read `l` as it is, for the request as it is now: the same rows (the same
     /// allocation: an edit copies them), fields and definition query. Scoped to the view, the view
-    /// it read is the one it was asked in, whatever the view is now: its answer says which.
+    /// it read is the one it was asked in, whatever the view is now: its answer says which. It is
+    /// of the layer's coordinates as they were then, so not of a layer whose coordinate system
+    /// was defined since (Define Projection changes no row); the whole layer reads no coordinate.
     fn of(&self, l: &rustgis_map::Layer, t: &Target) -> bool {
         let asked = &self.target;
         (asked.id, &asked.layer, &asked.group, &asked.field) == (t.id, &t.layer, &t.group, &t.field)
             && (asked.statistic, asked.bars, &asked.query) == (t.statistic, t.bars, &t.query)
             && asked.view.is_some() == t.view.is_some()
+            && (asked.view.is_none() || l.dataset.coord_crs() == self.dataset.coord_crs())
             && l.dataset.features.shares(&self.dataset.features)
             && l.dataset.fields == self.dataset.fields
     }

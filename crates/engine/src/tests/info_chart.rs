@@ -296,3 +296,24 @@ fn a_chart_is_refused_for_a_layer_that_has_no_fields_to_read() {
     let error = s.run("info.chart", &json!({"layer": added["layer"], "group": "region"})).unwrap_err();
     assert!(error.contains("a chart is of the fields of a feature layer"), "{error}");
 }
+
+/// Define Projection while a chart of the view is read changes where the rows are, and so which
+/// are in view, without changing a row: the read is of the view in the old system, so it is asked
+/// again. A chart of the whole layer reads no coordinate, and lands.
+#[test]
+fn a_chart_of_the_view_read_ahead_is_asked_again_when_its_projection_was_defined_meanwhile() {
+    let mut s = shops();
+    s.run("map.zoomToExtent", &json!({"extent": [-1, -1, 1, 1]})).unwrap();
+    let in_view = json!({"layer": "Shops", "group": "region", "scope": "view"});
+    let read = read_ahead(&mut s, &in_view);
+    s.run("layer.defineProjection", &json!({"layer": "Shops", "crs": "EPSG:3857"})).unwrap();
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+    assert!(error.contains("Shops: the layer changed while the chart was read: ask again"), "{error}");
+    // Read here, every shop is in view now: in metres they all stand within 101 m of the origin.
+    assert_eq!(s.run("info.chart", &in_view).unwrap()["features"].as_u64(), Some(6));
+    let whole = json!({"layer": "Shops", "group": "region"});
+    let here = s.run("info.chart", &whole).unwrap();
+    let read = read_ahead(&mut s, &whole);
+    s.run("layer.defineProjection", &json!({"layer": "Shops", "crs": "EPSG:25832"})).unwrap();
+    assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap(), here);
+}
