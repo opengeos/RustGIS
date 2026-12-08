@@ -88,6 +88,15 @@ fn switched_from_clusters_it_keeps_their_distance() {
 }
 
 #[test]
+fn switched_to_clusters_they_keep_its_distance() {
+    let mut s = world();
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "displacement", "distance": 20})).unwrap();
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "cluster"})).unwrap();
+    let cluster = s.map().layer_by_name("Cities").and_then(|l| l.aggregation.as_ref()).and_then(|a| a.cluster.clone());
+    assert_eq!(cluster.map(|c| c.distance), Some(20.0));
+}
+
+#[test]
 fn a_files_displacement_reads_back() {
     // The fixture (`point_displacement.rgis`) reads back as saved, saying nothing.
     let mut fixture = Project::from_json(include_str!("../../../../schema/fixtures/point_displacement.rgis")).unwrap();

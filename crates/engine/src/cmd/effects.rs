@@ -378,17 +378,23 @@ pub fn commands() -> Vec<C> {
                     Some(Aggregation { heat: Some(heat), ..Aggregation::bins(hexagons, size) })
                 }
                 Some("cluster") => {
-                    let start = current.as_ref().and_then(|a| a.cluster.clone()).unwrap_or_default();
+                    // From the displaced points' distance when switching from them, as the other way.
+                    let from_displaced = |d: &Displacement| Cluster { distance: d.distance, ..Cluster::default() };
+                    let start = current.as_ref().and_then(|a| a.cluster.clone().or_else(|| a.displacement.as_ref().map(from_displaced)));
+                    let start = start.unwrap_or_default();
                     let (hexagons, size) = current.as_ref().map_or((true, 24.0), |a| (a.hexagons, a.size));
                     Some(Aggregation { cluster: Some(cluster(p, start)?), ..Aggregation::bins(hexagons, size) })
                 }
                 Some("displacement") => {
                     // From the clusters' distance when switching from them, as QGIS keeps it.
                     let start = current.as_ref().and_then(|a| {
-                        a.displacement.clone().or_else(|| a.cluster.as_ref().map(|c| Displacement { distance: c.distance, ..Displacement::default() }))
+                        a.displacement
+                            .clone()
+                            .or_else(|| a.cluster.as_ref().map(|c| Displacement { distance: c.distance, ..Displacement::default() }))
                     });
                     let (hexagons, size) = current.as_ref().map_or((true, 24.0), |a| (a.hexagons, a.size));
-                    Some(Aggregation { displacement: Some(displacement(p, start.unwrap_or_default())?), ..Aggregation::bins(hexagons, size) })
+                    let displacement = displacement(p, start.unwrap_or_default())?;
+                    Some(Aggregation { displacement: Some(displacement), ..Aggregation::bins(hexagons, size) })
                 }
                 Some(o) => return Err(format!("unknown aggregation shape '{o}'")),
             };

@@ -1219,10 +1219,9 @@ layer.aggregation={"layer":"Museums","shape":"displacement","placement":"grid","
 layer.aggregation={"layer":"Museums","shape":"displacement","center":false,"ringWidth":0.5}
 ```
 
-A displacement key left out keeps the layer's setting; switching from clusters keeps their
-distance. `ring` and `center` take a colour, `true` to show it (in the default colour when it was off), or
-`false` for none. A number
-saved out of range (a file edited by hand) draws, and is saved at its next change, held to its
+A displacement key left out keeps the layer's setting; switching from clusters, or back to
+them, keeps the distance. `ring` and `center` take a colour, `true` to show it (in the default
+colour when it was off), or `false` for none. A number saved out of range (a file edited by hand) draws, and is saved at its next change, held to its
 range. A project, map or layer file with displacement lists the `point-displacement` capability, so
 a RustGIS from before it refuses the file instead of drawing bins.
 
