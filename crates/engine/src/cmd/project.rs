@@ -435,10 +435,7 @@ fn reset(s: &mut Session, mut p: Project) -> Result<(), String> {
     // Reads begun for the previous project aren't joined by the new one's layers.
     #[cfg(not(target_arch = "wasm32"))]
     s.zarr_reads.forget_shared(None);
-    for notice in s.project.take_read_notices(&crate::project::ALL_PARTS) {
-        s.say_read(notice);
-    }
-    s.say_unread_styles();
+    say_project_read_notices(s);
     s.opened_package = None;
     s.opened = s.opened.wrapping_add(1);
     s.sync_policy_generation();
@@ -489,6 +486,21 @@ fn reset(s: &mut Session, mut p: Project) -> Result<(), String> {
     }
     super::raster::say_losses(s, lost);
     say_conversion_fallbacks(s);
+    drop_invalid_terrain_blocks(s);
+    say_terrain_blocks(s);
+    repair_terrain_water(s);
+    say_shared_dem_names(s);
+    Ok(())
+}
+
+fn say_project_read_notices(s: &mut Session) {
+    for notice in s.project.take_read_notices(&crate::project::ALL_PARTS) {
+        s.say_read(notice);
+    }
+    s.say_unread_styles();
+}
+
+fn drop_invalid_terrain_blocks(s: &mut Session) {
     // A block diagram the terrain command would refuse (a box turned inside out, say) is dropped
     // as the project opens, and said: the terrain then draws the whole map.
     let mut dropped: Vec<(String, String)> = Vec::new();
@@ -539,6 +551,9 @@ fn reset(s: &mut Session, mut p: Project) -> Result<(), String> {
             );
         }
     }
+}
+
+fn say_terrain_blocks(s: &mut Session) {
     // A block cut to polygons (#2318) whose layer is missing or picks no polygon with an area
     // isn't drawn: said, and kept, so a polygon layer of that name, or an edit, brings it back.
     // One whose outline was simplified to stay under 65 535 sides is said as `map.terrain` says
@@ -578,6 +593,9 @@ fn reset(s: &mut Session, mut p: Project) -> Result<(), String> {
     }
     say_block_layers(s, 0..s.project.maps.len());
     super::raster::say_relief_out_of_range(s, 0..s.project.maps.len(), |_| true);
+}
+
+fn repair_terrain_water(s: &mut Session) {
     // Water on a layer read a view at a time (#2305), which `map.terrain` refuses, would come
     // from the rows the view holds (the map draws none from it): dropped and said, as the project
     // opens.
@@ -723,6 +741,9 @@ fn reset(s: &mut Session, mut p: Project) -> Result<(), String> {
             );
         }
     }
+}
+
+fn say_shared_dem_names(s: &mut Session) {
     // A terrain saved on a DEM name two layers share draws the first of them: said, as the
     // project opens (its layers keep their names).
     let shared: Vec<(String, String)> = s
@@ -757,7 +778,6 @@ fn reset(s: &mut Session, mut p: Project) -> Result<(), String> {
             );
         }
     }
-    Ok(())
 }
 
 /// Window sessions start assigned point cloud opens under the replacement generation.
@@ -830,10 +850,8 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if s.capture_recovery_file && s.policy_user() && crate::project::is_project_file(&path.to_string_lossy()) {
-            let observe = |file, meta| {
-                stamp = crate::journal::PendingFileStamp::start(s.recovery_stamp_busy.clone(), file, meta);
-            };
-            let (proj, named) = Project::load_observed(&path, Some(reach), defer_point_clouds, Some(observe))?;
+            let (proj, named, observed) = Project::load_observed(&path, Some(reach), defer_point_clouds)?;
+            stamp = observed;
             return Ok((proj, named, Vec::new()));
         }
         let (proj, named) = Project::load_within(&path, Some(reach), defer_point_clouds)?;
@@ -957,6 +975,11 @@ pub fn recovery_base_in(text: &str, package: bool, dir: Option<&std::path::Path>
     let (project, named) = Project::from_import_json_within(text, dir, crate::render::rustgis_tiles::address::Reach::Local, false)?;
     let mut s = Session::new(project);
     s.log.set_on(false);
+    // Match Open's persisted repairs before any command takes an Undo snapshot. Keep
+    // live login activation and project replacement out of the isolated replay session.
+    say_project_read_notices(&mut s);
+    drop_invalid_terrain_blocks(&mut s);
+    repair_terrain_water(&mut s);
     let legacy_field = package && legacy_field_package(&s.project);
     unlink_partial_copies(&mut s, legacy_field);
     let title = s.project.name.clone();
@@ -976,7 +999,7 @@ fn write(s: &mut Session, path: PathBuf) -> CmdResult {
     let construction_notes = s.construction_output_notes()?;
     #[cfg(not(target_arch = "wasm32"))]
     let report = if s.capture_recovery_file && s.policy_user() {
-        let (report, stamp) = s.project.save_stamped(&destination, s.recovery_stamp_busy.clone())?;
+        let (report, stamp) = s.project.save_stamped(&destination)?;
         s.remember_recovery_file(&destination, stamp);
         report
     } else {

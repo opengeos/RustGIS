@@ -358,22 +358,68 @@ pub enum StampedReadError {
     Cancelled,
 }
 
+/// Accumulates the bytes passing through a project read or write.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct FileHash {
+    size: u64,
+    sha256: sha2::Sha256,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileHash {
+    pub fn track<T>(&mut self, stream: T) -> HashingIo<'_, T> {
+        HashingIo { stream, hash: self }
+    }
+
+    pub fn stamp(self, metadata: &Metadata) -> Option<FileStamp> {
+        if !metadata.is_file() || self.size != metadata.len() {
+            return None;
+        }
+        Some(FileStamp { size: self.size, modified_ns: modified_ns(Some(metadata))?, sha256: self.sha256.finalize().into() })
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.size += bytes.len() as u64;
+        self.sha256.update(bytes);
+    }
+}
+
+/// Hashes just the bytes the wrapped I/O operation transferred.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct HashingIo<'a, T> {
+    stream: T,
+    hash: &'a mut FileHash,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: std::io::Read> std::io::Read for HashingIo<'_, T> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let size = self.stream.read(bytes)?;
+        let part = bytes.get(..size).ok_or(std::io::ErrorKind::InvalidData)?;
+        self.hash.update(part);
+        Ok(size)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: std::io::Write> std::io::Write for HashingIo<'_, T> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let size = self.stream.write(bytes)?;
+        let part = bytes.get(..size).ok_or(std::io::ErrorKind::InvalidData)?;
+        self.hash.update(part);
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl FileStamp {
     pub fn matches_metadata(&self, meta: &Metadata) -> bool {
-        meta.is_file() && self.size == meta.len() && modified_ns(Some(meta)).as_ref() == Some(&self.modified_ns)
-    }
-
-    /// Hashes a file from its already opened handle, starting at byte zero.
-    pub fn from_file(file: &mut File, meta: &Metadata) -> Option<Self> {
-        use std::io::Seek as _;
-        if !meta.is_file() {
-            return None;
-        }
-        let modified_ns = modified_ns(Some(meta))?;
-        file.rewind().ok()?;
-        let sha256 = hash_project_file(file, meta.len(), |_| {}).ok()?;
-        Some(Self { size: meta.len(), modified_ns, sha256 })
+        self.verify_metadata(meta).is_ok()
     }
 
     /// Reads and verifies once on one handle, returning the verified bytes to the parser.
@@ -389,42 +435,63 @@ impl FileStamp {
             options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
         }
         let mut file = options.open(path).map_err(|_| Unavailable)?;
-        if !self.matches_metadata(&file.metadata().map_err(|_| Unavailable)?) {
-            return Err(Changed);
-        }
+        self.verify_metadata(&file.metadata().map_err(|_| Unavailable)?)?;
         if self.size > max {
             return Err(TooLarge);
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(usize::try_from(self.size).map_err(|_| TooLarge)?).map_err(|_| TooLarge)?;
         let sha256 = hash_project_file(&mut file, self.size, |part| bytes.extend_from_slice(part))?;
-        if !self.matches_metadata(&file.metadata().map_err(|_| Unavailable)?) || sha256 != self.sha256 {
+        self.verify_metadata(&file.metadata().map_err(|_| Unavailable)?)?;
+        if sha256 != self.sha256 {
             return Err(Changed);
         }
         crate::progress::check().map_err(|_| Cancelled)?;
         Ok(bytes)
     }
+
+    fn verify_metadata(&self, meta: &Metadata) -> Result<(), StampedReadError> {
+        use StampedReadError::{Changed, Unavailable};
+        let modified = modified_ns(Some(meta)).ok_or(Unavailable)?;
+        if !meta.is_file() || self.size != meta.len() || self.modified_ns != modified {
+            return Err(Changed);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn hash_project_file(file: &mut File, mut remaining: u64, mut read: impl FnMut(&[u8])) -> Result<[u8; 32], StampedReadError> {
+fn hash_project_file(file: impl std::io::Read, mut remaining: u64, mut read: impl FnMut(&[u8])) -> Result<[u8; 32], StampedReadError> {
     use StampedReadError::{Cancelled, Changed, Unavailable};
     use std::io::Read as _;
-    let mut digest = sha2::Sha256::new();
+    let mut hash = FileHash::default();
+    let mut file = hash.track(file);
     let mut block = [0; 64 << 10];
     while remaining > 0 {
         crate::progress::check().map_err(|_| Cancelled)?;
         let n = remaining.min(block.len() as u64) as usize;
         let part = block.get_mut(..n).ok_or(Changed)?;
-        file.read_exact(part).map_err(|_| Changed)?;
-        digest.update(&*part);
+        file.read_exact(part).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { Changed } else { Unavailable })?;
         read(part);
         remaining -= n as u64;
     }
     if file.read(&mut [0]).map_err(|_| Unavailable)? != 0 {
         return Err(Changed);
     }
-    Ok(digest.finalize().into())
+    Ok(hash.sha256.finalize().into())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn a_project_read_error_is_distinct_from_a_short_file() {
+    struct FailedRead;
+    impl std::io::Read for FailedRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("test read failure"))
+        }
+    }
+    assert_eq!(hash_project_file(FailedRead, 16, |_| {}), Err(StampedReadError::Unavailable));
+    assert_eq!(hash_project_file(std::io::empty(), 16, |_| {}), Err(StampedReadError::Changed));
 }
 
 /// Reuses a digest an existing reader already computed; this adds no hashing or file read.

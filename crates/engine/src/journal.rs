@@ -244,70 +244,10 @@ pub(crate) struct SavedBase {
     pub(crate) unsaved_marks: u64,
     pub(crate) path: std::path::PathBuf,
     pub(crate) name: String,
-    pub(crate) stamp: PendingFileStamp,
+    pub(crate) stamp: FileStamp,
 }
-
-/// The recovery writer can wait for the digest without making a window wait for it.
-#[derive(Clone)]
-pub struct PendingFileStamp(std::sync::Arc<std::sync::Mutex<StampState>>);
 
 type FileStamp = rustgis_data::provenance::FileStamp;
-
-enum StampState {
-    Pending(std::sync::mpsc::Receiver<Option<FileStamp>>),
-    Ready(Option<FileStamp>),
-}
-
-impl PendingFileStamp {
-    pub(crate) fn start(
-        busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        mut file: std::fs::File,
-        meta: std::fs::Metadata,
-    ) -> Option<Self> {
-        use crate::observe::FileRevision;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        // Keep at most one open file and one reader per session. An overlapping open or save
-        // can still use the ordinary recovery-copy path.
-        struct Permit(std::sync::Arc<AtomicBool>);
-        impl Drop for Permit {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let revision = FileRevision::of(&meta)?;
-        busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
-        let permit = Permit(busy);
-        let (send, receive) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("rustgis-recovery-fingerprint".into())
-            .spawn(move || {
-                let stamp = (|| {
-                    if !revision.matches_handle(&file) {
-                        return None;
-                    }
-                    let stamp = FileStamp::from_file(&mut file, &meta)?;
-                    revision.matches_handle(&file).then_some(stamp)
-                })();
-                drop(file);
-                drop(permit);
-                let _ = send.send(stamp);
-            })
-            .ok()?;
-        Some(Self(std::sync::Arc::new(std::sync::Mutex::new(StampState::Pending(receive)))))
-    }
-
-    /// Used only by the recovery writer, off the window thread.
-    pub fn wait(&self) -> Option<FileStamp> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let StampState::Pending(receive) = &*state {
-            *state = StampState::Ready(receive.recv().ok().flatten());
-        }
-        match &*state {
-            StampState::Ready(stamp) => stamp.clone(),
-            StampState::Pending(_) => None,
-        }
-    }
-}
 
 impl Session {
     /// Enables observing future opens and saves while desktop autosave is on.
@@ -318,7 +258,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn remember_recovery_file(&mut self, path: &std::path::Path, stamp: Option<PendingFileStamp>) {
+    pub(crate) fn remember_recovery_file(&mut self, path: &std::path::Path, stamp: Option<FileStamp>) {
         self.recovery_file = stamp.map(|stamp| SavedBase {
             state: self.state,
             unsaved_marks: self.unsaved_marks,
@@ -335,7 +275,7 @@ impl Session {
 
     /// File-backed recovery is only valid at the exact state supplied by a successful open
     /// or save, and only when its path can be kept without private details.
-    pub fn recovery_file(&self, state: u64) -> Option<(&str, &str, &PendingFileStamp)> {
+    pub fn recovery_file(&self, state: u64) -> Option<(&str, &str, &FileStamp)> {
         let base = self
             .recovery_file
             .as_ref()
@@ -474,7 +414,9 @@ impl Before {
             record.context = self.context;
             record.shape = Some(Shape::of(&s.project));
             if let Ok(bytes) = encode(&record) {
-                return Recorded::Entry { bytes, checkpoint: matches!(id, "edit.undo" | "edit.redo"), before: self.state };
+                // A later checkpoint keeps imported data even if its input file goes away.
+                let checkpoint = !record.inputs.is_empty() || matches!(id, "edit.undo" | "edit.redo");
+                return Recorded::Entry { bytes, checkpoint, before: self.state };
             }
             record.stop = Some(Stop::Size);
         }

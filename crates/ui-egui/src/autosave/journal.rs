@@ -120,6 +120,11 @@ pub(super) struct Writer {
 }
 
 impl Writer {
+    /// Whether the first missing change was already marked on disk.
+    pub(super) fn gap_recorded(&self) -> bool {
+        self.gap_durable
+    }
+
     /// Starts an identity unused by either live or parked copies.
     pub(super) fn anchor(&mut self, dir: &Path, state: u64) -> Anchor {
         if self.id == 0 {

@@ -1213,8 +1213,6 @@ pub struct Session {
     #[cfg(not(target_arch = "wasm32"))]
     recovery_file: Option<journal::SavedBase>,
     #[cfg(not(target_arch = "wasm32"))]
-    recovery_stamp_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(not(target_arch = "wasm32"))]
     journal_group: u64,
     #[cfg(not(target_arch = "wasm32"))]
     journal_replay: Option<journal::Check>,
@@ -1781,8 +1779,6 @@ impl Session {
             capture_recovery_file: false,
             #[cfg(not(target_arch = "wasm32"))]
             recovery_file: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            recovery_stamp_busy: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             journal_group: 0,
             #[cfg(not(target_arch = "wasm32"))]
