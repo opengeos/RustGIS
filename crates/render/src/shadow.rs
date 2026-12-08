@@ -521,6 +521,22 @@ mod tests {
         assert_eq!(shaded.pixel(62, 30), alone_shaded.pixel(62, 30), "with one");
     }
 
+    /// So do points in a square wholly past the map's edge, though within a bin of it.
+    #[test]
+    fn a_square_wholly_past_the_edge_leaves_the_maps_shades() {
+        use rustgis_map::effects::Aggregation;
+        let bins = |l: &mut rustgis_map::Layer| l.aggregation = Some(Aggregation::bins(false, 25.0));
+        // One point in the square 0 to 25 from the left, 50 to 75 down; ten 130 from the left,
+        // in the square 125 to 150: wholly past the right edge (120), 10 points.
+        let (alone_shaded, alone, _) = with_and_without_a_shadow(points_at_rows(&[(-50.0, -10.0)]), bins);
+        let mut at = vec![(-50.0, -10.0)];
+        at.extend([(70.0, -10.0); 10]);
+        let (shaded, plain, _) = with_and_without_a_shadow(points_at_rows(&at), bins);
+        assert_ne!(alone.pixel(10, 60), alone.pixel(5, 5), "the square on the map is drawn");
+        assert_eq!(plain.pixel(10, 60), alone.pixel(10, 60), "without a shadow");
+        assert_eq!(shaded.pixel(10, 60), alone_shaded.pixel(10, 60), "with one");
+    }
+
     /// A heat map's heat 30 points past the map's right edge casts its shadow onto it, on pixels;
     /// the heat on the map keeps its shades, though more is past the edge.
     #[test]

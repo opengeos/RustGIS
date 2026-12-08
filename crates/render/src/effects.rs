@@ -102,8 +102,9 @@ impl AggregationBins {
             };
             x1 + edge <= 0.0 || y1 + edge <= 0.0 || x0 - edge >= w || y0 - edge >= h
         };
-        // The shades run up to the most points a bin on the picture holds: a bin wholly off it,
-        // kept for a point near the edge, may miss its further points, and isn't seen.
+        // The shades run up to the most points a bin reaching the picture (by its box, as `off`
+        // tells) holds: a bin wholly off it, kept for a point near the edge, may miss its further
+        // points, and isn't seen.
         let max = bins.iter().filter(|(k, _)| !off(k)).map(|(_, &n)| n).max().unwrap_or(1).max(1) as f64;
         let shadowed = self.past.iter().filter(|(k, _)| !bins.contains_key(k) && off(k));
         for (&(q, r), &n) in bins.iter().chain(shadowed) {
