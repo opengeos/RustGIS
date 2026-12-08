@@ -28,6 +28,8 @@ enum Stop {
     Size,
     External,
     Context,
+    View,
+    Clipboard,
 }
 
 #[derive(Deserialize, PartialEq, Serialize)]
@@ -81,15 +83,29 @@ impl Context {
         })
     }
 
-    fn apply(self, s: &mut Session) -> Result<(), String> {
-        let map = s.project.maps.get_mut(self.map).ok_or("the command's map is missing")?;
+    fn apply(self, s: &mut Session) -> Result<PreviousContext, &'static str> {
+        let map = s.project.maps.get_mut(self.map).ok_or("the map is missing")?;
         if self.layer.is_some_and(|id| map.layer(id).is_none())
             || self.selected.iter().any(|(id, rows)| map.layer(*id).is_none_or(|l| rows.iter().any(|row| *row >= l.dataset.features.len())))
         {
-            return Err("the command's selection is missing".into());
+            return Err("the selection is missing");
         }
-        map.editing.settings.enabled = self.editing;
-        map.clear_selection();
+        let previous = PreviousContext {
+            map: s.project.active_map,
+            changed_map: self.map,
+            layer: s.active_layer,
+            layout: s.active_layout,
+            open_layout: s.project.open_layout,
+            editing: std::mem::replace(&mut map.editing.settings.enabled, self.editing),
+            layers: std::mem::take(&mut s.layer_selection),
+            selection_of: s.layer_selection_of,
+            selected: map
+                .layers
+                .iter_mut()
+                .filter(|layer| !layer.selection.is_empty())
+                .map(|layer| (layer.id, std::mem::take(&mut layer.selection)))
+                .collect(),
+        };
         for (id, rows) in self.selected {
             if let Some(layer) = map.layer_mut(id) {
                 layer.selection = rows;
@@ -98,14 +114,47 @@ impl Context {
         s.project.active_map = self.map;
         s.set_layer_selection(self.layers, self.layer);
         s.active_layout = self.layout.filter(|i| *i < s.project.layouts.len());
-        Ok(())
+        Ok(previous)
+    }
+}
+
+struct PreviousContext {
+    map: usize,
+    changed_map: usize,
+    layer: Option<u32>,
+    layout: Option<usize>,
+    open_layout: Option<usize>,
+    editing: bool,
+    layers: Vec<u32>,
+    selection_of: Option<u32>,
+    selected: Vec<(u32, Vec<usize>)>,
+}
+
+impl PreviousContext {
+    fn restore(self, s: &mut Session) {
+        if let Some(map) = s.project.maps.get_mut(self.changed_map) {
+            map.editing.settings.enabled = self.editing;
+            map.clear_selection();
+            for (id, rows) in self.selected {
+                if let Some(layer) = map.layer_mut(id) {
+                    layer.selection = rows;
+                }
+            }
+        }
+        s.project.active_map = self.map;
+        s.active_layer = self.layer;
+        s.active_layout = self.layout;
+        s.project.open_layout = self.open_layout;
+        s.layer_selection = self.layers;
+        s.layer_selection_of = self.selection_of;
     }
 }
 
 /// The shell only sees an encoded, credential-checked entry or a checkpoint request.
 pub enum Recorded {
     Base,
-    Entry { bytes: Vec<u8>, checkpoint: bool },
+    Entry { bytes: Vec<u8>, checkpoint: bool, before: u64 },
+    Gap,
 }
 
 /// Installed only by the native shell that owns recovery.
@@ -125,6 +174,8 @@ struct Record<P> {
     context: Option<Context>,
     shape: Option<Shape>,
     merge: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_map_basemap: Option<rustgis_map::Basemap>,
 }
 
 /// Before-state captured only for outermost commands while the desktop opted in.
@@ -135,6 +186,8 @@ pub(crate) struct Before {
     caller: Caller,
     context: Option<Context>,
     merge: Option<u64>,
+    new_map_basemap: Option<rustgis_map::Basemap>,
+    map_uses_view: bool,
 }
 
 impl Before {
@@ -143,7 +196,16 @@ impl Before {
             return None;
         }
         let merge = s.merge.as_ref().map(|_| if s.merge == s.merged && !s.undo.is_empty() { s.journal_group } else { s.revision });
-        Some(Self { opened: s.opened, saved: s.saved, state: s.state, caller: s.journal_caller(id), context: Context::of(s), merge })
+        Some(Self {
+            opened: s.opened,
+            saved: s.saved,
+            state: s.state,
+            caller: s.journal_caller(id),
+            context: Context::of(s),
+            merge,
+            new_map_basemap: (id == "map.new").then_some(s.new_map_basemap).flatten(),
+            map_uses_view: id == "map.new" && s.project.coordinate_system.is_some(),
+        })
     }
 
     pub(crate) fn record(self, s: &mut Session, id: &str, params: &Value, outcome: &crate::CmdResult) {
@@ -181,6 +243,7 @@ impl Before {
             context: None,
             shape: None,
             merge: self.merge,
+            new_map_basemap: self.new_map_basemap,
         };
         // Check size before applying the log's document-aware redactors, which inspect full text.
         record.inputs = rustgis_data::provenance::current();
@@ -194,6 +257,8 @@ impl Before {
             || reaches_outside(s, id, params) && !verified_read(id, params, &record.inputs, record.read_without_style)
         {
             Some(Stop::External)
+        } else if let Some(stop) = transient_input(id, params, self.map_uses_view) {
+            Some(stop)
         } else if outcome.is_err() || self.context.is_none() || params.get("ran").is_some() || id == "gp.finish" {
             Some(Stop::Context)
         } else {
@@ -204,7 +269,7 @@ impl Before {
             record.context = self.context;
             record.shape = Some(Shape::of(&s.project));
             if let Ok(bytes) = encode(&record) {
-                return Recorded::Entry { bytes, checkpoint: matches!(id, "edit.undo" | "edit.redo") };
+                return Recorded::Entry { bytes, checkpoint: matches!(id, "edit.undo" | "edit.redo"), before: self.state };
             }
             record.stop = Some(Stop::Size);
         }
@@ -214,11 +279,28 @@ impl Before {
         if !matches!(record.stop, Some(Stop::External)) {
             record.inputs.clear();
         }
-        let bytes = encode(&record).unwrap_or_else(|_| {
+        let encoded = encode(&record).or_else(|_| {
+            record.stop = Some(Stop::Size);
             record.inputs.clear();
-            encode(&record).unwrap_or_default()
+            encode(&record)
         });
-        Recorded::Entry { bytes, checkpoint: true }
+        match encoded {
+            Ok(bytes) => Recorded::Entry { bytes, checkpoint: true, before: self.state },
+            Err(_) => Recorded::Gap,
+        }
+    }
+}
+
+/// These edits consume view or clipboard state that ordinary navigation and Copy don't record.
+fn transient_input(id: &str, p: &Value, map_uses_view: bool) -> Option<Stop> {
+    let text = |key| p.get(key).and_then(Value::as_str);
+    match id {
+        "layout.frameZoom" if text("to").unwrap_or("view") == "view" => Some(Stop::View),
+        "layout.addFrame" | "layout.publication" => Some(Stop::View),
+        "layout.new" if text("template").unwrap_or("map") != "blank" => Some(Stop::View),
+        "map.new" if map_uses_view => Some(Stop::View),
+        "edit.paste" | "edit.pasteSpecial" if text("text").is_none_or(|t| t.trim().is_empty()) => Some(Stop::Clipboard),
+        _ => None,
     }
 }
 
@@ -289,6 +371,11 @@ pub struct Refusal {
 }
 
 impl Session {
+    /// Reuses the first edit's existing undo snapshot as the starting point for an untitled project.
+    pub fn recovery_before(&self, state: u64) -> Option<&Project> {
+        self.undo.last().filter(|step| step.4 == state).map(|step| &step.0)
+    }
+
     /// Records that recovery left commands unapplied, including the replayed prefix count.
     pub fn notify_recovery_stopped(&mut self, text: String) {
         self.notify_loss(rustgis_data::loss::LossCode::DroppedRecoveryCommands, text.into());
@@ -348,17 +435,25 @@ impl Replay {
             return Err(refuse("it used a password, which isn't kept"));
         }
         if record.caller != Caller::User {
-            return Err(refuse("the Assistant or a plugin ran it"));
-        }
-        if record.inputs.iter().any(|i| !rustgis_data::provenance::still_matches(i)) {
-            let reason = if rustgis_data::progress::check().is_err() { "you cancelled" } else { "a file it read has changed" };
-            return Err(refuse(reason));
+            return Err(refuse("you didn't run it directly"));
         }
         if matches!(record.stop, Some(Stop::External)) {
             return Err(Refusal { external: true, ..refuse(crate::policy::JOURNAL_EXTERNAL) });
         }
         if matches!(record.stop, Some(Stop::Size)) {
             return Err(refuse("it was too large to record"));
+        }
+        let id = spec.map_or("", |spec| spec.id);
+        let stop = record.stop.or_else(|| transient_input(id, &record.parameters, s.project.coordinate_system.is_some()));
+        match stop {
+            Some(Stop::View) => return Err(refuse("it used the map view at the time")),
+            Some(Stop::Clipboard) => return Err(refuse("it used what was copied at the time")),
+            Some(_) => return Err(refuse("it wasn't recorded in full")),
+            None => {}
+        }
+        if record.inputs.iter().any(|i| !rustgis_data::provenance::still_matches(i)) {
+            let reason = if rustgis_data::progress::check().is_err() { "you cancelled" } else { "a file it read has changed" };
+            return Err(refuse(reason));
         }
         let (Some(spec), Some(context), Some(shape)) = (spec, record.context, record.shape) else {
             return Err(refuse("it wasn't recorded in full"));
@@ -372,7 +467,6 @@ impl Replay {
             // Do not start reading a style that appeared after the original import.
             object.insert("qgisStyle".into(), Value::Bool(false));
         }
-        context.apply(s).map_err(|reason| refuse(&reason))?;
         if reaches_outside(s, id, &params) && !local_read {
             return Err(Refusal { external: true, ..refuse(crate::policy::JOURNAL_EXTERNAL) });
         }
@@ -388,13 +482,24 @@ impl Replay {
         } else if !spec.changes_project() || !spec.mutates {
             return Err(refuse("it can't be repeated safely"));
         }
+        let previous_context = context.apply(s).map_err(refuse)?;
+        let previous_basemap = s.new_map_basemap;
+        if id == "map.new" {
+            s.new_map_basemap = record.new_map_basemap;
+        }
+        let previous_merge = s.merge.take();
         if let Some(group) = record.merge {
             s.merge_undo(format!("recovery {group}"));
         }
         s.journal_replay = Some(Check { shape, inputs: local_read.then_some(record.inputs) });
         let result = s.run(id, &params);
         s.journal_replay = None;
-        result.map_err(|reason| Refusal { external: reason == crate::policy::JOURNAL_EXTERNAL, ..refuse(&reason) })?;
+        s.new_map_basemap = previous_basemap;
+        s.merge = previous_merge;
+        if let Err(reason) = result {
+            previous_context.restore(s);
+            return Err(Refusal { external: reason == crate::policy::JOURNAL_EXTERNAL, ..refuse(&reason) });
+        }
         self.states.insert(record.after, s.state());
         self.previous = record.after;
         Ok(())
@@ -414,9 +519,10 @@ mod tests {
         let out = captured.clone();
         s.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
         let mut restored = Session::new(Project::default());
+        restored.map_mut().editing.settings.enabled = false;
         let mut replay = Replay::new(s.state(), &restored);
         s.run("layer.template", &json!({"template":"points","name":"Sites","password":"synthetic-test-value"})).unwrap();
-        let Recorded::Entry { bytes, checkpoint } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        let Recorded::Entry { bytes, checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
         assert!(checkpoint);
         assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-test-value"));
         assert!(replay.step(&mut restored, &bytes).err().unwrap().reason.contains("password"));
@@ -430,17 +536,56 @@ mod tests {
         let mut record = original.clone();
         record["command"] = json!("share.exportMap");
         record["parameters"] = json!({"path":"unused.png"});
+        record["context"]["editing"] = true.into();
         assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().external);
+        assert!(!restored.map().editing.settings.enabled);
+        let mut record = original.clone();
+        record["stop"] = json!("External");
+        record["inputs"] = json!([{"path":"missing","size":42,"sha256":"mismatch"}]);
+        let refusal = replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap();
+        assert!(refusal.external);
+        assert_eq!(refusal.reason, crate::policy::JOURNAL_EXTERNAL);
         let mut record = original.clone();
         record["caller"] = json!("Assistant");
-        assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().reason.contains("Assistant"));
+        assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().reason.contains("directly"));
         let mut record = original;
         record["shape"]["layers"] = json!([[]]);
+        record["context"]["editing"] = true.into();
         assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().reason.contains("different result"));
         assert!(restored.map().layers.is_empty() && restored.undo_label().is_none());
+        assert!(!restored.map().editing.settings.enabled);
         replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
         assert!(restored.map().layer_by_name("Sites").is_some());
     }
+    #[test]
+    fn map_new_reuses_its_theme_and_transient_edits_require_a_copy() {
+        use rustgis_map::Basemap;
+        let mut live = Session::new(Project::default());
+        live.map_mut().basemap = Basemap::Blank;
+        let mut restored = Session::new(live.project.clone());
+        let mut replay = Replay::new(live.state(), &restored);
+        let captured = Arc::new(Mutex::new(None));
+        let out = captured.clone();
+        live.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        live.new_map_basemap = Some(Basemap::Midnight);
+        live.run("map.new", &Value::Null).unwrap();
+        let Recorded::Entry { bytes, checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        assert!(!checkpoint);
+        replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert_eq!(restored.map().basemap, Basemap::Midnight);
+
+        live.run("layout.new", &Value::Null).unwrap();
+        let Recorded::Entry { bytes, checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        assert!(checkpoint);
+        assert!(replay.step(&mut restored, &bytes).err().unwrap().reason.contains("map view"));
+        assert!(restored.project.layouts.is_empty());
+
+        let mut old_record: Value = serde_json::from_slice(&bytes).unwrap();
+        old_record["command"] = json!("edit.paste");
+        old_record["stop"] = Value::Null;
+        assert!(replay.step(&mut restored, &encode(&old_record).unwrap()).err().unwrap().reason.contains("copied"));
+    }
+
     #[test]
     fn checked_local_input_and_its_undo_redo_match_the_live_project() {
         let dir = std::env::temp_dir().join(format!("rustgis-replay-input-{}", std::process::id()));

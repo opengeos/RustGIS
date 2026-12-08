@@ -1,5 +1,5 @@
-//! Append-only recovery files. The copy commits its journal position before the writer trims
-//! the covered prefix. A crash between those writes leaves a valid base and a longer journal.
+//! Append-only recovery files. A checkpoint creates its journal before installing the copy.
+//! The previous journal stays available until the new copy is durable.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -40,8 +40,42 @@ fn path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("commands-{id}.journal"))
 }
 
+fn gap_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("commands-{id}.gap"))
+}
+
 pub(super) fn remove(dir: &Path, anchor: Anchor) {
     let _ = std::fs::remove_file(path(dir, anchor.id));
+    let _ = std::fs::remove_file(gap_path(dir, anchor.id));
+}
+
+fn create_private(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+pub(super) fn sync_folder(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        // As with project saves, Windows leaves directory durability to the filesystem.
+        let _ = dir;
+        Ok(())
+    }
+}
+
+fn sync_created(dir: &Path, file: &File) -> io::Result<()> {
+    file.sync_all()?;
+    sync_folder(dir)
 }
 
 /// Each queued record owns its charge until the writer takes it off the queue.
@@ -84,7 +118,7 @@ impl Writer {
         if self.id == 0 {
             let time = super::SystemTime::now().duration_since(super::UNIX_EPOCH).unwrap_or_default();
             let mut id = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX).max(1);
-            while path(dir, id).exists() {
+            while path(dir, id).exists() || gap_path(dir, id).exists() {
                 id = id.wrapping_add(1).max(1);
             }
             self.id = id;
@@ -95,29 +129,35 @@ impl Writer {
     pub(super) fn reset(&mut self, dir: &Path) {
         self.file = None;
         if self.id != 0 {
-            let _ = std::fs::remove_file(path(dir, self.id));
+            remove(dir, self.anchor(dir, 0));
         }
         *self = Self::default();
     }
 
-    /// The copy is already durable. If trim fails, its position still covers the old prefix.
-    pub(super) fn trim(&mut self, dir: &Path) -> Result<(), String> {
-        self.file = None;
-        self.stopped = true;
-        let path = path(dir, self.id);
-        // An empty prefix needs no journal file until the first edit.
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+    /// An anchored copy always has a durable header, even before the first edit.
+    pub(super) fn start(&mut self, dir: &Path) -> io::Result<()> {
+        if self.file.is_none() {
+            let header = Header { version: VERSION, rustgis: env!("CARGO_PKG_VERSION").into(), id: self.id, position: self.position };
+            let mut line = serde_json::to_vec(&header)?;
+            line.push(b'\n');
+            let mut file = create_private(&path(dir, self.id))?;
+            file.write_all(&line)?;
+            sync_created(dir, &file)?;
+            self.bytes = line.len() as u64;
+            self.file = Some(file);
         }
-        self.bytes = 0;
-        self.stopped = false;
         Ok(())
     }
 
-    pub(super) fn stop(&mut self) {
+    /// Keep the synced prefix and say where edits began going missing, even after a restart.
+    pub(super) fn stop(&mut self, dir: &Path) -> io::Result<()> {
+        if self.id == 0 || self.stopped {
+            return Ok(());
+        }
         self.stopped = true;
+        let mut file = create_private(&gap_path(dir, self.id))?;
+        file.write_all(&self.position.to_le_bytes())?;
+        sync_created(dir, &file)
     }
 
     /// A failed write leaves its synced prefix in place and never appends past a possible torn line.
@@ -125,30 +165,16 @@ impl Writer {
         if self.id == 0 || self.stopped {
             return Ok(());
         }
-        let result = self.append_inner(dir, bytes);
-        self.stopped = result.is_err();
-        result.map_err(|e| e.to_string())
+        self.append_inner(dir, bytes).map_err(|error| {
+            if let Err(gap) = self.stop(dir) {
+                log::warn!("autosave: could not record the gap: {gap}");
+            }
+            error.to_string()
+        })
     }
 
     fn append_inner(&mut self, dir: &Path, bytes: &[u8]) -> io::Result<()> {
-        if self.file.is_none() {
-            let header = Header { version: VERSION, rustgis: env!("CARGO_PKG_VERSION").into(), id: self.id, position: self.position };
-            let mut line = serde_json::to_vec(&header)?;
-            line.push(b'\n');
-            let mut options = OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            let mut file = options.open(path(dir, self.id))?;
-            file.write_all(&line)?;
-            self.bytes = line.len() as u64;
-            self.file = Some(file);
-            #[cfg(unix)]
-            File::open(dir)?.sync_all()?;
-        }
+        self.start(dir)?;
         let size = bytes.len() as u64 + 1;
         if size > FILE_BYTES.saturating_sub(self.bytes) {
             return Err(io::Error::other("the recovery journal reached 64 MiB"));
@@ -156,9 +182,9 @@ impl Writer {
         let file = self.file.as_mut().ok_or_else(|| io::Error::other("the journal file was not opened"))?;
         file.write_all(bytes)?;
         file.write_all(b"\n")?;
+        file.sync_all()?;
         self.position += 1;
         self.bytes += size;
-        file.sync_all()?;
         Ok(())
     }
 }
@@ -184,20 +210,28 @@ pub(super) struct Replayed {
 }
 
 impl Replayed {
-    fn stop(&mut self, reason: &str) {
+    pub(super) fn stop(&mut self, reason: &str) {
         self.stopped = Some(Refusal { command: String::new(), reason: reason.into(), external: false });
     }
 }
 
+#[derive(Debug)]
+pub(super) enum ReplayError {
+    Unavailable,
+    Newer,
+}
+
 /// Reads at most one entry at a time. A line without its ending newline was never a complete
 /// entry. Recognize the header before replaying anything, including when the base covers a prefix.
-pub(super) fn replay(dir: &Path, about: &Recovery, session: &mut Session, control: &Arc<Control>) -> Result<Replayed, String> {
+pub(super) fn replay(dir: &Path, about: &Recovery, session: &mut Session, control: &Arc<Control>) -> Result<Replayed, ReplayError> {
     let mut result = Replayed { count: 0, stopped: None };
     let Some(anchor) = about.journal else { return Ok(result) };
     let file = match open_read_only(&path(dir, anchor.id)) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(result),
-        Err(e) => return Err(format!("the record of your changes couldn't be opened ({e})")),
+        Err(e) => {
+            log::warn!("autosave: could not open the journal: {e}");
+            return Err(ReplayError::Unavailable);
+        }
     };
     let size = file.metadata().map_or(FILE_BYTES + 1, |m| m.len());
     if size > FILE_BYTES {
@@ -208,9 +242,7 @@ pub(super) fn replay(dir: &Path, about: &Recovery, session: &mut Session, contro
     let mut line = Vec::new();
     let complete = |line: &[u8]| line.last() == Some(&b'\n');
     if reader.by_ref().take(1024).read_until(b'\n', &mut line).is_err() || !complete(&line) {
-        if !line.is_empty() {
-            result.stop(DAMAGED);
-        }
+        result.stop(DAMAGED);
         return Ok(result);
     }
     let Ok(header) = serde_json::from_slice::<Header>(&line) else {
@@ -218,13 +250,29 @@ pub(super) fn replay(dir: &Path, about: &Recovery, session: &mut Session, contro
         return Ok(result);
     };
     if header.version != VERSION || rustgis_engine::plugins::manifest::version_cmp(&header.rustgis, env!("CARGO_PKG_VERSION")).is_gt() {
-        return Err("these changes were made by a newer version of RustGIS".into());
+        return Err(ReplayError::Newer);
     }
     if header.id != anchor.id || header.position > anchor.position {
         result.stop(DAMAGED);
         return Ok(result);
     }
 
+    let gap = match open_read_only(&gap_path(dir, anchor.id)) {
+        Ok(mut file) => {
+            let mut bytes = [0; 8];
+            if file.read_exact(&mut bytes).is_err() {
+                result.stop(DAMAGED);
+                return Ok(result);
+            }
+            Some(u64::from_le_bytes(bytes))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            log::warn!("autosave: could not read the journal gap: {e}");
+            result.stop(DAMAGED);
+            return Ok(result);
+        }
+    };
     let mut position = header.position;
     let mut replay = Replay::new(anchor.state, session);
     let progress = rustgis_engine::analysis::control::install_progress(Some(control.clone()));
@@ -232,6 +280,10 @@ pub(super) fn replay(dir: &Path, about: &Recovery, session: &mut Session, contro
     progress::begin(usize::try_from(size).unwrap_or(usize::MAX));
     let mut consumed = line.len();
     loop {
+        if gap.is_some_and(|last| position >= last) {
+            result.stop("some changes couldn't be kept");
+            break;
+        }
         if progress::step(consumed).is_err() {
             result.stop("you cancelled");
             break;
@@ -266,6 +318,9 @@ pub(super) fn replay(dir: &Path, about: &Recovery, session: &mut Session, contro
             }
         }
     }
+    if (position < anchor.position || gap.is_some()) && result.stopped.is_none() {
+        result.stop(DAMAGED);
+    }
     drop(progress);
     Ok(result)
 }
@@ -287,7 +342,7 @@ mod tests {
         let bytes = Arc::new(Mutex::new(None));
         let captured = bytes.clone();
         live.on_journal = Some(Box::new(move |_, event| {
-            if let Recorded::Entry { bytes, checkpoint: false } = event {
+            if let Recorded::Entry { bytes, checkpoint: false, .. } = event {
                 *captured.lock().unwrap() = Some(bytes);
             }
         }));
@@ -329,6 +384,37 @@ mod tests {
         assert_eq!(writer.anchor(dir, 0).position, 1);
         let text = std::fs::read_to_string(path(dir, anchor.id)).unwrap();
         assert_eq!(text.lines().count(), 2);
+    }
+
+    #[test]
+    fn a_durable_gap_keeps_the_synced_prefix_and_a_short_prefix_is_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut live = Session::new(Project::new("Base"));
+        let mut restored = Session::new(live.project.clone());
+        let recorded = Arc::new(Mutex::new(None));
+        let out = recorded.clone();
+        live.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        let mut writer = Writer::default();
+        let anchor = writer.anchor(dir, live.state());
+        writer.start(dir).unwrap();
+        live.run("project.rename", &json!({"name":"First edit"})).unwrap();
+        let Recorded::Entry { bytes, .. } = recorded.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        writer.append(dir, &bytes).unwrap();
+        writer.stop(dir).unwrap();
+        writer.append(dir, b"{}").unwrap();
+
+        let about = Recovery { journal: Some(anchor), ..Recovery::default() };
+        let result = replay(dir, &about, &mut restored, &Control::new()).unwrap();
+        assert_eq!(result.count, 1);
+        assert_eq!(restored.project.name, "First edit");
+        assert!(result.stopped.unwrap().reason.contains("kept"));
+
+        std::fs::remove_file(gap_path(dir, anchor.id)).unwrap();
+        let about = Recovery { journal: Some(Anchor { position: 2, ..anchor }), ..Recovery::default() };
+        let result = replay(dir, &about, &mut restored, &Control::new()).unwrap();
+        assert_eq!(result.count, 0);
+        assert_eq!(result.stopped.unwrap().reason, DAMAGED);
     }
 
     #[test]

@@ -1206,8 +1206,6 @@ pub struct Session {
     /// The top-level command running, as the messages it says remember it, and how many have run.
     run: Option<rustgis_data::diagnostics::Run>,
     runs: u64,
-    /// Told of each top-level command run as it starts, and with `None` as it ends: the desktop app
-    /// notes it in its run marker, so a run that ends without closing can say what it was doing.
     #[cfg(not(target_arch = "wasm32"))]
     pub on_journal: Option<journal::Observe>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1216,6 +1214,8 @@ pub struct Session {
     journal_replay: Option<journal::Check>,
     #[cfg(not(target_arch = "wasm32"))]
     journal_command_caller: Option<journal::Caller>,
+    /// Told of each top-level command run as it starts, and with `None` as it ends: the desktop app
+    /// notes it in its run marker, so a run that ends without closing can say what it was doing.
     pub on_run: Option<Box<dyn FnMut(Option<&rustgis_data::diagnostics::Run>) + Send>>,
     /// How many of the commands running now restore the project if they fail: a replacement is
     /// put aside only under one of them, as only then can it be rolled back.
