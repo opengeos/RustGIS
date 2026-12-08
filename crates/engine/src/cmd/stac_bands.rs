@@ -235,7 +235,7 @@ mod desktop {
             Some(n) => super::super::within("name", "the output's name", n, 200)?,
             None => match &what {
                 Asked::Index(ix) => format!("{} {}", item.id, ix.id.to_ascii_uppercase()),
-                Asked::Formula(text, _) => format!("{} {}", item.id, text.chars().take(60).collect::<String>()),
+                Asked::Formula(text, _) => formula_name(&item.id, text),
             },
         };
         // How the layer is drawn and recorded, and what an error calls it.
@@ -559,6 +559,15 @@ mod desktop {
         }
     }
 
+    /// A formula layer's name when none is given: the item's id and the formula, or "custom index" in
+    /// its place (and alone, for an id that long) where that would pass 200 characters. Nothing is cut.
+    pub(super) fn formula_name(id: &str, formula: &str) -> String {
+        [format!("{id} {formula}"), format!("{id} custom index")]
+            .into_iter()
+            .find(|n| n.chars().count() <= 200)
+            .unwrap_or_else(|| "custom index".into())
+    }
+
     /// The three windows, read, and put on one grid: the raster of three bands, and what to say.
     fn read_and_stack(
         name: &str,
@@ -779,6 +788,13 @@ mod desktop {
 #[expect(clippy::unwrap_used, reason = "a test module gated on more than `test`, which clippy's allow-unwrap-in-tests does not see")]
 mod tests {
     #[test]
+    fn a_formulas_default_layer_name_is_never_cut() {
+        assert_eq!(formula_name("scene", "nir * 2"), "scene nir * 2");
+        assert_eq!(formula_name("scene", &"nir+".repeat(60)), "scene custom index");
+        assert_eq!(formula_name(&"i".repeat(200), "nir"), "custom index");
+    }
+
+    #[test]
     fn windows_too_large_for_memory_are_refused_before_their_values_are_read() {
         // Two one-band windows of 100 cells, 3 copies and the result: 600 values.
         let budget = Budget::new(3, 600);
@@ -790,7 +806,7 @@ mod tests {
         assert!(Budget::new(16, usize::MAX - 1).admit(u64::MAX, 16).is_err());
     }
 
-    use super::desktop::{Budget, auto_cell, index_look, note_kind, read_windows, stack};
+    use super::desktop::{Budget, auto_cell, formula_name, index_look, note_kind, read_windows, stack};
     use crate::render::rustgis_tiles::stac::bands::Band;
     use rustgis_data::loss::{LossCode, Note};
     use rustgis_data::raster::{ColorHint, GeoTransform, Raster, crs::Crs};

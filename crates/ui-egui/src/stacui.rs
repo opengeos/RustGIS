@@ -2247,7 +2247,7 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let (mut formula, mut custom): (Option<(usize, String, String)>, Option<usize>) = (None, None);
     // Read once, before the cards borrow the state; an unreadable preference offers none.
     #[cfg(not(target_arch = "wasm32"))]
-    let saved_formulas = crate::stacformula::saved(app).unwrap_or_default();
+    let saved_formulas = crate::stacformula::saved(app);
     // A window starts from its last size: without a floor the list would get egui's 64 px back.
     let tall = (app.ui.stac.items.len() as f32 * 96.0 + if app.ui.stac.details.is_some() { 200.0 } else { 0.0 }).min(440.0);
     egui::ScrollArea::vertical().max_height(440.0).min_scrolled_height(tall).show(ui, |ui| {
@@ -2337,7 +2337,15 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                                             }
                                         }
                                         // Parsed only while the menu is open, not for every card on every frame.
-                                        let own = crate::stacformula::offered(&saved_formulas, &all);
+                                        let own = match &saved_formulas {
+                                            Ok(saved) => crate::stacformula::offered(saved, &all),
+                                            // Said where they are looked for, not only in the dialog.
+                                            Err(why) => {
+                                                ui.separator();
+                                                ui.weak(tl!("Saved formulas can't be read")).on_hover_text(why);
+                                                Vec::new()
+                                            }
+                                        };
                                         if !own.is_empty() {
                                             ui.separator();
                                         }

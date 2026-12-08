@@ -183,20 +183,24 @@ fn names(bands: &[sb::Band]) -> String {
         .chain(keys)
         // Only names a formula can write are offered.
         .filter(|n| sb::is_name(n) && seen.insert(n.to_ascii_lowercase()))
-        .take(40)
         .collect();
-    names.join(", ")
+    // At most 40 are listed, and the list says how many more there are.
+    let listed = names.iter().take(40).copied().collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(40) {
+        0 => listed,
+        more => i18n::fmt("{names}, and {n} more", &[("names", &listed), ("n", &more.to_string())]),
+    }
 }
 
 /// Draws the Custom formula dialog while it is open; Add adds the index and remembers the formula.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
     let Some(mut d) = app.ui.stac.formula.clone() else { return };
-    let Some(item) = app.ui.stac.items.get(d.item).filter(|i| i.id == d.id).cloned() else {
+    // Borrowed, not copied, on each frame: an item carries its footprint. It is cloned only to be added.
+    let Some(bands) = app.ui.stac.items.get(d.item).filter(|i| i.id == d.id).map(sb::bands) else {
         app.ui.stac.formula = None;
         return;
     };
-    let bands = sb::bands(&item);
     let saved = saved(app);
     let (mut open, mut added, mut cancel, mut delete) = (true, false, false, None::<(String, String)>);
     egui::Window::new(tl!("Custom index formula"))
@@ -274,7 +278,8 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
     if added {
         let (name, text) = (d.name.trim().to_string(), d.text.trim().to_string());
         // A run that can't start keeps the dialog and what is typed in it.
-        if add(app, &item, &name, &text) {
+        let item = app.ui.stac.items.get(d.item).cloned();
+        if item.is_some_and(|item| add(app, &item, &name, &text)) {
             let put = |list: &mut Vec<(String, String)>| {
                 list.retain(|(n, _)| *n != name);
                 list.push((name.clone(), text.clone()));
@@ -293,7 +298,6 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
-#[expect(clippy::unwrap_used, reason = "a test module gated on more than `test`, which clippy's allow-unwrap-in-tests does not see")]
 mod tests {
     use super::*;
 
