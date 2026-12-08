@@ -472,7 +472,7 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
         identify,
         table,
         preview: None,
-        capture_inputs: s.log.on(),
+        capture_inputs: s.capture_project_inputs(),
         room: None,
         reservation: None,
         rows,

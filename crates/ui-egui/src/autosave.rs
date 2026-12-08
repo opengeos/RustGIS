@@ -632,7 +632,7 @@ pub(crate) fn offer(app: &mut RustGisApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Some(job) = &app.autosave.replay {
-            egui::Modal::new(egui::Id::new("replay_progress")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("replay_progress")).show(ctx, |ui| {
                 ui.heading(tl!("Recovering unsaved work"));
                 if let Some((done, total)) = job.control.progress() {
                     let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
@@ -648,7 +648,7 @@ pub(crate) fn offer(app: &mut RustGisApp, ctx: &egui::Context) {
             return;
         }
         if let Some(summary) = &app.autosave.replay_summary {
-            let closed = egui::Modal::new(egui::Id::new("replay_complete")).show(ctx, |ui| {
+            let closed = egui::Modal::new(egui::Id::unique("replay_complete")).show(ctx, |ui| {
                 ui.heading(tl!("Recovered unsaved work"));
                 ui.label(summary);
                 ui.button(tl!("OK")).clicked()
@@ -1025,7 +1025,7 @@ mod folder {
             }
         };
         let copy_finished = || {
-            let _ = status.copies.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1));
+            let _ = status.copies.try_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1));
             if let Some(wake) = wake.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                 wake();
             }
@@ -1288,7 +1288,7 @@ mod folder {
             use rustgis_engine::journal::Recorded;
             let budget = Arc::new(AtomicUsize::new(0));
             let jobs = self.jobs.clone();
-            let mut observe = move |session: &rustgis_engine::Session, event: Recorded| {
+            let observe = move |session: &rustgis_engine::Session, event: Recorded| {
                 let mut queue = jobs.lock().unwrap_or_else(|e| e.into_inner());
                 match event {
                     Recorded::Base => {
@@ -1378,7 +1378,7 @@ mod folder {
 
         use rustgis_engine::{Project, Session};
 
-        use super::{FolderStore, Job, LIVE, Queue, Recovery, work_with};
+        use super::{FolderStore, Job, LIVE, Queue, Recovery, RecoveryStore, work_with};
 
         /// Writes copies as the store does, except projects named "newer…", which are refused
         /// as too large.
@@ -1935,8 +1935,7 @@ mod tests {
             while restored.autosave.replay.is_some() {
                 super::finish_replay(&mut restored);
                 assert!(Instant::now() < deadline, "recovery worker didn't finish");
-                // test-wait: the replay worker signals completion in the result slot.
-                std::thread::sleep(Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(1)); // test-wait: wait for the worker's result slot without spinning.
             }
             assert!(restored.autosave.offer_error.is_none(), "{:?}", restored.autosave.offer_error);
             assert!(restored.session.map().layer_by_name("Old").is_none());

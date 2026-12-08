@@ -52,7 +52,7 @@ impl Queued {
     pub(super) fn new(bytes: Vec<u8>, budget: &Arc<AtomicUsize>) -> Option<Self> {
         let size = bytes.capacity().saturating_add(128);
         budget
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 let next = used.saturating_add(size);
                 (next <= QUEUE_BYTES).then_some(next)
             })

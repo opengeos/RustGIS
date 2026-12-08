@@ -2227,6 +2227,15 @@ impl Session {
         })
     }
 
+    /// Background inputs must reach the journal even when the user turned the audit log off.
+    pub(crate) fn capture_project_inputs(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.on_journal.is_some() {
+            return true;
+        }
+        self.log.on()
+    }
+
     /// Shared command bookkeeping for ordinary dispatch and execution of an already pinned retry.
     /// Trims history once after both the command and its maintenance have recorded their steps.
     pub(crate) fn command_epilogue(&mut self, id: &str, params: &Value, run: impl FnOnce(&mut Self) -> CmdResult) -> CmdResult {

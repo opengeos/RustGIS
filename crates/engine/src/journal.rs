@@ -191,7 +191,7 @@ impl Before {
         {
             Some(Stop::Credential)
         } else if self.caller != Caller::User
-            || crate::cmd::items::touches_files(s, id, params) && !verified_read(id, params, &record.inputs, record.read_without_style)
+            || reaches_outside(s, id, params) && !verified_read(id, params, &record.inputs, record.read_without_style)
         {
             Some(Stop::External)
         } else if outcome.is_err() || self.context.is_none() || params.get("ran").is_some() || id == "gp.finish" {
@@ -234,13 +234,20 @@ fn bounded_depth(value: &Value, depth: usize, budget: &mut usize) -> bool {
     }
 }
 
+/// Use the same effects as imported-item checks, including the parameter checks.
+/// A private journal has checked dispatch too, so it does not use imported items'
+/// lexical fallback for verbs such as "add", which would catch ordinary feature edits.
+fn reaches_outside(s: &Session, id: &str, params: &Value) -> bool {
+    s.registry.get(id).is_none_or(|spec| crate::policy::command_effects(spec, params).reaches_outside_project())
+}
+
 /// A read-only exception to the external-effect gate. The GeoJSON path reads just the file
 /// when it is small and no optional style beside it was applied.
 fn verified_read(id: &str, params: &Value, inputs: &[Input], read_without_style: bool) -> bool {
     let [input] = inputs else { return false };
     id == "layer.addData"
         && read_without_style
-        && crate::cmd::b(params, "stream") != Some(true)
+        && params.get("stream").and_then(crate::cmd::bool_value) != Some(true)
         && input.sha256.is_some()
         && input.size.is_some_and(|n| n <= 8 << 20)
         && params.get("path").and_then(Value::as_str).is_some_and(|p| {
@@ -370,7 +377,7 @@ impl Replay {
             object.insert("qgisStyle".into(), Value::Bool(false));
         }
         context.apply(s).map_err(|reason| refuse(&reason))?;
-        if crate::cmd::items::touches_files(s, id, &params) && !local_read {
+        if reaches_outside(s, id, &params) && !local_read {
             return Err(Refusal { external: true, ..refuse("the command could affect files, services or other work") });
         }
         let history = match id {
@@ -440,8 +447,9 @@ mod tests {
     }
     #[test]
     fn checked_local_input_and_its_undo_redo_match_the_live_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("sites.geojson");
+        let dir = std::env::temp_dir().join(format!("rustgis-replay-input-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sites.geojson");
         std::fs::write(&file, r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
         let mut live = Session::new(Project::default());
         live.mark_unsaved();
@@ -452,7 +460,11 @@ mod tests {
                 out.lock().unwrap().push(bytes);
             }
         }));
-        live.run("layer.addData", &json!({"path":file})).unwrap();
+        live.log.set_on(false);
+        let params = json!({"path":file});
+        let ready = crate::cmd::reads::read_ahead(&mut live, "layer.addData", &params).unwrap();
+        let read = ready.run(&rustgis_analysis::control::Control::new()).unwrap();
+        crate::cmd::reads::read_land(&mut live, read).unwrap();
         live.run("edit.undo", &Value::Null).unwrap();
         live.run("edit.redo", &Value::Null).unwrap();
         let records = captured.lock().unwrap();
@@ -469,5 +481,6 @@ mod tests {
         let error = Replay::new(0, &refused).step(&mut refused, &records[0]).err().unwrap();
         assert!(error.reason.contains("input changed"));
         assert!(refused.map().layers.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

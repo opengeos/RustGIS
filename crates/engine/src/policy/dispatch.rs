@@ -14,11 +14,8 @@ pub(crate) const JOURNAL_EXTERNAL: &str = "the command could affect files, servi
 
 #[cfg(not(target_arch = "wasm32"))]
 fn journal_external(node: &Node, reads_local: bool) -> bool {
-    use super::Effect;
-    [Effect::Files, Effect::Network, Effect::Automation, Effect::Plugin, Effect::Reserved, Effect::Replaces, Effect::Unreviewed]
-        .into_iter()
-        .any(|effect| (effect != Effect::Files || !reads_local) && node.effects.contains(effect))
-        || node.children.iter().any(|child| journal_external(child, false))
+    let effects = if reads_local { node.effects.without_files() } else { node.effects };
+    effects.reaches_outside_project() || node.children.iter().any(|child| journal_external(child, false))
 }
 
 pub(crate) enum Txn {
