@@ -621,10 +621,15 @@ mod folder {
             let error: Arc<Mutex<Option<String>>> = Arc::default();
             let wake: Wake = Arc::default();
             let (worker_dir, worker_error, worker_wake) = (dir.to_path_buf(), error.clone(), wake.clone());
+            // The language is per thread: the worker's errors are said in the user's.
+            let language = crate::i18n::current();
             std::thread::Builder::new()
                 .name("autosave".into())
-                .spawn(move || work(&worker_dir, &rx, &worker_error, &worker_wake))
-                .map_err(|e| crate::i18n::fmt("Could not start autosave: {error}", &[("error", &e.to_string())]))?;
+                .spawn(move || {
+                    crate::i18n::set_current(language);
+                    work(&worker_dir, &rx, &worker_error, &worker_wake)
+                })
+                .map_err(|e| crate::i18n::fmt_raw("Could not start autosave: {error}", &[("error", &e.to_string())]))?;
             Ok(FolderStore { jobs: Mutex::new(Queue { jobs, latest: None }), waiting: Mutex::new(waiting), error, wake })
         }
 
@@ -781,7 +786,7 @@ mod folder {
                 Job::Adopt(path) => {
                     if let Err(e) = std::fs::rename(&path, dir.join(LIVE)) {
                         leftover.push(path);
-                        fail(crate::i18n::fmt("Could not keep the recovered copy: {error}", &[("error", &e.to_string())]));
+                        fail(crate::i18n::fmt_raw("Could not keep the recovered copy: {error}", &[("error", &e.to_string())]));
                     }
                 }
                 Job::Flush(done) => {
