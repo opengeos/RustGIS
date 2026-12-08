@@ -1178,7 +1178,7 @@ impl Session {
                         if let Ok(value) = &result {
                             s.trust_after(spec.id, &params, value, editor);
                             #[cfg(not(target_arch = "wasm32"))]
-                            if rustgis_data::progress::check().is_err() && s.journal_replay.is_some() && spec.mutates {
+                            if s.journal_replay.is_some() && spec.mutates && rustgis_data::progress::check().is_err() {
                                 return Err("recovery was cancelled".into());
                             }
                             #[cfg(not(target_arch = "wasm32"))]
