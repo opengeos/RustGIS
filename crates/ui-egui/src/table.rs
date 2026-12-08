@@ -2297,6 +2297,19 @@ mod tests {
             h.run_steps(3);
             assert_eq!(current(&h), at(want, "Feature ID"), "held {held:?}");
         }
+        // Held from the map, then the wheel turned over the table: the table doesn't take the
+        // map's held arrow.
+        let row = h.get_by_label("Charlie").rect().center();
+        let arrow =
+            |pressed, repeat| egui::Event::Key { key: ArrowUp, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+        h.input_mut().events.extend([egui::Event::PointerMoved(ON_THE_VIEW), crate::inuse::wheel_for_tests(), arrow(true, false)]);
+        h.run_steps(2);
+        h.input_mut().events.extend([egui::Event::PointerMoved(row), crate::inuse::wheel_for_tests(), arrow(true, true)]);
+        h.run_steps(2);
+        assert_eq!(crate::inuse::pane(h.state()), crate::inuse::Pane::Table);
+        assert_eq!(current(&h), at("Charlie", "Feature ID"), "the map's held arrow moves no cell");
+        h.input_mut().events.push(arrow(false, false));
+        h.run_steps(2);
 
         // Sorted by rank (Bravo, Delta, Alpha, Charlie), Rank moved to the front and Note hidden.
         let fields = h.state().session.map().layer(id).unwrap().dataset.fields.clone();

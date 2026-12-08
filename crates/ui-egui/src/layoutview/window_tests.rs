@@ -640,13 +640,6 @@ fn a_backspace_on_the_map_and_one_over_the_layout_each_act_on_their_own() {
     sketch_on_the_map(&mut h);
     let map = on_the_map(&h, rect);
     let at = rect.center() + egui::vec2(0.0, 40.0);
-    let wheel = || Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Line,
-        delta: egui::vec2(0.0, 1.0),
-        modifiers: Modifiers::NONE,
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Wheel,
-    };
     // A scroll over the map and Backspace there, then, in the same frame, a scroll over the
     // layout's window and Backspace there.
     h.input_mut().events.extend([
@@ -694,4 +687,99 @@ fn with_model_designer_in_view_the_layouts_window_inside_the_app_keeps_its_keys(
     h.key_press(Key::Delete);
     steps(&mut h);
     assert_eq!(element_x(&h, text), None, "the layout's element is deleted");
+}
+
+use crate::inuse::wheel_for_tests as wheel;
+
+#[test]
+fn a_backspace_held_from_another_pane_doesnt_delete_the_layouts_element() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    crate::inuse::use_for_tests(h.state_mut(), Pane::Other);
+    h.event(key(Key::Backspace, true, false, Modifiers::NONE));
+    steps(&mut h);
+    // In one frame: the wheel over the layout's window, a repeat, and the key let go.
+    h.input_mut().events.extend([
+        Event::PointerMoved(rect.center()),
+        wheel(),
+        key(Key::Backspace, true, true, Modifiers::NONE),
+        key(Key::Backspace, false, false, Modifiers::NONE),
+    ]);
+    steps(&mut h);
+    assert_eq!(crate::inuse::pane(h.state()), Pane::Layout);
+    assert!(element_x(&h, text).is_some(), "the element stays");
+}
+
+#[test]
+fn ctrl_d_held_from_the_map_and_let_go_on_the_layout_doesnt_duplicate() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let count = |h: &Harness<'static, RustGisApp>| {
+        let li = h.state().session.active_layout.unwrap();
+        h.state().session.project.layouts.get(li).map(|l| l.elements.len())
+    };
+    let before = count(&h);
+    let map = on_the_map(&h, rect);
+    click(&mut h, map);
+    h.state_mut().layout.selected = Some(text);
+    h.event(key(Key::D, true, false, Modifiers::COMMAND));
+    steps(&mut h);
+    // In one frame: the wheel over the layout's window, a repeat, and the key let go.
+    h.input_mut().events.extend([
+        Event::PointerMoved(rect.center()),
+        wheel(),
+        key(Key::D, true, true, Modifiers::COMMAND),
+        key(Key::D, false, false, Modifiers::COMMAND),
+    ]);
+    steps(&mut h);
+    assert_eq!(crate::inuse::pane(h.state()), Pane::Layout);
+    assert_eq!(count(&h), before, "the map's held Ctrl+D isn't the layout's");
+}
+
+#[test]
+fn an_arrow_a_shortcut_took_on_the_map_doesnt_take_the_layouts_arrow_with_it() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let map = on_the_map(&h, rect);
+    let x = element_x(&h, text).unwrap();
+    // Alt+Shift+→ (Indent) on the map, then, in the same frame, → in the layout's window.
+    let indent = Modifiers::ALT | Modifiers::SHIFT;
+    h.input_mut().events.extend([
+        Event::PointerMoved(map),
+        wheel(),
+        key(Key::ArrowRight, true, false, indent),
+        key(Key::ArrowRight, false, false, indent),
+        Event::PointerMoved(rect.center()),
+        wheel(),
+        key(Key::ArrowRight, true, false, Modifiers::NONE),
+        key(Key::ArrowRight, false, false, Modifiers::NONE),
+    ]);
+    steps(&mut h);
+    assert_eq!(element_x(&h, text), Some(x + super::NUDGE_MM), "the layout's arrow nudges once");
+}
+
+#[test]
+fn undo_in_the_layouts_window_and_in_model_designer_each_undo_their_own() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let x = element_x(&h, text).unwrap();
+    let li = h.state().session.active_layout.unwrap();
+    run(&mut h, "layout.update", json!({"layout": li, "element": text, "x": x + 10.0}));
+    run(&mut h, "layout.update", json!({"layout": li, "element": text, "x": x + 20.0}));
+    crate::modeldesigner::open(h.state_mut(), None).unwrap();
+    steps(&mut h);
+    let canvas = on_the_map(&h, rect);
+    // Undo over Model Designer's canvas, then, in the same frame, Undo in the layout's window.
+    h.input_mut().events.extend([
+        Event::PointerMoved(canvas),
+        wheel(),
+        key(Key::Z, true, false, Modifiers::COMMAND),
+        key(Key::Z, false, false, Modifiers::COMMAND),
+        Event::PointerMoved(rect.center()),
+        wheel(),
+        key(Key::Z, true, false, Modifiers::COMMAND),
+        key(Key::Z, false, false, Modifiers::COMMAND),
+    ]);
+    steps(&mut h);
+    assert_eq!(element_x(&h, text), Some(x + 10.0), "the project's last change alone is undone");
 }
