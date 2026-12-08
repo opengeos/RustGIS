@@ -353,6 +353,12 @@ loss_codes! {
         "The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).",
         "Give the coordinate system the coordinates are in (\"crs\" when adding the data, or Define Projection)."
     ),
+    AssumedBandColours => (
+        "assumed.band-colours",
+        Assumed,
+        "RustGIS chose bands for the RGB display of a raster with four or more bands because its metadata did not identify all three colour channels.",
+        "Choose the intended red, green and blue bands in the Symbology pane or with the Band Combination command."
+    ),
     AssumedEncoding => (
         "assumed.encoding",
         Assumed,

@@ -187,10 +187,11 @@ tries).
 A new raster layer with at least three colour or data bands opens as an RGB composite. RustGIS
 uses RGB colour interpretations or literal band names (Red, Green, Blue), including metadata in a
 GeoTIFF or its `.aux.xml` sidecar. It chooses the nearest central wavelengths in the visible
-red, green and blue ranges for channels without a name or interpretation. When the metadata does
-not identify all three channels, RustGIS fills them from the available bands and reports the
-mapping. With no colour information, bands 1, 2 and 3 are shown as red, green and blue. Band
-numbers in names such as B4 do not identify a colour.
+red, green and blue ranges for channels without a name or interpretation. RustGIS fills any
+remaining channels from the available bands. With no colour information, bands 1, 2 and 3 are
+shown as red, green and blue. For rasters with four or more bands, an assumed mapping is reported
+as [`assumed.band-colours`](loss-codes.md#assumed.band-colours). Band numbers in names such as B4
+do not identify a colour.
 
 A palette image uses its colour table, and a greyscale image with fewer than three data bands
 stretches its first band. An alpha band supplies transparency. For greyscale with 0 as white

@@ -436,6 +436,14 @@ The file does not say which coordinate system its coordinates are in, or says on
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
 
+### `assumed.band-colours` { #assumed.band-colours }
+
+RustGIS chose bands for the RGB display of a raster with four or more bands because its metadata did not identify all three colour channels.
+
+**Where you see it:** adding a raster with four or more bands and no explicit style when its band metadata leaves colour channels unidentified.
+
+**What to do:** Choose the intended red, green and blue bands in the Symbology pane or with the Band Combination command.
+
 ### `assumed.encoding` { #assumed.encoding }
 
 The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).

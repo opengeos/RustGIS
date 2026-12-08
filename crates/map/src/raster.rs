@@ -964,18 +964,21 @@ impl RasterLayer {
         }
     }
 
-    /// Reports an assumed mapping once, after the command has applied any saved style.
+    /// Reports an assumed mapping as a loss once, after the command has applied any saved style.
     pub fn assumed_rgb_unsaid(&mut self) -> Option<rustgis_data::loss::Note> {
         let NewRgb::Assumed([red, green, blue]) = self.new_rgb else { return None };
         self.new_rgb = NewRgb::Inactive;
         matches!(self.style.renderer, RasterRenderer::Rgb { red: r, green: g, blue: b } if (r, g, b) == (red, green, blue)).then(|| {
-            format!(
-                "its metadata does not identify all RGB channels, so bands {}, {}, and {} are shown as red, green, and blue",
-                red + 1,
-                green + 1,
-                blue + 1
+            use rustgis_data::loss::{LossCode, Note};
+            Note::loss(
+                LossCode::AssumedBandColours,
+                format!(
+                    "its metadata does not identify all RGB channels, so bands {}, {}, and {} are shown as red, green, and blue",
+                    red + 1,
+                    green + 1,
+                    blue + 1
+                ),
             )
-            .into()
         })
     }
 
@@ -3630,6 +3633,7 @@ impl RasterLayer {
 /// Maps three distinct channels, preferring explicit interpretations, literal descriptions
 /// and the TIFF RGB order before wavelengths. Each wavelength must be in its channel's visible
 /// interval, so infrared bands and additional bands of one colour cannot stand in for another.
+/// Three unlabelled bands keep the conventional RGB order and the existing silent default.
 fn default_rgb(raster: &Raster) -> Option<([usize; 3], bool)> {
     use rustgis_data::raster::RgbChannel::{self, Blue, Green, Red};
     let alpha = raster.color.alpha(raster.band_count()).map(|(band, _)| band);
@@ -3669,7 +3673,7 @@ fn default_rgb(raster: &Raster) -> Option<([usize; 3], bool)> {
                 .map(|(b, _)| b)
         };
     }
-    let assumed = selected.contains(&None);
+    let assumed = raster.band_count() >= 4 && selected.contains(&None);
     for i in 0..selected.len() {
         if selected[i].is_none() {
             selected[i] = if available(i, &selected) { Some(i) } else { (0..raster.band_count()).find(|b| available(*b, &selected)) };

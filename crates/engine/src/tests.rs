@@ -72068,6 +72068,7 @@ fn a_qgis_two_and_a_half_d_style_raises_a_projected_layer() {
 #[test]
 fn multiband_rasters_choose_an_rgb_default_when_added() {
     use base64::Engine;
+    use rustgis_data::loss::LossCode;
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, RgbChannel, geotiff};
     use rustgis_map::raster::{RasterRenderer, Stretch};
 
@@ -72098,6 +72099,7 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
             rgb(2, 0, 1),
             false,
         ),
+        ("UnlabelledThree", tiff(3, ColorHint::Gray, &[], &[], &[]), rgb(0, 1, 2), false),
         ("Unlabelled", tiff(4, ColorHint::Gray, &[], &[], &[]), rgb(0, 1, 2), true),
         ("Numbered", tiff(4, ColorHint::Gray, &["B1", "B2", "B3", "B4"], &[], &[]), rgb(0, 1, 2), true),
     ] {
@@ -72110,7 +72112,7 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
         if assumed {
             assert_eq!(assumed_notes.len(), 1, "{name}");
             assert_eq!(assumed_notes[0].text, format!("{name}: {note}"));
-            assert_eq!(assumed_notes[0].loss(), None);
+            assert_eq!(assumed_notes[0].loss(), Some(LossCode::AssumedBandColours));
             assert!(!assumed_notes[0].error);
         } else {
             assert!(assumed_notes.is_empty(), "{name}: {assumed_notes:?}");
@@ -72177,6 +72179,7 @@ fn multiband_rasters_use_pam_colours_on_local_add() {
 
 #[test]
 fn multiband_rasters_choose_and_report_rgb_when_the_overview_lands() {
+    use rustgis_data::loss::LossCode;
     use rustgis_data::raster::cog::{Example, example_with};
     use rustgis_map::raster::RasterRenderer;
     let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() }));
@@ -72189,7 +72192,7 @@ fn multiband_rasters_choose_and_report_rgb_when_the_overview_lands() {
     s.notice_landed_rasters();
     let notes: Vec<_> = s.notices.iter().filter(|n| n.text.starts_with("Cloud: its metadata does not identify all RGB")).collect();
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].loss(), None);
+    assert_eq!(notes[0].loss(), Some(LossCode::AssumedBandColours));
 }
 
 #[test]
