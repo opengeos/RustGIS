@@ -135,7 +135,7 @@ impl Writer {
     }
 
     pub(super) fn resume(&mut self, dir: &Path, offset: u64) -> Result<(), String> {
-        let changed = || "the saved changes changed while they were being restored".to_string();
+        let changed = || tl!("the saved changes were modified while RustGIS was restoring them").to_string();
         let file = self.file.as_mut().ok_or_else(changed)?;
         if file.seek(io::SeekFrom::End(0)).map_err(|e| e.to_string())? != self.bytes {
             return Err(changed());
@@ -148,7 +148,7 @@ impl Writer {
         }
         let marker = serde_json::to_vec(&Resume { resume_offset: offset }).map_err(|e| e.to_string())?;
         if marker.len() as u64 + 1 > FILE_BYTES.saturating_sub(self.bytes) {
-            return Err("the recovery journal reached 64 MiB".into());
+            return Err(tl!("the record of your changes is full").to_string());
         }
         if !self.append(dir, &marker)? {
             return Err(changed());
@@ -212,7 +212,8 @@ impl Writer {
             return Ok(());
         }
         self.stopped = true;
-        let file = self.gap.as_mut().ok_or_else(|| io::Error::other("the gap record could not be opened"))?;
+        let file =
+            self.gap.as_mut().ok_or_else(|| io::Error::other(tl!("couldn't open the record of which changes are missing").to_string()))?;
         file.rewind()?;
         file.write_all(&self.position.to_le_bytes())?;
         file.sync_all()?;
@@ -227,7 +228,10 @@ impl Writer {
             return Ok(false);
         }
         if self.stopped {
-            return self.stop().map(|()| false).map_err(|e| format!("the gap is not on disk: {e}"));
+            return self
+                .stop()
+                .map(|()| false)
+                .map_err(|e| crate::i18n::fmt("couldn't record which changes are missing. {error}", &[("error", &e.to_string())]));
         }
         self.append_inner(dir, bytes).map(|()| true).map_err(|error| {
             if let Err(gap) = self.stop() {
@@ -241,9 +245,9 @@ impl Writer {
         self.start(dir)?;
         let size = bytes.len() as u64 + 1;
         if size > FILE_BYTES.saturating_sub(self.bytes) {
-            return Err(io::Error::other("the recovery journal reached 64 MiB"));
+            return Err(io::Error::other(tl!("the record of your changes is full").to_string()));
         }
-        let file = self.file.as_mut().ok_or_else(|| io::Error::other("the journal file was not opened"))?;
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other(tl!("couldn't open the record of your changes").to_string()))?;
         file.write_all(bytes)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
@@ -478,7 +482,7 @@ mod tests {
         writer.append(dir, b"{}").unwrap();
         writer.bytes = FILE_BYTES;
         let error = writer.append(dir, b"{\"edit\":2}").unwrap_err();
-        assert!(error.contains("64 MiB"));
+        assert_eq!(error, "the record of your changes is full");
         writer.append(dir, b"{\"edit\":3}").unwrap();
         assert_eq!(writer.anchor(dir, 0).position, 1);
         let text = std::fs::read_to_string(path(dir, anchor.id)).unwrap();

@@ -114,14 +114,13 @@ Saving clears it.
 If RustGIS crashes, is closed by the system or loses power, the next launch asks **Restore unsaved
 changes?**
 
-- **Restore** opens the work unsaved, under its file's name, so **Save** writes it back to that
-  file. RustGIS warns you if the file was changed since. A project that was never saved stays
-  untitled. **Cancel** while it restores keeps what is back so far, and **Undo** steps back
-  through the restored changes. If some changes can't be restored, do the step RustGIS names, and
-  any after it, again. If it names no step, do your last changes again. **Messages** says why,
+- **Restore** opens the work unsaved. **Save** writes it back to its project file when Restore
+  keeps that file. A separate recovered copy or a project that was never saved has no file,
+  so **Save** asks where to write it. **Cancel** while it restores keeps what is back so far,
+  and **Undo** steps back through the restored changes. If some changes can't be restored,
+  do the step RustGIS names, and any after it, again. If it names no step, do your last changes again. **Messages** says why,
   such as a step that used a password or other private detail, or read or wrote outside the project.
   Copies skipped because they are damaged or need a newer version stay on disk.
-  If the original file changes while restoring, **Save** asks for a new destination.
 - **Discard** deletes the copy.
 - **Later** keeps the copy for the next launch.
 
