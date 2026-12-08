@@ -17,8 +17,9 @@ and for moving data between formats, where an error of a metre or less is invisi
 It isn't yet a tool for survey-grade work. Positions that must hold to the centimetre need checking
 against a reference before you rely on them. That includes cadastral boundaries, engineering
 layouts, GNSS observations in a frame that moves with the ground, and anything that depends on
-heights. The limits below are the reason, and RustGIS says when it meets one: run with `--strict`,
-or watch for the notices, to stop on any loss instead of carrying on. Keeping your source files as
+heights. The limits below are the reason, and RustGIS says when it meets one: the app shows a
+notice for each, and on the command line `rustgis-cli run --strict` stops at the first loss you
+haven't allowed ([Command line](../cli.md)). Keeping your source files as
 the record, rather than a RustGIS export, also keeps those uses open.
 
 ## Where coordinates are kept
@@ -119,10 +120,12 @@ projected system for the area, or add vertices first.
 
 Areas, lengths, perimeters and distances on the Earth are measured on the WGS 84 ellipsoid, by
 Karney's geodesic algorithms, through geographiclib-rs, a port of GeographicLib's. Measure, `$area`
-and `$length`, the attribute table's Calculate Geometry, the Calculate Geometry Attributes tool,
-Mensuration, Spatial Join's largest overlap and the network tools agree for the same feature,
-except a ring that winds around a pole: the others measure the region it traces, and the Calculate
-Geometry Attributes tool the smaller polar cap ([Analysis](analysis.md#geoprocessing-tools)).
+and `$length`, the attribute table's Calculate Geometry, Mensuration, Spatial Join's largest
+overlap and the network tools agree for the same feature. The Calculate Geometry Attributes tool
+does too, except for a ring that winds around a pole, which it measures as the smaller polar cap
+where the others measure the region the ring traces. A ring through both poles bounds no single
+region, so Calculate Geometry, Calculate Geometry Attributes and Spatial Join's largest overlap
+refuse it ([Analysis](analysis.md#geoprocessing-tools)).
 
 The exceptions:
 
