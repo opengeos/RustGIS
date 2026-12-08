@@ -12042,6 +12042,19 @@ fn opening_says_which_label_expressions_it_dropped() {
     assert!(s.losses_given().is_empty(), "{:?}", s.losses_given());
 }
 
+/// A `LabelBy` also reads from a positional array: an over-long expression there is counted
+/// as one, matching the reader's `serde_json::Value` form.
+#[test]
+fn opening_says_an_over_long_expression_in_a_positional_label_by() {
+    let mut project: Value = serde_json::from_str(&serde_json::to_string(&world().project).unwrap()).unwrap();
+    let long = "x".repeat(rustgis_data::query::MAX_LEN + 1);
+    project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null]);
+    let s = Session::new(Project::from_json(&project.to_string()).unwrap());
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("1 label expression(s) longer than 10000 characters dropped"), "{said:?}");
+}
+
 /// How much of its line a fitted label is spread over (#2265): `stretch` on the text symbol,
 /// brought into 0.1 to 1, null for the default, junk refused, and kept with the project (one
 /// that doesn't read is none, and opening says so with a count; in range or null says nothing).
