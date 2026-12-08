@@ -78,7 +78,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // A pane in a window of its own isn't in the right pane too: put in view some other way, its
     // window comes forward instead.
     if let Some(right) = app.ui.right.filter(|r| app.ui.pane_out(*r)) {
-        app.ui.right = app.ui.right_open.iter().copied().find(|p| *p != right);
+        app.ui.right = app.ui.right_open.iter().copied().find(|p| !app.ui.pane_out(*p));
         app.ui.open_right(right);
     }
     // The pane in view always has its tab, however it was set.
@@ -125,8 +125,14 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
 /// Only the open panes are looked through (closing one that isn't open does nothing), so a new
 /// right pane needs nothing here.
 pub(crate) fn close_pane_of(app: &mut RustGisApp, id: &str) -> bool {
-    if !id.starts_with("ui.pane.") {
+    if !id.starts_with("ui.pane.") || id == "ui.pane.window" {
         return false;
+    }
+    // In a window of its own: the window closes, and the pane with it.
+    if let Some(pane) = crate::panewindow::PANES.iter().map(|(p, _)| *p).find(|p| right_title(*p).1 == id)
+        && crate::panewindow::close(app, pane)
+    {
+        return true;
     }
     // Details is the Layer Properties pane on its Source tab (#1803): closing it closes that pane.
     let id = if id == "ui.pane.details" { "ui.pane.layerProperties" } else { id };

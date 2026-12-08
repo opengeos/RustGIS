@@ -5077,7 +5077,10 @@ impl RustGisApp {
             "ui.pane.geoprocessing" => toggle_right(&mut self.ui, RightPane::Geoprocessing),
             "ui.pane.symbology" => {
                 // Showing its tab already open needs no layer.
-                if self.session.active_layer.is_none() && !self.ui.right_open.contains(&RightPane::Symbology) {
+                if self.session.active_layer.is_none()
+                    && !self.ui.right_open.contains(&RightPane::Symbology)
+                    && !self.ui.pane_out(RightPane::Symbology)
+                {
                     return Err("select a layer in the Layers pane first".into());
                 }
                 toggle_right(&mut self.ui, RightPane::Symbology)
@@ -5148,7 +5151,7 @@ impl RustGisApp {
                     None => None,
                 };
                 // Showing its tab already open needs no layer.
-                if given.is_some() || !self.ui.right_open.contains(&RightPane::Labeling) {
+                if given.is_some() || !(self.ui.right_open.contains(&RightPane::Labeling) || self.ui.pane_out(RightPane::Labeling)) {
                     match given.or(self.session.active_layer).and_then(|id| self.session.map().layer(id)) {
                         None => return Err("select a layer in the Layers pane first".into()),
                         Some(l) if l.is_raster() => return Err("labels are drawn for feature layers, not rasters".into()),
@@ -5178,7 +5181,8 @@ impl RustGisApp {
                 };
                 let layer = given.or(self.session.active_layer).and_then(|id| self.session.map().layer(id));
                 // Showing its tab already open needs no layer.
-                if (given.is_some() || tab.is_some() || !self.ui.right_open.contains(&RightPane::LayerProperties)) && layer.is_none() {
+                let open = self.ui.right_open.contains(&RightPane::LayerProperties) || self.ui.pane_out(RightPane::LayerProperties);
+                if (given.is_some() || tab.is_some() || !open) && layer.is_none() {
                     return Err("select a layer in the Layers pane first".into());
                 }
                 if tab.is_some_and(layerprops::Topic::feature_only) && layer.is_some_and(|l| l.is_raster()) {
@@ -6516,7 +6520,8 @@ impl RustGisApp {
                 } else if let Some(n) = p.get("load").and_then(Value::as_str) {
                     let set = self.ui.pane_sets.iter().find(|x| x.0 == n).cloned().ok_or_else(|| format!("no pane set '{n}'"))?;
                     (self.ui.left, self.ui.right, self.ui.tab) = (set.1, set.2, ribbon::current_tab(&set.3).to_string());
-                    self.ui.right_open = set.4;
+                    // A pane in its window keeps it: no tab for it too.
+                    self.ui.right_open = set.4.into_iter().filter(|p| !self.ui.pane_out(*p)).collect();
                     // The pane in view is one of the tabs.
                     if let Some(pane) = set.2 {
                         self.ui.open_right(pane);

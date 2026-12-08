@@ -65,7 +65,7 @@ impl Part for Script {
     }
 
     fn moved(app: &mut RustGisApp, out: bool) {
-        detach::move_tab(app, RightPane::Script, out, |app| &mut app.workflow.script_window.tab);
+        detach::move_tab(app, RightPane::Script, out, |app| &mut app.workflow.script_window);
     }
 }
 

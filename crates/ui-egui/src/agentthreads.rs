@@ -1278,6 +1278,25 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_whose_pane_is_in_its_window_goes_on() {
+        let mut app = RustGisApp::with_sample();
+        app.relay = Some(rustgis_assistant::relay::Relay::start(0).unwrap());
+        app.run("ui.pane.window", serde_json::json!({"pane": "Assistant", "detached": true})).unwrap();
+        app.ui.pane_windows[0].out = true;
+        let mut pane = Pane::new(AgentSpec::from_id("goose").unwrap(), app.session.opened);
+        let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+        pane.starting = Some(Starting { cancelled: Arc::default(), result: receiver, message: "Waiting".into() });
+        app.assistant.threads.pane = Some(pane);
+        assert_eq!(app.ui.right, None);
+        stop_unavailable_pane(&mut app);
+        assert!(app.assistant.threads.pane.as_ref().is_some_and(Pane::live), "the pane shows in its window");
+        // Back in no pane at all, it stops.
+        app.ui.pane_windows[0].out = false;
+        stop_unavailable_pane(&mut app);
+        assert!(!app.assistant.threads.pane.as_ref().is_some_and(Pane::live));
+    }
+
+    #[test]
     fn closing_the_pane_releases_queued_delegation_reports() {
         use rustgis_assistant::{Agent, Config, Entry, HttpResponse, Step, provider::Pause};
         use serde_json::json;

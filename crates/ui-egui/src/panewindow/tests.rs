@@ -272,7 +272,81 @@ fn the_panes_windows_are_read_back_from_the_settings() {
     assert!(!app.ui.pane_out(RightPane::Bookmarks));
     // Asked to check its place against the monitors before it opens.
     assert!(app.wants_monitors());
-    // In its window, the Assistant pane is shown, though not in the right pane: its agent isn't
-    // stopped as one whose pane closed.
+    // In its window, the Assistant pane is shown, though not in the right pane.
     assert!(app.ui.shows(RightPane::Assistant) && app.ui.right.is_none());
+}
+
+#[test]
+fn closing_a_pane_in_its_window_closes_the_window_and_leaves_no_tab() {
+    let mut h = harness(true);
+    run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
+    // A tab's ✕, a script or an assistant closing it.
+    run(&mut h, "ui.pane.bookmarks", json!({"close": true}));
+    assert!(!h.state().ui.pane_out(RightPane::Bookmarks));
+    assert_eq!(h.state().ui.right_open, vec![RightPane::History]);
+    let passes = WINDOWS.with_borrow(|w| w.passes.get(&viewport::<BOOKMARKS>()).copied());
+    steps(&mut h);
+    assert_eq!(WINDOWS.with_borrow(|w| w.passes.get(&viewport::<BOOKMARKS>()).copied()), passes, "no window");
+    // Opened again, it is a tab, and a later move back is as before.
+    run(&mut h, "ui.pane.bookmarks", Value::Null);
+    assert_eq!(h.state().ui.right, Some(RightPane::Bookmarks));
+    run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
+    run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": false}));
+    assert!(h.state().ui.right_open.contains(&RightPane::Bookmarks));
+}
+
+#[test]
+fn a_pane_set_with_panes_in_their_windows_gives_them_no_tab() {
+    let mut h = harness(true);
+    run(&mut h, "ui.paneSet", json!({"save": "two"}));
+    run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
+    run(&mut h, "ui.pane.window", json!({"pane": "History", "detached": true}));
+    run(&mut h, "ui.paneSet", json!({"load": "two"}));
+    // Both stay in their windows, and the right pane draws neither.
+    assert!(h.state().ui.right_open.is_empty(), "{:?}", h.state().ui.right_open);
+    assert_eq!(h.state().ui.right, None);
+    assert!(!drawn_in_main(&h).iter().any(|t| t == FILTER));
+    assert!(h.state().ui.pane_out(RightPane::Bookmarks) && h.state().ui.pane_out(RightPane::History));
+}
+
+#[test]
+fn a_pane_that_needs_a_layer_opens_its_window_without_one() {
+    let mut h = harness(true);
+    h.state_mut().ui.open_right(RightPane::Symbology);
+    run(&mut h, "ui.pane.window", json!({"pane": "Symbology", "detached": true}));
+    h.state_mut().session.active_layer = None;
+    WINDOWS.with_borrow_mut(|w| w.asked.clear());
+    for cmd in ["ui.pane.symbology", "ui.pane.labeling", "ui.pane.layerProperties"] {
+        let pane = if cmd == "ui.pane.symbology" { "Symbology" } else { cmd.trim_start_matches("ui.pane.") };
+        if cmd != "ui.pane.symbology" {
+            run(&mut h, "ui.pane.window", json!({"pane": pane, "detached": true}));
+        }
+        run(&mut h, cmd, Value::Null);
+    }
+    assert!(h.state().ui.pane_out(RightPane::Symbology) && h.state().ui.pane_out(RightPane::LayerProperties));
+    assert!(WINDOWS.with_borrow(|w| w.asked.iter().any(|(_, c)| *c == ViewportCommand::Focus)));
+}
+
+#[test]
+fn turning_the_assistant_off_closes_its_window_and_keeps_it_from_one() {
+    let mut h = harness(true);
+    run(&mut h, "ui.pane.window", json!({"pane": "Assistant", "detached": true}));
+    assert!(h.state().ui.pane_out(RightPane::Assistant));
+    run(&mut h, "extension.enable", json!({"id": "assistant", "enabled": false}));
+    assert!(!h.state().ui.pane_out(RightPane::Assistant));
+    assert!(!h.state().ui.right_open.contains(&RightPane::Assistant));
+    let why = h.state_mut().run("ui.pane.window", json!({"pane": "Assistant", "detached": true})).unwrap_err();
+    assert!(why.contains("extension, which is off"), "{why}");
+    assert!(!h.state().ui.pane_out(RightPane::Assistant));
+}
+
+#[test]
+fn in_the_touch_interface_a_pane_out_from_the_settings_opens_as_a_pane() {
+    let mut h = harness(true);
+    h.state_mut().ui.pane_windows[BOOKMARKS].out = true;
+    h.state_mut().chrome = Some(|_, _| {});
+    steps(&mut h);
+    assert!(!h.state().ui.pane_out(RightPane::Bookmarks));
+    h.state_mut().ui.open_right(RightPane::Bookmarks);
+    assert_eq!(h.state().ui.right, Some(RightPane::Bookmarks));
 }

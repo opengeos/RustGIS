@@ -629,7 +629,8 @@ monitor: a system window on the desktop, a window inside the app in the browser.
 the right pane, and with no other tab open the map takes the room. Several panes can be out at
 once, each in its own window. It is the same pane, not a copy: a symbology change made in its
 window shows on the map at once. **Attach**, at the top of the window, or closing the window, puts
-the pane back as a tab where it was. `ui.pane.window` does either:
+the pane back as a tab, where it was among the others (last, after a restart). Closing the pane
+(its command with `{"close": true}`) closes its window, with no tab. `ui.pane.window` does either:
 `{"pane": "Symbology", "detached": true}` or `false`, and without `"detached"` the other of the
 two. The panes that go to a window are **AI Assistant** (`Assistant`), **Symbology**,
 **Labeling**, **Tools** (`Geoprocessing`), **Layer Properties** (`LayerProperties`),
@@ -641,7 +642,9 @@ Directions, Workflows, Web Data, Format, Time Series, Script, which has its own 
 plugin's panel) stay in the right pane.
 
 Opening a pane that is in its window, from the ribbon or Command Search, brings its window forward
-instead of opening a tab. In the desktop window the shortcuts with Ctrl (⌘) work as in the app and
+instead of opening a tab, even with no layer selected for Symbology, Labeling or Layer Properties.
+A saved pane set gives no tab to a pane that is in its window. Turning the AI Assistant extension
+off closes its window. In the desktop window the shortcuts with Ctrl (⌘) work as in the app and
 other keys stay in the window. A modal dialog, a question or the command search comes up in the
 main window, which comes forward; the pane's window waits, greyed, and says why. Which panes are
 out, and where each desktop window was and how large, are kept in your settings, not in the

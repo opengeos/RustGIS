@@ -82,6 +82,8 @@ pub(crate) struct Detached {
     pub(crate) forward: bool,
     /// Where the part's tab was among the right pane's, to put it back there.
     pub(crate) tab: Option<usize>,
+    /// The part comes back closed: its tab doesn't open again (a pane closed while in its window).
+    pub(crate) closing: bool,
     /// The part had the keys when it began to wait for the main window, which gives them back.
     refocus: bool,
     /// What the main window had up as the window's last pass ended: what comes up between two, a
@@ -549,15 +551,19 @@ fn opens(w: &Detached) -> bool {
 }
 
 /// A right pane going to its window (`out`) or coming back: its tab closes, and comes back where
-/// it was among the others.
-pub(crate) fn move_tab(app: &mut RustGisApp, pane: crate::RightPane, out: bool, tab: fn(&mut RustGisApp) -> &mut Option<usize>) {
+/// it was among the others, unless the pane was closed in its window.
+pub(crate) fn move_tab(app: &mut RustGisApp, pane: crate::RightPane, out: bool, state: fn(&mut RustGisApp) -> &mut Detached) {
     if out {
-        *tab(app) = app.ui.right_open.iter().position(|p| *p == pane);
+        state(app).tab = app.ui.right_open.iter().position(|p| *p == pane);
         app.ui.close_right(pane);
         return;
     }
+    if std::mem::take(&mut state(app).closing) {
+        state(app).tab = None;
+        return;
+    }
     app.ui.open_right(pane);
-    if let (Some(was), Some(now)) = (tab(app).take(), app.ui.right_open.iter().position(|p| *p == pane)) {
+    if let (Some(was), Some(now)) = (state(app).tab.take(), app.ui.right_open.iter().position(|p| *p == pane)) {
         let moved = app.ui.right_open.remove(now);
         app.ui.right_open.insert(was.min(app.ui.right_open.len()), moved);
     }

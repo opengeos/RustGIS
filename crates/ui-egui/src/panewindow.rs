@@ -103,7 +103,7 @@ impl<const I: usize> Part for PaneWindow<I> {
     }
 
     fn moved(app: &mut RustGisApp, out: bool) {
-        detach::move_tab(app, PANES[I].0, out, |app| &mut app.ui.pane_windows[I].tab);
+        detach::move_tab(app, PANES[I].0, out, |app| &mut app.ui.pane_windows[I]);
     }
 }
 
@@ -142,6 +142,12 @@ pub(crate) fn command(app: &mut RustGisApp, params: &Value) -> Result<(), String
         return Err(tl!("A pane goes to a window of its own only in the desktop interface.").to_string());
     }
     let given = params.get("pane").and_then(Value::as_str).unwrap_or_default();
+    // The AI Assistant's pane goes nowhere while its extension is off, as its own command says.
+    if given.eq_ignore_ascii_case("Assistant")
+        && let Some(why) = app.session.extensions().blocks(crate::panes::right_title(RightPane::Assistant).1)
+    {
+        return Err(why);
+    }
     let Some(i) = PANES.iter().position(|(_, key)| key.strip_prefix("pane.").is_some_and(|n| n.eq_ignore_ascii_case(given))) else {
         let names: Vec<&str> = PANES.iter().filter_map(|(_, key)| key.strip_prefix("pane.")).collect();
         return Err(crate::i18n::fmt("\"pane\" is one of {names}", &[("names", &names.join(", "))]));
@@ -149,8 +155,23 @@ pub(crate) fn command(app: &mut RustGisApp, params: &Value) -> Result<(), String
     for_pane!(i, detach::command, app, params)
 }
 
+/// Closes pane `pane`'s window, if it is in one: it goes back without its tab. Whether it was.
+pub(crate) fn close(app: &mut RustGisApp, pane: RightPane) -> bool {
+    let Some(i) = index(pane).filter(|_| app.ui.pane_out(pane)) else { return false };
+    if let Some(w) = app.ui.pane_windows.get_mut(i) {
+        w.closing = true;
+    }
+    for_pane!(i, detach::attach, app);
+    true
+}
+
 /// The panes' windows, while they are out, and then the moves asked for.
 pub(crate) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
+    // The touch interface has no pane windows: one out from the settings shows as a pane there.
+    if app.chrome.is_some() {
+        app.ui.pane_windows.iter_mut().for_each(|w| w.out = false);
+        return;
+    }
     for i in 0..COUNT {
         for_pane!(i, detach::show, app, ctx);
     }
