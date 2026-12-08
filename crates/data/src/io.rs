@@ -2308,6 +2308,7 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                 if let Some(error) = scan.refused.take() {
                     return Err(error);
                 }
+                scan.summary.members = members;
                 // Only the returned root members remain live. The sink's running
                 // total also included the deserializer's now-released key scratch.
                 scan.direct.make_room(limit, geojson_object_bytes(&rest).saturating_add(allocation_block(name.len())));
@@ -2317,7 +2318,7 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                     scan.direct = DirectGeoJson::Off;
                 }
                 if let DirectGeoJson::Building(columns) = scan.direct {
-                    let skipped = scan.summary.skipped;
+                    let mut report = geojson_report(scan.summary.skipped, &scan.summary.members);
                     drop(scan.summary);
                     drop(scan.ranges);
                     let mut ds = Dataset::new(
@@ -2326,8 +2327,6 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                         columns.fields,
                     );
                     ds.features = columns.builder.finish();
-                    let mut report = geojson_report(skipped);
-                    members.report(&mut report.messages);
                     let declared = declared_crs(&rest, &mut report.messages)?;
                     return settle_geojson(ds, report, declared, columns.zm);
                 }
@@ -2337,9 +2336,7 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                         .map(|value| (GeoJsonRow::Raw(value), 0))
                         .ok_or_else(|| DataError::Format("GeoJSON: a feature could not be read a second time".into()))
                 });
-                let (ds, mut report) = finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)?;
-                members.report(&mut report.messages);
-                Ok((ds, report))
+                finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)
             }
             Some(_) => {
                 drop(scan);
@@ -2582,22 +2579,29 @@ pub(crate) struct FeatureMembers {
 impl FeatureMembers {
     pub(crate) fn record(&mut self, count: u64) {
         if let Some(previous) = self.last.replace(count) {
-            self.dropped = Some(self.dropped.unwrap_or(0) + previous);
+            self.dropped = Some(self.dropped.unwrap_or(0).saturating_add(previous));
         }
     }
 
-    pub(crate) fn report(&self, notes: &mut crate::loss::Notes) {
+    pub(crate) fn report(&self, skipped: usize, notes: &mut crate::loss::Notes) {
         use crate::loss::{LossCode, Note};
-        let Some(dropped) = self.dropped else { return };
-        let message = "Repeated GeoJSON \"features\" member: kept the last member";
-        notes.insert(
-            0,
-            match dropped {
-                0 => Note::plain(message),
-                1 => Note::loss(LossCode::DroppedFeature, format!("{message} and dropped 1 earlier feature")),
-                n => Note::loss(LossCode::DroppedFeature, format!("{message} and dropped {n} earlier features")),
-            },
-        );
+
+        let Some(dropped) = self.dropped else {
+            if skipped > 0 {
+                notes.push(Note::loss(LossCode::DroppedFeature, format!("{skipped} features had unreadable geometry")));
+            }
+            return;
+        };
+        let mut message = "Repeated GeoJSON \"features\" member: kept the last member".to_string();
+        if dropped > 0 {
+            let suffix = if dropped == 1 { "" } else { "s" };
+            message.push_str(&format!(" and dropped {dropped} earlier feature{suffix}"));
+        }
+        if skipped > 0 {
+            let suffix = if skipped == 1 { "" } else { "s" };
+            message.push_str(&format!(". {skipped} feature{suffix} had unreadable geometry"));
+        }
+        notes.push(if dropped > 0 || skipped > 0 { Note::loss(LossCode::DroppedFeature, message) } else { Note::plain(message) });
     }
 }
 
@@ -3606,6 +3610,7 @@ struct CollectionSummary {
     schema: Schema,
     kept: usize,
     skipped: usize,
+    members: FeatureMembers,
 }
 
 impl CollectionSummary {
@@ -3774,8 +3779,8 @@ fn finish_geojson<'a>(
     initial_rows: usize,
     rows: impl Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>,
 ) -> Result<(Dataset, ReadReport)> {
-    let CollectionSummary { schema, kept, skipped } = summary;
-    let mut report = geojson_report(skipped);
+    let CollectionSummary { schema, kept, skipped, members } = summary;
+    let mut report = geojson_report(skipped, &members);
     let width = schema.order.len();
     // Every feature gets a cell for every field, those it lacks too: many features with
     // properties spread over many fields would take far more than the file. Refused when the
@@ -3869,13 +3874,9 @@ fn finish_geojson<'a>(
     settle_geojson(ds, report, declared, zm)
 }
 
-fn geojson_report(skipped: usize) -> ReadReport {
+fn geojson_report(skipped: usize, members: &FeatureMembers) -> ReadReport {
     let mut report = ReadReport { skipped, ..ReadReport::default() };
-    if skipped > 0 {
-        report
-            .messages
-            .push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{skipped} features had unreadable geometry")));
-    }
+    members.report(skipped, &mut report.messages);
     report
 }
 
@@ -10616,6 +10617,30 @@ mod tests {
         );
         assert_eq!(layer.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["keep"]);
         assert_eq!(layer.features.value(0, 0), &Value::Int(2));
+    }
+
+    #[test]
+    fn geojson_reports_overwritten_and_unreadable_features_together() {
+        use crate::source::{FeatureSource, geojson::GeoJsonSource};
+
+        let text = r#"{"type":"FeatureCollection","features":[{},{}],"features":[{"geometry":{"type":"Invalid"}},{"geometry":null}]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.geojson");
+        std::fs::write(&path, text).unwrap();
+
+        let (_, eager) = read_path(&path).unwrap();
+        let (_, paste) = read_geojson_with_limit(text, "points", 16 << 10).unwrap();
+        let buffered = GeoJsonSource::open_with(&path, "points", 0).unwrap();
+        let in_memory = GeoJsonSource::open_with(&path, "points", u64::MAX).unwrap();
+        for notes in [&eager.messages, &paste.messages, &buffered.info().notes, &in_memory.info().notes] {
+            let losses = notes.iter().filter(|note| note.loss == Some(crate::loss::LossCode::DroppedFeature));
+            assert_eq!(
+                losses.map(|note| note.as_str()).collect::<Vec<_>>(),
+                [
+                    "Repeated GeoJSON \"features\" member: kept the last member and dropped 2 earlier features. 1 feature had unreadable geometry"
+                ]
+            );
+        }
     }
 
     #[test]

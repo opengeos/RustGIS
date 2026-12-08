@@ -245,13 +245,7 @@ impl GeoJsonSource {
             return Err(DataError::Unsupported("only GeoJSON FeatureCollections are read in place".into()));
         }
         let mut notes = crate::loss::Notes::new();
-        members.report(&mut notes);
-        if scan.skipped > 0 {
-            notes.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedFeature,
-                format!("{} features had unreadable geometry", scan.skipped),
-            ));
-        }
+        members.report(scan.skipped, &mut notes);
         let reproject = Reproject::known(declared_crs(&rest, &mut notes)?);
         // The declaration may come after the features, so only now can each be tried: those with
         // a place the declared system can't give in longitude/latitude are counted and said, and
