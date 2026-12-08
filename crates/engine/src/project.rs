@@ -2355,11 +2355,17 @@ impl Project {
         held: Option<Reach>,
         defer_point_clouds: bool,
     ) -> Result<(Project, Named, Option<rustgis_data::provenance::FileStamp>), String> {
-        use std::io::Read;
+        use std::io::{self, Read};
         let mut stamp = None;
         let (project, named) = Self::load_with_reader(path, held, defer_point_clouds, |path, max| {
             let mut hash = rustgis_data::provenance::FileHash::default();
-            let (bytes, file, before) = read_file_and_handle(path, max, |reader, bytes| hash.track(reader).read_to_end(bytes))?;
+            let (bytes, file, before) = read_file_and_handle(path, max, |reader, bytes, size| {
+                // Give the hashing reader the handle's size up front. Leave room for the
+                // EOF check so reading an unchanged file doesn't grow the parser buffer.
+                let capacity = usize::try_from(size.saturating_add(1)).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                bytes.try_reserve_exact(capacity).map_err(io::Error::other)?;
+                hash.track(reader).read_to_end(bytes)
+            })?;
             if read_revision_matches(&file, &before, bytes.len() as u64) {
                 stamp = hash.stamp(&before);
             }
@@ -2444,7 +2450,7 @@ pub(crate) fn read_in_place(m: &mut Map) {
 /// Reading stops a byte past `max`, so a file growing as it is read can't exhaust memory either.
 pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    read_file_and_handle(path, max, |mut reader, bytes| reader.read_to_end(bytes)).map(|(bytes, _, _)| bytes)
+    read_file_and_handle(path, max, |mut reader, bytes, _| reader.read_to_end(bytes)).map(|(bytes, _, _)| bytes)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2456,7 +2462,7 @@ fn read_revision_matches(file: &std::fs::File, before: &std::fs::Metadata, size:
 fn read_file_and_handle(
     path: &Path,
     max: u64,
-    read: impl FnOnce(std::io::Take<&std::fs::File>, &mut Vec<u8>) -> std::io::Result<usize>,
+    read: impl FnOnce(std::io::Take<&std::fs::File>, &mut Vec<u8>, u64) -> std::io::Result<usize>,
 ) -> Result<(Vec<u8>, std::fs::File, std::fs::Metadata), String> {
     use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2478,7 +2484,7 @@ fn read_file_and_handle(
     if meta.len() > max {
         return Err(too_large());
     }
-    read((&file).take(max.saturating_add(1)), &mut bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    read((&file).take(max.saturating_add(1)), &mut bytes, meta.len()).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() as u64 > max {
         return Err(too_large());
     }
