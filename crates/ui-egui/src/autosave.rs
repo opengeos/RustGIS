@@ -2298,7 +2298,7 @@ mod folder {
             let mut harness =
                 egui_kittest::Harness::builder().allow_missing_glyphs().build_ui_state(|ui, app| super::super::offer(app, ui.ctx()), app);
             harness.get_by_role_and_label(egui::Role::Button, "Restore").click();
-            harness.run();
+            harness.step();
             let app = harness.state_mut();
             wait_for_restore(app);
             assert_eq!(app.session.project.name, "Unsaved survey");
