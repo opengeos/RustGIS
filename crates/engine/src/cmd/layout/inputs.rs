@@ -84,6 +84,24 @@ pub(in crate::cmd::layout) fn series_page_inputs(input: &crate::cmd::InputContex
 }
 /// Collects only the selectors the requested surround validates, including chart field precedence.
 pub(in crate::cmd::layout) fn element_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
+    let mut inputs = element_reads(input, p)?;
+    if ps(p, "kind") != Some("profile") {
+        bind_picture_file(&mut inputs, p, ps(p, "kind") == Some("picture"))?;
+    }
+    Ok(inputs)
+}
+
+/// Lists the only file a layout element reads, a picture's `path`, so Full access runs an element
+/// added or changed without one instead of asking about files it can't list. A profile samples its
+/// raster layer and stays unlisted.
+fn bind_picture_file(inputs: &mut crate::cmd::Inputs, p: &Value, picture: bool) -> Result<(), String> {
+    let path = if picture { picture::picture_path_param(p)?.map(std::path::PathBuf::from) } else { None };
+    inputs.file_given = path.clone();
+    inputs.file_places = Some(path.into_iter().collect());
+    Ok(())
+}
+
+fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     let s = input;
     let kind = ps(p, "kind").ok_or("kind is required")?;
     // A profile reads the raster it draws (#2863 part 2).
@@ -248,6 +266,16 @@ pub(in crate::cmd::layout) fn add_frame_inputs(input: &crate::cmd::InputContext<
 }
 /// Records only stored references actually validated by this element update.
 pub(in crate::cmd::layout) fn update_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
+    let mut inputs = update_reads(input, p)?;
+    let element = input.project.layouts.get(index(input, p)?).and_then(|l| l.element(element_id(p).ok()?));
+    let kind = element.map(|e| &e.kind);
+    if !matches!(kind, Some(ElementKind::Profile(_))) {
+        bind_picture_file(&mut inputs, p, matches!(kind, Some(ElementKind::Picture { .. })))?;
+    }
+    Ok(inputs)
+}
+
+fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     let s = input;
     let li = index(input, p)?;
     let id = element_id(p)?;

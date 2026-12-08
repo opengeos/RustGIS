@@ -2768,6 +2768,38 @@ fn permission_policy_assistant_full_access_asks_about_unbound_file_operations() 
     }
 }
 
+/// Full access adds and changes a layout's text, legend and pictures without asking: the only file
+/// an element reads is a picture's, and one in RustGIS's own folders is still refused.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_full_access_adds_and_changes_layout_elements() {
+    if isolate_process_test("tests::permission_policy::permission_policy_full_access_adds_and_changes_layout_elements") {
+        return;
+    }
+    let mut s = world();
+    s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+    s.run("layout.addFrame", &json!({})).unwrap();
+    let full = outside_agent(AssistantAccess::Full);
+    let text =
+        s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"text","text":"Title","x":10,"y":10}))).unwrap();
+    let id = text["element"].as_u64().unwrap();
+    s.run_scoped(full.clone(), &Call::command("layout.update", json!({"element":id,"x":20}))).unwrap();
+    s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"legend"}))).unwrap();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data");
+    let picture = json!({"kind":"picture","path":data.join("picture.png"),"x":10,"y":40,"w":20,"h":20});
+    let picture = s.run_scoped(full.clone(), &Call::command("layout.addElement", picture)).unwrap();
+    let protected = rustgis_plugins::store::dir().unwrap();
+    std::fs::create_dir_all(&protected).unwrap();
+    std::fs::copy(data.join("picture.png"), protected.join("picture.png")).unwrap();
+    let swap = json!({"element":picture["element"],"path":protected.join("picture.png")});
+    let error = s.run_scoped(full.clone(), &Call::command("layout.update", swap)).unwrap_err();
+    assert!(error.contains("picture.png is in, or links into, RustGIS's own settings"), "{error}");
+    let error = s
+        .run_scoped(full, &Call::command("layout.addElement", json!({"kind":"picture","path":protected.join("picture.png")})))
+        .unwrap_err();
+    assert!(error.contains("picture.png is in, or links into, RustGIS's own settings"), "{error}");
+}
+
 /// A local GeoTIFF and a new project file run at Full access, in the review the assistant's and the
 /// relay's cards come from as in the run; what still asks is refused with its step, the file that
 /// held it back and the way out (#3985).
