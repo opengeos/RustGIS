@@ -14,7 +14,9 @@
 //! vectors, which stay vectors. What a recording draws as pixels (a shapeburst, a heat map) is
 //! cut to its canvas, so past the edge it casts none.
 //!
-//! Memory: the layer's picture with its pad, reserved without aborting; the shadow is worked out
+//! Memory: the layer's picture with its pad, reserved without aborting, the pixels the pad adds
+//! within what memory allows (a recording's pad too, before anything is drawn past its canvas);
+//! past it the layer is drawn without its shadow, and that is said. The shadow is worked out
 //! over what the layer drew, moved and grown by the blur, as far as the blur reaches past the
 //! map: an `f32` alpha grid (4 bytes a pixel) and the shadow's picture, cut to the map (4 more).
 //! For a layer covering the whole frame that is about two frame-sized pictures more, held while
@@ -209,10 +211,25 @@ fn grid_limit() -> usize {
     rustgis_data::memory::planned(GRID_FLOOR, usize::MAX, 8)
 }
 
+/// The pixels a pad may add round a picture when the memory isn't known (64 MB).
+const PAD_FLOOR: usize = 1 << 24;
+
+/// The pixels a pad may add round a picture ([`try_padded`]), 4 bytes each, as the memory left
+/// allows ([`rustgis_data::memory::planned`]).
+fn pad_limit() -> usize {
+    #[cfg(test)]
+    if let Some(n) = PAD_LIMIT.with(std::cell::Cell::get) {
+        return n;
+    }
+    rustgis_data::memory::planned(PAD_FLOOR, usize::MAX, 4)
+}
+
 #[cfg(test)]
 thread_local! {
     /// The cells a shadow's grid may hold, set for a test.
     pub(crate) static GRID_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The pixels a pad may add round a picture ([`pad_limit`]), set for a test.
+    pub(crate) static PAD_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The pixels a picture reserved without aborting may hold ([`try_pixmap`]), set for a test.
     pub(crate) static PIXMAP_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -229,6 +246,22 @@ pub(crate) fn try_pixmap(w: u32, h: u32) -> Option<Pixmap> {
     data.try_reserve_exact(n).ok()?;
     data.resize(n, 0);
     Pixmap::from_vec(data, size)
+}
+
+/// A transparent picture of a `w` × `h` canvas with `pad` round it, reserved without aborting;
+/// `None` when it can't be, or when the pixels the pad adds are past what memory allows
+/// ([`pad_limit`]), checked before anything is reserved.
+pub(crate) fn try_padded(w: u32, h: u32, pad: Pad) -> Option<Pixmap> {
+    let (pw, ph) = pad.around(w, h).filter(|_| pad_fits(w, h, pad))?;
+    try_pixmap(pw, ph)
+}
+
+/// Whether the pixels `pad` adds round a `w` × `h` canvas are within what memory allows
+/// ([`pad_limit`]); no pad always fits.
+pub(crate) fn pad_fits(w: u32, h: u32, pad: Pad) -> bool {
+    let Some((pw, ph)) = pad.around(w, h) else { return false };
+    let added = (pw as usize).saturating_mul(ph as usize).saturating_sub((w as usize).saturating_mul(h as usize));
+    added == 0 || added <= pad_limit()
 }
 
 /// An empty `w` × `h` mask, reserved without aborting; `None` when it can't be.
@@ -485,6 +518,61 @@ mod tests {
         }
         // With the memory, it casts one.
         assert!(crate::render_pixmap(&mut map, &view).unwrap() != plain);
+    }
+
+    /// A pad past the memory planned for it isn't reserved: the layer is drawn as without its
+    /// shadow, on pixels and in a recording, and that is said.
+    #[test]
+    fn a_pad_past_the_memory_planned_is_drawn_without_its_shadow() {
+        let inward = DropShadow { dx: -20.0, dy: 0.0, blur: 2.0, opacity: 1.0, ..DropShadow::default() };
+        let (mut map, view) = square_past_the_edge(-30.0, None);
+        let id = map.layers[0].id;
+        map.layer_mut(id).unwrap().transparency = 50.0;
+        let plain = crate::render_pixmap(&mut map, &view).unwrap();
+        let plain_items = crate::render_drawing(&mut map, &view).unwrap().finish().2;
+        crate::approximations::take();
+        map.layer_mut(id).unwrap().shadow = Some(inward);
+        // Room for any picture, but for no more than 100 pixels round one.
+        PAD_LIMIT.with(|l| l.set(Some(100)));
+        let pixels = crate::render_pixmap(&mut map, &view).unwrap();
+        let said_on_pixels = crate::approximations::take();
+        let items = crate::render_drawing(&mut map, &view).unwrap().finish().2;
+        let said_in_recording = crate::approximations::take();
+        PAD_LIMIT.with(|l| l.set(None));
+        assert!(pixels == plain, "drawn as without the shadow");
+        assert!(!holds_a_picture(&plain_items) && !holds_a_picture(&items), "no shadow's picture in the recording");
+        for said in [said_on_pixels, said_in_recording] {
+            assert!(format!("{said:?}").contains("its drop shadow isn't drawn"), "{said:?}");
+        }
+        // Within it, it casts one, on pixels and in a recording.
+        assert!(crate::render_pixmap(&mut map, &view).unwrap() != plain);
+        assert!(holds_a_picture(&crate::render_drawing(&mut map, &view).unwrap().finish().2));
+        // A recording refuses the pad before it draws past its canvas: a conical gradient across
+        // the right edge is kept as the same picture as without the shadow, not one as far past.
+        use rustgis_map::fills::{FillLayer, FillPattern};
+        let conical: FillPattern = serde_json::from_str(r#"{"kind": "gradient", "shape": "conical"}"#).unwrap();
+        let (mut map, view) = square_past_the_edge(-20.0, None);
+        map.layers[0].fill_layers = vec![FillLayer { color: None, pattern: conical }];
+        let plain = picture_sizes(&crate::render_drawing(&mut map, &view).unwrap().finish().2);
+        map.layers[0].shadow = Some(inward);
+        PAD_LIMIT.with(|l| l.set(Some(100)));
+        let refused = picture_sizes(&crate::render_drawing(&mut map, &view).unwrap().finish().2);
+        PAD_LIMIT.with(|l| l.set(None));
+        assert!(!plain.is_empty());
+        assert_eq!(refused, plain);
+    }
+
+    /// The width and height of every picture a recording holds, in turn.
+    fn picture_sizes(items: &[crate::vector::Item]) -> Vec<(u32, u32)> {
+        use crate::vector::Item;
+        items
+            .iter()
+            .flat_map(|i| match i {
+                Item::Image(p) => vec![(p.pixels.width, p.pixels.height)],
+                Item::Group(g) => picture_sizes(&g.items),
+                _ => Vec::new(),
+            })
+            .collect()
     }
 
     /// A shadow moved wholly off the canvas still blurs back onto it; a hard one moved off draws

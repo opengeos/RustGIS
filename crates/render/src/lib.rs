@@ -6488,15 +6488,16 @@ fn render_frame(
         // A layer with a drop shadow (#3734) is drawn on pixels with a pad round the map, where its
         // features just past the map's edges are drawn for their shadows to fall onto it (cut off
         // once the shadow is cast); a recording keeps those features as they are drawn. Its
-        // picture is reserved without aborting, and when it can't be, the layer is drawn as
-        // without the shadow, which is said.
+        // picture is reserved without aborting, its pad within what memory allows, and when it
+        // can't be, the layer is drawn as without the shadow, which is said.
         let size_factor = layer.size_factor(scale);
         let pad =
             drop_shadow.filter(|_| !records).map_or(crate::shadow::Pad::default(), |s| crate::shadow::Pad::of(&s, ctx.ppp * size_factor));
-        let reserved = match pad.around(w, h) {
-            Some((pw, ph)) if drop_shadow.is_some() => crate::shadow::try_pixmap(pw, ph),
-            _ => None,
-        };
+        // A recording draws as far past its canvas as the pad (pictures it keeps, the replay the
+        // shadow is cast from): within what memory allows, checked before anything is drawn.
+        let reserved = drop_shadow
+            .filter(|s| !records || crate::shadow::pad_fits(w, h, crate::shadow::Pad::of(s, ctx.ppp * size_factor)))
+            .and_then(|_| crate::shadow::try_padded(w, h, pad));
         if drop_shadow.is_some() && reserved.is_none() {
             approximations::shadow_left_out(&layer.name);
             shadow_left_out = true;

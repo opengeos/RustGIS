@@ -224,14 +224,13 @@ impl Canvas {
     /// to read, then cleared: a layer's drop shadow is cast from it ([`crate::shadow`]). `None`
     /// on one that doesn't record, or when a group's own pixels couldn't be allocated.
     /// With a `pad`, it is drawn instead on pixels holding the canvas with that pad round it
-    /// ([`Canvas::padded`]), reserved without aborting (`None` when they can't be), for what it
-    /// kept just past its edges to be read too.
+    /// ([`Canvas::padded`]), reserved without aborting (`None` when they can't be, or when the
+    /// pad is past what memory allows), for what it kept just past its edges to be read too.
     pub(crate) fn with_replayed<R>(&mut self, pad: Pad, f: impl FnOnce(&Pixmap) -> R) -> Option<R> {
         self.flush();
         let Some(r) = &self.rec else { return None };
         if !pad.is_none() {
-            let (w, h) = pad.around(self.pm.width(), self.pm.height())?;
-            let mut padded = crate::shadow::try_pixmap(w, h)?;
+            let mut padded = crate::shadow::try_padded(self.pm.width(), self.pm.height(), pad)?;
             let at = Transform::from_translate(pad.left as f32, pad.top as f32);
             return r.drawing.replay_onto(&mut padded, at).then(|| f(&padded));
         }
