@@ -1,6 +1,6 @@
 ---
 name: poster-map
-description: Make a poster map for a post, slide, or print, or when asked for a striking, stylised map.
+description: Make a striking, stylised map for a post, slide or wall, as an infographic or an art print. Use when asked for a "poster map", a "stylised" or "striking" map, an "infographic map" or an "art print".
 ---
 
 # Poster map
