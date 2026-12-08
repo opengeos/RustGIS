@@ -2431,4 +2431,13 @@ fn a_displaced_points_symbol_is_an_obstacle_where_it_is_drawn() {
     l.aggregation = Some(Aggregation { displacement: Some(d), ..Aggregation::bins(true, 24.0) });
     let r = render(&mut m, &v).unwrap();
     assert!(!covers(&r, spot), "{:?} over the symbol at {spot:?}", label_of(&r).map(|l| (l.x, l.y)));
+    // Masked to a strip away from it, the symbol isn't shown, and keeps the label off no more.
+    let mut d = Dataset::new("area", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    let ring: Vec<Coord> = [(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0), (10.0, 10.0)].map(|p| at(&v, p)).to_vec();
+    d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Null]);
+    let area = m.add_dataset(d);
+    m.layer_mut(area).unwrap().visible = false;
+    m.layer_mut(id).unwrap().mask = Some("area".into());
+    let r = render(&mut m, &v).unwrap();
+    assert!(covers(&r, spot), "masked away, {:?} not at {spot:?}", label_of(&r).map(|l| (l.x, l.y)));
 }

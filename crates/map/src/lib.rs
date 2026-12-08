@@ -4313,19 +4313,18 @@ fn drawn_groups(
         }
     }
     let groups = grouping.groups();
-    let mut members: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
     let mut out = DrawnGroups::default();
-    for (row, k) in went {
-        if let (Some(g), Some(m)) = (groups.get(k), members.get_mut(k))
-            && g.count > 1
-        {
-            m.push(row);
-            // (In row order: ascending.)
-            out.moved.push(row);
-        }
-    }
+    // The rows of groups of more than one, by group and in row order (a stable sort): none kept
+    // for a point alone.
+    went.retain(|(_, k)| groups.get(*k).is_some_and(|g| g.count > 1));
+    // (In row order: ascending.)
+    out.moved = went.iter().map(|(row, _)| *row).collect();
+    went.sort_by_key(|(_, k)| *k);
+    let grouped = went.chunk_by(|a, b| a.1 == b.1).filter_map(|run| {
+        let g = groups.get(run.first()?.1)?;
+        Some((g, run.iter().map(|(row, _)| *row).collect::<Vec<usize>>()))
+    });
     let factor = f64::from(l.size_factor(scale));
-    let grouped = groups.iter().zip(members).filter(|(g, _)| g.count > 1);
     match (cluster_size, l.displacement()) {
         (Some(size), _) => {
             let radius = size / 2.0 * res * factor;

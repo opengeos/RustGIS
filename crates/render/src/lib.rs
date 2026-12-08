@@ -6748,7 +6748,7 @@ fn render_frame(
             };
             // The rows left out of `rows` to be drawn displaced, ascending: their labels and
             // diagrams are drawn still, at the point's own place.
-            let mut moved: Vec<usize> = Vec::new();
+            let mut displaced_rows: Vec<usize> = Vec::new();
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             if let Some(c) = layer.clusters() {
@@ -6775,7 +6775,7 @@ fn render_frame(
                     let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
                     (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size)
                 };
-                moved =
+                displaced_rows =
                     displaced.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), style, |r| {
                         picked.contains(&r)
                     });
@@ -6917,7 +6917,7 @@ fn render_frame(
             let chart_at = |row: usize| -> Option<(f32, f32, Vec<(f64, rustgis_map::Rgba)>, f64)> {
                 let (d, fields, r) = diagram.as_ref()?;
                 let g = geoms.get(row).copied().flatten()?;
-                if rows.get(row) != Some(&true) && moved.binary_search(&row).is_err() {
+                if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
                     return None;
                 }
                 let e = extents.get(row).copied().unwrap_or_else(|| g.extent());
@@ -7168,7 +7168,7 @@ fn render_frame(
                         obstacles: opacity > 0.0 && !display.paused,
                     };
                     let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
-                    draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room);
+                    draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room, mask);
                     // The layer's diagrams over them.
                     if let Some(sheet) = extruded_charts.take() {
                         let dest = if direct { &mut pm } else { &mut target };
@@ -7734,7 +7734,7 @@ fn render_frame(
                     .collect();
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
-                    if rows.get(row) != Some(&true) && moved.binary_search(&row).is_err() {
+                    if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
                         continue;
                     }
                     let Some(c) = g.label_point() else { continue };
@@ -8950,7 +8950,7 @@ fn render_frame(
                     obstacles: opacity > 0.0 && !display.paused,
                 };
                 let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
-                draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room);
+                draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room, mask);
                 // The layer's diagrams over them.
                 if let Some(sheet) = extruded_charts.take() {
                     let dest = if direct { &mut pm } else { &mut target };
@@ -11073,6 +11073,7 @@ struct DisplacedPage {
 /// labels of the layer's weight, as its other points are: owned by no feature, since a displaced
 /// point's own label stays at its own place. `room` is the frame's obstacles: their cells, their
 /// list, how many came before this frame's and the room left; what a full frame leaves out is said.
+/// A symbol the layer's `mask` (or swipe) shows none of keeps no label off, as its other points.
 #[expect(
     clippy::too_many_arguments,
     reason = "the drawing's and the frame's obstacle room, shared by the two places a layer's displaced points are drawn"
@@ -11086,6 +11087,7 @@ fn draw_displaced(
     d: &rustgis_map::effects::Displacement,
     place: DisplacedPage,
     room: (&mut ObstacleMerge, &mut Vec<Obstacle>, usize, &mut Option<usize>),
+    mask: Option<&tiny_skia::Mask>,
 ) {
     let weight = layer.labels.obstacle_weight;
     let mut marked = Vec::new();
@@ -11093,7 +11095,8 @@ fn draw_displaced(
     let (cells, list, before, room) = room;
     let ask_from = obstacle_check_from();
     let mut left = 0;
-    for (x, y, r) in marked {
+    let px_per_point = ctx.view.pixels_per_point;
+    for (x, y, r) in marked.into_iter().filter(|&(x, y, r)| mask.is_none_or(|m| mask_shows(m, x, y, r, px_per_point).0)) {
         let limit =
             if before + list.len() < ask_from { usize::MAX } else { room.get_or_insert_with(obstacle_limit).saturating_sub(before) };
         if !cells.add(list, Obstacle { owner: (lid, u64::MAX), x, y, r, weight }, limit) {

@@ -299,25 +299,12 @@ impl DisplacedGroups {
     ) {
         let Some(grouping) = &self.grouping else { return };
         let groups = grouping.groups();
-        // Each group's points, in the order they joined it: by group, from where its run starts.
-        let mut start: Vec<usize> = Vec::with_capacity(groups.len() + 1);
-        let mut total = 0usize;
-        for g in groups {
-            start.push(total);
-            total += if g.count > 1 { g.count as usize } else { 0 };
-        }
-        let mut filled = vec![0usize; groups.len()];
-        let mut order = vec![usize::MAX; total];
-        for (i, (k, ..)) in self.points.iter().enumerate() {
-            let k = *k as usize;
-            if groups.get(k).is_some_and(|g| g.count > 1)
-                && let (Some(s), Some(f)) = (start.get(k), filled.get_mut(k))
-                && let Some(slot) = order.get_mut(s + *f)
-            {
-                *slot = i;
-                *f += 1;
-            }
-        }
+        // The points of groups of more than one, by group and in the order they joined it (a
+        // stable sort): 8 bytes a grouped point, none for a point alone.
+        let group_of = |i: &usize| self.points.get(*i).map_or(u32::MAX, |p| p.0);
+        let mut order: Vec<usize> =
+            (0..self.points.len()).filter(|i| groups.get(group_of(i) as usize).is_some_and(|g| g.count > 1)).collect();
+        order.sort_by_key(group_of);
         let (_, ring_width, gap, _) = d.drawn();
         let centre = d.drawn_centre();
         let ppp = ctx.ppp;
@@ -331,7 +318,8 @@ impl DisplacedGroups {
         let marks = self.marks;
         // Rings' outlines by their radius in pixels.
         let mut rings: std::collections::HashMap<u32, Option<tiny_skia::Path>> = std::collections::HashMap::new();
-        for (k, g) in groups.iter().enumerate().filter(|(_, g)| g.count > 1) {
+        for run in order.chunk_by(|a, b| group_of(a) == group_of(b)) {
+            let Some(g) = run.first().and_then(|i| groups.get(group_of(i) as usize)) else { continue };
             let (mx, my) = g.middle();
             let m = rustgis_data::Coord::new(mx, my);
             let Some(m) = (match &self.plane {
@@ -350,9 +338,7 @@ impl DisplacedGroups {
             if !(x.is_finite() && y.is_finite()) || x < -reach || y < -reach || x > w + reach || y > h + reach {
                 continue;
             }
-            let from = start.get(k).copied().unwrap_or(0);
-            let members: Vec<&(u32, u32, bool)> =
-                order.get(from..from + g.count as usize).unwrap_or_default().iter().filter_map(|i| self.points.get(*i)).collect();
+            let members: Vec<&(u32, u32, bool)> = run.iter().filter_map(|i| self.points.get(*i)).collect();
             let style = |p: &(u32, u32, bool)| self.styles.get(p.1 as usize);
             let side = members.iter().filter_map(|p| style(p)).map(|(.., size)| f64::from(*size).max(0.0)).fold(0.0, f64::max);
             let layout = rustgis_map::effects::displaced_layout(members.len(), side, centre, gap, d.placement);
