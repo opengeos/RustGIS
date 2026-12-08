@@ -720,6 +720,42 @@ mod tests {
     }
 
     #[test]
+    fn inline_kml_with_credentials_never_reaches_the_journal() {
+        use base64::Engine as _;
+        let mut session = Session::new(Project::default());
+        let captured = Arc::new(Mutex::new(None));
+        let out = captured.clone();
+        session.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        for (field, encoded, expected) in
+            [("description", false, false), ("password", false, true), ("passw&#111;rd", false, true), ("passw&#111;rd", true, true)]
+        {
+            let text = format!(
+                r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Placemark><name>Survey</name><ExtendedData>
+                <Data name="{field}"><value>synthetic-kml-fixture</value></Data></ExtendedData>
+                <Point><coordinates>1,2</coordinates></Point></Placemark></kml>"#
+            );
+            let outcome = if encoded {
+                let data = base64::engine::general_purpose::STANDARD.encode(&text);
+                session.run("layer.addDataBytes", &json!({"fileName":"Survey.kml","data":data}))
+            } else {
+                session.run("layer.addDataText", &json!({"fileName":"Survey.kml","text":text}))
+            };
+            outcome.unwrap();
+            let Recorded::Entry { bytes, checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+            let record: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(checkpoint, expected);
+            if expected {
+                assert_eq!(record["stop"], "Credential");
+                assert!(record["parameters"].is_null());
+                assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-kml-fixture"));
+            } else {
+                assert!(record["stop"].is_null());
+                assert_eq!(record["parameters"]["text"], text);
+            }
+        }
+    }
+
+    #[test]
     fn checked_local_input_and_its_undo_redo_match_the_live_project() {
         let dir = std::env::temp_dir().join(format!("rustgis-replay-input-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

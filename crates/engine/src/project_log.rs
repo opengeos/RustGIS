@@ -222,6 +222,24 @@ pub(crate) fn journal_privacy(id: &str, params: &Value) -> JournalPrivacy {
     if changed.is_some() || redacted(params) != *params {
         return Credential;
     }
+    fn xml_privacy(text: &str) -> JournalPrivacy {
+        let text = text.trim_start_matches('\u{feff}').trim_start();
+        if !text.starts_with('<') {
+            return Checked;
+        }
+        // Use the same credential checks used for unchecked document text. Check
+        // decoded XML too, so character references cannot hide credential names.
+        let credential = |text: &str| crate::roles::holds_credential(&Value::String(text.into()));
+        if credential(text) {
+            return Credential;
+        }
+        let Ok(doc) = rustgis_data::xml::parse(text, Default::default()) else { return Unchecked };
+        if doc.descendants().any(|node| node.text().is_some_and(credential) || node.attributes().any(|attr| credential(attr.value()))) {
+            Credential
+        } else {
+            Checked
+        }
+    }
     // In-memory text uploads can be inspected after decoding. Binary data can hide secrets
     // from the shared text checks, so leave it to the recovery copy.
     fn encoded(value: &Value, upload: bool) -> JournalPrivacy {
@@ -233,8 +251,9 @@ pub(crate) fn journal_privacy(id: &str, params: &Value) -> JournalPrivacy {
                     base64::engine::general_purpose::STANDARD.decode(body.trim()).ok().and_then(|bytes| String::from_utf8(bytes).ok());
                 let Some(decoded) = decoded.filter(|s| !s.contains('\0')) else { return Unchecked };
                 let v = Value::String(decoded);
-                if redacted(&v) == v { Checked } else { Credential }
+                if redacted(&v) != v { Credential } else { xml_privacy(v.as_str().unwrap_or_default()) }
             }
+            Value::String(text) => xml_privacy(text),
             Value::Object(values) => values.iter().map(|(key, v)| encoded(v, upload && key == "data")).max().unwrap_or(Checked),
             Value::Array(values) => values.iter().map(|v| encoded(v, false)).max().unwrap_or(Checked),
             _ => Checked,
