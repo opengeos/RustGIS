@@ -815,10 +815,7 @@ pub(super) fn notices_for_maps(
         let mut notices = count(raw, retained, &project.name, "the imported styles");
         // Only the layers Import Styles takes (feature layers with styles) can carry a guide.
         let labelled = project.maps.iter().flat_map(|m| {
-            m.layers
-                .iter()
-                .filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None)
-                .map(move |l| (m, l))
+            m.layers.iter().filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None).map(move |l| (m, l))
         });
         notices.extend(as_notices(unfollowed_guides_of(labelled)));
         return Ok(notices);
