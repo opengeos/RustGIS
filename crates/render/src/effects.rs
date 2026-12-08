@@ -37,7 +37,7 @@ impl AggregationBins {
         // The points as far past the picture as a bin that reaches onto it, with its outline
         // (`draw`'s `off`), holds: a hexagon's far corner is up to twice its size from a point in
         // it (#4080), a square's far side its size.
-        let far = if a.hexagons { 2.0 * s } else { s } + outline_past(ctx.ppp);
+        let far = (if a.hexagons { 2.0 * s } else { s }) + outline_past(ctx.ppp);
         // With a drop shadow, as far again as it reaches onto the picture.
         let reach = if ctx.past > 0.0 { far + ctx.past as f32 } else { far };
         let (w, h) = (size.0 as f32, size.1 as f32);
@@ -87,7 +87,6 @@ impl AggregationBins {
         let bins = &self.bins;
         let s = (a.size.clamp(4.0, 400.0) * ctx.ppp as f64) as f32;
         let sqrt3 = 3f32.sqrt();
-        let max = bins.values().copied().max().unwrap_or(1).max(1) as f64;
         let ramp = Ramp::Ember;
         let stroke = Stroke { width: BIN_OUTLINE * ctx.ppp, ..Stroke::default() };
         // The bins past the edge only for their shadow, where no bin is: the bins on the map keep
@@ -103,6 +102,9 @@ impl AggregationBins {
             };
             x1 + edge <= 0.0 || y1 + edge <= 0.0 || x0 - edge >= w || y0 - edge >= h
         };
+        // The shades run up to the most points a bin on the picture holds: a bin wholly off it,
+        // kept for a point near the edge, may miss its further points, and isn't seen.
+        let max = bins.iter().filter(|(k, _)| !off(k)).map(|(_, &n)| n).max().unwrap_or(1).max(1) as f64;
         let shadowed = self.past.iter().filter(|(k, _)| !bins.contains_key(k) && off(k));
         for (&(q, r), &n) in bins.iter().chain(shadowed) {
             let t = if max > 1.0 { ((n as f64).ln() / max.ln()).min(1.0) } else { 1.0 };
