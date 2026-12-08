@@ -324,7 +324,7 @@ impl Agent {
             && let Some(folder) = folder.to_str()
         {
             context.push_str(&format!(
-                "\nProject folder access: adding data from files in {} and exporting to new files there need no approval; give full paths. Overwriting a file, hidden files and files elsewhere ask.",
+                "\nProject folder access: adding data from files in {} and exporting to new files there need no approval; give full paths, or paths relative to that folder. Overwriting a file, hidden files and files elsewhere ask.",
                 serde_json::json!(folder)
             ));
         }
@@ -2217,7 +2217,11 @@ mod tests {
 
         // Approve one action with always=true, then delegate to a subagent three times.
         assert!(matches!(a.ask("add data", &s), Step::Send(_)));
-        let add = call_msg("e0", "run_command", json!({"command": "layer.addData", "params": {"path": "nonexistent-always.geojson"}}));
+        let add = call_msg(
+            "e0",
+            "run_command",
+            json!({"command": "layer.addData", "params": {"path": std::env::temp_dir().join("nonexistent-always.geojson")}}),
+        );
         assert_eq!(a.receive(a.generation(), add, &mut s), Step::Confirm);
         let asked = a.asking().unwrap_or_else(|| panic!("no approval waiting"));
         assert!(matches!(a.decide(&asked, true, true, &mut s), Some(Step::Send(_))));
@@ -2238,7 +2242,7 @@ mod tests {
             let c = call_msg(
                 &format!("k{i}"),
                 "run_command",
-                json!({"command": "layer.addData", "params": {"path": format!("nonexistent-{i}.geojson")}}),
+                json!({"command": "layer.addData", "params": {"path": std::env::temp_dir().join(format!("nonexistent-{i}.geojson"))}}),
             );
             assert_eq!(parent.receive(parent.generation(), c, &mut s), Step::Confirm);
             let asked = parent.asking().unwrap_or_else(|| panic!("no approval waiting"));

@@ -44,6 +44,7 @@ macro_rules! out {
 }
 
 use rustgis_assistant::{Config, provider};
+use rustgis_engine::cmd::given_paths::from_working_folder;
 use rustgis_engine::data::loss::{LossCode, LossKind};
 use rustgis_engine::data::secrets::SecretStore;
 use rustgis_engine::{Project, Session};
@@ -344,8 +345,16 @@ fn num(args: &[String], name: &str) -> Option<f64> {
     opt(args, name).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite())
 }
 
+/// A path typed in the shell, for a command: a relative one is read from the shell's working
+/// folder, not from the folder of a project opened before it (#3390). As typed while no project
+/// is open, since the command then reads it from that same folder, so messages name it as written.
+fn typed(s: &Session, path: &str) -> String {
+    if s.path.is_some() { from_working_folder(path) } else { path.to_string() }
+}
+
 /// Opens a project, or adds any other file as a layer; `strict` only from `run`.
 fn load(s: &mut Session, strict: Option<&Strict>, path: &str) -> Result<(), String> {
+    let path = &typed(s, path);
     if is_project(path) {
         run_strict(s, strict, "project.open", json!({"path": path}))?;
     } else {
@@ -1083,7 +1092,9 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
         },
     );
     let saved = match save {
-        Some(path) if has_inputs || s.history_position() != initial_history => run(s, "project.saveAs", json!({"path": path})).map(|_| ()),
+        Some(path) if has_inputs || s.history_position() != initial_history => {
+            run(s, "project.saveAs", json!({"path": typed(s, path)})).map(|_| ())
+        }
         Some(_) => {
             eprintln!("rustgis-cli: nothing to save");
             Ok(())
@@ -1406,6 +1417,7 @@ fn cli() -> ExitCode {
                 run(&mut s, "map.zoomFull", Value::Null)?;
             }
             let dpi = num(&args, "--dpi").unwrap_or(96.0);
+            let out = typed(&s, out);
             print(&run(&mut s, "share.exportMap", json!({"path": out, "dpi": dpi}))?);
             Ok(())
         }
@@ -1416,7 +1428,8 @@ fn cli() -> ExitCode {
             if let Some(p) = opt(&args, "--save")
                 && !args.iter().any(|a| a == "--models")
             {
-                run(&mut s, "project.saveAs", json!({"path": p}))?;
+                let path = typed(&s, p);
+                run(&mut s, "project.saveAs", json!({"path": path}))?;
             }
             asked
         }
@@ -1456,7 +1469,8 @@ fn cli() -> ExitCode {
                 }
             }
             if let Some(p) = opt(&args, "--save") {
-                run_strict(&mut s, strict, "project.saveAs", json!({"path": p}))?;
+                let path = typed(&s, p);
+                run_strict(&mut s, strict, "project.saveAs", json!({"path": path}))?;
             }
             Ok(())
         }

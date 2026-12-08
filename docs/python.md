@@ -212,6 +212,9 @@ s.undo()
 s.redo()
 ```
 
+A command's `path` starting with `~` is in your home folder. A relative one is read from the
+saved project's folder, or, before the project is saved, from Python's working folder.
+
 A notice that says a command lost data, and has a [loss code](user-guide/loss-codes.md), is also raised
 as a Python warning: `rustgis.DroppedWarning`, `ChangedWarning`, `ApproximatedWarning` or
 `AssumedWarning`, all subclasses of `rustgis.DataLossWarning`. The warning's `code` (such as

@@ -307,7 +307,10 @@ fn mcp_save_without_requests_reports_success_or_failure() {
     let out = command(&dir, &["mcp", "--project", "source.rgis", "--save", "idle.rgis"]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains("Saved idle.rgis"), "{err}");
+    // With a project open, a relative path is read from its folder, and said in full (#3390).
+    let idle = dir.0.join("idle.rgis").canonicalize().unwrap();
+    let said = err.lines().find_map(|l| l.strip_prefix("rustgis-cli: Saved ")).unwrap_or_else(|| panic!("{err}"));
+    assert_eq!(std::path::Path::new(said.trim()).canonicalize().unwrap(), idle, "{err}");
     assert!(out.stdout.is_empty());
     assert!(dir.0.join("idle.rgis").is_file());
 

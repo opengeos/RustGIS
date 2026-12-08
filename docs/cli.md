@@ -69,7 +69,9 @@ rustgis-cli run --sample \
   --save atlas.rgis
 ```
 
-Each non-null command result goes to standard output as JSON. `--cmd 'id'` runs a command with
+A relative `path` in a command is read from the saved project's folder (`--project`); with no
+saved project, from the folder you run `rustgis-cli` in, as `--project`, `--data` and `--save` are.
+A `path` starting with `~` is in your home folder. Each non-null command result goes to standard output as JSON. `--cmd 'id'` runs a command with
 no parameters; otherwise use `--cmd 'id={json params}'`. What a command reports beside its result,
 which the app shows in its status bar, goes to standard error.
 

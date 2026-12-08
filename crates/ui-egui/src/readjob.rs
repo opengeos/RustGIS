@@ -643,7 +643,8 @@ fn scan(app: &mut RustGisApp, asked: Asked, p: Value) -> Result<Value, String> {
     let control = Control::stoppable();
     let (ctl, slot) = (control.clone(), crate::Slot::default());
     let out = slot.clone();
-    let params = p;
+    // The file the command will read (#3390): a relative path is beside the saved project.
+    let params = app.session.command_paths(asked.command, &p).into_owned();
     let log_inputs = app.session.log.on();
     let diagnostics = app.session.diagnostics.capture();
     let spawn = || {
