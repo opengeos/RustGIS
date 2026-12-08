@@ -523,7 +523,7 @@ mod tests {
         PAD_LIMIT.with(|l| l.set(None));
         let at = |pm: &Pixmap, x: u32| pm.pixel(x, 50).map_or(0, |p| i32::from(p.red()));
         assert!((60..120).all(|x| (at(&shaded, x) - at(&plain, x)).abs() <= 2), "no shadow from past the edge");
-        assert!(format!("{said:?}").contains("its heat just past the map's edge casts no drop shadow"), "{said:?}");
+        assert!(format!("{said:?}").contains("any heat just past the map's edge casts no drop shadow"), "{said:?}");
     }
 
     /// A cluster 30 points past the map's right edge casts its shadow onto it, on pixels and in a
@@ -558,8 +558,9 @@ mod tests {
     fn markers_past_the_edge_leave_room_for_those_on_the_map() {
         use rustgis_data::{Dataset, Geometry, GeometryType};
         use rustgis_map::{LineMark, LineMarkers, LineStroke, Marker, Rgba};
-        // 130 sweeps of 90 points past the edge, a mark every half point (23,400 marks, past the
-        // 20,000 a stroke draws), then across the map's middle row to 55 points left of its centre.
+        // 129 sweeps of 90 points past the edge, a mark every half point (over 23,000 marks, past
+        // the 20,000 a stroke draws), then across the map's middle row to 55 points left of its
+        // centre.
         let mut pts: Vec<_> = (0..130).map(|i| from_centre(70.0 + f64::from(i) * 0.2, if i % 2 == 0 { -45.0 } else { 45.0 })).collect();
         pts.extend([from_centre(70.0, 0.0), from_centre(-55.0, 0.0)]);
         let mut line = Dataset::new("line", GeometryType::Polyline, Vec::new());
@@ -567,9 +568,11 @@ mod tests {
         let marks = LineMarkers { mark: LineMark::Marker(Marker::Circle), size: 2.0, interval: 0.5, ..LineMarkers::default() };
         let markers = LineStroke { color: Some(Rgba([200, 0, 0, 255])), width: Some(0.0), markers: Some(marks), ..LineStroke::default() };
         let (shaded, plain, _) = with_and_without_a_shadow(line, |l| l.line_strokes = vec![markers]);
-        let red = |pm: &Pixmap| pm.pixel(10, 50).map_or(0, |p| i32::from(p.red()));
-        assert!(red(&plain) > 150, "a mark on the map without a shadow");
-        assert!((red(&shaded) - red(&plain)).abs() <= 2, "and with one");
+        // A mark is red (200, 0, 0); the blank map is white, its green 255.
+        let rgb = |pm: &Pixmap| pm.pixel(10, 50).map_or((0, 255), |p| (i32::from(p.red()), i32::from(p.green())));
+        let ((red, green), (shaded_red, shaded_green)) = (rgb(&plain), rgb(&shaded));
+        assert!(red > 150 && green < 60, "a mark on the map without a shadow: {:?}", (red, green));
+        assert!(shaded_green < 60 && (shaded_red - red).abs() <= 2, "and with one: {:?}", (shaded_red, shaded_green));
     }
 
     /// A graphic's picture 20 to 40 points past the map's right edge casts its shadow onto it, on

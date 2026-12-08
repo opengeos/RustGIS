@@ -17,8 +17,8 @@ use crate::{Ctx, View, paint};
 pub(crate) struct AggregationBins {
     bins: BTreeMap<(i64, i64), u32>,
     /// With a drop shadow, the points further past the picture, as far as the shadow reaches onto
-    /// it: drawn, for their shadow, only where no bin above is and off the picture, shaded within
-    /// the bins' counts.
+    /// it: drawn, for their shadow, only where no bin above is and wholly off the picture. Only
+    /// their shadow shows, cast from their alpha, which is the same whatever their count.
     past: BTreeMap<(i64, i64), u32>,
 }
 
