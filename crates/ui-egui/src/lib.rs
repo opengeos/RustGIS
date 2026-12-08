@@ -1291,6 +1291,9 @@ pub struct UiState {
     /// The coordinate systems last chosen in a coordinate system box, the latest first
     /// (`crspicker::RECENT_PREF`).
     pub recent_crs: Vec<String>,
+    /// The coordinate systems starred in the coordinate systems window, in the order they were
+    /// starred (`crsexplorer::FAVORITES_PREF`).
+    pub favorite_crs: Vec<String>,
     /// Start-up preference: the extent the map opens on, `[minLon, minLat, maxLon, maxLat]`;
     /// `None` for the full extent.
     pub start_extent: Option<[f64; 4]>,
@@ -1625,6 +1628,7 @@ impl Default for UiState {
             start_projection_input: String::new(),
             graticule_crs_input: String::new(),
             recent_crs: Vec::new(),
+            favorite_crs: Vec::new(),
             start_extent: None,
             start_view: None,
             ribbon_minimized: false,
@@ -2423,6 +2427,13 @@ impl RustGisApp {
             .load_pref
             .as_ref()
             .and_then(|load| load(crspicker::RECENT_PREF))
+            .map(|v| crspicker::from_pref(&v))
+            .unwrap_or_default();
+        self.ui.favorite_crs = self
+            .services
+            .load_pref
+            .as_ref()
+            .and_then(|load| load(crsexplorer::FAVORITES_PREF))
             .map(|v| crspicker::from_pref(&v))
             .unwrap_or_default();
         // The parts of the main window that were in windows of their own, and where.
@@ -3610,6 +3621,12 @@ impl RustGisApp {
         if crspicker::remember(&mut self.ui.recent_crs, code) {
             self.save_pref(crspicker::RECENT_PREF, &self.ui.recent_crs.join("\n"));
         }
+    }
+
+    /// Stars `code`, or takes its star off, and keeps the list.
+    pub(crate) fn toggle_favorite_crs(&mut self, code: &str) {
+        crsexplorer::toggle(&mut self.ui.favorite_crs, code);
+        self.save_pref(crsexplorer::FAVORITES_PREF, &self.ui.favorite_crs.join("\n"));
     }
 
     /// Forgets the recently used coordinate systems.
@@ -8916,9 +8933,7 @@ impl RustGisApp {
         if self.definition_query_count.as_ref().is_some_and(|(pass, _)| *pass != ctx.cumulative_pass_nr()) {
             self.definition_query_count = None;
         }
-        // Text typed into a layout element's field, or a text graphic's, the Format pane no
-        // longer shows.
-        layoutview::save_drafts(self);
+        // Text typed into a text graphic's field the Format pane no longer shows.
         graphicformat::save_draft(self);
         dialogs::show(self, &ctx);
         layerchooser::show(self, &ctx);
@@ -8929,6 +8944,9 @@ impl RustGisApp {
         table::show_window(self, &ctx);
         layoutview::show_window(self, &ctx);
         panewindow::show(self, &ctx);
+        // Text typed into a layout element's field the Format pane no longer shows: after the
+        // layout's window, which draws that pane beside the sheet while the layout is in it.
+        layoutview::save_drafts(self);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);
