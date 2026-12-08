@@ -7038,29 +7038,13 @@ fn render_frame(
                     layer_drew = true;
                 }
                 if let Some(d) = layer.displacement() {
-                    // Its symbols, where they are drawn, keep labels off as its points do.
-                    let gather_displaced = layer.labels.obstacle_weight > 0 && opacity > 0.0 && !display.paused;
-                    let mut marked = Vec::new();
-                    displaced.draw(
-                        if direct { &mut pm } else { &mut target },
-                        ctx,
-                        d,
-                        page_turn(&labels_to, ctx),
-                        page_stretch(&labels_to, ctx) * layer.size_factor(label_scale) / layer.size_factor(scale),
-                        gather_displaced.then_some(&mut marked),
-                    );
-                    let left = add_displaced_obstacles(
-                        marked,
-                        lid,
-                        layer.labels.obstacle_weight,
-                        &mut obstacle_cells,
-                        &mut label_obstacles,
-                        obstacles_before,
-                        &mut obstacle_room,
-                    );
-                    if left > 0 {
-                        approximations::obstacles_left_out(&layer.name, left);
-                    }
+                    let place = DisplacedPage {
+                        turn: page_turn(&labels_to, ctx),
+                        stretch: page_stretch(&labels_to, ctx) * layer.size_factor(label_scale) / layer.size_factor(scale),
+                        obstacles: opacity > 0.0 && !display.paused,
+                    };
+                    let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
+                    draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room);
                     cpu_dirty = true;
                     layer_drew = true;
                 }
@@ -8824,29 +8808,13 @@ fn render_frame(
                 layer_drew = true;
             }
             if let Some(d) = layer.displacement() {
-                // Its symbols, where they are drawn, keep labels off as its points do.
-                let gather_displaced = layer.labels.obstacle_weight > 0 && opacity > 0.0 && !display.paused;
-                let mut marked = Vec::new();
-                displaced.draw(
-                    if direct { &mut pm } else { &mut target },
-                    ctx,
-                    d,
-                    page_turn(&labels_to, ctx),
-                    page_stretch(&labels_to, ctx) * layer.size_factor(label_scale) / layer.size_factor(scale),
-                    gather_displaced.then_some(&mut marked),
-                );
-                let left = add_displaced_obstacles(
-                    marked,
-                    lid,
-                    layer.labels.obstacle_weight,
-                    &mut obstacle_cells,
-                    &mut label_obstacles,
-                    obstacles_before,
-                    &mut obstacle_room,
-                );
-                if left > 0 {
-                    approximations::obstacles_left_out(&layer.name, left);
-                }
+                let place = DisplacedPage {
+                    turn: page_turn(&labels_to, ctx),
+                    stretch: page_stretch(&labels_to, ctx) * layer.size_factor(label_scale) / layer.size_factor(scale),
+                    obstacles: opacity > 0.0 && !display.paused,
+                };
+                let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
+                draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room);
                 cpu_dirty = true;
                 layer_drew = true;
             }
@@ -10945,18 +10913,38 @@ fn blank_marker(marker: Marker) -> bool {
     matches!(marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none())
 }
 
-/// Displaced points' symbols, where [`effects::DisplacedGroups::draw`] drew them (`marked`), as
-/// obstacles to labels of layer `lid`'s weight, as its other points are: owned by no feature, since
-/// a displaced point's own label stays at its own place. Returns how many a full frame left out.
-fn add_displaced_obstacles(
-    marked: Vec<(f32, f32, f32)>,
+/// Where a layer's displaced points are laid out on the frame ([`effects::DisplacedGroups::draw`]):
+/// turned by `turn` and `stretch` times as far apart as on the page; `obstacles` when their symbols
+/// may keep labels off (the layer shows and the map isn't paused).
+#[derive(Clone, Copy)]
+struct DisplacedPage {
+    turn: f32,
+    stretch: f32,
+    obstacles: bool,
+}
+
+/// Draws layer `lid`'s displaced points and makes their symbols, where they are drawn, obstacles to
+/// labels of the layer's weight, as its other points are: owned by no feature, since a displaced
+/// point's own label stays at its own place. `room` is the frame's obstacles: their cells, their
+/// list, how many came before this frame's and the room left; what a full frame leaves out is said.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the drawing's and the frame's obstacle room, shared by the two places a layer's displaced points are drawn"
+)]
+fn draw_displaced(
+    displaced: &effects::DisplacedGroups,
+    pm: &mut Canvas,
+    ctx: &Ctx,
+    layer: &rustgis_map::Layer,
     lid: u32,
-    weight: u8,
-    cells: &mut ObstacleMerge,
-    list: &mut Vec<Obstacle>,
-    before: usize,
-    room: &mut Option<usize>,
-) -> usize {
+    d: &rustgis_map::effects::Displacement,
+    place: DisplacedPage,
+    room: (&mut ObstacleMerge, &mut Vec<Obstacle>, usize, &mut Option<usize>),
+) {
+    let weight = layer.labels.obstacle_weight;
+    let mut marked = Vec::new();
+    displaced.draw(pm, ctx, d, place.turn, place.stretch, (place.obstacles && weight > 0).then_some(&mut marked));
+    let (cells, list, before, room) = room;
     let ask_from = obstacle_check_from();
     let mut left = 0;
     for (x, y, r) in marked {
@@ -10966,7 +10954,9 @@ fn add_displaced_obstacles(
             left += 1;
         }
     }
-    left
+    if left > 0 {
+        approximations::obstacles_left_out(&layer.name, left);
+    }
 }
 
 /// How far a marker reaches from its point, in points at its own size, as it is drawn: to its

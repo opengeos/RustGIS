@@ -294,4 +294,21 @@ fn on_the_globe_a_group_by_the_antimeridian_reaches_no_further_than_its_symbols(
     }
     m.camera = Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(180.0, 0.0)), rustgis_geom::MERCATOR_R / 400.0);
     assert_eq!(m.hits_at(rustgis_geom::lonlat_to_merc(Coord::new(120.0, 0.0)), 1.0, 1e5, |_| true, false, 10), vec![]);
+    // A click or a rectangle within a symbol finds it, on whichever side of 180° it is, sideways
+    // or up and down from its middle.
+    let layout = displaced_layout(2, 20.0, 0.0, 40.0, Placement::Ring);
+    let globe = rustgis_map::globe::Globe::new(&m.camera, 1000.0, 1000.0);
+    let (sx, sy) = globe.forward(Coord::new(179.28377, 0.0)).unwrap();
+    let mut across = 0;
+    for (i, (dx, dy)) in layout.offsets.iter().enumerate() {
+        let east = |x: f64, y: f64| globe.inverse(sx + dx + x, sy + dy + y).unwrap();
+        across += usize::from(east(-8.0, 0.0).x.signum() != east(8.0, 0.0).x.signum());
+        for (x, y) in [(8.0, 0.0), (-8.0, 0.0), (0.0, 8.0), (0.0, -8.0)] {
+            let p = rustgis_geom::lonlat_to_merc(east(x, y));
+            assert_eq!(m.hits_at(p, 1.0, 1e5, |_| true, false, 10), vec![(id, i)], "{i} clicked {:?} from it", (x, y));
+            let e = Extent::new(p.x - 1.0, p.y - 1.0, p.x + 1.0, p.y + 1.0);
+            assert_eq!(m.hits_in(&e, 1e5), vec![(id, vec![i])], "{i} boxed {:?} from it", (x, y));
+        }
+    }
+    assert!(across > 0, "no symbol lies across 180°");
 }

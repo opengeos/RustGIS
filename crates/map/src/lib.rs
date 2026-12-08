@@ -4110,7 +4110,7 @@ impl Map {
                 if out.len() >= limit {
                     break;
                 }
-                if (place.x - p.x).hypot(place.y - p.y) <= radius + tol {
+                if seam_dx(place.x - p.x, on_globe).hypot(place.y - p.y) <= radius + tol {
                     out.push((id, *row));
                 }
             }
@@ -4189,7 +4189,10 @@ impl Map {
                 |m: (f64, f64), r: f64| !e.is_empty() && (m.0.clamp(e.min_x, e.max_x) - m.0).hypot(m.1.clamp(e.min_y, e.max_y) - m.1) <= r;
             let mut hits: Vec<usize> =
                 groups.clusters.iter().filter(|(m, r, _)| reaches(*m, *r)).flat_map(|(_, _, members)| members.iter().copied()).collect();
-            hits.extend(groups.displaced.iter().filter(|(_, at, r)| reaches((at.x, at.y), *r)).map(|(row, ..)| *row));
+            // On the globe a symbol by the antimeridian is measured from the rectangle's side of it.
+            let middle = (e.min_x + e.max_x) / 2.0;
+            let near = |x: f64| middle + seam_dx(x - middle, on_globe);
+            hits.extend(groups.displaced.iter().filter(|(_, at, r)| reaches((near(at.x), at.y), *r)).map(|(row, ..)| *row));
             let boxes = l.projected_extents();
             hits.extend(
                 l.projected_cache()
@@ -4328,14 +4331,20 @@ fn drawn_groups(
                 };
                 for ((row, size), (dx, dy)) in m.iter().zip(sizes).zip(layout.offsets) {
                     let Some(at) = place(dx, dy) else { continue };
+                    let flat_radius = size / 2.0 * res * factor;
                     let radius = match &shown {
-                        Some(_) => place(dx + size / 2.0, dy).map_or(0.0, |r| {
-                            // Across the antimeridian, the short way round.
-                            let world = 2.0 * std::f64::consts::PI * rustgis_geom::MERCATOR_R;
-                            let across = (r.x - at.x + world / 2.0).rem_euclid(world) - world / 2.0;
-                            across.hypot(r.y - at.y)
-                        }),
-                        None => size / 2.0 * res * factor,
+                        // As far as the farthest of its four sides the globe shows (across the
+                        // antimeridian the short way round); as on a flat map where it shows none.
+                        Some(_) => {
+                            let h = size / 2.0;
+                            [(h, 0.0), (-h, 0.0), (0.0, h), (0.0, -h)]
+                                .into_iter()
+                                .filter_map(|(sx, sy)| place(dx + sx, dy + sy))
+                                .map(|r| seam_dx(r.x - at.x, true).hypot(r.y - at.y))
+                                .reduce(f64::max)
+                                .unwrap_or(flat_radius)
+                        }
+                        None => flat_radius,
                     };
                     out.displaced.push((*row, at, radius));
                 }
@@ -4344,6 +4353,16 @@ fn drawn_groups(
         (None, None) => {}
     }
     out
+}
+
+/// An east-west distance on the map, on the globe the short way round the antimeridian (where its
+/// Web Mercator world wraps), else as it is.
+fn seam_dx(dx: f64, on_globe: bool) -> f64 {
+    if !on_globe {
+        return dx;
+    }
+    let world = 2.0 * std::f64::consts::PI * rustgis_geom::MERCATOR_R;
+    (dx + world / 2.0).rem_euclid(world) - world / 2.0
 }
 
 /// Whether a shape with the box `e` can be within `tol` of `p` ([`Geometry::hit`]): false only
