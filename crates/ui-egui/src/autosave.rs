@@ -500,6 +500,7 @@ mod folder {
     use rustgis_engine::Project;
 
     use super::{Recovery, RecoveryStore};
+    use crate::i18n::Lang;
 
     /// This run's copy.
     const LIVE: &str = "autosave.recovery";
@@ -529,6 +530,9 @@ mod folder {
     struct Queue {
         jobs: Sender<Job>,
         latest: Option<Pending>,
+        /// The interface's language as each job is queued: the worker says its errors in it, so
+        /// a change in Settings reaches the next one.
+        language: Arc<Mutex<Lang>>,
     }
 
     impl Queue {
@@ -560,6 +564,7 @@ mod folder {
 
         /// A stopped worker cannot keep the copy.
         fn enqueue(&self, job: Job) {
+            *self.language.lock().unwrap_or_else(|e| e.into_inner()) = crate::i18n::current();
             if self.jobs.send(job).is_err() {
                 log::warn!("autosave stopped: its thread is gone");
             }
@@ -620,17 +625,14 @@ mod folder {
             let (jobs, rx) = channel();
             let error: Arc<Mutex<Option<String>>> = Arc::default();
             let wake: Wake = Arc::default();
-            let (worker_dir, worker_error, worker_wake) = (dir.to_path_buf(), error.clone(), wake.clone());
-            // The language is per thread: the worker's errors are said in the user's.
-            let language = crate::i18n::current();
+            let language = Arc::new(Mutex::new(crate::i18n::current()));
+            let (worker_dir, worker_error, worker_wake, worker_language) =
+                (dir.to_path_buf(), error.clone(), wake.clone(), language.clone());
             std::thread::Builder::new()
                 .name("autosave".into())
-                .spawn(move || {
-                    crate::i18n::set_current(language);
-                    work(&worker_dir, &rx, &worker_error, &worker_wake)
-                })
+                .spawn(move || work(&worker_dir, &rx, &worker_error, &worker_wake, &worker_language))
                 .map_err(|e| crate::i18n::fmt_raw("Could not start autosave: {error}", &[("error", &e.to_string())]))?;
-            Ok(FolderStore { jobs: Mutex::new(Queue { jobs, latest: None }), waiting: Mutex::new(waiting), error, wake })
+            Ok(FolderStore { jobs: Mutex::new(Queue { jobs, latest: None, language }), waiting: Mutex::new(waiting), error, wake })
         }
 
         /// Queues the request on the store's worker.
@@ -698,16 +700,17 @@ mod folder {
     type WriteCopy = fn(&Path, Project, &Recovery) -> Result<(), String>;
 
     /// The background thread: does what it is asked in order, writing copies with [`write`].
-    fn work(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake) {
-        work_with(dir, rx, error, wake, write);
+    fn work(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake, language: &Mutex<Lang>) {
+        work_with(dir, rx, error, wake, language, write);
     }
 
     /// [`work`] with its writer. Each job runs guarded: a panic is told as a failure and the
     /// thread goes on. A write followed by another is skipped, as only the latest copy matters,
     /// but kept until the next one is done: if that one fails or panics (a project grown past the
     /// size a copy may have), the skipped one is written instead, before any later job, so the
-    /// folder holds the newest copy that could be written.
-    fn work_with(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake, write: WriteCopy) {
+    /// folder holds the newest copy that could be written. Each job is done in `language`, the
+    /// interface's when it was queued (the language is per thread).
+    fn work_with(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake, language: &Mutex<Lang>, write: WriteCopy) {
         let fail = |e: String| {
             log::warn!("autosave: {e}");
             *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
@@ -718,7 +721,7 @@ mod folder {
         // A copy whose writing panics fails like any other, so the skipped one still stands in.
         let write = |project: Project, about: &Recovery| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(dir, project, about)))
-                .unwrap_or_else(|_| Err("writing the copy failed unexpectedly".into()))
+                .unwrap_or_else(|_| Err(crate::i18n::fmt_raw("writing the copy failed unexpectedly", &[])))
         };
         let mut next = rx.recv().ok();
         let mut skipped: Option<(Box<Project>, Recovery)> = None;
@@ -726,6 +729,7 @@ mod folder {
         // written or the copy is cleared (until then, a crash leaves them to be offered again).
         let mut leftover: Vec<PathBuf> = Vec::new();
         while let Some(job) = next.take() {
+            crate::i18n::set_current(*language.lock().unwrap_or_else(|e| e.into_inner()));
             if let Job::Write(..) = job
                 && let Ok(later) = rx.try_recv()
             {
@@ -794,7 +798,7 @@ mod folder {
                 }
             }));
             if done.is_err() {
-                fail("autosave failed unexpectedly; it goes on with the next copy".into());
+                fail(crate::i18n::fmt_raw("autosave failed unexpectedly; it goes on with the next copy", &[]));
             }
             if next.is_none() {
                 next = rx.recv().ok();
@@ -933,8 +937,35 @@ mod folder {
             }
             drop(tx);
             let error = Mutex::new(None);
-            work_with(dir, &rx, &error, &Arc::default(), newer_fails);
+            work_with(dir, &rx, &error, &Arc::default(), &english(), newer_fails);
             (std::fs::read_to_string(dir.join(LIVE)).ok(), error.into_inner().unwrap())
+        }
+
+        fn english() -> Mutex<crate::i18n::Lang> {
+            Mutex::new(crate::i18n::Lang::EN)
+        }
+
+        /// A writer that fails with the language its thread speaks.
+        fn says_its_language(_: &std::path::Path, _: Project, _: &Recovery) -> Result<(), String> {
+            Err(crate::i18n::current().code().to_string())
+        }
+
+        /// The worker speaks the language the interface had when each job was queued, so a change
+        /// in Settings › Language after the store opened reaches its next error.
+        #[test]
+        fn the_worker_follows_a_language_change() {
+            let (jobs, rx) = channel();
+            let language = Arc::new(english());
+            let queue = Queue { jobs, latest: None, language: language.clone() };
+            let german = crate::i18n::Lang::from_code("de").unwrap();
+            crate::i18n::set_current(german);
+            queue.enqueue(Job::Write(Box::new(Project::new("a")), Recovery::default()));
+            crate::i18n::set_current(crate::i18n::Lang::EN);
+            drop(queue);
+            let error = Mutex::new(None);
+            let dir = tempfile::tempdir().unwrap();
+            work_with(dir.path(), &rx, &error, &Arc::default(), &language, says_its_language);
+            assert_eq!(error.into_inner().unwrap().as_deref(), Some("de"));
         }
 
         /// Writes copies as the store does, except a project named "boom", whose copy panics.
@@ -960,7 +991,7 @@ mod folder {
             }
             drop(tx);
             let error = Mutex::new(None);
-            work_with(&dir, &rx, &error, &Arc::default(), boom_panics);
+            work_with(&dir, &rx, &error, &Arc::default(), &english(), boom_panics);
             assert!(std::fs::read_to_string(dir.join(LIVE)).unwrap().contains("\"after\""));
             assert!(error.into_inner().unwrap().unwrap().contains("unexpectedly"));
             // A copy skipped for one that panics is written instead.
@@ -971,7 +1002,7 @@ mod folder {
             }
             drop(tx);
             let error = Mutex::new(None);
-            work_with(&dir, &rx, &error, &Arc::default(), boom_panics);
+            work_with(&dir, &rx, &error, &Arc::default(), &english(), boom_panics);
             assert!(std::fs::read_to_string(dir.join(LIVE)).unwrap().contains("\"older\""));
             assert!(error.into_inner().unwrap().unwrap().contains("unexpectedly"));
             let _ = std::fs::remove_dir_all(&dir);
@@ -1004,7 +1035,7 @@ mod folder {
         #[test]
         fn phone_checkpoints_coalesce_while_waiting_and_stop_at_a_clear() {
             let (jobs, rx) = channel();
-            let mut queue = Queue { jobs, latest: None };
+            let mut queue = Queue { jobs, latest: None, language: Arc::new(english()) };
             let checkpoint = |name| (Box::new(Project::new(name)), Recovery::default());
             let take = || {
                 let Job::Checkpoint(slot) = rx.try_recv().unwrap() else { panic!("expected a checkpoint") };
@@ -1037,7 +1068,7 @@ mod folder {
             let (jobs, rx) = channel();
             // Hold the worker's receiver without processing any jobs.
             let store = FolderStore {
-                jobs: Mutex::new(Queue { jobs, latest: None }),
+                jobs: Mutex::new(Queue { jobs, latest: None, language: Arc::new(english()) }),
                 waiting: Mutex::default(),
                 error: Arc::default(),
                 wake: Arc::default(),

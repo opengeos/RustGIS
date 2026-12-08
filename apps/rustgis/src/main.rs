@@ -801,8 +801,8 @@ impl App {
     }
 }
 
-/// Chooses the interface language before anything on this thread speaks: the autosave worker
-/// takes its language when its store opens, before `with_services` reads the rest.
+/// Chooses the interface language before anything on this thread speaks: opening the autosave
+/// store (and saying why it couldn't) comes before `with_services` reads the rest.
 fn choose_startup_language(app: &mut RustGisApp, saved: Option<String>) {
     if let Some(language) = saved {
         app.ui.language = language;
@@ -920,8 +920,8 @@ fn main() -> eframe::Result {
     // Autosave, in a recovery folder only the copy holding the run marker uses: a second copy
     // running alongside would offer, or overwrite, the first one's unsaved work.
     // Without the marker to itself, a run can't tell whether another copy uses the folder: it
-    // doesn't autosave, and says why. The autosave worker takes its language when its store
-    // opens, which is before `with_services` reads the preference: choose it first.
+    // doesn't autosave, and says why, in the user's language: the store opens before
+    // `with_services` reads the preference, so choose it first.
     let startup_language = services.load_pref.as_ref().and_then(|load| load("language"));
     choose_startup_language(&mut app, startup_language);
     let no_autosave = match &marker {
@@ -1067,8 +1067,8 @@ mod tests {
     use super::{backends, crash, flag, prefs, running};
     use eframe::wgpu::Backends;
 
-    /// The autosave worker takes its language when its store opens, before `with_services` reads
-    /// the preference: the startup choice must already be the saved one.
+    /// The autosave store opens before `with_services` reads the preference: the startup choice
+    /// must already be the saved one.
     #[test]
     fn the_startup_language_is_the_saved_one() {
         const CHILD: &str = "RUSTGIS_TEST_STARTUP_LANGUAGE";
