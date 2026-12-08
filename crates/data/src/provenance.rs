@@ -440,12 +440,16 @@ impl FileStamp {
         self.can_verify() && self.verify_metadata(meta).is_ok()
     }
 
-    /// Reads and verifies once on one handle, returning the verified bytes to the parser.
-    /// Checks for cancellation without changing the caller's progress count.
-    pub fn read_verified(&self, path: &Path, max: u64) -> Result<Vec<u8>, StampedReadError> {
-        use StampedReadError::{Cancelled, Changed, TooLarge, Unavailable, Unverifiable};
-        crate::progress::check().map_err(|_| Cancelled)?;
-        let expected = self.xxh3_128.ok_or(Unverifiable)?;
+    /// Checks whether the saved file can be opened without reading its contents.
+    pub fn check_file(&self, path: &Path, max: u64) -> Result<(), StampedReadError> {
+        self.open_checked(path, max).map(drop)
+    }
+
+    fn open_checked(&self, path: &Path, max: u64) -> Result<File, StampedReadError> {
+        use StampedReadError::{TooLarge, Unavailable, Unverifiable};
+        if !self.can_verify() {
+            return Err(Unverifiable);
+        }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -453,11 +457,21 @@ impl FileStamp {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
         }
-        let mut file = options.open(path).map_err(|_| Unavailable)?;
+        let file = options.open(path).map_err(|_| Unavailable)?;
         self.verify_metadata(&file.metadata().map_err(|_| Unavailable)?)?;
         if self.size > max {
             return Err(TooLarge);
         }
+        Ok(file)
+    }
+
+    /// Reads and verifies once on one handle, returning the verified bytes to the parser.
+    /// Checks for cancellation without changing the caller's progress count.
+    pub fn read_verified(&self, path: &Path, max: u64) -> Result<Vec<u8>, StampedReadError> {
+        use StampedReadError::{Cancelled, Changed, TooLarge, Unavailable, Unverifiable};
+        crate::progress::check().map_err(|_| Cancelled)?;
+        let expected = self.xxh3_128.ok_or(Unverifiable)?;
+        let mut file = self.open_checked(path, max)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(usize::try_from(self.size).map_err(|_| TooLarge)?).map_err(|_| TooLarge)?;
         let digest = hash_project_file(&mut file, self.size, |part| bytes.extend_from_slice(part))?;
@@ -472,7 +486,10 @@ impl FileStamp {
     fn verify_metadata(&self, meta: &Metadata) -> Result<(), StampedReadError> {
         use StampedReadError::{Changed, Unavailable};
         let modified = modified_ns(Some(meta)).ok_or(Unavailable)?;
-        if !meta.is_file() || self.size != meta.len() || self.modified_ns != modified {
+        if !meta.is_file() {
+            return Err(Unavailable);
+        }
+        if self.size != meta.len() || self.modified_ns != modified {
             return Err(Changed);
         }
         Ok(())
