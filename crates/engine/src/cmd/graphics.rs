@@ -684,7 +684,7 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
             )),
         }
     };
-    let (from, to) = (place("from")?, place("to")?);
+    let (mut from, mut to) = (place("from")?, place("to")?);
     let plane = Plane::view(s);
     let custom = matches!(plane, Plane::View { flat: rustgis_map::projection::Flat::Custom(_), .. });
     // The 360° of longitude a projection that draws the world once shows, from its edge back a whole
@@ -700,7 +700,6 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     let turns_alike = world.is_none() && (custom || s.map().projection == rustgis_map::globe::Projection::Globe);
     let seam = "this map draws the world once: a move across its edge, or from a place already past it, is refused";
     let here = "the map doesn't show where the graphic is moved from or to";
-    let (mut from, mut to) = (from, to);
     match world {
         // Each longitude has one place on a world drawn once: the two are put in it, and the drag is
         // what is given, even one of more than half a turn (a point at 80° goes most of the way
@@ -733,7 +732,7 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     // Past the latitude the map draws a place is squashed against it, not kept (85.05° on Web
     // Mercator, the pole elsewhere): refused whether the grab is there, the graphic starts there or
     // the move takes it there.
-    let limit = if custom { 90.0 } else { rustgis_geom::MAX_LAT } + 1e-6;
+    let limit = (if custom { 90.0 } else { rustgis_geom::MAX_LAT }) + 1e-6;
     if from.y.abs() > limit || to.y.abs() > limit {
         return Err(here.into());
     }
@@ -800,9 +799,9 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     // The longitudes a move leaves would grow with every move where a whole turn is the same place,
     // and a world drawn once centred elsewhere keeps the copy a shape was stored in: past what
     // `graphics.add` keeps (540°) the shape is brought back by whole turns, one for every vertex so it
-    // keeps its width, the same place on those maps. A shape wider than 720° may not fit within the
-    // bound, and is left as the best single turn leaves it. On flat Web Mercator a turn is a world away
-    // on the screen, so a move that would carry a graphic past the bound is refused there.
+    // keeps its width, the same place on those maps. On flat Web Mercator a turn is a world away on the
+    // screen, so no turn is taken there. A shape that still lies past the bound (one wider than 720°,
+    // or any on flat Web Mercator) is refused.
     let (mut lo, mut hi) = (f64::MAX, f64::MIN);
     done.for_each_coord(|c| {
         if c.is_finite() {
@@ -812,10 +811,10 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     if lo >= -540.0 && hi <= 540.0 {
         return Ok(Some(done));
     }
-    if world.is_none() && !turns_alike {
+    let turns = if world.is_none() && !turns_alike { 0.0 } else { 360.0 * (((lo + hi) / 2.0) / 360.0).round() };
+    if lo - turns < -540.0 || hi - turns > 540.0 {
         return Err("the move would carry the graphic past 540° of longitude, further than a graphic is kept".into());
     }
-    let turns = 360.0 * (((lo + hi) / 2.0) / 360.0).round();
     Ok(Some(done.map_coords(&|c: Coord| if c.is_finite() { Coord::new(c.x - turns, c.y) } else { c })))
 }
 

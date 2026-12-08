@@ -756,3 +756,19 @@ fn a_move_past_540_on_flat_web_mercator_is_refused() {
     assert!(err.contains("past 540"), "{err}");
     assert_eq!((coords(&s, g), s.undo_depth()), before);
 }
+
+/// A shape wider than 720° (`graphics.add` keeps each point within 540°) can't be brought back
+/// within the bound by any whole turn: a move that would leave it past 540° is refused, also where a
+/// whole turn is the same place.
+#[test]
+fn a_move_that_leaves_a_very_wide_shape_past_540_is_refused() {
+    for map in [json!({"type": "globe"}), json!({"type": "local:180,0"}), json!({"type": "EPSG:3857"})] {
+        let mut s = session();
+        s.run("map.projection", &map).unwrap();
+        let g = add(&mut s, "line", json!([[-540.0, 0.0], [540.0, 0.0]]));
+        let before = (coords(&s, g), s.undo_depth());
+        let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 0.0], "to": [180.0, 0.0]}}));
+        assert!(r.as_ref().is_err_and(|e| e.contains("past 540")), "{map}: {r:?}");
+        assert_eq!((coords(&s, g), s.undo_depth()), before, "{map}");
+    }
+}

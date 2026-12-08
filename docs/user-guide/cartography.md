@@ -1269,10 +1269,10 @@ draws a graphic once, at the longitude it is stored at, and on a projection that
 once, the drag is what is given, so the place grabbed lands where it is dropped. A move of no
 distance changes nothing. A move that would put a part of the graphic where the map doesn't show it
 (past 85.05° of latitude on Web Mercator, or off a world drawn once) is refused, and so is one that
-would carry it past 540° of longitude on flat Web Mercator. On a world drawn once a move is also refused when it would leave a place on the edge of
-that world, or for a graphic that lies in more than one copy of it; a graphic that starts on the edge
-can still be moved inward.
-A graphics layer that isn't **Selectable** keeps
-its texts from being picked, moved or edited. Closing the
+would leave it past 540° of longitude, what a graphic is kept within (where a whole turn is the
+same place, the graphic is first brought back by whole turns). On a world drawn once a move is also
+refused when it would leave a place on the edge of that world, or for a graphic that lies in more
+than one copy of it; a graphic that starts on the edge can still be moved inward. A graphics layer
+that isn't **Selectable** keeps its texts from being picked, moved or edited. Closing the
 pane keeps the text selected; double-clicking it or right-clicking it › **Edit Text…** opens the
 pane again. Text sizes go from 2 to 400 points, on the map as on a layout page.
