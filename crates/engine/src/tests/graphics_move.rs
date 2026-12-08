@@ -193,7 +193,7 @@ fn a_shape_across_the_antimeridian_is_refused_whole_on_another_projection() {
     let g = add(&mut s, "rectangle", json!([[178.0, 10.0], [182.0, 14.0]]));
     let before = coords(&s, g);
     let err = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [180.0, 12.0], "to": [181.0, 12.0]}})).unwrap_err();
-    assert!(err.contains("where the map doesn't show"), "{err}");
+    assert!(err.contains("antimeridian"), "{err}");
     assert_eq!(coords(&s, g), before);
 }
 
@@ -213,7 +213,7 @@ fn an_ordinary_move_works_on_another_world_projection() {
     let before = (coords(&s, g), s.undo_depth());
     let err =
         s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap_err();
-    assert!(err.contains("where the map doesn't show"), "{err}");
+    assert!(err.contains("antimeridian"), "{err}");
     assert_eq!((coords(&s, g), s.undo_depth()), before);
 }
 
@@ -230,4 +230,44 @@ fn a_shape_stored_past_180_is_not_torn_by_a_short_move_on_another_projection() {
     let after = coords(&s, g);
     let width = after.iter().map(|p| p.x).fold(f64::MIN, f64::max) - after.iter().map(|p| p.x).fold(f64::MAX, f64::min);
     assert!(r.is_err() && (after.clone(), s.undo_depth()) == before, "{r:?} width {width}: {before:?} -> {after:?}");
+}
+
+/// A plugin's step that handles the error of a move given with a refused style, and goes on, leaves
+/// the shape where it was: `graphics.edit` takes a savepoint of its own in a shared transaction,
+/// where no outer guard restores a failed call.
+#[test]
+fn a_failed_move_and_style_step_leaves_the_shape_as_it_was() {
+    let mut s = session();
+    let g = add(&mut s, "rectangle", json!([[8.0, 46.0], [10.0, 47.0]]));
+    let p = json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [9.5, 46.5]}, "fill": "not a colour"});
+    let before = coords(&s, g);
+    let op = s.authorize("graphics.edit", &p).unwrap();
+    assert!(s.invoke(op, crate::policy::Txn::Shared).is_err());
+    assert_eq!(coords(&s, g), before);
+}
+
+/// `from` and `to` a whole turn apart are the same place: no distance, no step, no drift.
+#[test]
+fn a_move_of_a_whole_turn_is_a_move_of_no_distance() {
+    let mut s = session();
+    let g = add(&mut s, "point", json!([[9.1, 0.0]]));
+    s.mark_saved();
+    let before = (coords(&s, g), s.undo_depth());
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.1, 0.0], "to": [369.1, 0.0]}})).unwrap();
+    assert_eq!((coords(&s, g), s.undo_depth()), before);
+    assert!(!s.dirty());
+}
+
+/// On a world projection that draws the world once, a move whose short way crosses the seam is
+/// refused, whatever the graphic: a point beside the seam doesn't jump across the map.
+#[test]
+fn a_move_across_the_seam_of_a_world_projection_is_refused_for_a_point_beside_it() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "ESRI:54030"})).unwrap();
+    let g = add(&mut s, "point", json!([[179.0, 10.0]]));
+    let before = (coords(&s, g), s.undo_depth());
+    let err =
+        s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap_err();
+    assert!(err.contains("antimeridian"), "{err}");
+    assert_eq!((coords(&s, g), s.undo_depth()), before);
 }

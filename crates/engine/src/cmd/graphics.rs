@@ -32,7 +32,7 @@ pub fn commands() -> Vec<C> {
         C::new("graphics.style", "Graphic Style", "Edit › Graphics", style).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(super::need_selection)
             .params(r##"{"fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "text"?: string}"##),
-        C::new("graphics.edit", "Edit Graphic", "Edit › Graphics", edit).roles(&[]).effects(crate::policy::Effects::NONE).params(
+        C::new("graphics.edit", "Edit Graphic", "Edit › Graphics", edit).roles(&[]).effects(crate::policy::Effects::NONE).atomic().params(
             r##"{"layer": graphics layer, "row": number, "points"?: [[lon, lat]] (a point or a text: where it sits), "move"?: {"from": [lon, lat], "to": [lon, lat]} (any graphic: every point goes by what the map shows between the two places, as when it is dragged; not with points), "text"?: string, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number}"##,
         ),
         C::new("graphics.keepTool", "Keep the last tool active", "Edit › Graphics", |s, p| {
@@ -682,8 +682,14 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     let (from, to) = (place("from")?, place("to")?);
     // Two longitudes more than half a turn apart are read the short way round: a cursor over the
     // antimeridian reports 179° and then -179°, two degrees east and not a world away.
-    let to = Coord::new(from.x + (to.x - from.x) - 360.0 * ((to.x - from.x) / 360.0).round(), to.y);
+    let turns = ((to.x - from.x) / 360.0).round();
+    let to = Coord::new(from.x + ((to.x - from.x) - 360.0 * turns), to.y);
     let plane = Plane::view(s);
+    // A world projection other than Web Mercator draws the world once: its seam can't be crossed,
+    // and a place past 180° is read wrapped. Refused here, not left to what the projection does.
+    if matches!(plane, Plane::View { flat: rustgis_map::projection::Flat::Custom(_), .. }) && (from.x.abs() > 180.0 || to.x.abs() > 180.0) {
+        return Err("this map draws the world once: a move across the antimeridian, or to or from a longitude past 180°, is refused".into());
+    }
     let here = "the map doesn't show where the graphic is moved from or to";
     let (a, b) = plane.to(from).zip(plane.to(to)).ok_or(here)?;
     let (dx, dy) = (b.x - a.x, b.y - a.y);
