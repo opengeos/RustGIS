@@ -220,7 +220,15 @@ impl Session {
         {
             self.import_opened = None;
             if command == "project.importQgis" && self.policy_user() {
-                self.import_opened = crate::cmd::qgis::open_import_logins(self, &Value::Object(params.clone()));
+                // On the file the import will read, beside a saved project (#4045): the read is
+                // authorized on these paths, so the opened import matches it.
+                let given = Value::Object(params.clone());
+                let resolved = match self.command_paths(command, &given) {
+                    std::borrow::Cow::Owned(resolved) => Some(resolved),
+                    std::borrow::Cow::Borrowed(_) => None,
+                };
+                let read = resolved.unwrap_or(given);
+                self.import_opened = crate::cmd::qgis::open_import_logins(self, &read);
             }
         }
         // The opened import is let go on every way out, refused or prepared: logins it opened end
@@ -931,12 +939,20 @@ impl Session {
             if id != c.node.id() {
                 return Err("that run made another command's raster".into());
             }
-            if params.as_object().is_none_or(|p| {
-                p.iter().any(|(key, value)| {
-                    // As given too: a relative path resolves elsewhere once the project is saved mid-run.
-                    key != "ran" && c.node.params.get(key) != Some(value) && c.node.params.get(key) != given.get(key)
-                })
-            }) {
+            // As given too: a relative path resolves elsewhere once the project is saved mid-run, or
+            // saved elsewhere (#4045). For a file parameter, the full path admitted ends with the
+            // relative one given; the run's own parameters are what lands.
+            let file_keys = crate::cmd::given_paths::file_keys(id);
+            let admitted = |key: &str, value: &Value| {
+                let (was, given) = (c.node.params.get(key), given.get(key));
+                was == Some(value)
+                    || was == given
+                    || file_keys.contains(&key)
+                        && matches!((was.and_then(Value::as_str), given.and_then(Value::as_str)), (Some(was), Some(given))
+                            if !given.trim().is_empty() && std::path::Path::new(given.trim()).is_relative()
+                                && std::path::Path::new(was).ends_with(given.trim()))
+            };
+            if params.as_object().is_none_or(|p| p.iter().any(|(key, value)| key != "ran" && !admitted(key, value))) {
                 return Err("the raster completion's command or parameters changed".into());
             }
             let mut original = c.node.params.clone();

@@ -62406,6 +62406,21 @@ fn a_mosaic_made_on_another_thread_is_the_one_made_here() {
             assert_eq!(std::fs::read(&path_there).unwrap(), std::fs::read(&path_here).unwrap(), "{inputs}");
         }
     }
+    // A relative file is written beside the project it was started in, and still lands when the
+    // project is saved elsewhere meanwhile (#4045).
+    let (first, second) = (dir.join("first"), dir.join("second"));
+    std::fs::create_dir_all(&first).unwrap();
+    s.path = Some(first.join("p.rgis"));
+    let p = json!({"inputs": ["west", "over"], "name": "moved", "path": "moved.tif"});
+    let run = raster_start(&mut s, "raster.mosaic", &p).unwrap();
+    let id = run.id;
+    let made = std::thread::spawn(move || run.run(&Control::new())).join().unwrap().unwrap();
+    s.path = Some(second.join("p.rgis"));
+    assert_eq!(raster_land(&mut s, id, made), Ok(true));
+    let landed = s.finish_raster("raster.mosaic", id, &p).unwrap();
+    assert_eq!(landed["path"], json!(first.join("moved.tif").display().to_string()), "{landed}");
+    assert!(first.join("moved.tif").is_file() && !second.join("moved.tif").exists());
+    s.path = None;
     // Where it is refused first, whichever input: an error of an earlier input comes before a later
     // one's, and a file that can't be written says what the inputs had to say too.
     let nowhere = dir.join("no").join("such.tif").display().to_string();

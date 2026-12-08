@@ -1114,6 +1114,15 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
 /// that isn't a project file, and an existing file other than the project the session opened
 /// (`--project`), which the save would overwrite.
 fn save_target(path: &str, opened: Option<&str>) -> Result<(), String> {
+    // A folder (`.`, `..`, `out/`, `out/.`, `~`) names no file to save to; refused before serving,
+    // not after the agent's work (#4045). Its last part is read as typed, since `Path` drops a
+    // trailing `.`.
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let last = path.rsplit(separators).next().unwrap_or(path);
+    if matches!(last, "" | "." | ".." | "~") {
+        let folder = path.trim_end_matches(separators);
+        return Err(format!("mcp --save {path}: name the project file to save to, such as {folder}/session.rgis"));
+    }
     // The file the save will write: `~` is the home folder (#3390).
     let (path_given, opened) = (path, opened.map(in_shell));
     let full = in_shell(path_given);
