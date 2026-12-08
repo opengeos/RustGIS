@@ -315,12 +315,19 @@ pub(super) fn point_swatch(
 
 /// Draws by `draw` into a picture of the box (`x`, `y`, `w`, `h`), no larger than the page, and
 /// composites it as one at `opacity`, cut to the box. `draw` gets the picture and where its corner
-/// sits on the canvas, in pixels.
+/// sits on the canvas, in pixels. A box wholly off the canvas isn't drawn.
 pub(super) fn composited(pm: &mut Canvas, (x, y, w, h): (f32, f32, f32, f32), opacity: f32, draw: impl FnOnce(&mut Canvas, (f32, f32))) {
-    // Kept on the canvas: a picture as large as the canvas then covers all of it that shows.
+    // A box wholly off the canvas shows nothing: not drawn, so its marks left out aren't said as if
+    // they showed (#4079).
+    if x >= pm.width() as f32 || y >= pm.height() as f32 || x + w <= 0.0 || y + h <= 0.0 {
+        return;
+    }
+    // Kept on the canvas: a picture no larger than the room the canvas leaves past its corner then
+    // covers all of it that shows, and no more, for marks past the canvas's edge not to count as
+    // shown (#4079).
     let (left, top) = (x.floor().max(0.0), y.floor().max(0.0));
     let (cw, ch) = (((x + w).ceil() - left) as u32, ((y + h).ceil() - top) as u32);
-    let (cw, ch) = (cw.min(pm.width()), ch.min(pm.height()));
+    let (cw, ch) = (cw.min(pm.width() - left as u32), ch.min(pm.height() - top as u32));
     if let Some(mut picture) = pm.sub(cw, ch) {
         draw(&mut picture, (left, top));
         let Some(r) = Rect::from_xywh(x, y, w, h) else { return };
@@ -344,8 +351,8 @@ mod tests {
     use super::*;
 
     /// A legend's line swatch with more marks than a stroke draws, at a small reference-scale
-    /// factor, is said as a line outside any layer; at the factor 1, or see-through to nothing, it
-    /// says nothing (#4079).
+    /// factor, is said as a line outside any layer, partly on the canvas too; at the factor 1,
+    /// see-through to nothing or wholly off the canvas, it says nothing (#4079).
     #[test]
     fn a_swatch_with_marks_left_out_is_said() {
         use rustgis_data::Dataset;
@@ -358,16 +365,24 @@ mod tests {
         let strokes = [LineStroke { color: Some(Rgba::rgb(200, 0, 0)), width: Some(0.0), markers: Some(marks), ..LineStroke::default() }];
         let s = l.symbol(0);
         // A patch 150 points across: about 300 marks at the factor 1, 30,000 at 0.01 (1:100,000).
-        let said = |scale: f64, opacity: f32| {
+        // `at`: the cell's top left corner on a canvas 200 by 40.
+        let said = |scale: f64, opacity: f32, at: (f32, f32)| {
             let mut pm = Canvas::new(200, 40).unwrap();
             let across = PatchSize { width: 150.0, height: 9.0, shape: LegendPatchShape::Rectangle };
             crate::approximations::take();
-            swatch(&mut pm, (10.0, 10.0, 160.0, 20.0), &l, (&s, &strokes, &[]), opacity, scale, (1.0, across, (0.0, 0.0)));
+            swatch(&mut pm, (at.0, at.1, 160.0, 20.0), &l, (&s, &strokes, &[]), opacity, scale, (1.0, across, (0.0, 0.0)));
             crate::approximations::take().into_iter().map(|n| n.text).collect::<Vec<_>>()
         };
-        assert_eq!(said(1_000.0, 1.0), Vec::<String>::new());
+        let none = Vec::<String>::new();
+        assert_eq!(said(1_000.0, 1.0, (10.0, 10.0)), none);
         let capped = "Lines outside any layer: 1 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
-        assert_eq!(said(100_000.0, 1.0), vec![capped.to_string()]);
-        assert_eq!(said(100_000.0, 0.0), Vec::<String>::new());
+        assert_eq!(said(100_000.0, 1.0, (10.0, 10.0)), vec![capped.to_string()]);
+        assert_eq!(said(100_000.0, 0.0, (10.0, 10.0)), none);
+        // Past the left edge, about 27,000 of its marks still on the canvas: said. Past the right
+        // one, the 9,000 or so on the canvas all drawn, and those left out off it: none.
+        assert_eq!(said(100_000.0, 1.0, (-20.0, 10.0)), vec![capped.to_string()]);
+        for at in [(150.0, 10.0), (210.0, 10.0), (10.0, 50.0), (-200.0, 10.0), (10.0, -40.0)] {
+            assert_eq!(said(100_000.0, 1.0, at), none, "{at:?}");
+        }
     }
 }
