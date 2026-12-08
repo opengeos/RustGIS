@@ -953,6 +953,10 @@ impl RasterLayer {
     }
 
     fn apply_default_rgb(&mut self, raster: &Raster) {
+        // The existing default for a small set of integer classes keeps its categories.
+        if matches!(self.style.renderer, RasterRenderer::UniqueValues { .. }) {
+            return;
+        }
         if let Some((bands @ [red, green, blue], assumed)) = default_rgb(raster) {
             let native_rgb = matches!(raster.color, ColorHint::Rgb { .. }) && bands == [0, 1, 2];
             self.style.renderer = RasterRenderer::Rgb { red, green, blue };

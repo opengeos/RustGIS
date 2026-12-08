@@ -72,6 +72,14 @@ A GeoTIFF's embedded transform or coordinate system was set aside in favor of th
 
 **What to do:** Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.
 
+### `dropped.tile-band-metadata` { #dropped.tile-band-metadata }
+
+A GeoTIFF drawn as a tile layer leaves out its band names, class names, wavelengths or RGB colour interpretations.
+
+**Where you see it:** adding a GeoTIFF as a tile layer for a dated series, a data cube or embeddings.
+
+**What to do:** Add the GeoTIFF with a bounding box to read a window with its band metadata.
+
 ### `dropped.value` { #dropped.value }
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
@@ -440,7 +448,7 @@ The file does not say which coordinate system its coordinates are in, or says on
 
 RustGIS chose bands for the RGB display of a raster because its metadata did not identify all three colour channels.
 
-**Where you see it:** adding a raster with no explicit style and incomplete colour metadata, or an unlabelled raster with four or more bands.
+**Where you see it:** adding a raster with no explicit style and incomplete colour metadata, or an unlabelled raster with four or more bands. An unlabelled three-band raster uses conventional RGB order without a notice.
 
 **What to do:** Choose the intended red, green and blue bands in the Symbology pane or with the Band Combination command.
 

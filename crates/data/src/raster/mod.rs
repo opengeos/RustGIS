@@ -1365,10 +1365,11 @@ impl Raster {
         use crate::loss::{LossCode, Note};
         // Each with its code, named by where it came from.
         self.lost.extend(pam.lost.iter().map(|l| l.clone().prefixed(from)));
+        self.lost.extend(pam.unapplied_colours(&self.color, matches!(self.color, ColorHint::Palette(_)), self.bands.len(), from));
         // Band metadata for bands the raster doesn't have has nowhere to go.
         let outside_bands = || pam.bands.iter().filter(|b| b.band == 0 || b.band > self.bands.len());
         let beyond = outside_bands()
-            .filter(|b| b.description.is_some() || b.rgb_channel.is_some() || !b.categories.is_empty() || b.wavelength.is_some())
+            .filter(|b| b.description.is_some() || b.rgb_channel().is_some() || !b.categories.is_empty() || b.wavelength.is_some())
             .count();
         if beyond > 0 {
             self.lost.push(Note::loss(
@@ -1467,7 +1468,7 @@ impl Raster {
             if let Some(d) = p.and_then(|p| p.description.as_ref()) {
                 band.name = d.clone();
             }
-            if let Some(channel) = p.and_then(|p| p.rgb_channel) {
+            if let Some(channel) = p.and_then(pam::PamBand::rgb_channel) {
                 band.rgb_channel = Some(channel);
             }
             // A table's names don't replace those the file's own metadata gave.

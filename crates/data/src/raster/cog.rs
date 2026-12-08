@@ -280,6 +280,15 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Whether opening a window can expose band metadata omitted by the tile layer.
+    pub fn has_tile_band_metadata(&self) -> bool {
+        self.described.iter().chain(self.sidecar.as_deref()).any(|pam| {
+            pam.bands
+                .iter()
+                .any(|b| b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some() || b.rgb_channel().is_some())
+        })
+    }
+
     /// The header notice explaining an incomplete directory scan.
     pub fn scan_stop_reason(&self) -> Option<&str> {
         self.lost.texts().find(|text| text.starts_with("the scan for overviews stopped"))
@@ -528,6 +537,9 @@ fn read_layout(r: Sparse, sidecar: Option<&Arc<super::pam::Pam>>) -> Result<Pars
         },
         _ => None,
     };
+    if let Some(note) = pam.and_then(|p| p.unapplied_colours(&color, palette.is_some(), bands, super::pam::SIDECAR)) {
+        return Err(err(note.as_str()));
+    }
     let described = match tag(&mut dec, Tag::Unknown(42112))? {
         Ok(None) => None,
         Ok(Some(v)) => match v.into_string() {

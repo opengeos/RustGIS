@@ -72310,3 +72310,72 @@ fn multiband_rasters_count_assumptions_once_per_pass() {
     assert!(notes[0].text.contains("2 raster layer(s)"));
     assert!(notes[0].translated(|template, _| template.into()).is_some_and(|text| text.contains("{n}")));
 }
+
+#[test]
+fn rgb_review_classified_file_keeps_unique_values() {
+    use base64::Engine;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    use rustgis_map::raster::RasterRenderer;
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let raster = Raster::new("classes", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]; 4], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(geotiff::write_all(&raster).unwrap());
+    let mut s = Session::new(Project::default());
+    let result = s.run("layer.addDataBytes", &json!({"fileName":"classes.tif", "data":data})).unwrap();
+    let layer = s.map().layer_by_name("classes").unwrap().raster.as_ref().unwrap();
+    assert!(matches!(layer.style.renderer, RasterRenderer::UniqueValues { band: 0, .. }), "classified TIFF keeps its categories");
+    assert!(result["rgb"].is_null());
+    assert!(s.notices.iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::AssumedBandColours)));
+}
+
+#[test]
+fn rgb_review_cog_tile_losses_are_counted() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    for wavelengths in [false, true] {
+        let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 3, wavelengths, ..Example::default() }));
+        let mut s = Session::new(Project::default());
+        for name in ["Cube A", "Cube B"] {
+            s.run("layer.addUrl", &json!({"url":format!("{base}/{}.tif", name.replace(' ', "-")), "name":name, "cube":true})).unwrap();
+        }
+        // Revisit two known headers in one pass without waiting on the network.
+        s.map_mut().tiles.iter_mut().for_each(|tile| tile.headers_said.clear());
+        let mark = s.notice_mark();
+        s.notice_landed_rasters();
+        let notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("drawn in place without its band names")).collect();
+        assert_eq!(notes.len(), usize::from(wavelengths), "one metadata notice for both tile layers");
+        if wavelengths {
+            assert!(notes[0].text.starts_with("2 rasters") && notes[0].text.contains("Cube A") && notes[0].text.contains("Cube B"));
+            assert_eq!(notes[0].loss().map(|code| code.spec().id), Some("dropped.tile-band-metadata"));
+        }
+    }
+}
+
+#[test]
+fn rgb_review_mosaics_keep_agreed_interpretations_and_report_differences() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, RgbChannel, geotiff};
+    use rustgis_map::raster::RasterLayer;
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let mut s = Session::new(Project::default());
+    for (name, channel) in [("First", Some(RgbChannel::Blue)), ("Matching", Some(RgbChannel::Blue)), ("Unlabelled", None)] {
+        let mut r = Raster::new(name, 2, 2, vec![vec![40.0; 4]; 3], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        r.bands[0].rgb_channel = channel;
+        let bytes = geotiff::write_all(&r).unwrap();
+        s.map_mut().add_raster(name, RasterLayer::from_bytes(r, format!("{name}.tif"), bytes));
+    }
+    for (other, expected) in [("Matching", Some(RgbChannel::Blue)), ("Unlabelled", None)] {
+        s.run("imagery.workspace", &json!({"name":other, "kind":"ortho", "images":["First",other], "cellSize":1})).unwrap();
+        for (command, params) in [
+            ("imagery.mosaic", json!({"name":other})),
+            ("raster.mosaic", json!({"inputs":["First",other], "name":format!("{other} tiles")})),
+        ] {
+            let mark = s.notice_mark();
+            let result = s.run(command, &params).unwrap();
+            let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
+            let r = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+            assert_eq!(r.bands[0].rgb_channel, expected, "{command} must keep only agreed RGB interpretations");
+            let losses =
+                s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedValue) && n.text.contains("RGB interpretation"));
+            assert_eq!(losses.count(), usize::from(expected.is_none()), "{command}");
+        }
+    }
+}

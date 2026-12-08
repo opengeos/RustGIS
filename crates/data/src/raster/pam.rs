@@ -53,7 +53,7 @@ pub struct PamBand {
     /// The band's number, from 1.
     pub band: usize,
     pub description: Option<String>,
-    pub rgb_channel: Option<super::RgbChannel>,
+    pub(crate) colour: Option<BandColour>,
     pub nodata: Option<f64>,
     pub(crate) nodata_exact: Option<super::Exact>,
     pub stats: Option<Stats>,
@@ -76,6 +76,13 @@ pub struct PamBand {
 }
 
 impl PamBand {
+    pub fn rgb_channel(&self) -> Option<super::RgbChannel> {
+        match self.colour {
+            Some(BandColour::Rgb(channel)) => Some(channel),
+            _ => None,
+        }
+    }
+
     /// Whether the band gives a scale or an offset at all, even one that changes nothing: a later
     /// document's (a sidecar's) replaces an earlier one's (the file's tag) for the band, as GDAL's
     /// sidecar overrides the file, and a scale of 1 with an offset of 0 says the values are as
@@ -163,6 +170,26 @@ pub const GDAL_METADATA: &str = "its GDAL metadata";
 pub const SIDECAR: &str = "its .aux.xml sidecar";
 
 impl Pam {
+    /// A TIFF or other raster must already represent grey, alpha and palette roles in its
+    /// pixel layout. PAM cannot change that layout.
+    pub fn unapplied_colours(&self, colour: &super::ColorHint, palette: bool, bands: usize, from: &str) -> Option<crate::loss::Note> {
+        let alpha = colour.alpha(bands).map(|(index, _)| index + 1);
+        let mut unapplied = self.bands.iter().filter(|band| match band.colour {
+            Some(BandColour::Gray) => band.band != 1 || palette || !matches!(colour, super::ColorHint::Gray | super::ColorHint::GrayAlpha),
+            Some(BandColour::Alpha) => Some(band.band) != alpha,
+            Some(BandColour::Palette) => band.band != 1 || !palette,
+            _ => false,
+        });
+        let first = unapplied.next()?.band;
+        let count = 1 + unapplied.count();
+        Some(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedValue,
+            format!(
+                "{from}: {count} band colour interpretation(s) disagree with the raster's layout (starting with band {first}) and are left out"
+            ),
+        ))
+    }
+
     /// A document that names nothing, with the reason it was left out.
     pub fn losing(why: String) -> Pam {
         Pam { lost: vec![crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, why)].into(), ..Pam::default() }
@@ -658,7 +685,6 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         }
         let interpretation = b.children().find(|n| n.has_tag_name("ColorInterp"));
         let colour = interpretation.and_then(|n| n.text()).and_then(colour_interpretation);
-        let rgb_channel = colour.flatten();
         // The other supported or separately reported records are handled below.
         for record in b.children().filter(|n| n.is_element()) {
             let tag = record.tag_name().name();
@@ -765,7 +791,7 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         pam.bands.push(PamBand {
             band,
             description,
-            rgb_channel,
+            colour,
             nodata,
             nodata_exact,
             stats,
@@ -1004,15 +1030,21 @@ fn table_names(table: roxmltree::Node<'_, '_>, kept: &mut dyn FnMut(&str) -> Str
     categories
 }
 
-/// Recognizes interpretations already represented by the file's colour type, and explicit
-/// RGB roles that can reorder the bands. Neither grey nor alpha is an RGB channel.
-fn colour_interpretation(text: &str) -> Option<Option<super::RgbChannel>> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BandColour {
+    Rgb(super::RgbChannel),
+    Gray,
+    Alpha,
+    Palette,
+    Undefined,
+}
+
+fn colour_interpretation(text: &str) -> Option<BandColour> {
     let text = text.trim();
-    if ["Gray", "Alpha", "Undefined", "Palette"].iter().any(|name| text.eq_ignore_ascii_case(name)) {
-        Some(None)
-    } else {
-        super::RgbChannel::from_name(text).map(Some)
-    }
+    [("Gray", BandColour::Gray), ("Alpha", BandColour::Alpha), ("Palette", BandColour::Palette), ("Undefined", BandColour::Undefined)]
+        .into_iter()
+        .find_map(|(name, role)| text.eq_ignore_ascii_case(name).then_some(role))
+        .or_else(|| super::RgbChannel::from_name(text).map(BandColour::Rgb))
 }
 
 /// The band descriptions a GeoTIFF holds itself, in GDAL's metadata tag (`GDAL_METADATA`, 42112),
@@ -1093,10 +1125,9 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
         }
     }
     for band in &mut pam.bands {
-        band.rgb_channel = colours.remove(&band.band).flatten();
+        band.colour = colours.remove(&band.band);
     }
-    pam.bands
-        .extend(colours.into_iter().filter_map(|(band, colour)| Some(PamBand { band, rgb_channel: Some(colour?), ..PamBand::default() })));
+    pam.bands.extend(colours.into_iter().map(|(band, colour)| PamBand { band, colour: Some(colour), ..PamBand::default() }));
     let (odd_wavelengths, other_wavelengths, units_again) = read_wavelengths(root, &mut pam);
     let (odd_scales, scales_again, not_numbers) = read_scales(root, &mut pam);
     if not_numbers > 0 {
@@ -2195,5 +2226,36 @@ mod tests {
     fn sidecar_names() {
         let p = sidecar_paths(Path::new("/d/scene.tif"));
         assert_eq!(p, vec![PathBuf::from("/d/scene.tif.aux.xml"), PathBuf::from("/d/scene.aux.xml")]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rgb_review_pam_alpha_must_match_the_raster() {
+    use super::cog::{self, Example, Parse, Sparse};
+    let sidecar = parse(r#"<PAMDataset><PAMRasterBand band="2"><ColorInterp>Alpha</ColorInterp></PAMRasterBand></PAMDataset>"#).unwrap();
+    let inline =
+        parse_gdal_metadata(r#"<GDALMetadata><Item name="COLORINTERP" sample="1" role="colorinterp">Alpha</Item></GDALMetadata>"#).unwrap();
+    for alpha in [false, true] {
+        let file = cog::example_with(&Example { size: 64, tile: 16, bands: 2, alpha, ..Example::default() });
+        let mut r = super::geotiff::read(std::io::Cursor::new(&file), "alpha").unwrap();
+        r.apply_tiff_pam(&sidecar);
+        let count = |r: &super::Raster| {
+            r.lost
+                .iter()
+                .filter(|n| n.loss == Some(crate::loss::LossCode::DroppedValue) && n.text.contains("colour interpretation"))
+                .count()
+        };
+        assert_eq!(count(&r), usize::from(!alpha), "PAM Alpha is reported when the TIFF has no alpha");
+        let bytes = Sparse::default().with_len(file.len() as u64).with(0, file);
+        let admission = cog::layout_with_pam(&bytes, Some(&sidecar));
+        if alpha {
+            assert!(matches!(admission, Ok(Parse::Done(_))), "{admission:?}");
+        } else {
+            assert!(admission.unwrap_err().to_string().contains("colour interpretation"));
+        }
+        r.lost = Default::default();
+        r.apply_pam(&inline, GDAL_METADATA);
+        assert_eq!(count(&r), usize::from(!alpha), "the TIFF's inline GDAL metadata uses the same check");
     }
 }

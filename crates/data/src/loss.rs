@@ -101,6 +101,12 @@ loss_codes! {
         "A GeoTIFF's embedded transform or coordinate system was set aside in favor of the corresponding value in its .aux.xml sidecar.",
         "Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.",
     ),
+    DroppedTileBandMetadata => (
+        "dropped.tile-band-metadata",
+        Dropped,
+        "A GeoTIFF drawn as a tile layer leaves out its band names, class names, wavelengths or RGB colour interpretations.",
+        "Add the GeoTIFF with a bounding box to read a window with its band metadata."
+    ),
     DroppedValue => (
         "dropped.value",
         Dropped,

@@ -6970,12 +6970,7 @@ pub(crate) fn add_cog_with(s: &mut Session, p: &Value, url: &str, strict: bool, 
                 t.headers_said.push(file);
             }
         }
-        for line in cog_tile_losses(&info) {
-            s.say(line.prefixed(&shown));
-        }
-        if let Some(notice) = cog_tile_band_metadata_notice(&shown, &info) {
-            s.notify_text(notice, false);
-        }
+        super::raster::say_losses(s, cog_tile_losses(&info).into_iter().map(|line| (shown.clone(), line)).collect());
     } else if probed || why.is_some() || r.get("dated").is_some() {
         // Added, but its (first date's) file couldn't be read: the view stays where it was.
         r["warning"] = json!(match why {
@@ -7020,20 +7015,16 @@ pub(crate) fn cog_tile_losses(info: &crate::render::rustgis_tiles::cog::Info) ->
     said.extend(l.described.iter().flat_map(|d| d.lost.iter().map(|x| x.clone().prefixed(rustgis_data::raster::pam::GDAL_METADATA))));
     // Its tiles are drawn as stored: a band scale its header or its sidecar gives isn't applied.
     said.extend(rustgis_data::raster::cog::scales_not_applied(l));
+    if l.has_tile_band_metadata() {
+        said.push(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedTileBandMetadata,
+            "drawn in place without its band names, class names, wavelengths or RGB interpretations: a window (\"bbox\") reads them",
+        ));
+    }
+    if let Some(described) = &l.described {
+        said.extend(described.unapplied_colours(&l.color, l.palette.is_some(), l.bands, rustgis_data::raster::pam::GDAL_METADATA));
+    }
     said
-}
-
-/// A tile layer uses its own band settings. A window reads the file's band metadata.
-pub(crate) fn cog_tile_band_metadata_notice(
-    name: &str,
-    info: &crate::render::rustgis_tiles::cog::Info,
-) -> Option<crate::notice_text::NoticeText> {
-    info.layout.described.as_ref().is_some_and(|d| {
-        d.bands.iter().any(|b| b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some() || b.rgb_channel.is_some())
-    }).then(|| crate::notice_text::NoticeText::format(
-        "{name}: drawn in place without its band names, class names, wavelengths or RGB interpretations: a window (\"bbox\") reads them",
-        [("name", name.to_string().into())],
-    ))
 }
 
 /// Adds a cloud-optimised GeoTIFF as a raster layer read in place: its overview held (read now

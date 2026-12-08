@@ -3294,7 +3294,6 @@ impl Session {
         }
         let (mut lost, mut held, mut failed, mut dropped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut assumed_rgb = 0u32;
-        let mut band_metadata = Vec::new();
         for m in &mut self.project.maps {
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
@@ -3350,7 +3349,6 @@ impl Session {
                 for (file, shown, info) in hits {
                     t.headers_said.push(file);
                     lost.extend(cmd::layer::cog_tile_losses(&info).into_iter().map(|line| (shown.clone(), line)));
-                    band_metadata.extend(cmd::layer::cog_tile_band_metadata_notice(&shown, &info));
                 }
                 if look_back {
                     // Kept while unsaid and shown now (its read may start as it is drawn), being
@@ -3364,9 +3362,6 @@ impl Session {
         }
         // What a header left out, as adding the layer says it (one notice a kind, with counts).
         cmd::raster::say_losses(self, lost);
-        for notice in band_metadata {
-            self.notify_text(notice, false);
-        }
         self.notify_counted(
             Some(rustgis_data::loss::LossCode::AssumedBandColours),
             "{n} raster layer(s) use an assumed RGB mapping. See the band choices in Symbology.",
