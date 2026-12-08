@@ -451,7 +451,8 @@ fn an_antimeridian_seam_is_measured_planar() {
 
 /// A line's step from -180° to 180° joins one place to itself on the ellipsoid, but a projection
 /// cut there (Lambert conic, EPSG:3267) puts its ends apart: refused, as no straight line, with
-/// nothing written. Along a pole it is a point on the plane too, and measured.
+/// nothing written. Two places metres apart across ±180° are a short step, and along a pole the
+/// step is a point on the plane too: both are measured.
 #[test]
 fn a_line_step_around_the_globe_is_refused_for_a_planar_length() {
     let line = Geometry::Line(vec![vec![Coord::new(-180.0, -78.0), Coord::new(180.0, -78.0)]]);
@@ -462,6 +463,12 @@ fn a_line_step_around_the_globe_is_refused_for_a_planar_length() {
     );
     assert_eq!(s.map().layer(id).unwrap().dataset.value(0, 0), &Value::Float(99.0));
     assert_eq!(calculate(&mut s, id, "length", "m", json!(null)).unwrap(), 0.0);
+    // Two places 4 m apart across ±180°: a short step, measured as projected.
+    let near = Geometry::Line(vec![vec![Coord::new(-179.99998, -16.6), Coord::new(179.99998, -16.6)]]);
+    let (mut s, id) = session(GeometryType::Polyline, vec![Some(near)]);
+    let ellipsoid = calculate(&mut s, id, "length", "m", json!(null)).unwrap();
+    let planar = calculate(&mut s, id, "length", "m", json!(3460)).unwrap();
+    assert!((3.5..5.0).contains(&ellipsoid) && (planar - ellipsoid).abs() < 0.01, "{planar} {ellipsoid}");
     let pole = Geometry::Line(vec![vec![Coord::new(170.0, -89.0), Coord::new(180.0, -90.0), Coord::new(-180.0, -90.0)]]);
     let (mut s, id) = session(GeometryType::Polyline, vec![Some(pole)]);
     let ellipsoid = calculate(&mut s, id, "length", "m", json!(null)).unwrap();

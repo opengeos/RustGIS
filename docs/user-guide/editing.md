@@ -49,7 +49,7 @@ or 4674) is refused, as degrees are no length, and so are Web Mercator and the o
 projections, geocentric systems and codes RustGIS doesn't know. A notice and the result's
 `measured` say when a measure is planar. A feature with a place the system can't hold, a polygon
 whose ring turns the whole parallel from -180° to 180° (a globe-wide band, or a cap closed along a
-parallel; no straight line on a plane), or a line with a 360° step of longitude away from the
+parallel; no straight line on a plane), or a line with a step of whole turns (360° or 720°) of longitude away from the
 poles refuses the whole calculation, and nothing is written. A short step across ±180°, a
 polygon's edge along the ±180° meridian written from 180° to -180° (a polygon split there) and an
 edge along a pole are measured as projected; in a projection cut at ±180°, such a seam stretches

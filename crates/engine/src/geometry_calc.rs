@@ -164,14 +164,18 @@ pub fn run(s: &mut Session, p: &Json) -> CmdResult {
             } else if let (Some(m), Some((t, metres, label))) = (measure, &planar) {
                 // A straight line on a plane can't follow the full-turn edge the ellipsoid counts as
                 // a whole parallel; a polygon's short step or seam across ±180° is projected as it
-                // is. A line's 360° step joins one place to itself on the ellipsoid, but a projection
+                // is. A line's step of whole turns joins one place to itself on the ellipsoid, but a projection
                 // cut at ±180° (a Lambert conic) puts its ends apart, so it is refused too, unless it
                 // lies along a pole, a point on the plane as well.
                 let turns = match g {
                     Geometry::Polygon(polys) => polys.iter().flatten().any(|r| rustgis_geom::ring_turns_off_pole(r)),
                     Geometry::Line(parts) => parts.iter().any(|p| {
-                        p.windows(2)
-                            .any(|w| rustgis_geom::is_full_turn_step(w[1].x - w[0].x) && !w.iter().all(|c| c.y.abs() >= 90.0 - 1e-4))
+                        // Ends at one place: whole turns apart, exactly (two places a few metres
+                        // apart across ±180° are a short step).
+                        p.windows(2).any(|w| {
+                            let d = (w[1].x - w[0].x).abs();
+                            d >= 360.0 && d.rem_euclid(360.0) == 0.0 && !w.iter().all(|c| c.y.abs() >= 90.0 - 1e-4)
+                        })
                     }),
                     _ => false,
                 };
