@@ -293,6 +293,7 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
+#[expect(clippy::unwrap_used, reason = "a test module gated on more than `test`, which clippy's allow-unwrap-in-tests does not see")]
 mod tests {
     use super::*;
 
