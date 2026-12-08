@@ -54,8 +54,9 @@ named source or a calculation from the data.
   overlapping markers within it don't add up: when how many points fall in a place matters,
   or the marks merge into a mass, use `layer.aggregation` and say what the bins measure.
   Hexagon and square bins shade relative to the fullest bin and print no numbers, so when
-  readers need the counts, use `layer.aggregation` with `shape` `cluster`, which writes each
-  group's count, or state them in a callout. For a light ground, try translucent marks.
+  readers need the counts, use `layer.aggregation` with `shape` `cluster` and `count` set to
+  a colour, which writes each group's count, or state them in a callout. For a light ground,
+  try translucent marks.
 - **Texture**. Reach for `layer.fillLayers` for a texture tied to the subject, such as a
   shapeburst along coasts. Use `layer.mask` to keep an effect inside the study area.
 
@@ -66,11 +67,11 @@ named source or a calculation from the data.
 2. Build the page yourself: `layout.new` with `"template": "blank"`, the chosen `page` (or
    `width` and `height`) and always its `orientation`, which otherwise turns a tall page
    landscape. Skip `layout.publication`, whose sheet adds a reference block and a row of
-   figures under the map. Add a `rectangle` with `x` and `y` 0,
-   `w` and `h` the page size, and `fill` and `outline` in the ground colour (given none of
-   `x`, `y`, `w` or `h`, it becomes an inset neatline with a dark outline), then one main
-   map frame with `layout.addFrame`. Give the frame most of the page; an art print can run
-   it to the page edge.
+   figures under the map. Add a `rectangle` with `x` and `y` 0, `w` and `h` the page size,
+   and `fill` and `outline` in the ground colour (given none of `x`, `y`, `w` or `h`, it
+   becomes an inset neatline with a dark outline), then one main map frame with
+   `layout.addFrame`. Give the frame most of the page; an art print can run it to the page
+   edge.
 3. Use the returned frame ID in `layout.update`. Set `center` on the subject and `scale` so
    the subject nearly reaches the frame along its limiting dimension. Start from the
    denominator N = ground span in metres ÷ usable frame span in metres (frame millimetres ÷
@@ -117,12 +118,13 @@ named source or a calculation from the data.
   Colour the bars as the map does with `classes` true, or set `barColor` to the accent, with
   light ink (`color`) on dark pages. See the chart section of the layout guide for styling.
 - **Figures outside layers**. For a few verified nonnegative values, draw `rectangle` bars,
-  each with `fill` and `outline` in the bar colour (a bare rectangle is hollow), and `text`
-  labels. Pick a common zero baseline and a positive scale maximum at least as large as the
-  largest value. Set bar length to available length × value ÷ scale maximum. For columns,
-  set `h` to that length and `y` to baseline minus `h`. Label values and units, placing a
-  zero label at the baseline. Draw no rectangle for a zero value: a rectangle needs a height
-  above zero. Reuse the map's accent on the bar that supports the title.
+  each with `fill` in the bar colour and `width` 0 (a bare rectangle is hollow and
+  outlined), and `text` labels. Pick a common zero baseline and a positive scale maximum at
+  least as large as the largest value. Set bar length to available length × value ÷ scale
+  maximum. For columns, set `h` to that length and `y` to baseline minus `h`. Label values
+  and units, placing a zero label at the baseline. Draw no rectangle for a zero value: a
+  rectangle needs a height above zero. Reuse the map's accent on the bar that supports the
+  title.
 
 ## 6. Look, fix, look again
 
