@@ -113,6 +113,12 @@ loss_codes! {
         "A raster band's scale or offset was not applied, so its values are as stored rather than in the units the file says they mean. Examples are a band read with its stored values, a band whose values are indexes or classes, and a scale or offset that is not a usable number.",
         "Multiply the values by the band's scale and add its offset (Raster Calculator), or fix the scale in the file's metadata or its .aux.xml sidecar.",
     ),
+    DroppedRecoveryCommands => (
+        "dropped.recovery-commands",
+        Dropped,
+        "Desktop recovery stopped before it could replay all commands in the recovery journal.",
+        "Review the recovered project and repeat the edits that are missing.",
+    ),
     DroppedSourceDetails => (
         "dropped.source-details",
         Dropped,

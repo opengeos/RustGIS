@@ -16,6 +16,9 @@ use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::RustGisApp;
 use crate::theme::{Tokens, semibold};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod journal;
+
 /// The preference the interval is kept under, in minutes (`0` is off).
 pub(crate) const MINUTES_PREF: &str = "autosave_minutes";
 /// The interval until the user picks one.
@@ -26,6 +29,9 @@ const MAX_MINUTES: u64 = 60;
 const PHONE_INTERVAL: Duration = Duration::from_secs(2);
 /// Wait longer before retrying a failed phone copy of the same state.
 const PHONE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// Bound the cost of bursts of commands that need new recovery bases.
+#[cfg(not(target_arch = "wasm32"))]
+const JOURNAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 /// Desktop can wait for the recovery writer during its clean exit.
 const DESKTOP_FLUSH_WAIT: Duration = Duration::from_secs(30);
 /// Leave time for the rest of teardown within Android's five-second input timeout.
@@ -57,6 +63,12 @@ pub struct Recovery {
     /// Counted output notices shown when this copy is recovered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal: Option<journal::Anchor>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    state: u64,
 }
 
 /// Where a shell keeps the recovery copy. Writing and clearing may happen in the background, but
@@ -95,6 +107,27 @@ pub trait RecoveryStore {
     /// Gives the store a way to wake the interface when a copy fails in the background, so the
     /// failure is told on an idle window too. A store that fails only when asked needs none.
     fn set_wake(&self, _wake: Box<dyn Fn() + Send + Sync>) {}
+    /// Installs a desktop-only command observer using this store's ordered writer.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn observe_commands(&self, _session: &rustgis_engine::Session) -> Option<rustgis_engine::journal::Observe> {
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    fn replay_source(&self) -> Option<ReplaySource> {
+        None
+    }
+    /// Asks for an immediate checkpoint after the journal reaches a limit or a stop marker.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn checkpoint_requested(&self) -> bool {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_checkpoint_request(&self) {}
+    #[cfg(not(target_arch = "wasm32"))]
+    fn copy_pending(&self) -> bool {
+        false
+    }
 }
 
 /// The app's autosave state.
@@ -124,6 +157,12 @@ pub struct AutosaveState {
     told: Option<String>,
     /// The store was given the interface's wake.
     wake_set: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    replay: Option<ReplayJob>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_forced: Option<Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) replay_summary: Option<String>,
 }
 
 impl Default for AutosaveState {
@@ -142,6 +181,12 @@ impl Default for AutosaveState {
             offer_error: None,
             told: None,
             wake_set: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            replay: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_forced: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            replay_summary: None,
         }
     }
 }
@@ -165,7 +210,16 @@ fn about(app: &RustGisApp) -> Recovery {
     } else {
         Vec::new()
     };
-    Recovery { name: app.session.project.name.clone(), path, package, time: now_secs(), quit: false, notices }
+    Recovery {
+        name: app.session.project.name.clone(),
+        path,
+        package,
+        time: now_secs(),
+        notices,
+        #[cfg(not(target_arch = "wasm32"))]
+        state: app.session.state(),
+        ..Recovery::default()
+    }
 }
 
 /// Reads the interval preference and the copy an earlier run left (from [`RustGisApp::with_services`]).
@@ -209,6 +263,8 @@ fn changed_since(r: &Recovery) -> bool {
 /// Keeps the recovery copy in step with the project. Desktop uses the configured interval.
 /// Phones submit the first edit immediately and group later edits within the submission interval.
 pub(crate) fn tick(app: &mut RustGisApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    finish_replay(app);
     tick_at(app, Some(ctx), Instant::now());
 }
 
@@ -233,20 +289,39 @@ fn tick_at(app: &mut RustGisApp, ctx: Option<&egui::Context>, now: Instant) {
     }
     let phone = app.autosave.phone;
     if (!phone && app.autosave.minutes == 0) || !app.session.dirty() {
-        if app.autosave.written.take().is_some() {
+        // The observer clears the desktop journal at the command that made the project clean.
+        if app.autosave.written.take().is_some() && (phone || !journal_enabled(app)) {
             store.clear();
         }
         app.autosave.failed = false;
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let forced = {
+        if !phone && store.copy_pending() {
+            return;
+        }
+        if !phone && store.checkpoint_requested() {
+            let remaining =
+                app.autosave.last_forced.map_or(Duration::ZERO, |last| (last + JOURNAL_CHECKPOINT_INTERVAL).saturating_duration_since(now));
+            if let Some(ctx) = ctx.filter(|_| !remaining.is_zero()) {
+                ctx.request_repaint_after(remaining);
+            }
+            remaining.is_zero()
+        } else {
+            false
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let forced = false;
     // View commands advance revision too. On the phone only new undoable project states
     // (including Undo and Redo) need another copy.
     let state = if phone { app.session.state() } else { app.session.revision };
     let changed = app.autosave.written != Some(state);
-    if !changed && !app.autosave.failed {
+    if !forced && !changed && !app.autosave.failed {
         return;
     }
-    if let Some(ctx) = ctx {
+    if let Some(ctx) = ctx.filter(|_| !forced) {
         let interval = match (phone, changed) {
             (true, true) => PHONE_INTERVAL,
             (true, false) => PHONE_RETRY_INTERVAL,
@@ -264,6 +339,11 @@ fn tick_at(app: &mut RustGisApp, ctx: Option<&egui::Context>, now: Instant) {
     if phone {
         store.checkpoint(app.session.project.clone(), about(app));
     } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        if store.checkpoint_requested() {
+            store.take_checkpoint_request();
+            app.autosave.last_forced = Some(now);
+        }
         store.write(app.session.project.clone(), about(app));
     }
     app.autosave.written = Some(state);
@@ -312,7 +392,21 @@ pub(crate) fn command(app: &mut RustGisApp, p: &Value) -> Result<Value, String> 
             return Err("autosave needs the desktop app".into());
         }
         let m = m.as_u64().filter(|m| *m <= MAX_MINUTES).ok_or("minutes is a whole number from 0 (off) to 60")?;
+        let enabled = app.autosave.minutes > 0;
         app.autosave.minutes = u32::try_from(m).unwrap_or(DEFAULT_MINUTES);
+        #[cfg(not(target_arch = "wasm32"))]
+        if enabled != (m > 0) {
+            if m == 0 {
+                app.session.on_journal = None;
+                if let Some(store) = &app.services.recovery {
+                    store.clear();
+                }
+            } else {
+                start_journal(app);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = enabled;
         if let Some(save) = &app.services.save_pref {
             save(MINUTES_PREF, &m.to_string());
         }
@@ -324,9 +418,127 @@ pub(crate) fn command(app: &mut RustGisApp, p: &Value) -> Result<Value, String> 
     }))
 }
 
+fn journal_enabled(app: &RustGisApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.session.on_journal.is_some()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start_journal(app: &mut RustGisApp) {
+    if app.autosave.minutes > 0 {
+        app.session.on_journal = app.services.recovery.as_ref().and_then(|store| store.observe_commands(&app.session));
+    }
+}
+
+/// An immutable private recovery file selected before spawning the worker.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub struct ReplaySource {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ReplayJob {
+    out: crate::Slot<Result<(rustgis_engine::Session, journal::Replayed), String>>,
+    control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
+    opened: u64,
+    state: u64,
+    offered: Recovery,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_replay(app: &mut RustGisApp, source: ReplaySource, offered: Recovery) {
+    use rustgis_engine::analysis::control;
+    let ctl = control::Control::stoppable();
+    let slot = crate::Slot::default();
+    let (out, control, about) = (slot.clone(), ctl.clone(), offered.clone());
+    crate::work_off_frame("rustgis-recovery-replay", &slot, move || {
+        let finish = || {
+            let _probe = control::install_progress(Some(control.clone()));
+            let text = folder::read_copy(&source.path)?;
+            let mut s = rustgis_engine::cmd::project::recovery_base(&text, about.package.is_some())?;
+            drop(text);
+            if control.is_cancelled() {
+                return Err("recovery was cancelled while opening the copy".into());
+            }
+            let replay = journal::replay(&source.dir, &about, &mut s, &control)?;
+            s.restore_recovery_paths(about.path.map(Into::into), about.package.map(Into::into));
+            Ok((s, replay))
+        };
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(finish)).unwrap_or_else(|_| Err("recovery failed unexpectedly".into()));
+        *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+    });
+    app.autosave.replay = Some(ReplayJob { out: slot, control: ctl, opened: app.session.opened, state: app.session.state(), offered });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_replay(app: &mut RustGisApp) {
+    let Some(job) = &app.autosave.replay else { return };
+    let result = job.out.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(result) = result else { return };
+    let Some(job) = app.autosave.replay.take() else { return };
+    let landed = result.and_then(|(session, replay)| {
+        if app.session.opened != job.opened || app.session.state() != job.state || app.session.dirty() {
+            return Err(tl!("The open project changed during recovery. The recovery copy is still available.").to_string());
+        }
+        app.session.adopt_recovery(session)?;
+        app.reset_replaced_project();
+        app.sync_after_session_change();
+        crate::layoutview::follow_project(app);
+        app.map.invalidate();
+        Ok(replay)
+    });
+    match landed {
+        Ok(replay) => {
+            use crate::i18n::fmt;
+            let mut summary = fmt("Commands replayed: {count}.", &[("count", &replay.count.to_string())]);
+            let incomplete = replay.stopped.is_some();
+            if let Some(stopped) = replay.stopped {
+                let line = if stopped.command.is_empty() {
+                    fmt("Recovery stopped: {reason}.", &[("reason", &stopped.reason)])
+                } else {
+                    fmt("Recovery stopped at {command}: {reason}.", &[("command", &stopped.command), ("reason", &stopped.reason)])
+                };
+                summary.push('\n');
+                summary.push_str(&line);
+                if stopped.external {
+                    summary.push('\n');
+                    summary.push_str(tl!("Skipped 1 command that could affect files, services or other work."));
+                }
+            }
+            complete_recovery(app, job.offered);
+            if incomplete {
+                app.session.notify_recovery_stopped(summary.clone());
+            } else {
+                app.session.notify(summary.clone(), false);
+            }
+            app.autosave.replay_summary = Some(summary);
+            if app.autosave.minutes > 0
+                && let Some(store) = &app.services.recovery
+            {
+                store.write(app.session.project.clone(), about(app));
+            }
+        }
+        Err(error) => app.autosave.offer_error = Some(error),
+    }
+}
+
 /// `ui.recover`: opens the copy an earlier run left as the project, unsaved, with its original
 /// file (so Save writes there); `{"discard": true}` deletes it instead.
 pub(crate) fn recover(app: &mut RustGisApp, p: &Value) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.autosave.replay.is_some() {
+        return Err("recovery is already running".into());
+    }
     let discard = match p.get("discard") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -344,10 +556,24 @@ pub(crate) fn recover(app: &mut RustGisApp, p: &Value) -> Result<Value, String> 
     if app.session.dirty() {
         return Err("the open project has unsaved changes: save them before recovering other work".into());
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(source) = store.replay_source() {
+        start_replay(app, source, offered);
+        return Ok(json!({"pending": true}));
+    }
     let text = store.read_pending()?;
     app.run("project.openText", json!({"text": text, "package": offered.package.is_some()}))?;
-    app.session.restore_recovery_paths(offered.path.as_ref().map(std::path::PathBuf::from), offered.package.map(std::path::PathBuf::from));
-    // The copy becomes this run's as it is: a crash now loses nothing, and nothing is written.
+    app.session.restore_recovery_paths(
+        offered.path.as_ref().map(std::path::PathBuf::from),
+        offered.package.as_ref().map(std::path::PathBuf::from),
+    );
+    let path = offered.path.clone();
+    complete_recovery(app, offered);
+    Ok(json!({"name": app.session.project.name, "path": path, "waiting": waiting(app)}))
+}
+
+fn complete_recovery(app: &mut RustGisApp, offered: Recovery) {
+    // Keep the copy available until it is saved or a newer recovery base is written.
     if let Some(store) = &app.services.recovery {
         store.adopt_pending();
     }
@@ -370,7 +596,6 @@ pub(crate) fn recover(app: &mut RustGisApp, p: &Value) -> Result<Value, String> 
             crate::i18n::fmt("Other copies of unsaved work will be offered at the next start ({n}).", &[("n", &waiting.to_string())]);
         app.session.notify(text, false);
     }
-    Ok(json!({"name": app.session.project.name, "path": offered.path, "waiting": waiting}))
 }
 
 /// The dialog's second line: what was kept, and how long ago (`then`, seconds since 1970).
@@ -387,9 +612,53 @@ fn kept_line(name: &str, then: u64) -> String {
     crate::i18n::fmt(template, &[("name", name), ("n", &n.to_string())])
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn show_replay_progress_for_layout_test(app: &mut RustGisApp) {
+    app.autosave.replay = Some(ReplayJob {
+        out: Default::default(),
+        control: rustgis_engine::analysis::control::Control::new(),
+        opened: app.session.opened,
+        state: app.session.state(),
+        offered: Recovery::default(),
+    });
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn replay_in_progress(app: &RustGisApp) -> bool {
+    app.autosave.replay.is_some()
+}
 /// The recovery dialog, at start while a copy an earlier run left is waiting: Recover, Discard,
 /// or Later (it is offered again at the next start).
 pub(crate) fn offer(app: &mut RustGisApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(job) = &app.autosave.replay {
+            egui::Modal::new(egui::Id::new("replay_progress")).show(ctx, |ui| {
+                ui.heading(tl!("Recovering unsaved work"));
+                if let Some((done, total)) = job.control.progress() {
+                    let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+                    ui.add(egui::ProgressBar::new(fraction));
+                } else {
+                    ui.spinner();
+                }
+                if ui.button(tl!("Cancel")).clicked() {
+                    job.control.cancel();
+                }
+            });
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        if let Some(summary) = &app.autosave.replay_summary {
+            let closed = egui::Modal::new(egui::Id::new("replay_complete")).show(ctx, |ui| {
+                ui.heading(tl!("Recovered unsaved work"));
+                ui.label(summary);
+                ui.button(tl!("OK")).clicked()
+            });
+            if closed.inner || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                app.autosave.replay_summary = None;
+            }
+            return;
+        }
+    }
     if app.autosave.later {
         return;
     }
@@ -413,6 +682,10 @@ pub(crate) fn offer(app: &mut RustGisApp, ctx: &egui::Context) {
             });
         }
         ui.label(kept_line(&name, r.time));
+        #[cfg(not(target_arch = "wasm32"))]
+        if r.journal.is_some() && !app.autosave.phone {
+            ui.label(tl!("Recovery tries to replay edits through the last journal entry synced to disk."));
+        }
         ui.add_space(4.0);
         match &file {
             _ if app.autosave.phone => {
@@ -493,13 +766,14 @@ pub use folder::FolderStore;
 mod folder {
     use std::io::{BufRead, Read};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use rustgis_engine::Project;
 
-    use super::{Recovery, RecoveryStore};
+    use super::{Recovery, RecoveryStore, ReplaySource, journal};
 
     /// This run's copy.
     const LIVE: &str = "autosave.recovery";
@@ -519,6 +793,9 @@ mod folder {
         Write(Box<Project>, Recovery),
         Checkpoint(Pending),
         Clear,
+        JournalBase(Option<Snapshot>),
+        JournalEntry(journal::Queued, bool),
+        JournalGap,
         Remove(PathBuf),
         Adopt(PathBuf),
         Flush(Sender<()>),
@@ -529,12 +806,16 @@ mod folder {
     struct Queue {
         jobs: Sender<Job>,
         latest: Option<Pending>,
+        gap: bool,
     }
 
     impl Queue {
         /// Ends coalescing across another operation. A save invalidates a checkpoint the
         /// worker hasn't started yet.
         fn send(&mut self, job: Job) {
+            if matches!(job, Job::Write(..) | Job::JournalBase(_) | Job::Clear) {
+                self.gap = false;
+            }
             if let Some(slot) = self.latest.take()
                 && matches!(job, Job::Clear)
             {
@@ -566,11 +847,20 @@ mod folder {
         }
     }
 
+    #[derive(Default)]
+    struct WriterStatus {
+        force: AtomicBool,
+        copies: AtomicUsize,
+    }
+
     /// A recovery folder. A copy is one file: a line of JSON describing it ([`Recovery`]), then the
     /// project's saved text. One file written atomically means the description always belongs to
     /// the project after it, whenever the app stops.
     pub struct FolderStore {
-        jobs: Mutex<Queue>,
+        jobs: Arc<Mutex<Queue>>,
+        journal: bool,
+        dir: PathBuf,
+        status: Arc<WriterStatus>,
         /// The copies earlier runs left, newest first.
         waiting: Mutex<Vec<(PathBuf, Recovery)>>,
         error: Arc<Mutex<Option<String>>>,
@@ -587,6 +877,15 @@ mod folder {
         /// waiting to be offered; none is ever replaced by another, and only the oldest beyond
         /// [`MAX_WAITING`] are removed.
         pub fn open(dir: &Path) -> Result<FolderStore, String> {
+            Self::open_with_journal(dir, false)
+        }
+
+        /// Opens the desktop store with command recovery enabled.
+        pub fn open_desktop(dir: &Path) -> Result<FolderStore, String> {
+            Self::open_with_journal(dir, true)
+        }
+
+        fn open_with_journal(dir: &Path, journal: bool) -> Result<FolderStore, String> {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             // The copies hold the project's data: this user's only.
             #[cfg(unix)]
@@ -615,17 +914,26 @@ mod folder {
             waiting.sort_by(|a, b| b.1.time.cmp(&a.1.time).then_with(|| b.0.cmp(&a.0)));
             for (old, _) in waiting.drain(MAX_WAITING.min(waiting.len())..) {
                 log::warn!("autosave: removing {}, the oldest of more than {MAX_WAITING} copies", old.display());
-                remove(&old);
+                remove_copy(dir, &old);
             }
             let (jobs, rx) = channel();
             let error: Arc<Mutex<Option<String>>> = Arc::default();
             let wake: Wake = Arc::default();
-            let (worker_dir, worker_error, worker_wake) = (dir.to_path_buf(), error.clone(), wake.clone());
+            let status = Arc::new(WriterStatus::default());
+            let (worker_dir, worker_error, worker_wake, worker_status) = (dir.to_path_buf(), error.clone(), wake.clone(), status.clone());
             std::thread::Builder::new()
                 .name("autosave".into())
-                .spawn(move || work(&worker_dir, &rx, &worker_error, &worker_wake))
+                .spawn(move || work_with(&worker_dir, &rx, &worker_error, &worker_wake, &worker_status, write))
                 .map_err(|e| format!("could not start autosave: {e}"))?;
-            Ok(FolderStore { jobs: Mutex::new(Queue { jobs, latest: None }), waiting: Mutex::new(waiting), error, wake })
+            Ok(FolderStore {
+                jobs: Arc::new(Mutex::new(Queue { jobs, latest: None, gap: false })),
+                journal,
+                dir: dir.to_path_buf(),
+                status,
+                waiting: Mutex::new(waiting),
+                error,
+                wake,
+            })
         }
 
         /// Queues the request on the store's worker.
@@ -692,17 +1000,12 @@ mod folder {
     /// How the background thread writes a copy (a test can make one fail).
     type WriteCopy = fn(&Path, Project, &Recovery) -> Result<(), String>;
 
-    /// The background thread: does what it is asked in order, writing copies with [`write`].
-    fn work(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake) {
-        work_with(dir, rx, error, wake, write);
-    }
-
-    /// [`work`] with its writer. Each job runs guarded: a panic is told as a failure and the
+    /// The ordered writer. Each job runs guarded: a panic is told as a failure and the
     /// thread goes on. A write followed by another is skipped, as only the latest copy matters,
     /// but kept until the next one is done: if that one fails or panics (a project grown past the
     /// size a copy may have), the skipped one is written instead, before any later job, so the
     /// folder holds the newest copy that could be written.
-    fn work_with(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake, write: WriteCopy) {
+    fn work_with(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake, status: &WriterStatus, write: WriteCopy) {
         let fail = |e: String| {
             log::warn!("autosave: {e}");
             *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
@@ -715,19 +1018,37 @@ mod folder {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(dir, project, about)))
                 .unwrap_or_else(|_| Err("writing the copy failed unexpectedly".into()))
         };
+        let request_copy = || {
+            status.force.store(true, Ordering::Release);
+            if let Some(wake) = wake.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                wake();
+            }
+        };
+        let copy_finished = || {
+            let _ = status.copies.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1));
+            if let Some(wake) = wake.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                wake();
+            }
+        };
+        let live = dir.join(LIVE);
+        let mut journal = journal::Writer::default();
+        let mut seed: Option<Snapshot> = None;
+        let mut journal_enabled = false;
+        let mut has_base = false;
+        let mut requested_base = false;
         let mut next = rx.recv().ok();
         let mut skipped: Option<(Box<Project>, Recovery)> = None;
         // Recovered copies that couldn't become this run's copy: removed once a newer copy is
         // written or the copy is cleared (until then, a crash leaves them to be offered again).
         let mut leftover: Vec<PathBuf> = Vec::new();
         while let Some(job) = next.take() {
-            if let Job::Write(..) = job
-                && let Ok(later) = rx.try_recv()
-            {
+            let writing = matches!(job, Job::Write(..));
+            if writing && let Ok(later) = rx.try_recv() {
                 match later {
                     // Removed as soon as written (a save, a clean exit): neither copy is made, so
                     // an exit doesn't wait for one.
                     Job::Clear => {
+                        copy_finished();
                         skipped = None;
                         next = Some(later);
                         continue;
@@ -735,6 +1056,7 @@ mod folder {
                     // One copy is held back at a time: with one held, this write is done (falling
                     // back to the held one) before the next, so a viable older copy is never dropped.
                     Job::Write(..) if skipped.is_none() => {
+                        copy_finished();
                         if let Job::Write(project, about) = job {
                             skipped = Some((project, about));
                         }
@@ -749,10 +1071,16 @@ mod folder {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
                 Job::Write(project, about) => {
                     let earlier = skipped.take();
-                    let written = match write(*project, &about) {
+                    let write = |project, mut about: Recovery, journal: &mut journal::Writer| {
+                        if journal_enabled {
+                            about.journal = Some(journal.anchor(dir, about.state));
+                        }
+                        write(project, &about)
+                    };
+                    let written = match write(*project, about, &mut journal) {
                         Ok(()) => true,
                         Err(e) => {
-                            let fallback = earlier.map(|(project, about)| write(*project, &about));
+                            let fallback = earlier.map(|(project, about)| write(*project, about, &mut journal));
                             if let Some(Err(again)) = &fallback {
                                 log::warn!("autosave: the copy before it failed too: {again}");
                             }
@@ -761,7 +1089,12 @@ mod folder {
                         }
                     };
                     if written {
-                        leftover.drain(..).for_each(|p| remove(&p));
+                        seed = None;
+                        has_base = journal_enabled;
+                        if journal_enabled && let Err(e) = journal.trim(dir) {
+                            fail(format!("could not restart the recovery journal: {e}"));
+                        }
+                        leftover.drain(..).for_each(|p| remove_copy(dir, &p));
                     }
                 }
                 Job::Checkpoint(slot) => {
@@ -774,12 +1107,62 @@ mod folder {
                     }
                 }
                 Job::Clear => {
-                    remove(&dir.join(LIVE));
-                    leftover.drain(..).for_each(|p| remove(&p));
+                    remove_copy(dir, &live);
+                    journal.reset(dir);
+                    seed = None;
+                    has_base = false;
+                    leftover.drain(..).for_each(|p| remove_copy(dir, &p));
                 }
-                Job::Remove(path) => remove(&path),
+                Job::JournalBase(initial) => {
+                    status.force.store(false, Ordering::Release);
+                    remove_copy(dir, &live);
+                    journal.reset(dir);
+                    journal_enabled = true;
+                    seed = initial;
+                    has_base = false;
+                    requested_base = false;
+                    leftover.drain(..).for_each(|p| remove_copy(dir, &p));
+                }
+                Job::JournalEntry(record, checkpoint) => {
+                    if checkpoint {
+                        request_copy();
+                    }
+                    if let Some((project, mut about)) = seed.take() {
+                        about.journal = Some(journal.anchor(dir, about.state));
+                        match write(*project, &about) {
+                            Ok(()) => has_base = true,
+                            Err(e) => {
+                                fail(format!("could not keep the recovery journal's base: {e}"));
+                            }
+                        }
+                    }
+                    if !has_base && !requested_base {
+                        request_copy();
+                        requested_base = true;
+                    }
+                    if has_base && let Err(e) = journal.append(dir, &record.bytes) {
+                        fail(format!("could not extend the recovery journal: {e}"));
+                        request_copy();
+                    }
+                }
+                Job::JournalGap => {
+                    journal.stop();
+                    fail("the recovery journal writer fell behind; keeping a new recovery copy".into());
+                    request_copy();
+                }
+                Job::Remove(path) => remove_copy(dir, &path),
+                Job::Adopt(path) if journal_enabled => {
+                    // The replayed work needs a new base. Until its copy lands, preserve the
+                    // original base and journal so a second crash can replay them again.
+                    remove_copy(dir, &live);
+                    journal.reset(dir);
+                    has_base = false;
+                    requested_base = false;
+                    seed = None;
+                    leftover.push(path);
+                }
                 Job::Adopt(path) => {
-                    if let Err(e) = std::fs::rename(&path, dir.join(LIVE)) {
+                    if let Err(e) = std::fs::rename(&path, &live) {
                         leftover.push(path);
                         fail(format!("could not keep the recovered copy: {e}"));
                     }
@@ -788,7 +1171,14 @@ mod folder {
                     let _ = done.send(());
                 }
             }));
+            if writing {
+                copy_finished();
+            }
             if done.is_err() {
+                journal.stop();
+                if journal_enabled {
+                    request_copy();
+                }
                 fail("autosave failed unexpectedly; it goes on with the next copy".into());
             }
             if next.is_none() {
@@ -821,9 +1211,20 @@ mod folder {
         }
     }
 
+    fn remove_copy(dir: &Path, path: &Path) {
+        let anchor = path.is_file().then(|| describe(path).journal).flatten();
+        remove(path);
+        if !path.exists()
+            && let Some(anchor) = anchor
+        {
+            journal::remove(dir, anchor);
+        }
+    }
+
     impl RecoveryStore for FolderStore {
         /// Serialized and written by the background thread; a newer copy queued behind it wins.
         fn write(&self, project: Project, about: Recovery) {
+            self.status.copies.fetch_add(1, Ordering::Release);
             self.send(Job::Write(Box::new(project), about));
         }
 
@@ -862,20 +1263,7 @@ mod folder {
         /// largest size; a copy cut short or not text is refused with why.
         fn read_pending(&self) -> Result<String, String> {
             let path = self.list().first().map(|(p, _)| p.clone()).ok_or("there is no unsaved work to recover")?;
-            let mut bytes = Vec::new();
-            let max = rustgis_engine::project::max_bytes() + MAX_HEADER;
-            std::fs::File::open(&path)
-                .and_then(|f| f.take(max + 1).read_to_end(&mut bytes))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            if bytes.len() as u64 > max {
-                let mib = ((max - MAX_HEADER) >> 20).to_string();
-                return Err(crate::i18n::fmt("the recovery copy is too large (maximum {mib} MiB on this computer)", &[("mib", &mib)]));
-            }
-            // The description line goes in place: a copy near the size limit isn't held twice.
-            let mut text = String::from_utf8(bytes).map_err(|_| "the recovery copy isn't text".to_string())?;
-            let header = text.find('\n').ok_or("the recovery copy is incomplete")?;
-            text.drain(..=header);
-            Ok(text)
+            read_copy(&path)
         }
 
         /// The offered copy's file goes after what is queued before it; the next one is offered.
@@ -884,7 +1272,7 @@ mod folder {
         }
 
         /// Renamed into this run's place, unchanged: nothing is written again. A rename that
-        /// fails is told as a failed write is.
+        /// fails is told as a failed write.
         fn adopt_pending(&self) {
             self.take_offered(Job::Adopt);
         }
@@ -893,11 +1281,93 @@ mod folder {
         fn take_error(&self) -> Option<String> {
             self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
         }
+        fn observe_commands(&self, session: &rustgis_engine::Session) -> Option<rustgis_engine::journal::Observe> {
+            if !self.journal {
+                return None;
+            }
+            use rustgis_engine::journal::Recorded;
+            let budget = Arc::new(AtomicUsize::new(0));
+            let jobs = self.jobs.clone();
+            let mut observe = move |session: &rustgis_engine::Session, event: Recorded| {
+                let mut queue = jobs.lock().unwrap_or_else(|e| e.into_inner());
+                match event {
+                    Recorded::Base => {
+                        // An unsaved new project (or the sample) can be the base immediately.
+                        // An opened/saved disk project needs an actual recovery copy in this version.
+                        let seed = (session.path.is_none() && session.opened_package().is_none()).then(|| {
+                            let about = Recovery {
+                                name: session.project.name.clone(),
+                                time: super::now_secs(),
+                                state: session.state(),
+                                ..Recovery::default()
+                            };
+                            (Box::new(session.project.clone()), about)
+                        });
+                        queue.send(Job::JournalBase(seed));
+                    }
+                    Recorded::Entry { bytes, checkpoint } => {
+                        if let Some(record) = journal::Queued::new(bytes, &budget) {
+                            queue.send(Job::JournalEntry(record, checkpoint));
+                            queue.gap = false;
+                        } else if !queue.gap {
+                            queue.send(Job::JournalGap);
+                            queue.gap = true;
+                        }
+                    }
+                }
+            };
+            observe(session, Recorded::Base);
+            Some(Box::new(observe))
+        }
+
+        fn replay_source(&self) -> Option<ReplaySource> {
+            if !self.journal {
+                return None;
+            }
+            let path = self.list().first()?.0.clone();
+            Some(ReplaySource { dir: self.dir.clone(), path })
+        }
+
+        fn checkpoint_requested(&self) -> bool {
+            self.status.force.load(Ordering::Acquire)
+        }
+
+        fn take_checkpoint_request(&self) {
+            self.status.force.store(false, Ordering::Release);
+        }
+
+        fn copy_pending(&self) -> bool {
+            self.journal && self.status.copies.load(Ordering::Acquire) != 0
+        }
 
         /// Kept for the background thread, which calls it after each failure.
         fn set_wake(&self, wake: Box<dyn Fn() + Send + Sync>) {
             *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
         }
+    }
+
+    pub(super) fn read_copy(path: &Path) -> Result<String, String> {
+        let mut bytes = Vec::new();
+        let max = rustgis_engine::project::max_bytes() + MAX_HEADER;
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?.take(max + 1);
+        let mut block = [0; 64 * 1024];
+        loop {
+            rustgis_engine::data::progress::check().map_err(|e| e.to_string())?;
+            let n = file.read(&mut block).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(block.get(..n).unwrap_or_default());
+        }
+        if bytes.len() as u64 > max {
+            let mib = ((max - MAX_HEADER) >> 20).to_string();
+            return Err(crate::i18n::fmt("the recovery copy is too large (maximum {mib} MiB on this computer)", &[("mib", &mib)]));
+        }
+        // The description line goes in place: a copy near the size limit isn't held twice.
+        let mut text = String::from_utf8(bytes).map_err(|_| "the recovery copy isn't text".to_string())?;
+        let header = text.find('\n').ok_or("the recovery copy is incomplete")?;
+        text.drain(..=header);
+        Ok(text)
     }
 
     #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
@@ -928,7 +1398,7 @@ mod folder {
             }
             drop(tx);
             let error = Mutex::new(None);
-            work_with(dir, &rx, &error, &Arc::default(), newer_fails);
+            work_with(dir, &rx, &error, &Arc::default(), &Default::default(), newer_fails);
             (std::fs::read_to_string(dir.join(LIVE)).ok(), error.into_inner().unwrap())
         }
 
@@ -955,7 +1425,7 @@ mod folder {
             }
             drop(tx);
             let error = Mutex::new(None);
-            work_with(&dir, &rx, &error, &Arc::default(), boom_panics);
+            work_with(&dir, &rx, &error, &Arc::default(), &Default::default(), boom_panics);
             assert!(std::fs::read_to_string(dir.join(LIVE)).unwrap().contains("\"after\""));
             assert!(error.into_inner().unwrap().unwrap().contains("unexpectedly"));
             // A copy skipped for one that panics is written instead.
@@ -966,7 +1436,7 @@ mod folder {
             }
             drop(tx);
             let error = Mutex::new(None);
-            work_with(&dir, &rx, &error, &Arc::default(), boom_panics);
+            work_with(&dir, &rx, &error, &Arc::default(), &Default::default(), boom_panics);
             assert!(std::fs::read_to_string(dir.join(LIVE)).unwrap().contains("\"older\""));
             assert!(error.into_inner().unwrap().unwrap().contains("unexpectedly"));
             let _ = std::fs::remove_dir_all(&dir);
@@ -999,7 +1469,7 @@ mod folder {
         #[test]
         fn phone_checkpoints_coalesce_while_waiting_and_stop_at_a_clear() {
             let (jobs, rx) = channel();
-            let mut queue = Queue { jobs, latest: None };
+            let mut queue = Queue { jobs, latest: None, gap: false };
             let checkpoint = |name| (Box::new(Project::new(name)), Recovery::default());
             let take = || {
                 let Job::Checkpoint(slot) = rx.try_recv().unwrap() else { panic!("expected a checkpoint") };
@@ -1032,7 +1502,10 @@ mod folder {
             let (jobs, rx) = channel();
             // Hold the worker's receiver without processing any jobs.
             let store = FolderStore {
-                jobs: Mutex::new(Queue { jobs, latest: None }),
+                jobs: Arc::new(Mutex::new(Queue { jobs, latest: None, gap: false })),
+                journal: false,
+                dir: dir.path().to_path_buf(),
+                status: Arc::default(),
                 waiting: Mutex::default(),
                 error: Arc::default(),
                 wake: Arc::default(),
@@ -1050,6 +1523,27 @@ mod folder {
             let _ = exited.send(());
             assert!(stalled.join().unwrap(), "exit kept waiting for the stalled writer");
             assert_eq!(super::describe(&dir.path().join(LIVE)).name, previous.name);
+        }
+
+        #[test]
+        fn an_edit_without_a_base_requests_its_first_copy() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FolderStore::open_desktop(dir.path()).unwrap();
+            let mut s = Session::new(Project::default());
+            s.path = Some(dir.path().join("opened.rgis"));
+            s.on_journal = store.observe_commands(&s);
+            s.run("layer.template", &serde_json::json!({"template":"points","name":"Sites"})).unwrap();
+            store.flush();
+            assert!(store.checkpoint_requested());
+            assert!(!dir.path().join(LIVE).exists(), "there is no journal until the copy lands");
+            store.take_checkpoint_request();
+            store.write(s.project.clone(), Recovery { state: s.state(), ..Recovery::default() });
+            store.flush();
+            let about = super::describe(&dir.path().join(LIVE));
+            assert_eq!(about.journal.unwrap().state, s.state());
+            s.run("project.rename", &serde_json::json!({"name":"Next"})).unwrap();
+            store.flush();
+            assert!(!store.checkpoint_requested());
         }
 
         /// A skipped copy is written when the newer one that replaced it fails, and
@@ -1080,7 +1574,7 @@ mod tests {
     use std::rc::Rc;
 
     use rustgis_engine::{Project, Session};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::{Duration, Instant, PHONE_INTERVAL, Recovery, RecoveryStore, kept_line, now_secs, tick, tick_at};
     use crate::{RustGisApp, Services};
@@ -1088,7 +1582,7 @@ mod tests {
     /// A store that counts the copies and removals asked of it and fails the next copy when
     /// told to.
     #[derive(Clone, Default)]
-    struct Counting(Rc<RefCell<(usize, Option<String>, usize)>>);
+    struct Counting(Rc<RefCell<(usize, Option<String>, usize)>>, Rc<std::cell::Cell<(bool, bool)>>);
 
     impl RecoveryStore for Counting {
         /// Counts the copy; a failure set by the test is reported as the worker's would be.
@@ -1121,6 +1615,44 @@ mod tests {
         fn take_error(&self) -> Option<String> {
             self.0.borrow_mut().1.take()
         }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn checkpoint_requested(&self) -> bool {
+            self.1.get().0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        fn take_checkpoint_request(&self) {
+            self.1.set((false, self.1.get().1));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        fn copy_pending(&self) -> bool {
+            self.1.get().1
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn forced_journal_copies_wait_for_the_previous_copy_and_cooldown() {
+        let store = Counting::default();
+        let mut app = RustGisApp::new(Session::new(Project::default()))
+            .with_services(Services { recovery: Some(Box::new(store.clone())), ..Default::default() });
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        app.session.mark_unsaved();
+        store.1.set((true, true));
+        tick_at(&mut app, Some(&ctx), start);
+        assert_eq!(store.0.borrow().0, 0);
+        assert!(store.checkpoint_requested(), "the pending copy must not consume the request");
+        store.1.set((true, false));
+        tick_at(&mut app, Some(&ctx), start);
+        assert_eq!(store.0.borrow().0, 1);
+        assert!(!store.checkpoint_requested());
+        store.1.set((true, false));
+        tick_at(&mut app, Some(&ctx), start + Duration::from_secs(1));
+        assert_eq!(store.0.borrow().0, 1);
+        assert!(store.checkpoint_requested());
+        tick_at(&mut app, Some(&ctx), start + super::JOURNAL_CHECKPOINT_INTERVAL);
+        assert_eq!(store.0.borrow().0, 2);
     }
 
     /// A copy that failed in the background is made again at the next interval,
@@ -1372,6 +1904,53 @@ mod tests {
         h.get_by_role_and_label(egui::Role::Button, "Later").click();
         h.run();
         assert!(h.state().autosave.later);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_restarts_the_base_and_recovers_through_its_app_entry_point() {
+        use rustgis_engine::data::loss::LossCode;
+        for stopped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = super::FolderStore::open_desktop(dir.path()).unwrap();
+            let mut app = RustGisApp::new(Session::new(Project::default()))
+                .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() });
+            app.start_recovery_journal();
+            app.run("layer.template", json!({"template":"points","name":"Old"})).unwrap();
+            app.run("project.new", json!({"name":"Survey"})).unwrap();
+            app.run("layer.template", json!({"template":"points","name":"Sites"})).unwrap();
+            app.run("edit.addFeature", json!({"layer":"Sites","geometry":{"type":"Point","coordinates":[10,5]}})).unwrap();
+            if stopped {
+                app.run("layer.template", json!({"template":"points","name":"Later","password":"synthetic-credential"})).unwrap();
+            }
+            app.services.recovery.as_ref().unwrap().flush();
+            drop(app);
+
+            let store = super::FolderStore::open_desktop(dir.path()).unwrap();
+            let mut restored = RustGisApp::new(Session::new(Project::default()))
+                .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() });
+            restored.start_recovery_journal();
+            assert_eq!(restored.run("ui.recover", Value::Null).unwrap()["pending"], true);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while restored.autosave.replay.is_some() {
+                super::finish_replay(&mut restored);
+                assert!(Instant::now() < deadline, "recovery worker didn't finish");
+                // test-wait: the replay worker signals completion in the result slot.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(restored.autosave.offer_error.is_none(), "{:?}", restored.autosave.offer_error);
+            assert!(restored.session.map().layer_by_name("Old").is_none());
+            assert_eq!(restored.session.map().layer_by_name("Sites").unwrap().dataset.features.len(), 1);
+            let notices: Vec<_> = restored.session.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedRecoveryCommands)).collect();
+            assert_eq!(notices.len(), usize::from(stopped));
+            if let Some(notice) = notices.first() {
+                assert!(notice.text.contains("Commands replayed: 2") && notice.text.contains("credentials"), "{}", notice.text);
+            }
+            assert!(restored.session.map().layer_by_name("Later").is_none());
+            restored.run("edit.undo", Value::Null).unwrap();
+            assert!(restored.session.map().layer_by_name("Sites").unwrap().dataset.features.is_empty());
+            restored.services.recovery.as_ref().unwrap().flush();
+        }
     }
 
     /// The dialog's age reads as a whole sentence in every range: never "1 minutes ago".

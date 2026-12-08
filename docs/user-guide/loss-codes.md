@@ -248,6 +248,12 @@ A Shapefile had several spellings of a companion file and was read with just one
 
 **What to do:** Keep only the intended companion file beside the Shapefile before reading it again.
 
+### `dropped.recovery-commands` { #dropped.recovery-commands }
+
+Desktop recovery stopped before it could replay all commands in the recovery journal.
+
+**What to do:** Review the recovered project and repeat the edits that are missing.
+
 ### `dropped.source-details` { #dropped.source-details }
 
 Unsupported details of a saved data source were left out when this session replaced its configuration.

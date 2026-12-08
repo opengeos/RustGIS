@@ -206,6 +206,29 @@ fn review_value(v: &Value, depth: usize) -> Result<Value, String> {
     })
 }
 
+/// Check a bounded recovery payload without storing its redacted projection.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn needs_private_parameters(id: &str, params: &Value) -> bool {
+    let (changed, report) = crate::roles::command(id, params, 0);
+    fn opaque(value: &Value) -> bool {
+        match value {
+            Value::String(text) => is_document(text) || is_base64(text),
+            Value::Object(values) => values.values().any(opaque),
+            Value::Array(values) => values.iter().any(opaque),
+            _ => false,
+        }
+    }
+    changed.is_some() || report.unchecked > 0 || opaque(params) || redacted(params) != *params
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn private_fingerprint(input: &rustgis_data::provenance::Fingerprint) -> bool {
+    [&input.path]
+        .into_iter()
+        .chain(input.incomplete.iter())
+        .any(|v| crate::durable::generated_text(v) != *v || crate::cmd::history::redacted_parameter(v) != *v)
+}
+
 fn redacted(v: &Value) -> Value {
     scrub_log_value(&crate::cmd::history::redacted(&embedded_redacted(v, 0)), 0, false)
 }

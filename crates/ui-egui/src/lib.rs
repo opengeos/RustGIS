@@ -175,6 +175,9 @@ use serde_json::{Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use autosave::FolderStore;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use autosave::ReplaySource;
 pub use autosave::{Recovery, RecoveryStore};
 pub use chrome::{DoubleClick, TitlebarMetrics};
 pub use coordreadout::{CoordReadout, MapSystem};
@@ -3922,6 +3925,12 @@ impl RustGisApp {
                 false
             }
         }
+    }
+
+    /// Starts command recovery after the desktop shell has opened its startup project.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_recovery_journal(&mut self) {
+        autosave::start_journal(self);
     }
 
     /// As the app closes (the desktop app's `on_exit`): the data sources and other settings left

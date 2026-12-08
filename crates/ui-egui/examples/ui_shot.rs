@@ -187,12 +187,15 @@ fn main() {
     // As the desktop app does: linked files changed on disk are reported (#1477).
     app.watch_files = lines.first().and_then(|l| l.get("watchFiles")).and_then(Value::as_bool).unwrap_or(false);
     if let Some(dir) = lines.first().and_then(|l| l.get("recovery")).and_then(Value::as_str) {
-        let store = rustgis_ui_egui::FolderStore::open(std::path::Path::new(dir)).expect("recovery folder");
-        app = if touch {
-            app.with_edit_recovery(Box::new(store))
+        let dir = std::path::Path::new(dir);
+        if touch {
+            let store = rustgis_ui_egui::FolderStore::open(dir).expect("recovery folder");
+            app = app.with_edit_recovery(Box::new(store));
         } else {
-            app.with_services(rustgis_ui_egui::Services { recovery: Some(Box::new(store)), ..Default::default() })
-        };
+            let store = rustgis_ui_egui::FolderStore::open_desktop(dir).expect("recovery folder");
+            app = app.with_services(rustgis_ui_egui::Services { recovery: Some(Box::new(store)), ..Default::default() });
+            app.start_recovery_journal();
+        }
     }
     if lines.first().and_then(|l| l.get("memorySecrets")).and_then(Value::as_bool) == Some(true) {
         app.session.database_logins.set_store(Some(std::sync::Arc::new(rustgis_engine::data::secrets::MemorySecrets::new())));
