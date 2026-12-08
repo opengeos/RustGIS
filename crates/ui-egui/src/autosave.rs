@@ -525,14 +525,20 @@ mod folder {
         Flush(Sender<()>),
     }
 
+    /// A job and the interface language current when it was queued: the worker says its errors
+    /// in that language, so a change in Settings reaches the next job.
+    type Work = (Job, Lang);
+
+    /// A job with the language the interface speaks now.
+    fn job_for(job: Job) -> Work {
+        (job, crate::i18n::current())
+    }
+
     /// A phone can update the latest queued checkpoint, until the worker takes it or another
     /// operation is queued. Save, discard, adoption and flush keep their FIFO order.
     struct Queue {
-        jobs: Sender<Job>,
+        jobs: Sender<Work>,
         latest: Option<Pending>,
-        /// The interface's language as each job is queued: the worker says its errors in it, so
-        /// a change in Settings reaches the next one.
-        language: Arc<Mutex<Lang>>,
     }
 
     impl Queue {
@@ -564,8 +570,7 @@ mod folder {
 
         /// A stopped worker cannot keep the copy.
         fn enqueue(&self, job: Job) {
-            *self.language.lock().unwrap_or_else(|e| e.into_inner()) = crate::i18n::current();
-            if self.jobs.send(job).is_err() {
+            if self.jobs.send(job_for(job)).is_err() {
                 log::warn!("autosave stopped: its thread is gone");
             }
         }
@@ -625,14 +630,12 @@ mod folder {
             let (jobs, rx) = channel();
             let error: Arc<Mutex<Option<String>>> = Arc::default();
             let wake: Wake = Arc::default();
-            let language = Arc::new(Mutex::new(crate::i18n::current()));
-            let (worker_dir, worker_error, worker_wake, worker_language) =
-                (dir.to_path_buf(), error.clone(), wake.clone(), language.clone());
+            let (worker_dir, worker_error, worker_wake) = (dir.to_path_buf(), error.clone(), wake.clone());
             std::thread::Builder::new()
                 .name("autosave".into())
-                .spawn(move || work(&worker_dir, &rx, &worker_error, &worker_wake, &worker_language))
+                .spawn(move || work(&worker_dir, &rx, &worker_error, &worker_wake))
                 .map_err(|e| crate::i18n::fmt_raw("Could not start autosave: {error}", &[("error", &e.to_string())]))?;
-            Ok(FolderStore { jobs: Mutex::new(Queue { jobs, latest: None, language }), waiting: Mutex::new(waiting), error, wake })
+            Ok(FolderStore { jobs: Mutex::new(Queue { jobs, latest: None }), waiting: Mutex::new(waiting), error, wake })
         }
 
         /// Queues the request on the store's worker.
@@ -700,17 +703,17 @@ mod folder {
     type WriteCopy = fn(&Path, Project, &Recovery) -> Result<(), String>;
 
     /// The background thread: does what it is asked in order, writing copies with [`write`].
-    fn work(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake, language: &Mutex<Lang>) {
-        work_with(dir, rx, error, wake, language, write);
+    fn work(dir: &Path, rx: &Receiver<Work>, error: &Mutex<Option<String>>, wake: &Wake) {
+        work_with(dir, rx, error, wake, write);
     }
 
     /// [`work`] with its writer. Each job runs guarded: a panic is told as a failure and the
     /// thread goes on. A write followed by another is skipped, as only the latest copy matters,
     /// but kept until the next one is done: if that one fails or panics (a project grown past the
     /// size a copy may have), the skipped one is written instead, before any later job, so the
-    /// folder holds the newest copy that could be written. Each job is done in `language`, the
-    /// interface's when it was queued (the language is per thread).
-    fn work_with(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake, language: &Mutex<Lang>, write: WriteCopy) {
+    /// folder holds the newest copy that could be written. Each job is done in the language the
+    /// interface had when it was queued (the language is per thread).
+    fn work_with(dir: &Path, rx: &Receiver<Work>, error: &Mutex<Option<String>>, wake: &Wake, write: WriteCopy) {
         let fail = |e: String| {
             log::warn!("autosave: {e}");
             *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
@@ -721,24 +724,24 @@ mod folder {
         // A copy whose writing panics fails like any other, so the skipped one still stands in.
         let write = |project: Project, about: &Recovery| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(dir, project, about)))
-                .unwrap_or_else(|_| Err(crate::i18n::fmt_raw("writing the copy failed unexpectedly", &[])))
+                .unwrap_or_else(|_| Err(crate::i18n::t_raw("writing the copy failed unexpectedly").to_string()))
         };
         let mut next = rx.recv().ok();
         let mut skipped: Option<(Box<Project>, Recovery)> = None;
         // Recovered copies that couldn't become this run's copy: removed once a newer copy is
         // written or the copy is cleared (until then, a crash leaves them to be offered again).
         let mut leftover: Vec<PathBuf> = Vec::new();
-        while let Some(job) = next.take() {
-            crate::i18n::set_current(*language.lock().unwrap_or_else(|e| e.into_inner()));
+        while let Some((job, language)) = next.take() {
+            crate::i18n::set_current(language);
             if let Job::Write(..) = job
-                && let Ok(later) = rx.try_recv()
+                && let Ok((later, later_language)) = rx.try_recv()
             {
                 match later {
                     // Removed as soon as written (a save, a clean exit): neither copy is made, so
                     // an exit doesn't wait for one.
                     Job::Clear => {
                         skipped = None;
-                        next = Some(later);
+                        next = Some((later, later_language));
                         continue;
                     }
                     // One copy is held back at a time: with one held, this write is done (falling
@@ -747,10 +750,10 @@ mod folder {
                         if let Job::Write(project, about) = job {
                             skipped = Some((project, about));
                         }
-                        next = Some(later);
+                        next = Some((later, later_language));
                         continue;
                     }
-                    other => next = Some(other),
+                    other => next = Some((other, later_language)),
                 }
             }
             // A panic in a job (serializing a hostile project, say) is told like a failure and the
@@ -798,7 +801,7 @@ mod folder {
                 }
             }));
             if done.is_err() {
-                fail(crate::i18n::fmt_raw("autosave failed unexpectedly; it goes on with the next copy", &[]));
+                fail(crate::i18n::t_raw("autosave failed unexpectedly; it goes on with the next copy").to_string());
             }
             if next.is_none() {
                 next = rx.recv().ok();
@@ -933,39 +936,42 @@ mod folder {
         fn run(dir: &std::path::Path, jobs: Vec<Job>) -> (Option<String>, Option<String>) {
             let (tx, rx) = channel();
             for job in jobs {
-                tx.send(job).unwrap();
+                tx.send((job, crate::i18n::Lang::EN)).unwrap();
             }
             drop(tx);
             let error = Mutex::new(None);
-            work_with(dir, &rx, &error, &Arc::default(), &english(), newer_fails);
+            work_with(dir, &rx, &error, &Arc::default(), newer_fails);
             (std::fs::read_to_string(dir.join(LIVE)).ok(), error.into_inner().unwrap())
         }
 
-        fn english() -> Mutex<crate::i18n::Lang> {
-            Mutex::new(crate::i18n::Lang::EN)
-        }
+        /// The languages the writer was called in, in order.
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-        /// A writer that fails with the language its thread speaks.
+        /// A writer that records the language its thread speaks.
         fn says_its_language(_: &std::path::Path, _: Project, _: &Recovery) -> Result<(), String> {
-            Err(crate::i18n::current().code().to_string())
+            SAID.lock().unwrap_or_else(|e| e.into_inner()).push(crate::i18n::current().code().to_string());
+            Ok(())
         }
 
         /// The worker speaks the language the interface had when each job was queued, so a change
-        /// in Settings › Language after the store opened reaches its next error.
+        /// in Settings › Language after the store opened reaches its next job.
         #[test]
         fn the_worker_follows_a_language_change() {
             let (jobs, rx) = channel();
-            let language = Arc::new(english());
-            let queue = Queue { jobs, latest: None, language: language.clone() };
+            let queue = Queue { jobs, latest: None };
             let german = crate::i18n::Lang::from_code("de").unwrap();
             crate::i18n::set_current(german);
             queue.enqueue(Job::Write(Box::new(Project::new("a")), Recovery::default()));
             crate::i18n::set_current(crate::i18n::Lang::EN);
+            // A removal between the two copies keeps the first from being skipped for the second.
+            queue.enqueue(Job::Remove(std::path::PathBuf::from("unused")));
+            queue.enqueue(Job::Write(Box::new(Project::new("b")), Recovery::default()));
             drop(queue);
             let error = Mutex::new(None);
             let dir = tempfile::tempdir().unwrap();
-            work_with(dir.path(), &rx, &error, &Arc::default(), &language, says_its_language);
-            assert_eq!(error.into_inner().unwrap().as_deref(), Some("de"));
+            SAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            work_with(dir.path(), &rx, &error, &Arc::default(), says_its_language);
+            assert_eq!(*SAID.lock().unwrap_or_else(|e| e.into_inner()), ["de", "en"]);
         }
 
         /// Writes copies as the store does, except a project named "boom", whose copy panics.
@@ -987,22 +993,22 @@ mod folder {
             let (tx, rx) = channel();
             // A removal of another file between keeps the two copies from being merged into one.
             for job in [copy("boom"), Job::Remove(dir.join("unrelated")), copy("after")] {
-                tx.send(job).unwrap();
+                tx.send((job, crate::i18n::Lang::EN)).unwrap();
             }
             drop(tx);
             let error = Mutex::new(None);
-            work_with(&dir, &rx, &error, &Arc::default(), &english(), boom_panics);
+            work_with(&dir, &rx, &error, &Arc::default(), boom_panics);
             assert!(std::fs::read_to_string(dir.join(LIVE)).unwrap().contains("\"after\""));
             assert!(error.into_inner().unwrap().unwrap().contains("unexpectedly"));
             // A copy skipped for one that panics is written instead.
             std::fs::remove_file(dir.join(LIVE)).unwrap();
             let (tx, rx) = channel();
             for job in [copy("older"), copy("boom")] {
-                tx.send(job).unwrap();
+                tx.send((job, crate::i18n::Lang::EN)).unwrap();
             }
             drop(tx);
             let error = Mutex::new(None);
-            work_with(&dir, &rx, &error, &Arc::default(), &english(), boom_panics);
+            work_with(&dir, &rx, &error, &Arc::default(), boom_panics);
             assert!(std::fs::read_to_string(dir.join(LIVE)).unwrap().contains("\"older\""));
             assert!(error.into_inner().unwrap().unwrap().contains("unexpectedly"));
             let _ = std::fs::remove_dir_all(&dir);
@@ -1035,10 +1041,10 @@ mod folder {
         #[test]
         fn phone_checkpoints_coalesce_while_waiting_and_stop_at_a_clear() {
             let (jobs, rx) = channel();
-            let mut queue = Queue { jobs, latest: None, language: Arc::new(english()) };
+            let mut queue = Queue { jobs, latest: None };
             let checkpoint = |name| (Box::new(Project::new(name)), Recovery::default());
             let take = || {
-                let Job::Checkpoint(slot) = rx.try_recv().unwrap() else { panic!("expected a checkpoint") };
+                let (Job::Checkpoint(slot), _) = rx.try_recv().unwrap() else { panic!("expected a checkpoint") };
                 slot.lock().unwrap().take().map(|(project, _)| project.name)
             };
 
@@ -1053,7 +1059,7 @@ mod folder {
             queue.send(Job::Clear);
             queue.checkpoint(checkpoint("after save"));
             assert!(take().is_none(), "save invalidated the waiting copy");
-            assert!(matches!(rx.try_recv(), Ok(Job::Clear)));
+            assert!(matches!(rx.try_recv(), Ok((Job::Clear, _))));
             assert_eq!(take().as_deref(), Some("after save"));
         }
 
@@ -1068,7 +1074,7 @@ mod folder {
             let (jobs, rx) = channel();
             // Hold the worker's receiver without processing any jobs.
             let store = FolderStore {
-                jobs: Mutex::new(Queue { jobs, latest: None, language: Arc::new(english()) }),
+                jobs: Mutex::new(Queue { jobs, latest: None }),
                 waiting: Mutex::default(),
                 error: Arc::default(),
                 wake: Arc::default(),

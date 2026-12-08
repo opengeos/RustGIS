@@ -132,9 +132,7 @@ pub fn start() {
                             log::warn!("?gpu: {e}");
                         }
                     }
-                    // `?lang=de` picks the interface language for this visit. The first frame's
-                    // font gate switches to it when it can be drawn, so startup text stays in the
-                    // language that is readable now.
+                    // `?lang=de` picks the interface language for this visit.
                     if let Some(code) = q.trim_start_matches('?').split('&').find_map(|kv| kv.strip_prefix("lang=")) {
                         match rustgis_ui_egui::i18n::Lang::from_code(code) {
                             Some(l) => app.ui.language = l.code().to_string(),
@@ -198,9 +196,8 @@ pub fn start() {
                             app.session.notify(format!("?stac={}", message_with_address(url, &e)), true);
                         }
                         if stac.len() > 1 {
-                            let more = (stac.len() - 1).to_string();
-                            let text = rustgis_ui_egui::i18n::fmt("Only the first ?stac= link is opened ({n} more were left out).", &[("n", &more)]);
-                            app.session.notify(text, false);
+                            app.session
+                                .notify(format!("only the first ?stac= link is opened ({} more were left out)", stac.len() - 1), false);
                         }
                         let mut style_view = project.is_none() && !placed;
                         for (key, kind) in [("style", Some("style")), ("tiles", None)] {
