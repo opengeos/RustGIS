@@ -950,7 +950,8 @@ impl RasterLayer {
         {
             self.apply_default_rgb(&raster, defaults.stretch, defaults.resampling);
         } else if self.data.is_none() && self.restyle {
-            // The placeholder already saves these settings if the project is saved while waiting.
+            // The saved placeholder carries the preferences until the raster's kind is known.
+            self.style.renderer = RasterRenderer::Stretch { band: 0, ramp: defaults.ramp.clone(), invert: defaults.invert };
             self.style.stretch = defaults.stretch;
             self.style.resampling = defaults.resampling;
         }
@@ -1061,9 +1062,13 @@ impl RasterLayer {
                     match look {
                         Some(style) => self.set_explicit_style(style),
                         None => {
-                            let (stretch, resampling) = (self.style.stretch, self.style.resampling);
-                            self.style = RasterStyle::default_for(&raster);
-                            self.apply_default_rgb(&raster, stretch, resampling);
+                            let (ramp, invert) = match &self.style.renderer {
+                                RasterRenderer::Stretch { ramp, invert, .. } => (ramp.clone(), *invert),
+                                _ => (Ramp::gray(), false),
+                            };
+                            let defaults = RasterDefaults { ramp, invert, stretch: self.style.stretch, resampling: self.style.resampling };
+                            self.style = RasterStyle::default_with(&raster, &defaults);
+                            self.apply_default_rgb(&raster, defaults.stretch, defaults.resampling);
                         }
                     }
                 } else {
@@ -3630,7 +3635,7 @@ impl RasterLayer {
 fn default_rgb(raster: &Raster) -> Option<([usize; 3], bool)> {
     use rustgis_data::raster::RgbChannel::{self, Blue, Green, Red};
     let alpha = raster.color.alpha(raster.band_count()).map(|(band, _)| band);
-    if matches!(raster.color, ColorHint::Palette(_)) || raster.band_count() - usize::from(alpha.is_some()) < 3 {
+    if matches!(raster.color, ColorHint::Palette(_)) || raster.band_count().saturating_sub(usize::from(alpha.is_some())) < 3 {
         return None;
     }
     let channels = [(Red, 650.0, 600.0..=750.0), (Green, 550.0, 500.0..=600.0), (Blue, 450.0, 380.0..=500.0)];

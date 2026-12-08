@@ -282,6 +282,17 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Applies band metadata from the captured header and sidecar, with the same precedence
+    /// as a whole-file read. The caller has already built the raster in the layout's pixel grid.
+    pub fn apply_band_metadata(&self, raster: &mut super::Raster) {
+        if let Some(described) = &self.described {
+            raster.apply_pam(described, super::pam::GDAL_METADATA);
+        }
+        if let Some(sidecar) = &self.sidecar {
+            raster.apply_tiff_pam(sidecar);
+        }
+    }
+
     /// Whether opening a window can expose band metadata omitted by the tile layer.
     pub fn has_tile_band_metadata(&self) -> bool {
         self.described.iter().chain(self.sidecar.as_deref()).any(|pam| {
@@ -351,12 +362,7 @@ pub fn describe_overview(raster: &mut super::Raster, source: &str, layout: &Layo
     raster.white_is_zero = layout.white_is_zero;
     raster.sample_bits = layout.sample_bits;
     raster.copyright.clone_from(&layout.copyright);
-    if let Some(described) = &layout.described {
-        raster.apply_pam(described, super::pam::GDAL_METADATA);
-    }
-    if let Some(sidecar) = &layout.sidecar {
-        raster.apply_tiff_pam(sidecar);
-    }
+    layout.apply_band_metadata(raster);
     raster.source = Some(source.to_string());
 }
 

@@ -2865,12 +2865,8 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         // the second, so a colour hint on too few bands for colour marks none.
         let alpha = if rgb { matches!(r.color, ColorHint::Rgb { alpha: true }) } else { matches!(r.color, ColorHint::GrayAlpha) };
         let extras: Vec<u16> = (0..all.len() - if rgb { 3 } else { 1 }).map(|i| if i == 0 && alpha { 2 } else { 0 }).collect();
-        // The samples interleaved, as large as the raster: reserved first, so a raster this
-        // machine can't hold twice is an error, and a cancel is heard while they are copied.
-        // Bytes when every band is whole bytes (and an empty cell can be written as no-data),
-        // so an 8-bit image reads back as one; otherwise 32-bit floats.
-        let n = (w as usize) * (h as usize);
-        let samples = n.checked_mul(all.len()).ok_or_else(|| err("the raster is too large to write"))?;
+        // Interleave one strip at a time. Bytes keep an 8-bit image's type when every value
+        // fits and no-data can be written; otherwise use 32-bit floats.
         // Decided from the values, not the statistics (a raster read in part has none): every
         // valid value a whole number in 0–255, and an empty cell only where no-data can mark it.
         // An 8-bit raster can hold fractions after resampling; those stay floats.
@@ -2882,15 +2878,19 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             && r.bands.iter().all(|b| b.data.iter().all(|v| in_bytes(v) && marked(v)));
         macro_rules! wide {
             ($sample:expr, $kind:expr, $le:expr) => {{
-                let mut data = super::room(samples, w as usize, h as usize)?;
-                for i in 0..n {
-                    if i % (1 << 20) == 0 {
-                        crate::progress::check()?;
+                super::cogwrite::write_strips(image(&all, $kind, extras)?, out, |rows, buf| {
+                    let width = w as usize;
+                    for i in rows.start * width..rows.end * width {
+                        if i % (1 << 20) == 0 {
+                            crate::progress::check()?;
+                        }
+                        for (bi, band) in r.bands.iter().enumerate() {
+                            let value = $sample(bi, band.data.get(i).copied().unwrap_or(f32::NAN));
+                            buf.extend_from_slice(&$le(value));
+                        }
                     }
-                    // Every band holds `n` values (checked above), so none is filled in.
-                    data.extend(r.bands.iter().enumerate().map(|(bi, b)| $sample(bi, b.data.get(i).copied().unwrap_or(f32::NAN))));
-                }
-                put(image(&all[..], $kind, extras)?, &data, $le, out)?;
+                    Ok(())
+                })?;
             }};
         }
         if as_bytes {

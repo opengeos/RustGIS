@@ -187,11 +187,13 @@ tries).
 A raster added from a file opens as an RGB composite when it has at least three data bands
 and uses a default stretch or RGB style. An explicit style, a palette or a default unique-values
 style takes precedence. RustGIS uses RGB colour interpretations or literal band names (Red,
-Green, Blue), including metadata in a GeoTIFF or its `.aux.xml` sidecar. For each unidentified channel it uses the standard band
-position of an RGB-photometric TIFF if available, then looks for the nearest central wavelength
-in that channel's visible range. The composite uses the default raster stretch and resampling
-settings. RustGIS fills any
-remaining channels from the available data bands. With no colour information, the first three
+Green, Blue), including metadata in a GeoTIFF or its `.aux.xml` sidecar. For each unidentified
+channel it uses the standard band position of an RGB-photometric TIFF if available, then looks
+for the nearest central wavelength in that channel's visible range. RustGIS fills any remaining
+channels from the available data bands. The composite uses the default raster stretch and
+resampling settings. With the built-in stretch preference, a UInt8 RGB raster using bands 1, 2
+and 3 displays its stored channel values without percent clipping. A different default stretch
+applies to that composite too. With no colour information, the first three
 data bands are shown as red, green and blue, skipping alpha. A fallback with partial colour
 metadata or four or more bands is reported as [`assumed.band-colours`](loss-codes.md#assumed.band-colours).
 Band numbers in names such as B4 do not identify a colour. When Add Data adds a raster from a file,

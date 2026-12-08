@@ -58687,9 +58687,9 @@ fn a_cog_window_comes_in_as_a_raster() {
     let (two, _) = serve_ranges(example_with(&Example { size: 512, tile: 256, bands: 2, ..Example::default() }));
     let mark = s.notice_mark();
     s.run("layer.addUrl", &json!({"url": format!("{two}/two.tif"), "bbox": [10.0, 45.0, 10.5, 45.5], "name": "Two"})).unwrap();
-    // The project keeps one of them, and says so.
+    // A non-RGB window also saves all its data bands when the COG writer would omit one.
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert!(said.iter().any(|n| n == "Two: the project keeps 1 of its 2 bands: 1 band(s) are left out once it is reopened"), "{said:?}");
+    assert!(said.iter().any(|n| n.contains("the COG writer cannot keep every band")), "{said:?}");
     let w2 = raster(&s, "Two");
     assert_eq!((w2.band_count(), w2.value(0, 10, 5), w2.value(1, 10, 5)), (2, Some(15.0), Some(25.0)));
     assert!(!matches!(w2.color, ColorHint::Palette(_)), "{:?}", w2.color);
@@ -58870,7 +58870,7 @@ fn a_cog_window_comes_in_as_a_raster() {
     let w = raster(&s, "Window");
     assert_eq!((w.width, w.value(0, 10, 5)), (256, Some(15.0)));
     let w2 = raster(&s, "Two");
-    assert_eq!((w2.band_count(), w2.value(0, 10, 5)), (1, Some(15.0)));
+    assert_eq!((w2.band_count(), w2.value(0, 10, 5), w2.value(1, 10, 5)), (2, Some(15.0), Some(25.0)));
     let cover = raster(&s, "Cover");
     assert!(matches!(cover.color, ColorHint::Palette(_)));
     assert_eq!(cover.bands[0].class_name(15.0), Some("Pasture"));
@@ -72278,6 +72278,43 @@ fn multiband_rasters_use_custom_rgb_defaults() {
     let pending = style(&reopened, "Pending");
     assert!(matches!(pending.renderer, RasterRenderer::Rgb { .. }));
     assert_eq!((pending.stretch, pending.resampling), expected, "the pending RGB default survives reopening");
+}
+
+#[test]
+fn cog_window_saves_and_reopens_all_rgb_bands() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    use rustgis_map::RasterRenderer;
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.125, pixel_height: -0.125 };
+    let bands = [10.25, 20.5, 30.75, 40.0].map(|v| vec![v; 64]).to_vec();
+    let raster = Raster::new("scene", 8, 8, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let (base, _) = serve_ranges(geotiff::write_all(&raster).unwrap());
+    let mut s = Session::new(Project::default());
+    let added = s.run("layer.addUrl", &json!({"url":format!("{base}/scene.tif"), "bbox":[10.0,45.5,10.5,46.0], "name":"Window"})).unwrap();
+    assert_eq!(added["rgb"], json!([1, 2, 3]));
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text":serde_json::to_string(&s.project).unwrap()})).unwrap();
+    let layer = reopened.map().layer_by_name("Window").unwrap().raster.as_ref().unwrap();
+    let read = layer.data.as_ref().unwrap();
+    assert_eq!(read.band_count(), 4, "the saved RGB window contains all the samples");
+    assert_eq!(layer.style.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
+    assert_eq!((0..4).map(|b| read.value(b, 0, 0)).collect::<Vec<_>>(), [Some(10.25), Some(20.5), Some(30.75), Some(40.0)]);
+}
+
+#[test]
+fn pending_single_band_cog_uses_session_defaults() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::{Ramp, RasterRenderer, Resampling, Stretch};
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    s.run("raster.setDefaultStyle", &json!({"stretch":"minmax", "resampling":"bilinear", "ramp":"Viridis", "invert":true})).unwrap();
+    let added = s.run("layer.addUrl", &json!({"url":format!("{base}/scene.tif"), "name":"Pending DEM"})).unwrap();
+    assert_eq!(added["reading"], true);
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text":serde_json::to_string(&s.project).unwrap()})).unwrap();
+    let style = &reopened.map().layer_by_name("Pending DEM").unwrap().raster.as_ref().unwrap().style;
+    assert_eq!((style.stretch, style.resampling), (Stretch::MinMax, Resampling::Bilinear), "single-band COG retains session defaults");
+    assert_eq!(style.renderer, RasterRenderer::Stretch { band: 0, ramp: Ramp::Viridis, invert: true });
 }
 
 #[test]

@@ -7691,11 +7691,8 @@ pub(crate) fn finish_window(
     }
     // What the header holds but isn't read (a colour table, names): said when the layer is added.
     r.lost.extend(layout.lost.iter().cloned());
-    r.lost.extend(layout.pam_colour_loss.clone());
     r.lost.extend(palette_lost);
-    if let Some(described) = &layout.described {
-        r.apply_pam(described, rustgis_data::raster::pam::GDAL_METADATA);
-    }
+    layout.apply_band_metadata(&mut r);
     // In physical units unless asked otherwise: here, off the frame, where the window is read.
     rustgis_map::raster::physical_units(&mut r, asked.scaled);
     let size = level_size * f64::from(step);
@@ -7781,24 +7778,26 @@ pub(crate) fn window_layer(asked: &WindowAsked, read: WindowRaster) -> Result<Co
     let named = |e: String| crate::sources::message_with_address(shown, &e);
     let WindowRaster { raster: r, read, finer, edges, columns, rows, level, cell_size } = read;
     let name = asked.name.clone().unwrap_or_else(|| cog_name(shown));
-    // Kept in the project as a GeoTIFF of the window: a cloud-optimised one, which keeps a colour
-    // table; one it can't write (a palette with no index left for no-data) is kept plain, and said so.
-    // Neither writes more bands than colour (or grey and alpha) takes: the others are said.
-    let left_out = rustgis_data::raster::cogwrite::bands_written(&r, 0).map_or(0, |b| r.bands.len().saturating_sub(b.len()));
-    let band_count = r.bands.len();
-    let mut plain = None;
-    let bytes = match rustgis_data::raster::cogwrite::write(&r, 0) {
-        Ok(bytes) => bytes,
+    // A COG is preferred when its writer keeps all the bands. A plain GeoTIFF can carry
+    // extra bands as stored, including any the user will select after the project reopens.
+    use rustgis_data::raster::{cogwrite, geotiff};
+    let cog = match cogwrite::bands_written(&r, 0) {
+        Ok(bands) if bands.len() == r.band_count() => cogwrite::write(&r, 0),
+        Ok(_) => Err(rustgis_data::DataError::Format("the COG writer cannot keep every band of this window".into())),
+        Err(why) => Err(why),
+    };
+    let (bytes, plain) = match cog {
+        Ok(bytes) => (bytes, None),
         Err(why) => {
-            let bytes = rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| named(e.to_string()))?;
-            plain = Some(if matches!(r.color, rustgis_data::raster::ColorHint::Palette(_)) {
+            let bytes = geotiff::write_all(&r).map_err(|e| named(e.to_string()))?;
+            let note = if matches!(r.color, rustgis_data::raster::ColorHint::Palette(_)) {
                 format!(
                     "saved in the project as a plain GeoTIFF without its colour table ({why}): drawn in its colours now, it opens grey once the project is reopened"
                 )
             } else {
                 format!("saved in the project as a plain GeoTIFF, not a cloud-optimised one ({why})")
-            });
-            bytes
+            };
+            (bytes, Some(note))
         }
     };
     let layer = if plain.is_some() {
@@ -7809,10 +7808,6 @@ pub(crate) fn window_layer(asked: &WindowAsked, read: WindowRaster) -> Result<Co
     let mut notes = vec![read];
     notes.extend(plain);
     notes.extend(finer);
-    if left_out > 0 {
-        let kept = band_count - left_out;
-        notes.push(format!("the project keeps {kept} of its {band_count} bands: {left_out} band(s) are left out once it is reopened"));
-    }
     notes.extend(edges);
     let answer = json!({"columns": columns, "rows": rows, "level": level, "cellSize": cell_size});
     Ok(CogWindow { name, layer, notes, answer: Some(answer) })

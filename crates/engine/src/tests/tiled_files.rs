@@ -378,6 +378,33 @@ fn pam_band_records_are_reported_before_admission() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cog_window_applies_the_local_sidecar() {
+    use crate::cmd::layer::{WindowAsked, read_window_raster};
+    use rustgis_data::raster::{
+        RgbChannel,
+        cog::{Example, example_with},
+    };
+    let folder = dir("window-pam");
+    let path = folder.join("scene.tif");
+    std::fs::write(&path, example_with(&Example { size: 64, tile: 16, bands: 4, wavelengths: true, ..Example::default() })).unwrap();
+    std::fs::write(path.with_extension("tif.aux.xml"), r#"<PAMDataset>
+        <PAMRasterBand band="1"><Description>Near infrared</Description><Metadata domain="IMAGERY"><MDI key="CENTRAL_WAVELENGTH_UM">0.81</MDI></Metadata></PAMRasterBand>
+        <PAMRasterBand band="2"><ColorInterp>Blue</ColorInterp></PAMRasterBand>
+        <PAMRasterBand band="3"><ColorInterp>Red</ColorInterp></PAMRasterBand>
+        <PAMRasterBand band="4"><ColorInterp>Green</ColorInterp></PAMRasterBand>
+    </PAMDataset>"#).unwrap();
+    let read =
+        read_window_raster(&WindowAsked::of(path.to_str().unwrap(), [10.0, 45.0, 10.5, 45.5], None, 4), &Default::default()).unwrap();
+    let whole = rustgis_data::raster::read_path(&path).unwrap();
+    let band_metadata = |r: &Raster| r.bands.iter().map(|b| (b.name.clone(), b.wavelength, b.rgb_channel)).collect::<Vec<_>>();
+    assert_eq!(band_metadata(&read.raster), band_metadata(&whole), "window uses the same band metadata as the whole file");
+    assert_eq!(read.raster.bands[0].name, "Near infrared");
+    assert_eq!(read.raster.bands[0].wavelength, Some(810.0));
+    assert_eq!(read.raster.bands[1].rgb_channel, Some(RgbChannel::Blue));
+}
+
 /// How each kind of run reads a raster layer read in place from its file: a built-in tool's run
 /// reads the file, a plugin's reads the overview the layer holds and says so, and a suite tool
 /// (which stages the file by its path) neither reads nor says anything. A layer held whole is
