@@ -261,15 +261,17 @@ pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
         };
         in_use.keys.push((KeyPress { key, modifiers, repeat, pane, after_click }, Default::default()));
     }
-    // A repeat of a key held from a pane since closed goes to no pane: it leaves the frame's
-    // events before the app's consumers read them (Command Search's arrows too). Releases stay.
+    // A repeat of a key held from a pane since closed goes to no pane: its key event leaves the
+    // frame's events before the app's consumers and egui's widgets read them, Command Search's
+    // arrows and a text field focused since too (pressed again, the key is theirs). Releases stay,
+    // and so does the text a held letter types. A key held in a dialog's field is dropped only
+    // once another project opens: "the rest" never closes.
     if dropped.contains(&true) {
         ctx.input_mut(|i| {
-            let mut nth = 0;
+            let mut repeats = dropped.into_iter();
             i.events.retain(|e| {
                 let egui::Event::Key { pressed: true, .. } = e else { return true };
-                nth += 1;
-                !dropped.get(nth - 1).copied().unwrap_or(false)
+                !repeats.next().unwrap_or(false)
             });
         });
     }

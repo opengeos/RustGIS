@@ -2784,6 +2784,41 @@ mod tests {
         assert_ne!(row(&h), before, "pressed again, it moves");
     }
 
+    /// Backspace held in the attribute table, then the table closed: Command Search's text field,
+    /// focused since, isn't given its repeats; pressed again, the key is the field's.
+    #[test]
+    fn backspace_held_in_a_closed_table_leaves_command_searchs_text() {
+        let mut app = RustGisApp::with_sample();
+        app.ui.right_open.clear();
+        app.ui.right = None;
+        app.session.table_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).with_max_steps(64).with_step_dt(0.25).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        crate::inuse::use_for_tests(h.state_mut(), crate::inuse::Pane::Table);
+        h.key_down(Key::Backspace);
+        h.run_steps(2);
+        h.state_mut().session.table_layer = None;
+        h.run_steps(2);
+        h.state_mut().ui.command_search = Some("buffer".into());
+        h.run_steps(3);
+        // Still held: a repeat.
+        h.key_down(Key::Backspace);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.command_search.as_deref(), Some("buffer"), "the repeat of a key held in the closed table");
+        h.key_up(Key::Backspace);
+        h.run_steps(2);
+        h.key_press(Key::Backspace);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.command_search.as_deref(), Some("buffe"), "pressed again, it is the field's");
+    }
+
     /// Ctrl (⌘) with a digit runs that row of Command Search; one past the list does nothing.
     #[test]
     fn command_search_number_keys_run_their_row() {

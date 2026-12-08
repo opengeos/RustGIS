@@ -1042,7 +1042,7 @@ fn with_no_layout_open_the_window_is_refused_and_putting_it_back_is_taken() {
     }
     // Junk is still refused as junk.
     let junk = h.state_mut().run("ui.layout.window", json!({"detached": 1}));
-    assert_ne!(junk.err().as_deref(), Some("Open a layout first."));
+    assert_eq!(junk.err().as_deref(), Some("\"detached\" is true or false"));
     // A window saved out can be put back with no layout open, and so can the toggle.
     h.state_mut().layout.window.out = true;
     run(&mut h, "ui.layout.window", json!({"detached": false}));
@@ -1050,6 +1050,19 @@ fn with_no_layout_open_the_window_is_refused_and_putting_it_back_is_taken() {
     h.state_mut().layout.window.out = true;
     run(&mut h, "ui.layout.window", Value::Null);
     assert!(!h.state().layout.window.out, "the toggle puts it back");
+}
+
+#[test]
+fn a_window_asked_for_then_the_layout_closed_is_taken_back_by_the_toggle() {
+    let (mut h, _) = harness(true);
+    // All before a frame draws the move.
+    let app = h.state_mut();
+    app.run("ui.layout.window", json!({"detached": true})).unwrap();
+    app.run("layout.close", Value::Null).unwrap();
+    let toggled = app.run("ui.layout.window", Value::Null);
+    assert!(toggled.is_ok(), "{toggled:?}");
+    steps(&mut h);
+    assert!(!h.state().layout.window.out, "the toggle took the move back");
 }
 
 #[test]
