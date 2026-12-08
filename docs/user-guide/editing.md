@@ -47,11 +47,13 @@ ellipsoid set to None / Planimetric do: a square with 1000 m sides in SIRGAS 200
 gives 100 ha with `"epsg": 31983` and 99.967 ha on the ellipsoid. A geographic code (such as 4326
 or 4674) is refused, as degrees are no length, and so are Web Mercator and the other world
 projections, geocentric systems and codes RustGIS doesn't know. A notice and the result's
-`measured` say when a measure is planar. A feature with a place the system can't hold, or a polygon
+`measured` say when a measure is planar. A feature with a place the system can't hold, a polygon
 whose ring turns the whole parallel from -180° to 180° (a globe-wide band, or a cap closed along a
-parallel; no straight line on a plane), refuses the whole calculation and nothing is written. A
-short step across ±180°, an edge along the ±180° meridian written from 180° to -180° (a polygon
-split there) and a cap closed along the pole are measured as projected.
+parallel; no straight line on a plane), or a line with a 360° step of longitude away from the
+poles refuses the whole calculation, and nothing is written. A short step across ±180°, a
+polygon's edge along the ±180° meridian written from 180° to -180° (a polygon split there) and an
+edge along a pole are measured as projected; in a projection cut at ±180°, such a seam stretches
+across the map, and the notice below counts it.
 The measure is as true as the system is where the features lie: when a planar value is more than
 2% off the ellipsoid's, as in a UTM zone used far from its meridian, a notice counts those
 features. The dialog's EPSG code is for projected X and Y only, so its

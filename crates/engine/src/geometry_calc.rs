@@ -163,13 +163,21 @@ pub fn run(s: &mut Session, p: &Json) -> CmdResult {
                 c.map(|c| if property == "x" { c.x } else { c.y })
             } else if let (Some(m), Some((t, metres, label))) = (measure, &planar) {
                 // A straight line on a plane can't follow the full-turn edge the ellipsoid counts as
-                // a whole parallel; a short step or a seam across ±180° is projected as it is. A
-                // line's 360° step joins one place to itself on both.
-                if let Geometry::Polygon(polys) = g
-                    && polys.iter().flatten().any(|r| rustgis_geom::ring_turns_off_pole(r))
-                {
+                // a whole parallel; a polygon's short step or seam across ±180° is projected as it
+                // is. A line's 360° step joins one place to itself on the ellipsoid, but a projection
+                // cut at ±180° (a Lambert conic) puts its ends apart, so it is refused too, unless it
+                // lies along a pole, a point on the plane as well.
+                let turns = match g {
+                    Geometry::Polygon(polys) => polys.iter().flatten().any(|r| rustgis_geom::ring_turns_off_pole(r)),
+                    Geometry::Line(parts) => parts.iter().any(|p| {
+                        p.windows(2)
+                            .any(|w| rustgis_geom::is_full_turn_step(w[1].x - w[0].x) && !w.iter().all(|c| c.y.abs() >= 90.0 - 1e-4))
+                    }),
+                    _ => false,
+                };
+                if turns {
                     return Err(format!(
-                        "feature {} has an edge from -180° to 180° along a parallel, which is no straight line in {label}: leave epsg out to measure it on the WGS 84 ellipsoid",
+                        "feature {} has an edge from -180° to 180°, which is no straight line in {label}: leave epsg out to measure it on the WGS 84 ellipsoid",
                         f.id()
                     ));
                 }

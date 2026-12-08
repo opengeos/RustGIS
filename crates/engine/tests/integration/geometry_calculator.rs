@@ -354,7 +354,7 @@ fn what_a_plane_cannot_measure_is_refused() {
     let (mut s, id) = session(GeometryType::Polygon, vec![Some(cap)]);
     assert_eq!(
         calculate(&mut s, id, "area", "m2", json!(3031)).unwrap_err(),
-        "feature 1 has an edge from -180° to 180° along a parallel, which is no straight line in EPSG:3031: leave epsg out to measure it on the WGS 84 ellipsoid"
+        "feature 1 has an edge from -180° to 180°, which is no straight line in EPSG:3031: leave epsg out to measure it on the WGS 84 ellipsoid"
     );
     assert_eq!(s.map().layer(id).unwrap().dataset.value(0, 0), &Value::Float(99.0));
 }
@@ -447,4 +447,24 @@ fn an_antimeridian_seam_is_measured_planar() {
     let perimeter = calculate(&mut s, id, "perimeter", "m", json!(3460)).unwrap();
     let ellipsoid = calculate(&mut s, id, "perimeter", "m", json!(null)).unwrap();
     assert!((perimeter / ellipsoid - 1.0).abs() < 0.005, "{perimeter} {ellipsoid}");
+}
+
+/// A line's step from -180° to 180° joins one place to itself on the ellipsoid, but a projection
+/// cut there (Lambert conic, EPSG:3267) puts its ends apart: refused, as no straight line, with
+/// nothing written. Along a pole it is a point on the plane too, and measured.
+#[test]
+fn a_line_step_around_the_globe_is_refused_for_a_planar_length() {
+    let line = Geometry::Line(vec![vec![Coord::new(-180.0, -78.0), Coord::new(180.0, -78.0)]]);
+    let (mut s, id) = session(GeometryType::Polyline, vec![Some(line)]);
+    assert_eq!(
+        calculate(&mut s, id, "length", "m", json!(3267)).unwrap_err(),
+        "feature 1 has an edge from -180° to 180°, which is no straight line in EPSG:3267: leave epsg out to measure it on the WGS 84 ellipsoid"
+    );
+    assert_eq!(s.map().layer(id).unwrap().dataset.value(0, 0), &Value::Float(99.0));
+    assert_eq!(calculate(&mut s, id, "length", "m", json!(null)).unwrap(), 0.0);
+    let pole = Geometry::Line(vec![vec![Coord::new(170.0, -89.0), Coord::new(180.0, -90.0), Coord::new(-180.0, -90.0)]]);
+    let (mut s, id) = session(GeometryType::Polyline, vec![Some(pole)]);
+    let ellipsoid = calculate(&mut s, id, "length", "m", json!(null)).unwrap();
+    let planar = calculate(&mut s, id, "length", "m", json!(3031)).unwrap();
+    assert!((planar / ellipsoid - 1.0).abs() < 0.05, "{planar} {ellipsoid}");
 }
