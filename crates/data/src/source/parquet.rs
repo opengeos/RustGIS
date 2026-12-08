@@ -624,7 +624,7 @@ impl ParquetSource {
     /// Which rows of row group `g` have a bounding box meeting the native extent `e`, read from
     /// the covering columns `c` alone. A complete extent read also checks rows with no box,
     /// so the caller can account for missing geometry.
-    fn covered_rows(&self, md: &ParquetMetaData, g: usize, e: &Extent, c: [usize; 4], keep_unlocated: bool) -> Result<Vec<bool>> {
+    fn covered_rows(&self, md: &ParquetMetaData, g: usize, e: &Extent, c: [usize; 4], complete_extent: bool) -> Result<Vec<bool>> {
         let rg = self.reader.get_row_group(g).map_err(err)?;
         let n = self.rows_in(md, g);
         let cols: Vec<Vec<Option<f64>>> = c.iter().map(|&i| read_f64(rg.as_ref(), i, n)).collect::<Result<_>>()?;
@@ -646,7 +646,7 @@ impl ParquetSource {
         Ok((0..n)
             .map(|r| {
                 let [Some(min_x), Some(min_y), Some(max_x), Some(max_y)] = [v(0, r), v(1, r), v(2, r), v(3, r)] else {
-                    return keep_unlocated || !self.declared_covering;
+                    return complete_extent || !self.declared_covering;
                 };
                 let be = Extent::new(min_x, min_y, max_x, max_y);
                 be.is_empty() || be.intersects(e)
@@ -729,15 +729,15 @@ impl FeatureSource for ParquetSource {
     }
 
     fn read_complete_extent(&self, req: &Request) -> Result<Batch> {
-        self.read_batch(req, true, true)
+        self.read_batch(req, true, true, None)
     }
 
-    fn read_url_area(&self, req: &Request) -> Result<Batch> {
-        self.read_batch(req, true, false)
+    fn read_url_area(&self, req: &Request, filter: Option<&super::AreaQuery>) -> Result<Batch> {
+        self.read_batch(req, true, false, filter)
     }
 
     fn read(&self, req: &Request) -> Result<Batch> {
-        self.read_batch(req, false, false)
+        self.read_batch(req, false, false, None)
     }
 
     fn remote(&self) -> Option<Arc<Remote>> {
@@ -773,7 +773,7 @@ impl ParquetSource {
     /// and fields before sampling matches; a refused view therefore scans the selected file.
     /// Complete extent reads never thin groups or rows. They use the whole-read budget for
     /// feature storage and check Cancel between groups and rows as in an unbounded scan.
-    fn read_batch(&self, req: &Request, complete_extent: bool, keep_unlocated: bool) -> Result<Batch> {
+    fn read_batch(&self, req: &Request, complete_extent: bool, keep_unlocated: bool, filter: Option<&super::AreaQuery>) -> Result<Batch> {
         self.attribute();
         let decoded = std::cell::LazyCell::new(|| self.decoded_limit());
         let limit = clamp_limit(req.limit);
@@ -797,7 +797,7 @@ impl ParquetSource {
             .filter(|&g| match (native, self.covering) {
                 (Some(e), Some(c)) => {
                     self.needs_geometry_filter(md, g)
-                        || keep_unlocated && !all_boxes(g, c)
+                        || complete_extent && !all_boxes(g, c)
                         || group_extent(md, g, c).is_none_or(|ge| ge.intersects(&e))
                 }
                 _ => true,
@@ -913,7 +913,7 @@ impl ParquetSource {
             }
             keep.push(match (native, self.covering) {
                 (Some(_), Some(_)) if inside(g) => None,
-                (Some(e), Some(c)) => Some(self.covered_rows(md, g, &e, c, keep_unlocated)?),
+                (Some(e), Some(c)) => Some(self.covered_rows(md, g, &e, c, complete_extent)?),
                 _ => None,
             });
         }
@@ -954,6 +954,7 @@ impl ParquetSource {
         }
         let (mut unread_dates, mut rounded_dates) = (Vec::new(), Vec::new());
         let mut skipped = 0;
+        let mut unlocated = 0usize;
         let mut starts = Vec::with_capacity(md.num_row_groups());
         let mut first_row = 0u64;
         // From the declared row counts, not the capped ones, so ids stay put whatever is read.
@@ -1031,26 +1032,66 @@ impl ParquetSource {
                 if geoms.len() != wanted {
                     return Err(DataError::Format(format!("GeoParquet: row group {g} has columns shorter than its rows")));
                 }
+                // A query needs the candidates' attributes before the match count, one bounded
+                // row group at a time. Only the selected rows keep their values.
+                let query_attrs = if filter.is_some() {
+                    let slots = wanted
+                        .saturating_mul(self.field_cols.len())
+                        .saturating_mul(std::mem::size_of::<Value>() + 1)
+                        .saturating_add(self.field_cols.len().saturating_mul(std::mem::size_of::<ColumnValues>()));
+                    budget.charge(slots, "query attribute storage")?;
+                    let cols = self.field_cols.iter().map(|&c| read_values(rg.as_ref(), c, take, &budget)).collect::<Result<Vec<_>>>()?;
+                    if cols.iter().any(|c| c.values.len() != wanted) {
+                        return Err(DataError::Format(format!("GeoParquet: row group {g} has columns shorter than its rows")));
+                    }
+                    Some(cols)
+                } else {
+                    None
+                };
                 let mut thinned = false;
                 let mut geometry_bytes = 0u64;
                 for (k, (r, _)) in take.iter().enumerate().filter(|(_, t)| **t).enumerate() {
                     if checked {
                         crate::progress::step(1)?;
                     }
+                    let area = complete_extent && !keep_unlocated;
                     let geometry = match geoms.get(k).and_then(|b| b.as_deref()) {
                         Some(bytes) => {
-                            let Some(geometry) = wkb::decode(bytes).and_then(|g| self.reproject.place(g, req)) else {
-                                skipped += 1;
-                                continue;
-                            };
-                            Some(geometry)
+                            let decoded = if area { wkb::decode_with_empty(bytes) } else { wkb::decode(bytes).map(Some) };
+                            match decoded {
+                                Some(Some(g)) => {
+                                    let Some(geometry) = self.reproject.place(g, req) else {
+                                        skipped += 1;
+                                        continue;
+                                    };
+                                    Some(geometry)
+                                }
+                                Some(None) => None,
+                                None => {
+                                    skipped += 1;
+                                    continue;
+                                }
+                            }
                         }
                         None => None,
                     };
+                    if area && geometry.as_ref().is_none_or(|g| g.geometry.coord_count() == 0) {
+                        unlocated += 1;
+                        continue;
+                    }
                     let matches = geometry
                         .as_ref()
                         .map_or(keep_unlocated || req.extent.is_none(), |g| g.inside || keep_unlocated && g.geometry.coord_count() == 0);
-                    if !matches || !sample.wants() {
+                    if !matches {
+                        continue;
+                    }
+                    let id = base.saturating_add(r as u64 + 1);
+                    let (mut unread, mut rounded) = (Vec::new(), Vec::new());
+                    let attrs = query_attrs.as_ref().map_or_else(Vec::new, |attrs| {
+                        attrs.iter().enumerate().map(|(field, col)| col.value(k, field, &mut unread, &mut rounded)).collect()
+                    });
+                    let feature = Feature { id, geometry: geometry.map(|p| p.geometry), attrs };
+                    if filter.is_some_and(|query| !query.matches(&feature)) || !sample.wants() {
                         continue;
                     }
                     if complete_extent && sample.items.len() == limit {
@@ -1058,8 +1099,8 @@ impl ParquetSource {
                             "GeoParquet: the requested area exceeds the {limit} feature read limit; use a smaller box"
                         )));
                     }
-                    let feature =
-                        Feature { id: base.saturating_add(r as u64 + 1), geometry: geometry.map(|p| p.geometry), attrs: Vec::new() };
+                    super::add_unread_dates(&mut unread_dates, &unread);
+                    super::add_unread_dates(&mut rounded_dates, &rounded);
                     if complete_extent {
                         geometry_bytes = geometry_bytes.saturating_add(super::memory::feature_bytes(&feature) as u64);
                         let slots = (sample.items.len() + 1).saturating_mul(2 * std::mem::size_of::<Feature>()) as u64;
@@ -1070,6 +1111,10 @@ impl ParquetSource {
                     let before = sample.items.len();
                     sample.keep(feature);
                     thinned |= sample.items.len() <= before;
+                }
+                if query_attrs.is_some() {
+                    charge(&sample.items, geometry_bytes, thinned, g)?;
+                    continue;
                 }
                 // The rows of this group the sample still holds, in order (it may have dropped some).
                 let (chosen, mine) = rows_held(&sample.items, |f| f.id, base, take.len());
@@ -1159,6 +1204,15 @@ impl ParquetSource {
             }
         }
         let matched = (if late { sample.seen() } else { matched }).saturating_mul(thinned as u64);
+        let mut notes = crate::loss::Notes::default();
+        if unlocated > 0 {
+            let text = if unlocated == 1 {
+                "1 feature without a location was left out of the area".to_string()
+            } else {
+                format!("{unlocated} features without a location were left out of the area")
+            };
+            notes.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text));
+        }
         Ok(Batch {
             matched,
             complete: sample.complete() && thinned == 1,
@@ -1167,7 +1221,7 @@ impl ParquetSource {
             unread_dates,
             rounded_dates,
             null_text: Vec::new(),
-            notes: Default::default(),
+            notes,
             not_utf8: Vec::new(),
         })
     }
@@ -3472,7 +3526,34 @@ mod tests {
     use parquet::column::page::{Page, PageMetadata, PageReader};
 
     #[test]
-    fn url_area_ignores_unlocated_rows_and_refuses_an_oversized_match_set() {
+    fn url_area_reports_features_without_a_location() {
+        use crate::{Coord, Geometry, loss::LossCode};
+        let point = |id, x| Feature::new(id, Some(Geometry::Point(Coord::new(x, x))), Vec::new());
+        for unlocated in [false, true] {
+            let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
+                add(&[point(1, 1.0)])?;
+                if unlocated {
+                    add(&[point(2, 20.0), Feature::new(3, None, Vec::new())])?;
+                    add(&[Feature::new(4, Some(Geometry::MultiPoint(Vec::new())), Vec::new())])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let src = ParquetSource::open_bytes(bytes, "areas").unwrap();
+            let (dataset, report) = super::super::read_area(&src, Extent::new(0.0, 0.0, 2.0, 2.0), None, false).unwrap();
+            assert_eq!(dataset.features.len(), 1);
+            let losses: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).collect();
+            if unlocated {
+                assert_eq!(losses.len(), 1);
+                assert_eq!(losses[0].as_str(), "areas: 2 features without a location were left out of the area");
+            } else {
+                assert!(losses.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn url_area_refuses_an_oversized_match_set() {
         let point = |id, x| Feature::new(id, Some(crate::Geometry::Point(crate::Coord::new(x, x))), Vec::new());
         let (bytes, _, _) = write_features(GeometryType::Point, &[], Crs::LonLat, Vec::new(), &mut |add| {
             add(&[point(1, 1.0), Feature::new(2, None, Vec::new())])?;
@@ -3482,10 +3563,10 @@ mod tests {
         .unwrap();
         let src = ParquetSource::open_bytes(bytes, "areas").unwrap();
         let request = |max| Request { extent: Some(Extent::new(0.0, 0.0, max, max)), limit: 1, own: None };
-        let batch = src.read_url_area(&request(2.0)).unwrap();
+        let batch = src.read_url_area(&request(2.0), None).unwrap();
         assert!(batch.complete);
         assert_eq!(batch.features.iter().map(|f| f.id).collect::<Vec<_>>(), [1]);
-        let error = src.read_url_area(&request(11.0)).unwrap_err().to_string();
+        let error = src.read_url_area(&request(11.0), None).unwrap_err().to_string();
         assert!(error.contains("exceeds the 1 feature read limit; use a smaller box"), "{error}");
     }
 

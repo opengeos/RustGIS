@@ -1026,6 +1026,7 @@ fn asked_by(asked: &Value, params: &Value) -> bool {
         "x" | "y" | "wkt" | "delimiter" | "paperSpace" | "blocks" | "stream" | "as" => !v.is_null(),
         "service" | "coverage" | "anonymous" => v == &json!(true),
         "bounds" => v.is_array(),
+        "where" => v.is_string(),
         _ => false,
     };
     let given = o.iter().all(|(k, v)| match k.as_str() {

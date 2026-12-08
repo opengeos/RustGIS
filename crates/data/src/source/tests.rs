@@ -2572,6 +2572,42 @@ fn big(n: usize, parquet: bool) -> Vec<u8> {
 }
 
 #[test]
+fn vector_area_query_counts_only_matching_rows() {
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("kind", FieldType::Integer)]);
+    for (x, kind) in [(1.0, 1), (2.0, 2), (3.0, 1)] {
+        ds.push(Some(Geometry::Point(Coord::new(x, x))), vec![Value::Int(kind)]);
+    }
+    for (ext, bytes) in [("fgb", fgb::write(&ds).unwrap()), ("parquet", parquet::write(&ds).unwrap())] {
+        let address = format!("https://test.example/where-area.{ext}");
+        remote::testing::serve(&address, bytes.clone());
+        let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
+        let req = Request { extent: Some(extent), limit: 1, own: None };
+        let check = |read: &dyn Fn(Option<&str>) -> Result<Batch>| {
+            let error = read(None).unwrap_err().to_string();
+            assert!(error.contains("1 feature read limit"), "{ext}: {error}");
+            let batch = read(Some("kind = 2")).unwrap();
+            assert!(batch.complete);
+            assert_eq!(batch.features.len(), 1, "{ext}");
+            assert_eq!(batch.features[0].geometry, Some(Geometry::Point(Coord::new(2.0, 2.0))));
+            assert_eq!(batch.features[0].attrs, [Value::Int(2)]);
+        };
+        let src: Arc<dyn FeatureSource> = open_url_blocking(&address).unwrap().into();
+        let remote = src.remote().unwrap();
+        check(&|filter| {
+            let filter = filter.map(|text| AreaQuery::compile(src.as_ref(), text)).transpose()?;
+            let source = src.clone();
+            remote::drive_blocking(remote.clone(), Arc::new(move || source.read_url_area(&req, filter.as_ref())))
+        });
+
+        let local = open_bytes(&format!("points.{ext}"), bytes, None).unwrap();
+        check(&|filter| {
+            let filter = filter.map(|text| AreaQuery::compile(local.as_ref(), text)).transpose()?;
+            local.read_url_area(&req, filter.as_ref())
+        });
+    }
+}
+
+#[test]
 fn flatgeobuf_and_geoparquet_by_address() {
     let d = dir();
     // The same checks as for a file on disk, read by range.

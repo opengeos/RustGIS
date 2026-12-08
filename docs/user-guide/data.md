@@ -983,7 +983,9 @@ byte ranges or the file lacks a spatial index or covering, RustGIS tries a bound
 download and then reads the box. The notice tells you when it downloaded the whole file.
 
 The CLI, Python and command tools take the same coordinates in `layer.addUrl` as
-`"bbox": [minX, minY, maxX, maxY]`. Leave out the box to open the file for drawing by view.
+`"bbox": [minX, minY, maxX, maxY]`. With a vector box, `"where": "kind = 2"` uses the
+same expression language as Definition Query and filters rows before the feature limit.
+Leave out the box to open the file for drawing by view.
 
 ## S3 buckets
 

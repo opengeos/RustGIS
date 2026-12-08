@@ -453,6 +453,7 @@ impl FgbSource {
         &self,
         open: &impl Fn() -> Result<R>,
         req: &Request,
+        filter: Option<&super::AreaQuery>,
         chunks: &mut super::chunk_memory::Chunker<'_>,
     ) -> Result<Batch> {
         let reader = open_reader(open()?)?;
@@ -501,10 +502,14 @@ impl FgbSource {
                 out.skipped += 1;
                 continue;
             }
+            let feature = Feature { id, geometry: Some(geometry), attrs: props.values };
+            if filter.is_some_and(|query| !query.matches(&feature)) {
+                continue;
+            }
             super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
             super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
             out.matched += 1;
-            chunks.push(Feature { id, geometry: Some(geometry), attrs: props.values })?;
+            chunks.push(feature)?;
         }
         chunks.flush()?;
         Ok(out)
@@ -704,7 +709,7 @@ impl FgbSource {
     /// A request on a file by its web address: the index search, then the features the sample
     /// takes, fetched together before any is read; the others are passed over unread. An unbounded
     /// spatial read scans every candidate within the budget, counting features and checking Cancel.
-    fn read_remote(&self, f: &Arc<Remote>, req: &Request, complete: bool) -> Result<Batch> {
+    fn read_remote(&self, f: &Arc<Remote>, req: &Request, complete: bool, filter: Option<&super::AreaQuery>) -> Result<Batch> {
         let limit = clamp_limit(req.limit);
         let native = self.reproject.request_box(req);
         // Preserve ordinary candidate counts; a refused view needs a geometry scan to count.
@@ -719,7 +724,7 @@ impl FgbSource {
             return Err(remote::view_budget());
         }
         let n = hits.items.len();
-        if complete && n > limit {
+        if complete && filter.is_none() && n > limit {
             return Err(DataError::Format(format!(
                 "FlatGeobuf: {n} index matches exceed the {limit} feature read limit; use a smaller box"
             )));
@@ -734,7 +739,7 @@ impl FgbSource {
         // A sample: runs of consecutive features, every `step`-th run (fewer when their bytes
         // would be more than a read may fetch).
         // A refused native view must match geometry before any feature is sampled away.
-        let mut step = if late { 1 } else { usize::try_from(stride(n as u64, limit)).unwrap_or(usize::MAX).max(1) };
+        let mut step = if late || complete { 1 } else { usize::try_from(stride(n as u64, limit)).unwrap_or(usize::MAX).max(1) };
         // Runs short enough for the sample to be spread over many places.
         let run = (limit / 256).clamp(1, RUN);
         let taken = |k: usize, step: usize| step == 1 || (k / run).is_multiple_of(step);
@@ -798,6 +803,7 @@ impl FgbSource {
         let mut k = 0usize;
         let mut held_bytes = 0u64;
         let budget = complete.then(|| super::read_budget::bytes() / 2);
+        let sample_after_geometry = late && !complete;
         if late || complete {
             crate::progress::begin(n);
         }
@@ -817,7 +823,7 @@ impl FgbSource {
                 out.skipped += 1;
                 continue;
             };
-            if !geometry.inside || (late && !sample.wants()) {
+            if !geometry.inside || (sample_after_geometry && !sample.wants()) {
                 continue;
             }
             let geometry = geometry.geometry;
@@ -832,9 +838,17 @@ impl FgbSource {
                 out.skipped += 1;
                 continue;
             }
+            let feature = Feature { id, geometry: Some(geometry), attrs: props.values };
+            if filter.is_some_and(|query| !query.matches(&feature)) {
+                continue;
+            }
+            if complete && out.features.len() == limit {
+                return Err(DataError::Format(format!(
+                    "FlatGeobuf: the requested area exceeds the {limit} feature read limit; use a smaller box"
+                )));
+            }
             super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
             super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
-            let feature = Feature { id, geometry: Some(geometry), attrs: props.values };
             if let Some(budget) = budget {
                 held_bytes = held_bytes.saturating_add(super::memory::feature_bytes(&feature) as u64);
                 let slots = (out.features.len() + 1).saturating_mul(2 * std::mem::size_of::<Feature>()) as u64;
@@ -842,21 +856,21 @@ impl FgbSource {
                     return Err(area_budget());
                 }
             }
-            if late {
+            if sample_after_geometry {
                 sample.keep(feature);
             } else {
                 out.features.push(feature);
-                if out.features.len() >= limit {
+                if !complete && out.features.len() >= limit {
                     break;
                 }
             }
         }
-        if late {
+        if sample_after_geometry {
             out.matched = sample.seen();
             out.complete = sample.complete();
             out.features = sample.items;
         } else {
-            out.matched = (n as u64).saturating_mul(hits.thin);
+            out.matched = if complete { out.features.len() as u64 } else { (n as u64).saturating_mul(hits.thin) };
             out.complete = step == 1 && hits.thin == 1;
         }
         Ok(out)
@@ -870,13 +884,17 @@ fn area_budget() -> DataError {
 impl FeatureSource for FgbSource {
     fn read_complete_extent(&self, req: &Request) -> Result<Batch> {
         match &self.input {
-            Input::Remote(file) if req.extent.is_some() && req.limit > 0 => self.read_remote(file, req, true),
+            Input::Remote(file) if req.extent.is_some() && req.limit > 0 => self.read_remote(file, req, true, None),
             _ => Err(DataError::Unsupported("a complete FlatGeobuf extent read without an indexed web source and a box".into())),
         }
     }
 
-    fn read_url_area(&self, req: &Request) -> Result<Batch> {
-        let Input::Bytes(input) = &self.input else { return self.read_complete_extent(req) };
+    fn read_url_area(&self, req: &Request, filter: Option<&super::AreaQuery>) -> Result<Batch> {
+        let input = match &self.input {
+            Input::Remote(file) => return self.read_remote(file, req, true, filter),
+            Input::Bytes(input) => input,
+            Input::Path(..) => return Err(DataError::Unsupported("a URL area read from a local path".into())),
+        };
         let mut features = Vec::new();
         let mut bytes = 0u64;
         // The download, the current chunk, and row-to-column conversion also use memory.
@@ -897,7 +915,7 @@ impl FeatureSource for FgbSource {
             Ok(())
         };
         let mut chunks = super::chunk_memory::Chunker::new(64 << 10, &mut collect)?;
-        let mut batch = self.visit_with(&|| Ok(Cursor::new(input.clone())), req, &mut chunks)?;
+        let mut batch = self.visit_with(&|| Ok(Cursor::new(input.clone())), req, filter, &mut chunks)?;
         batch.features = features;
         Ok(batch)
     }
@@ -931,7 +949,7 @@ impl FeatureSource for FgbSource {
                 false,
             ),
             Input::Bytes(b) => self.read_with(&|| Ok(Cursor::new(b.clone())), req, false),
-            Input::Remote(f) => self.read_remote(f, req, false),
+            Input::Remote(f) => self.read_remote(f, req, false, None),
         }
     }
 
@@ -959,9 +977,10 @@ impl FeatureSource for FgbSource {
                     Ok(BufReader::new(open_input_file(p, original.as_deref().map(Vec::as_slice))?))
                 },
                 &req,
+                None,
                 &mut chunks,
             ),
-            Input::Bytes(b) => self.visit_with(&|| Ok(Cursor::new(b.clone())), &req, &mut chunks),
+            Input::Bytes(b) => self.visit_with(&|| Ok(Cursor::new(b.clone())), &req, None, &mut chunks),
             Input::Remote(_) => Err(DataError::Unsupported("a whole FlatGeobuf by its web address read a chunk at a time".into())),
         }
     }

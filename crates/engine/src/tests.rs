@@ -43273,6 +43273,25 @@ fn add_url_bbox_materializes_whole_features_from_both_range_readers() {
 }
 
 #[test]
+fn add_url_bbox_applies_a_definition_query_to_both_formats() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("kind", FieldType::Integer)]);
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Int(1)]);
+    ds.push(Some(Geometry::Point(Coord::new(2.0, 2.0))), vec![Value::Int(2)]);
+    for (ext, bytes) in
+        [("fgb", rustgis_data::source::fgb::write(&ds).unwrap()), ("parquet", rustgis_data::source::parquet::write(&ds).unwrap())]
+    {
+        let (base, _) = serve_ranges(bytes);
+        let mut s = Session::new(Project::default());
+        let p = json!({"url": format!("{base}/points.{ext}"), "name": "Area", "bbox": [0, 0, 3, 3], "where": "kind = 2"});
+        let r = s.run("layer.addUrl", &p).unwrap();
+        assert_eq!(r["features"], 1, "{ext}");
+        let l = s.map().layer_by_name("Area").unwrap();
+        assert_eq!(l.dataset.features.value(0, 0), &Value::Int(2));
+    }
+}
+
+#[test]
 fn add_url_bbox_downloads_a_small_parquet_whole_when_ranges_are_unavailable() {
     use rustgis_data::{Coord, Dataset, Feature, Geometry, GeometryType};
     let mut points = Dataset::new("Points", GeometryType::Point, Vec::new());
@@ -45232,6 +45251,8 @@ fn expression_keys_are_marked_by_their_type() {
         "labels.by text",
         "labels.class.add where",
         "labels.class.update where",
+        "layer.addDownload where",
+        "layer.addUrl where",
         "layer.aggregation weight",
         "layer.definitionQuery where",
         "layer.symbolBy angle",

@@ -706,8 +706,8 @@ pub trait FeatureSource: Send + Sync {
         Err(DataError::Unsupported("a complete read by extent from this source".into()))
     }
     /// Reads a complete box for Add From URL. Unlocated rows do not match an area.
-    fn read_url_area(&self, req: &Request) -> Result<Batch> {
-        self.read_complete_extent(req)
+    fn read_url_area(&self, _req: &Request, _filter: Option<&AreaQuery>) -> Result<Batch> {
+        Err(DataError::Unsupported("a URL area read from this source".into()))
     }
     /// The window's ordering, when it proves the positions of its rows in the whole layer.
     /// Physical record positions alone are insufficient when earlier records can be skipped.
@@ -950,21 +950,40 @@ pub fn open_url_blocking(url: &str) -> Result<Box<dyn FeatureSource>> {
     remote::drive_blocking(file, std::sync::Arc::new(move || open_file_now(f.clone())))
 }
 
+/// A definition-query expression evaluated against decoded rows in file order.
+pub struct AreaQuery {
+    schema: Dataset,
+    expression: crate::query::Expr,
+}
+
+impl AreaQuery {
+    fn compile(src: &dyn FeatureSource, text: &str) -> Result<Self> {
+        let info = src.info();
+        let mut schema = Dataset::new(info.name.clone(), info.geometry_type, info.fields.clone());
+        schema.crs = info.coordinate_system();
+        schema.held_in = src.coord_crs();
+        let expression = crate::query::parse(text, &schema).map_err(DataError::Format)?;
+        Ok(Self { schema, expression })
+    }
+
+    fn matches(&self, feature: &Feature) -> bool {
+        let row = usize::try_from(feature.id.saturating_sub(1)).unwrap_or(usize::MAX);
+        crate::query::matches_feature(&self.expression, &self.schema, feature, row)
+    }
+}
+
 /// Reads an ordinary vector dataset within a box in the file's coordinates. The range driver
 /// retries the reader as bytes land, on the fetcher's callback thread or the browser event loop.
-pub fn read_url_extent(url: &str, extent: Extent, done: Box<dyn FnOnce(Result<(Dataset, ReadReport)>) + Send>) {
+pub fn read_url_extent(url: &str, extent: Extent, filter: Option<String>, done: Box<dyn FnOnce(Result<(Dataset, ReadReport)>) + Send>) {
     let file = remote::file(url);
     let input = file.clone();
-    #[cfg(not(target_arch = "wasm32"))]
     let progress = crate::progress::current();
-    #[cfg(target_arch = "wasm32")]
-    let progress = None;
     remote::drive(
         file,
         std::sync::Arc::new(move || {
             read_area_with_progress(progress.clone(), || {
                 let src = open_file_now(input.clone())?;
-                read_area(src.as_ref(), extent, true)
+                read_area(src.as_ref(), extent, filter.as_deref(), true)
             })
         }),
         done,
@@ -972,14 +991,14 @@ pub fn read_url_extent(url: &str, extent: Extent, done: Box<dyn FnOnce(Result<(D
 }
 
 /// Reads the same area after a server or file that cannot be read by range was downloaded.
-pub fn read_downloaded_extent(url: &str, bytes: Vec<u8>, extent: Extent) -> Result<(Dataset, ReadReport)> {
-    read_area_with_progress(None, || {
+pub fn read_downloaded_extent(url: &str, bytes: Vec<u8>, extent: Extent, filter: Option<&str>) -> Result<(Dataset, ReadReport)> {
+    read_area_with_progress(crate::progress::current(), || {
         let name = url_name(url);
         let path = crate::login_address::inner(crate::s3_address::inner(url)).split(['?', '#']).next().unwrap_or(url);
         if path.to_ascii_lowercase().ends_with(".fgb") {
-            read_area(&fgb::FgbSource::open_bytes(bytes, &name)?, extent, false)
+            read_area(&fgb::FgbSource::open_bytes(bytes, &name)?, extent, filter, false)
         } else {
-            read_area(&parquet::ParquetSource::open_bytes(bytes, &name)?, extent, false)
+            read_area(&parquet::ParquetSource::open_bytes(bytes, &name)?, extent, filter, false)
         }
     })
 }
@@ -1014,9 +1033,10 @@ fn read_area_with_progress(
         .unwrap_or_else(|payload| Err(DataError::Format(crate::incident::bug("Reading the area", payload.as_ref()))))
 }
 
-fn read_area(src: &dyn FeatureSource, extent: Extent, ranged: bool) -> Result<(Dataset, ReadReport)> {
+fn read_area(src: &dyn FeatureSource, extent: Extent, filter: Option<&str>, ranged: bool) -> Result<(Dataset, ReadReport)> {
     let req = Request { extent: Some(extent), own: Some((src.coord_crs(), extent)), limit: MAX_LIMIT };
-    let batch = src.read_url_area(&req)?;
+    let filter = filter.filter(|s| !s.trim().is_empty()).map(|text| AreaQuery::compile(src, text)).transpose()?;
+    let batch = src.read_url_area(&req, filter.as_ref())?;
     let (ds, mut report) = finish_extent(src, batch, read_budget::bytes())?;
     if report.skipped > 0 {
         report.messages.push(crate::loss::Note::loss(

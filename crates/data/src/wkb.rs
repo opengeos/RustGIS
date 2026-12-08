@@ -12,8 +12,12 @@ const MAX_DEPTH: usize = 8;
 
 /// Decodes a WKB geometry. `None` when it is malformed, empty or of an unsupported type.
 pub fn decode(bytes: &[u8]) -> Option<Geometry> {
-    let mut r = Reader { b: bytes, pos: 0 };
-    r.geometry(0).flatten()
+    decode_with_empty(bytes).flatten()
+}
+
+/// Distinguishes a well-formed geometry without a usable location from unreadable WKB.
+pub(crate) fn decode_with_empty(bytes: &[u8]) -> Option<Option<Geometry>> {
+    Reader { b: bytes, pos: 0 }.geometry(0)
 }
 
 /// Upper bound on a decode's buffers, obtained from the same counts as the decoder without

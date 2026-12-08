@@ -960,7 +960,14 @@ pub fn clean(mut s: Source) -> Result<Source, String> {
     // What else adds it: a small object of short strings, never anything that looks secret.
     s.extra = match s.extra {
         Value::Object(o) => Value::Object(
-            o.into_iter().filter(|(k, v)| k.len() <= 32 && !secret_key(k) && v.as_str().is_some_and(|t| t.len() <= 512)).take(8).collect(),
+            o.into_iter()
+                .filter(|(k, v)| {
+                    k.len() <= 32
+                        && !secret_key(k)
+                        && v.as_str().is_some_and(|t| t.len() <= if k == "where" { rustgis_data::query::MAX_LEN } else { 512 })
+                })
+                .take(8)
+                .collect(),
         ),
         _ => Value::Null,
     };
@@ -1351,6 +1358,9 @@ pub fn added_by(id: &str, p: &Value) -> Option<Source> {
                 && let Some(bbox) = p.get("bbox")
             {
                 extra.insert("bbox".into(), json!(bbox.to_string()));
+                if let Some(filter) = text(p, "where") {
+                    extra.insert("where".into(), json!(filter));
+                }
             }
             let extra = if extra.is_empty() { Value::Null } else { Value::Object(extra) };
             Some(src("url", url, text(p, "name"), extra))

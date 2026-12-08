@@ -17,7 +17,8 @@ and its limits are listed in `user-guide/data-formats.md`.
   GeoPackage, zipped Shapefiles, KML/KMZ, GPX, GeoTIFF, GRIB or a PMTiles archive. This uses the
   network, so the user is asked first. For an indexed FlatGeobuf or a GeoParquet with a bbox
   covering, use `"bbox": [minX, minY, maxX, maxY]` in the file's coordinate system to read only
-  that area into an ordinary vector layer.
+  that area into an ordinary vector layer. Add `"where"` to apply a definition query before the
+  feature limit.
   One record of a large GRIB file, or a box of it: `"bytes": [first, last]`, the octets its `.inv`
   inventory gives (the record's offset to the next one's, less one, so `last` is its final octet), and
   `"bbox"`, in the GRIB row of `user-guide/data-formats.md`.
