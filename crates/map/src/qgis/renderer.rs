@@ -390,7 +390,7 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
         // QGIS draws no ring where its colour doesn't read (noted) or is clear.
         let ring = r.attribute("circleColor");
         if let Some(v) = ring.filter(|v| super::color(v).is_none()) {
-            let v: String = v.trim().chars().take(40).collect();
+            let v = super::quoted_expression(v);
             note(
                 NoteKind::Approximated,
                 format!("its point displacement ring colour `{v}`, which doesn't read: no ring drawn, as in QGIS"),
@@ -513,10 +513,36 @@ fn colour_or(
 ) -> crate::Rgba {
     let Some(v) = super::prop(p, key) else { return or };
     super::color(v).unwrap_or_else(|| {
-        let v: String = v.trim().chars().take(40).collect();
+        let v = super::quoted_expression(v);
         note(NoteKind::Approximated, format!("its {what} `{v}`, which doesn't read: drawn {shown}"));
         or
     })
+}
+
+/// Notes how a marker's outline (its settings `p`, of `what`) is drawn otherwise than QGIS draws
+/// it: RustGIS draws it solid, half a point wide. A width up to a point (about 0.26 mm, QGIS's
+/// hairline 0 among them) passes as that.
+fn outline_notes(p: &[(String, String)], what: &str, note: &mut impl FnMut(NoteKind, String)) {
+    let style = super::prop(p, "outline_style").map(str::trim).unwrap_or("solid");
+    if style != "solid" && style != "no" {
+        let shown = super::quoted_expression(style);
+        note(NoteKind::Approximated, format!("its {what}'s outline style `{shown}`, drawn solid"));
+    }
+    let Some(w) = super::prop(p, "outline_width").and_then(|v| v.trim().parse::<f64>().ok()) else { return };
+    let unit = super::prop(p, "outline_width_unit").map(str::trim).unwrap_or("MM");
+    let points = match unit {
+        "MM" => Some(w * crate::layout::PT_PER_MM),
+        "Point" => Some(w * 96.0 / 72.0),
+        "Pixel" => Some(w),
+        "Inch" => Some(w * 96.0),
+        _ => None,
+    };
+    match points {
+        Some(pt) if pt.is_finite() && pt <= 1.0 => {}
+        Some(pt) => note(NoteKind::Approximated, format!("its {what}'s outline {} points wide, drawn half a point wide", shown_points(pt))),
+        None if w == 0.0 => {}
+        None => note(NoteKind::Approximated, format!("its {what}'s outline width in map units, drawn half a point wide")),
+    }
 }
 
 /// `c` faded by a symbol's opacity `alpha`.
@@ -561,6 +587,9 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
             }
             c.fill = Some(faded(colour_or(p, "color", crate::Rgba::rgb(255, 0, 0), "cluster symbol's colour", "red", note), alpha));
             let none = super::prop(p, "outline_style").map(str::trim) == Some("no");
+            if !none {
+                outline_notes(p, "cluster symbol", note);
+            }
             c.outline = if none {
                 crate::Rgba::new(0, 0, 0, 0)
             } else {
@@ -588,6 +617,11 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
         }
     }
     if let Some((p, expression)) = &count {
+        // Written in RustGIS's label font, a sans-serif as QGIS's default DejaVu Sans is.
+        if let Some(font) = super::prop(p, "font").map(str::trim).filter(|f| !f.is_empty() && *f != "DejaVu Sans") {
+            let shown = super::quoted_expression(font);
+            note(NoteKind::Approximated, format!("its cluster symbol's number in the font `{shown}`, written in RustGIS's label font"));
+        }
         c.count = Some(faded(colour_or(p, "color", crate::Rgba::rgb(0, 0, 0), "cluster symbol's number colour", "black", note), alpha));
         // RustGIS writes it at four fifths of the circle as drawn, as QGIS's default symbol does.
         if !marker_size(p).is_ok_and(|s| (s / c.size - 0.8).abs() <= 0.1) {
@@ -625,11 +659,29 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
     }
     d.centre =
         Some(faded(colour_or(&p, "color", crate::Rgba::rgb(255, 0, 0), "point displacement centre symbol's colour", "red", note), alpha));
+    // A clear symbol draws nothing, as in QGIS; a partly clear one fades its fill, not the
+    // outline RustGIS draws.
+    if alpha <= 0.0 {
+        d.centre = None;
+        return;
+    }
+    if alpha < 1.0 {
+        note(
+            NoteKind::Approximated,
+            format!(
+                "its point displacement centre symbol's opacity of {}, given to its fill only (its outline drawn opaque)",
+                two_places(f64::from(alpha))
+            ),
+        );
+    }
     // RustGIS outlines it dark grey: another outline, or none, noted.
     if super::prop(&p, "outline_style").map(str::trim) == Some("no") {
         note(NoteKind::Approximated, "its point displacement centre symbol, which has no outline: drawn outlined dark grey".into());
-    } else if super::prop(&p, "outline_color").is_some_and(|o| super::color(o) != Some(crate::Rgba::rgb(35, 35, 35))) {
-        note(NoteKind::Approximated, "its point displacement centre symbol's outline, drawn dark grey".into());
+    } else {
+        if super::prop(&p, "outline_color").is_some_and(|o| super::color(o) != Some(crate::Rgba::rgb(35, 35, 35))) {
+            note(NoteKind::Approximated, "its point displacement centre symbol's outline, drawn dark grey".into());
+        }
+        outline_notes(&p, "point displacement centre symbol", note);
     }
     let hi = crate::effects::DISPLACEMENT_CENTRE_POINTS;
     match marker_size(&p) {

@@ -4683,6 +4683,25 @@ fn point_cluster_and_displacement_renderers_are_read() {
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("point displacement distance in map units, taken as QGIS's default 3 mm")), "{t:?}");
     assert!(t.iter().any(|t| t.contains("centre symbol's square shape, drawn as a circle")), "{t:?}");
+    // A centre outline dashed and 0.5 mm wide: drawn solid and half a point wide, noted; a clear
+    // centre symbol: no centre, as QGIS draws none.
+    let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();
+    let (head, centre) = text.split_once("name=\"centerSymbol\"").unwrap();
+    let dashed = centre
+        .replacen("name=\"outline_style\" type=\"QString\" value=\"solid\"", "name=\"outline_style\" type=\"QString\" value=\"dash\"", 1)
+        .replacen("name=\"outline_width\" type=\"QString\" value=\"0\"", "name=\"outline_width\" type=\"QString\" value=\"0.5\"", 1);
+    let mut report = Report::default();
+    let st = read_style(&format!("{head}name=\"centerSymbol\"{dashed}"), "points", &mut report).unwrap();
+    assert!(st.displacement.unwrap().centre.is_some());
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("centre symbol's outline style `dash`, drawn solid")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("centre symbol's outline 1.89 points wide, drawn half a point wide")), "{t:?}");
+    // (Its opacity is set before its name, on its <symbol>.)
+    let at = head.rfind("alpha=\"1\"").unwrap();
+    let clear = format!("{}alpha=\"0\"{}", &head[..at], &head[at + "alpha=\"1\"".len()..]);
+    let mut report = Report::default();
+    let st = read_style(&format!("{clear}name=\"centerSymbol\"{centre}"), "points", &mut report).unwrap();
+    assert_eq!(st.displacement.unwrap().centre, None, "{:?}", texts(&report));
     // A centre with no outline: drawn outlined dark grey, noted.
     let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();
     let (head, centre) = text.split_once("name=\"centerSymbol\"").unwrap();
