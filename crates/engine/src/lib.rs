@@ -2430,7 +2430,7 @@ impl Session {
         }
         let op = self.authorize(id, params)?;
         // After authorizing: an edit refused there (an Assistant call not approved) costs no history.
-        let room = match self.room_for_edit(id, mutates, label, target, table) {
+        let room = match self.room_for_edit(id, mutates, label, target, table, params) {
             Ok(room) => room,
             Err(e) => {
                 self.notify(e.clone(), true);
@@ -2563,6 +2563,7 @@ impl Session {
         label: &str,
         layer: Option<u32>,
         table: Option<u32>,
+        params: &Value,
     ) -> Result<Option<RoomMade>, String> {
         // Paste Special makes its own layer; an alias changes only fields. Neither copies rows.
         if !(mutates && edits_features(id))
@@ -2573,6 +2574,23 @@ impl Session {
             return Ok(None);
         }
         let layer = layer.and_then(|id| self.map().layer(id)).filter(|l| !l.is_streamed());
+        let column = if id == "edit.calculateField" {
+            match table {
+                Some(t) => self.project.table(t).and_then(|t| cmd::edit::calculation_bytes(&t.dataset, params, None)),
+                None => layer
+                    .filter(|l| {
+                        l.design.rules.is_empty()
+                            && l.design.domains.is_empty()
+                            && l.design.contingent.is_empty()
+                            && l.design.archive.is_none()
+                            && l.edit_versions().is_none()
+                            && l.time.is_none()
+                    })
+                    .and_then(|l| cmd::edit::calculation_bytes(&l.dataset, params, Some(&l.selection))),
+            }
+        } else {
+            None
+        };
         let target = match table {
             Some(t) => self.project.table(t).map(|t| (t.dataset.name.clone(), t.dataset.features.clone(), false)),
             None => layer.map(|l| (l.name.clone(), l.dataset.features.clone(), l.edit_versions().is_some())),
@@ -2594,8 +2612,8 @@ impl Session {
         let copy = edit_bytes.saturating_add(keys);
         let prepared_column_bytes = if keys > 0 && id == "edit.addField" { edit_bytes } else { 0 };
         drop(features);
-        match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, copy, self.state) {
-            Ok(aside) => Ok(Some(RoomMade {
+        match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, copy, column, self.state) {
+            Ok((aside, copy)) => Ok(Some(RoomMade {
                 count: aside.as_ref().map_or(0, undo_memory::Aside::len),
                 slot: std::sync::Arc::new(std::sync::Mutex::new(aside)),
                 name,

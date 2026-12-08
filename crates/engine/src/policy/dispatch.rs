@@ -294,7 +294,7 @@ impl Session {
                             let pending = s.room_pending();
                             let spec = s.registry.get(command).ok_or("no such command")?;
                             let label = spec.label;
-                            if let Some(current) = s.room_for_edit(command, true, label, target, None)? {
+                            if let Some(current) = s.room_for_edit(command, true, label, target, None, &params)? {
                                 if pending && current.count > 0 {
                                     s.put_back(&current, true, true);
                                     return Err(format!(

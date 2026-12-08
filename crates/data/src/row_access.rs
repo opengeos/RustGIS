@@ -379,6 +379,12 @@ impl Features {
         if add_null_column { self.table.add_null_column_bytes() } else { self.table.column_edit_metadata_bytes(0) }
     }
 
+    /// The shared table's index and the chunks copied when one field's cells are overwritten.
+    /// Includes heap values already in the column, even if they disagree with its declared type.
+    pub fn column_write_bytes(&self, field: usize) -> usize {
+        self.table.column_write_bytes(field)
+    }
+
     /// Adds a column after the last, holding `value` in every row (Add Field): one new column,
     /// nothing else changed or copied.
     pub fn add_column(&mut self, value: Value) {

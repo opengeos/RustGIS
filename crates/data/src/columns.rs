@@ -746,6 +746,14 @@ impl Table {
         self.parts.iter().fold(metadata, |bytes, part| bytes.saturating_add(column_buffer_bytes(part.len())))
     }
 
+    pub(crate) fn column_write_bytes(&self, field: usize) -> usize {
+        self.parts.iter().filter_map(|part| part.cols.get(field)).fold(self.column_edit_metadata_bytes(0), |bytes, column| {
+            bytes
+                .saturating_add(measured(column, &allocation_block))
+                .saturating_add(allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>()))
+        })
+    }
+
     /// Adds `n` columns holding `value` in every row: new columns, nothing copied.
     pub(crate) fn add_columns(&mut self, n: usize, value: &Value) {
         self.clear_reservation();

@@ -2282,6 +2282,25 @@ fn calculate_table(input: &Dataset, fi: usize, p: &Json) -> Result<(Dataset, Wri
     Ok((result, losses))
 }
 
+/// The column copy and the peak buffers used to calculate a fixed-width field. Only use this
+/// for a table or a layer whose edit doesn't write extra fields or retain rows in an archive.
+pub(crate) fn calculation_bytes(ds: &Dataset, p: &Json, selection: Option<&[usize]>) -> Option<u64> {
+    let field = field_in(&ds.fields, ps(p, "field")?).ok()??;
+    if ds.fields.get(field)?.ty == FieldType::Text {
+        return None;
+    }
+    let n = selection.filter(|rows| !rows.is_empty()).map_or(ds.features.len(), |rows| rows.len());
+    let buffer = |item: usize| crate::undo_memory::block(n.saturating_mul(item));
+    let rows = buffer(size_of::<usize>());
+    let results = buffer(size_of::<(usize, Value)>());
+    let changes = if selection.is_some() { buffer(size_of::<super::design::Change<super::design::Before>>()) } else { 0 };
+    // The initial row indexes are consumed by evaluate. Layer rules collect their own after
+    // the result buffer is gone; the larger of the two can overlap the column and changes.
+    let column = ds.features.column_write_bytes(field);
+    let peak = column.saturating_add(changes).saturating_add(results.max(rows)).max(rows.saturating_add(results));
+    Some(peak as u64)
+}
+
 /// Sets a field from an expression, on the selected rows or all of them (all of a standalone
 /// table's). Desktop table calculations use the read worker with progress and Cancel; landing
 /// refuses changed input instead of recalculating on the frame. Layer edits retain the existing
