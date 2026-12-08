@@ -380,6 +380,28 @@ fn on_the_globe_off_the_equator_a_click_by_a_displaced_symbol_finds_it() {
 }
 
 #[test]
+fn on_the_globe_a_rectangle_reaches_a_group_its_curved_side_holds() {
+    // A pair at 39°N inside a rectangle from 60°W to 60°E and 20°N to 40°N: on the globe its north
+    // side bows above the box of its corners, where the pair is shown.
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 0.0, ..Displacement::default() };
+    let mut m = Map::new("Map");
+    m.basemap = rustgis_map::Basemap::Blank;
+    m.projection = rustgis_map::Projection::Globe;
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..2 {
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 39.0))), vec![Value::Int(i)]);
+    }
+    let id = m.add_dataset(ds);
+    if let Some(l) = m.layer_mut(id) {
+        l.renderer = rustgis_map::Renderer::Single(Symbol { size: 4.0, ..l.symbol(0) });
+        l.aggregation = Some(Aggregation { displacement: Some(d), ..Aggregation::bins(true, 24.0) });
+    }
+    m.camera = Camera::new(Coord::new(0.0, 0.0), rustgis_geom::MERCATOR_R / 400.0);
+    let (a, b) = (rustgis_geom::lonlat_to_merc(Coord::new(-60.0, 20.0)), rustgis_geom::lonlat_to_merc(Coord::new(60.0, 40.0)));
+    assert_eq!(m.hits_in(&Extent::from_points(a, b), 1e5), vec![(id, vec![0, 1])]);
+}
+
+#[test]
 fn on_the_globe_a_group_by_the_antimeridian_reaches_no_further_than_its_symbols() {
     // A place of the pair lies across 180° from its symbol's edge: measured the short way round.
     let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
