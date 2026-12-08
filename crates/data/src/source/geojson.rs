@@ -810,18 +810,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("points.geojson");
         let clean = r#"{"type":"FeatureCollection","features":[{"geometry":null,"properties":{"id":3}}]}"#;
+        let empty_then_populated = r#"{"type":"FeatureCollection","features":[],"features":[{"geometry":null,"properties":{"id":3}}]}"#;
         let duplicate =
             r#"{"type":"FeatureCollection","features":[{},{}],"features":[{}],"featur\u0065s":[{"geometry":null,"properties":{"id":3}}]}"#;
-        for (text, lost) in [(clean, None), (duplicate, Some(3))] {
+        for (text, lost) in [(clean, None), (empty_then_populated, None), (duplicate, Some(3))] {
             std::fs::write(&path, text).unwrap();
             for limit in [0, u64::MAX] {
                 let source = GeoJsonSource::open_with(&path, "points", limit).unwrap();
                 let result = source.read(&Request::all()).unwrap();
                 assert_eq!(result.features.len(), 1);
                 assert_eq!(result.features[0].attrs, [crate::Value::Int(3)]);
-                let expected = lost.map(|count| {
-                    format!("Repeated GeoJSON \"features\" member: kept the last member and dropped {count} earlier features")
-                });
+                if lost.is_none() {
+                    assert!(source.info().notes.is_empty(), "{:?}", source.info().notes);
+                }
+                let expected = lost.map(|count| format!("Repeated GeoJSON \"features\" member: dropped {count} earlier features"));
                 let notes = source.info().notes.iter().filter(|note| note.loss == Some(crate::loss::LossCode::DroppedFeature));
                 assert_eq!(notes.map(|note| note.as_str()).collect::<Vec<_>>(), expected.as_deref().into_iter().collect::<Vec<_>>());
             }

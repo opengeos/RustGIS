@@ -2572,36 +2572,34 @@ pub(crate) trait FeatureSink {
 /// Counts array entries even if the sink couldn't decode or retain them.
 #[derive(Default)]
 pub(crate) struct FeatureMembers {
-    last: Option<u64>,
-    dropped: Option<u64>,
+    last: u64,
+    dropped: u64,
 }
 
 impl FeatureMembers {
     pub(crate) fn record(&mut self, count: u64) {
-        if let Some(previous) = self.last.replace(count) {
-            self.dropped = Some(self.dropped.unwrap_or(0).saturating_add(previous));
-        }
+        self.dropped = self.dropped.saturating_add(std::mem::replace(&mut self.last, count));
     }
 
     pub(crate) fn report(&self, skipped: usize, notes: &mut crate::loss::Notes) {
+        use std::fmt::Write as _;
+
         use crate::loss::{LossCode, Note};
 
-        let Some(dropped) = self.dropped else {
+        let dropped = self.dropped;
+        if dropped == 0 {
             if skipped > 0 {
                 notes.push(Note::loss(LossCode::DroppedFeature, format!("{skipped} features had unreadable geometry")));
             }
             return;
-        };
-        let mut message = "Repeated GeoJSON \"features\" member: kept the last member".to_string();
-        if dropped > 0 {
-            let suffix = if dropped == 1 { "" } else { "s" };
-            message.push_str(&format!(" and dropped {dropped} earlier feature{suffix}"));
         }
+        let suffix = if dropped == 1 { "" } else { "s" };
+        let mut message = format!("Repeated GeoJSON \"features\" member: dropped {dropped} earlier feature{suffix}");
         if skipped > 0 {
             let suffix = if skipped == 1 { "" } else { "s" };
-            message.push_str(&format!(". {skipped} feature{suffix} had unreadable geometry"));
+            let _ = write!(message, ". {skipped} feature{suffix} had unreadable geometry");
         }
-        notes.push(if dropped > 0 || skipped > 0 { Note::loss(LossCode::DroppedFeature, message) } else { Note::plain(message) });
+        notes.push(Note::loss(LossCode::DroppedFeature, message));
     }
 }
 
@@ -10636,9 +10634,7 @@ mod tests {
             let losses = notes.iter().filter(|note| note.loss == Some(crate::loss::LossCode::DroppedFeature));
             assert_eq!(
                 losses.map(|note| note.as_str()).collect::<Vec<_>>(),
-                [
-                    "Repeated GeoJSON \"features\" member: kept the last member and dropped 2 earlier features. 1 feature had unreadable geometry"
-                ]
+                ["Repeated GeoJSON \"features\" member: dropped 2 earlier features. 1 feature had unreadable geometry"]
             );
         }
     }
@@ -10646,9 +10642,10 @@ mod tests {
     #[test]
     fn geojson_reports_overwritten_features() {
         let clean = r#"{"type":"FeatureCollection","features":[{"geometry":null,"properties":{"id":3}}]}"#;
+        let empty_then_populated = r#"{"type":"FeatureCollection","features":[],"features":[{"geometry":null,"properties":{"id":3}}]}"#;
         let duplicate =
             r#"{"type":"FeatureCollection","features":[{},{}],"features":[{}],"featur\u0065s":[{"geometry":null,"properties":{"id":3}}]}"#;
-        for (text, lost) in [(clean, None), (duplicate, Some(3))] {
+        for (text, lost) in [(clean, None), (empty_then_populated, None), (duplicate, Some(3))] {
             let (_, eager) = read_geojson(text, "points").unwrap();
             let (_, paste) = read_geojson_with_limit(text, "points", 16 << 10).unwrap();
             let bytes = text.as_bytes();
@@ -10659,9 +10656,10 @@ mod tests {
             assert_eq!(from_bytes.value(0, 0), &Value::Int(3));
 
             for report in [eager, paste, browser, archive] {
-                let expected = lost.map(|count| {
-                    format!("Repeated GeoJSON \"features\" member: kept the last member and dropped {count} earlier features")
-                });
+                if lost.is_none() {
+                    assert!(report.messages.is_empty(), "{:?}", report.messages);
+                }
+                let expected = lost.map(|count| format!("Repeated GeoJSON \"features\" member: dropped {count} earlier features"));
                 let notes = report.messages.iter().filter(|note| note.loss == Some(crate::loss::LossCode::DroppedFeature));
                 assert_eq!(notes.map(|note| note.as_str()).collect::<Vec<_>>(), expected.as_deref().into_iter().collect::<Vec<_>>());
             }
