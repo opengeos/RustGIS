@@ -128,34 +128,29 @@ pub(crate) fn offered(saved: &[(String, String)], bands: &[sb::Band]) -> Vec<(St
     saved.iter().filter(|(_, f)| takes(f)).cloned().collect()
 }
 
-/// The length of the layer an item's formula makes, "<item id> <name>", when it is over the 200
-/// characters `stac.addIndex` takes.
+/// The layer an item's formula makes: "<item id> <name>", or the name alone where both would pass
+/// the 200 characters `stac.addIndex` takes. Neither is ever cut.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn over_long(id: &str, name: &str) -> Option<usize> {
-    let layer = id.chars().count() + 1 + name.chars().count();
-    (layer > 200).then_some(layer)
+fn layer_name(id: &str, name: &str) -> String {
+    if id.chars().count() + 1 + name.chars().count() > 200 { name.to_string() } else { format!("{id} {name}") }
 }
 
 /// Adds an item's index by a formula: `stac.addIndex` reads the files' windows on a thread of its
 /// own, with progress and Cancel in the Workflows pane, as a built-in index does.
+///
+/// Returns whether it started; why not (another is under way) is said by the pane and the status bar.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn add(app: &mut RustGisApp, item: &Item, name: &str, formula: &str) {
-    // Never cut: `problem` refused a name that would make the layer's over 200 characters.
-    let layer = format!("{} {name}", item.id);
+pub(crate) fn add(app: &mut RustGisApp, item: &Item, name: &str, formula: &str) -> bool {
+    let layer = layer_name(&item.id, name);
     let p = json!({"item": stac::item_json(item), "formula": formula, "name": layer, "bbox": "view"});
     crate::analysispane::run_elsewhere(app, crate::stacui::BANDS_SECTION, "stac.addIndex", p);
+    app.workflow.error.is_none()
 }
 
 /// What stops a formula from being added, or `None`: a name and a formula the item's bands can make.
 #[cfg(not(target_arch = "wasm32"))]
-fn problem(id: &str, name: &str, text: &str, bands: &[sb::Band]) -> Option<String> {
+fn problem(name: &str, text: &str, bands: &[sb::Band]) -> Option<String> {
     let name = name.trim();
-    if let Some(layer) = over_long(id, name) {
-        return Some(i18n::fmt(
-            "The layer's name, the item's id and this name, is {n} characters: 200 is the most",
-            &[("n", &layer.to_string())],
-        ));
-    }
     if name.is_empty() {
         return Some(tl!("Give the formula a name").to_string());
     }
@@ -181,11 +176,13 @@ fn problem(id: &str, name: &str, text: &str, bands: &[sb::Band]) -> Option<Strin
 #[cfg(not(target_arch = "wasm32"))]
 fn names(bands: &[sb::Band]) -> String {
     let mut seen = std::collections::BTreeSet::new();
-    let names: Vec<&str> = bands
-        .iter()
-        .map(|b| if b.common.is_empty() { b.asset.as_str() } else { b.common.as_str() })
+    // Common names, then the keys that pick one band by themselves (two assets can share a common name).
+    let common = bands.iter().map(|b| b.common.as_str());
+    let keys = bands.iter().map(|b| b.asset.as_str()).filter(|k| sb::find_key(bands, k).is_some());
+    let names: Vec<&str> = common
+        .chain(keys)
         // Only names a formula can write are offered.
-        .filter(|n| sb::is_name(n) && seen.insert(*n))
+        .filter(|n| sb::is_name(n) && seen.insert(n.to_ascii_lowercase()))
         .take(40)
         .collect();
     names.join(", ")
@@ -201,7 +198,7 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
     };
     let bands = sb::bands(&item);
     let saved = saved(app);
-    let (mut open, mut added, mut cancel, mut delete) = (true, false, false, None::<String>);
+    let (mut open, mut added, mut cancel, mut delete) = (true, false, false, None::<(String, String)>);
     egui::Window::new(tl!("Custom index formula"))
         .id(egui::Id::unique("stac_formula"))
         .open(&mut open)
@@ -223,10 +220,13 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
                                 }
                             }
                         });
-                        let known = list.iter().any(|(n, _)| *n == d.name.trim());
-                        if ui.add_enabled(known, egui::Button::new(tl!("Delete"))).on_hover_text(tl!("Forget this saved formula")).clicked()
+                        let known = list.iter().find(|(n, _)| *n == d.name.trim());
+                        if ui
+                            .add_enabled(known.is_some(), egui::Button::new(tl!("Delete")))
+                            .on_hover_text(tl!("Forget this saved formula"))
+                            .clicked()
                         {
-                            delete = Some(d.name.trim().to_string());
+                            delete = known.cloned();
                         }
                     });
                 }
@@ -243,7 +243,7 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
                 ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("(nir - red) / (nir + red)").desired_width(300.0));
                 ui.end_row();
             });
-            let why = problem(&d.id, &d.name, &d.text, &bands);
+            let why = problem(&d.name, &d.text, &bands);
             // Said once something is typed: an empty dialog is not an error yet.
             if let Some(w) = why.as_ref().filter(|_| !d.name.trim().is_empty() || !d.text.trim().is_empty()) {
                 ui.colored_label(ui.visuals().error_fg_color, w);
@@ -256,25 +256,37 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
                 cancel = ui.button(tl!("Cancel")).clicked();
             });
         });
-    if let Some(name) = delete
-        && let Err(e) = change(app, &|list| list.retain(|(n, _)| *n != name))
-    {
-        app.session.notify(i18n::fmt("The formula was not forgotten: {why}", &[("why", &e)]), true);
+    if let Some(shown) = delete {
+        // Only the formula shown is forgotten: one changed since under that name is kept, and shown.
+        let found = std::cell::Cell::new(false);
+        let forget = |list: &mut Vec<(String, String)>| {
+            found.set(list.contains(&shown));
+            list.retain(|e| *e != shown);
+        };
+        match change(app, &forget) {
+            Err(e) => app.session.notify(i18n::fmt("The formula was not forgotten: {why}", &[("why", &e)]), true),
+            Ok(()) if !found.get() => {
+                app.session.notify(tl!("That saved formula has changed since it was listed, so it is kept").to_string(), true);
+            }
+            Ok(()) => {}
+        }
     }
     if added {
         let (name, text) = (d.name.trim().to_string(), d.text.trim().to_string());
-        let put = |list: &mut Vec<(String, String)>| {
-            list.retain(|(n, _)| *n != name);
-            list.push((name.clone(), text.clone()));
-            list.sort();
-        };
-        if let Err(e) = change(app, &put) {
-            // A notice, not the pane's line: the dialog closes and Workflows opens, and the layer is added either way.
-            app.session.notify(i18n::fmt("The formula was added but not remembered: {why}", &[("why", &e)]), true);
+        // A run that can't start keeps the dialog and what is typed in it.
+        if add(app, &item, &name, &text) {
+            let put = |list: &mut Vec<(String, String)>| {
+                list.retain(|(n, _)| *n != name);
+                list.push((name.clone(), text.clone()));
+                list.sort();
+            };
+            if let Err(e) = change(app, &put) {
+                // A notice, not the pane's line: the dialog closes and Workflows opens, and the layer is added either way.
+                app.session.notify(i18n::fmt("The formula was added but not remembered: {why}", &[("why", &e)]), true);
+            }
+            app.ui.stac.formula = None;
+            return;
         }
-        add(app, &item, &name, &text);
-        app.ui.stac.formula = None;
-        return;
     }
     app.ui.stac.formula = (open && !cancel).then_some(d);
 }
@@ -317,16 +329,17 @@ mod tests {
     #[test]
     fn the_dialog_says_what_stops_a_formula_before_it_is_added() {
         let b = sb::bands(&item(&["red", "green", "nir"]));
-        assert!(problem("scene", "Mine", "(nir - red) / (nir + red)", &b).is_none());
-        assert!(problem("scene", " ", "nir / red", &b).is_some_and(|w| w.contains("name")));
-        assert!(problem("scene", "NDVI", "nir / red", &b).is_some_and(|w| w.contains("built-in")));
-        assert!(problem("scene", "ndvi (vegetation)", "nir / red", &b).is_some_and(|w| w.contains("built-in")));
-        assert!(problem("scene", "Mine", "nir ^ 2", &b).is_some_and(|w| w.contains("'^'")));
-        assert!(problem("scene", "Mine", "(nir - swir16) / rededge", &b).is_some_and(|w| w.contains("swir16, rededge")));
-        assert!(problem("scene", &"n".repeat(101), "nir / red", &b).is_some_and(|w| w.contains("100")));
-        // The layer is "<id> <name>": a long id and a long name can't be cut without a word, so it is refused.
-        assert!(problem(&"i".repeat(150), &"n".repeat(60), "nir / red", &b).is_some_and(|w| w.contains("200")));
-        assert!(problem(&"i".repeat(150), &"n".repeat(49), "nir / red", &b).is_none());
+        assert!(problem("Mine", "(nir - red) / (nir + red)", &b).is_none());
+        assert!(problem(" ", "nir / red", &b).is_some_and(|w| w.contains("name")));
+        assert!(problem("NDVI", "nir / red", &b).is_some_and(|w| w.contains("built-in")));
+        assert!(problem("ndvi (vegetation)", "nir / red", &b).is_some_and(|w| w.contains("built-in")));
+        assert!(problem("Mine", "nir ^ 2", &b).is_some_and(|w| w.contains("'^'")));
+        assert!(problem("Mine", "(nir - swir16) / rededge", &b).is_some_and(|w| w.contains("swir16, rededge")));
+        assert!(problem(&"n".repeat(101), "nir / red", &b).is_some_and(|w| w.contains("100")));
+        // A long id leaves the name alone as the layer's, whole.
+        assert_eq!(layer_name("scene", "Mine"), "scene Mine");
+        assert_eq!(layer_name(&"i".repeat(199), "A"), "A");
+        assert_eq!(layer_name(&"i".repeat(198), "A").chars().count(), 200);
     }
 
     #[test]

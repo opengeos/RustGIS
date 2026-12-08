@@ -2432,12 +2432,7 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
     {
         if let Some((i, name, f)) = formula {
             let Some(item) = app.ui.stac.items.get(i).cloned() else { return };
-            // A saved name too long for this item opens the dialog, which says so, to shorten it.
-            if crate::stacformula::over_long(&item.id, &name).is_some() {
-                app.ui.stac.formula = Some(crate::stacformula::Dialog { item: i, id: item.id.clone(), name, text: f });
-            } else {
-                crate::stacformula::add(app, &item, &name, &f);
-            }
+            crate::stacformula::add(app, &item, &name, &f);
         }
         if let Some(i) = custom
             && let Some(item) = app.ui.stac.items.get(i)

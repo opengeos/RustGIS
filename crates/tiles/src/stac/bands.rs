@@ -346,16 +346,20 @@ pub fn is_name(text: &str) -> bool {
 pub fn hyphenated(text: &str, bands: &[Band]) -> Option<String> {
     let text = text.to_ascii_lowercase();
     let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-    let key = bands.iter().map(|b| b.asset.as_str()).filter(|k| k.contains('-') && k.starts_with(|c: char| c.is_ascii_alphabetic())).find(
-        |k| {
+    let key = bands
+        .iter()
+        .map(|b| b.asset.as_str())
+        .filter(|k| k.contains('-') && k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+        .find(|k| {
             let k = k.to_ascii_lowercase();
             text.match_indices(&k).any(|(at, _)| {
                 let before = text.get(..at).and_then(|t| t.chars().next_back());
                 let after = text.get(at + k.len()..).and_then(|t| t.chars().next());
-                !part(before) && !part(after)
+                // `nir-1.5` is `nir` less the number 1.5, not the key `nir-1`.
+                let decimal = after == Some('.') && k.ends_with(|c: char| c.is_ascii_digit());
+                !part(before) && !part(after) && !decimal
             })
-        },
-    )?;
+        })?;
     Some(format!("'{key}' can't be named in a formula, where '-' is minus: use the band's common name (or write spaces around a minus)"))
 }
 
@@ -950,6 +954,9 @@ mod tests {
         assert!(hyphenated("NIR-08 * 2", &bands).is_some_and(|w| w.contains("'nir-08'")));
         assert!(hyphenated("nir - 8", &bands).is_none());
         assert!(hyphenated("nir-081", &bands).is_none());
+        assert!(hyphenated("nir-08.5", &bands).is_none());
+        let under = self::bands(&item(&[("_nir", json!({"eo:bands": [{}]})), ("_nir-08", json!({"eo:bands": [{}]}))]));
+        assert!(hyphenated("_nir-08", &under).is_some());
         assert!(is_name("B04") && !is_name("nir-08") && !is_name("10m"));
     }
 

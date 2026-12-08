@@ -246,6 +246,7 @@ mod desktop {
         };
         let anonymous = s.web_logins.is_anonymous();
         let signs = item.signs_with_planetary_computer();
+        let own_formula = matches!(what, Asked::Formula(..));
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let (stacked, mut notes) = read_and_stack(&name, &wanted, &picked, &hrefs, bbox, cell, anonymous, signs)?;
@@ -253,6 +254,12 @@ mod desktop {
             notes.extend(rustgis_analysis::rasterops::past_f32_note(past).map(|note| Note::loss(LossCode::DroppedValue, note)));
             // An index with no value anywhere (every cell 0 / 0, say) is no result: an error, not an empty layer.
             if !rustgis_analysis::rasterops::has_values(&band, stacked.width as usize)? {
+                // A formula can be undefined by itself (a division by `red - red`): the bands aren't blamed.
+                if own_formula {
+                    return Err(format!(
+                        "{called} gives no finite value in any cell: check the formula, and that its bands have values here"
+                    ));
+                }
                 return Err(format!("{called} has no value in any cell: its bands are zero or empty here, so it can't be worked out"));
             }
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -320,9 +327,17 @@ mod desktop {
     }
 
     /// One file's window, every band, from its signed address (only the file's own address is ever said).
-    fn read_one(signed: &str, bbox: [f64; 4], cell: (f64, bool), bands: usize, stop: &AtomicBool) -> Result<WindowRaster, String> {
+    fn read_one(
+        signed: &str,
+        bbox: [f64; 4],
+        cell: (f64, bool),
+        bands: usize,
+        stop: &AtomicBool,
+        budget: &Budget,
+    ) -> Result<WindowRaster, String> {
         let asked = WindowAsked::of(signed, bbox, Some(cell.0), bands);
-        super::super::layer::read_window_raster(&if cell.1 { asked.automatic() } else { asked }, stop)
+        let asked = if cell.1 { asked.automatic() } else { asked };
+        super::super::layer::read_window_raster_admitted(&asked, stop, &|cells, bands| budget.admit(cells, bands))
     }
 
     /// The windows of these files (address, bands to read), in order: the files are independent and
@@ -343,6 +358,7 @@ mod desktop {
         cell: (f64, bool),
         anonymous: bool,
         signs: bool,
+        budget: &Budget,
     ) -> Result<Vec<WindowRaster>, String> {
         // The run's request predicate is of this thread: each reader thread is given it, as the shared
         // helpers give their workers, so a request whose claim has gone is not sent.
@@ -381,7 +397,7 @@ mod desktop {
                             rustgis_data::source::remote::with_optional_still(still_r.clone(), || {
                                 // A reader that panics stops the run too (the guard, unless it is disarmed on return).
                                 let mut guard = PanicStop { stop: stop_r, cause: cause_r, what, armed: true };
-                                let read = read_one(signed_s, bbox, cell, bands_n, stop_r);
+                                let read = read_one(signed_s, bbox, cell, bands_n, stop_r, budget);
                                 guard.armed = false;
                                 // A file that failed stops the reads beside it: they would only finish to be dropped.
                                 if let Err(e) = &read {
@@ -406,7 +422,7 @@ mod desktop {
                         Err(_) => {
                             // Looked at before it starts: once started, this read runs to its end.
                             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                            let read = read_one(signed, bbox, cell, bands, &stop);
+                            let read = read_one(signed, bbox, cell, bands, &stop, budget);
                             if let Err(e) = &read {
                                 note_failure(&stop, &cause, e);
                             }
@@ -511,25 +527,36 @@ mod desktop {
             .collect()
     }
 
-    /// The cells a box makes at a cell size in metres, as the windows are asked for.
-    fn window_cells(bbox: [f64; 4], cell: f64) -> u64 {
-        let [west, south, east, north] = bbox;
-        let mid = ((south + north) / 2.0).to_radians().cos().abs().max(0.01);
-        let across = |m: f64| (m / cell).ceil().max(1.0) as u64;
-        across((east - west).abs() * DEGREE_M * mid).saturating_mul(across((north - south).abs() * DEGREE_M))
+    /// What the windows of one stack may hold, asked as each file's header places its window and
+    /// before its values are read: every band of every window (all held at once), the stack's copy of
+    /// each band picked and the result, the last two on the widest window's grid.
+    pub(super) struct Budget {
+        picked: usize,
+        limit: usize,
+        /// The values of the windows admitted, and the cells of the widest.
+        admitted: std::sync::Mutex<(u64, u64)>,
     }
 
-    /// Refuses, before any file is read, a read whose `f32` values pass `limit`: every band of every
-    /// file's window (all held at once), the stack's copy of each band picked, and the result. A cell
-    /// size finer than the files' own counts as asked, so it errs towards refusing.
-    pub(super) fn fits(cells: u64, file_bands: usize, picked: usize, limit: usize) -> Result<(), String> {
-        let values = cells.saturating_mul((file_bands + picked + 1) as u64);
-        if values > limit as u64 {
-            return Err(format!(
-                "{picked} bands over about {cells} cells need more memory than is free: zoom in or use a larger cell size"
-            ));
+    impl Budget {
+        pub(super) fn new(picked: usize, limit: usize) -> Self {
+            Self { picked, limit, admitted: std::sync::Mutex::new((0, 0)) }
         }
-        Ok(())
+
+        /// A window of `cells` cells and `bands` bands, or why it and those before it don't fit.
+        pub(super) fn admit(&self, cells: u64, bands: usize) -> Result<(), String> {
+            let mut admitted = self.admitted.lock().map_err(|_| "the memory count was lost".to_string())?;
+            let held = admitted.0.saturating_add(cells.saturating_mul(bands as u64));
+            let widest = admitted.1.max(cells);
+            let values = held.saturating_add(widest.saturating_mul(self.picked as u64 + 1));
+            if values > self.limit as u64 {
+                return Err(format!(
+                    "{} bands over windows of up to {widest} cells need more memory than is free: zoom in or use a larger cell size",
+                    self.picked
+                ));
+            }
+            *admitted = (held, widest);
+            Ok(())
+        }
     }
 
     /// The three windows, read, and put on one grid: the raster of three bands, and what to say.
@@ -555,11 +582,10 @@ mod desktop {
                 files.push((href.clone(), band.in_file.max(band.index) as usize));
             }
         }
-        // Planned from the memory left, before any file is read, for combinations and indices alike.
+        // Planned from the memory left, before any value is read, for combinations and indices alike.
         // The floor (256 MB of values) always takes three bands at the default window.
-        let file_bands = files.iter().map(|(_, n)| (*n).max(1)).sum();
-        fits(window_cells(bbox, cell.0), file_bands, picked.len(), rustgis_data::memory::planned(1 << 26, usize::MAX, 4))?;
-        let read = read_windows(&files, bbox, cell, anonymous, signs)?;
+        let budget = Budget::new(picked.len(), rustgis_data::memory::planned(1 << 26, usize::MAX, 4));
+        let read = read_windows(&files, bbox, cell, anonymous, signs, &budget)?;
         // What each file's read said, merged into one notice for a kind (see [`merge_notes`]).
         let mut windows: Vec<(String, WindowRaster)> = Vec::new();
         let mut said: Vec<(Vec<String>, Vec<Note>)> = Vec::new();
@@ -752,7 +778,19 @@ mod desktop {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[expect(clippy::unwrap_used, reason = "a test module gated on more than `test`, which clippy's allow-unwrap-in-tests does not see")]
 mod tests {
-    use super::desktop::{auto_cell, fits, index_look, note_kind, read_windows, stack};
+    #[test]
+    fn windows_too_large_for_memory_are_refused_before_their_values_are_read() {
+        // Two one-band windows of 100 cells, 3 copies and the result: 600 values.
+        let budget = Budget::new(3, 600);
+        assert!(budget.admit(100, 1).is_ok());
+        assert!(budget.admit(100, 1).is_ok());
+        assert!(budget.admit(100, 1).is_err_and(|e| e.contains("larger cell size")));
+        // What is read is what counts, however fine the cell size asked.
+        assert!(Budget::new(3, 600).admit(1, 3).is_ok());
+        assert!(Budget::new(16, usize::MAX - 1).admit(u64::MAX, 16).is_err());
+    }
+
+    use super::desktop::{Budget, auto_cell, index_look, note_kind, read_windows, stack};
     use crate::render::rustgis_tiles::stac::bands::Band;
     use rustgis_data::loss::{LossCode, Note};
     use rustgis_data::raster::{ColorHint, GeoTransform, Raster, crs::Crs};
@@ -830,14 +868,6 @@ mod tests {
         float.data_type = "Float32".into();
         let (_, none) = stack("s", &names, &[(&a, &band(1.0, 0.0)), (&float, &plain)]).unwrap();
         assert!(!none.iter().any(|n| n.contains("no scale")), "reflectance as stored needs no note: {none:?}");
-    }
-
-    #[test]
-    fn a_read_too_large_for_memory_is_refused_before_any_file_is_read() {
-        // 100 cells of 3 file bands, 3 copies and the result: 700 values.
-        assert!(fits(100, 3, 3, 700).is_ok());
-        assert!(fits(100, 3, 3, 699).is_err_and(|e| e.contains("larger cell size")));
-        assert!(fits(u64::MAX, 16, 16, usize::MAX - 1).is_err());
     }
 
     #[test]
@@ -1025,9 +1055,10 @@ mod tests {
         // A claim that has gone: the reads stop before any request is sent, on the reader threads too.
         let gone: rustgis_data::source::remote::Still = std::sync::Arc::new(|| false);
         let files = vec![("https://127.0.0.1:9/a.tif".to_string(), 1), ("https://127.0.0.1:9/b.tif".to_string(), 1)];
-        let err =
-            rustgis_data::source::remote::with_still(gone, || read_windows(&files, [10.0, 45.0, 10.1, 45.1], (10.0, false), false, false))
-                .err();
+        let err = rustgis_data::source::remote::with_still(gone, || {
+            read_windows(&files, [10.0, 45.0, 10.1, 45.1], (10.0, false), false, false, &Budget::new(3, usize::MAX))
+        })
+        .err();
         assert!(err.is_some_and(|e| e.contains("cancelled before it was sent")), "the predicate reached the reads");
     }
 
@@ -1180,7 +1211,7 @@ mod tests {
         let url = "https://rustgis-public-only.example/b.tif";
         assert_eq!(cache::ceiling_for(url), Reach::Local, "unmarked, a URL's ceiling is local");
         let _ = rustgis_data::source::remote::with_still(gone, || {
-            read_windows(&[(url.to_string(), 1)], [10.0, 45.0, 10.1, 45.1], (10.0, false), false, false)
+            read_windows(&[(url.to_string(), 1)], [10.0, 45.0, 10.1, 45.1], (10.0, false), false, false, &Budget::new(1, usize::MAX))
         });
         assert_eq!(cache::ceiling_for(url), Reach::Public, "the read of it connects to public addresses only");
     }
