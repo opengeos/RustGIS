@@ -477,3 +477,31 @@ fn a_shape_on_a_world_projection_centred_elsewhere_moves() {
     let after = coords(&s, g);
     assert!(after.iter().zip(&before).all(|(b, a)| (b.x - a.x - 1.0).abs() < 0.05 && (b.y - a.y).abs() < 0.05), "{before:?} {after:?}");
 }
+
+/// A whole turn typed in decimals is no distance on a world drawn once too, where each place is put
+/// in the world by itself: 153.8 and 513.8 are the same place, and the move leaves no step.
+#[test]
+fn a_whole_turn_typed_in_decimals_is_no_distance_on_a_world_drawn_once() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+    let g = add(&mut s, "point", json!([[9.1, 0.0]]));
+    s.mark_saved();
+    let before = (coords(&s, g), s.undo_depth());
+    for (a, b) in [(153.8, 513.8), (160.9735, 520.9735), (159.7, 519.7), (155.140694, 515.140694)] {
+        s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [a, 5.0], "to": [b, 5.0]}})).unwrap();
+        assert_eq!((coords(&s, g), s.undo_depth()), before, "{a} {b}");
+    }
+    assert!(!s.dirty());
+}
+
+/// The longitudes a move leaves are within the 540° `graphics.add` keeps, for the whole shape: a line
+/// from 530° to 539° moved east is brought back by one turn, both ends together.
+#[test]
+fn a_shape_whose_far_end_passes_540_is_brought_back_whole() {
+    let mut s = session();
+    let g = add(&mut s, "line", json!([[530.0, 0.0], [539.0, 0.0]]));
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [0.0, 0.0], "to": [5.0, 0.0]}})).unwrap();
+    let xs: Vec<f64> = coords(&s, g).iter().map(|c| c.x).collect();
+    assert!(xs.iter().all(|x| x.abs() <= 540.0), "{xs:?}");
+    assert!((xs[1] - xs[0] - 9.0).abs() < 1e-6, "its width is what it was: {xs:?}");
+}

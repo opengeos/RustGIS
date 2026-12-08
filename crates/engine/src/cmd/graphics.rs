@@ -708,6 +708,11 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
         Some(lo) => {
             from.x += into_world(lo, from.x);
             to.x += into_world(lo, to.x);
+            // The same place a whole turn apart (typed decimals such as 153.8 and 513.8 are a
+            // rounding apart once each is put in the world): no distance.
+            if (to.x - from.x).abs() < 1e-9 {
+                to.x = from.x;
+            }
         }
         // On a map that repeats the world, two longitudes more than half a turn apart are read the
         // short way round: a cursor over the antimeridian reports 179° and then -179°, two degrees
@@ -786,18 +791,18 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     // grow with every move: past what `graphics.add` keeps (540°) the shape is brought back by whole
     // turns, the same place on a map that repeats the world.
     let done = if world.is_none() {
-        let mut first = None;
+        // The extent of its longitudes, whole: one turn for every vertex, so the shape keeps its width.
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
         done.for_each_coord(|c| {
-            if first.is_none() && c.is_finite() {
-                first = Some(c.x);
+            if c.is_finite() {
+                (lo, hi) = (lo.min(c.x), hi.max(c.x));
             }
         });
-        match first.filter(|x| x.abs() > 540.0) {
-            Some(x) => {
-                let turns = 360.0 * (x / 360.0).round();
-                done.map_coords(&|c: Coord| if c.is_finite() { Coord::new(c.x - turns, c.y) } else { c })
-            }
-            None => done,
+        if lo < -540.0 || hi > 540.0 {
+            let turns = 360.0 * (((lo + hi) / 2.0) / 360.0).round();
+            done.map_coords(&|c: Coord| if c.is_finite() { Coord::new(c.x - turns, c.y) } else { c })
+        } else {
+            done
         }
     } else {
         done
