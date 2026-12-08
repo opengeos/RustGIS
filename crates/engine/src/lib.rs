@@ -778,29 +778,18 @@ pub(crate) struct RoomMade {
 }
 
 impl RoomMade {
-    /// Runs the edit, freeing set-aside history before its allocations need the room.
-    pub(crate) fn copying<R>(&self, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    /// Runs `f`, the edit, freeing the steps just before its copies pass the memory that was free
+    /// without them, on the thread it runs on.
+    pub(crate) fn copying<R>(&self, f: impl FnOnce() -> R) -> R {
         self.copying_with_held(0, f)
     }
 
-    pub(crate) fn landing<R>(&self, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    pub(crate) fn landing<R>(&self, f: impl FnOnce() -> R) -> R {
         self.copying_with_held(self.prepared_column_bytes, f)
     }
 
-    fn copying_with_held<R>(&self, held: u64, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
-        let (room, release_before_work) = self
-            .slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map_or((0, false), |aside| (aside.room, aside.release_before_work));
-        if release_before_work {
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            // The snapshot, expression results and scratch can allocate before any row copy.
-            let aside = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            drop(aside);
-            return f();
-        }
+    fn copying_with_held<R>(&self, held: u64, f: impl FnOnce() -> R) -> R {
+        let room = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map_or(0, |aside| aside.room);
         rustgis_data::before_rows_copy_past(room.saturating_sub(held), undo_memory::free_on_copy(&self.slot), f).0
     }
 }
@@ -2587,13 +2576,12 @@ impl Session {
         let layer = layer.and_then(|id| self.project.map().layer(id)).filter(|l| !l.is_streamed());
         let calculation = |budget: &mut undo_memory::Budget| {
             // The Undo snapshot clones design data even for layers the calculation does not edit.
-            if id == "edit.calculateField"
-                && self
-                    .project
-                    .maps
-                    .iter()
-                    .chain(self.project.offline_areas.iter().map(|area| &area.data))
-                    .all(|map| map.layers.iter().all(|layer| layer.design.is_empty()))
+            if self
+                .project
+                .maps
+                .iter()
+                .chain(self.project.offline_areas.iter().map(|area| &area.data))
+                .all(|map| map.layers.iter().all(|layer| layer.design.is_empty()))
             {
                 match table {
                     Some(t) => self.project.table(t).and_then(|t| cmd::edit::calculation_bytes(&t.dataset, params, None, budget)),
@@ -2624,6 +2612,7 @@ impl Session {
         let full_copy = edit_bytes.saturating_add(keys);
         let prepared_column_bytes = if keys > 0 && id == "edit.addField" { edit_bytes } else { 0 };
         drop(features);
+        let calculation = (id == "edit.calculateField").then_some(calculation);
         match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, full_copy, calculation, self.state) {
             Ok((aside, copy)) => Ok(Some(RoomMade {
                 count: aside.as_ref().map_or(0, undo_memory::Aside::len),
@@ -2633,12 +2622,13 @@ impl Session {
                 prepared_column_bytes,
                 stamp: self.history_stamp(),
             })),
-            Err(undo_memory::NoRoom { held, usable, free, calculation }) => {
+            Err(undo_memory::NoRoom { held, usable, free, calculation, includes_history }) => {
                 let (why, charge) = match calculation {
                     Some(bytes) => ("the edit needs working memory for the calculation and its Undo snapshot", bytes),
                     None => (why, full_copy),
                 };
                 let size = undo_memory::size_said(charge);
+                let held_by = if includes_history { "the open layers, tables and history" } else { "the open layers and tables" };
                 match free {
                     Some(free) => Err(format!(
                         "{label}: not enough memory to edit {name}: {why} (about {size}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
@@ -2646,7 +2636,7 @@ impl Session {
                         undo_memory::size_said(self.undo_memory.memory.map_or(0, rustgis_data::memory::margin)),
                     )),
                     None => Err(format!(
-                        "{label}: not enough memory to edit {name}: {why} (about {size}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
+                        "{label}: not enough memory to edit {name}: {why} (about {size}), and {held_by} already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
                         undo_memory::size_said(held),
                         undo_memory::size_said(usable),
                     )),
@@ -2655,8 +2645,8 @@ impl Session {
         }
     }
 
-    /// After an edit that had room made for it: steps it never released go back where they were,
-    /// Redo only when it failed, as success clears it.
+    /// After an edit that had room made for it: steps it never needed freed (it failed, or wrote
+    /// nothing shared) go back where they were, Redo only when it failed, as success clears it.
     /// `in_place` says the history still follows on from them: nothing else changed the project
     /// since they were set aside (a background edit's may have); otherwise they are freed. Freed
     /// steps are said, once a project.

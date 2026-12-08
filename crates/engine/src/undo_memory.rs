@@ -641,8 +641,8 @@ impl Budget {
     /// back if it never does ([`Session::put_back`](crate::Session)), and counted as held until
     /// then. `Err` gives what is held and the memory planned for, with the history left as it is,
     /// when the copy wouldn't fit even with the history gone.
-    /// A smaller `calculation` estimate includes buffers allocated before the first row copy.
-    /// If it needs history set aside, release those steps before starting the calculation.
+    /// Calculate Field keeps its history because evaluation and writes can still be cancelled
+    /// or refused. Its optional smaller estimate can admit it alongside that retained history.
     /// The returned byte count is the estimate actually used.
     pub(crate) fn make_room(
         &mut self,
@@ -650,7 +650,7 @@ impl Budget {
         undo: &mut Vec<Step>,
         redo: &mut Vec<Step>,
         copy: u64,
-        calculation: impl FnOnce(&mut Self) -> Option<u64>,
+        calculation: Option<impl FnOnce(&mut Self) -> Option<u64>>,
         state: u64,
     ) -> Result<(Option<Aside>, u64), NoRoom> {
         let Some(memory) = self.memory else { return Ok((None, copy)) };
@@ -671,20 +671,24 @@ impl Budget {
             return Ok((None, copy));
         }
         // Count a second copy of the owned metadata for the calculation's snapshot.
-        let smaller = calculation(self).map(|bytes| bytes.saturating_add(live_buffers as u64)).filter(|&bytes| bytes < copy);
+        let includes_history = calculation.is_some();
+        let smaller = calculation
+            .and_then(|estimate| estimate(self))
+            .map(|bytes| bytes.saturating_add(live_buffers as u64))
+            .filter(|&bytes| bytes < copy);
         let charge = smaller.unwrap_or(copy);
         if fits(before, charge) {
             return Ok((None, charge));
         }
-        let open = self.held_with_live_buffers(live, &[], &[], live_buffers);
-        if !fits(open, charge) {
-            let free = if planned(open, charge) { free } else { None };
-            return Err(NoRoom { held: open.saturating_add(running), usable, free, calculation: smaller });
+        let held = if includes_history { before } else { self.held_with_live_buffers(live, &[], &[], live_buffers) };
+        if !fits(held, charge) {
+            let free = if planned(held, charge) { free } else { None };
+            return Err(NoRoom { held: held.saturating_add(running), usable, free, calculation: smaller, includes_history });
         }
         // The largest copy that fits beside everything held now.
         let room = usable.saturating_sub(before.saturating_add(running));
         let room = free.map_or(room, |free| room.min(free.saturating_sub(margin)));
-        let mut aside = Aside { room, release_before_work: smaller.is_some(), ..Aside::default() };
+        let mut aside = Aside { room, ..Aside::default() };
         while !fits(self.held_with_live_buffers(live, undo, redo, live_buffers), charge) {
             if !redo.is_empty() {
                 aside.redo.push(redo.remove(0));
@@ -759,11 +763,9 @@ pub(crate) struct Aside {
     /// The steps' own memory, still held until they are freed or put back: counted by the checks
     /// of other edits meanwhile.
     held: Option<Reservation>,
-    /// Room available without releasing these steps. For copy-on-write edits this is the
-    /// threshold at which [`rustgis_data::before_rows_copy_past`] frees them.
+    /// The copy that fitted without them: the steps are freed only once the edit's copies pass it
+    /// ([`rustgis_data::before_rows_copy_past`]), since an edit copies only the parts it changes.
     pub(crate) room: u64,
-    /// The admitted calculation can allocate before its first copy-on-write.
-    pub(crate) release_before_work: bool,
 }
 
 impl Aside {
@@ -782,8 +784,8 @@ pub(crate) fn free_on_copy(slot: &AsideSlot) -> Box<dyn FnOnce()> {
     Box::new(move || drop(slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()))
 }
 
-/// Why an edit's copy can't fit even with no history ([`Budget::make_room`]): what RustGIS holds
-/// (the copies still being made included) and the memory it plans to use, and what the computer
+/// Why the allocation cannot fit ([`Budget::make_room`]): what RustGIS holds (including edits
+/// in flight and any history this edit must retain), what it plans to use, and what the computer
 /// has free when that is what refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoRoom {
@@ -792,6 +794,8 @@ pub(crate) struct NoRoom {
     pub(crate) free: Option<u64>,
     /// Calculation peak used for admission.
     pub(crate) calculation: Option<u64>,
+    /// Whether the calculation must keep its history through evaluation and writing.
+    pub(crate) includes_history: bool,
 }
 
 /// A background edit's copy, counted as held while it runs ([`Budget::reserve`]).
@@ -1695,6 +1699,46 @@ mod tests {
     }
 
     #[test]
+    fn calculate_field_admits_the_selection_at_read_landing() {
+        use crate::cmd::reads::{read_ahead, read_land};
+        use rustgis_analysis::control::Control;
+
+        let mut s = session(64 << 10);
+        let layer = &mut s.map_mut().layers[0];
+        let field = layer.dataset.ensure_field("score", FieldType::Double);
+        for _ in 1..4096 {
+            layer.dataset.push(None, vec![Value::Text("x".repeat(64)), Value::Null]);
+        }
+        layer.selection = vec![0];
+        let before = layer.dataset.features.clone();
+        let held = s.undo_memory.held(&s.project, &s.undo, &s.redo);
+        let usable = held + (256 << 10);
+        assert!(held + s.undo_memory.rows_bytes(&before) > usable);
+        s.undo_memory.memory = Some((usable * 4).div_ceil(3));
+        s.undo_memory.limit = 1 << 30;
+        let p = json!({"layer": "rows", "field": "score", "expression": "2.5"});
+        for expand_selection in [true, false] {
+            let ahead = read_ahead(&mut s, "edit.calculateField", &p).unwrap().refresh_table_input(&mut s).unwrap();
+            assert!(!ahead.reads());
+            let read = ahead.run(&Control::stoppable()).unwrap();
+            if expand_selection {
+                // An empty selection processes every row. That no longer fits this budget.
+                s.map_mut().layers[0].selection.clear();
+                let err = read_land(&mut s, read).unwrap_err();
+                assert!(err.contains("working memory"), "{err}");
+                assert_eq!(s.undo_depth(), 0);
+                assert!(s.map().layers[0].dataset.features.shares(&before));
+                s.map_mut().layers[0].selection = vec![0];
+            } else {
+                read_land(&mut s, read).unwrap();
+                let features = &s.map().layers[0].dataset.features;
+                assert_eq!(features.value(0, field), &Value::Float(2.5));
+                assert_eq!(features.value(1, field), &Value::Null);
+            }
+        }
+    }
+
+    #[test]
     fn calculate_field_preserves_undo_history_with_the_smaller_allowance() {
         let mut s = session(64 << 10);
         let field = s.map_mut().layers[0].dataset.ensure_field("score", FieldType::Double);
@@ -1712,7 +1756,7 @@ mod tests {
     }
 
     #[test]
-    fn calculate_field_makes_room_by_releasing_deep_history() {
+    fn calculate_field_refuses_if_only_releasing_history_would_make_room() {
         let mut s = session(64 << 10);
         let field = s.map_mut().layers[0].dataset.ensure_field("score", FieldType::Double);
         s.undo_memory.limit = 1 << 30;
@@ -1720,7 +1764,9 @@ mod tests {
         for c in 'b'..='m' {
             edit(&mut s, &c.to_string().repeat(64 << 10));
         }
-        assert_eq!(s.undo_depth(), 12);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.undo_depth(), 11);
+        assert!(s.can_redo());
 
         let open = s.undo_memory.held(&s.project, &[], &[]);
         let with_history = s.undo_memory.held(&s.project, &s.undo, &s.redo);
@@ -1729,47 +1775,54 @@ mod tests {
         let rows = s.map().layers[0].dataset.features.clone();
         assert!(open + s.undo_memory.rows_bytes(&rows) > usable);
         s.undo_memory.memory = Some((usable * 4).div_ceil(3));
-        let mark = s.notice_mark();
-        s.run("edit.calculateField", &json!({"layer": "rows", "field": "score", "expression": "2.5"})).unwrap();
+        let p = json!({"layer": "rows", "field": "score", "expression": "2.5"});
+        let err = s.run("edit.calculateField", &p).unwrap_err();
 
-        assert_eq!(s.undo_depth(), 1);
-        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("12 before editing rows")));
-        assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Float(2.5));
-        s.run("edit.undo", &json!({})).unwrap();
+        assert!(err.contains("layers, tables and history"), "{err}");
+        assert_eq!(s.undo_depth(), 11);
+        assert!(s.can_redo());
         assert!(s.map().layers[0].dataset.features.shares(&rows));
-        s.run("edit.redo", &json!({})).unwrap();
-        assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Float(2.5));
+        assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Null);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn calculate_field_releases_worker_history_only_when_work_starts() {
+    fn calculate_field_cancelled_during_evaluation_preserves_undo_and_redo() {
         use crate::cmd::reads::read_ahead;
         use rustgis_analysis::control::Control;
 
-        let mut s = table_session();
-        for c in 'd'..='m' {
-            s.run("edit.setValue", &json!({"table": "calc", "row": 0, "field": "t", "value": c.to_string().repeat(64 << 10)})).unwrap();
-        }
-        let open = s.undo_memory.held(&s.project, &[], &[]);
-        s.undo_memory.memory = Some(((open + (16 << 10)) * 4).div_ceil(3));
+        let mut s = Session::new(crate::Project::default());
+        s.undo_memory.memory = None;
+        s.undo_memory.limit = 1 << 30;
+        let text = format!("n,t\n1,{}\n2,b\n3,c\n4,d\n", "a".repeat(64 << 10));
+        s.run("layer.addDataText", &json!({"fileName": "calc.csv", "text": text})).unwrap();
+        let set = |n| json!({"table": "calc", "row": 0, "field": "n", "value": n});
+        s.run("edit.setValue", &set(10)).unwrap();
+        s.run("edit.setValue", &set(20)).unwrap();
+        s.run("edit.undo", &json!({})).unwrap();
+        let before = s.project.tables[0].dataset.features.clone();
         let depth = s.undo_depth();
+        let redo_depth = s.redo.len();
+        assert_eq!((depth, redo_depth), (2, 1));
+
+        // The calculation fits alongside history, but the legacy full row charge does not.
+        let held = s.undo_memory.held(&s.project, &s.undo, &s.redo);
+        let usable = held + (16 << 10);
+        assert!(held + s.undo_memory.rows_bytes(&before) > usable);
+        s.undo_memory.memory = Some((usable * 4).div_ceil(3));
         let p = json!({"table": "calc", "field": "n", "expression": "n + 1"});
         let ahead = read_ahead(&mut s, "edit.calculateField", &p).unwrap().refresh_table_input(&mut s).unwrap();
-        assert!(s.undo_depth() < depth);
-        let control = Control::cancelled_once_started();
+        // The first look is the worker's startup check. Cancel before evaluating the third row.
+        let control = Control::cancelled_at_look(4);
         assert!(ahead.run(&control).is_err());
+        assert_eq!(control.looked(), 4);
         s.reclaim_rooms();
         assert_eq!(s.undo_depth(), depth);
+        assert_eq!(s.redo.len(), redo_depth);
+        assert!(s.project.tables[0].dataset.features.shares(&before));
         assert_eq!(s.undo_memory.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
-
-        let ahead = read_ahead(&mut s, "edit.calculateField", &p).unwrap().refresh_table_input(&mut s).unwrap();
-        let retained = s.undo_depth();
-        let read = ahead.run(&Control::stoppable()).unwrap();
-        s.finish_read(read).unwrap();
-        assert_eq!(s.undo_depth(), retained + 1);
-        assert_eq!(s.undo_memory.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
-        assert_eq!(s.project.tables[0].dataset.value(0, 0), &Value::Int(2));
+        s.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.project.tables[0].dataset.value(0, 0), &Value::Int(20));
     }
 
     #[test]

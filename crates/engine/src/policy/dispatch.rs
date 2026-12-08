@@ -289,7 +289,11 @@ impl Session {
                             crate::cmd::imagery::check_spectral_landing(s, &params)?;
                         }
                         crate::cmd::surface::check_landing(s, command, &params)?;
-                        if let Some(target) = crate::cmd::surface::prepared_target(s.read_ahead.as_ref())? {
+                        let mut landing_target = crate::cmd::surface::prepared_target(s.read_ahead.as_ref())?;
+                        if crate::cmd::reads::layer_calculation_lands_inline(command, &params) {
+                            landing_target = Some(Some(s.layer_id(&params)?));
+                        }
+                        if let Some(target) = landing_target {
                             s.reclaim_rooms();
                             let pending = s.room_pending();
                             let spec = s.registry.get(command).ok_or("no such command")?;
