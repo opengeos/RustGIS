@@ -36,7 +36,7 @@ pub(super) fn graticule_lines(g: &Grid, ext: Extent, comma: bool, lines: &mut Ve
     }
     // (A step across of its own has a count of its own, so the lines up don't cut it short; without
     // one the lines share the budget, as they always have.)
-    let mut m = if g.step_y.is_some() { 0 } else { n };
+    let mut m = if g.step_y.is_some_and(|y| y > 0.0) { 0 } else { n };
     let mut lat = (ext.min_y / step_y).floor() * step_y;
     while lat <= ext.max_y + step_y * 1e-9 && m < 400 {
         if lat.abs() <= 90.0 {

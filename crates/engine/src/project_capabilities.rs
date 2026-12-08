@@ -2089,9 +2089,8 @@ fn command_gives_grid_step_y(id: &str, params: &Value) -> bool {
     let gives = |p: &Value| p.get("stepY").is_some_and(|v| !v.is_null());
     match id {
         "layout.addElement" => {
-            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid"))
-                && params.get("off").and_then(crate::cmd::bool_value) != Some(true)
-                && gives(params)
+            // (Even with "off": an older reader refuses an unknown key before it reads that.)
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid")) && gives(params)
         }
         "layout.update" | "layout.publication" => params.get("grid").is_some_and(gives),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"step_y"], grids_with_step_y),

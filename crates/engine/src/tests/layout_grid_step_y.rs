@@ -29,7 +29,8 @@ fn a_saved_command_that_gives_a_step_across_requires_it() {
     for (command, params, required) in [
         ("layout.addElement", json!({"kind": "grid", "stepY": 5}), true),
         ("layout.addElement", json!({"kind": "grid", "stepY": null}), false),
-        ("layout.addElement", json!({"kind": "grid", "stepY": 5, "off": true}), false),
+        // Replayed by an older reader, the key is refused before "off" is read.
+        ("layout.addElement", json!({"kind": "grid", "stepY": 5, "off": true}), true),
         ("layout.addElement", json!({"kind": "grid", "step": 5}), false),
         ("layout.update", json!({"element": 1, "grid": {"stepY": 0}}), true),
         ("layout.update", json!({"element": 1, "grid": {"step": 5}}), false),

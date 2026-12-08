@@ -25,6 +25,9 @@ fn a_fine_step_up_leaves_the_lines_across_their_own_count() {
     assert_eq!(counts(&Grid { step: 0.1, step_y: Some(0.2), ..Grid::default() }), (200, 201));
     // With no step across the two share the budget, as before: 400 lines in all.
     assert_eq!(counts(&Grid { step: 0.1, ..Grid::default() }), (200, 200));
+    // A step across that isn't above zero is no step across, for the budget too.
+    assert_eq!(counts(&Grid { step: 0.1, step_y: Some(0.0), ..Grid::default() }), (200, 200));
+    assert_eq!(counts(&Grid { step: 0.1, step_y: Some(-1.0), ..Grid::default() }), (200, 200));
 }
 
 #[test]
