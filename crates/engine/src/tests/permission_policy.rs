@@ -2768,8 +2768,8 @@ fn permission_policy_assistant_full_access_asks_about_unbound_file_operations() 
     }
 }
 
-/// Full access adds and changes a layout's text, legend and pictures without asking: the only file
-/// an element reads is a picture's, and one in RustGIS's own folders is still refused.
+/// Full access runs ordinary layout edits. Protected picture paths are refused and legends that
+/// can read streamed sources still ask.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn permission_policy_full_access_adds_and_changes_layout_elements() {
@@ -2784,20 +2784,33 @@ fn permission_policy_full_access_adds_and_changes_layout_elements() {
         s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"text","text":"Title","x":10,"y":10}))).unwrap();
     let id = text["element"].as_u64().unwrap();
     s.run_scoped(full.clone(), &Call::command("layout.update", json!({"element":id,"x":20}))).unwrap();
-    s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"legend"}))).unwrap();
+    let legend = s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"legend"}))).unwrap();
+    s.run_scoped(full.clone(), &Call::command("layout.update", json!({"element":legend["element"],"columns":2}))).unwrap();
     let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data");
     let picture = json!({"kind":"picture","path":data.join("picture.png"),"x":10,"y":40,"w":20,"h":20});
+    pending(&s, &outside_agent(AssistantAccess::Ask), &Call::command("layout.addElement", picture.clone()));
     let picture = s.run_scoped(full.clone(), &Call::command("layout.addElement", picture)).unwrap();
-    let protected = rustgis_plugins::store::dir().unwrap();
-    std::fs::create_dir_all(&protected).unwrap();
+    let swap = json!({"element":picture["element"],"path":data.join("picture.png")});
+    s.run_scoped(full.clone(), &Call::command("layout.update", swap)).unwrap();
+    let protected = std::env::temp_dir().join(format!("rustgis-layout-protected-{}", std::process::id()));
+    std::fs::create_dir(&protected).unwrap();
+    rustgis_plugins::store::set_dir(Some(protected.clone()));
     std::fs::copy(data.join("picture.png"), protected.join("picture.png")).unwrap();
     let swap = json!({"element":picture["element"],"path":protected.join("picture.png")});
     let error = s.run_scoped(full.clone(), &Call::command("layout.update", swap)).unwrap_err();
     assert!(error.contains("picture.png is in, or links into, RustGIS's own settings"), "{error}");
     let error = s
-        .run_scoped(full, &Call::command("layout.addElement", json!({"kind":"picture","path":protected.join("picture.png")})))
+        .run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"picture","path":protected.join("picture.png")})))
         .unwrap_err();
     assert!(error.contains("picture.png is in, or links into, RustGIS's own settings"), "{error}");
+    std::fs::remove_dir_all(protected).unwrap();
+
+    let path = grid_fgb("layout-policy", 4);
+    s.run("layer.addData", &json!({"path":path,"stream":true})).unwrap();
+    pending(&s, &full, &Call::command("layout.addElement", json!({"kind":"legend","columns":2})));
+    pending(&s, &full, &Call::command("layout.update", json!({"element":legend["element"],"columns":3})));
+    drop(s);
+    std::fs::remove_file(path).unwrap();
 }
 
 /// A local GeoTIFF and a new project file run at Full access, in the review the assistant's and the
