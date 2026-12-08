@@ -256,10 +256,11 @@ impl Session {
         // History set aside for the edit's copy goes back if the edit fails or never copied, while
         // nothing else has changed the history since (#2431).
         let mut in_place = room.as_ref().is_some_and(|room| room.stamp == self.history_stamp());
-        let (command, params) = match op.op() {
-            CommandOp::Registered { spec, params } => (spec.id, params.clone()),
+        let (spec, params) = match op.op() {
+            CommandOp::Registered { spec, params } => (*spec, params.clone()),
             _ => return Err("not a registered read command".into()),
         };
+        let command = spec.id;
         // A project's import makes a map of its own: the user's own lands whichever map is shown by
         // then, as a tool's project-wide output does, with every other check of its owner (#3120).
         let project_wide = command == "project.importQgis" && owner.native_tool_owner();
@@ -289,16 +290,26 @@ impl Session {
                             crate::cmd::imagery::check_spectral_landing(s, &params)?;
                         }
                         crate::cmd::surface::check_landing(s, command, &params)?;
-                        let mut landing_target = crate::cmd::surface::prepared_target(s.read_ahead.as_ref())?;
+                        let mut landing_layer = crate::cmd::surface::prepared_target(s.read_ahead.as_ref())?;
                         if crate::cmd::reads::layer_calculation_lands_inline(command, &params) {
-                            landing_target = Some(Some(s.layer_id(&params)?));
+                            landing_layer = Some(Some(s.layer_id(&params)?));
                         }
-                        if let Some(target) = landing_target {
+                        let landing_table = if room.as_ref().is_some_and(|room| room.reduced_calculation) {
+                            // The Undo snapshot uses the current project, whose design can change
+                            // while the worker runs. The new charge replaces this read's reservation.
+                            let table = s.named_table(&spec, &params).ok_or("the edit no longer names a table")?;
+                            drop(reservation.take());
+                            Some(table)
+                        } else {
+                            None
+                        };
+                        if landing_layer.is_some() || landing_table.is_some() {
                             s.reclaim_rooms();
                             let pending = s.room_pending();
-                            let spec = s.registry.get(command).ok_or("no such command")?;
                             let label = spec.label;
-                            if let Some(current) = s.room_for_edit(command, true, label, target, None, &params)? {
+                            if let Some(current) =
+                                s.room_for_edit(command, spec.mutates, label, landing_layer.flatten(), landing_table, &params)?
+                            {
                                 if pending && current.count > 0 {
                                     s.put_back(&current, true, true);
                                     return Err(format!(

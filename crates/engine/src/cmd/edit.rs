@@ -2283,11 +2283,16 @@ fn calculate_table(input: &Dataset, fi: usize, p: &Json) -> Result<(Dataset, Wri
 }
 
 /// Estimate a layer calculation when its bindings do not require additional copies.
-pub(crate) fn layer_calculation_bytes(layer: &rustgis_map::Layer, p: &Json, budget: &mut crate::undo_memory::Budget) -> Option<u64> {
+pub(crate) fn layer_calculation_bytes(
+    layer: &rustgis_map::Layer,
+    p: &Json,
+    budget: &mut crate::undo_memory::Budget,
+    below: u64,
+) -> Option<u64> {
     if layer.edit_versions().is_some() || layer.time.is_some() {
         return None;
     }
-    calculation_bytes(&layer.dataset, p, Some(&layer.selection), budget)
+    calculation_bytes(&layer.dataset, p, Some(&layer.selection), budget, below)
 }
 
 /// Memory for a fixed-width calculation whose evaluator scratch can be bounded.
@@ -2296,22 +2301,32 @@ pub(crate) fn calculation_bytes(
     p: &Json,
     selection: Option<&[usize]>,
     budget: &mut crate::undo_memory::Budget,
+    below: u64,
 ) -> Option<u64> {
     let field = field_in(&ds.fields, ps(p, "field")?).ok()??;
     if ds.fields.get(field)?.ty == FieldType::Text {
         return None;
     }
-    let scratch = calculation_scratch(ds, ps(p, "expression")?.trim())?;
     let n = selection.filter(|rows| !rows.is_empty()).map_or(ds.features.len(), |rows| rows.len());
     let buffer = |item: usize| crate::undo_memory::block(n.saturating_mul(item));
     let rows = buffer(size_of::<usize>());
     let results = buffer(size_of::<(usize, Value)>());
     let changes = if selection.is_some() { buffer(size_of::<super::design::Change<super::design::Before>>()) } else { 0 };
+    let result_buffers = rows.saturating_add(results);
+    let write_buffers = changes.saturating_add(results.max(rows));
+    if (result_buffers.max(write_buffers) as u64) >= below {
+        return None;
+    }
     // The initial row indexes are consumed by evaluate. Layer rules collect their own after
     // the result buffer is gone; the larger of the two can overlap the column and changes.
     let column = ds.features.column_write_bytes(field, |piece| budget.piece_bytes(&piece));
-    let peak = column.saturating_add(changes).saturating_add(results.max(rows)).max(rows.saturating_add(results).saturating_add(scratch));
-    Some(peak as u64)
+    let write_peak = column.saturating_add(write_buffers);
+    if write_peak as u64 >= below {
+        return None;
+    }
+    // Scan the expression's inputs only while an estimate smaller than the row copy is possible.
+    let scratch = calculation_scratch(ds, ps(p, "expression")?.trim())?;
+    Some(write_peak.max(result_buffers.saturating_add(scratch)) as u64)
 }
 
 /// Check the expression tree without running the area validation pass. The evaluator borrows or
@@ -2319,7 +2334,7 @@ pub(crate) fn calculation_bytes(
 fn calculation_scratch(ds: &Dataset, text: &str) -> Option<usize> {
     use rustgis_data::query::{Expr, Var, parse_fields};
 
-    fn numeric(e: &Expr, fields: &mut std::collections::BTreeSet<usize>, measures: &mut bool) -> bool {
+    fn numeric(e: &Expr, fields: &mut std::collections::BTreeSet<usize>, measure: &mut Option<rustgis_data::Measure>) -> bool {
         match e {
             Expr::Lit(Value::Null | Value::Int(_) | Value::Float(_) | Value::Bool(_)) => true,
             Expr::Field(field) => {
@@ -2327,31 +2342,36 @@ fn calculation_scratch(ds: &Dataset, text: &str) -> Option<usize> {
                 true
             }
             Expr::Var(Var::RowNumber | Var::Id) => true,
-            Expr::Var(Var::Measure(..)) => {
-                *measures = true;
+            Expr::Var(Var::Measure(kind, _)) => {
+                if *kind == rustgis_data::Measure::Area || measure.is_none() {
+                    *measure = Some(*kind);
+                }
                 true
             }
-            Expr::Chain(first, rest) => numeric(first, fields, measures) && rest.iter().all(|(_, e)| numeric(e, fields, measures)),
+            Expr::Chain(first, rest) => numeric(first, fields, measure) && rest.iter().all(|(_, e)| numeric(e, fields, measure)),
             _ => false,
         }
     }
 
     let mut fields = std::collections::BTreeSet::new();
-    let mut measures = false;
-    if !numeric(&parse_fields(text, ds).ok()?, &mut fields, &mut measures) {
+    let mut measure = None;
+    // The legacy calculator can interpret these literals as existing fields.
+    if ["true", "false", "null"].iter().any(|name| ds.field_index(name).is_some())
+        || !numeric(&parse_fields(text, ds).ok()?, &mut fields, &mut measure)
+    {
         return None;
     }
-    // The legacy parser can win for a field named like a literal or after area validation
-    // fails. Check any fields or text that it would read as well.
-    if let Ok(calc) = Calc::parse(text, ds) {
-        for term in std::iter::once(&calc.a).chain(&calc.b) {
-            match term {
-                Term::Field(field) => {
-                    fields.insert(*field);
-                }
-                Term::Num(_) => {}
-                Term::Text(_) => return None,
-            }
+    if measure == Some(rustgis_data::Measure::Area) {
+        // If area validation fails, the legacy calculator may read a field or quoted text.
+        // Check its operand names without parsing another expression or validating areas here.
+        let (lhs, _, rhs) = split_op(text);
+        if std::iter::once(lhs).chain(rhs).all(|operand| {
+            let operand = operand.trim();
+            operand.strip_prefix('\'').is_some_and(|quoted| quoted.ends_with('\''))
+                || operand.parse::<f64>().is_ok_and(f64::is_finite)
+                || Calc::field(ds, operand).is_some()
+        }) {
+            return None;
         }
     }
     for field in fields {
@@ -2361,7 +2381,7 @@ fn calculation_scratch(ds: &Dataset, text: &str) -> Option<usize> {
             return None;
         }
     }
-    Some(if measures {
+    Some(if measure.is_some() {
         let reproject = ds.coord_crs() != rustgis_data::raster::Crs::LonLat;
         ds.features.rows().filter_map(|row| row.geometry()).map(|g| g.wgs84_measure_scratch_bytes(reproject)).max().unwrap_or(0)
     } else {
@@ -2632,6 +2652,10 @@ pub(crate) struct Calc {
 }
 
 impl Calc {
+    fn field(ds: &Dataset, name: &str) -> Option<usize> {
+        ds.field_index(name.trim_matches('!').trim_matches('"'))
+    }
+
     pub(crate) fn parse(expr: &str, ds: &rustgis_data::Dataset) -> Result<Calc, String> {
         let (lhs, op, rhs) = split_op(expr.trim());
         let term = |t: &str| -> Result<Term, String> {
@@ -2645,8 +2669,10 @@ impl Calc {
             {
                 return Ok(Term::Num(n));
             }
-            let name = t.trim_matches('!').trim_matches('"');
-            ds.field_index(name).map(Term::Field).ok_or_else(|| format!("no field named '{name}'"))
+            Self::field(ds, t).map(Term::Field).ok_or_else(|| {
+                let name = t.trim_matches('!').trim_matches('"');
+                format!("no field named '{name}'")
+            })
         };
         Ok(Calc { a: term(lhs)?, op, b: rhs.map(term).transpose()? })
     }

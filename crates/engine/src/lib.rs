@@ -771,6 +771,8 @@ pub(crate) struct RoomMade {
     name: String,
     /// The copy, counted as held while a background edit runs ([`undo_memory::Budget::reserve`]).
     pub(crate) copy: u64,
+    /// Whether a deferred worker used the reduced Calculate Field estimate.
+    reduced_calculation: bool,
     /// The prepared column still held when a versioned layer's Add Field lands.
     prepared_column_bytes: u64,
     /// The history when the steps were set aside ([`Session::history_stamp`]).
@@ -2561,7 +2563,7 @@ impl Session {
         id: &str,
         mutates: bool,
         label: &str,
-        layer: Option<u32>,
+        layer_id: Option<u32>,
         table: Option<u32>,
         params: &Value,
     ) -> Result<Option<RoomMade>, String> {
@@ -2573,19 +2575,20 @@ impl Session {
         {
             return Ok(None);
         }
-        let layer = layer.and_then(|id| self.project.map().layer(id)).filter(|l| !l.is_streamed());
-        let calculation = |budget: &mut undo_memory::Budget| {
+        let edit_layer = layer_id.and_then(|id| self.project.map().layer(id)).filter(|l| !l.is_streamed());
+        let calculation = |budget: &mut undo_memory::Budget, below| {
             // The Undo snapshot clones design data even for layers the calculation does not edit.
-            if self
-                .project
-                .maps
-                .iter()
-                .chain(self.project.offline_areas.iter().map(|area| &area.data))
-                .all(|map| map.layers.iter().all(|layer| layer.design.is_empty()))
+            if id == "edit.calculateField"
+                && self
+                    .project
+                    .maps
+                    .iter()
+                    .chain(self.project.offline_areas.iter().map(|area| &area.data))
+                    .all(|map| map.layers.iter().all(|layer| layer.design.is_empty()))
             {
                 match table {
-                    Some(t) => self.project.table(t).and_then(|t| cmd::edit::calculation_bytes(&t.dataset, params, None, budget)),
-                    None => layer.and_then(|l| cmd::edit::layer_calculation_bytes(l, params, budget)),
+                    Some(t) => self.project.table(t).and_then(|t| cmd::edit::calculation_bytes(&t.dataset, params, None, budget, below)),
+                    None => edit_layer.and_then(|l| cmd::edit::layer_calculation_bytes(l, params, budget, below)),
                 }
             } else {
                 None
@@ -2593,7 +2596,7 @@ impl Session {
         };
         let target = match table {
             Some(t) => self.project.table(t).map(|t| (t.dataset.name.clone(), t.dataset.features.clone(), false)),
-            None => layer.map(|l| (l.name.clone(), l.dataset.features.clone(), l.edit_versions().is_some())),
+            None => edit_layer.map(|l| (l.name.clone(), l.dataset.features.clone(), l.edit_versions().is_some())),
         };
         let Some((name, features, versioned)) = target else { return Ok(None) };
         let keys =
@@ -2612,23 +2615,23 @@ impl Session {
         let full_copy = edit_bytes.saturating_add(keys);
         let prepared_column_bytes = if keys > 0 && id == "edit.addField" { edit_bytes } else { 0 };
         drop(features);
-        let calculation = (id == "edit.calculateField").then_some(calculation);
         match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, full_copy, calculation, self.state) {
             Ok((aside, copy)) => Ok(Some(RoomMade {
                 count: aside.as_ref().map_or(0, undo_memory::Aside::len),
                 slot: std::sync::Arc::new(std::sync::Mutex::new(aside)),
                 name,
                 copy,
+                reduced_calculation: copy < full_copy,
                 prepared_column_bytes,
                 stamp: self.history_stamp(),
             })),
-            Err(undo_memory::NoRoom { held, usable, free, calculation, includes_history }) => {
+            Err(undo_memory::NoRoom { held, usable, free, calculation }) => {
                 let (why, charge) = match calculation {
                     Some(bytes) => ("the edit needs working memory for the calculation and its Undo snapshot", bytes),
                     None => (why, full_copy),
                 };
                 let size = undo_memory::size_said(charge);
-                let held_by = if includes_history { "the open layers, tables and history" } else { "the open layers and tables" };
+                let held_by = if calculation.is_some() { "the open layers, tables and history" } else { "the open layers and tables" };
                 match free {
                     Some(free) => Err(format!(
                         "{label}: not enough memory to edit {name}: {why} (about {size}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
