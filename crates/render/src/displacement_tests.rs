@@ -585,3 +585,12 @@ fn a_point_that_draws_nothing_is_not_grouped() {
     assert_eq!(moved, [2, 3]);
     assert_eq!(rows, [true, true, false, false]);
 }
+
+/// A picture sized 0 and clear is still drawn (at least a point wide): it is grouped.
+#[test]
+fn a_picture_of_no_size_is_grouped() {
+    let clear = Rgba::new(0, 0, 0, 0);
+    let picture = Symbol { fill: clear, stroke: clear, stroke_width: 0.0, size: 0.0, marker: Marker::Picture(Default::default()) };
+    assert!(!rustgis_map::effects::draws_nothing(&picture, || false));
+    assert!(rustgis_map::effects::draws_nothing(&Symbol { marker: Marker::Circle, ..picture }, || false));
+}

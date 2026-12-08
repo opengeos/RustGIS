@@ -382,7 +382,7 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
             "1" => Placement::Rings,
             "2" => Placement::Grid,
             other => {
-                let shown: String = other.chars().take(40).collect();
+                let shown = super::quoted_expression(other);
                 note(NoteKind::Approximated, format!("its point displacement placement `{shown}`, which doesn't read: placed on a ring"));
                 Placement::Ring
             }
@@ -453,7 +453,7 @@ fn grouping_distance(r: Node, what: &str, note: &mut impl FnMut(NoteKind, String
                 "MapUnit" => "map units".to_string(),
                 "RenderMetersInMapUnits" => "metres".to_string(),
                 "Percentage" => "percent".to_string(),
-                o => format!("unit `{}`", o.chars().take(40).collect::<String>()),
+                o => format!("unit `{}`", super::quoted_expression(o)),
             };
             note(
                 NoteKind::Approximated,
@@ -590,7 +590,7 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
         Some(p) => {
             let shape = super::prop(p, "name").map(str::trim).unwrap_or("circle");
             if shape != "circle" {
-                let shown: String = shape.chars().take(40).collect();
+                let shown = super::quoted_expression(shape);
                 note(NoteKind::Approximated, format!("its cluster symbol's {shown} shape, drawn as a circle"));
             }
             c.fill = Some(faded(colour_or(p, "color", crate::Rgba::rgb(255, 0, 0), "cluster symbol's colour", "red", note), alpha));
@@ -662,7 +662,7 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
     };
     let shape = super::prop(&p, "name").map(str::trim).unwrap_or("circle");
     if shape != "circle" {
-        let shown: String = shape.chars().take(40).collect();
+        let shown = super::quoted_expression(shape);
         note(NoteKind::Approximated, format!("its point displacement centre symbol's {shown} shape, drawn as a circle"));
     }
     // A clear symbol draws nothing, as in QGIS; a partly clear one fades its fill, not the
