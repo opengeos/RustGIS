@@ -2560,6 +2560,10 @@ pub(crate) trait FeatureSink {
         false
     }
 
+    fn root_workspace_fits(&self, _bytes: usize) -> bool {
+        false
+    }
+
     fn root_workspace(&mut self, _bytes: usize) -> Result<()> {
         Ok(())
     }
@@ -2646,7 +2650,8 @@ impl<'a> RootInput<'a> {
     fn raw_depth(&self) -> Result<usize> {
         let bytes = self.text.as_bytes().get(self.next..).unwrap_or_default();
         // Serde is already inside the root object.
-        json_container_depth(bytes, 127).map_err(|offset| {
+        json_container_depth(bytes, 127, false).map_err(|error| {
+            let JsonDepthError::Limit(offset) = error else { return DataError::Cancelled };
             let before = self.text.get(..self.next + offset).unwrap_or_default();
             let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
             let column = before.rsplit('\n').next().map_or(1, |line| line.len() + 1);
@@ -2655,8 +2660,14 @@ impl<'a> RootInput<'a> {
     }
 }
 
+enum JsonDepthError {
+    Limit(usize),
+    Cancelled,
+}
+
 /// Gives the deepest open container, or the position reaching the depth limit.
-fn json_container_depth(bytes: &[u8], limit: usize) -> std::result::Result<usize, usize> {
+/// A features array checks Cancel between elements. A foreign member runs to completion.
+fn json_container_depth(bytes: &[u8], limit: usize, features: bool) -> std::result::Result<usize, JsonDepthError> {
     if !matches!(bytes.first(), Some(b'{' | b'[')) {
         return Ok(0);
     }
@@ -2671,7 +2682,7 @@ fn json_container_depth(bytes: &[u8], limit: usize) -> std::result::Result<usize
             b'{' | b'[' => {
                 depth += 1;
                 if depth == limit {
-                    return Err(i - 1);
+                    return Err(JsonDepthError::Limit(i - 1));
                 }
                 deepest = deepest.max(depth);
             }
@@ -2680,6 +2691,9 @@ fn json_container_depth(bytes: &[u8], limit: usize) -> std::result::Result<usize
                 if depth == 0 {
                     break;
                 }
+            }
+            b',' if depth == 1 && features => {
+                crate::progress::check().map_err(|_| JsonDepthError::Cancelled)?;
             }
             _ => {}
         }
@@ -2820,13 +2834,37 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                     return Err(serde::de::Error::custom("GeoJSON root memory"));
                 }
                 self.sink.restart();
-                let depth = map.next_value_seed(Features {
+                let start = self.root.next;
+                let longest = map.next_value_seed(Features {
                     sink: &mut *self.sink,
                     failure: &mut *self.failure,
                     root: budgeted.then_some(&mut self.root),
-                    scratch_capacity: key_scratch,
                 })?;
-                key_scratch = json_raw_scratch(key_scratch, depth).0;
+                if budgeted {
+                    let suffix = self.root.text.get(self.root.next..).unwrap_or_default().trim_start_matches([' ', '\t', '\r', '\n']);
+                    if suffix.starts_with(',') {
+                        // A valid raw feature uses at most one enclosing frame per
+                        // bracket pair. Plain keys leave the scratch capacity
+                        // alone, and later foreign captures are depth-limited.
+                        let (upper, _) = json_raw_scratch(key_scratch, (longest / 2).max(127));
+                        // Include overlap if a later raw capture grows the scratch.
+                        let tail = root_bytes
+                            .saturating_add(allocation_block(upper).saturating_mul(2))
+                            .saturating_add(json_decode_workspace_bound(suffix.len()));
+                        if self.sink.root_workspace_fits(tail) && !suffix.contains('\\') && !suffix.contains("\"features\"") {
+                            key_scratch = upper;
+                        } else {
+                            // Measure exact capacity before it can affect a refusal,
+                            // an escaped key's growth or another feature scan.
+                            let array = self.root.text.as_bytes().get(start..self.root.next).unwrap_or_default();
+                            let depth = json_container_depth(array, usize::MAX, true).map_err(|_| {
+                                *self.failure = Some(DataError::Cancelled);
+                                serde::de::Error::custom("cancelled")
+                            })?;
+                            key_scratch = json_raw_scratch(key_scratch, depth.saturating_sub(1)).0;
+                        }
+                    }
+                }
             } else if budgeted {
                 let depth = self.root.raw_depth().map_err(|error| {
                     *self.failure = Some(error);
@@ -2882,7 +2920,6 @@ struct Features<'a, 'input> {
     sink: &'a mut dyn FeatureSink,
     failure: &'a mut Option<DataError>,
     root: Option<&'a mut RootInput<'input>>,
-    scratch_capacity: usize,
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for Features<'_, '_> {
@@ -2903,7 +2940,7 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
     /// Hands each element to the sink as its text, ending with an error once the sink is stopped.
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<usize, A::Error> {
         let mut last = None;
-        let mut deepest = self.scratch_capacity.saturating_add(1);
+        let mut longest = 0;
         loop {
             // In-place sinks already check Cancel as their scan advances.
             if self.root.is_some()
@@ -2914,12 +2951,8 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
             }
             let Some(raw) = seq.next_element::<&'de serde_json::value::RawValue>()? else { break };
             last = Some(raw.get());
-            // RawValue has already validated this element. Its deepest open
-            // container cannot exceed half its bytes. Measure only elements
-            // that might grow the retained scratch.
-            if self.root.is_some() && raw.get().len() / 2 > deepest {
-                let depth = json_container_depth(raw.get().as_bytes(), usize::MAX).unwrap_or(usize::MAX);
-                deepest = deepest.max(depth);
+            if self.root.is_some() {
+                longest = longest.max(raw.get().len());
             }
             if let Err(error) = self.sink.feature(raw.get()) {
                 *self.failure = Some(error);
@@ -2933,7 +2966,7 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
         if let Some(root) = self.root {
             root.after_features(last);
         }
-        Ok(deepest)
+        Ok(longest)
     }
 }
 
@@ -3660,6 +3693,11 @@ impl FeatureSink for CollectionScan {
 
     fn budgets_root(&self) -> bool {
         true
+    }
+
+    fn root_workspace_fits(&self, bytes: usize) -> bool {
+        bytes.saturating_add(self.range_bytes()).saturating_add(self.summary.schema.bytes()).saturating_add(self.direct.held_bytes())
+            <= self.limit
     }
 
     fn root_workspace(&mut self, bytes: usize) -> Result<()> {
