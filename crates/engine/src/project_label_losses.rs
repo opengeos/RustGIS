@@ -506,11 +506,11 @@ pub(crate) fn effect_notices<'a>(
             Some(sh) if sh.check().is_err() => held.push(&l.name),
             _ => {}
         }
-        let aggregation = l.aggregation.as_ref().filter(|_| l.geometry_type() == rustgis_data::GeometryType::Point);
-        if aggregation.and_then(|a| a.cluster.as_ref()).is_some_and(|c| c.check().is_err()) {
+        // Only what is drawn: not under a heat map, nor a displacement under clusters.
+        if l.clusters().is_some_and(|c| c.check().is_err()) {
             clusters.push(&l.name);
         }
-        if aggregation.and_then(|a| a.displacement.as_ref()).is_some_and(|d| d.check().is_err()) {
+        if l.displacement().is_some_and(|d| d.check().is_err()) {
             displaced.push(&l.name);
         }
     }

@@ -819,17 +819,32 @@ fn opaque_picker(ui: &mut Ui, app: &mut RustGisApp, current: rustgis_engine::map
     Some(rustgis_engine::map::Rgba::rgb(r, g, b))
 }
 
-/// [`opaque_picker`] keeping the colour's transparency: a translucent colour stays so, and is
-/// changed only by an edit.
+/// [`opaque_picker`] keeping the colour's transparency: a translucent colour stays so, its red,
+/// green and blue kept at no opacity, and only an edit gives a colour, as
+/// [`crate::widgets::rgba_button`] picks one.
 fn alpha_picker(ui: &mut Ui, app: &mut RustGisApp, current: rustgis_engine::map::Rgba) -> Option<rustgis_engine::map::Rgba> {
-    let mut c = crate::theme::c32(current);
-    let picked = ui.scope(|ui| egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::OnlyBlend));
-    if !picked.inner {
-        return None;
+    // The picker's own state while it shows this colour: the hue stays where it was on black or grey.
+    let id = ui.next_auto_id().with("alpha_picker");
+    let kept = ui.data(|d| d.get_temp::<([u8; 4], egui::ecolor::Hsva)>(id)).filter(|(c, _)| *c == current.0);
+    let mut hsva = kept.map_or_else(
+        || {
+            // From the channels as saved: through a premultiplied colour, none is left at no opacity.
+            let mut hsva = egui::ecolor::Hsva::from_srgb([current.r(), current.g(), current.b()]);
+            hsva.a = f32::from(current.a()) / 255.0;
+            hsva
+        },
+        |(_, hsva)| hsva,
+    );
+    let before = hsva;
+    let changed = ui.scope(|ui| egui::color_picker::color_picker_hsva_2d(ui, &mut hsva, egui::color_picker::Alpha::OnlyBlend));
+    let shown = crate::widgets::picked_colour(hsva, before, current);
+    // egui's round trip through its own colour model can report a change that isn't one.
+    let picked = (changed.inner && shown != current).then_some(shown);
+    ui.data_mut(|d| d.insert_temp(id, (picked.unwrap_or(current).0, hsva)));
+    if picked.is_some() {
+        crate::widgets::one_step_per_press(app, &changed.response);
     }
-    crate::widgets::one_step_per_press(app, &picked.response);
-    let [r, g, b, a] = c.to_srgba_unmultiplied();
-    Some(rustgis_engine::map::Rgba::new(r, g, b, a))
+    picked
 }
 
 pub(crate) fn basemap_gallery(ui: &mut Ui, app: &mut RustGisApp) {

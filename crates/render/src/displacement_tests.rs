@@ -328,6 +328,52 @@ fn on_the_globe_a_click_finds_a_displaced_point_where_it_is_drawn() {
 }
 
 #[test]
+fn a_flat_view_with_a_reference_scale_draws_the_places_where_a_click_finds_them() {
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
+    let mut m = points(&[-1.0, 1.0], d);
+    let v = view(10.0);
+    m.camera = v.camera;
+    let scale = m.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+    // Symbols half again as large as at the reference scale, at the view's scale.
+    m.layers[0].reference_scale = Some(scale * 1.5);
+    let factor = f64::from(m.layers[0].size_factor(scale));
+    assert!((factor - 1.5).abs() < 1e-6, "{factor}");
+    let own = m.layers[0].symbol(0);
+    let layout = displaced_layout(2, f64::from(own.size), 0.0, 40.0, Placement::Ring);
+    let r = render(&mut m, &v).unwrap();
+    for (i, off) in layout.offsets.iter().enumerate() {
+        let (x, y) = (off.0 * factor, off.1 * factor);
+        let p = m.camera.ground_to_map(x, y);
+        assert_eq!(m.hits_at(p, 1.0, scale, |_| true, false, 10), vec![(m.layers[0].id, i)], "{i}");
+        assert!(like(at(&r, (x, y)), own.fill), "{i} at {:?}: {:?}", (x, y), at(&r, (x, y)));
+    }
+}
+
+#[test]
+fn a_displaced_groups_diagrams_are_drawn_over_its_centre() {
+    // The pair's pie chart, at their own place, over the centre symbol drawn there.
+    let centre = Rgba::rgb(20, 20, 220);
+    let d = Displacement { distance: 20.0, centre: Some(centre), centre_size: 12.0, ring: None, gap: 40.0, ..Displacement::default() };
+    let mut m = points(&[0.0, 0.0], d);
+    let magenta = Rgba::rgb(230, 0, 230);
+    m.layers[0].diagram = Some(rustgis_map::DiagramSettings {
+        kind: rustgis_map::DiagramKind::Pie,
+        categories: vec![rustgis_map::DiagramCategory { field: "n".into(), colour: magenta }],
+        size: rustgis_map::DiagramSize::Fixed(8.0),
+        start_angle: 0.0,
+        background: None,
+        stroke: rustgis_map::DiagramSettings::default_stroke(),
+        stroke_width: 0.75,
+        labels: rustgis_map::DiagramLabel::None,
+    });
+    let v = view(10.0);
+    m.camera = v.camera;
+    let r = render(&mut m, &v).unwrap();
+    let c = at(&r, (0.0, 0.0));
+    assert!(like(c, magenta), "the middle shows {c:?}, not the chart");
+}
+
+#[test]
 fn a_tilted_view_with_a_reference_scale_draws_the_places_where_a_click_finds_them() {
     let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
     let mut m = points(&[-1.0, 1.0], d);

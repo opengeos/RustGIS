@@ -108,6 +108,19 @@ fn a_hand_edited_displacement_out_of_range_is_a_coded_loss_on_open() {
             && t.contains("the displacement's distance, ring width, gap or center size is out of range")),
         "{said:?}"
     );
+    // Under clusters or a heat map, which draw in its place, nothing is held: nothing is said.
+    for over in [serde_json::to_value(rustgis_map::effects::Cluster::default()).unwrap(), json!(null)] {
+        let mut text = text.clone();
+        let a = &mut text["maps"][0]["layers"][0]["aggregation"];
+        if over.is_null() {
+            a["heat"] = serde_json::to_value(rustgis_map::effects::HeatMap::default()).unwrap();
+        } else {
+            a["cluster"] = over;
+        }
+        let mut p = Project::from_json(&text.to_string()).unwrap();
+        let said: Vec<_> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+        assert!(!said.iter().any(|t| t.contains("displacement's distance")), "{said:?}");
+    }
 }
 
 #[test]

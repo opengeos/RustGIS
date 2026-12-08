@@ -6628,7 +6628,7 @@ fn render_frame(
             None => e.intersects(&ctx.cull),
         };
         // An extruded layer's diagrams, drawn on a sheet of their own until the spool has drawn its
-        // polygons.
+        // polygons, and a displaced layer's until its displaced points are drawn.
         let mut extruded_charts: Option<Canvas> = None;
         // Its label candidates, kept for a frame keeping pictures (a layer read from its source has
         // no look to tell they still stand): taken from a kept frame of the same view when the layer
@@ -7129,7 +7129,19 @@ fn render_frame(
                     // Not on an extruded layer in the tilt drape: at rest the tilted view stands
                     // its polygons up and shows no chart, so a moving view shows none either.
                     let tilted_extrusion = extrude.is_some() && matches!(labels_to, Labels::Shared);
-                    if !tilted_extrusion {
+                    if !tilted_extrusion && layer.displacement().is_some() {
+                        // Over the displaced points' symbols, which are drawn once all the layer's
+                        // points are in: on a sheet of their own laid over them then.
+                        if extruded_charts.is_none() && (0..geoms.len()).any(|row| chart_at(row).is_some()) {
+                            extruded_charts = Some(
+                                dest.sub(dest.width(), dest.height())
+                                    .ok_or_else(|| rustgis_data::DataError::Format("cannot allocate the layer's diagrams".into()))?,
+                            );
+                        }
+                        if let Some(sheet) = &mut extruded_charts {
+                            draw_diagrams(sheet);
+                        }
+                    } else if !tilted_extrusion {
                         draw_diagrams(dest);
                     }
                     dest.end_bands();
@@ -7157,6 +7169,11 @@ fn render_frame(
                     };
                     let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
                     draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room);
+                    // The layer's diagrams over them.
+                    if let Some(sheet) = extruded_charts.take() {
+                        let dest = if direct { &mut pm } else { &mut target };
+                        dest.place(sheet, Transform::identity(), 1.0, rustgis_map::effects::Blend::Normal, None);
+                    }
                     cpu_dirty = true;
                     layer_drew = true;
                 }
@@ -8912,7 +8929,8 @@ fn render_frame(
             *failed_source = Some(layer.instance_id());
             return None;
         }
-        if let Some(sheet) = extruded_charts {
+        // A displaced layer's diagrams go over its displaced points, below.
+        if let Some(sheet) = extruded_charts.take_if(|_| layer.displacement().is_none()) {
             let dest = if direct { &mut pm } else { &mut target };
             dest.place(sheet, Transform::identity(), 1.0, rustgis_map::effects::Blend::Normal, None);
         }
@@ -8933,6 +8951,11 @@ fn render_frame(
                 };
                 let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
                 draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room);
+                // The layer's diagrams over them.
+                if let Some(sheet) = extruded_charts.take() {
+                    let dest = if direct { &mut pm } else { &mut target };
+                    dest.place(sheet, Transform::identity(), 1.0, rustgis_map::effects::Blend::Normal, None);
+                }
                 cpu_dirty = true;
                 layer_drew = true;
             }
