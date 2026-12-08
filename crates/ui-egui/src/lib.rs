@@ -8930,9 +8930,6 @@ impl RustGisApp {
                 mapview::show(self, ui);
             });
         }
-        if self.definition_query_count.as_ref().is_some_and(|(pass, _)| *pass != ctx.cumulative_pass_nr()) {
-            self.definition_query_count = None;
-        }
         // Text typed into a text graphic's field the Format pane no longer shows.
         graphicformat::save_draft(self);
         dialogs::show(self, &ctx);
@@ -8944,6 +8941,11 @@ impl RustGisApp {
         table::show_window(self, &ctx);
         layoutview::show_window(self, &ctx);
         panewindow::show(self, &ctx);
+        // After every place the Layer Properties pane is drawn, its window included: a count no
+        // pane drew this frame is dropped.
+        if self.definition_query_count.as_ref().is_some_and(|(pass, _)| *pass != ctx.cumulative_pass_nr()) {
+            self.definition_query_count = None;
+        }
         // Text typed into a layout element's field the Format pane no longer shows: after the
         // layout's window, which draws that pane beside the sheet while the layout is in it.
         layoutview::save_drafts(self);

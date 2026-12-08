@@ -144,17 +144,25 @@ const _: () = assert!(COUNT == 18);
 
 /// `ui.pane.window {"pane": …, "detached": …}`; without `"detached"`, the other of the two.
 pub(crate) fn command(app: &mut RustGisApp, params: &Value) -> Result<(), String> {
+    let given = params.get("pane").and_then(Value::as_str).unwrap_or_default();
+    let found = PANES.iter().position(|(_, key)| key.strip_prefix("pane.").is_some_and(|n| n.eq_ignore_ascii_case(given)));
+    // `{"close": true}` closes the pane, in its window or as its tab, as its own command does.
+    if let Some(i) = found
+        && params.get("close").and_then(Value::as_bool) == Some(true)
+    {
+        crate::panes::close_pane_of(app, crate::panes::right_title(PANES[i].0).1);
+        return Ok(());
+    }
     if app.chrome.is_some() {
         return Err(tl!("A pane goes to a window of its own only in the desktop interface.").to_string());
     }
-    let given = params.get("pane").and_then(Value::as_str).unwrap_or_default();
     // The AI Assistant's pane goes nowhere while its extension is off, as its own command says.
     if given.eq_ignore_ascii_case("Assistant")
         && let Some(why) = app.session.extensions().blocks(crate::panes::right_title(RightPane::Assistant).1)
     {
         return Err(why);
     }
-    let Some(i) = PANES.iter().position(|(_, key)| key.strip_prefix("pane.").is_some_and(|n| n.eq_ignore_ascii_case(given))) else {
+    let Some(i) = found else {
         let names: Vec<&str> = PANES.iter().filter_map(|(_, key)| key.strip_prefix("pane.")).collect();
         return Err(crate::i18n::fmt("\"pane\" is one of {names}", &[("names", &names.join(", "))]));
     };

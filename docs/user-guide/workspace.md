@@ -629,8 +629,12 @@ monitor: a system window on the desktop, a window inside the app in the browser.
 the right pane, and with no other tab open the map takes the room. Several panes can be out at
 once, each in its own window. It is the same pane, not a copy: a symbology change made in its
 window shows on the map at once. **Attach**, at the top of the window, or closing the window, puts
-the pane back as a tab, where it was among the others (last, after a restart). Closing the pane
-(its command with `{"close": true}`) closes its window, with no tab. `ui.pane.window` does either:
+the pane back as a tab, at the place its tab had when it left (last, after a restart). With
+several panes out, the place is counted among the tabs open when each left, so panes put back
+one by one can come back in another order. Closing the pane (its command, or `ui.pane.window`,
+with `{"close": true}`) closes its window, with no tab. The tab strip's **Close**, **Close
+Others**, **Close All** and the × at its end close tabs: a pane in its window stays out, and
+closes with its window. `ui.pane.window` does either:
 `{"pane": "Symbology", "detached": true}` or `false`, and without `"detached"` the other of the
 two. The panes that go to a window are **AI Assistant** (`Assistant`), **Symbology**,
 **Labeling**, **Tools** (`Geoprocessing`), **Layer Properties** (`LayerProperties`),

@@ -125,6 +125,7 @@ fn run(h: &mut Harness<'static, RustGisApp>, id: &str, params: Value) {
 
 const BOOKMARKS: usize = 6;
 const HISTORY: usize = 5;
+const LAYER_PROPERTIES: usize = 4;
 /// The Bookmarks pane's filter box, drawn wherever the pane is.
 const FILTER: &str = "Filter bookmarks";
 
@@ -371,4 +372,65 @@ fn the_file_menu_hides_the_panes_windows_as_it_does_the_right_pane() {
     h.state_mut().ui.backstage = false;
     steps(&mut h);
     assert!(WINDOWS.with_borrow(|w| w.passes.get(&viewport::<BOOKMARKS>()).copied()) > passes);
+}
+
+#[test]
+fn the_window_command_with_close_closes_the_pane_wherever_it_is() {
+    for system in [true, false] {
+        let mut h = harness(system);
+        // As its tab: closed, not sent to a window.
+        run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "close": true}));
+        assert!(!h.state().ui.pane_out(RightPane::Bookmarks));
+        assert_eq!(h.state().ui.right_open, vec![RightPane::History]);
+        // In its window: the window closes with it, and no tab comes back.
+        h.state_mut().ui.open_right(RightPane::Bookmarks);
+        run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
+        run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "close": true}));
+        assert!(!h.state().ui.pane_out(RightPane::Bookmarks));
+        assert_eq!(h.state().ui.right_open, vec![RightPane::History]);
+    }
+}
+
+#[test]
+fn a_query_counted_in_its_window_lands() {
+    for system in [true, false] {
+        WINDOWS.take();
+        if system {
+            system_windows();
+        }
+        let mut app = RustGisApp::with_sample();
+        let id = app.session.map().layers.iter().find(|l| l.name == "Countries").unwrap().id;
+        app.session.map_mut().layer_mut(id).unwrap().definition_query = Some("pop_est > 100000000".into());
+        app.run("ui.pane.layerProperties", json!({"layer": id, "tab": "query"})).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 860.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.ctx.set_embed_viewports(!system);
+        // Out after the main window has had passes of its own: the window counts its passes apart.
+        h.run_steps(5);
+        h.state_mut().run("ui.pane.window", json!({"pane": "LayerProperties", "detached": true})).unwrap();
+        h.run_steps(4);
+        assert!(h.state().ui.pane_out(RightPane::LayerProperties));
+        // The count runs off the frame, and lands while the window is drawn.
+        let total = h.state().session.map().layer(id).unwrap().dataset.features.len();
+        let finished = format!("14 of {total} features match");
+        let shown = |h: &Harness<'static, RustGisApp>| {
+            let mut all = drawn_in(viewport::<LAYER_PROPERTIES>());
+            all.extend(drawn_in_main(h));
+            all.contains(&finished)
+        };
+        for _ in 0..400 {
+            if shown(&h) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the count runs off the frame
+            h.step();
+        }
+        assert!(shown(&h), "the count lands, system windows: {system}");
+    }
 }
