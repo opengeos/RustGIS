@@ -136,13 +136,13 @@ type Rings = std::sync::Arc<Vec<Vec<(f32, f32)>>>;
 fn world() -> Rings {
     use rustgis_engine::sample::{COUNTRIES, Detail, View as Worldview, text, worldview};
     static WORLD: std::sync::Mutex<Option<((usize, usize), Rings)>> = std::sync::Mutex::new(None);
-    let text = text(Worldview::new(worldview(), Detail::Simplified)).unwrap_or(COUNTRIES);
-    let key = (text.as_ptr() as usize, text.len());
+    let source = text(Worldview::new(worldview(), Detail::Simplified)).unwrap_or(COUNTRIES);
+    let key = (source.as_ptr() as usize, source.len());
     let mut held = WORLD.lock().unwrap_or_else(|e| e.into_inner());
     match &*held {
         Some((k, rings)) if *k == key => rings.clone(),
         _ => {
-            let rings = Rings::new(rings_of(text));
+            let rings = Rings::new(rings_of(source));
             *held = Some((key, rings.clone()));
             rings
         }
@@ -159,20 +159,20 @@ fn area_fill(t: &Tokens) -> Color32 {
 
 /// Paints `points` as lines, cut where they go over the horizon.
 fn paint_path(painter: &egui::Painter, view: &View, points: impl Iterator<Item = (f64, f64)>, stroke: Stroke) {
-    let mut run: Vec<Pos2> = Vec::new();
+    let mut visible: Vec<Pos2> = Vec::new();
     for (lon, lat) in points {
         match view.project(lon, lat) {
-            Some(p) => run.push(p),
+            Some(p) => visible.push(p),
             None => {
-                if run.len() > 1 {
-                    painter.add(Shape::line(std::mem::take(&mut run), stroke));
+                if visible.len() > 1 {
+                    painter.add(Shape::line(std::mem::take(&mut visible), stroke));
                 }
-                run.clear();
+                visible.clear();
             }
         }
     }
-    if run.len() > 1 {
-        painter.add(Shape::line(run, stroke));
+    if visible.len() > 1 {
+        painter.add(Shape::line(visible, stroke));
     }
 }
 
@@ -247,7 +247,9 @@ pub(super) fn paint_globe(painter: &egui::Painter, rect: Rect, globe: &Globe, bo
         painter.add(Shape::mesh(mesh));
         let stroke = Stroke::new(1.8, t.accent);
         let edge = outline(b, step);
-        let ring: Vec<Option<Pos2>> = edge.iter().map(|&(l, p)| view.project(l, p)).collect();
+        let mut ring: Vec<Option<Pos2>> = edge.iter().map(|&(l, p)| view.project(l, p)).collect();
+        // The outline ends on its first point, which `closed_line` closes by itself.
+        ring.pop();
         if ring.iter().all(Option::is_some) {
             // Whole on the near side: a closed shape, so its first corner is joined like the others.
             painter.add(Shape::closed_line(ring.into_iter().flatten().collect(), stroke));
@@ -408,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn the_land_lines_follow_the_worldview_in_use_and_are_read_again_only_when_it_changes() {
+    fn the_land_lines_are_read_once_for_a_worldview_and_parsed_as_its_geojson_gives_them() {
         let first = world();
         assert!(std::sync::Arc::ptr_eq(&first, &world()), "the same worldview reads the text once");
         let ring = |text: &str| rings_of(text);
