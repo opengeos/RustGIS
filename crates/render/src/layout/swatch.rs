@@ -264,7 +264,9 @@ pub(super) fn stacked_swatch(
         }
         let ordered: Vec<rustgis_map::LineStroke> = ordered.into_iter().map(|(_, st)| st).collect();
         let part: Vec<Coord> = swatch_line(cell, across).into_iter().map(at).collect();
-        crate::stroke_paths::Paths::default().draw(&ctx, pm, &[part], s, &ordered);
+        if crate::stroke_paths::Paths::default().draw(&ctx, pm, &[part], s, &ordered) {
+            crate::approximations::marks_capped();
+        }
     } else if let Some(points) = swatch_corners(cell, across) {
         let ring: Vec<Coord> = points.iter().chain(points.first()).copied().map(at).collect();
         ctx.filled(pm, &[vec![ring]], s, fills);

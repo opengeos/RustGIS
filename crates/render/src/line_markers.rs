@@ -10,8 +10,8 @@ use tiny_skia::{FillRule, LineCap, Path, PathBuilder, Stroke, Transform};
 use crate::{marker_path, marker_reach, paint};
 
 /// The most marks one stroke draws on one feature, so an interval far shorter than the line
-/// seen whole can't take the time.
-const MAX_MARKS: usize = 20_000;
+/// seen whole can't take the time. Marks left out past it are said ([`draw`]).
+pub(crate) const MAX_MARKS: usize = 20_000;
 
 /// A part of a line in device pixels, and how far along it each vertex is. Vertices on top of the
 /// one before are left out, so every segment has a direction.
@@ -143,17 +143,32 @@ impl Window {
 /// there. At most `room`, and only those in `near`; at every interval, without visiting the
 /// segments outside it.
 fn places(run: &Run, m: &LineMarkers, ppp: f64, near: Window, room: usize) -> Vec<((f64, f64), (f64, f64))> {
-    places_but(run, m, ppp, near, None, room)
+    places_but(run, m, ppp, near, None, room).0
 }
 
-/// [`places`], but for those in `but`.
-fn places_but(run: &Run, m: &LineMarkers, ppp: f64, near: Window, but: Option<Window>, room: usize) -> Vec<((f64, f64), (f64, f64))> {
+/// [`places`], but for those in `but`; and whether a mark that shows was left out, the room
+/// taken (#4079). The places stop at the first such mark: past the room, only one more of each
+/// segment is looked at, those in `but` skipped at once.
+fn places_but(
+    run: &Run,
+    m: &LineMarkers,
+    ppp: f64,
+    near: Window,
+    but: Option<Window>,
+    room: usize,
+) -> (Vec<((f64, f64), (f64, f64))>, bool) {
     let mut out = Vec::new();
     let len = run.len();
     let along = f64::from(m.offset_along) * ppp;
-    let push = |out: &mut Vec<_>, p: ((f64, f64), (f64, f64))| {
-        if out.len() < room && near.contains(p.0) && !but.is_some_and(|b| b.contains(p.0)) {
-            out.push(p);
+    let shows = |p: (f64, f64)| near.contains(p) && !but.is_some_and(|b| b.contains(p));
+    let mut capped = false;
+    let push = |out: &mut Vec<_>, capped: &mut bool, p: ((f64, f64), (f64, f64))| {
+        if shows(p.0) {
+            if out.len() < room {
+                out.push(p);
+            } else {
+                *capped = true;
+            }
         }
     };
     let last = run.pts.len().saturating_sub(1);
@@ -169,16 +184,29 @@ fn places_but(run: &Run, m: &LineMarkers, ppp: f64, near: Window, but: Option<Wi
             let Some((t0, t1)) = near.meets(*a, *b) else { continue };
             let (from, to) = (d0 + (d1 - d0) * t0, d0 + (d1 - d0) * t1);
             let mut k = ((from - along) / step).ceil().max(0.0);
+            // Each mark on one segment: past its end it's the next one's (the last keeps its end).
+            let past = |d: f64| d > to || (d == *d1 && i + 1 < last);
             while out.len() < room {
                 let d = along + k * step;
-                // Each mark on one segment: past its end it's the next one's (the last keeps its end).
-                if d > to || (d == *d1 && i + 1 < last) {
+                if past(d) {
                     break;
                 }
                 let (p, dir) = run.at_dist(d);
                 let dir = if stretch > 0.0 { run.averaged(d, stretch) } else { dir };
-                push(&mut out, (p, dir));
+                push(&mut out, &mut capped, (p, dir));
                 k += 1.0;
+            }
+            // The room taken: the next mark of the segment that shows is left out. One in `but`
+            // jumps to the first past the segment's stretch in it.
+            if out.len() >= room {
+                let d = along + k * step;
+                if let Some((_, t)) = but.filter(|w| !past(d) && w.contains(run.at_dist(d).0)).and_then(|w| w.meets(*a, *b)) {
+                    k = k.max(((d0 + (d1 - d0) * t - along) / step).floor() + 1.0);
+                }
+                let d = along + k * step;
+                if !past(d) && shows(run.at_dist(d).0) {
+                    return (out, true);
+                }
             }
         }
     }
@@ -189,27 +217,31 @@ fn places_but(run: &Run, m: &LineMarkers, ppp: f64, near: Window, but: Option<Wi
                 continue;
             }
             let (Some(p), Some(d)) = (run.pts.get(i), run.at.get(i)) else { continue };
-            if along == 0.0 { push(&mut out, (*p, run.vertex_dir(i))) } else { push(&mut out, run.at_dist(d + along)) }
+            if along == 0.0 {
+                push(&mut out, &mut capped, (*p, run.vertex_dir(i)))
+            } else {
+                push(&mut out, &mut capped, run.at_dist(d + along))
+            }
         }
     }
     // A first or last vertex already marked as a vertex isn't marked again.
     if m.at.has(Placements::FIRST) && !vertices {
-        push(&mut out, run.at_dist(along));
+        push(&mut out, &mut capped, run.at_dist(along));
     }
     if m.at.has(Placements::LAST) && !vertices {
         let (p, dir) = run.at_dist(len - along);
-        push(&mut out, (p, if along == 0.0 { run.dir(last.saturating_sub(1)) } else { dir }));
+        push(&mut out, &mut capped, (p, if along == 0.0 { run.dir(last.saturating_sub(1)) } else { dir }));
     }
     if m.at.has(Placements::MIDDLE) {
-        push(&mut out, run.at_dist(len / 2.0 + along));
+        push(&mut out, &mut capped, run.at_dist(len / 2.0 + along));
     }
     if m.at.has(Placements::SEGMENT_MIDDLES) {
         for i in 0..last {
             let (Some(d0), Some(d1)) = (run.at.get(i), run.at.get(i + 1)) else { continue };
-            push(&mut out, run.at_dist((d0 + d1) / 2.0 + along));
+            push(&mut out, &mut capped, run.at_dist((d0 + d1) / 2.0 + along));
         }
     }
-    out
+    (out, capped)
 }
 
 /// The part of a `w` by `h` picture's surroundings, in device pixels, where a mark of `m` may
@@ -253,13 +285,16 @@ pub(crate) enum Pass {
 /// doesn't decode is drawn as a circle. In the [`Pass::Halo`] (a selected line's halo, drawn under
 /// its strokes), an image draws only a frame in its outline's colour, the image itself coming with
 /// the strokes.
+///
+/// Gives whether marks that show were left out past [`MAX_MARKS`] (#4079): on the map, or past its
+/// edge where they cast its drop shadow.
 #[expect(clippy::too_many_arguments, reason = "the marks, the stroke they come with and the pass they are drawn in")]
-pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], m: &LineMarkers, color: Rgba, width: f32, offset: f32, ppp: f32, pass: Pass) {
+pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], m: &LineMarkers, color: Rgba, width: f32, offset: f32, ppp: f32, pass: Pass) -> bool {
     let picture = drawn_picture(m);
     let outline = m.outline.filter(|c| c.a() > 0 && width > 0.0);
     let hash = matches!(m.mark, LineMark::Hash);
     if picture.is_none() && ((hash && (width <= 0.0 || color.a() == 0)) || (!hash && color.a() == 0 && outline.is_none())) {
-        return;
+        return false;
     }
     let size = m.size.max(0.0) * ppp;
     // The mark at the origin, the line running along x: a marker, or a hash mark across it.
@@ -272,7 +307,7 @@ pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], m: &LineMarkers, color: Rgba, 
             pb.finish()
         }
     };
-    let Some(shape) = shape else { return };
+    let Some(shape) = shape else { return false };
     let stroke = Stroke { width: (width * ppp).max(crate::MIN_STROKE_PX), line_cap: LineCap::Butt, ..Stroke::default() };
     let offset = f64::from(offset * ppp);
     let near = draw_window(m, width, (offset / f64::from(ppp)) as f32, ppp, (f64::from(pm.width()), f64::from(pm.height())));
@@ -288,12 +323,17 @@ pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], m: &LineMarkers, color: Rgba, 
     // their shadow, with what's left.
     let windows = [(near, None), (padded, Some(near))];
     let mut room = MAX_MARKS;
+    // Whether marks that show were left out. With no room left, the places still look for one,
+    // stopping at the first.
+    let mut capped = false;
     for (window, but) in windows.into_iter().take(if past.is_none() { 1 } else { 2 }) {
         for run in runs {
-            if room == 0 {
+            if capped {
                 break;
             }
-            for ((x, y), (dx, dy)) in places_but(run, m, f64::from(ppp), window, but, room) {
+            let (places, left_out) = places_but(run, m, f64::from(ppp), window, but, room);
+            capped |= left_out;
+            for ((x, y), (dx, dy)) in places {
                 room = room.saturating_sub(1);
                 // Shifted to the right of the line's direction (on screen, y down).
                 let (x, y) = (x - dy * offset, y + dx * offset);
@@ -326,6 +366,7 @@ pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], m: &LineMarkers, color: Rgba, 
             }
         }
     }
+    capped
 }
 
 /// How far from a line (points) its stacked `strokes` reach, for culling. A stroke: four times its
@@ -438,6 +479,91 @@ mod tests {
         // And however many show, no more than the room.
         let all = places(&r, &m, 1.0, ALL, MAX_MARKS);
         assert_eq!(all.len(), MAX_MARKS);
+    }
+
+    /// The places say a mark was left out only when one that shows was: not when the room holds
+    /// them all, nor for those in `but`, which are skipped to look past them (#4079).
+    #[test]
+    fn marks_left_out_are_said_only_when_one_shows() {
+        // 101 marks, at 0 to 100.
+        let r = run(&[(0.0, 0.0), (100.0, 0.0)]);
+        let m = LineMarkers { interval: 1.0, ..LineMarkers::default() };
+        let said = |m: &LineMarkers, but: Option<Window>, room: usize| {
+            let (got, capped) = places_but(&r, m, 1.0, ALL, but, room);
+            (got.len(), capped)
+        };
+        assert_eq!(said(&m, None, 101), (101, false));
+        assert_eq!(said(&m, None, 100), (100, true));
+        // Those from 50 to 80 in `but`: 70 show. Room for 50 leaves those from 81 out.
+        let but = Window { x0: 50.0, y0: -1.0, x1: 80.0, y1: 1.0 };
+        assert_eq!(said(&m, Some(but), 70), (70, false));
+        assert_eq!(said(&m, Some(but), 50), (50, true));
+        // With no room, `but` from 0 to 80 leaves the one at 81 out; `but` over the whole line, none.
+        assert_eq!(said(&m, Some(Window { x0: -1.0, ..but }), 0), (0, true));
+        assert_eq!(said(&m, Some(Window { x0: -1.0, x1: 101.0, ..but }), 0), (0, false));
+        // A mark at a vertex left out is said too.
+        let vertices = LineMarkers { at: Placements::VERTICES, ..LineMarkers::default() };
+        assert_eq!(said(&vertices, None, 1), (1, true));
+        assert_eq!(said(&vertices, None, 2), (2, false));
+    }
+
+    /// The room taken by one part of a line, a mark of the next part left out is said; the room
+    /// taken exactly, nothing is (#4079).
+    #[test]
+    fn a_part_past_the_room_is_said() {
+        // 20,000 vertices on a 100 by 50 pixel grid, half a pixel apart, then a part of two.
+        let full = Run::new((0..20_000).map(|i| (f64::from(i % 200) * 0.5, f64::from(i / 200) * 0.5))).unwrap();
+        let more = run(&[(10.0, 10.0), (20.0, 20.0)]);
+        let m = LineMarkers { at: Placements::VERTICES, ..LineMarkers::default() };
+        let drawn = |runs: &[Run]| {
+            let mut pm = Canvas::new(100, 100).unwrap();
+            draw(&mut pm, runs, &m, Rgba::rgb(200, 0, 0), 0.0, 0.0, 1.0, Pass::Ink)
+        };
+        assert!(!drawn(std::slice::from_ref(&full)));
+        assert!(drawn(&[full, more]));
+    }
+
+    /// A line with more marks in view than a stroke draws is said once for its layer, its lines
+    /// counted; one whose marks all draw says nothing (#4079).
+    #[test]
+    fn marks_past_what_a_stroke_draws_are_said() {
+        use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+        use rustgis_map::{Basemap, Camera, Map, Rgba};
+        // Lines sweeping `n` times across a 120 by 100 point map, 100 points a sweep, between 40
+        // points below its centre and 40 above: 200 marks a sweep, at a mark every half point.
+        let said = |lines: &[u32], levels: bool| {
+            let mut d = Dataset::new("line", GeometryType::Polyline, Vec::new());
+            for &n in lines {
+                let at = |i: u32| (if i.is_multiple_of(2) { -50.0 } else { 50.0 }, f64::from(i) * 80.0 / f64::from(n) - 40.0);
+                let pts = (0..=n).map(at).map(|(x, y)| rustgis_geom::merc_to_lonlat(Coord::new(x * 20.0, y * 20.0))).collect();
+                d.push(Some(Geometry::Line(vec![pts])), Vec::new());
+            }
+            let mut map = Map::new("Map");
+            map.basemap = Basemap::Blank;
+            map.graticule = false;
+            let id = map.add_dataset(d);
+            let marks = LineMarkers { size: 1.0, interval: 0.5, ..LineMarkers::default() };
+            let stroke = LineStroke { color: Some(Rgba::rgb(200, 0, 0)), width: Some(0.0), markers: Some(marks), ..LineStroke::default() };
+            let layer = map.layer_mut(id).unwrap();
+            layer.line_strokes = vec![stroke];
+            if levels {
+                // Two strokes of marks at their own levels, the first line selected: still one
+                // line each, not one a level or a drawing.
+                layer.line_strokes = vec![LineStroke { level: Some(0), ..stroke }, LineStroke { level: Some(1), ..stroke }];
+                layer.stroke_levels = true;
+                layer.selection = vec![0];
+            }
+            let camera = Camera { center: Coord::new(0.0, 0.0), res: 20.0, bearing: 0.0, pitch: 0.0 };
+            let view = crate::View { width: 120.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+            let (_, said) = crate::shadows_said(|| crate::render_pixmap(&mut map, &view).unwrap());
+            said.notices.into_iter().map(|n| n.text).collect::<Vec<_>>()
+        };
+        // 1,000 marks: all drawn.
+        assert_eq!(said(&[5], false), Vec::<String>::new());
+        // Two lines of 25,000 marks and one of 1,000: two lines said, in one notice.
+        let capped = "line: 2 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
+        assert_eq!(said(&[125, 5, 125], false), vec![capped.to_string()]);
+        assert_eq!(said(&[125, 5, 125], true), vec![capped.to_string()]);
     }
 
     #[test]
