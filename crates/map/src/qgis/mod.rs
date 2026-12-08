@@ -823,10 +823,14 @@ impl Style {
             "heat map" => before.heat.is_some() && before.heat != after.heat,
             "point clusters" => before.heat.is_none() && before.cluster.is_some() && before.cluster != after.cluster,
             _ => {
-                before.heat.is_none() && before.cluster.is_none() && before.displacement.is_some() && before.displacement != after.displacement
+                before.heat.is_none()
+                    && before.cluster.is_none()
+                    && before.displacement.is_some()
+                    && before.displacement != after.displacement
             }
         };
-        changed.then(|| format!("the layer's own {kind} settings, which the style's {kind} replaces"))
+        let verb = if kind == "point clusters" { "replace" } else { "replaces" };
+        changed.then(|| format!("the layer's own {kind} settings, which the style's {kind} {verb}"))
     }
 
     /// Checks an applied 2.5D extrusion against the layer it went on: its height field must be
@@ -929,11 +933,7 @@ impl Style {
 
     /// The QGIS renderer its clusters or displacement came from, by name, if either.
     pub fn grouping_renderer(&self) -> Option<&'static str> {
-        if self.cluster.is_some() {
-            Some("point cluster")
-        } else {
-            self.displacement.as_ref().map(|_| "point displacement")
-        }
+        if self.cluster.is_some() { Some("point cluster") } else { self.displacement.as_ref().map(|_| "point displacement") }
     }
 
     /// Why this style's raster colouring doesn't fit the raster `r` (it reads a band the file

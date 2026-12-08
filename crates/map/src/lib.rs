@@ -4345,8 +4345,14 @@ fn drawn_groups(
     };
     let mut grouping = effects::ClusterGrouping::new(distance * res);
     let mut went: Vec<(usize, usize)> = Vec::new();
+    // A point that draws nothing (a switched-off class's) isn't grouped, as the renderer leaves it.
+    let styler = l.styler(Some(scale));
     for (row, g) in l.projected_cache().iter().enumerate() {
         if rows.get(row) != Some(&true) {
+            continue;
+        }
+        let (sym, strokes) = styler.style(row);
+        if effects::draws_nothing(&sym, &styler.marks(row, strokes)) {
             continue;
         }
         if let Some(k) = g.as_ref().and_then(|g| effects::cluster_point(g)).and_then(|c| grouping.add(c.x, c.y)) {
@@ -4376,7 +4382,6 @@ fn drawn_groups(
             let (_, _, gap, _) = d.drawn();
             // The globe's sizes are relative to its centre of view: any view size does.
             let sphere = globe.map(|f| (f, globe::Globe::new(camera, 1000.0, 1000.0)));
-            let styler = l.styler(Some(scale));
             // Where the query is, in page pixels: on the globe on its screen, else on the camera's
             // ground. None: anywhere (a place the globe doesn't show).
             let page = |c: Coord| match &sphere {

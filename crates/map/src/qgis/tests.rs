@@ -4625,6 +4625,24 @@ fn point_cluster_and_displacement_renderers_are_read() {
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("has no simple marker")), "{t:?}");
     assert!(!t.iter().any(|t| t.contains("four fifths")), "{t:?}");
+    // A number by another expression than the count: written as the count, noted.
+    let text = std::fs::read_to_string(dir.join("renderer-pointCluster.qml"))
+        .unwrap()
+        .replace("value=\"@cluster_size\"", "value=\"@cluster_size * 2\"");
+    let mut report = Report::default();
+    let s = read_style(&text, "points", &mut report).unwrap();
+    assert_eq!(s.cluster.unwrap().count, Some(Rgba::rgb(255, 255, 255)));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("text by the expression `@cluster_size * 2`, written as the number of points")), "{t:?}");
+    // A circle's size that isn't a number: QGIS's default, noted as such (not as map units).
+    let text = std::fs::read_to_string(dir.join("renderer-pointCluster-symbol-mm.qml"))
+        .unwrap()
+        .replace("<Option name=\"size\" type=\"QString\" value=\"6\"/>", "<Option name=\"size\" type=\"QString\" value=\"six\"/>");
+    let mut report = Report::default();
+    let s = read_style(&text, "points", &mut report).unwrap();
+    assert!(near(s.cluster.unwrap().size, 4.0 * PT_PER_MM));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("cluster symbol's size that isn't a number, taken as QGIS's default 4 mm")), "{t:?}");
     // Its settings: 5 mm apart, a 6 mm circle without an outline, the number in yellow.
     let (s, _) = read("renderer-pointCluster-symbol-mm.qml");
     let c = s.cluster.clone().unwrap();
@@ -4659,7 +4677,10 @@ fn point_cluster_and_displacement_renderers_are_read() {
 
     // On a point layer, in place of its heat map (its bins kept); on another, the renderer inside.
     let mut l = points_in(rustgis_data::raster::Crs::LonLat);
-    l.aggregation = Some(crate::effects::Aggregation { heat: Some(crate::effects::HeatMap::default()), ..crate::effects::Aggregation::bins(false, 30.0) });
+    l.aggregation = Some(crate::effects::Aggregation {
+        heat: Some(crate::effects::HeatMap::default()),
+        ..crate::effects::Aggregation::bins(false, 30.0)
+    });
     assert_eq!(
         s.replaced_effect(&l).as_deref(),
         Some("the layer's heat map, which the style's point displacement takes the place of (its settings aren't kept)")

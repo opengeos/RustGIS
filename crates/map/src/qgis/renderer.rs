@@ -414,7 +414,9 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
             let shown: String = field.chars().take(40).collect();
             note(
                 NoteKind::Skipped,
-                format!("its point displacement labels of `{shown}` beside each displaced point (the layer's own labels stay at each point's place)"),
+                format!(
+                    "its point displacement labels of `{shown}` beside each displaced point (the layer's own labels stay at each point's place)"
+                ),
             );
         }
         style.displacement = Some(d);
@@ -447,38 +449,41 @@ fn grouping_distance(r: Node, what: &str, note: &mut impl FnMut(NoteKind, String
             };
             note(
                 NoteKind::Approximated,
-                format!("its {what} distance in {unit}, taken as QGIS's default 3 mm on the page (RustGIS groups points by where they are drawn)"),
+                format!(
+                    "its {what} distance in {unit}, taken as QGIS's default 3 mm on the page (RustGIS groups points by where they are drawn)"
+                ),
             );
             return 3.0 * PT_PER_MM;
         }
     };
     if !(lo..=hi).contains(&pt) {
-        note(
-            NoteKind::Approximated,
-            format!("its {what} distance of {} points, held to RustGIS's {lo} to {hi}", shown_points(pt)),
-        );
+        note(NoteKind::Approximated, format!("its {what} distance of {} points, held to RustGIS's {lo} to {hi}", shown_points(pt)));
     }
     pt.clamp(lo, hi)
 }
 
 /// A marker symbol's enabled layers (as [`super::symbol::read`] takes them) and its opacity.
 fn marker_layers<'a, 'i>(sym: Node<'a, 'i>) -> (Vec<Node<'a, 'i>>, f32) {
-    // All of them, each only counted past the first few (those past are noted with the rest).
+    // All of its enabled layers; the callers note those they don't draw.
     let layers = sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).collect();
     let alpha = sym.attribute("alpha").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
     (layers, alpha)
 }
 
 /// The size in RustGIS points of a simple or font marker's settings `p` (QGIS's 2 mm where it
-/// has none); `None` in map units or metres, which have no fixed size on the page.
-fn marker_size(p: &[(String, String)]) -> Option<f64> {
-    let v = super::prop(p, "size").map_or(Some(2.0), |v| v.trim().parse::<f64>().ok().filter(|v| v.is_finite()))?;
+/// has none); else why it has none, for a note: a size in map units or metres, which have no
+/// fixed size on the page, or one that isn't a number.
+fn marker_size(p: &[(String, String)]) -> Result<f64, &'static str> {
+    let v = match super::prop(p, "size") {
+        None => 2.0,
+        Some(v) => v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or("that isn't a number")?,
+    };
     match super::prop(p, "size_unit").map(str::trim).unwrap_or("MM") {
-        "MM" => Some(v * crate::layout::PT_PER_MM),
-        "Point" => Some(v * 96.0 / 72.0),
-        "Pixel" => Some(v),
-        "Inch" => Some(v * 96.0),
-        _ => None,
+        "MM" => Ok(v * crate::layout::PT_PER_MM),
+        "Point" => Ok(v * 96.0 / 72.0),
+        "Pixel" => Ok(v),
+        "Inch" => Ok(v * 96.0),
+        _ => Err("in map units"),
     }
 }
 
@@ -495,21 +500,27 @@ fn faded(c: crate::Rgba, alpha: f32) -> crate::Rgba {
 
 /// A cluster's symbol (`sym`) into `c`: its first simple marker as the circle (its size, fill and
 /// outline colour) and a font marker writing `@cluster_size` as the number's colour; another
-/// layer, another shape, or a number not written so, noted.
+/// layer, another shape, a number of another size or by another expression (RustGIS writes the
+/// count), noted.
 fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl FnMut(NoteKind, String)) {
     let (layers, alpha) = marker_layers(sym);
     let mut circle = None;
     let mut count = None;
     let mut others = 0;
     for l in &layers {
+        // The expression its characters are written by, where it writes the number of points.
         let writes_count = || {
             super::symbol::active_properties_in(*l, "data_defined_properties")
                 .into_iter()
-                .any(|(name, p)| name == "char" && super::symbol::property_text(p).is_some_and(|t| t.contains("@cluster_size")))
+                .filter(|(name, _)| *name == "char")
+                .find_map(|(_, p)| super::symbol::property_text(p).filter(|t| t.contains("@cluster_size")))
         };
         match l.attribute("class") {
             Some("SimpleMarker") if circle.is_none() => circle = Some(super::props(*l)),
-            Some("FontMarker") if count.is_none() && writes_count() => count = Some(super::props(*l)),
+            Some("FontMarker") if count.is_none() => match writes_count() {
+                Some(e) => count = Some((super::props(*l), e)),
+                None => others += 1,
+            },
             _ => others += 1,
         }
     }
@@ -531,22 +542,32 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
             };
             let (lo, hi) = crate::effects::CLUSTER_SIZE_POINTS;
             match marker_size(p) {
-                Some(s) => {
+                Ok(s) => {
                     if !(lo..=hi).contains(&s) {
-                        note(NoteKind::Approximated, format!("its cluster symbol's size of {} points, held to RustGIS's {lo} to {hi}", shown_points(s)));
+                        note(
+                            NoteKind::Approximated,
+                            format!("its cluster symbol's size of {} points, held to RustGIS's {lo} to {hi}", shown_points(s)),
+                        );
                     }
                     c.size = s.clamp(lo, hi);
                 }
-                None => note(NoteKind::Approximated, "its cluster symbol's size in map units, taken as QGIS's default 4 mm".into()),
+                Err(why) => note(NoteKind::Approximated, format!("its cluster symbol's size {why}, taken as QGIS's default 4 mm")),
             }
         }
-        None => note(NoteKind::Approximated, "its cluster symbol, which has no simple marker: drawn as a circle in RustGIS's colours".into()),
+        None => {
+            note(NoteKind::Approximated, "its cluster symbol, which has no simple marker: drawn as a circle in RustGIS's colours".into())
+        }
     }
-    if let Some(p) = &count {
+    if let Some((p, expression)) = &count {
         c.count = Some(faded(super::prop(p, "color").and_then(super::color).unwrap_or(crate::Rgba::rgb(0, 0, 0)), alpha));
         // RustGIS writes it at four fifths of the circle as drawn, as QGIS's default symbol does.
-        if marker_size(p).is_none_or(|s| (s / c.size - 0.8).abs() > 0.1) {
+        if !marker_size(p).is_ok_and(|s| (s / c.size - 0.8).abs() <= 0.1) {
             note(NoteKind::Approximated, "its cluster symbol's number, written at four fifths of the circle's size".into());
+        }
+        // Only the number itself, as QGIS's default symbol writes it.
+        if expression.trim() != "@cluster_size" {
+            let shown: String = expression.trim().chars().take(80).collect();
+            note(NoteKind::Approximated, format!("its cluster symbol's text by the expression `{shown}`, written as the number of points"));
         }
     }
     if others > 0 {
@@ -574,19 +595,25 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
         note(NoteKind::Approximated, format!("its point displacement centre symbol's {shown} shape, drawn as a circle"));
     }
     d.centre = Some(faded(super::prop(&p, "color").and_then(super::color).unwrap_or(crate::Rgba::rgb(255, 0, 0)), alpha));
-    let outline = super::prop(&p, "outline_color").and_then(super::color).filter(|_| super::prop(&p, "outline_style").map(str::trim) != Some("no"));
+    let outline =
+        super::prop(&p, "outline_color").and_then(super::color).filter(|_| super::prop(&p, "outline_style").map(str::trim) != Some("no"));
     if outline.is_some_and(|o| o != crate::Rgba::rgb(35, 35, 35)) {
         note(NoteKind::Approximated, "its point displacement centre symbol's outline, drawn dark grey".into());
     }
     let hi = crate::effects::DISPLACEMENT_CENTRE_POINTS;
     match marker_size(&p) {
-        Some(s) => {
+        Ok(s) => {
             if !(0.0..=hi).contains(&s) {
-                note(NoteKind::Approximated, format!("its point displacement centre symbol's size of {} points, held to RustGIS's 0 to {hi}", shown_points(s)));
+                note(
+                    NoteKind::Approximated,
+                    format!("its point displacement centre symbol's size of {} points, held to RustGIS's 0 to {hi}", shown_points(s)),
+                );
             }
             d.centre_size = s.clamp(0.0, hi);
         }
-        None => note(NoteKind::Approximated, "its point displacement centre symbol's size in map units, taken as QGIS's default 2 mm".into()),
+        Err(why) => {
+            note(NoteKind::Approximated, format!("its point displacement centre symbol's size {why}, taken as QGIS's default 2 mm"))
+        }
     }
 }
 

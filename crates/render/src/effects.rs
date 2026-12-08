@@ -214,7 +214,8 @@ impl ClusterGroups {
     /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates (those of
     /// `geoms`, or on the globe, where `geoms` are in longitude/latitude, those `plane` projects
     /// them to): each point that joins another is left out of `rows`, so the layer draws only
-    /// those alone. `fill` gives a row's colour, `selected` whether it is selected.
+    /// those alone. `fill` gives a row's colour, none for a row that draws nothing (not grouped:
+    /// [`rustgis_map::effects::draws_nothing`]), `selected` whether it is selected.
     ///
     /// A layer read in parts groups each part's points with the clusters before it: a point
     /// alone in its part, drawn with it, that a later part's point joins stays drawn, under its
@@ -225,7 +226,7 @@ impl ClusterGroups {
         rows: &mut [bool],
         distance: f64,
         plane: Option<&rustgis_map::projection::Flat>,
-        fill: impl Fn(usize) -> Rgba,
+        fill: impl Fn(usize) -> Option<Rgba>,
         selected: impl Fn(usize) -> bool,
     ) {
         if self.grouping.is_none() {
@@ -247,6 +248,7 @@ impl ClusterGroups {
             if rows.get(row) != Some(&true) || !c.is_finite() {
                 continue;
             }
+            let Some(colour) = fill(row) else { continue };
             // A point that would start a cluster past the limit is left out; one joining a
             // cluster there takes nothing more.
             let may_start = self.room.fits(GROUP_BYTES);
@@ -254,7 +256,6 @@ impl ClusterGroups {
                 self.room.leave_out();
                 continue;
             };
-            let colour = fill(row);
             if k == self.fills.len() {
                 self.room.hold(GROUP_BYTES);
                 self.fills.push(Some(colour));
@@ -376,6 +377,10 @@ impl DisplacedGroups {
                 continue;
             }
             let st = style(row);
+            // One that draws nothing isn't grouped (as clusters leave it out).
+            if rustgis_map::effects::draws_nothing(&st.0, &st.1) {
+                continue;
+            }
             let from = self.styles.len().saturating_sub(DISPLACED_STYLE_LOOKBACK);
             let found = self.styles.iter().skip(from).position(|s| *s == st);
             let style_bytes = if found.is_some() { 0 } else { std::mem::size_of_val(&st) + std::mem::size_of::<LineStroke>() * st.1.len() };
@@ -512,10 +517,11 @@ impl DisplacedGroups {
                 }
             }
             if let Some(fill) = d.centre.filter(|_| centre > 0.0) {
+                // Outlined dark grey, as QGIS's default centre symbol and a cluster's circle are.
                 let s = Symbol {
                     fill,
                     stroke: Rgba::rgb(35, 35, 35),
-                    stroke_width: 0.0,
+                    stroke_width: 0.5,
                     size: centre as f32,
                     marker: rustgis_map::Marker::Circle,
                 };

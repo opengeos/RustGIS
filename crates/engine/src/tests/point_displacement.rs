@@ -241,11 +241,19 @@ fn a_qgis_cluster_or_displacement_style_is_imported() {
     let r = s.run("style.importQgis", &json!({"layer": "Cities", "text": qml("renderer-pointDisplacement-rings-labels.qml")})).unwrap();
     let a = aggregation(&s).unwrap();
     assert!(a.cluster.is_none() && a.displacement.is_some(), "{r}");
-    assert!(r["notes"].to_string().contains("the layer's point clusters, which the style's point displacement takes the place of (their settings aren't kept)"), "{r}");
+    assert!(
+        r["notes"]
+            .to_string()
+            .contains("the layer's point clusters, which the style's point displacement takes the place of (their settings aren't kept)"),
+        "{r}"
+    );
     assert!(r["notes"].to_string().contains("labels of `name` beside each displaced point"), "{r}");
     // Its own displacement, other settings: said.
     let r = s.run("style.importQgis", &json!({"layer": "Cities", "text": qml("renderer-pointDisplacement.qml")})).unwrap();
-    assert!(r["notes"].to_string().contains("the layer's own point displacement settings, which the style's point displacement replaces"), "{r}");
+    assert!(
+        r["notes"].to_string().contains("the layer's own point displacement settings, which the style's point displacement replaces"),
+        "{r}"
+    );
     // Not on a layer of lines: the renderer inside draws it, and what the displacement would draw
     // otherwise isn't said.
     s.map_mut().add_dataset(rustgis_data::Dataset::new("Roads", rustgis_data::GeometryType::Polyline, vec![]));

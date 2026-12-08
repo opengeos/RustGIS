@@ -348,8 +348,6 @@ attempt("heat map renderers", write_heatmaps)
 def write_point_groupings():
     """Point cluster and displacement renderers with their distance, symbols, placement and ring
     set, as QGIS's renderer widgets set them."""
-    from qgis.core import QgsSimpleMarkerSymbolLayer, QgsFontMarkerSymbolLayer
-
     def cluster(r):
         # 5 mm apart; a blue 6 mm circle without an outline, the number in yellow at 4.8 mm.
         r.setTolerance(5)

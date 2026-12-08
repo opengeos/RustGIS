@@ -6849,7 +6849,11 @@ fn render_frame_attempt(
                 // click reaches the points of the circle drawn).
                 let (points, _) = c.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
-                let fill = |r: usize| styler.symbol(r).fill;
+                // A point that draws nothing (a switched-off class's) isn't grouped.
+                let fill = |r: usize| {
+                    let (sym, strokes) = styler.style(r);
+                    (!rustgis_map::effects::draws_nothing(&sym, &styler.marks(r, strokes))).then_some(sym.fill)
+                };
                 clusters.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), fill, |r| {
                     picked.contains(&r)
                 });

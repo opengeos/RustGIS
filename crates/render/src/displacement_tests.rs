@@ -523,7 +523,7 @@ fn past_the_groupings_memory_a_point_still_joins_its_cluster() {
     let mut rows = vec![true; shapes.len()];
     let mut c = effects::ClusterGroups::default();
     effects::GROUPING_LIMIT.with(|l| l.set(Some(effects::GROUP_BYTES)));
-    c.add(&geoms, &mut rows, 5.0, None, |_| Rgba::rgb(0, 0, 0), |_| false);
+    c.add(&geoms, &mut rows, 5.0, None, |_| Some(Rgba::rgb(0, 0, 0)), |_| false);
     effects::GROUPING_LIMIT.with(|l| l.set(None));
     // The cluster at 0 takes the four points near it; the one at 100 would start another.
     assert_eq!(rows, [true, false, false, false, true, false]);
@@ -548,4 +548,33 @@ fn past_the_groupings_memory_a_point_still_joins_its_displaced_group() {
     assert_eq!(moved, [0, 1, 3]);
     assert_eq!(rows, [false, false, true, false, true]);
     assert_eq!(d.room.left_out(), 2);
+}
+
+/// A point that draws nothing (a switched-off class's symbol) isn't grouped, as QGIS groups only
+/// what its renderer draws: its neighbour stays alone in a cluster or a displaced group, and a
+/// clear point of some size is grouped still.
+#[test]
+fn a_point_that_draws_nothing_is_not_grouped() {
+    let at = |x: f64| Geometry::Point(Coord::new(x, 0.0));
+    let shapes = [at(0.0), at(0.5), at(100.0), at(100.5)];
+    let geoms: Vec<Option<&Geometry>> = shapes.iter().map(Some).collect();
+    let clear = Rgba::new(0, 0, 0, 0);
+    let off = Symbol { fill: clear, stroke: clear, stroke_width: 0.0, size: 0.0, marker: Marker::Circle };
+    let see_through = Symbol { size: 4.0, ..off };
+    let shown = Symbol { fill: Rgba::rgb(0, 0, 0), ..see_through };
+    // Row 1 is switched off; row 3 is clear but drawn.
+    let symbol = |r: usize| match r {
+        1 => off,
+        3 => see_through,
+        _ => shown,
+    };
+    let mut rows = vec![true; shapes.len()];
+    let mut c = effects::ClusterGroups::default();
+    c.add(&geoms, &mut rows, 5.0, None, |r| (!rustgis_map::effects::draws_nothing(&symbol(r), &[])).then_some(symbol(r).fill), |_| false);
+    assert_eq!(rows, [true, true, false, false]);
+    let mut rows = vec![true; shapes.len()];
+    let mut d = effects::DisplacedGroups::default();
+    let moved = d.add(&geoms, &mut rows, 5.0, None, |r| (symbol(r), Vec::new(), 0.0, symbol(r).size), |_| false);
+    assert_eq!(moved, [2, 3]);
+    assert_eq!(rows, [true, true, false, false]);
 }
