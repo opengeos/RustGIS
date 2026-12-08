@@ -18,8 +18,8 @@ It isn't yet a tool for survey-grade work. Positions that must hold to the centi
 against a reference before you rely on them. That includes cadastral boundaries, engineering
 layouts, GNSS observations in a frame that moves with the ground, and anything that depends on
 heights. The limits below are the reason, and RustGIS says when it meets one: the app shows a
-notice for each, and on the command line `rustgis-cli run --strict` stops at the first loss you
-haven't allowed ([Command line](../cli.md)). Keeping your source files as
+notice for each, and on the command line `rustgis-cli run --strict` stops after the first command
+that reports a loss you haven't allowed ([Command line](../cli.md#strict-runs)). Keeping your source files as
 the record, rather than a RustGIS export, also keeps those uses open.
 
 ## Where coordinates are kept
