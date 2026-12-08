@@ -1497,12 +1497,13 @@ impl SourceLayer {
     /// Starts a frame that can reuse projected geometry from a stable linked source.
     pub fn projection_frame(&self, key: &str, share: usize) -> Option<ProjectionFrame> {
         let handle = self.handle.as_ref()?;
-        // Keep the index locked until admission. A worker could otherwise install its index
-        // and release its packing guard between measuring the index and starting the frame.
+        let planned = rustgis_data::memory::planned(0, VIEW_BYTES, 1);
+        // Hold both caches through admission so a publisher cannot release its reservation
+        // between measuring its bytes and starting the frame. A later reservation invalidates the frame.
         let drawn = self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let view_bytes = self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bytes();
-        let room = drawn.room(share).saturating_sub(drawn.bytes()).min(KEPT_VIEW_BYTES).saturating_sub(view_bytes);
-        let limit = rustgis_data::memory::planned(0, VIEW_BYTES, 1).min(room);
+        let view = self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let room = drawn.room(share).saturating_sub(drawn.bytes()).min(KEPT_VIEW_BYTES).saturating_sub(view.bytes());
+        let limit = planned.min(room);
         render_projection::ProjectedChunks::begin(&self.render_projection, handle, key, limit)
     }
 

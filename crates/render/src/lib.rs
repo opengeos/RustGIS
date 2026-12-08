@@ -5554,31 +5554,37 @@ fn render_frame(
     view: &View,
     full_res_rasters: bool,
     backend: Backend,
-    labels_to: Labels<'_>,
+    mut labels_to: Labels<'_>,
     record: bool,
     failed_source: &mut Option<u64>,
     env: &Env,
 ) -> Option<RenderOutput> {
-    let retry_labels = match labels_to {
-        Labels::Own => Some(Labels::Own),
-        Labels::Turned(view) => Some(Labels::Turned(view)),
-        _ => None,
+    // Lend the label destination to the first attempt so the retry can use it too.
+    let attempt_labels = match &mut labels_to {
+        Labels::Own => Labels::Own,
+        Labels::Turned(view) => Labels::Turned(view),
+        Labels::Tilted(view, out) => Labels::Tilted(view, out),
+        Labels::Shared => Labels::Shared,
     };
+    let counted = approximations::obstacles_counted();
     let mut reuse = LinkedProjectionReuse::Allow;
-    let frame = render_frame_attempt(map, view, full_res_rasters, backend, labels_to, record, failed_source, env, &mut reuse);
-    if reuse == LinkedProjectionReuse::Retry && !cancel::requested() {
-        // The first attempt dropped its buffers. Draw with the current source and datum grids.
-        return render_frame_attempt(
-            map,
-            view,
-            full_res_rasters,
-            backend,
-            retry_labels?,
-            record,
-            failed_source,
-            env,
-            &mut LinkedProjectionReuse::Fresh,
-        );
+    let frame = render_frame_attempt(map, view, full_res_rasters, backend, attempt_labels, record, failed_source, env, &mut reuse);
+    if reuse == LinkedProjectionReuse::Retry {
+        approximations::obstacles_uncount(counted);
+        if !cancel::requested() {
+            // The first attempt dropped its buffers. Draw with the current source and datum grids.
+            return render_frame_attempt(
+                map,
+                view,
+                full_res_rasters,
+                backend,
+                labels_to,
+                record,
+                failed_source,
+                env,
+                &mut LinkedProjectionReuse::Fresh,
+            );
+        }
     }
     frame
 }

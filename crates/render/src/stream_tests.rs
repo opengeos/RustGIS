@@ -231,7 +231,11 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
 
     let mut ds = Dataset::new("changing", GeometryType::Point, vec![]);
     ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+    let mut obstacles = Dataset::new("obstacles", GeometryType::Point, vec![]);
+    obstacles.push(Some(Geometry::Point(Coord::new(-0.04, 0.03))), vec![]);
     let mut map = Map::new("changing");
+    let obstacle_layer = map.add_dataset(obstacles);
+    map.layer_mut(obstacle_layer).unwrap().labels.obstacle_weight = 5;
     map.add_dataset(ds.clone());
     map.camera = Camera::new(Coord::new(0.0, 0.0), 80.0);
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: map.camera, sky: false };
@@ -240,7 +244,9 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
     moved.features.set_geometry(0, Some(Geometry::Point(Coord::new(0.05, 0.0))));
     let mut reference = map.clone();
     reference.layers[0].dataset.features = moved.features.clone();
-    let expected = render(&mut reference, &view).unwrap();
+    // Keep the frame's picture out of this test so every attempt gathers its own obstacles.
+    let draw = |map: &mut Map| render_cpu(map, &view, true, false, &mut None, &Env::default());
+    let expected = draw(&mut reference).unwrap();
     let info = SourceInfo {
         name: ds.name.clone(),
         format: "test",
@@ -264,23 +270,34 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
         }),
     ));
 
-    let first = render(&mut map, &view).unwrap();
+    let first = draw(&mut map).unwrap();
     assert!(first.pixmap.data() != expected.pixmap.data(), "the moved point changes the frame");
     let cached = map.layers[0].source.as_ref().unwrap().projected_bytes();
-    if cached == 0 && rustgis_data::memory::planned(0, 128 << 20, 1) < 1024 {
-        return; // This host provides no room for the projection cache.
+    if rustgis_data::memory::planned(0, rustgis_map::source::VIEW_BYTES, 1) < 1024 {
+        // Check that a draw under a tiny budget still reads the changed source.
+        phase.store(2, Relaxed);
+    } else {
+        assert!(cached > 0, "the first draw must warm the projection cache");
+        phase.store(1, Relaxed);
     }
-    assert!(cached > 0);
-    phase.store(1, Relaxed);
 
-    let retried = render(&mut map, &view).unwrap();
+    let before = approximations::obstacles_counted();
+    approximations::obstacles_left_out("earlier frame", 3);
+    let previous_limit = OBSTACLE_LIMIT.replace(Some(0));
+    let retried = draw(&mut map);
+    OBSTACLE_LIMIT.set(previous_limit);
+    let counted = approximations::obstacles_counted();
+    approximations::obstacles_uncount(before);
+    assert_eq!(counted.get("earlier frame"), Some(&3));
+    assert_eq!(counted.get("obstacles"), Some(&1), "only the accepted frame counts its omissions");
+    let retried = retried.unwrap();
     assert_eq!(phase.load(Relaxed), 2);
     assert!(retried.pixmap.data() == expected.pixmap.data());
     let source = map.layers[0].source.as_ref().unwrap();
     assert!(source.error.is_none());
     assert_eq!(source.projected_bytes(), 0);
 
-    let next = render(&mut map, &view).unwrap();
+    let next = draw(&mut map).unwrap();
     assert!(next.pixmap.data() == expected.pixmap.data());
     assert_eq!(map.layers[0].source.as_ref().unwrap().projected_bytes(), 0);
 }
