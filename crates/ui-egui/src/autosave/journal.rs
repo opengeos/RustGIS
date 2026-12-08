@@ -141,8 +141,10 @@ impl Writer {
     pub(super) fn reset(&mut self, dir: &Path) {
         self.file = None;
         self.gap = None;
-        if let Some(anchor) = self.existing_anchor() {
-            let _ = remove(dir, anchor);
+        if let Some(anchor) = self.existing_anchor()
+            && let Err(e) = remove(dir, anchor)
+        {
+            log::warn!("autosave: could not remove a recovery journal: {e}");
         }
         *self = Self::default();
     }

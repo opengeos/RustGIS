@@ -321,12 +321,15 @@ fn tick_at(app: &mut RustGisApp, ctx: Option<&egui::Context>, now: Instant) {
         }
     }
     let phone = app.autosave.phone;
-    if (!phone && app.autosave.minutes == 0) || !app.session.dirty() {
+    if !app.session.dirty() {
         // The observer clears the desktop journal at the command that made the project clean.
         if app.autosave.written.take().is_some() && (phone || !journal_enabled(app)) {
             store.clear();
         }
         app.autosave.failed = false;
+        return;
+    }
+    if !phone && app.autosave.minutes == 0 {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -435,6 +438,11 @@ pub(crate) fn command(app: &mut RustGisApp, p: &Value) -> Result<Value, String> 
                 }
             } else {
                 start_journal(app);
+                if app.session.dirty() {
+                    app.autosave.written = None;
+                    app.autosave.last = None;
+                    tick_at(app, None, Instant::now());
+                }
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -593,7 +601,7 @@ fn finish_replay(app: &mut RustGisApp) {
                 // Messages keeps why; the dialog says only what to do again.
                 let (notice, shown) = match &step {
                     Some(step) => (
-                        fmt("Changes from “{step}” on weren't restored: {reason}.", &[("step", step), ("reason", reason)]),
+                        fmt("Changes from “{step}” onward weren't restored: {reason}.", &[("step", step), ("reason", reason)]),
                         fmt("Changes before “{step}” are back. Do that step and any after it again.", &[("step", step)]),
                     ),
                     None => (
@@ -852,11 +860,11 @@ mod folder {
         Write(Box<Project>, Recovery),
         Checkpoint(Pending),
         Clear,
-        JournalBase,
+        EnableJournal,
         JournalEntry(journal::Queued, bool, Option<Snapshot>),
         JournalGap,
         Remove(PathBuf),
-        Adopt(PathBuf),
+        Adopt { path: PathBuf, journal: bool },
         Flush(Sender<()>),
     }
 
@@ -872,7 +880,7 @@ mod folder {
         /// Ends coalescing across another operation. A save invalidates a checkpoint the
         /// worker hasn't started yet.
         fn send(&mut self, job: Job) {
-            if matches!(job, Job::Write(..) | Job::JournalBase | Job::Clear) {
+            if matches!(job, Job::Write(..) | Job::EnableJournal | Job::Clear) {
                 self.gap = false;
             }
             if let Some(slot) = self.latest.take()
@@ -1025,7 +1033,7 @@ mod folder {
         }
 
         /// Takes the offered copy off the list, for `job` to do with its file.
-        fn take_offered(&self, job: fn(PathBuf) -> Job) {
+        fn take_offered(&self, job: impl FnOnce(PathBuf) -> Job) {
             let mut waiting = self.list();
             if waiting.is_empty() {
                 return;
@@ -1108,6 +1116,7 @@ mod folder {
     /// size a copy may have), the skipped one is written instead, before any later job, so the
     /// folder holds the newest copy that could be written.
     fn work_with(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake, status: &WriterStatus, write: WriteCopy) {
+        use crate::i18n::fmt;
         let fail = |e: String| {
             log::warn!("autosave: {e}");
             *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
@@ -1118,7 +1127,7 @@ mod folder {
         // A copy whose writing panics fails like any other, so the skipped one still stands in.
         let write = |project: Project, about: &Recovery| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(dir, project, about)))
-                .unwrap_or_else(|_| Err("writing the copy failed unexpectedly".into()))
+                .unwrap_or_else(|_| Err(tl!("Saving the recovery copy failed unexpectedly.").to_string()))
         };
         let request_copy = || {
             status.force.store(true, Ordering::Release);
@@ -1159,7 +1168,7 @@ mod folder {
                         if let Err(gap) = next.stop() {
                             log::warn!("autosave: could not record the gap: {gap}");
                         }
-                        fail(format!("could not finish saving the recovery copy: {e}"));
+                        fail(fmt("The recovery copy couldn't be saved completely. {error}", &[("error", &e.to_string())]));
                         request_copy();
                         false
                     }
@@ -1175,7 +1184,7 @@ mod folder {
             anchors.retain(|anchor| match journal::remove(dir, *anchor) {
                 Ok(()) => false,
                 Err(e) => {
-                    fail(format!("could not remove an older recovery journal: {e}"));
+                    fail(fmt("An older record of your changes couldn't be removed. {error}", &[("error", &e.to_string())]));
                     true
                 }
             });
@@ -1183,7 +1192,6 @@ mod folder {
         let mut journal_enabled = false;
         let mut has_base = false;
         let mut requested_base = false;
-        let mut adopted_journal_copy = false;
         let mut next = rx.recv().ok();
         let mut skipped: Option<(Box<Project>, Recovery)> = None;
         // Recovered copies that couldn't become this run's copy: removed once a newer copy is
@@ -1247,9 +1255,6 @@ mod folder {
                                 clean_retired(&mut retired);
                                 remove_copy(dir, &live);
                             }
-                        } else if adopted_journal_copy {
-                            remove_copy(dir, &journal_live);
-                            adopted_journal_copy = false;
                         }
                         if durable {
                             if newest && retired.is_empty() {
@@ -1272,27 +1277,17 @@ mod folder {
                     }
                 }
                 Job::Clear => {
-                    clear_live(journal_enabled || adopted_journal_copy);
+                    clear_live(journal_enabled);
                     journal.reset(dir);
                     if !retired.is_empty() && journal::sync_folder(dir).is_ok() {
                         clean_retired(&mut retired);
                     }
                     status.force.store(false, Ordering::Release);
-                    has_base = false;
-                    leftover.drain(..).for_each(|p| remove_copy(dir, &p));
-                }
-                Job::JournalBase => {
-                    status.force.store(false, Ordering::Release);
-                    clear_live(true);
-                    journal.reset(dir);
-                    if !retired.is_empty() && journal::sync_folder(dir).is_ok() {
-                        clean_retired(&mut retired);
-                    }
-                    journal_enabled = true;
                     has_base = false;
                     requested_base = false;
                     leftover.drain(..).for_each(|p| remove_copy(dir, &p));
                 }
+                Job::EnableJournal => journal_enabled = true,
                 Job::JournalEntry(record, checkpoint, seed) => {
                     if checkpoint {
                         request_copy();
@@ -1303,7 +1298,7 @@ mod folder {
                                 journal = next;
                                 has_base = true;
                             }
-                            Err(e) => fail(format!("could not keep the recovery journal's base: {e}")),
+                            Err(e) => fail(fmt("The first recovery copy couldn't be saved. {error}", &[("error", &e)])),
                         }
                     }
                     if !has_base && !requested_base {
@@ -1311,34 +1306,32 @@ mod folder {
                         requested_base = true;
                     }
                     if has_base && let Err(e) = journal.append(dir, &record.bytes) {
-                        fail(format!("could not extend the recovery journal: {e}"));
+                        fail(fmt("The latest changes couldn't be recorded. {error}", &[("error", &e)]));
                         request_copy();
                     }
                 }
                 Job::JournalGap => {
                     if let Err(e) = journal.stop() {
-                        fail(format!("could not keep a record of missing changes: {e}"));
+                        fail(fmt("RustGIS couldn't record which changes are missing. {error}", &[("error", &e.to_string())]));
                     } else {
-                        fail("the recovery journal writer fell behind; keeping a new recovery copy".into());
+                        fail(tl!("RustGIS fell behind recording changes, so it's keeping a new recovery copy.").to_string());
                     }
                     request_copy();
                 }
                 Job::Remove(path) => remove_copy(dir, &path),
-                Job::Adopt(path) if journal_enabled => {
-                    // The replayed work needs a new base. Until its copy lands, preserve the
-                    // original base and journal so a second crash can replay them again.
-                    clear_live(true);
+                Job::Adopt { path, journal: true } => {
+                    // Keep the original copy and its journal at their own paths until a new copy
+                    // is durable, even if autosave is off when the project is restored.
+                    clear_live(journal_enabled);
                     journal.reset(dir);
                     has_base = false;
                     requested_base = false;
                     leftover.push(path);
                 }
-                Job::Adopt(path) => {
-                    adopted_journal_copy = is_pending(&path, JOURNAL_EXTENSION);
-                    let target = if adopted_journal_copy { &journal_live } else { &live };
-                    if let Err(e) = std::fs::rename(&path, target) {
+                Job::Adopt { path, journal: false } => {
+                    if let Err(e) = std::fs::rename(&path, &live) {
                         leftover.push(path);
-                        fail(format!("could not keep the recovered copy: {e}"));
+                        fail(fmt("The recovered copy couldn't be moved. {error}", &[("error", &e.to_string())]));
                     }
                 }
                 Job::Flush(done) => {
@@ -1355,7 +1348,7 @@ mod folder {
                 if journal_enabled {
                     request_copy();
                 }
-                fail("autosave failed unexpectedly; it goes on with the next copy".into());
+                fail(tl!("Autosave failed unexpectedly. It will try again.").to_string());
             }
             if next.is_none() {
                 next = rx.recv().ok();
@@ -1455,10 +1448,10 @@ mod folder {
             self.take_offered(Job::Remove);
         }
 
-        /// Renamed into this run's place, unchanged: nothing is written again. A rename that
-        /// fails is told as a failed write.
+        /// Keeps the copy until it is saved or replaced. On the phone it is moved into the
+        /// live slot, and a failed move is reported.
         fn adopt_pending(&self) {
-            self.take_offered(Job::Adopt);
+            self.take_offered(|path| Job::Adopt { path, journal: self.journal });
         }
 
         /// The background thread's last failure, taken so it is told once.
@@ -1476,13 +1469,15 @@ mod folder {
             use rustgis_engine::journal::Recorded;
             let budget = Arc::new(AtomicUsize::new(0));
             let jobs = self.jobs.clone();
-            let mut seed_untitled = false;
-            let mut observe = move |session: &rustgis_engine::Session, event: Recorded| {
+            let can_seed = |s: &rustgis_engine::Session| !s.dirty() && s.path.is_none() && s.opened_package().is_none();
+            let mut seed_untitled = can_seed(session);
+            self.send(Job::EnableJournal);
+            let observe = move |session: &rustgis_engine::Session, event: Recorded| {
                 let mut queue = jobs.lock().unwrap_or_else(|e| e.into_inner());
                 match event {
                     Recorded::Base => {
-                        seed_untitled = !session.dirty() && session.path.is_none() && session.opened_package().is_none();
-                        queue.send(Job::JournalBase);
+                        seed_untitled = can_seed(session);
+                        queue.send(Job::Clear);
                     }
                     Recorded::Entry { bytes, checkpoint, before } => {
                         let seed = std::mem::take(&mut seed_untitled).then(|| session.recovery_before(before)).flatten();
@@ -1506,7 +1501,6 @@ mod folder {
                     Recorded::Gap => {}
                 }
             };
-            observe(session, Recorded::Base);
             Some(Box::new(observe))
         }
 
@@ -1646,7 +1640,7 @@ mod folder {
             std::fs::write(&pending, "{}\n{}").unwrap();
             // A folder where this run's copy goes: the rename can't replace it.
             std::fs::create_dir_all(dir.join(LIVE).join("blocked")).unwrap();
-            let (held, error) = run(&dir, vec![Job::Adopt(pending.clone()), Job::Clear]);
+            let (held, error) = run(&dir, vec![Job::Adopt { path: pending.clone(), journal: false }, Job::Clear]);
             assert!(held.is_none() && error.unwrap().contains("recovered copy"));
             assert!(!pending.exists(), "removed by the clear");
             std::fs::remove_dir_all(dir.join(LIVE)).unwrap();
@@ -1815,7 +1809,7 @@ mod folder {
             let dir = tempfile::tempdir().unwrap();
             let (tx, rx) = channel();
             let copy = |name: &str| Job::Write(Box::new(Project::new(name)), Recovery { name: name.into(), ..Recovery::default() });
-            for job in [Job::JournalBase, copy("Initial"), Job::Remove(dir.path().join("unused")), copy("Next")] {
+            for job in [Job::EnableJournal, copy("Initial"), Job::Remove(dir.path().join("unused")), copy("Next")] {
                 tx.send(job).unwrap();
             }
             drop(tx);
@@ -1824,7 +1818,7 @@ mod folder {
             work_with(dir.path(), &rx, &error, &Arc::default(), &status, block_removal);
             assert_eq!(super::describe(&dir.path().join(JOURNAL_LIVE)).name, "Next");
             assert!(status.force.load(super::Ordering::Acquire));
-            assert!(error.into_inner().unwrap().unwrap().contains("older recovery journal"));
+            assert!(error.into_inner().unwrap().unwrap().contains("An older record of your changes couldn't be removed"));
         }
 
         #[test]
@@ -1850,7 +1844,7 @@ mod folder {
                 let (tx, rx) = channel();
                 let (error, wake, status) = (&error, &wake, &status);
                 scope.spawn(move || work_with(dir, &rx, error, wake, status, super::write));
-                tx.send(Job::JournalBase).unwrap();
+                tx.send(Job::EnableJournal).unwrap();
                 let checkpoint = |name: &str| {
                     tx.send(Job::Write(Box::new(Project::new(name)), Recovery { name: name.into(), ..Recovery::default() })).unwrap();
                     let (done, wait) = channel();
@@ -1875,6 +1869,57 @@ mod folder {
                 assert!(!status.force.load(super::Ordering::Acquire));
                 assert!(error.lock().unwrap().is_none());
             });
+        }
+
+        #[test]
+        fn enabling_autosave_after_restore_keeps_the_old_copy_until_a_new_base_lands() {
+            use crate::{RustGisApp, Services};
+            use serde_json::{Value, json};
+            use web_time::{Duration, Instant};
+
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let live = dir.join(JOURNAL_LIVE);
+            let store = FolderStore::open_desktop(dir).unwrap();
+            let mut session = Session::new(Project::new("Survey"));
+            session.on_journal = store.observe_commands(&session);
+            store.write(session.project.clone(), Recovery { state: session.state(), ..Default::default() });
+            session.run("project.rename", &json!({"name":"Restored survey"})).unwrap();
+            store.flush();
+            drop(store);
+
+            let store = FolderStore::open_desktop(dir).unwrap();
+            let old = store.replay_source().unwrap().path;
+            let anchor = store.pending().unwrap().journal.unwrap();
+            let journal = dir.join(format!("commands-{}.journal", anchor.id));
+            let mut app = RustGisApp::new(Session::new(Project::default()))
+                .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() });
+            app.run("ui.autosave", json!({"minutes":0})).unwrap();
+            app.run("ui.recover", Value::Null).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.autosave.replay.is_some() {
+                super::super::finish_replay(&mut app);
+                assert!(Instant::now() < deadline, "recovery worker didn't finish");
+                std::thread::sleep(Duration::from_millis(1)); // test-wait: wait for the worker's result slot without spinning.
+            }
+            assert_eq!(app.session.project.name, "Restored survey");
+            assert!(app.session.dirty());
+            super::super::tick_at(&mut app, None, Instant::now());
+            app.services.recovery.as_ref().unwrap().flush();
+            assert!(old.is_file() && journal.is_file());
+
+            // A directory blocks the replacement even though the old copy is still readable.
+            std::fs::create_dir(&live).unwrap();
+            app.run("ui.autosave", json!({"minutes":5})).unwrap();
+            app.services.recovery.as_ref().unwrap().flush();
+            assert_eq!(app.autosave.written, Some(app.session.revision), "enabling autosave submits a copy immediately");
+            assert!(old.is_file() && journal.is_file(), "the failed first write leaves the original recovery intact");
+
+            std::fs::remove_dir(&live).unwrap();
+            super::super::tick_at(&mut app, None, Instant::now());
+            app.services.recovery.as_ref().unwrap().flush();
+            assert_eq!(super::describe(&live).name, "Restored survey");
+            assert!(!old.exists() && !journal.exists());
         }
 
         /// A skipped copy is written when the newer one that replaced it fails, and
