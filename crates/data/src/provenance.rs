@@ -364,24 +364,22 @@ impl FileStamp {
         meta.is_file() && self.size == meta.len() && modified_ns(Some(meta)).as_ref() == Some(&self.modified_ns)
     }
 
-    /// Hashes the buffer already required for project I/O, without a second file read or copy.
-    pub fn from_bytes(meta: &Metadata, bytes: &[u8]) -> Option<Self> {
-        if !meta.is_file() || meta.len() != bytes.len() as u64 {
+    /// Hashes a file from its already opened handle, starting at byte zero.
+    pub fn from_file(file: &mut File, meta: &Metadata) -> Option<Self> {
+        use std::io::Seek as _;
+        if !meta.is_file() {
             return None;
         }
         let modified_ns = modified_ns(Some(meta))?;
-        let mut digest = sha2::Sha256::new();
-        for chunk in bytes.chunks(1 << 20) {
-            crate::progress::check().ok()?;
-            digest.update(chunk);
-        }
-        Some(Self { size: meta.len(), modified_ns, sha256: digest.finalize().into() })
+        file.rewind().ok()?;
+        let sha256 = hash_project_file(file, meta.len(), |_| {}).ok()?;
+        Some(Self { size: meta.len(), modified_ns, sha256 })
     }
 
     /// Reads and verifies once on one handle, returning the verified bytes to the parser.
+    /// Checks for cancellation without changing the caller's progress count.
     pub fn read_verified(&self, path: &Path, max: u64) -> Result<Vec<u8>, StampedReadError> {
         use StampedReadError::{Cancelled, Changed, TooLarge, Unavailable};
-        use std::io::Read as _;
         crate::progress::check().map_err(|_| Cancelled)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
@@ -399,27 +397,34 @@ impl FileStamp {
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(usize::try_from(self.size).map_err(|_| TooLarge)?).map_err(|_| TooLarge)?;
-        let mut digest = sha2::Sha256::new();
-        let mut block = [0; 64 << 10];
-        crate::progress::begin(usize::try_from(self.size.div_ceil(block.len() as u64)).map_err(|_| TooLarge)?);
-        let mut remaining = self.size;
-        while remaining > 0 {
-            crate::progress::check().map_err(|_| Cancelled)?;
-            let n = remaining.min(block.len() as u64) as usize;
-            let part = block.get_mut(..n).ok_or(Changed)?;
-            file.read_exact(part).map_err(|_| Changed)?;
-            digest.update(&*part);
-            bytes.extend_from_slice(part);
-            remaining -= n as u64;
-            crate::progress::step(1).map_err(|_| Cancelled)?;
-        }
-        let extra = file.read(&mut [0]).map_err(|_| Unavailable)?;
-        if extra != 0 || !self.matches_metadata(&file.metadata().map_err(|_| Unavailable)?) || digest.finalize()[..] != self.sha256 {
+        let sha256 = hash_project_file(&mut file, self.size, |part| bytes.extend_from_slice(part))?;
+        if !self.matches_metadata(&file.metadata().map_err(|_| Unavailable)?) || sha256 != self.sha256 {
             return Err(Changed);
         }
         crate::progress::check().map_err(|_| Cancelled)?;
         Ok(bytes)
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hash_project_file(file: &mut File, mut remaining: u64, mut read: impl FnMut(&[u8])) -> Result<[u8; 32], StampedReadError> {
+    use StampedReadError::{Cancelled, Changed, Unavailable};
+    use std::io::Read as _;
+    let mut digest = sha2::Sha256::new();
+    let mut block = [0; 64 << 10];
+    while remaining > 0 {
+        crate::progress::check().map_err(|_| Cancelled)?;
+        let n = remaining.min(block.len() as u64) as usize;
+        let part = block.get_mut(..n).ok_or(Changed)?;
+        file.read_exact(part).map_err(|_| Changed)?;
+        digest.update(&*part);
+        read(part);
+        remaining -= n as u64;
+    }
+    if file.read(&mut [0]).map_err(|_| Unavailable)? != 0 {
+        return Err(Changed);
+    }
+    Ok(digest.finalize().into())
 }
 
 /// Reuses a digest an existing reader already computed; this adds no hashing or file read.

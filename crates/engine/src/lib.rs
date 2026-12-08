@@ -1207,9 +1207,9 @@ pub struct Session {
     runs: u64,
     #[cfg(not(target_arch = "wasm32"))]
     pub on_journal: Option<journal::Observe>,
-    /// Set by the native recovery owner before opening its startup project.
+    /// Enabled by the native recovery owner while autosave is on.
     #[cfg(not(target_arch = "wasm32"))]
-    pub capture_recovery_file: bool,
+    capture_recovery_file: bool,
     #[cfg(not(target_arch = "wasm32"))]
     recovery_file: Option<journal::SavedBase>,
     #[cfg(not(target_arch = "wasm32"))]

@@ -260,10 +260,14 @@ pub(crate) fn load(app: &mut RustGisApp) {
     // A stored value out of range (edited by hand) means the default.
     app.autosave.minutes = minutes.filter(|m| u64::from(*m) <= MAX_MINUTES).unwrap_or(DEFAULT_MINUTES);
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        app.session.capture_recovery_file = app.services.recovery.as_ref().is_some_and(|store| store.tracks_saved_project());
-    }
+    set_file_capture(app);
     next_offer(app);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn set_file_capture(app: &mut RustGisApp) {
+    let enabled = app.autosave.minutes > 0 && app.services.recovery.as_ref().is_some_and(|store| store.tracks_saved_project());
+    app.session.set_recovery_file_capture(enabled);
 }
 
 /// How many copies wait to be offered, the one offered now included.
@@ -475,6 +479,8 @@ pub(crate) fn command(app: &mut RustGisApp, p: &Value) -> Result<Value, String> 
         app.autosave.minutes = u32::try_from(m).unwrap_or(DEFAULT_MINUTES);
         #[cfg(not(target_arch = "wasm32"))]
         if enabled != (m > 0) {
+            // An earlier open or save made with autosave off has no verified file base.
+            set_file_capture(app);
             if m == 0 {
                 app.session.on_journal = None;
                 if let Some(store) = &app.services.recovery {
@@ -583,7 +589,9 @@ fn start_replay(app: &mut RustGisApp, source: ReplaySource, offered: Recovery) {
                     .to_string()
                 })?;
                 let text = String::from_utf8(bytes).map_err(|_| folder::damaged_copy())?;
-                let mut session = rustgis_engine::cmd::project::recovery_base_in(&text, false, path.parent())?;
+                let mut session = rustgis_engine::data::progress::without_counting(|| {
+                    rustgis_engine::cmd::project::recovery_base_in(&text, false, path.parent())
+                })?;
                 session.project.name.clone_from(&about.name);
                 session
             } else {
@@ -950,13 +958,6 @@ mod folder {
         File(Recovery, rustgis_engine::journal::PendingFileStamp),
     }
 
-    fn has_saved_file(about: &Recovery) -> bool {
-        about
-            .file_stamp
-            .as_ref()
-            .zip(about.path.as_ref())
-            .is_some_and(|(stamp, path)| std::fs::metadata(path).is_ok_and(|meta| stamp.matches_metadata(&meta)))
-    }
     type Pending = Arc<Mutex<Option<Snapshot>>>;
 
     /// What the background thread is asked to do, in order.
@@ -1200,7 +1201,9 @@ mod folder {
     }
 
     fn check_copy_version(path: &Path, about: &Recovery) -> Result<(), CopyVersion> {
-        if about.copy_version.is_some_and(|version| version > FILE_COPY_VERSION)
+        let journal_copy = is_pending(path, JOURNAL_EXTENSION) || path.file_name().is_some_and(|n| n == JOURNAL_LIVE);
+        let supported_version = if journal_copy && about.file_stamp.is_some() { FILE_COPY_VERSION } else { COPY_VERSION };
+        if about.copy_version.is_some_and(|version| version > supported_version)
             || about
                 .copy_rustgis
                 .as_ref()
@@ -1208,7 +1211,6 @@ mod folder {
         {
             return Err(CopyVersion::Newer);
         }
-        let journal_copy = is_pending(path, JOURNAL_EXTENSION) || path.file_name().is_some_and(|n| n == JOURNAL_LIVE);
         if about.file_stamp.is_some()
             && (!journal_copy
                 || !about
@@ -1219,13 +1221,21 @@ mod folder {
             return Err(CopyVersion::Damaged);
         }
         if journal_copy
-            && (about.copy_version != Some(if about.file_stamp.is_some() { FILE_COPY_VERSION } else { COPY_VERSION })
+            && (about.copy_version != Some(supported_version)
                 || about.copy_rustgis.as_deref().and_then(rustgis_engine::plugins::manifest::version_parts).is_none()
                 || about.journal.is_none())
         {
             return Err(CopyVersion::Damaged);
         }
         Ok(())
+    }
+
+    fn has_saved_file(about: &Recovery) -> bool {
+        about
+            .file_stamp
+            .as_ref()
+            .zip(about.path.as_ref())
+            .is_some_and(|(stamp, path)| std::fs::metadata(path).is_ok_and(|meta| stamp.matches_metadata(&meta)))
     }
 
     /// How the background thread writes a copy (a test can make one fail).
@@ -2114,6 +2124,52 @@ mod folder {
         }
 
         #[test]
+        fn version_two_requires_a_saved_file_journal() {
+            use super::{COPY_VERSION, CopyVersion, FILE_COPY_VERSION, check_copy_version};
+            use std::path::Path;
+
+            let about = Recovery { copy_version: Some(FILE_COPY_VERSION), ..Recovery::default() };
+            for path in ["recovered-1.recovery", JOURNAL_LIVE] {
+                assert!(matches!(check_copy_version(Path::new(path), &about), Err(CopyVersion::Newer)), "{path}");
+            }
+            let about = Recovery {
+                copy_version: Some(COPY_VERSION),
+                copy_rustgis: Some(env!("CARGO_PKG_VERSION").into()),
+                journal: Some(super::journal::Anchor { id: 1, position: 0, state: 0 }),
+                ..about
+            };
+            assert!(check_copy_version(Path::new(JOURNAL_LIVE), &about).is_ok());
+        }
+
+        #[test]
+        fn saved_file_capture_only_observes_opens_and_saves_while_autosave_is_on() {
+            use crate::{RustGisApp, Services};
+            use serde_json::json;
+
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("Survey.rgis");
+            let store = FolderStore::open_desktop(&temp.path().join("recovery")).unwrap();
+            let mut app = RustGisApp::new(Session::new(Project::new("Survey"))).with_services(Services {
+                recovery: Some(Box::new(store)),
+                load_pref: Some(Box::new(|key| (key == super::super::MINUTES_PREF).then(|| "0".into()))),
+                ..Default::default()
+            });
+            Project::new("Survey").save(&path).unwrap();
+            app.run("project.open", json!({"path":path})).unwrap();
+            assert!(app.session.recovery_file(app.session.state()).is_none());
+            app.run("project.saveAs", json!({"path":path})).unwrap();
+            assert!(app.session.recovery_file(app.session.state()).is_none());
+
+            app.run("ui.autosave", json!({"minutes":5})).unwrap();
+            assert!(app.session.recovery_file(app.session.state()).is_none());
+            app.run("project.saveAs", json!({"path":path})).unwrap();
+            assert!(app.session.recovery_file(app.session.state()).unwrap().2.wait().is_some());
+            app.run("ui.autosave", json!({"minutes":0})).unwrap();
+            assert!(app.session.recovery_file(app.session.state()).is_none());
+            app.services.recovery.as_ref().unwrap().flush();
+        }
+
+        #[test]
         fn saved_file_journal_recovers_when_the_full_copy_cannot_be_written() {
             use crate::{RustGisApp, Services};
             use serde_json::{Value, json};
@@ -2189,11 +2245,18 @@ mod folder {
 
             let mut app = app_with_store();
             {
-                use rustgis_engine::{analysis::control, data::provenance::StampedReadError};
+                use rustgis_engine::{
+                    analysis::control,
+                    data::{progress, provenance::StampedReadError},
+                };
                 let stamp = app.autosave.offer.as_ref().unwrap().file_stamp.as_ref().unwrap();
-                let cancelled = control::Control::stoppable();
-                cancelled.cancel();
-                let _probe = control::install_progress(Some(cancelled));
+                let control = control::Control::stoppable();
+                let _probe = control::install_progress(Some(control.clone()));
+                progress::begin(10);
+                progress::step(3).unwrap();
+                assert!(stamp.read_verified(&path, u64::MAX).is_ok());
+                assert_eq!(control.progress(), Some((3, 10)));
+                control.cancel();
                 assert_eq!(stamp.read_verified(&path, u64::MAX), Err(StampedReadError::Cancelled));
             }
             let original_journal = app.autosave.offer.as_ref().unwrap().journal.unwrap();
@@ -2297,7 +2360,7 @@ mod folder {
             };
             let mut app = app_with_store();
             // Exercise the full-copy fallback's cooldown path.
-            app.session.capture_recovery_file = false;
+            app.session.set_recovery_file_capture(false);
             app.start_recovery_journal();
             let start = Instant::now();
             let ctx = egui::Context::default();

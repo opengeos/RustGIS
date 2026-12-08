@@ -2123,8 +2123,8 @@ impl StagedWrite {
     /// The synced output after its writer closed. On Windows this is when its last-write
     /// time is available. The destination has not been replaced yet.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn output_metadata(&self) -> std::io::Result<std::fs::Metadata> {
-        std::fs::metadata(self.tmp.as_ref().ok_or(std::io::ErrorKind::NotFound)?)
+    pub fn open_output(&self) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(self.tmp.as_ref().ok_or(std::io::ErrorKind::NotFound)?)
     }
 
     /// Installs the staged file, checking Cancel just before the rename. The previous file

@@ -821,22 +821,23 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
             let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let (dir, text, notes) = super::field::unpack(&bytes, &stem)?;
             let (proj, named) = super::field::project_in_within(&text, &dir, reach, defer_point_clouds)?;
-            Ok((proj, named, notes))
-        } else if is_package {
+            return Ok((proj, named, notes));
+        }
+        if is_package {
             let bytes = crate::project::read_file(&path, MAX_PACKAGE)?;
             let (proj, named) = Project::from_import_json_within(&super::items::package_text(&bytes)?, None, reach, defer_point_clouds)?;
-            Ok((proj, named, Vec::new()))
-        } else {
-            let (proj, named) = Project::load_observed(&path, Some(reach), defer_point_clouds, |meta, bytes| {
-                #[cfg(not(target_arch = "wasm32"))]
-                if s.capture_recovery_file && s.policy_user() && crate::project::is_project_file(&path.to_string_lossy()) {
-                    stamp = meta.and_then(|meta| crate::journal::PendingFileStamp::start(s.recovery_stamp_busy.clone(), meta, bytes));
-                }
-                #[cfg(target_arch = "wasm32")]
-                let _ = (meta, bytes);
-            })?;
-            Ok((proj, named, Vec::new()))
+            return Ok((proj, named, Vec::new()));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if s.capture_recovery_file && s.policy_user() && crate::project::is_project_file(&path.to_string_lossy()) {
+            let observe = |file, meta| {
+                stamp = crate::journal::PendingFileStamp::start(s.recovery_stamp_busy.clone(), file, meta);
+            };
+            let (proj, named) = Project::load_observed(&path, Some(reach), defer_point_clouds, Some(observe))?;
+            return Ok((proj, named, Vec::new()));
+        }
+        let (proj, named) = Project::load_within(&path, Some(reach), defer_point_clouds)?;
+        Ok((proj, named, Vec::new()))
     })();
     let (proj, named, notes) = match proj {
         Ok(proj) => proj,

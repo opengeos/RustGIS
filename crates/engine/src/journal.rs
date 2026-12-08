@@ -258,24 +258,36 @@ enum StampState {
 }
 
 impl PendingFileStamp {
-    pub(crate) fn start(busy: std::sync::Arc<std::sync::atomic::AtomicBool>, meta: std::fs::Metadata, bytes: Vec<u8>) -> Option<Self> {
+    pub(crate) fn start(
+        busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        mut file: std::fs::File,
+        meta: std::fs::Metadata,
+    ) -> Option<Self> {
+        use crate::observe::FileRevision;
         use std::sync::atomic::{AtomicBool, Ordering};
-        // Hand off the existing file buffer. While a hash owns that buffer, a second
-        // overlapping open or save uses ordinary recovery copies instead.
+        // Keep at most one open file and one reader per session. An overlapping open or save
+        // can still use the ordinary recovery-copy path.
         struct Permit(std::sync::Arc<AtomicBool>);
         impl Drop for Permit {
             fn drop(&mut self) {
                 self.0.store(false, Ordering::Release);
             }
         }
+        let revision = FileRevision::of(&meta)?;
         busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
         let permit = Permit(busy);
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("rustgis-recovery-fingerprint".into())
             .spawn(move || {
-                let stamp = FileStamp::from_bytes(&meta, &bytes);
-                drop(bytes);
+                let stamp = (|| {
+                    if !revision.matches_handle(&file) {
+                        return None;
+                    }
+                    let stamp = FileStamp::from_file(&mut file, &meta)?;
+                    revision.matches_handle(&file).then_some(stamp)
+                })();
+                drop(file);
                 drop(permit);
                 let _ = send.send(stamp);
             })
@@ -297,6 +309,14 @@ impl PendingFileStamp {
 }
 
 impl Session {
+    /// Enables observing future opens and saves while desktop autosave is on.
+    pub fn set_recovery_file_capture(&mut self, enabled: bool) {
+        self.capture_recovery_file = enabled;
+        if !enabled {
+            self.recovery_file = None;
+        }
+    }
+
     pub(crate) fn remember_recovery_file(&mut self, path: &std::path::Path, stamp: Option<PendingFileStamp>) {
         self.recovery_file =
             stamp.map(|stamp| SavedBase { state: self.state, path: path.to_owned(), name: self.project.name.clone(), stamp });

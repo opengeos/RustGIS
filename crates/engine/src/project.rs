@@ -2091,8 +2091,8 @@ impl Project {
         Ok(stripped)
     }
 
-    /// Uses the same staged output as a normal save. Only the desktop recovery owner opts in
-    /// to hashing the serialized bytes already in the save buffer.
+    /// Gives the recovery worker a read handle to the staged output, which stays attached to
+    /// the file after the rename even if another program replaces the destination.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_stamped(
         &mut self,
@@ -2102,9 +2102,22 @@ impl Project {
         let (text, report) = self.saved_text(path.parent())?;
         let save_error = |e| format!("could not save {}: {e}", path.display());
         let staged = rustgis_data::io::stage_atomic(path, text.as_bytes()).map_err(save_error)?;
-        let meta = staged.output_metadata().ok();
+        let size = text.len() as u64;
+        drop(text);
+        let observed = staged.open_output().ok().and_then(|file| {
+            let meta = file.metadata().ok()?;
+            (meta.is_file() && meta.len() == size).then_some((file, meta.modified().ok()?))
+        });
         staged.commit().map_err(save_error)?;
-        let stamp = meta.and_then(|meta| crate::journal::PendingFileStamp::start(busy, meta, text.into_bytes()));
+        let stamp = observed.and_then(|(file, modified)| {
+            // The rename can change the file's status time. Start hashing from the revision
+            // after that rename, once size and modification time match the staged output.
+            let meta = file.metadata().ok()?;
+            if meta.len() != size || meta.modified().ok()? != modified {
+                return None;
+            }
+            crate::journal::PendingFileStamp::start(busy, file, meta)
+        });
         Ok((report, stamp))
     }
 
@@ -2332,16 +2345,16 @@ impl Project {
     /// [`Project::load`], holding what the file names within `held`, as
     /// [`Project::from_json_within`].
     pub(crate) fn load_within(path: &Path, held: Option<Reach>, defer_point_clouds: bool) -> Result<(Project, Named), String> {
-        Self::load_observed(path, held, defer_point_clouds, |_, _| {})
+        Self::load_observed(path, held, defer_point_clouds, None::<fn(std::fs::File, std::fs::Metadata)>)
     }
 
-    /// Opens as usual, allowing the desktop recovery owner to identify the read buffer on
-    /// the original handle. The buffer is moved into the parser.
+    /// Opens as usual, giving the desktop recovery owner the same handle if the file
+    /// stayed unchanged during the read.
     pub(crate) fn load_observed(
         path: &Path,
         held: Option<Reach>,
         defer_point_clouds: bool,
-        observed: impl FnOnce(Option<std::fs::Metadata>, Vec<u8>),
+        observed: Option<impl FnOnce(std::fs::File, std::fs::Metadata)>,
     ) -> Result<(Project, Named), String> {
         let max = max_bytes();
         // Past the limit: said with its size and the limit here, before anything is read.
@@ -2370,12 +2383,19 @@ impl Project {
                 limit_said(max)
             ));
         }
-        let (bytes, file) = read_file_and_handle(path, max)?;
-        let meta = file.metadata().ok();
+        let (bytes, file, before) = read_file_and_handle(path, max)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let observed = observed.filter(|_| read_revision_matches(&file, &before, bytes.len() as u64));
+        #[cfg(target_arch = "wasm32")]
+        let _ = (observed, file, before);
         let text = String::from_utf8(bytes).map_err(|_| format!("{} isn't a RustGIS project", path.display()))?;
         let dir = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
         let project = Self::read_json(&text, true, dir.as_deref(), true, None, held, defer_point_clouds)?;
-        observed(meta, text.into_bytes());
+        drop(text);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(observed) = observed {
+            observed(file, before);
+        }
         Ok(project)
     }
 }
@@ -2415,10 +2435,16 @@ pub(crate) fn read_in_place(m: &mut Map) {
 /// `/dev/zero` reports no size and never ends, and opening a named pipe waits for a writer.
 /// Reading stops a byte past `max`, so a file growing as it is read can't exhaust memory either.
 pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    read_file_and_handle(path, max).map(|(bytes, _)| bytes)
+    read_file_and_handle(path, max).map(|(bytes, _, _)| bytes)
 }
 
-fn read_file_and_handle(path: &Path, max: u64) -> Result<(Vec<u8>, std::fs::File), String> {
+#[cfg(not(target_arch = "wasm32"))]
+fn read_revision_matches(file: &std::fs::File, before: &std::fs::Metadata, size: u64) -> bool {
+    use crate::observe::FileRevision;
+    before.len() == size && FileRevision::of(before).is_some_and(|before| before.matches_handle(file))
+}
+
+fn read_file_and_handle(path: &Path, max: u64) -> Result<(Vec<u8>, std::fs::File, std::fs::Metadata), String> {
     use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
@@ -2432,12 +2458,19 @@ fn read_file_and_handle(path: &Path, max: u64) -> Result<(Vec<u8>, std::fs::File
     }
     let mut bytes = Vec::new();
     let file = rustgis_data::provenance::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} isn't a file", path.display()));
+    }
+    if meta.len() > max {
+        return Err(too_large());
+    }
     (&file).take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() as u64 > max {
         return Err(too_large());
     }
     rustgis_data::provenance::buffer(path, &file, &bytes);
-    Ok((bytes, file))
+    Ok((bytes, file, meta))
 }
 
 fn empty_map() -> &'static Map {
@@ -3387,6 +3420,25 @@ mod limit_tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_same_size_rewrite_invalidates_the_read_revision() {
+        let path = std::env::temp_dir().join(format!("rustgis-project-rewrite-{}.rgis", std::process::id()));
+        std::fs::write(&path, b"original").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let before = file.metadata().unwrap();
+        assert!(read_revision_matches(&file, &before, 8));
+
+        std::fs::write(&path, b"modified").unwrap();
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.set_modified(before.modified().unwrap() - std::time::Duration::from_secs(60)).unwrap();
+        drop(writer);
+        assert_eq!(file.metadata().unwrap().len(), 8);
+        assert!(!read_revision_matches(&file, &before, 8));
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     /// A quarter of the memory, at 5 bytes a byte of project: a twentieth of it, from 512 MiB to
     /// 4 GiB; 512 MiB where the memory isn't known (the browser).
