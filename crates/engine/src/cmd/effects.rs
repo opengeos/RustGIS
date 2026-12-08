@@ -451,8 +451,8 @@ pub fn commands() -> Vec<C> {
                             .or_else(|| a.cluster.as_ref().map(|c| Displacement { distance: c.distance, ..Displacement::default() }))
                     });
                     let (hexagons, size) = current.as_ref().map_or((true, 24.0), |a| (a.hexagons, a.size));
-                    let displacement = displacement(p, start.unwrap_or_default())?;
-                    Some(Aggregation { displacement: Some(displacement), ..Aggregation::bins(hexagons, size) })
+                    let next = displacement(p, start.unwrap_or_default())?;
+                    Some(Aggregation { displacement: Some(next), ..Aggregation::bins(hexagons, size) })
                 }
                 Some(o) => return Err(format!("unknown aggregation shape '{o}'")),
             };

@@ -351,6 +351,35 @@ fn a_tilted_view_with_a_reference_scale_draws_the_places_where_a_click_finds_the
 }
 
 #[test]
+fn on_the_globe_off_the_equator_a_click_by_a_displaced_symbol_finds_it() {
+    // A pair at 50°N, 30°E seen from over 40°N, 20°E: the globe foreshortens its symbols unevenly.
+    // A click 8 pixels from either symbol's middle, sideways or up and down, finds it.
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
+    let mut m = Map::new("Map");
+    m.basemap = rustgis_map::Basemap::Blank;
+    m.projection = rustgis_map::Projection::Globe;
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..2 {
+        ds.push(Some(Geometry::Point(Coord::new(30.0, 50.0))), vec![Value::Int(i)]);
+    }
+    let id = m.add_dataset(ds);
+    if let Some(l) = m.layer_mut(id) {
+        l.renderer = rustgis_map::Renderer::Single(Symbol { size: 20.0, ..l.symbol(0) });
+        l.aggregation = Some(Aggregation { displacement: Some(d), ..Aggregation::bins(true, 24.0) });
+    }
+    m.camera = Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(20.0, 40.0)), rustgis_geom::MERCATOR_R / 400.0);
+    let layout = displaced_layout(2, 20.0, 0.0, 40.0, Placement::Ring);
+    let globe = rustgis_map::globe::Globe::new(&m.camera, 1000.0, 1000.0);
+    let (sx, sy) = globe.forward(Coord::new(30.0, 50.0)).unwrap();
+    for (i, (dx, dy)) in layout.offsets.iter().enumerate() {
+        for (x, y) in [(8.0, 0.0), (-8.0, 0.0), (0.0, 8.0), (0.0, -8.0)] {
+            let p = rustgis_geom::lonlat_to_merc(globe.inverse(sx + dx + x, sy + dy + y).unwrap());
+            assert_eq!(m.hits_at(p, 1.0, 1e5, |_| true, false, 10), vec![(id, i)], "{i} clicked {:?} from it", (x, y));
+        }
+    }
+}
+
+#[test]
 fn on_the_globe_a_group_by_the_antimeridian_reaches_no_further_than_its_symbols() {
     // A place of the pair lies across 180° from its symbol's edge: measured the short way round.
     let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };

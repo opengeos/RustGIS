@@ -4110,7 +4110,7 @@ impl Map {
             // Clusters are drawn over the layer's points alone: a click on one reaches all its
             // points, which aren't drawn themselves. A displaced point is reached where its
             // symbol is drawn, not at its own place.
-            let groups = drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat));
+            let groups = drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat), Near::Point(p, tol));
             for (row, place, radius) in groups.displaced.iter().rev() {
                 if out.len() >= limit {
                     break;
@@ -4139,7 +4139,9 @@ impl Map {
                 .filter(|(row, g)| {
                     // A point is measured sooner than its box.
                     let near = |g: &Geometry| matches!(g, Geometry::Point(_)) || boxes.get(*row).is_none_or(|e| box_may_hit(e, p, tol));
-                    rows.get(*row) == Some(&true) && !groups.moved.contains(row) && g.as_ref().is_some_and(|g| near(g) && g.hit(p, tol))
+                    rows.get(*row) == Some(&true)
+                        && groups.moved.binary_search(row).is_err()
+                        && g.as_ref().is_some_and(|g| near(g) && g.hit(p, tol))
                 })
                 .map(|(row, _)| (id, row));
             out.extend(hits.take(limit.saturating_sub(out.len())));
@@ -4159,7 +4161,7 @@ impl Map {
         };
         let rows = l.drawn_rows(scale);
         l.projected_in(&flat, &key);
-        drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat)).moved
+        drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat), Near::None).moved.into_iter().collect()
     }
 
     /// View Clipping's centre (longitude/latitude) and distance in metres, when it is on: the
@@ -4187,7 +4189,7 @@ impl Map {
             l.projected_in(&flat, &key);
             // A cluster the rectangle reaches brings all its points, a displaced point's symbol
             // its point (#882 piece 8c).
-            let groups = drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat));
+            let groups = drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat), Near::Rect(*e));
             // The rectangle's place nearest a circle's middle lies within its radius. (An empty
             // rectangle, one the projection can't show, reaches none.)
             let reaches =
@@ -4205,7 +4207,7 @@ impl Map {
                     .enumerate()
                     .filter(|(r, g)| {
                         rows.get(*r) == Some(&true)
-                            && !groups.moved.contains(r)
+                            && groups.moved.binary_search(r).is_err()
                             && g.as_ref().is_some_and(|g| boxes.get(*r).is_none_or(|b| b.intersects(e)) && g.intersects_extent(e))
                     })
                     .map(|(r, _)| r),
@@ -4251,12 +4253,26 @@ struct DrawnGroups {
     /// The points of displaced groups of more than one: each row, where its symbol is drawn and
     /// the symbol's radius.
     displaced: Vec<(usize, Coord, f64)>,
-    /// The rows not drawn at their own place: those of either.
-    moved: std::collections::HashSet<usize>,
+    /// The rows not drawn at their own place: those of either, ascending.
+    moved: Vec<usize>,
+}
+
+/// What a hit test asks [`drawn_groups`] about, in the map's coordinates: only the displaced
+/// groups whose symbols may reach it are laid out, so a click on a layer of many groups lays out
+/// one or two.
+#[derive(Clone, Copy)]
+enum Near {
+    /// A click, and how far from it a symbol is still hit.
+    Point(Coord, f64),
+    /// A selection rectangle.
+    Rect(Extent),
+    /// No displaced group: only which rows are moved.
+    None,
 }
 
 /// `globe`: the flat projection of a map shown on the globe, whose renderer places a displaced
-/// point's symbol on the screen around where the globe shows its group's middle.
+/// point's symbol on the screen around where the globe shows its group's middle. `near`: where the
+/// displaced points' symbols are looked for.
 fn drawn_groups(
     l: &Layer,
     rows: &[bool],
@@ -4264,6 +4280,7 @@ fn drawn_groups(
     scale: f64,
     clip: Option<(Coord, f64)>,
     globe: Option<&projection::Flat>,
+    near: Near,
 ) -> DrawnGroups {
     let (distance, cluster_size) = match (l.clusters(), l.displacement()) {
         (Some(c), _) => {
@@ -4303,7 +4320,8 @@ fn drawn_groups(
             && g.count > 1
         {
             m.push(row);
-            out.moved.insert(row);
+            // (In row order: ascending.)
+            out.moved.push(row);
         }
     }
     let factor = f64::from(l.size_factor(scale));
@@ -4319,12 +4337,38 @@ fn drawn_groups(
             // The globe's sizes are relative to its centre of view: any view size does.
             let sphere = globe.map(|f| (f, globe::Globe::new(camera, 1000.0, 1000.0)));
             let styler = l.styler(Some(scale));
+            // Where the query is, in page pixels: on the globe on its screen, else on the camera's
+            // ground. None: anywhere (a place the globe doesn't show).
+            let page = |c: Coord| match &sphere {
+                Some((f, gl)) => f.inverse(c).and_then(|c| gl.forward(c)),
+                None => Some(camera.ground_px(c)),
+            };
+            let asked: Option<Option<Extent>> = match near {
+                Near::None => None,
+                Near::Point(p, tol) => Some(page(p).map(|(u, v)| Extent::new(u, v, u, v).padded(0.0, tol / res))),
+                Near::Rect(e) if e.is_empty() => None,
+                Near::Rect(e) => Some(
+                    [(e.min_x, e.min_y), (e.max_x, e.min_y), (e.min_x, e.max_y), (e.max_x, e.max_y)]
+                        .into_iter()
+                        .map(|(x, y)| page(Coord::new(x, y)))
+                        .collect::<Option<Vec<_>>>()
+                        .map(|c| c.into_iter().fold(Extent::EMPTY, |b, (u, v)| b.union(&Extent::new(u, v, u, v)))),
+                ),
+            };
+            let Some(asked) = asked else { return out };
             for (g, m) in grouped {
                 let sizes: Vec<f64> = m.iter().map(|&r| f64::from(styler.symbol(r).size).max(0.0)).collect();
                 let side = sizes.iter().copied().fold(0.0, f64::max);
-                let layout = effects::displaced_layout(m.len(), side, d.drawn_centre(), gap, d.placement);
                 let (mx, my) = g.middle();
                 let middle = Coord::new(mx, my);
+                // A group whose symbols can't reach the query isn't laid out.
+                let reach = effects::displaced_reach(m.len(), side, d.drawn_centre(), gap, d.placement) * factor;
+                if let (Some(q), Some((u, v))) = (asked, page(middle))
+                    && (u.clamp(q.min_x, q.max_x) - u).hypot(v.clamp(q.min_y, q.max_y) - v) > reach + 1.0
+                {
+                    continue;
+                }
+                let layout = effects::displaced_layout(m.len(), side, d.drawn_centre(), gap, d.placement);
                 // Where a place `(dx, dy)` page pixels from the middle is on the map: on the globe
                 // through its screen, as drawn there, else through the camera's ground.
                 let shown = sphere.as_ref().and_then(|(f, gl)| Some((*f, gl, gl.forward(f.inverse(middle)?)?)));
@@ -4338,16 +4382,10 @@ fn drawn_groups(
                     let Some(at) = place(dx, dy) else { continue };
                     let flat_radius = size / 2.0 * res * factor;
                     let radius = match &shown {
-                        // As far as the farthest of its four sides the globe shows (across the
-                        // antimeridian the short way round); as on a flat map where it shows none.
                         Some(_) => {
                             let h = size / 2.0;
-                            [(h, 0.0), (-h, 0.0), (0.0, h), (0.0, -h)]
-                                .into_iter()
-                                .filter_map(|(sx, sy)| place(dx + sx, dy + sy))
-                                .map(|r| seam_dx(r.x - at.x, true).hypot(r.y - at.y))
-                                .reduce(f64::max)
-                                .unwrap_or(flat_radius)
+                            let sides = [(h, 0.0), (-h, 0.0), (0.0, h), (0.0, -h)].map(|(sx, sy)| place(dx + sx, dy + sy));
+                            globe_symbol_radius(at, sides, flat_radius)
                         }
                         None => flat_radius,
                     };
@@ -4358,6 +4396,13 @@ fn drawn_groups(
         (None, None) => {}
     }
     out
+}
+
+/// How far a displaced point's symbol drawn on the globe reaches on the map from `at`, its place:
+/// as far as the farthest of its four `sides` the globe shows (across the antimeridian the short
+/// way round); `flat`, as on a flat map, where it shows none of them.
+fn globe_symbol_radius(at: Coord, sides: [Option<Coord>; 4], flat: f64) -> f64 {
+    sides.into_iter().flatten().map(|r| seam_dx(r.x - at.x, true).hypot(r.y - at.y)).reduce(f64::max).unwrap_or(flat)
 }
 
 /// An east-west distance on the map, on the globe the short way round the antimeridian (where its
@@ -4753,9 +4798,51 @@ fn shapes_of<'a>(own: bool, rows: &'a rustgis_data::Features, copies: &'a [Optio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_globe_symbols_radius_is_its_farthest_side_shown() {
+        let at = Coord::new(1000.0, 0.0);
+        let world = 2.0 * std::f64::consts::PI * rustgis_geom::MERCATOR_R;
+        // Two sides past the limb: the farthest of the others.
+        let sides = [Some(Coord::new(1030.0, 0.0)), None, Some(Coord::new(1000.0, 40.0)), None];
+        assert_eq!(super::globe_symbol_radius(at, sides, 5.0), 40.0);
+        // None shown: as on a flat map, not nothing.
+        assert_eq!(super::globe_symbol_radius(at, [None; 4], 5.0), 5.0);
+        // One across the antimeridian: the short way round.
+        let edge = Coord::new(world / 2.0 - 10.0, 0.0);
+        let r = super::globe_symbol_radius(edge, [Some(Coord::new(-world / 2.0 + 20.0, 0.0)), None, None, None], 5.0);
+        assert!((r - 30.0).abs() < 1e-6, "{r}");
+    }
+
     use super::*;
     use rustgis_data::{Field, FieldType, Value};
     use rustgis_geom::lonlat_to_merc;
+
+    #[test]
+    fn a_click_lays_out_only_the_displaced_groups_near_it() {
+        // 100 pairs a degree apart: a click lays out the pair it is on, and none of the others,
+        // though all their points are moved.
+        let mut m = Map::new("Map");
+        let mut ds = rustgis_data::Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..200 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i / 2) - 50.0, 0.0))), vec![Value::Int(i64::from(i))]);
+        }
+        let id = m.add_dataset(ds);
+        if let Some(l) = m.layer_mut(id) {
+            let d = effects::Displacement { distance: 20.0, ..effects::Displacement::default() };
+            l.aggregation = Some(effects::Aggregation { displacement: Some(d), ..effects::Aggregation::bins(true, 24.0) });
+        }
+        m.camera = camera::Camera::new(Coord::new(0.0, 0.0), 1000.0);
+        let (flat, key, camera) = (m.flat(), m.projection.code(), m.camera);
+        let l = m.layer_mut(id).unwrap();
+        l.projected_in(&flat, &key);
+        let rows = l.drawn_rows(1e6);
+        let groups = drawn_groups(l, &rows, &camera, 1e6, None, None, Near::Point(lonlat_to_merc(Coord::new(0.0, 0.0)), 1.0));
+        assert_eq!(groups.moved.len(), 200);
+        assert_eq!(groups.displaced.iter().map(|(row, ..)| *row).collect::<Vec<_>>(), vec![100, 101]);
+        let all = Extent::new(-6e6, -1e6, 6e6, 1e6);
+        assert_eq!(drawn_groups(l, &rows, &camera, 1e6, None, None, Near::Rect(all)).displaced.len(), 200);
+        assert!(drawn_groups(l, &rows, &camera, 1e6, None, None, Near::None).displaced.is_empty());
+    }
 
     /// An actual in-memory file reader with a saved schema that differs from its fresh header.
     fn linked_schema_layer(saved: &[&str], fresh: &[&str]) -> Layer {
