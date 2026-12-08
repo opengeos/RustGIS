@@ -153,7 +153,7 @@ fn a_move_past_the_edge_mercator_draws_is_refused() {
     let g = add(&mut s, "rectangle", json!([[8.0, 80.0], [10.0, 84.0]]));
     let before = (coords(&s, g), s.undo_depth());
     let err = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 82.0], "to": [9.0, 86.0]}})).unwrap_err();
-    assert!(err.contains("where the map doesn't show"), "{err}");
+    assert!(err.contains("doesn't show"), "{err}");
     assert_eq!((coords(&s, g), s.undo_depth()), before);
 }
 
@@ -193,7 +193,7 @@ fn a_shape_across_the_antimeridian_is_refused_whole_on_another_projection() {
     let g = add(&mut s, "rectangle", json!([[178.0, 10.0], [182.0, 14.0]]));
     let before = coords(&s, g);
     let err = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [180.0, 12.0], "to": [181.0, 12.0]}})).unwrap_err();
-    assert!(err.contains("antimeridian"), "{err}");
+    assert!(err.contains("its edge"), "{err}");
     assert_eq!(coords(&s, g), before);
 }
 
@@ -213,7 +213,7 @@ fn an_ordinary_move_works_on_another_world_projection() {
     let before = (coords(&s, g), s.undo_depth());
     let err =
         s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap_err();
-    assert!(err.contains("antimeridian"), "{err}");
+    assert!(err.contains("its edge"), "{err}");
     assert_eq!((coords(&s, g), s.undo_depth()), before);
 }
 
@@ -268,7 +268,7 @@ fn a_move_across_the_seam_of_a_world_projection_is_refused_for_a_point_beside_it
     let before = (coords(&s, g), s.undo_depth());
     let err =
         s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap_err();
-    assert!(err.contains("antimeridian"), "{err}");
+    assert!(err.contains("its edge"), "{err}");
     assert_eq!((coords(&s, g), s.undo_depth()), before);
 }
 
@@ -318,4 +318,74 @@ fn a_whole_turn_typed_in_decimals_is_no_distance_even_when_it_does_not_subtract_
         assert_eq!((coords(&s, g), s.undo_depth()), before, "{a} {b}");
     }
     assert!(!s.dirty());
+}
+
+/// A regional view (`local:180,0`) is no world drawn once: a move from 179° to -179° crosses the
+/// centre of the view there, not a seam, and is made.
+#[test]
+fn a_move_across_the_centre_of_a_regional_view_is_made() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "local:180,0"})).unwrap();
+    let g = add(&mut s, "point", json!([[179.5, 0.0]]));
+    let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 0.0], "to": [-179.0, 0.0]}}));
+    assert!(r.is_ok(), "{r:?}");
+    let at = coords(&s, g)[0];
+    assert!((at.x - (-178.5)).abs() < 0.01 || (at.x - 181.5).abs() < 0.01, "{at:?}");
+}
+
+/// A step of a script or a plugin that moves nothing is no edit of the enclosing command, as for
+/// any other command that changes nothing: `graphics.edit` takes no savepoint of its own, which
+/// would hide that from the step's account.
+#[test]
+fn a_move_of_no_distance_in_a_shared_step_is_no_edit() {
+    let mut s = session();
+    let g = add(&mut s, "rectangle", json!([[8.0, 46.0], [10.0, 47.0]]));
+    let p = json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [9.0, 46.5]}});
+    s.shared_steps = crate::StepTally::default();
+    let op = s.authorize("graphics.edit", &p).unwrap();
+    s.invoke(op, crate::policy::Txn::Shared).unwrap();
+    assert!(!s.shared_steps.edited, "a move of no distance counted as an edit");
+}
+
+/// The seam of a world projection is where its own central meridian puts it, not always at 180°.
+#[test]
+fn the_seam_of_a_world_projection_centred_elsewhere_is_where_it_puts_it() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "robinson", "lon_0": 150})).unwrap();
+    // This map shows -30° to 330°: 179° and -179° (= 181°) are side by side in the middle of it.
+    let mid = add(&mut s, "point", json!([[179.0, 10.0]]));
+    s.run("graphics.edit", &json!({"layer": mid.0, "row": mid.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap();
+    let at = coords(&s, mid)[0];
+    assert!((at.x - 181.0).abs() < 1e-3 && (at.y - 10.0).abs() < 1e-3, "kept in the copy of the world it was in: {at:?}");
+    // And -29° to -31° crosses the real seam, at -30°.
+    let near = add(&mut s, "point", json!([[-29.0, 10.0]]));
+    let before = (coords(&s, near), s.undo_depth());
+    let err =
+        s.run("graphics.edit", &json!({"layer": near.0, "row": near.1, "move": {"from": [-29.0, 10.0], "to": [-31.0, 10.0]}})).unwrap_err();
+    assert!(err.contains("its edge"), "{err}");
+    assert_eq!((coords(&s, near), s.undo_depth()), before);
+}
+
+/// A polar view has no seam to cross: the date line is an ordinary place there.
+#[test]
+fn a_move_across_the_date_line_on_a_polar_view_is_made() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "EPSG:3031"})).unwrap();
+    let g = add(&mut s, "point", json!([[179.5, -80.0]]));
+    let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, -80.0], "to": [-179.0, -80.0]}}));
+    assert!(r.is_ok(), "{r:?}");
+}
+
+/// A grab past the latitude Web Mercator draws is refused, not clamped to its edge: the place grabbed
+/// would not land where it was dropped.
+#[test]
+fn a_grab_past_the_latitude_mercator_draws_is_refused() {
+    let mut s = session();
+    let g = add(&mut s, "rectangle", json!([[8.0, 40.0], [10.0, 47.0]]));
+    let before = (coords(&s, g), s.undo_depth());
+    for (from, to) in [([9.0, 89.0], [9.0, 46.0]), ([9.0, 46.0], [9.0, 89.0]), ([9.0, 89.0], [9.0, 88.0])] {
+        let err = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": from, "to": to}})).unwrap_err();
+        assert!(err.contains("doesn't show"), "{from:?} {to:?}: {err}");
+        assert_eq!((coords(&s, g), s.undo_depth()), before);
+    }
 }

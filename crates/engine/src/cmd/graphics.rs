@@ -32,7 +32,7 @@ pub fn commands() -> Vec<C> {
         C::new("graphics.style", "Graphic Style", "Edit › Graphics", style).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(super::need_selection)
             .params(r##"{"fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "text"?: string}"##),
-        C::new("graphics.edit", "Edit Graphic", "Edit › Graphics", edit).roles(&[]).effects(crate::policy::Effects::NONE).atomic().params(
+        C::new("graphics.edit", "Edit Graphic", "Edit › Graphics", edit).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r##"{"layer": graphics layer, "row": number, "points"?: [[lon, lat]] (a point or a text: where it sits), "move"?: {"from": [lon, lat], "to": [lon, lat]} (any graphic: every point goes by what the map shows between the two places, as when it is dragged; not with points), "text"?: string, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number}"##,
         ),
         C::new("graphics.keepTool", "Keep the last tool active", "Edit › Graphics", |s, p| {
@@ -613,22 +613,32 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
         }
         let g = moved(s, id, row, m)?;
         let wrote = g.is_some();
-        if let Some(g) = g {
-            let held = super::design::held_places(s, id, &[], &[&g]);
-            let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-            let g = l.dataset.edit_from_lonlat(g, &held)?;
-            l.dataset.features.set_geometry(row, Some(g));
-            l.touch_geometry();
-        }
+        // Everything that can refuse runs before anything is written, and `restyle` checks its
+        // values before it writes any: the shape is written last, so a refused style leaves it where
+        // it was even in a transaction no outer guard restores (a plugin that handles the error).
+        let g = match g {
+            Some(g) => {
+                let held = super::design::held_places(s, id, &[], &[&g]);
+                Some(s.map().layer(id).ok_or("no such layer")?.dataset.edit_from_lonlat(g, &held)?)
+            }
+            None => None,
+        };
         let styled = ["text", "fill", "outline", "width", "size", "fontSize", "bold", "italic", "align", "letterSpacing"]
             .iter()
             .any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
-        if !styled {
+        let answer = if styled {
+            restyle(s, p, Some((id, row)))?
+        } else {
             // A move of no distance changes nothing: no step to undo, the project as saved.
             s.request_only = !wrote;
-            return Ok(json!({"moved": usize::from(wrote)}));
+            json!({"moved": usize::from(wrote)})
+        };
+        if let Some(g) = g {
+            let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+            l.dataset.features.set_geometry(row, Some(g));
+            l.touch_geometry();
         }
-        return restyle(s, p, Some((id, row)));
+        return Ok(answer);
     }
     // Placed again (a text dragged on the map, #516): only what sits at one point; other shapes
     // move with `move` or `edit.move`.
@@ -681,19 +691,38 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     };
     let (from, to) = (place("from")?, place("to")?);
     // Two longitudes more than half a turn apart are read the short way round: a cursor over the
-    // antimeridian reports 179° and then -179°, two degrees east and not a world away.
+    // antimeridian of a map that repeats the world reports 179° and then -179°, two degrees east and
+    // not a world away.
     let turns = ((to.x - from.x) / 360.0).round();
-    // What is left past the whole turns, with a rounding's worth of it (typed decimals a turn apart,
-    // such as 153.8 and 513.8, subtract to 360 less an ulp) taken for none: the same place.
+    // What is left past the whole turns, a rounding's worth of it taken for none (typed decimals a
+    // turn apart, such as 153.8 and 513.8, subtract to 360 less an ulp): the same place.
     let rest = (to.x - from.x) - 360.0 * turns;
-    let to = Coord::new(from.x + if rest.abs() < 1e-9 { 0.0 } else { rest }, to.y);
+    let (mut from, mut to) = (from, Coord::new(from.x + if turns != 0.0 && rest.abs() < 1e-9 { 0.0 } else { rest }, to.y));
     let plane = Plane::view(s);
-    // A world projection other than Web Mercator draws the world once: its seam can't be crossed,
-    // and a place past 180° is read wrapped. Refused here, not left to what the projection does.
-    if matches!(plane, Plane::View { flat: rustgis_map::projection::Flat::Custom(_), .. }) && (from.x.abs() > 180.0 || to.x.abs() > 180.0) {
-        return Err("this map draws the world once: a move across the antimeridian, or to or from a longitude past 180°, is refused".into());
-    }
+    let custom = matches!(plane, Plane::View { flat: rustgis_map::projection::Flat::Custom(_), .. });
+    // The 360° of longitude a projection that draws the world once shows, from its edge back a whole
+    // turn. Web Mercator repeats the world, and a regional or polar view has no edge: none there.
+    let world = match &plane {
+        Plane::View { flat: rustgis_map::projection::Flat::Custom(p), .. } => p.edge().map(|e| e.lon - 360.0),
+        _ => None,
+    };
+    let seam = "this map draws the world once: a move across its edge, or from a place already past it, is refused";
     let here = "the map doesn't show where the graphic is moved from or to";
+    // Past the latitude the map draws a place is squashed against it, not kept (85.05° on Web
+    // Mercator, the pole elsewhere): refused whether the grab is there, the graphic starts there or
+    // the move takes it there.
+    let limit = if custom { 90.0 } else { rustgis_geom::MAX_LAT } + 1e-6;
+    if from.y.abs() > limit || to.y.abs() > limit {
+        return Err(here.into());
+    }
+    if let Some(lo) = world {
+        // Both places in the world drawn once, by the same turns; `to` beyond it crossed the edge.
+        let k = into_world(lo, from.x);
+        (from.x, to.x) = (from.x + k, to.x + k);
+        if to.x < lo - 1e-6 || to.x > lo + 360.0 + 1e-6 {
+            return Err(seam.into());
+        }
+    }
     let (a, b) = plane.to(from).zip(plane.to(to)).ok_or(here)?;
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     if dx == 0.0 && dy == 0.0 {
@@ -704,31 +733,53 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     let conversion = l.dataset.shown_conversion()?;
     let lonlat =
         rustgis_data::Dataset::converted_to_lonlat(&conversion, own).ok_or("that graphic's place can't be given in longitude/latitude")?;
-    // Past the latitude the map draws (85° on Web Mercator) a place is squashed against it, not
-    // kept: refused whether the graphic starts there or the move takes it there.
-    let limit = plane.lat_max() + 1e-6;
-    let off = std::cell::Cell::new(false);
+    // 0: fine, 1: a place the map doesn't show, 2: a shape across the edge of the world drawn once.
+    let off = std::cell::Cell::new(0u8);
+    // The turns that bring the first vertex into the world drawn once: a shape that is not all in
+    // one copy of it straddles the edge, and is torn there.
+    let copy = std::cell::Cell::new(None::<f64>);
     let done = lonlat.map_coords(&|c: Coord| {
         if !c.is_finite() {
             return c;
         }
-        // A place stored past 180° is read wrapped on a world projection that draws the world once:
-        // it must read back as itself (but at a pole, where longitude means nothing), or the move
-        // would write the wrapped places over it and tear the shape.
-        let there = (c.y.abs() <= limit)
-            .then(|| plane.to(c))
+        let k = world.map_or(0.0, |lo| into_world(lo, c.x));
+        if copy.get().is_some_and(|first| first != k) {
+            off.set(2);
+            return c;
+        }
+        copy.set(Some(k));
+        let c_in = Coord::new(c.x + k, c.y);
+        let moved = (c.y.abs() <= limit)
+            .then(|| plane.to(c_in))
             .flatten()
-            .filter(|v| c.y.abs() > 89.999 || plane.back(*v).is_some_and(|b| (b.x - c.x).abs() < 1e-6))
-            .and_then(|v| plane.back(Coord::new(v.x + dx, v.y + dy)));
-        there.filter(|n| n.y.abs() <= limit).unwrap_or_else(|| {
-            off.set(true);
-            c
-        })
+            .and_then(|v| plane.back(Coord::new(v.x + dx, v.y + dy)))
+            .filter(|n| n.y.abs() <= limit);
+        let Some(n) = moved else {
+            off.set(off.get().max(1));
+            return c;
+        };
+        // A projection reads a place back in -180°..180°: kept in the copy of the world it was in, so
+        // a shape that spans a longitude the reading wraps is not torn by it. Web Mercator keeps
+        // what it is given.
+        let x = if custom { n.x + 360.0 * ((c_in.x - n.x) / 360.0).round() } else { n.x };
+        if world.is_some_and(|lo| x < lo - 1e-6 || x > lo + 360.0 + 1e-6) {
+            off.set(2);
+            return c;
+        }
+        Coord::new(x - k, n.y)
     });
-    if off.get() {
-        return Err("part of the graphic would fall where the map doesn't show it".into());
+    match off.get() {
+        0 => Ok(Some(done)),
+        1 => Err("part of the graphic would fall where the map doesn't show it".into()),
+        _ => Err(seam.into()),
     }
-    Ok(Some(done))
+}
+
+/// The whole turns, in degrees, that bring longitude `x` into the 360° that start at `lo`; a place
+/// on the far edge counts as in.
+fn into_world(lo: f64, x: f64) -> f64 {
+    let u = (x - lo) / 360.0;
+    if (-1e-9..=1.0 + 1e-9).contains(&u) { 0.0 } else { -360.0 * u.floor() }
 }
 
 /// Sets the style (and a text graphic's text) of one graphic, or else of the selected ones.

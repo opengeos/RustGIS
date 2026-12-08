@@ -1261,11 +1261,12 @@ looks the same on the map and in an exported map. Each change is one undo step o
 its text to move it, as one undo step (`points` on `graphics.edit`); a drag anywhere else, or on a
 text that isn't selected, pans the map as usual. Any graphic, of any shape, is moved by `move` on
 `graphics.edit` (`{"from": [lon, lat], "to": [lon, lat]}`: every point goes by what the map shows
-between the two places, on a map in any projection and on a turned one), with editing off, as one
-undo step; it can't be given with `points`. Two longitudes more than half a turn apart are read the
-short way round, a move of no distance changes nothing, and a move that would put a part of the
-graphic where the map doesn't show it (past 85° of latitude on Web Mercator, or across the
-antimeridian on a world projection) is refused. A graphics layer that isn't **Selectable** keeps
+between the two places, on a map in any flat projection and on a turned one; the globe moves as
+Web Mercator), with editing off, as one undo step; it can't be given with `points`. Longitudes more
+than half a turn apart are read the short way round, a move of no distance changes nothing, and a
+move that would put a part of the graphic where the map doesn't show it (past 85.05° of latitude on
+Web Mercator, or across the edge of a projection that draws the world once, wherever its central
+meridian puts it) is refused. A graphics layer that isn't **Selectable** keeps
 its texts from being picked, moved or edited. Closing the
 pane keeps the text selected; double-clicking it or right-clicking it › **Edit Text…** opens the
 pane again. Text sizes go from 2 to 400 points, on the map as on a layout page.
