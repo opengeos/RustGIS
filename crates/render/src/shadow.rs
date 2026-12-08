@@ -306,6 +306,10 @@ fn cast_within(drawn: &Pixmap, s: impl Into<Spec>, ppp: f32, pad: Pad, limit: us
     if widened > 0.0 && !widen(&mut alpha, bw, bh, widened) {
         return Cast::NoMemory;
     }
+    // Checked again between the widening and the blur, as before it.
+    if widened > 0.0 && crate::cancel::requested() {
+        return Cast::Nothing;
+    }
     if radius > 0 {
         crate::gradient_fill::blur(&mut alpha, bw, bh, radius);
     }
@@ -341,7 +345,8 @@ const SEED: f32 = 0.25;
 /// not widened, and within the spread of a stronger part (a faint fill inside an opaque outline)
 /// it is raised as any cell round that part is. False when its distance grid (4 bytes a cell, within what [`grid_limit`] counted for
 /// the picture made after it) or its scratch (four lines as long as the grid's longer side)
-/// can't be reserved.
+/// can't be reserved. Its passes run whole: a stopped frame is checked for before it and after it
+/// ([`cast_within`]), not within.
 fn widen(alpha: &mut [f32], w: usize, h: usize, r: f32) -> bool {
     let mut d: Vec<f32> = Vec::new();
     if d.try_reserve_exact(alpha.len()).is_err() {
