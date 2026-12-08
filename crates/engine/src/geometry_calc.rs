@@ -163,22 +163,25 @@ pub fn run(s: &mut Session, p: &Json) -> CmdResult {
                 c.map(|c| if property == "x" { c.x } else { c.y })
             } else if let (Some(m), Some((t, metres, label))) = (measure, &planar) {
                 // A straight line on a plane can't follow the full-turn edge the ellipsoid counts as
-                // a whole parallel; a short step across ±180° is projected as it is.
-                if has_full_turn_edge(g) {
+                // a whole parallel; a short step or a seam across ±180° is projected as it is. A
+                // line's 360° step joins one place to itself on both.
+                if let Geometry::Polygon(polys) = g
+                    && polys.iter().flatten().any(|r| rustgis_geom::ring_turns_off_pole(r))
+                {
                     return Err(format!(
                         "feature {} has an edge from -180° to 180° along a parallel, which is no straight line in {label}: leave epsg out to measure it on the WGS 84 ellipsoid",
                         f.id()
                     ));
                 }
                 let projected = project(g, t).ok_or_else(|| format!("feature {} cannot be projected into {label}", f.id()))?;
-                let planar = planar_measure(&projected, m).ok_or("invalid geometry measurement")?
+                let on_plane = planar_measure(&projected, m).ok_or("invalid geometry measurement")?
                     * metres.powi(if m == Measure::Area { 2 } else { 1 });
                 // Far from where the system is true, the plane stretches the shape: counted, against
                 // the ellipsoid, so a code meant for somewhere else doesn't pass unseen.
-                if g.wgs84_measure(m).is_some_and(|e| e > 0.0 && (planar / e - 1.0).abs() > DISTORTED) {
+                if g.wgs84_measure(m).is_some_and(|e| e > 0.0 && (on_plane / e - 1.0).abs() > DISTORTED) {
                     distorted += 1;
                 }
-                Some(planar / divisor)
+                Some(on_plane / divisor)
             } else {
                 measure.and_then(|m| g.wgs84_measure(m)).map(|v| v / divisor)
             }
@@ -232,7 +235,7 @@ pub fn run(s: &mut Session, p: &Json) -> CmdResult {
                     "{name}: {distorted} feature(s) measure more than {}% off the WGS 84 ellipsoid in {label}, which may be far from where they lie",
                     DISTORTED * 100.0
                 ),
-                true,
+                false,
             );
         }
     }
@@ -277,25 +280,8 @@ fn planar_system(epsg: &Json, property: &str) -> Result<(rustgis_data::raster::T
             "EPSG:{code} is a world projection, a geocentric system or one without known units, so it has no plane to measure a {property} in; {leave_out}"
         ));
     }
-    let t = crs.transformer()?;
-    let metres = t.params().map(|p| p.to_meter).filter(|m| m.is_finite() && *m > 0.0).ok_or("the system's unit is not known")?;
-    Ok((t, metres, crs.label()))
-}
-
-/// Whether `g`, in longitude/latitude, has a full-turn edge ([`rustgis_geom::is_full_turn_step`])
-/// away from a pole: one the ellipsoid measures as a whole parallel. At a pole such an edge is a
-/// point, on the plane as on the ellipsoid.
-fn has_full_turn_edge(g: &Geometry) -> bool {
-    let at_pole = |c: &rustgis_geom::Coord| c.y.abs() >= 90.0 - 1e-4;
-    let turn = |a: &rustgis_geom::Coord, b: &rustgis_geom::Coord| rustgis_geom::is_full_turn_step(b.x - a.x) && !(at_pole(a) && at_pole(b));
-    let in_ring = |r: &Vec<rustgis_geom::Coord>, closed: bool| {
-        r.windows(2).any(|w| turn(&w[0], &w[1])) || (closed && r.last().zip(r.first()).is_some_and(|(a, b)| turn(a, b)))
-    };
-    match g {
-        Geometry::Line(parts) => parts.iter().any(|r| in_ring(r, false)),
-        Geometry::Polygon(polys) => polys.iter().flatten().any(|r| in_ring(r, true)),
-        _ => false,
-    }
+    // `works_in` has made the conversion and found its parameters, the unit among them.
+    Ok((crs.transformer()?, crs.metres_per_unit(), crs.label()))
 }
 
 /// `g`, in longitude/latitude, in the system of `t`; `None` when a place of it can't be given there.

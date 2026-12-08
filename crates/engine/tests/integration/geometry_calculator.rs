@@ -411,15 +411,19 @@ fn antimeridian_steps_and_pole_edges_are_measured_and_distortion_is_said() {
     let mark = s.notice_mark();
     let planar = calculate(&mut s, id, "area", "m2", json!(3460)).unwrap();
     assert!((planar / ellipsoid - 1.0).abs() < 0.005, "{planar} {ellipsoid}");
-    assert!(s.notices_since(mark).iter().all(|n| !n.error));
+    assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("% off")));
     // The same box in UTM zone 50N, far from its meridian, is stretched, and said.
     let mark = s.notice_mark();
     let far = calculate(&mut s, id, "area", "m2", json!(32650)).unwrap();
     assert!((far / ellipsoid - 1.0).abs() > 0.02, "{far} {ellipsoid}");
-    let errors: Vec<_> = s.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.clone()).collect();
+    let off: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("% off")).map(|n| (n.text.clone(), n.error)).collect();
     assert_eq!(
-        errors,
-        ["test: 1 feature(s) measure more than 2% off the WGS 84 ellipsoid in EPSG:32650, which may be far from where they lie"]
+        off,
+        [(
+            "test: 1 feature(s) measure more than 2% off the WGS 84 ellipsoid in EPSG:32650, which may be far from where they lie"
+                .to_string(),
+            false
+        )]
     );
     // A cap south of 80° S written as Natural Earth does, closed along the pole, in Antarctic Polar
     // Stereographic (EPSG:3031): its pole edge is a point there.
@@ -429,4 +433,18 @@ fn antimeridian_steps_and_pole_edges_are_measured_and_distortion_is_said() {
     let ellipsoid = calculate(&mut s, id, "area", "m2", json!(null)).unwrap();
     let planar = calculate(&mut s, id, "area", "m2", json!(3031)).unwrap();
     assert!((planar / ellipsoid - 1.0).abs() < 0.05, "{planar} {ellipsoid}");
+}
+
+/// A cell whose edge along the antimeridian is written from 180° to -180° is a seam, as the
+/// ellipsoid reads it, so it is measured planar too.
+#[test]
+fn an_antimeridian_seam_is_measured_planar() {
+    let cell = vec![Coord::new(179.0, 0.0), Coord::new(180.0, 0.0), Coord::new(-180.0, 1.0), Coord::new(179.0, 1.0)];
+    let (mut s, id) = session(GeometryType::Polygon, vec![Some(Geometry::Polygon(vec![vec![cell]]))]);
+    let ellipsoid = calculate(&mut s, id, "area", "m2", json!(null)).unwrap();
+    let planar = calculate(&mut s, id, "area", "m2", json!(3460)).unwrap();
+    assert!((planar / ellipsoid - 1.0).abs() < 0.005, "{planar} {ellipsoid}");
+    let perimeter = calculate(&mut s, id, "perimeter", "m", json!(3460)).unwrap();
+    let ellipsoid = calculate(&mut s, id, "perimeter", "m", json!(null)).unwrap();
+    assert!((perimeter / ellipsoid - 1.0).abs() < 0.005, "{perimeter} {ellipsoid}");
 }
