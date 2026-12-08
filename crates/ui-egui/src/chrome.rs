@@ -1033,6 +1033,9 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     // text taking the keys: each key's, by the pane it went down in.
     let in_text = typing || text_field;
     let keymap = &app.ui.keymap;
+    // While a line or polygon is being drawn: the press of the first Backspace it leaves, if that
+    // isn't a held key's repeat.
+    let mut back_left: Option<Option<crate::inuse::Press>> = None;
     ctx.input_mut(|i| {
         // While a line or polygon is being drawn, Backspace and Undo take its last vertex off, in
         // the order they came: Undo undoes the project once no vertex is left ([`run_keys`]). A
@@ -1044,6 +1047,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             };
             // How many presses of each key have come so far: each event is matched to its own.
             let mut seen: Vec<Key> = Vec::new();
+            let back_left = &mut back_left;
             i.events.retain(|e| {
                 let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = e else { return true };
                 // Pressed or held, a key belongs to the pane it went down in: Backspace in the
@@ -1056,17 +1060,22 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
                     crate::inuse::nth_press(app, *key, nth)
                 };
                 let key_pane = press.map(|press| press.pane).or_else(|| crate::inuse::held_in(app, *key)).unwrap_or(pane);
-                if !sketch_takes_keys(app, key_pane, in_text) {
-                    return true;
+                let back = *key == Key::Backspace && modifiers.is_none();
+                let taken = sketch_takes_keys(app, key_pane, in_text)
+                    && if key_pane != Pane::Layers && back {
+                        run.push((SKETCH_BACK.into(), Value::Null, key_pane));
+                        true
+                    } else if undo(*modifiers, *key) {
+                        run.push((SKETCH_UNDO.into(), Value::Null, key_pane));
+                        true
+                    } else {
+                        false
+                    };
+                // The first Backspace the sketch leaves is matched to its own press (below).
+                if back && !taken && back_left.is_none() {
+                    *back_left = Some(press);
                 }
-                if key_pane != Pane::Layers && *key == Key::Backspace && modifiers.is_none() {
-                    run.push((SKETCH_BACK.into(), Value::Null, key_pane));
-                } else if undo(*modifiers, *key) {
-                    run.push((SKETCH_UNDO.into(), Value::Null, key_pane));
-                } else {
-                    return true;
-                }
-                false
+                !taken
             });
         }
         for b in keymap.match_order() {
@@ -1095,7 +1104,9 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             }
             // Duplicating needs a selected layout element where the key went down, and not a text
             // field being typed in; otherwise the key is left alone.
-            if b.command == "layout.duplicateElement" && (!element_in(app, key_pane) || typing) {
+            // A held key's repeats are the pane's it went down in.
+            let held_pane = press.map(|press| press.pane).or_else(|| crate::inuse::held_in(app, b.chord.key)).unwrap_or(pane);
+            if b.command == "layout.duplicateElement" && (!element_in(app, held_pane) || typing) {
                 continue;
             }
             // With a layout element selected, the arrows nudge it (below), whatever else they run;
@@ -1107,6 +1118,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
                 let (id, params) = (b.command.clone(), b.params.clone());
                 match press {
                     None if follows_click(&id) && repeat_stops(app, b.chord.key, pane) => {}
+                    None if id == "layout.duplicateElement" => run.push((id, params, held_pane)),
                     None => run.push((id, params, pane)),
                     // A key that acts on what a click picks waits for the click to be taken.
                     Some(press) if press.after_click && follows_click(&id) => {
@@ -1120,7 +1132,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             // A Mac keyboard's delete key is Backspace: it deletes a layout element too, and
             // removes the layers picked in the layer list. There it is the key alone, pressed
             // once: `consume_key` takes Shift and Alt with it, and a held key's repeats.
-            let press = crate::inuse::press(app, Key::Backspace, None);
+            let press = if app.map.sketching() { back_left.flatten() } else { crate::inuse::press(app, Key::Backspace, None) };
             let key_pane = press.map_or(pane, |press| press.pane);
             // In the layer list only that press counts; for a layout's element, a repeat does too.
             let takes = if key_pane == Pane::Layers { press.is_some() } else { element_in(app, key_pane) };
@@ -1134,7 +1146,17 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             }
             // Arrow keys nudge the selected layout element, further with Shift; held, it keeps
             // going. Shift first: a plain arrow's pattern takes Shift-arrows too.
-            nudge_keys(i, nudges, &mut run);
+            // Each arrow event by its own press's pane, a held one's repeats by the pane it went
+            // down in.
+            let owner = |key, nth: Option<usize>| {
+                let owner = nth
+                    .and_then(|nth| crate::inuse::nth_press(app, key, nth))
+                    .map(|p| p.pane)
+                    .or_else(|| crate::inuse::held_in(app, key))
+                    .unwrap_or(pane);
+                (element_in(app, owner) && owner != Pane::Table).then_some(owner)
+            };
+            nudge_keys(i, owner, &mut run);
             // Clipboard keys arrive as events, not key presses. In the layer list they act on the
             // layers a click picks, so one that came while a click was under way waits for the
             // click to be taken, as Delete does.
@@ -1167,28 +1189,37 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     run_keys(app, ctx, &run);
 }
 
-/// The arrow keys, in the order [`nudge_keys`] takes their panes.
+/// The arrow keys, in the order of [`nudge_keys`]' steps.
 const ARROWS: [Key; 4] = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
 
-/// The arrow keys that nudge the selected layout element, each with the pane it was pressed in
-/// where it does ([`ARROWS`]' order), further with Shift; held, it keeps going. Shift first: a
-/// plain arrow's pattern takes Shift-arrows too.
-fn nudge_keys(i: &mut egui::InputState, panes: [Option<Pane>; 4], run: &mut Vec<(String, Value, Pane)>) {
+/// The arrow keys that nudge the selected layout element, each event in the pane `owner` gives
+/// it (from the key and, if it isn't a held key's repeat, which press of that key it is), further
+/// with Shift; held, it keeps going. An event `owner` gives no pane is left alone.
+fn nudge_keys(i: &mut egui::InputState, owner: impl Fn(Key, Option<usize>) -> Option<Pane>, run: &mut Vec<(String, Value, Pane)>) {
     use crate::layoutview::{NUDGE_FAST_MM, NUDGE_MM};
-    for (key, pane) in ARROWS.into_iter().zip(panes) {
-        let Some(pane) = pane else { continue };
-        let (dx, dy) = match key {
-            Key::ArrowLeft => (-1.0, 0.0),
-            Key::ArrowRight => (1.0, 0.0),
-            Key::ArrowUp => (0.0, -1.0),
-            _ => (0.0, 1.0),
+    // How many presses of each arrow have come so far: each event is matched to its own.
+    let mut seen: Vec<Key> = Vec::new();
+    i.events.retain(|e| {
+        let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = e else { return true };
+        let Some(n) = ARROWS.iter().position(|arrow| arrow == key) else { return true };
+        // Counted whatever the modifiers, as the presses are.
+        let nth = (!repeat).then(|| {
+            seen.push(*key);
+            seen.iter().filter(|k| *k == key).count() - 1
+        });
+        // Shift first: a plain arrow's pattern takes Shift-arrows too.
+        let step = if modifiers.matches_logically(Modifiers::SHIFT) {
+            NUDGE_FAST_MM
+        } else if modifiers.matches_logically(Modifiers::NONE) {
+            NUDGE_MM
+        } else {
+            return true;
         };
-        for (m, step) in [(Modifiers::SHIFT, NUDGE_FAST_MM), (Modifiers::NONE, NUDGE_MM)] {
-            for _ in 0..i.count_and_consume_key(m, key) {
-                run.push(("ui.layoutNudge".into(), json!({"dx": dx * step, "dy": dy * step}), pane));
-            }
-        }
-    }
+        let Some(pane) = owner(*key, nth) else { return true };
+        let (dx, dy) = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)][n];
+        run.push(("ui.layoutNudge".into(), json!({"dx": dx * step, "dy": dy * step}), pane));
+        false
+    });
 }
 
 /// An element selected in the open layout, with `pane`'s keys acting on it: the layout is in the
@@ -1214,7 +1245,8 @@ fn plain_undo(b: &crate::keymap::Binding) -> bool {
 /// not the one last used in the main window. A key without it, and the clipboard's, are the
 /// window's own, never the map's or the layers': in the table's, Delete deletes its selected rows,
 /// as it does in the table under the map, and in the layout's, Delete and Backspace delete the
-/// element selected and the arrows nudge it, unless a cell, a box or a menu has the key.
+/// element selected, the arrows nudge it and Rename (F2) renames the layout, unless a cell, a box
+/// or a menu has the key.
 pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: Pane) {
     if behind_a_dialog(app, ctx) {
         return;
@@ -1223,13 +1255,15 @@ pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: 
     // No cell, box or menu has the keys: the window's own keys act on what it shows.
     let bare = !typing && !text_field && !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused()).is_none();
     let delete_here = matches!(pane, Pane::Table | Pane::Layout) && bare;
+    // In the layout's, Rename (F2) renames the layout.
+    let rename_here = pane == Pane::Layout && bare;
     let element = element_in(app, pane);
     let sketching = sketch_takes_keys(app, pane, typing || text_field);
     let mut run: Vec<(String, Value, Pane)> = Vec::new();
     let keymap = &app.ui.keymap;
     ctx.input_mut(|i| {
         for b in keymap.match_order() {
-            if (!b.chord.command && !(delete_here && b.command == "edit.delete"))
+            if (!b.chord.command && !(delete_here && b.command == "edit.delete") && !(rename_here && b.command == "layer.rename"))
                 || crate::keymap::is_clipboard(b.chord)
                 || text_takes(Some(b.chord), typing, text_field)
                 || (b.command == "select.all" && select_all_left_alone(app, pane, typing || text_field))
@@ -1248,7 +1282,7 @@ pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: 
             if i.consume_key(Modifiers::NONE, Key::Backspace) {
                 run.push(("edit.delete".into(), Value::Null, pane));
             }
-            nudge_keys(i, [Some(pane); 4], &mut run);
+            nudge_keys(i, |_, _| Some(pane), &mut run);
         }
     });
     run_keys(app, ctx, &run);
@@ -1633,9 +1667,9 @@ fn pastes_features(p: &Value) -> bool {
 
 /// The dialog Rename (F2) opens for the map or layout in view, when `pane` is one where the key
 /// is about it rather than the active layer: the tabs, or a layout. `None` elsewhere, and with
-/// Model Designer in view (a model is named in its own toolbar).
+/// Model Designer in view (a model is named in its own toolbar), except in the layout's window.
 fn renames_view(app: &RustGisApp, pane: Pane) -> Option<&'static str> {
-    if app.mb.shown() {
+    if app.mb.shown() && pane != Pane::Layout {
         return None;
     }
     match (pane, crate::layoutview::on_layout(app, pane)) {

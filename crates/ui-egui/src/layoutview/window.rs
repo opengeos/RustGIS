@@ -81,8 +81,8 @@ pub(crate) fn show_window(app: &mut RustGisApp, ctx: &egui::Context) {
     crate::detach::show::<Window>(app, ctx);
 }
 
-/// Whether the open layout is in its window rather than in the main window's view. The touch
-/// interface has no such window, whatever the settings say.
+/// Whether the layout's window is out, whether or not a layout is open (`active_layout` says that).
+/// The touch interface has no such window, whatever the settings say.
 pub(crate) fn detached(app: &RustGisApp) -> bool {
     app.layout.window.out && app.chrome.is_none()
 }

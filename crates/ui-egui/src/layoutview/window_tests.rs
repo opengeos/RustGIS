@@ -435,10 +435,7 @@ fn undo_pressed_in_the_layouts_window_is_the_projects_not_the_maps_sketch() {
     let x = element_x(&h, text).unwrap();
     let li = h.state().session.active_layout.unwrap();
     run(&mut h, "layout.update", json!({"layout": li, "element": text, "x": x + 10.0}));
-    // A line being drawn on the map.
-    for x in [0.0, 10.0] {
-        h.state_mut().map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(x, 0.0));
-    }
+    sketch_on_the_map(&mut h);
     // Undo in the layout's window, then, in the same frame, a press on the map.
     let view = h.state().ui.in_use.view().expect("the view was drawn");
     let map = egui::pos2(view.left() + 4.0, view.bottom() - 4.0);
@@ -556,4 +553,145 @@ fn undo_held_from_the_layout_stays_the_projects_after_a_press_on_the_map() {
     assert_eq!(element_x(&h, text), Some(x), "the repeat undid the project's change");
     h.event(key(Key::Z, false, false, Modifiers::COMMAND));
     steps(&mut h);
+}
+
+#[test]
+fn ctrl_d_held_from_the_map_doesnt_duplicate_the_layouts_element_after_a_press_on_it() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let count = |h: &Harness<'static, RustGisApp>| {
+        let li = h.state().session.active_layout.unwrap();
+        h.state().session.project.layouts.get(li).map(|l| l.elements.len())
+    };
+    let before = count(&h);
+    let map = on_the_map(&h, rect);
+    click(&mut h, map);
+    assert_eq!(crate::inuse::pane(h.state()), Pane::View);
+    h.state_mut().layout.selected = Some(text);
+    h.event(key(Key::D, true, false, Modifiers::COMMAND));
+    steps(&mut h);
+    assert_eq!(count(&h), before);
+    // Still held, the layout's window is pressed; the key repeats.
+    click(&mut h, rect.center() + egui::vec2(0.0, 40.0));
+    assert_eq!(crate::inuse::pane(h.state()), Pane::Layout);
+    h.state_mut().layout.selected = Some(text);
+    h.event(key(Key::D, true, true, Modifiers::COMMAND));
+    steps(&mut h);
+    assert_eq!(count(&h), before, "the map's held Ctrl+D isn't the layout's");
+    h.event(key(Key::D, false, false, Modifiers::COMMAND));
+    steps(&mut h);
+}
+
+#[test]
+fn each_arrow_of_a_frame_nudges_by_the_pane_it_went_down_in() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let map = on_the_map(&h, rect);
+    let at = rect.center() + egui::vec2(0.0, 40.0);
+    let x = element_x(&h, text).unwrap();
+    let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let arrow = |pressed| key(Key::ArrowRight, pressed, false, Modifiers::NONE);
+    // An arrow in the layout's window, then one on the map, in one frame.
+    h.input_mut().events.extend([
+        arrow(true),
+        arrow(false),
+        Event::PointerMoved(map),
+        press(map, true),
+        press(map, false),
+        arrow(true),
+        arrow(false),
+    ]);
+    steps(&mut h);
+    assert_eq!(element_x(&h, text), Some(x + super::NUDGE_MM), "only the layout's arrow nudges");
+    // The other way round: the map's first, then the layout's.
+    h.state_mut().layout.selected = Some(text);
+    h.input_mut().events.extend([
+        arrow(true),
+        arrow(false),
+        Event::PointerMoved(at),
+        press(at, true),
+        press(at, false),
+        arrow(true),
+        arrow(false),
+    ]);
+    steps(&mut h);
+    assert_eq!(element_x(&h, text), Some(x + 2.0 * super::NUDGE_MM), "the layout's arrow nudges");
+}
+
+#[test]
+fn f2_in_the_layouts_window_renames_the_layout() {
+    let (mut h, _) = harness(true);
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    press(&mut h, Modifiers::NONE, Key::F2);
+    assert_eq!(h.state().dialogs.open, Some("renameLayout"));
+    // With Model Designer in the main window's view too.
+    h.state_mut().dialogs.open = None;
+    crate::modeldesigner::open(h.state_mut(), None).unwrap();
+    steps(&mut h);
+    assert!(h.state().mb.shown());
+    press(&mut h, Modifiers::NONE, Key::F2);
+    assert_eq!(h.state().dialogs.open, Some("renameLayout"));
+}
+
+#[test]
+fn a_backspace_on_the_map_and_one_over_the_layout_each_act_on_their_own() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    sketch_on_the_map(&mut h);
+    let map = on_the_map(&h, rect);
+    let at = rect.center() + egui::vec2(0.0, 40.0);
+    let wheel = || Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    // A scroll over the map and Backspace there, then, in the same frame, a scroll over the
+    // layout's window and Backspace there.
+    h.input_mut().events.extend([
+        Event::PointerMoved(map),
+        wheel(),
+        key(Key::Backspace, true, false, Modifiers::NONE),
+        key(Key::Backspace, false, false, Modifiers::NONE),
+        Event::PointerMoved(at),
+        wheel(),
+        key(Key::Backspace, true, false, Modifiers::NONE),
+        key(Key::Backspace, false, false, Modifiers::NONE),
+    ]);
+    steps(&mut h);
+    assert_eq!(h.state().map.sketch_len(), 1, "the map's Backspace took one vertex");
+    assert_eq!(element_x(&h, text), None, "the layout's Backspace deleted its element");
+}
+
+#[test]
+fn with_model_designer_in_view_the_layouts_window_inside_the_app_keeps_its_keys() {
+    let (mut h, text) = harness(false);
+    let rect = layout_in_use(&mut h, text);
+    let x = element_x(&h, text).unwrap();
+    let li = h.state().session.active_layout.unwrap();
+    run(&mut h, "layout.update", json!({"layout": li, "element": text, "x": x + 10.0}));
+    crate::modeldesigner::open(h.state_mut(), None).unwrap();
+    steps(&mut h);
+    assert!(h.state().mb.shown());
+    click(&mut h, rect.center() + egui::vec2(0.0, 40.0));
+    assert_eq!(crate::inuse::pane(h.state()), Pane::Layout);
+    h.event(key(Key::Z, true, false, Modifiers::COMMAND));
+    h.event(key(Key::Z, false, false, Modifiers::COMMAND));
+    steps(&mut h);
+    assert_eq!(element_x(&h, text), Some(x), "Undo is the project's, not the model's");
+    h.event(key(Key::Y, true, false, Modifiers::COMMAND));
+    h.event(key(Key::Y, false, false, Modifiers::COMMAND));
+    steps(&mut h);
+    assert_eq!(element_x(&h, text), Some(x + 10.0), "so is Redo");
+    h.key_press(Key::F2);
+    steps(&mut h);
+    assert_eq!(h.state().dialogs.open, Some("renameLayout"));
+    h.state_mut().dialogs.open = None;
+    // With a model's step selected, Delete is the layout's too.
+    h.state_mut().mb.selected = Some("step".into());
+    h.state_mut().layout.selected = Some(text);
+    h.key_press(Key::Delete);
+    steps(&mut h);
+    assert_eq!(element_x(&h, text), None, "the layout's element is deleted");
 }

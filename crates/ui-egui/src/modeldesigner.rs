@@ -596,7 +596,8 @@ fn request(app: &mut RustGisApp, p: Pending) {
 
 /// Model Designer's keys, before the app's own: Delete (or Backspace) deletes the selection,
 /// Ctrl+D duplicates the selected node, Ctrl+Z and Ctrl+Y undo and redo canvas edits. With the
-/// layer list in use, Delete and Backspace are left for it.
+/// layer list in use, Delete and Backspace are left for it; with the layout's window inside the
+/// app in use, all of them are left for the layout.
 pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     if !app.mb.shown() || ctx.egui_wants_keyboard_input() {
         return;
@@ -604,23 +605,26 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     let cmd = egui::Modifiers::COMMAND;
     // The pane in use as the key went down: the wheel turned over the canvas after it doesn't
     // make the key the canvas's, on the same frame or while the key is held (its repeats are the
-    // pane's it was pressed in, as in `chrome::shortcuts`).
-    let layers = |key| {
-        let pressed_in = crate::inuse::press(app, key, None).map(|press| press.pane).or_else(|| crate::inuse::held_in(app, key));
-        pressed_in.unwrap_or_else(|| crate::inuse::pane(app)) == crate::inuse::Pane::Layers
+    // pane's it was pressed in, as in `chrome::shortcuts`). The frame's first press of a key
+    // decides for all of them.
+    let pane_of = |key, chord: Option<egui::Modifiers>| {
+        let pressed_in = crate::inuse::press(app, key, chord).map(|press| press.pane).or_else(|| crate::inuse::held_in(app, key));
+        pressed_in.unwrap_or_else(|| crate::inuse::pane(app))
     };
+    let layers = |key| matches!(pane_of(key, None), crate::inuse::Pane::Layers | crate::inuse::Pane::Layout);
+    let layout = |key| pane_of(key, Some(cmd)) == crate::inuse::Pane::Layout;
     let (mut del, mut dup, mut undo, mut redo) = (false, false, false, false);
     ctx.input_mut(|i| {
-        undo = i.consume_shortcut(&egui::KeyboardShortcut::new(cmd, egui::Key::Z));
-        redo = i.consume_shortcut(&egui::KeyboardShortcut::new(cmd | egui::Modifiers::SHIFT, egui::Key::Z))
-            || i.consume_shortcut(&egui::KeyboardShortcut::new(cmd, egui::Key::Y));
+        undo = !layout(egui::Key::Z) && i.consume_shortcut(&egui::KeyboardShortcut::new(cmd, egui::Key::Z));
+        redo = (!layout(egui::Key::Z) && i.consume_shortcut(&egui::KeyboardShortcut::new(cmd | egui::Modifiers::SHIFT, egui::Key::Z)))
+            || (!layout(egui::Key::Y) && i.consume_shortcut(&egui::KeyboardShortcut::new(cmd, egui::Key::Y)));
         // Nothing is deleted while a mouse button is down, as with the app's own Delete.
         if (app.mb.selected.is_some() || app.mb.selected_edge.is_some()) && !crate::inuse::down(app) {
             del =
                 [egui::Key::Delete, egui::Key::Backspace].into_iter().any(|key| !layers(key) && i.consume_key(egui::Modifiers::NONE, key));
         }
         if app.mb.selected.is_some() {
-            dup = i.consume_shortcut(&egui::KeyboardShortcut::new(cmd, egui::Key::D));
+            dup = !layout(egui::Key::D) && i.consume_shortcut(&egui::KeyboardShortcut::new(cmd, egui::Key::D));
         }
     });
     if undo {

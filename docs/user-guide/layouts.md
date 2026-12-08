@@ -1338,12 +1338,13 @@ commands act on it, and its zoom and selected element come along. Clicking anoth
 the layout open in its window; clicking the layout's tab brings the window forward. **Layout
 Window** again, or closing the window, puts it back in the view, and `ui.layout.window` does either
 (`{"detached": true}` or `{"detached": false}`; the other of the two without it). Closing the layout
-leaves the window shut, and the next layout opened goes to it until it is put back. In the system
-window, Delete and Backspace delete the selected element, the arrow keys nudge it, Esc stops a
-drawing tool, and the shortcuts with Ctrl (⌘) work as in the app; in the main window those keys are
-the map's. Inside the app, the window stays over the view, clear of the ribbon and the tabs. Whether
-the layout is in its window, and where the system window was and how large, are kept in your
-settings, as the attribute table's are. The touch interface has no layout window.
+leaves the window shut, and the next layout opened goes to it until it is put back. In the window,
+the system's or the one inside the app, Delete and Backspace delete the selected element, the arrow
+keys nudge it, F2 renames the layout, Esc stops a drawing tool, and the shortcuts with Ctrl (⌘) work
+as in the app; in the main window, Delete, Backspace, the arrows and F2 act as before, on the map,
+its layers or Model Designer. Inside the app, the window stays over the view, clear of the ribbon
+and the tabs. Whether the layout is in its window, and where the system window was and how large,
+are kept in your settings, as the attribute table's are. The touch interface has no layout window.
 
 ## Map series
 
