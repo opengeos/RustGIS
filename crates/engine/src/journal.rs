@@ -730,8 +730,9 @@ mod tests {
             [("description", false, false), ("password", false, true), ("passw&#111;rd", false, true), ("passw&#111;rd", true, true)]
         {
             let text = format!(
-                r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Placemark><name>Survey</name><ExtendedData>
+                r#"<kml><Placemark><name>Survey</name><ExtendedData>
                 <Data name="{field}"><value>synthetic-kml-fixture</value></Data></ExtendedData>
+                <description>A sample point for the journal replay test.</description>
                 <Point><coordinates>1,2</coordinates></Point></Placemark></kml>"#
             );
             let outcome = if encoded {
@@ -743,7 +744,7 @@ mod tests {
             outcome.unwrap();
             let Recorded::Entry { bytes, checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
             let record: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(checkpoint, expected);
+            assert_eq!(checkpoint, expected, "{field}, base64={encoded}: {}", record["stop"]);
             if expected {
                 assert_eq!(record["stop"], "Credential");
                 assert!(record["parameters"].is_null());
