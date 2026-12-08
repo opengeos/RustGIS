@@ -99,9 +99,10 @@ does. It is kept in the `recovery` folder of the app's
 [data folder](../installation.md#settings-data-and-cache-folders), not beside your project.
 Saving, opening or starting another project, and choosing **Don't Save** when you quit remove it.
 
-Between copies, the desktop also keeps a record of each change as you make it, in the same
-folder. After a crash, RustGIS uses it to bring back the changes made since the last copy, up to
-the last one written to disk. The record holds no passwords. Saving clears it.
+The first edit after opening or saving a project starts a recovery copy right away. Between
+copies, the desktop keeps a record of each change as you make it, in the same folder. After a
+crash, RustGIS uses it to bring back the changes made since the last copy, up to the last one
+written to disk. The record holds no passwords. Saving clears it.
 
 If RustGIS crashes, is closed by the system or loses power, the next launch asks **Restore unsaved
 changes?**
