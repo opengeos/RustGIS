@@ -426,16 +426,19 @@ fn code_with_shift(crs: Crs) -> Option<u16> {
 /// ([`unapplied`]), or of a bound system without a transformation ([`untransformed`]); `whose`
 /// says whose it is (`the file's`), and `crs` is the system it is read as.
 fn dropped_note(root: &Node, whose: &str, crs: Crs) -> Option<Note> {
-    dropped_note_by(root, whose, || code_with_shift(crs).map(|code| format!("EPSG:{code}"))).or_else(|| {
-        // A time-specific transformation (EPSG 1066) is read as the coordinate frame one, without
-        // its epoch, when the system is read from the file's text ([`time_specific_as_frame`]).
-        let datum = geogcs(root).and_then(|g| g.child("DATUM"));
-        let to = mark(datum, TIME_SPECIFIC).or_else(|| mark(Some(root), TIME_SPECIFIC)).filter(|_| matches!(crs, Crs::Custom(_)))?;
-        Some(transformation(format!(
+    let dropped = dropped_note_by(root, whose, || code_with_shift(crs).map(|code| format!("EPSG:{code}")));
+    // A time-specific transformation (EPSG 1066) is read as the coordinate frame one, without
+    // its epoch, when the system is read from the file's text ([`time_specific_as_frame`]). Said
+    // beside a shift that isn't applied too: a grid that binds a time-specific bound system leaves
+    // the inner shift in use.
+    let datum = geogcs(root).and_then(|g| g.child("DATUM"));
+    let time_specific = mark(datum, TIME_SPECIFIC).or_else(|| mark(Some(root), TIME_SPECIFIC)).filter(|_| matches!(crs, Crs::Custom(_))).map(|to| {
+        transformation(format!(
             "{whose} time-specific transformation to {} is applied as a fixed shift, whatever epoch it is valid at, so positions may be off by as much as the shift changes over time",
             clip(&to)
-        )))
-    })
+        ))
+    });
+    joined(dropped, time_specific)
 }
 
 /// [`dropped_note`] for a system read by `by`, a code whose own shift to WGS 84 is used in place
@@ -5372,6 +5375,16 @@ pub(crate) mod tests {
                 if let Ok((_, note)) = read_wkt(&nested) {
                     assert!(!note.as_ref().is_some_and(|n| n.contains("time-specific")), "{note:?}");
                 }
+                // Bound again by a grid, which isn't applied: the inner shift stays in use, and
+                // both are said.
+                let gridded = format!(
+                    r#"BOUNDCRS[SOURCECRS[{}],TARGETCRS[{WGS84_WKT2}],ABRIDGEDTRANSFORMATION["outer",METHOD["NTv2",ID["EPSG",9615]],PARAMETERFILE["Latitude and longitude difference file","x.gsb",ID["EPSG",8656]]]]"#,
+                    method(code)
+                );
+                let (_, note) = read_wkt(&gridded).unwrap_or_else(|e| panic!("{gridded}: {e}"));
+                let note = note.unwrap_or_else(|| panic!("{gridded}: nothing said"));
+                assert!(note.contains("isn't applied") && note.contains("time-specific"), "{note:?}");
+                assert_eq!(note.loss, Some(LossCode::ApproximatedTransformation));
                 // So with space before the brackets and keywords in small letters, as the parser
                 // allows.
                 let spaced = method(code).replace("ABRIDGEDTRANSFORMATION[", "abridgedTransformation [\n ").replace("METHOD[", "Method [");
