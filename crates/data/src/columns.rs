@@ -746,12 +746,16 @@ impl Table {
         self.parts.iter().fold(metadata, |bytes, part| bytes.saturating_add(column_buffer_bytes(part.len())))
     }
 
-    pub(crate) fn column_write_bytes(&self, field: usize) -> usize {
+    pub(crate) fn column_write_bytes(&self, field: usize, mut measure: impl FnMut(crate::Piece) -> usize) -> usize {
         self.parts.iter().filter_map(|part| part.cols.get(field)).fold(self.column_edit_metadata_bytes(0), |bytes, column| {
             bytes
-                .saturating_add(measured(column, &allocation_block))
+                .saturating_add(measure(crate::Piece::of(column)))
                 .saturating_add(allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>()))
         })
+    }
+
+    pub(crate) fn geometry_pieces(&self) -> impl Iterator<Item = crate::Piece> + '_ {
+        self.parts.iter().map(|part| crate::Piece::of(&part.geoms))
     }
 
     /// Adds `n` columns holding `value` in every row: new columns, nothing copied.

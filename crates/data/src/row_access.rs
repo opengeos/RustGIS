@@ -379,10 +379,15 @@ impl Features {
         if add_null_column { self.table.add_null_column_bytes() } else { self.table.column_edit_metadata_bytes(0) }
     }
 
-    /// The shared table's index and the chunks copied when one field's cells are overwritten.
-    /// Includes heap values already in the column, even if they disagree with its declared type.
-    pub fn column_write_bytes(&self, field: usize) -> usize {
-        self.table.column_write_bytes(field)
+    /// An upper bound on a field write: the shared table's index and every chunk of one column.
+    /// The measurement callback can reuse cached sizes of chunks, including their heap values.
+    pub fn column_write_bytes(&self, field: usize, measure: impl FnMut(crate::Piece) -> usize) -> usize {
+        self.table.column_write_bytes(field, measure)
+    }
+
+    /// Geometry chunks, for bounding scratch that processes one geometry at a time.
+    pub fn geometry_pieces(&self) -> impl Iterator<Item = crate::Piece> + '_ {
+        self.table.geometry_pieces()
     }
 
     /// Adds a column after the last, holding `value` in every row (Add Field): one new column,

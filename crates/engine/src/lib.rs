@@ -2573,20 +2573,16 @@ impl Session {
         {
             return Ok(None);
         }
-        let layer = layer.and_then(|id| self.map().layer(id)).filter(|l| !l.is_streamed());
-        let column = if id == "edit.calculateField" {
+        let layer = layer.and_then(|id| self.project.map().layer(id)).filter(|l| !l.is_streamed());
+        let column = if id == "edit.calculateField"
+            // The Undo snapshot clones design data even for layers the calculation does not edit.
+            && self.project.maps.iter().chain(self.project.offline_areas.iter().map(|area| &area.data))
+                .all(|map| map.layers.iter().all(|layer| layer.design.is_empty()))
+        {
+            let budget = &mut self.undo_memory;
             match table {
-                Some(t) => self.project.table(t).and_then(|t| cmd::edit::calculation_bytes(&t.dataset, params, None)),
-                None => layer
-                    .filter(|l| {
-                        l.design.rules.is_empty()
-                            && l.design.domains.is_empty()
-                            && l.design.contingent.is_empty()
-                            && l.design.archive.is_none()
-                            && l.edit_versions().is_none()
-                            && l.time.is_none()
-                    })
-                    .and_then(|l| cmd::edit::calculation_bytes(&l.dataset, params, Some(&l.selection))),
+                Some(t) => self.project.table(t).and_then(|t| cmd::edit::calculation_bytes(&t.dataset, params, None, budget)),
+                None => layer.and_then(|l| cmd::edit::layer_calculation_bytes(l, params, budget)),
             }
         } else {
             None

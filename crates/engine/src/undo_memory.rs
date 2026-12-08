@@ -641,6 +641,8 @@ impl Budget {
     /// back if it never does ([`Session::put_back`](crate::Session)), and counted as held until
     /// then. `Err` gives what is held and the memory planned for, with the history left as it is,
     /// when the copy wouldn't fit even with the history gone.
+    /// A smaller `alongside_history` estimate can be used when the entire edit fits without
+    /// releasing history. The returned byte count is the estimate actually used.
     pub(crate) fn make_room(
         &mut self,
         live: &Project,
@@ -665,7 +667,8 @@ impl Budget {
             planned(held, bytes) && free.is_none_or(|free| bytes <= free.saturating_add(before.saturating_sub(held)).saturating_sub(margin))
         };
         // Calculate Field's temporary buffers don't go through the history release hook. Use
-        // its narrower estimate, including owned snapshot metadata, when it fits beside history.
+        // its narrower estimate when it fits beside history. Count a second copy of owned
+        // metadata here: `before` includes the live project's copy, and the snapshot owns another.
         if let Some(bytes) = alongside_history.map(|bytes| bytes.saturating_add(live_buffers as u64))
             && bytes < copy
             && fits(before, bytes)
@@ -727,6 +730,16 @@ impl Budget {
         self.private_bytes(&features.pieces().collect(), &mut HashSet::new()) as u64
     }
 
+    pub(crate) fn piece_bytes(&mut self, key: &Piece) -> usize {
+        self.estimates
+            .entry(key.id())
+            .or_insert_with(|| {
+                let bytes = key.measure(block);
+                (key.clone(), bytes)
+            })
+            .1
+    }
+
     /// Measure only history-owned allocations with no cached estimate. The other work visits
     /// cached allocation identities, independent of the number of rows.
     fn private_bytes(&mut self, allocations: &Allocations, seen: &mut HashSet<usize>) -> usize {
@@ -735,8 +748,7 @@ impl Budget {
             if !seen.insert(id) {
                 return sum;
             }
-            let (_, bytes) = self.estimates.entry(id).or_insert_with(|| (key.clone(), key.measure(block)));
-            sum.saturating_add(*bytes)
+            sum.saturating_add(self.piece_bytes(key))
         })
     }
 }
@@ -1656,9 +1668,12 @@ mod tests {
             };
             let held = s.undo_memory.held(&s.project, &[], &[]);
             s.undo_memory.memory = Some(((held + (16 << 10)) * 4).div_ceil(3) + 4);
+            let full_copy = s.undo_memory.rows_bytes(&before);
+            let usable = rustgis_data::memory::usable(s.undo_memory.memory).unwrap();
+            assert!(held + full_copy > usable);
             s.undo_memory.limit = 1 << 30;
             params["field"] = json!("score");
-            params["expression"] = json!("2.5");
+            params["expression"] = json!("5 / 2.0");
             if table {
                 let ahead = read_ahead(&mut s, "edit.calculateField", &params).unwrap().refresh_table_input(&mut s).unwrap();
                 s.finish_read(ahead.run(&rustgis_analysis::control::Control::stoppable()).unwrap()).unwrap();
@@ -1674,6 +1689,34 @@ mod tests {
             assert!(features(&s).shares(&before));
             s.run("edit.redo", &json!({})).unwrap();
             assert_eq!(features(&s).value(0, 1), &Value::Float(2.5));
+        }
+    }
+
+    #[test]
+    fn calculate_field_keeps_the_row_budget_for_unbounded_evaluation_or_subtypes() {
+        use rustgis_map::design::Subtypes;
+
+        for expression in ["length(left(text, 1))", "text + 1", "1"] {
+            let mut s = session(64 << 10);
+            let layer = &mut s.map_mut().layers[0];
+            let field = layer.dataset.ensure_field("score", FieldType::Integer);
+            if expression == "text + 1" {
+                // Older data can hold text in a field whose schema says it is numeric.
+                layer.dataset.fields[0].ty = FieldType::Integer;
+            }
+            if expression == "1" {
+                layer.design.subtypes = Some(Subtypes { field: "score".into(), subtypes: Vec::new() });
+            }
+            let before = layer.dataset.features.clone();
+            let held = s.undo_memory.held(&s.project, &[], &[]);
+            s.undo_memory.memory = Some(((held + (16 << 10)) * 4).div_ceil(3) + 4);
+            let p = json!({"layer": "rows", "field": "score", "expression": expression});
+            let err = s.run("edit.calculateField", &p).unwrap_err();
+            assert!(err.contains("not enough memory"), "{expression}: {err}");
+            let after = &s.map().layers[0].dataset.features;
+            assert!(after.shares(&before));
+            assert_eq!(after.value(0, field), &Value::Null);
+            assert_eq!(s.undo_depth(), 0);
         }
     }
 

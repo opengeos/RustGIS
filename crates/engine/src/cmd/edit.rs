@@ -2282,13 +2282,26 @@ fn calculate_table(input: &Dataset, fi: usize, p: &Json) -> Result<(Dataset, Wri
     Ok((result, losses))
 }
 
-/// The column copy and the peak buffers used to calculate a fixed-width field. Only use this
-/// for a table or a layer whose edit doesn't write extra fields or retain rows in an archive.
-pub(crate) fn calculation_bytes(ds: &Dataset, p: &Json, selection: Option<&[usize]>) -> Option<u64> {
+/// Estimate a layer calculation when its bindings do not require additional copies.
+pub(crate) fn layer_calculation_bytes(layer: &rustgis_map::Layer, p: &Json, budget: &mut crate::undo_memory::Budget) -> Option<u64> {
+    if layer.edit_versions().is_some() || layer.time.is_some() {
+        return None;
+    }
+    calculation_bytes(&layer.dataset, p, Some(&layer.selection), budget)
+}
+
+/// Memory for a fixed-width calculation whose evaluator scratch can be bounded.
+pub(crate) fn calculation_bytes(
+    ds: &Dataset,
+    p: &Json,
+    selection: Option<&[usize]>,
+    budget: &mut crate::undo_memory::Budget,
+) -> Option<u64> {
     let field = field_in(&ds.fields, ps(p, "field")?).ok()??;
     if ds.fields.get(field)?.ty == FieldType::Text {
         return None;
     }
+    let scratch = calculation_scratch(ds, ps(p, "expression")?.trim(), budget)?;
     let n = selection.filter(|rows| !rows.is_empty()).map_or(ds.features.len(), |rows| rows.len());
     let buffer = |item: usize| crate::undo_memory::block(n.saturating_mul(item));
     let rows = buffer(size_of::<usize>());
@@ -2296,9 +2309,64 @@ pub(crate) fn calculation_bytes(ds: &Dataset, p: &Json, selection: Option<&[usiz
     let changes = if selection.is_some() { buffer(size_of::<super::design::Change<super::design::Before>>()) } else { 0 };
     // The initial row indexes are consumed by evaluate. Layer rules collect their own after
     // the result buffer is gone; the larger of the two can overlap the column and changes.
-    let column = ds.features.column_write_bytes(field);
-    let peak = column.saturating_add(changes).saturating_add(results.max(rows)).max(rows.saturating_add(results));
+    let column = ds.features.column_write_bytes(field, |piece| budget.piece_bytes(&piece));
+    let peak = column.saturating_add(changes).saturating_add(results.max(rows)).max(rows.saturating_add(results).saturating_add(scratch));
     Some(peak as u64)
+}
+
+/// Check the expression tree without running the area validation pass. The evaluator borrows or
+/// copies fixed-width values here. An area measurement can copy one geometry for projection and
+/// can hold two ring-step buffers, each with one entry the size of a coordinate per vertex.
+fn calculation_scratch(ds: &Dataset, text: &str, budget: &mut crate::undo_memory::Budget) -> Option<usize> {
+    use rustgis_data::query::{Expr, Var, parse_fields};
+
+    fn numeric(e: &Expr, fields: &mut std::collections::BTreeSet<usize>, measures: &mut bool) -> bool {
+        match e {
+            Expr::Lit(Value::Null | Value::Int(_) | Value::Float(_) | Value::Bool(_)) => true,
+            Expr::Field(field) => {
+                fields.insert(*field);
+                true
+            }
+            Expr::Var(Var::RowNumber | Var::Id) => true,
+            Expr::Var(Var::Measure(..)) => {
+                *measures = true;
+                true
+            }
+            Expr::Chain(first, rest) => numeric(first, fields, measures) && rest.iter().all(|(_, e)| numeric(e, fields, measures)),
+            _ => false,
+        }
+    }
+
+    let mut fields = std::collections::BTreeSet::new();
+    let mut measures = false;
+    if !numeric(&parse_fields(text, ds).ok()?, &mut fields, &mut measures) {
+        return None;
+    }
+    // The legacy parser can win for a field named like a literal or after area validation
+    // fails. Check any fields or text that it would read as well.
+    if let Ok(calc) = Calc::parse(text, ds) {
+        for term in std::iter::once(&calc.a).chain(&calc.b) {
+            match term {
+                Term::Field(field) => {
+                    fields.insert(*field);
+                }
+                Term::Num(_) => {}
+                Term::Text(_) => return None,
+            }
+        }
+    }
+    for field in fields {
+        if !ds.fields.get(field)?.ty.is_numeric()
+            || ds.features.column(field).any(|value| !matches!(value, Value::Null | Value::Int(_) | Value::Float(_)))
+        {
+            return None;
+        }
+    }
+    Some(if measures {
+        ds.features.geometry_pieces().map(|piece| budget.piece_bytes(&piece)).max().unwrap_or(0).saturating_mul(3)
+    } else {
+        0
+    })
 }
 
 /// Sets a field from an expression, on the selected rows or all of them (all of a standalone
