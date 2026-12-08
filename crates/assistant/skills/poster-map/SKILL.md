@@ -76,10 +76,11 @@ named source or a calculation from the data.
    the subject nearly reaches the frame along its limiting dimension. Start from the
    denominator N = ground span in metres ÷ usable frame span in metres (frame millimetres ÷
    1000), so a 50 km span on a 200 mm frame gives 250000. Measure the span on the ground in
-   a local projected CRS; from degrees, convert first (a degree of latitude is about 111
-   km), and don't take Web Mercator units as ground metres away from the equator. Preview
-   and refine. A smaller scale denominator zooms in. Nudge the centre to keep important
-   edges and outliers visible without leaving broad unused bands.
+   a local projected CRS; from degrees, convert first (a degree of latitude is about 111 km,
+   a degree of longitude 111 km × cos latitude), and don't take Web Mercator units as ground
+   metres away from the equator. Preview and refine. A smaller scale denominator zooms in.
+   Nudge the centre to keep important edges and outliers visible without leaving broad
+   unused bands.
 4. Put what the page adds in the quiet corners the geography leaves inside the frame, not in
    a row under the map; a chart alone may take a slim band under the frame. In an
    infographic that is a compact legend and, where the finding calls for them, one or two
