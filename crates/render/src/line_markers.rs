@@ -143,11 +143,16 @@ impl Window {
 /// there. At most `room`, and only those in `near`; at every interval, without visiting the
 /// segments outside it.
 fn places(run: &Run, m: &LineMarkers, ppp: f64, near: Window, room: usize) -> Vec<((f64, f64), (f64, f64))> {
+    places_but(run, m, ppp, near, None, room)
+}
+
+/// [`places`], but for those in `but`.
+fn places_but(run: &Run, m: &LineMarkers, ppp: f64, near: Window, but: Option<Window>, room: usize) -> Vec<((f64, f64), (f64, f64))> {
     let mut out = Vec::new();
     let len = run.len();
     let along = f64::from(m.offset_along) * ppp;
     let push = |out: &mut Vec<_>, p: ((f64, f64), (f64, f64))| {
-        if out.len() < room && near.contains(p.0) {
+        if out.len() < room && near.contains(p.0) && !but.is_some_and(|b| b.contains(p.0)) {
             out.push(p);
         }
     };
@@ -273,47 +278,52 @@ pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], m: &LineMarkers, color: Rgba, 
     let near = draw_window(m, width, (offset / f64::from(ppp)) as f32, ppp, (f64::from(pm.width()), f64::from(pm.height())));
     // As far past the map as a drop shadow reaches onto it.
     let past = pm.drawn_past();
-    let near = Window {
+    let padded = Window {
         x0: near.x0 - f64::from(past.left),
         y0: near.y0 - f64::from(past.top),
         x1: near.x1 + f64::from(past.right),
         y1: near.y1 + f64::from(past.bottom),
     };
+    // The map's marks first, with all the room, as without a shadow; those past its edge, for
+    // their shadow, with what's left.
+    let windows = [(near, None), (padded, Some(near))];
     let mut room = MAX_MARKS;
-    for run in runs {
-        for ((x, y), (dx, dy)) in places(run, m, f64::from(ppp), near, room) {
-            room = room.saturating_sub(1);
-            // Shifted to the right of the line's direction (on screen, y down).
-            let (x, y) = (x - dy * offset, y + dx * offset);
-            let turn = if m.rotate { dy.atan2(dx).to_degrees() as f32 } else { 0.0 } + m.angle;
-            let t = Transform::from_rotate(turn).post_translate(x as f32, y as f32);
-            if let Some(p) = picture
-                && crate::picture_marker(
-                    pm,
-                    p,
-                    size.max(ppp),
-                    t,
-                    1.0,
-                    if pass == Pass::Halo { m.outline } else { None },
-                    pass == Pass::Ink,
-                    ppp,
-                )
-            {
-                continue;
+    for (window, but) in windows.into_iter().take(if past.is_none() { 1 } else { 2 }) {
+        for run in runs {
+            if room == 0 {
+                break;
             }
-            if hash {
-                pm.stroke_path(&shape, &paint(color, 1.0), &stroke, t, None);
-                continue;
+            for ((x, y), (dx, dy)) in places_but(run, m, f64::from(ppp), window, but, room) {
+                room = room.saturating_sub(1);
+                // Shifted to the right of the line's direction (on screen, y down).
+                let (x, y) = (x - dy * offset, y + dx * offset);
+                let turn = if m.rotate { dy.atan2(dx).to_degrees() as f32 } else { 0.0 } + m.angle;
+                let t = Transform::from_rotate(turn).post_translate(x as f32, y as f32);
+                if let Some(p) = picture
+                    && crate::picture_marker(
+                        pm,
+                        p,
+                        size.max(ppp),
+                        t,
+                        1.0,
+                        if pass == Pass::Halo { m.outline } else { None },
+                        pass == Pass::Ink,
+                        ppp,
+                    )
+                {
+                    continue;
+                }
+                if hash {
+                    pm.stroke_path(&shape, &paint(color, 1.0), &stroke, t, None);
+                    continue;
+                }
+                if color.a() > 0 {
+                    pm.fill_path(&shape, &paint(color, 1.0), FillRule::Winding, t, None);
+                }
+                if let Some(o) = outline {
+                    pm.stroke_path(&shape, &paint(o, 1.0), &stroke, t, None);
+                }
             }
-            if color.a() > 0 {
-                pm.fill_path(&shape, &paint(color, 1.0), FillRule::Winding, t, None);
-            }
-            if let Some(o) = outline {
-                pm.stroke_path(&shape, &paint(o, 1.0), &stroke, t, None);
-            }
-        }
-        if room == 0 {
-            break;
         }
     }
 }

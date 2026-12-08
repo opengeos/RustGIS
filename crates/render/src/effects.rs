@@ -287,11 +287,12 @@ impl HeatGrid {
     /// (a drop shadow's), so the map's cells, and the densest of them, are those without it. The
     /// pad's cells come on top of [`HEAT_CELLS`], 12 bytes each as drawn, and with the pad's own
     /// pixels within its budget (`shadow::pad_limit`, 4 bytes a pixel); past it, the grid is the
-    /// map's alone and layer `name` is said to cast no shadow from its heat past the edge.
-    pub(crate) fn padded(size: (u32, u32), radius_px: f32, pad: crate::shadow::Pad, name: &str) -> Option<HeatGrid> {
-        let g = HeatGrid::new(size, radius_px)?;
+    /// map's alone and layer `name` is said to cast no shadow from its heat past the edge, which
+    /// the second value tells.
+    pub(crate) fn padded(size: (u32, u32), radius_px: f32, pad: crate::shadow::Pad, name: &str) -> (Option<HeatGrid>, bool) {
+        let Some(g) = HeatGrid::new(size, radius_px) else { return (None, false) };
         if pad.is_none() {
-            return Some(g);
+            return (Some(g), false);
         }
         let whole = |p: u32| (p as f32 / g.step).ceil() as usize;
         let (left, top) = (whole(pad.left), whole(pad.top));
@@ -304,10 +305,10 @@ impl HeatGrid {
             .filter(|n| (n - g.weights.len()).saturating_mul(3).saturating_add(pixels) <= crate::shadow::pad_limit());
         let Some(n) = fits else {
             crate::approximations::heat_shadow_short(name);
-            return Some(g);
+            return (Some(g), true);
         };
         let origin = (left as f32 * g.step, top as f32 * g.step);
-        Some(HeatGrid { cols, rows, weights: vec![0.0; n], origin, map: (left, top, left + g.cols, top + g.rows), ..g })
+        (Some(HeatGrid { cols, rows, weights: vec![0.0; n], origin, map: (left, top, left + g.cols, top + g.rows), ..g }), false)
     }
 
     /// Adds the points of the rows `rows` keeps, each by its weight (`weight(row)`; None, no
@@ -418,14 +419,19 @@ impl HeatGrid {
         sums
     }
 
-    /// Draws the densities on `heat.ramp` from 0 to its `max` (else the map's densest cell), the lowest
-    /// fifth fading in from transparent; a cell with no heat stays clear.
+    /// Draws the densities on `heat.ramp` from 0 to its `max` (else the map's densest cell, or with
+    /// no heat on the map the densest past its edge), the lowest fifth fading in from transparent;
+    /// a cell with no heat stays clear.
     pub fn draw(&self, pm: &mut Canvas, heat: &HeatMap) {
         let sums = self.densities();
         // In f64: a fixed maximum below f32's range (1e-50) still reads as above 0.
         let (c0, r0, c1, r1) = self.map;
         let on_map = sums.chunks_exact(self.cols).take(r1).skip(r0).flat_map(|row| row.get(c0..c1).unwrap_or_default());
-        let top = heat.drawn_max().unwrap_or_else(|| on_map.copied().fold(0.0, f32::max) as f64);
+        // With no heat on the map, the densest cell past its edge: that heat casts its shadow.
+        let top = heat.drawn_max().unwrap_or_else(|| {
+            let most = on_map.copied().fold(0.0, f32::max);
+            if most > 0.0 { most as f64 } else { sums.iter().copied().fold(0.0, f32::max) as f64 }
+        });
         if !(top.is_finite() && top > 0.0) {
             return;
         }

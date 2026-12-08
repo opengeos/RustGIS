@@ -496,6 +496,19 @@ mod tests {
         assert!(shades_left_of(&shaded, &plain, 120, Some(20)), "the heat past the edge shades the map; the heat on it keeps its shades");
     }
 
+    /// Heat only past the map's right edge casts its shadow onto it, shaded by the densest heat
+    /// there, as there is none on the map; with room for its grid, no shortfall is said.
+    #[test]
+    fn heat_only_past_the_edge_casts_its_shadow_onto_the_map() {
+        use rustgis_map::effects::{Aggregation, HeatMap};
+        let heat = Aggregation { heat: Some(HeatMap { radius: 10.0, ..HeatMap::default() }), ..Aggregation::bins(true, 24.0) };
+        crate::approximations::take();
+        let (shaded, plain, _) = with_and_without_a_shadow(points_at(&[90.0, 90.0, 90.0]), |l| l.aggregation = Some(heat.clone()));
+        let said = crate::approximations::take();
+        assert!(shades_left_of(&shaded, &plain, 120, None));
+        assert!(!format!("{said:?}").contains("casts no drop shadow"), "with room for its grid, nothing is said: {said:?}");
+    }
+
     /// A heat map whose grid over the pad doesn't fit the pad's budget is worked out over the map
     /// alone: its heat past the edge casts no shadow, and that is said.
     #[test]
@@ -537,6 +550,26 @@ mod tests {
         let (shaded, plain, kept) = with_and_without_a_shadow(line, |l| l.line_strokes = vec![markers]);
         assert!(shades_left_of(&shaded, &plain, 120, None));
         assert!(kept, "a recording keeps a picture of the shadow");
+    }
+
+    /// A line with more marks past the map's right edge than a stroke draws, which then crosses
+    /// the map, keeps its marks on the map with a shadow: they come first.
+    #[test]
+    fn markers_past_the_edge_leave_room_for_those_on_the_map() {
+        use rustgis_data::{Dataset, Geometry, GeometryType};
+        use rustgis_map::{LineMark, LineMarkers, LineStroke, Marker, Rgba};
+        // 130 sweeps of 90 points past the edge, a mark every half point (23,400 marks, past the
+        // 20,000 a stroke draws), then across the map's middle row to 55 points left of its centre.
+        let mut pts: Vec<_> = (0..130).map(|i| from_centre(70.0 + f64::from(i) * 0.2, if i % 2 == 0 { -45.0 } else { 45.0 })).collect();
+        pts.extend([from_centre(70.0, 0.0), from_centre(-55.0, 0.0)]);
+        let mut line = Dataset::new("line", GeometryType::Polyline, Vec::new());
+        line.push(Some(Geometry::Line(vec![pts])), Vec::new());
+        let marks = LineMarkers { mark: LineMark::Marker(Marker::Circle), size: 2.0, interval: 0.5, ..LineMarkers::default() };
+        let markers = LineStroke { color: Some(Rgba([200, 0, 0, 255])), width: Some(0.0), markers: Some(marks), ..LineStroke::default() };
+        let (shaded, plain, _) = with_and_without_a_shadow(line, |l| l.line_strokes = vec![markers]);
+        let red = |pm: &Pixmap| pm.pixel(10, 50).map_or(0, |p| i32::from(p.red()));
+        assert!(red(&plain) > 150, "a mark on the map without a shadow");
+        assert!((red(&shaded) - red(&plain)).abs() <= 2, "and with one");
     }
 
     /// A graphic's picture 20 to 40 points past the map's right edge casts its shadow onto it, on

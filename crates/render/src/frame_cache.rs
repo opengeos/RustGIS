@@ -783,6 +783,34 @@ mod tests {
         assert!(shadowed.pixmap.data() != render(&mut plain, &view).expect("drawn").pixmap.data(), "no shadow drawn");
     }
 
+    /// A heat map drawn without the shadow of its heat past the map's edge, as its grid over the
+    /// pad couldn't be had, isn't kept so: the next frame draws it again, and says so again or
+    /// casts that shadow (#4047).
+    #[test]
+    fn heat_drawn_without_its_shadow_past_the_edge_is_not_kept_so() {
+        use rustgis_map::effects::{Aggregation, DropShadow, HeatMap};
+        let (mut map, view, _, points) = map();
+        let set = |map: &mut Map, t: f32| {
+            map.layer_mut(points).map(|l| {
+                l.transparency = t;
+                l.aggregation = Some(Aggregation { heat: Some(HeatMap::default()), ..Aggregation::bins(true, 24.0) });
+                l.shadow = Some(DropShadow { dx: -40.0, dy: 0.0, blur: 0.0, ..DropShadow::default() });
+            })
+        };
+        // Room for the pad's pixels, not for its heat grid's cells.
+        crate::shadow::PAD_LIMIT.with(|l| l.set(Some(10_000)));
+        for t in [20.0, 30.0] {
+            set(&mut map, t);
+            draw(&mut map, &view);
+        }
+        let said: Vec<String> = crate::approximations::take().into_iter().map(|n| n.text).collect();
+        assert!(said.iter().any(|s| s.contains("its heat just past the map's edge casts no drop shadow")), "{said:?}");
+        set(&mut map, 40.0);
+        draw(&mut map, &view);
+        crate::shadow::PAD_LIMIT.with(|l| l.set(None));
+        assert!(!RECOMBINED.get(), "the heat without its shadow past the edge was kept");
+    }
+
     /// A layer at no opacity casts no drop shadow, so its picture isn't placed at another opacity:
     /// raised from none, it is drawn again with its shadow (#3734).
     #[test]
