@@ -1525,6 +1525,10 @@ mod tests {
     #[test]
     fn column_schema_edits_fit_without_room_for_a_row_copy() {
         use crate::cmd::reads::read_ahead;
+        fn features(s: &Session, table: bool) -> &Features {
+            if table { &s.project.tables[0].dataset.features } else { &s.map().layers[0].dataset.features }
+        }
+        let edit_budget = 8 << 10;
         for table in [false, true] {
             for background in [false, true] {
                 let mut s = session(64 << 10);
@@ -1534,12 +1538,14 @@ mod tests {
                 } else {
                     json!({"layer": "rows"})
                 };
-                fn features(s: &Session, table: bool) -> &Features {
-                    if table { &s.project.tables[0].dataset.features } else { &s.map().layers[0].dataset.features }
-                }
                 let before = features(&s, table).clone();
                 let held = s.undo_memory.held(&s.project, &[], &[]);
-                s.undo_memory.memory = Some(((held + (8 << 10)) * 4).div_ceil(3) + 4);
+                let total_budget = held + edit_budget;
+                // Only three quarters of the memory limit are available for the project and edit.
+                let memory = (total_budget * 4).div_ceil(3);
+                let available = rustgis_data::memory::usable(Some(memory)).unwrap() - held;
+                assert!(available < s.undo_memory.rows_bytes(&before));
+                s.undo_memory.memory = Some(memory);
                 s.undo_memory.limit = 1 << 30;
                 target["name"] = json!("added");
                 if background {
@@ -1563,6 +1569,65 @@ mod tests {
                 s.run("edit.undo", &json!({})).unwrap();
                 assert_eq!(features(&s, table).width(), 2);
             }
+        }
+    }
+
+    #[test]
+    fn source_column_schema_edits_reserve_room_for_reconciliation() {
+        use crate::cmd::reads::read_ahead;
+        use rustgis_map::source::{PostgisEdit, PostgisOrigin, RowVersion};
+
+        for add in [false, true] {
+            let mut s = session(64 << 10);
+            let layer = &mut s.map_mut().layers[0];
+            let versions = layer.dataset.features.rows().map(|r| (r.id(), RowVersion { version: 1, hash: 0 })).collect();
+            layer.postgis = Some(PostgisEdit {
+                origin: PostgisOrigin {
+                    database: "postgres:host=127.0.0.1 dbname=gis".into(),
+                    table: "rows".into(),
+                    family: None,
+                    crs: None,
+                },
+                key: "fid".into(),
+                srid: 4326,
+                writable: true,
+                condition: None,
+                limit: 0,
+                versions,
+            });
+            let before = layer.dataset.features.clone();
+            let held = s.undo_memory.held(&s.project, &[], &[]);
+            let column_only = before.column_edit_bytes(add) as u64;
+            let memory = |edit_budget: u64| ((held + edit_budget) * 4).div_ceil(3);
+            let (command, p) = if add {
+                ("edit.addField", json!({"layer": "rows", "name": "added"}))
+            } else {
+                ("edit.deleteField", json!({"layer": "rows", "field": "text"}))
+            };
+            // This budget admits the field allocation alone. Reconciliation must still fit.
+            s.undo_memory.memory = Some(memory(column_only));
+            let err = s.run(command, &p).unwrap_err();
+            assert!(err.contains("source row keys"), "{err}");
+            assert!(s.map().layers[0].dataset.features.shares(&before));
+            if add {
+                let ahead = read_ahead(&mut s, command, &p).unwrap();
+                let err = ahead.refresh_table_input(&mut s).err().unwrap();
+                assert!(err.contains("source row keys"), "{err}");
+            }
+
+            let full_budget = column_only + crate::source_id_set_bytes(before.len()) as u64;
+            assert!(full_budget < s.undo_memory.rows_bytes(&before));
+            s.undo_memory.memory = Some(memory(full_budget));
+            if add {
+                let ahead = read_ahead(&mut s, command, &p).unwrap().refresh_table_input(&mut s).unwrap();
+                let read = ahead.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+                s.finish_read(read).unwrap();
+            } else {
+                s.run(command, &p).unwrap();
+            }
+            let after = &s.map().layers[0].dataset.features;
+            assert_eq!(after.width(), if add { 2 } else { 0 });
+            assert_eq!(after.rows().next().unwrap().id(), before.rows().next().unwrap().id());
         }
     }
 

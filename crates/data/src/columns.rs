@@ -730,7 +730,7 @@ impl Table {
         })
     }
 
-    /// The prepared columns' pointers and the current part's temporary Vec headers.
+    /// The prepared columns' pointer vectors for every part, plus one part's temporary Vec headers.
     fn column_build_metadata_bytes(&self, added: usize) -> usize {
         let parts = self.parts.len();
         if parts == 0 {

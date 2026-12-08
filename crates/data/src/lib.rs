@@ -352,6 +352,11 @@ pub fn before_rows_copy_past<R>(room: u64, hook: Box<dyn FnOnce()>, f: impl FnOn
     rows_copy::with(Some(room), hook, f)
 }
 
+/// Counts scratch storage toward the active edit's allocation allowance, before allocating it.
+pub fn charge_edit_allocation(bytes: usize) {
+    rows_copy::allocate(bytes);
+}
+
 /// A dataset's features, shared until changed: cloning them (an undo snapshot, a copy of the
 /// project) copies a pointer, and a change through one of the copies copies only the parts of it
 /// that change (#2431): one value set copies one part of one column ([`columns`]). A large layer is
