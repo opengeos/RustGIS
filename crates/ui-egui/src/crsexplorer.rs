@@ -750,7 +750,7 @@ fn picture(ui: &mut Ui, st: &mut Explorer, bounds: Option<[f64; 4]>, t: &Tokens)
     // Only the globe is dragged; the flat map is a picture, and a drag over it scrolls the pane.
     let (rect, response) = ui.allocate_exact_size(size, if st.flat { Sense::hover() } else { Sense::drag() });
     let name = if st.flat { tl!("Area of use on a flat map") } else { tl!("Area of use on a globe") };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name.clone()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name));
     if st.flat {
         globe::paint_flat(ui.painter(), rect, bounds, t);
         return;

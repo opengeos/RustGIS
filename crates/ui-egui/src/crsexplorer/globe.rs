@@ -9,7 +9,6 @@
 use super::{run, wrap};
 use crate::theme::Tokens;
 use egui::{Color32, Pos2, Rect, Shape, Stroke, pos2, vec2};
-use std::sync::OnceLock;
 
 /// Where the globe looks, in degrees, and how close.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -254,10 +253,9 @@ pub(super) fn paint_globe(painter: &egui::Painter, rect: Rect, globe: &Globe, bo
         } else {
             paint_path(&painter, &view, outline(b, step).into_iter(), stroke);
         }
-        if (e - w).max(n - s).to_radians() as f32 * view.radius < TINY {
-            if let Some(at) = view.project(wrap((w + e) / 2.0), (s + n) / 2.0) {
-                paint_marker(&painter, at, t);
-            }
+        let tiny = (e - w).max(n - s).to_radians() as f32 * view.radius < TINY;
+        if let (true, Some(at)) = (tiny, view.project(wrap((w + e) / 2.0), (s + n) / 2.0)) {
+            paint_marker(&painter, at, t);
         }
     }
     painter.circle_stroke(view.center, view.radius, Stroke::new(1.0, t.border_strong));
