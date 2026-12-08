@@ -2197,8 +2197,11 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
 fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::Inputs::layers(std::iter::empty());
     let path = Path::new(s_req(p, "path")?);
-    if !cfg!(target_arch = "wasm32") && path.is_file() {
-        inputs.file_places = read_file_places(path);
+    if !cfg!(target_arch = "wasm32") {
+        inputs.file_given = Some(path.to_path_buf());
+        if path.is_file() {
+            inputs.file_places = read_file_places(path);
+        }
     }
     Ok(inputs)
 }
@@ -2212,14 +2215,6 @@ fn read_file_places(path: &Path) -> Option<Vec<std::path::PathBuf>> {
     } else {
         super::whole::direct_file_places(path)
     }
-}
-
-/// The files Add Data with `"qgisStyle": false` reads, when it can list them: the policy's
-/// refusal suggests that key only then, since for any other file it would still ask. Desktop
-/// only, as that refusal is (the browser binds no files).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn files_without_a_style(path: &Path) -> Option<Vec<std::path::PathBuf>> {
-    path.is_file().then(|| read_file_places(path)).flatten()
 }
 
 /// A raster RustGIS reads itself ([`rustgis_data::raster::READ_EXTENSIONS`]: not a PDF's page,
@@ -2277,8 +2272,10 @@ fn add_data_inputs(context: &super::InputContext<'_>, p: &Value) -> Result<super
         // A QGIS style beside the file is read too (`add_data`), and the pictures it names may be
         // anywhere: the files read can't all be listed. Whether a style is there now isn't asked,
         // since one written after this answer and before the read would be read unlisted.
+        // The files it reads without a style are kept with the reason: the refusal suggests
+        // `"qgisStyle": false` only when they could all be listed.
         if b(p, "qgisStyle") != Some(false) && super::qgis::takes_style_beside(path) {
-            inputs.file_places = None;
+            inputs.unlisted = super::Unlisted::Style { path: path.to_path_buf(), files: inputs.file_places.take() };
         }
     }
     Ok(inputs)

@@ -1,46 +1,37 @@
 //! Full access still asks before accessing app-managed files or files used to load a plugin.
 
+use super::decide::Held;
 use super::plan::Node;
+use crate::cmd::Unlisted;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-pub(super) fn uses_protected_files(node: &Node, roots: &std::cell::OnceCell<Option<Vec<PathBuf>>>) -> bool {
-    !matches!(held_place(node, roots), Held::No)
-}
-
-/// What holds a file operation back at Full access ([`uses_protected_files`]).
-pub(super) enum Held<'a> {
-    No,
-    /// The files it reads or writes can't all be listed before it runs (or one has no name).
-    Unlisted,
-    /// The app's own folders couldn't be listed.
-    UnknownRoots,
-    /// This file is in, or links into, the app's settings, data or plugin folders.
-    Protected(&'a Path),
-    /// This file couldn't be resolved to tell whether it is in those folders.
-    Unresolved(&'a Path),
-}
-
+/// What holds a file operation back at Full access, if anything. The path the call names is
+/// checked first, by its spelling and where it leads, whether or not a file is there; another
+/// file found with it (a sidecar) is named by that path, not its own name.
 pub(super) fn held_place<'a>(node: &'a Node, roots: &std::cell::OnceCell<Option<Vec<PathBuf>>>) -> Held<'a> {
-    let Some(paths) = node.file_places.as_ref().filter(|paths| !paths.iter().any(|path| path.as_os_str().is_empty())) else {
-        return Held::Unlisted;
+    let listed = node.file_places.as_deref().filter(|paths| !paths.iter().any(|path| path.as_os_str().is_empty()));
+    // Without the roots, a call that names a file isn't told anything about it.
+    let Some(roots) = roots.get_or_init(protected_roots) else {
+        return if listed.is_some() || node.file_given.is_some() { Held::UnknownRoots } else { Held::Unlisted(&node.unlisted) };
     };
-    let Some(roots) = roots.get_or_init(protected_roots) else { return Held::UnknownRoots };
-    let found = |answer| paths.iter().find(|path| in_root(path, roots) == answer);
+    // Without a style, Add Data would read these: checked so the refusal doesn't suggest that.
+    let style = match &node.unlisted {
+        Unlisted::Style { files: Some(files), .. } => Some(files.as_slice()),
+        _ => None,
+    };
+    let given = node.file_given.as_deref();
+    let found = |answer: Option<bool>| {
+        given.filter(|path| in_root(path, roots) == answer).map(|path| (path, false)).or_else(|| {
+            let path = listed.or(style).unwrap_or_default().iter().find(|path| in_root(path, roots) == answer)?;
+            Some(given.map_or((path.as_path(), false), |given| (given, given != path)))
+        })
+    };
     match (found(Some(true)), found(None)) {
-        (Some(path), _) => Held::Protected(path),
-        (None, Some(path)) => Held::Unresolved(path),
-        (None, None) => Held::No,
-    }
-}
-
-/// What holds back an operation on the one file `path` ([`held_place`]'s answers).
-pub(super) fn place_held<'a>(path: &'a Path, roots: &std::cell::OnceCell<Option<Vec<PathBuf>>>) -> Held<'a> {
-    let Some(roots) = roots.get_or_init(protected_roots) else { return Held::UnknownRoots };
-    match in_root(path, roots) {
-        Some(true) => Held::Protected(path),
-        None => Held::Unresolved(path),
-        Some(false) => Held::No,
+        (Some((path, with)), _) => Held::Protected { path, with },
+        (None, Some((path, with))) => Held::Unresolved { path, with },
+        (None, None) if listed.is_some() => Held::No,
+        (None, None) => Held::Unlisted(&node.unlisted),
     }
 }
 

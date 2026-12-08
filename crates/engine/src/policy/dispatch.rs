@@ -1314,6 +1314,8 @@ impl Session {
             targets: Vec::new(),
             places: Vec::new(),
             file_places: None,
+            file_given: None,
+            unlisted: crate::cmd::Unlisted::Unknown,
             display: Default::default(),
             children: Vec::new(),
             item: None,
