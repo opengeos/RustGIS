@@ -1363,8 +1363,7 @@ impl Ctx<'_> {
     /// is a path of its own), would only cost time. The whole path counts, on screen or not: the
     /// dashing doesn't skip what's off screen.
     /// Drawn solid, [`Self::stacked_path`] says so for the layer being drawn, once a line
-    /// ([`approximations::dashes_drawn_solid`]). Marks a stroke leaves out are said by its caller,
-    /// which counts a line once however many levels it is drawn at ([`approximations::marks_capped`]).
+    /// ([`approximations::dashes_drawn_solid`]).
     fn dash(&self, d: &rustgis_map::symbology::Dash, path: &tiny_skia::Path) -> Option<Vec<f32>> {
         dash_steps(d, self.ppp, path)
     }
@@ -1377,7 +1376,8 @@ impl Ctx<'_> {
     /// `parts` is the line `path` was made from: markers along it are placed along the line as a
     /// whole ([`line_markers`]). `pass`: the line, or its halo as selected, drawn under it.
     ///
-    /// Gives whether a stroke's marks were left out, past what it draws (#4079).
+    /// Gives whether a stroke's marks were left out, past what it draws (#4079), for its caller to
+    /// count the line once however many levels it is drawn at ([`approximations::marks_capped`]).
     #[expect(clippy::too_many_arguments, reason = "a line's path, what it was made from and how it is drawn")]
     fn stacked_path(
         &self,

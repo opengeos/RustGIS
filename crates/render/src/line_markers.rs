@@ -147,8 +147,9 @@ fn places(run: &Run, m: &LineMarkers, ppp: f64, near: Window, room: usize) -> Ve
 }
 
 /// [`places`], but for those in `but`; and whether a mark that shows was left out, the room
-/// taken (#4079). The places stop at the first such mark: past the room, only one more of each
-/// segment is looked at, those in `but` skipped at once.
+/// taken (#4079). The places stop at the first such mark: past the room, only one more mark of
+/// each segment at an interval is looked at (those in `but` skipped at once), and the others in
+/// turn until one shows.
 fn places_but(
     run: &Run,
     m: &LineMarkers,
@@ -222,6 +223,9 @@ fn places_but(
             } else {
                 push(&mut out, &mut capped, run.at_dist(d + along))
             }
+            if capped {
+                return (out, true);
+            }
         }
     }
     // A first or last vertex already marked as a vertex isn't marked again.
@@ -239,6 +243,9 @@ fn places_but(
         for i in 0..last {
             let (Some(d0), Some(d1)) = (run.at.get(i), run.at.get(i + 1)) else { continue };
             push(&mut out, &mut capped, run.at_dist((d0 + d1) / 2.0 + along));
+            if capped {
+                return (out, true);
+            }
         }
     }
     (out, capped)
@@ -531,7 +538,8 @@ mod tests {
         use rustgis_map::{Basemap, Camera, Map, Rgba};
         // Lines sweeping `n` times across a 120 by 100 point map, 100 points a sweep, between 40
         // points below its centre and 40 above: 200 marks a sweep, at a mark every half point.
-        let said = |lines: &[u32], levels: bool| {
+        // `two`: two strokes of marks; at their own `levels`, with the first line selected.
+        let said = |lines: &[u32], two: bool, levels: bool| {
             let mut d = Dataset::new("line", GeometryType::Polyline, Vec::new());
             for &n in lines {
                 let at = |i: u32| (if i.is_multiple_of(2) { -50.0 } else { 50.0 }, f64::from(i) * 80.0 / f64::from(n) - 40.0);
@@ -546,12 +554,10 @@ mod tests {
             let stroke = LineStroke { color: Some(Rgba::rgb(200, 0, 0)), width: Some(0.0), markers: Some(marks), ..LineStroke::default() };
             let layer = map.layer_mut(id).unwrap();
             layer.line_strokes = vec![stroke];
-            if levels {
-                // Two strokes of marks at their own levels, the first line selected: still one
-                // line each, not one a level or a drawing.
+            if two {
                 layer.line_strokes = vec![LineStroke { level: Some(0), ..stroke }, LineStroke { level: Some(1), ..stroke }];
-                layer.stroke_levels = true;
-                layer.selection = vec![0];
+                layer.stroke_levels = levels;
+                layer.selection = if levels { vec![0] } else { Vec::new() };
             }
             let camera = Camera { center: Coord::new(0.0, 0.0), res: 20.0, bearing: 0.0, pitch: 0.0 };
             let view = crate::View { width: 120.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
@@ -559,11 +565,14 @@ mod tests {
             said.notices.into_iter().map(|n| n.text).collect::<Vec<_>>()
         };
         // 1,000 marks: all drawn.
-        assert_eq!(said(&[5], false), Vec::<String>::new());
+        assert_eq!(said(&[5], false, false), Vec::<String>::new());
         // Two lines of 25,000 marks and one of 1,000: two lines said, in one notice.
         let capped = "line: 2 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
-        assert_eq!(said(&[125, 5, 125], false), vec![capped.to_string()]);
-        assert_eq!(said(&[125, 5, 125], true), vec![capped.to_string()]);
+        assert_eq!(said(&[125, 5, 125], false, false), vec![capped.to_string()]);
+        // Still one each with two strokes of marks, drawn together or a level at a time with the
+        // first line's highlight over it: not one a stroke, a level or a drawing.
+        assert_eq!(said(&[125, 5, 125], true, false), vec![capped.to_string()]);
+        assert_eq!(said(&[125, 5, 125], true, true), vec![capped.to_string()]);
     }
 
     #[test]
