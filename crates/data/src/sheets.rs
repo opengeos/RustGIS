@@ -1419,6 +1419,14 @@ mod tests {
     fn ods_error_cell_text_counts_against_the_expansion_limit() {
         let xml = r#"<table:table table:name="S"><table:table-row><table:table-cell office:string-value="message"/></table:table-row><table:table-row><table:table-cell office:string-value="" calcext:value-type="error"><text:p>bad<text:s text:c="2"/>value</text:p></table:table-cell></table:table-row></table:table>"#;
         assert!(ods::check(xml.as_bytes(), 2, 12).unwrap_err().to_string().contains("too large"));
+        // Excel marks an error cell with its value type; calamine reads that text too.
+        let excel = xml.replace(r#"calcext:value-type="error""#, r#"office:value-type="error""#);
+        assert!(ods::check(excel.as_bytes(), 2, 12).unwrap_err().to_string().contains("too large"));
+        // A lone error cell without a value reads as empty, so it doesn't widen the grid.
+        let far = r#"<table:table><table:table-row><table:table-cell office:value="1"/></table:table-row><table:table-row table:number-rows-repeated="1000"><table:table-cell/></table:table-row><table:table-row><table:table-cell table:number-columns-repeated="1000"/><table:table-cell calcext:value-type="error" office:value-type="error"/></table:table-row></table:table>"#;
+        assert!(ods::check(far.as_bytes(), 10_000, 1000).is_ok());
+        let filled = far.replace(r#"office:value-type="error"/>"#, r#"office:value="1"/>"#);
+        assert!(ods::check(filled.as_bytes(), 10_000, 1000).unwrap_err().to_string().contains("too large"));
         // The cell reads as an error value, as in an Excel file: empty, and its row of nothing
         // else left out, each said with its loss code.
         let (ds, report) = read(&ods(xml), "book", None, &CsvOptions::default()).unwrap();
