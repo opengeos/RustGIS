@@ -1164,7 +1164,9 @@ selects all its points, as a selection rectangle reaching it does; selecting by 
 radius goes by where the points lie. A cluster holding a selected point is ringed in the selection's
 colour. A layer read from its source in parts (a large file kept in place) groups each part's points
 with the clusters before it, so a point alone in its part that a later part's point joins is drawn
-under its cluster's circle. The **Clusters** menu beside **Aggregation** sets:
+under its cluster's circle. A view groups only as many points as memory allows (at least about a
+million): past that, the layer's further points are drawn alone at their own place, and a notice
+says how many; filtering or clipping the layer groups them all. The **Clusters** menu beside **Aggregation** sets:
 
 - **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
 - **Symbol size**, the circle's diameter in points (11.3 by default, QGIS's 4 mm; 4 to 100);
@@ -1201,7 +1203,8 @@ turns, and grow with the layer's symbols at a reference scale. On a tilted map t
 and laid out at the scale the map shows, its display filters and symbol sizes by `@map_scale`
 included, as a click finds them, nearer and farther alike. A layer read in parts groups as
 clusters do: a point alone in its part that a later part's point joins is drawn both at its place
-and in its group, and a click reaches it in its group. A QGIS style with a renderer of its own, or a
+and in its group, and a click reaches it in its group. Past the points memory allows, the further
+ones are drawn alone at their own place, as for clusters. A QGIS style with a renderer of its own, or a
 heat map, imported onto the layer takes the displacement's place (said). The **Displacement** menu
 beside **Aggregation** sets:
 

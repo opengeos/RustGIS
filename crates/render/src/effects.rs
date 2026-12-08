@@ -93,6 +93,73 @@ impl AggregationBins {
     }
 }
 
+/// The memory a layer's grouping (clusters or displacement) holds while the frame draws it, and
+/// its limit: a layer read in parts keeps every part's points until the last is in, so past the
+/// limit, sized as memory allows ([`rustgis_data::memory::planned`]), its further points aren't
+/// grouped but drawn alone at their own place, and the layer says how many
+/// ([`crate::approximations::grouping_left_out`]): filtering or clipping it groups them all.
+#[derive(Default)]
+pub(crate) struct GroupingRoom {
+    /// Bytes held: [`GROUPED_POINT_BYTES`] a point added, and a displaced style's own.
+    held: usize,
+    /// The bytes it may hold, asked of the system once it holds [`GROUPING_FLOOR`].
+    limit: Option<usize>,
+    /// The points left ungrouped.
+    left_out: usize,
+}
+
+/// The bytes a layer's grouping may hold whatever memory is free: about a million points.
+const GROUPING_FLOOR: usize = 112 << 20;
+
+/// What grouping holds for a point (the grouping's own record and cell, about 96 bytes, and a
+/// displaced point's group, style and selection) and for a cluster's colour and selection.
+const GROUPED_POINT_BYTES: usize = 112;
+
+impl GroupingRoom {
+    /// Whether a point taking `bytes` more is held; else it is counted as left out.
+    fn admit(&mut self, bytes: usize) -> bool {
+        let held = self.held.saturating_add(bytes);
+        if held > grouping_check_from() {
+            let limit = *self.limit.get_or_insert_with(grouping_limit);
+            if held > limit {
+                self.left_out = self.left_out.saturating_add(1);
+                return false;
+            }
+        }
+        self.held = held;
+        true
+    }
+
+    /// The points left ungrouped.
+    pub fn left_out(&self) -> usize {
+        self.left_out
+    }
+}
+
+/// The bytes a grouping holds before it asks the system what memory is left. (A test sets it.)
+fn grouping_check_from() -> usize {
+    #[cfg(test)]
+    if let Some(n) = GROUPING_LIMIT.with(std::cell::Cell::get) {
+        return n;
+    }
+    GROUPING_FLOOR
+}
+
+/// The bytes a grouping may hold, as the memory left allows.
+fn grouping_limit() -> usize {
+    #[cfg(test)]
+    if let Some(n) = GROUPING_LIMIT.with(std::cell::Cell::get) {
+        return n;
+    }
+    rustgis_data::memory::planned(GROUPING_FLOOR, usize::MAX, 1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes a grouping may hold, set for a test.
+    pub(crate) static GROUPING_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// A layer's points grouped into clusters as they are drawn (#882 piece 8c), with
 /// [`ClusterGrouping`] as the map's hit tests group them. The clusters of more than one point are
 /// drawn when all the layer's points are in; a point alone is drawn by the layer itself, with its
@@ -107,6 +174,8 @@ pub(crate) struct ClusterGroups {
     /// any of them is selected.
     fills: Vec<Option<Rgba>>,
     selected: Vec<bool>,
+    /// What the grouping holds, and the points it left out past its limit.
+    pub room: GroupingRoom,
 }
 
 impl ClusterGroups {
@@ -141,7 +210,7 @@ impl ClusterGroups {
             }) else {
                 continue;
             };
-            if rows.get(row) != Some(&true) {
+            if rows.get(row) != Some(&true) || !self.room.admit(GROUPED_POINT_BYTES) {
                 continue;
             }
             let Some(k) = grouping.add(c.x, c.y) else { continue };
@@ -217,6 +286,8 @@ pub(crate) struct DisplacedGroups {
     /// place (points): kept as styles are added, so a frame needn't go over them all.
     largest: f64,
     marks: f32,
+    /// What the grouping holds, and the points it left out past its limit.
+    pub room: GroupingRoom,
 }
 
 /// How many of the latest styles a point's is looked for among before it is kept anew: a layer
@@ -254,10 +325,15 @@ impl DisplacedGroups {
             if rows.get(row) != Some(&true) {
                 continue;
             }
-            let Some(k) = grouping.add(c.x, c.y) else { continue };
             let st = style(row);
             let from = self.styles.len().saturating_sub(DISPLACED_STYLE_LOOKBACK);
-            let at = match self.styles.iter().skip(from).position(|s| *s == st) {
+            let found = self.styles.iter().skip(from).position(|s| *s == st);
+            let style_bytes = if found.is_some() { 0 } else { std::mem::size_of_val(&st) + std::mem::size_of::<LineStroke>() * st.1.len() };
+            if !self.room.admit(GROUPED_POINT_BYTES + style_bytes) {
+                continue;
+            }
+            let Some(k) = grouping.add(c.x, c.y) else { continue };
+            let at = match found {
                 Some(i) => from + i,
                 None => {
                     self.largest = self.largest.max(f64::from(st.3).max(0.0));

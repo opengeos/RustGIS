@@ -7158,6 +7158,7 @@ fn render_frame(
                 }
                 if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
                     clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
+                    approximations::grouping_left_out(&layer.name, clusters.room.left_out());
                     cpu_dirty = true;
                     layer_drew = true;
                 }
@@ -8940,6 +8941,7 @@ fn render_frame(
             }
             if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
                 clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
+                approximations::grouping_left_out(&layer.name, clusters.room.left_out());
                 cpu_dirty = true;
                 layer_drew = true;
             }
@@ -11089,6 +11091,7 @@ fn draw_displaced(
     room: (&mut ObstacleMerge, &mut Vec<Obstacle>, usize, &mut Option<usize>),
     mask: Option<&tiny_skia::Mask>,
 ) {
+    approximations::grouping_left_out(&layer.name, displaced.room.left_out());
     let weight = layer.labels.obstacle_weight;
     let mut marked = Vec::new();
     displaced.draw(pm, ctx, d, place.turn, place.stretch, (place.obstacles && weight > 0).then_some(&mut marked));

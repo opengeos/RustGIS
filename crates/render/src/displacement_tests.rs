@@ -483,3 +483,25 @@ fn on_the_globe_a_group_by_the_antimeridian_reaches_no_further_than_its_symbols(
     }
     assert!(across > 0, "no symbol lies across 180°");
 }
+
+/// A frame groups only as many points as memory allows: past that, the layer's further points
+/// are drawn alone at their own place, and the layer says how many.
+#[test]
+fn points_past_the_groupings_memory_are_drawn_alone_and_said() {
+    let centre = Rgba::rgb(20, 20, 220);
+    let d = Displacement { distance: 20.0, centre: Some(centre), centre_size: 6.0, gap: 10.0, ..Displacement::default() };
+    // Two pairs: room for three points, so the second pair's last point isn't grouped.
+    let mut m = points(&[-1.0, 1.0, 79.0, 81.0], d);
+    let style = std::mem::size_of::<(Symbol, Vec<LineStroke>, f32, f32)>();
+    approximations::take();
+    let whole = render(&mut m.clone(), &view(10.0)).unwrap();
+    assert!(like(at(&whole, (80.0, 0.0)), centre), "both pairs displaced: {:?}", at(&whole, (80.0, 0.0)));
+    effects::GROUPING_LIMIT.with(|c| c.set(Some(3 * 112 + style)));
+    let r = render(&mut m, &view(10.0));
+    effects::GROUPING_LIMIT.with(|c| c.set(None));
+    let r = r.unwrap();
+    assert!(like(at(&r, (0.0, 0.0)), centre), "the first pair displaced: {:?}", at(&r, (0.0, 0.0)));
+    assert!(!like(at(&r, (80.0, 0.0)), centre), "the second pair drawn alone: {:?}", at(&r, (80.0, 0.0)));
+    let notes = approximations::take();
+    assert!(notes.iter().any(|n| n.contains("towns: 1 of its points aren't clustered or displaced")), "{notes:?}");
+}

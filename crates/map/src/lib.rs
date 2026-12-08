@@ -4404,7 +4404,10 @@ fn drawn_groups(
 /// The box on the page of a rectangle `e` of the map shown on the globe, `page` placing a map
 /// coordinate on the globe's screen: of [`GLOBE_RECT_SAMPLES`] places along each side, grown by a
 /// 50th of its size for the curve between two (far more than a side 1/64 of a turn bows away from
-/// its chord). None where the globe doesn't show one of them.
+/// its chord). None where the globe doesn't show one of them: the part of the rectangle shown
+/// then ends at the globe's edge, which no place along its sides bounds, so every group is laid
+/// out, on purpose (a place a grouped point, about 32 bytes, beside the grouping's 108 the hit
+/// test holds anyway, as the PR's memory section says).
 fn globe_rect_bound(e: &Extent, page: impl Fn(Coord) -> Option<(f64, f64)>) -> Option<Extent> {
     let n = GLOBE_RECT_SAMPLES;
     let along = |t: f64| {
