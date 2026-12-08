@@ -337,7 +337,7 @@ impl ReadAhead {
                     }
                     ready = work
                         .map(|ReadWork { key, work, .. }| {
-                            // History set aside for this edit is freed just before it copies.
+                            // Set-aside history is freed before the allocations that need it.
                             let value = match &room {
                                 Some(room) => room.copying(|| work.run()),
                                 None => work.run(),

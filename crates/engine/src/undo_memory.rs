@@ -641,15 +641,16 @@ impl Budget {
     /// back if it never does ([`Session::put_back`](crate::Session)), and counted as held until
     /// then. `Err` gives what is held and the memory planned for, with the history left as it is,
     /// when the copy wouldn't fit even with the history gone.
-    /// A smaller `alongside_history` estimate can be used when the entire edit fits without
-    /// releasing history. The returned byte count is the estimate actually used.
+    /// A smaller `calculation` estimate includes buffers allocated before the first row copy.
+    /// If it needs history set aside, release those steps before starting the calculation.
+    /// The returned byte count is the estimate actually used.
     pub(crate) fn make_room(
         &mut self,
         live: &Project,
         undo: &mut Vec<Step>,
         redo: &mut Vec<Step>,
         copy: u64,
-        alongside_history: impl FnOnce(&mut Self) -> Option<u64>,
+        calculation: impl FnOnce(&mut Self) -> Option<u64>,
         state: u64,
     ) -> Result<(Option<Aside>, u64), NoRoom> {
         let Some(memory) = self.memory else { return Ok((None, copy)) };
@@ -669,25 +670,22 @@ impl Budget {
         if fits(before, copy) {
             return Ok((None, copy));
         }
-        // Calculate Field's temporary buffers don't go through the history release hook.
-        // Count a second copy of the owned metadata for its snapshot.
-        let smaller = alongside_history(self).map(|bytes| bytes.saturating_add(live_buffers as u64)).filter(|&bytes| bytes < copy);
-        if let Some(bytes) = smaller
-            && fits(before, bytes)
-        {
-            return Ok((None, bytes));
+        // Count a second copy of the owned metadata for the calculation's snapshot.
+        let smaller = calculation(self).map(|bytes| bytes.saturating_add(live_buffers as u64)).filter(|&bytes| bytes < copy);
+        let charge = smaller.unwrap_or(copy);
+        if fits(before, charge) {
+            return Ok((None, charge));
         }
         let open = self.held_with_live_buffers(live, &[], &[], live_buffers);
-        if !fits(open, copy) {
-            let held = if smaller.is_some() { before } else { open };
-            let free = if planned(held, smaller.unwrap_or(copy)) { free } else { None };
-            return Err(NoRoom { held: held.saturating_add(running), usable, free, calculation: smaller });
+        if !fits(open, charge) {
+            let free = if planned(open, charge) { free } else { None };
+            return Err(NoRoom { held: open.saturating_add(running), usable, free, calculation: smaller });
         }
         // The largest copy that fits beside everything held now.
         let room = usable.saturating_sub(before.saturating_add(running));
         let room = free.map_or(room, |free| room.min(free.saturating_sub(margin)));
-        let mut aside = Aside { room, ..Aside::default() };
-        while !fits(self.held_with_live_buffers(live, undo, redo, live_buffers), copy) {
+        let mut aside = Aside { room, release_before_work: smaller.is_some(), ..Aside::default() };
+        while !fits(self.held_with_live_buffers(live, undo, redo, live_buffers), charge) {
             if !redo.is_empty() {
                 aside.redo.push(redo.remove(0));
             } else if undo.is_empty() {
@@ -698,7 +696,7 @@ impl Budget {
         }
         let after = self.held_with_live_buffers(live, undo, redo, live_buffers);
         aside.held = Some(self.reserve(before.saturating_sub(after)));
-        Ok((Some(aside).filter(|aside| aside.len() > 0), copy))
+        Ok((Some(aside).filter(|aside| aside.len() > 0), charge))
     }
 
     /// Whether dropping steps to make room is to be said: once a project.
@@ -761,9 +759,11 @@ pub(crate) struct Aside {
     /// The steps' own memory, still held until they are freed or put back: counted by the checks
     /// of other edits meanwhile.
     held: Option<Reservation>,
-    /// The copy that fitted without them: the steps are freed only once the edit's copies pass it
-    /// ([`rustgis_data::before_rows_copy_past`]), since an edit copies only the parts it changes.
+    /// Room available without releasing these steps. For copy-on-write edits this is the
+    /// threshold at which [`rustgis_data::before_rows_copy_past`] frees them.
     pub(crate) room: u64,
+    /// The admitted calculation can allocate before its first copy-on-write.
+    pub(crate) release_before_work: bool,
 }
 
 impl Aside {
@@ -790,7 +790,7 @@ pub(crate) struct NoRoom {
     pub(crate) held: u64,
     pub(crate) usable: u64,
     pub(crate) free: Option<u64>,
-    /// Calculation peak tried with history still present.
+    /// Calculation peak used for admission.
     pub(crate) calculation: Option<u64>,
 }
 
@@ -1709,6 +1709,67 @@ mod tests {
         assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Float(4.0));
         s.run("edit.undo", &json!({})).unwrap();
         assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Null);
+    }
+
+    #[test]
+    fn calculate_field_makes_room_by_releasing_deep_history() {
+        let mut s = session(64 << 10);
+        let field = s.map_mut().layers[0].dataset.ensure_field("score", FieldType::Double);
+        s.undo_memory.limit = 1 << 30;
+        s.undo_memory.memory = None;
+        for c in 'b'..='m' {
+            edit(&mut s, &c.to_string().repeat(64 << 10));
+        }
+        assert_eq!(s.undo_depth(), 12);
+
+        let open = s.undo_memory.held(&s.project, &[], &[]);
+        let with_history = s.undo_memory.held(&s.project, &s.undo, &s.redo);
+        let usable = open + (16 << 10);
+        assert!(with_history > usable);
+        let rows = s.map().layers[0].dataset.features.clone();
+        assert!(open + s.undo_memory.rows_bytes(&rows) > usable);
+        s.undo_memory.memory = Some((usable * 4).div_ceil(3));
+        let mark = s.notice_mark();
+        s.run("edit.calculateField", &json!({"layer": "rows", "field": "score", "expression": "2.5"})).unwrap();
+
+        assert_eq!(s.undo_depth(), 1);
+        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("12 before editing rows")));
+        assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Float(2.5));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(s.map().layers[0].dataset.features.shares(&rows));
+        s.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Float(2.5));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn calculate_field_releases_worker_history_only_when_work_starts() {
+        use crate::cmd::reads::read_ahead;
+        use rustgis_analysis::control::Control;
+
+        let mut s = table_session();
+        for c in 'd'..='m' {
+            s.run("edit.setValue", &json!({"table": "calc", "row": 0, "field": "t", "value": c.to_string().repeat(64 << 10)})).unwrap();
+        }
+        let open = s.undo_memory.held(&s.project, &[], &[]);
+        s.undo_memory.memory = Some(((open + (16 << 10)) * 4).div_ceil(3));
+        let depth = s.undo_depth();
+        let p = json!({"table": "calc", "field": "n", "expression": "n + 1"});
+        let ahead = read_ahead(&mut s, "edit.calculateField", &p).unwrap().refresh_table_input(&mut s).unwrap();
+        assert!(s.undo_depth() < depth);
+        let control = Control::cancelled_once_started();
+        assert!(ahead.run(&control).is_err());
+        s.reclaim_rooms();
+        assert_eq!(s.undo_depth(), depth);
+        assert_eq!(s.undo_memory.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let ahead = read_ahead(&mut s, "edit.calculateField", &p).unwrap().refresh_table_input(&mut s).unwrap();
+        let retained = s.undo_depth();
+        let read = ahead.run(&Control::stoppable()).unwrap();
+        s.finish_read(read).unwrap();
+        assert_eq!(s.undo_depth(), retained + 1);
+        assert_eq!(s.undo_memory.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(s.project.tables[0].dataset.value(0, 0), &Value::Int(2));
     }
 
     #[test]
