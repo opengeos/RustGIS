@@ -32,6 +32,12 @@ pub use render_view::KEPT_VIEW_BYTES;
 mod window;
 pub(crate) use window::Query;
 
+/// Drawn boxes and the projection reservation held from allocation through index publication.
+pub struct PendingDrawnBoxes {
+    pub boxes: Vec<(u32, [f32; 4])>,
+    reservation: ProjectionPause,
+}
+
 /// Retained streamed rows and geometry caches per map; excludes scratch and render/export copies.
 pub const VIEW_BYTES: usize = if cfg!(target_arch = "wasm32") { 48 * 1024 * 1024 } else { 128 * 1024 * 1024 };
 
@@ -1540,13 +1546,21 @@ impl SourceLayer {
         self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wanted(handle, key, share)
     }
 
+    /// Reserves the projection share before allocating boxes for a drawn index.
+    pub fn gather_drawn_boxes(&self, count: usize) -> Option<PendingDrawnBoxes> {
+        let reservation = self.pause_projected_chunks();
+        let mut boxes = Vec::new();
+        boxes.try_reserve_exact(count).ok()?;
+        Some(PendingDrawnBoxes { boxes, reservation })
+    }
+
     /// Packs the boxes as drawn (feature id, box) a frame gathered for `key` from a read of every
     /// feature into an index, off that frame: on a worker on the desktop, as the packing takes
     /// seconds for millions of features. It is kept when it fits `share` bytes (the source's share
     /// of the map's view memory beside its interaction rows), the kept view then trimmed to what
     /// is left; otherwise none is gathered again for `key`. Nothing is packed when an index is
     /// kept or being packed for `key`; one whose worker can't start is gathered again.
-    pub fn index_drawn_boxes(&self, key: &str, pending: (Vec<(u32, [f32; 4])>, ProjectionPause), share: usize) {
+    pub fn index_drawn_boxes(&self, key: &str, pending: PendingDrawnBoxes, share: usize) {
         let Some(handle) = self.handle.as_ref() else { return };
         let lock =
             |m: &Mutex<drawn_index::DrawnIndex>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).begin(handle, key, share);
@@ -1554,7 +1568,8 @@ impl SourceLayer {
         let (drawn, view) = (Arc::clone(&self.render_drawn), Arc::clone(&self.render_view));
         let slot = Arc::clone(&drawn);
         let pack = move || {
-            let (boxes, _packing) = pending;
+            // Keep this reservation until the worker installs or drops the index and trims the view.
+            let PendingDrawnBoxes { boxes, reservation: _reservation } = pending;
             // Given up once this packing is no longer the one the slot waits for.
             let replaced = || slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).building_ticket() != Some(ticket);
             let index = DrawnBoxes::new(boxes, replaced);

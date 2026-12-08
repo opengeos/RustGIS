@@ -180,11 +180,35 @@ fn complete_chunks_preserve_painter_order_filters_transparency_labels_and_select
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
     use std::sync::{
         Arc,
         atomic::{AtomicU8, Ordering::Relaxed},
+    };
+
+    // Exercise both budgets in fresh processes before the memory planner reads its override.
+    const CHILD: &str = "RUSTGIS_TEST_LINKED_PROJECTION_BUDGET";
+    let reuse = match std::env::var_os(CHILD) {
+        None => {
+            for (case, bytes) in [("retry", "8589934592"), ("uncached", "1")] {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "stream_tests::linked_projection_is_rebuilt_when_geometry_changes_during_a_draw"])
+                    .env(CHILD, case)
+                    .env(rustgis_data::memory::OVERRIDE, bytes)
+                    .output()
+                    .unwrap();
+                assert!(
+                    child.status.success(),
+                    "{case}: {}{}",
+                    String::from_utf8_lossy(&child.stdout),
+                    String::from_utf8_lossy(&child.stderr)
+                );
+            }
+            return;
+        }
+        Some(case) => case == "retry",
     };
 
     // The file is unchanged at the beginning of the second frame. Once that frame reads its
@@ -193,7 +217,7 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
         first: Chunks,
         moved: Chunks,
         phase: Arc<AtomicU8>,
-        advance: bool,
+        discarded_read: Option<u32>,
     }
     impl FeatureSource for Changing {
         fn info(&self) -> &SourceInfo {
@@ -221,7 +245,16 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
                 2 => self.moved.visit_chunks(extent, bytes, visit),
                 phase => {
                     let read = self.first.visit_chunks(extent, bytes, visit)?;
-                    if self.advance && phase == 1 {
+                    if phase == 1
+                        && let Some(held) = self.discarded_read
+                    {
+                        // Simulate results reported during the abandoned draw. Their underlying
+                        // jobs may have finished by the time the new source is drawn.
+                        SHADOWS_TO_COME.set(true);
+                        TURNS_TO_COME.set(true);
+                        SHADOW_NOTICES.with_borrow_mut(|notes| notes.push("abandoned shadow notice".into()));
+                        note_held_id(held);
+                        fonts::PENDING_CJK_HIT.set(true);
                         self.phase.store(2, Relaxed);
                     }
                     Ok(read)
@@ -235,6 +268,11 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
     let mut obstacles = Dataset::new("obstacles", GeometryType::Point, vec![]);
     obstacles.push(Some(Geometry::Point(Coord::new(-0.04, 0.03))), vec![]);
     let mut map = Map::new("changing");
+    let mut held = Dataset::new("held", GeometryType::Point, vec![]);
+    held.held_in = rustgis_data::raster::Crs::Epsg(31467);
+    held.push(Some(Geometry::Point(Coord::new(1e15, 5_400_000.0))), vec![]);
+    let held_id = map.add_dataset(held);
+    map.layer_mut(held_id).unwrap().visible = false;
     let obstacle_layer = map.add_dataset(obstacles);
     map.layer_mut(obstacle_layer).unwrap().labels.obstacle_weight = 5;
     let mut one_line = Dataset::new("dashes", GeometryType::Polyline, vec![]);
@@ -284,7 +322,7 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
             first: Chunks { info: dash_info.clone(), ds: two_lines, size: 2 },
             moved: Chunks { info: dash_info, ds: one_line, size: 2 },
             phase: Arc::clone(&phase),
-            advance: false,
+            discarded_read: None,
         }),
     ));
     map.layers[0].source = Some(SourceLayer::from_path(
@@ -294,19 +332,19 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
             first: Chunks { info: info.clone(), ds, size: 1 },
             moved: Chunks { info, ds: moved, size: 1 },
             phase: Arc::clone(&phase),
-            advance: true,
+            discarded_read: Some(held_id),
         }),
     ));
 
     let first = draw(&mut map).unwrap();
     assert!(first.pixmap.data() != expected.pixmap.data(), "the moved point changes the frame");
     let cached = map.layers[0].source.as_ref().unwrap().projected_bytes();
-    if rustgis_data::memory::planned(0, rustgis_map::source::VIEW_BYTES, 1) < 1024 {
-        // Check that a draw under a tiny budget still reads the changed source.
-        phase.store(2, Relaxed);
-    } else {
+    if reuse {
         assert!(cached > 0, "the first draw must warm the projection cache");
         phase.store(1, Relaxed);
+    } else {
+        assert_eq!(cached, 0, "the tiny budget must disable projection caching");
+        phase.store(2, Relaxed);
     }
 
     let warm_notes = approximations::take();
@@ -314,7 +352,8 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
     approximations::note("earlier".into(), "An earlier frame's notice".into());
     approximations::obstacles_left_out("earlier frame", 3);
     let previous_limit = OBSTACLE_LIMIT.replace(Some(0));
-    let retried = draw(&mut map);
+    SHADOW_NOTICES.with_borrow_mut(|notes| notes.push("earlier shadow notice".into()));
+    let (retried, cjk_pending) = fonts::track_pending_cjk(|| draw(&mut map));
     OBSTACLE_LIMIT.set(previous_limit);
     let counted = approximations::obstacles_counted();
     let notes = approximations::take();
@@ -325,6 +364,14 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
     );
     assert_eq!(counted.get("earlier frame"), Some(&3));
     assert_eq!(counted.get("obstacles"), Some(&1), "only the accepted frame counts its omissions");
+    assert_eq!(
+        (SHADOWS_TO_COME.replace(false), TURNS_TO_COME.replace(false)),
+        (false, false),
+        "the abandoned frame's pending flags must be discarded"
+    );
+    assert_eq!(take_shadow_notices(), vec!["earlier shadow notice"]);
+    assert!(map.layer(held_id).unwrap().unplaced_drawn().is_none(), "the held layer was read only by the abandoned frame");
+    assert!(!cjk_pending, "only the abandoned frame was waiting for CJK fonts");
     let retried = retried.unwrap();
     assert_eq!(phase.load(Relaxed), 2);
     assert!(retried.pixmap.data() == expected.pixmap.data());

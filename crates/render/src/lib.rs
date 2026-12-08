@@ -5543,6 +5543,39 @@ enum LinkedProjectionReuse {
     Fresh,
 }
 
+/// Per-attempt reports read by callers after a frame. Drawing jobs and keyed caches can
+/// keep their work for the next attempt; these reports describe the frame the caller gets.
+struct FrameCheckpoint {
+    approximations: approximations::Checkpoint,
+    shadows_pending: bool,
+    turns_pending: bool,
+    shadow_notices: Vec<String>,
+    held_reads: Option<Vec<u32>>,
+    cjk_pending: bool,
+}
+
+impl FrameCheckpoint {
+    fn capture() -> Self {
+        Self {
+            approximations: approximations::Checkpoint::capture(),
+            shadows_pending: SHADOWS_TO_COME.get(),
+            turns_pending: TURNS_TO_COME.get(),
+            shadow_notices: SHADOW_NOTICES.with_borrow(Clone::clone),
+            held_reads: HELD_READS.with_borrow(Clone::clone),
+            cjk_pending: fonts::PENDING_CJK_HIT.get(),
+        }
+    }
+
+    fn restore(self) {
+        self.approximations.restore();
+        SHADOWS_TO_COME.set(self.shadows_pending);
+        TURNS_TO_COME.set(self.turns_pending);
+        SHADOW_NOTICES.set(self.shadow_notices);
+        HELD_READS.set(self.held_reads);
+        fonts::PENDING_CJK_HIT.set(self.cjk_pending);
+    }
+}
+
 /// Draws one north-up frame. `labels_to` says where its labels go: a turned or tilted view the
 /// frame stands in for places them itself (and draws their icons). `full_res_rasters` marks an
 /// export, which draws everything as it will stay: rasters at full resolution, and labels in
@@ -5566,7 +5599,7 @@ fn render_frame(
         Labels::Tilted(view, out) => Labels::Tilted(view, out),
         Labels::Shared => Labels::Shared,
     };
-    let checkpoint = map.layers.iter().any(|layer| layer.source.is_some()).then(approximations::Checkpoint::capture);
+    let checkpoint = map.layers.iter().any(|layer| layer.source.is_some()).then(FrameCheckpoint::capture);
     let mut reuse = if checkpoint.is_some() { LinkedProjectionReuse::Allow } else { LinkedProjectionReuse::Fresh };
     let frame = render_frame_attempt(map, view, full_res_rasters, backend, attempt_labels, record, failed_source, env, &mut reuse);
     if reuse == LinkedProjectionReuse::Retry
@@ -8727,11 +8760,7 @@ fn render_frame_attempt(
                 && owner.is_some_and(|o| o.drawn_index_wanted(&path_key, share));
             let count = source.info().count.and_then(|n| usize::try_from(n).ok());
             let gathered_too_much = wanted && count.is_some_and(|n| n.saturating_mul(rustgis_map::source::PACKING_BYTES) > share);
-            let mut gathering = count.filter(|_| wanted && !gathered_too_much).and_then(|n| {
-                let packing = owner?.pause_projected_chunks();
-                let mut boxes = Vec::new();
-                boxes.try_reserve_exact(n).ok().map(|()| (boxes, packing))
-            });
+            let mut gathering = count.filter(|_| wanted && !gathered_too_much).and_then(|n| owner?.gather_drawn_boxes(n));
             // The near-view cache already keeps geometry. Other flat frames keep the projection
             // once drawn-box gathering and packing are done.
             let projection = (may_keep_projection && unchanged && keeping.is_none() && gathering.is_none())
@@ -8768,7 +8797,8 @@ fn render_frame_attempt(
                 }
                 // Each row's box as the frame culled it; a chunk drawn without them (or an id an
                 // index can't hold) leaves the index unmade.
-                let gathered = gathering.as_mut().is_some_and(|(boxes, _)| {
+                let gathered = gathering.as_mut().is_some_and(|pending| {
+                    let boxes = &mut pending.boxes;
                     let extents = chunk.projected_extents();
                     chunk.is_cached(&key)
                         && extents.len() == chunk.dataset.features.len()
