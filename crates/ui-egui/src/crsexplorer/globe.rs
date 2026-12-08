@@ -246,12 +246,13 @@ pub(super) fn paint_globe(painter: &egui::Painter, rect: Rect, globe: &Globe, bo
         }
         painter.add(Shape::mesh(mesh));
         let stroke = Stroke::new(1.8, t.accent);
-        let ring: Vec<Option<Pos2>> = outline(b, step).into_iter().map(|(l, p)| view.project(l, p)).collect();
+        let edge = outline(b, step);
+        let ring: Vec<Option<Pos2>> = edge.iter().map(|&(l, p)| view.project(l, p)).collect();
         if ring.iter().all(Option::is_some) {
             // Whole on the near side: a closed shape, so its first corner is joined like the others.
             painter.add(Shape::closed_line(ring.into_iter().flatten().collect(), stroke));
         } else {
-            paint_path(&painter, &view, outline(b, step).into_iter(), stroke);
+            paint_path(&painter, &view, edge.into_iter(), stroke);
         }
         let tiny = (e - w).max(n - s).to_radians() as f32 * view.radius < TINY;
         if let (true, Some(at)) = (tiny, view.project(wrap((w + e) / 2.0), (s + n) / 2.0)) {
@@ -421,11 +422,10 @@ mod tests {
     /// The shapes `paint` put on a pass over a panel.
     fn painted(paint: impl Fn(&egui::Painter, Rect, &Tokens)) -> usize {
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let t = Tokens::get(ui.ctx());
             paint(ui.painter(), Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 240.0)), &t);
         });
-        let mut out = out;
         out.textures_delta.clear();
         out.shapes.len()
     }

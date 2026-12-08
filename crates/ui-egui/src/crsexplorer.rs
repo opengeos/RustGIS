@@ -1007,8 +1007,7 @@ mod tests {
     fn the_picture_has_a_name_on_each_view_and_is_turned_to_an_area_across_the_antimeridian() {
         use egui_kittest::kittest::Queryable;
         let across = crs_search::catalog().find(|f| f.bounds.is_some_and(|b| b[0] > b[2])).expect("a system across the antimeridian");
-        let code: &'static str = Box::leak(across.code.clone().into_boxed_str());
-        let mut h = window_on("projectProperties", Offer::All, code, vec2(1400.0, 900.0));
+        let mut h = window_on("projectProperties", Offer::All, across.code.as_str(), vec2(1400.0, 900.0));
         h.run_steps(4);
         assert_eq!(load(&h.ctx).globe, globe::fitted(across.bounds));
         assert!(h.query_by_label("Area of use on a globe").is_some());

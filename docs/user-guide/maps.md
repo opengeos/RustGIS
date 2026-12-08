@@ -962,8 +962,8 @@ hold Ctrl and scroll over it (or pinch) to zoom, and **Center on the area** brin
 area. The rectangle's edges follow meridians and parallels, so a long edge bends as it does on the
 ground, and an area too small to see is marked with a ring. **Flat** shows the world as longitude
 and latitude instead, with an area that crosses the 180° meridian drawn as two rectangles. **Use**
-puts the system in the box (it does not apply the dialog; press Apply or OK as usual). A box that takes only projected systems lists no geographic ones and
-offers no geographic filter, and **Use** is off for a system it can't take. The window lists the
+puts the system in the box (it does not apply the dialog; press Apply or OK as usual). A box that
+takes only projected systems lists no geographic ones and offers no geographic filter, and **Use** is off for a system it can't take. The window lists the
 catalog only: the map's own projections (such as Robinson or Equal Earth) stay in the Coordinate
 System dialog's box. The window closes with the dialog it serves. The boxes inside the graticule and
 start-up menus have no globe button yet.
