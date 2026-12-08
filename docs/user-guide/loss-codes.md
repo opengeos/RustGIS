@@ -252,7 +252,7 @@ A Shapefile had several spellings of a companion file and was read with just one
 
 Some unsaved changes couldn't be restored after RustGIS closed unexpectedly.
 
-**What to do:** Do the step the message names, and any after it, again. If the message names no step, do your last changes again.
+**What to do:** Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.
 
 ### `dropped.source-details` { #dropped.source-details }
 
