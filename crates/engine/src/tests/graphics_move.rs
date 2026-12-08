@@ -271,3 +271,51 @@ fn a_move_across_the_seam_of_a_world_projection_is_refused_for_a_point_beside_it
     assert!(err.contains("antimeridian"), "{err}");
     assert_eq!((coords(&s, g), s.undo_depth()), before);
 }
+
+/// `from` and `to` a whole turn apart are the same place whichever way their difference rounds:
+/// no step, whatever the longitude.
+#[test]
+fn a_whole_turn_is_no_distance_for_any_longitude() {
+    let mut s = session();
+    let g = add(&mut s, "point", json!([[9.1, 0.0]]));
+    s.mark_saved();
+    let before = (coords(&s, g), s.undo_depth());
+    let mut tried = 0;
+    for i in 0..400 {
+        let x = f64::from(i) * 0.37 - 70.0;
+        for turn in [360.0, -360.0] {
+            s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [x, 5.0], "to": [x + turn, 5.0]}})).unwrap();
+            tried += 1;
+        }
+    }
+    assert_eq!((coords(&s, g), s.undo_depth(), tried), (before.0, before.1, 800));
+    assert!(!s.dirty());
+}
+
+/// A place exactly on the edge of a world projection is not refused for how its edge reads back.
+#[test]
+fn a_point_on_the_edge_of_a_world_projection_moves_inward() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "ESRI:54030"})).unwrap();
+    let g = add(&mut s, "point", json!([[180.0, 10.0]]));
+    let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [0.0, 10.0], "to": [-1.0, 10.0]}}));
+    assert!(r.is_ok(), "{r:?}");
+    let at = coords(&s, g)[0];
+    assert!((at.x - 179.0).abs() < 0.2 && (at.y - 10.0).abs() < 1e-4, "{at:?}");
+}
+
+/// Typed longitudes a whole turn apart whose difference doesn't come out as exactly 360 (153.8 and
+/// 513.8 differ by 360 less an ulp) are still the same place: no step, no drift.
+#[test]
+fn a_whole_turn_typed_in_decimals_is_no_distance_even_when_it_does_not_subtract_to_360() {
+    let mut s = session();
+    let g = add(&mut s, "point", json!([[9.1, 0.0]]));
+    s.mark_saved();
+    let before = (coords(&s, g), s.undo_depth());
+    for (a, b) in [(153.8, 513.8), (160.9735, 520.9735), (159.7, 519.7), (157.69, 517.69), (155.140694, 515.140694)] {
+        assert!(f64::from(1u8) * (b - a) != 360.0, "{a} {b} subtract to exactly 360");
+        s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [a, 5.0], "to": [b, 5.0]}})).unwrap();
+        assert_eq!((coords(&s, g), s.undo_depth()), before, "{a} {b}");
+    }
+    assert!(!s.dirty());
+}

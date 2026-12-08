@@ -683,7 +683,10 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     // Two longitudes more than half a turn apart are read the short way round: a cursor over the
     // antimeridian reports 179° and then -179°, two degrees east and not a world away.
     let turns = ((to.x - from.x) / 360.0).round();
-    let to = Coord::new(from.x + ((to.x - from.x) - 360.0 * turns), to.y);
+    // What is left past the whole turns, with a rounding's worth of it (typed decimals a turn apart,
+    // such as 153.8 and 513.8, subtract to 360 less an ulp) taken for none: the same place.
+    let rest = (to.x - from.x) - 360.0 * turns;
+    let to = Coord::new(from.x + if rest.abs() < 1e-9 { 0.0 } else { rest }, to.y);
     let plane = Plane::view(s);
     // A world projection other than Web Mercator draws the world once: its seam can't be crossed,
     // and a place past 180° is read wrapped. Refused here, not left to what the projection does.
