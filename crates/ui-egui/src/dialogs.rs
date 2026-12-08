@@ -417,7 +417,7 @@ fn explorer_center(map: &rustgis_engine::map::Map) -> Option<(f64, f64)> {
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     // From the app's first frame, so a dialog's first frame has the focus it began with.
     record_focus_at_pass_start(ctx);
-    crate::crsexplorer::show(ctx, app.dialogs.opened, explorer_center(app.session.map()));
+    crate::crsexplorer::show_for(app, ctx, explorer_center(app.session.map()));
     let Some(which) = app.dialogs.open else { return };
     if which == "calculateGeometry" {
         crate::geometrycalc::show(app, ctx);
@@ -4555,6 +4555,32 @@ mod tests {
         app.dialogs.a = "830000".into();
         let app = frame(app);
         assert_eq!(app.dialogs.a, "830000");
+    }
+
+    /// A system starred in the coordinate systems window is listed under Favourites by every
+    /// coordinate system box, drawn by the app as it is.
+    #[test]
+    fn a_coordinate_system_box_lists_the_favorites_before_the_recent() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.ui.favorite_crs = vec!["EPSG:3857".into()];
+        app.ui.recent_crs = vec!["EPSG:2056".into()];
+        app.run("ui.dialog", json!({"name": "coordinateSystem"})).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::TextInput, "Search by name or code").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Favourites").is_some(), "the favorites' heading");
+        assert!(h.query_all_by_label_contains("Pseudo-Mercator").count() >= 1, "the favorite is listed");
+        assert!(h.query_all_by_label_contains("CH1903+ / LV95").count() >= 1, "and the recent one");
     }
 
     /// In the app, Escape in a coordinate system box closes its list, not the dialog, and the

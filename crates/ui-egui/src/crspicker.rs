@@ -33,7 +33,7 @@ struct State {
     pass: u64,
     /// The rows last found, and what they were found for: the search runs when that changes,
     /// not every frame.
-    found: Option<(String, Offer, Vec<String>, Arc<Vec<Row>>)>,
+    found: Option<(String, Offer, (Vec<String>, Vec<String>), Arc<Vec<Row>>)>,
 }
 
 /// Where the pass a box's list was last open, or its box had the focus, is kept.
@@ -85,6 +85,7 @@ pub(crate) enum Offer {
 /// The parts of the list, in order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Section {
+    Favorite,
     Recent,
     /// The map's own projections (Robinson, Equal Earth…), offered by a map's box only.
     Map,
@@ -93,7 +94,7 @@ enum Section {
 
 /// The rows for `text`: the recently used systems that match it (all of them for no text), for a
 /// map its own projections whose names match, then the catalog's, as `offer` allows.
-fn rows(text: &str, recent: &[String], offer: Offer) -> Vec<Row> {
+fn rows(text: &str, favorites: &[String], recent: &[String], offer: Offer) -> Vec<Row> {
     let map = offer == Offer::Map;
     let text = text.trim();
     let words: Vec<String> = text.to_lowercase().split_whitespace().map(str::to_string).collect();
@@ -105,9 +106,16 @@ fn rows(text: &str, recent: &[String], offer: Offer) -> Vec<Row> {
     let exact = crs_search::lookup(text).map(|f| f.code.to_ascii_lowercase());
     let code_typed = exact.is_some() || (!compact.is_empty() && (compact.bytes().all(|b| b.is_ascii_digit()) || compact.contains(':')));
     let mut out: Vec<Row> = Vec::new();
-    for code in recent {
-        if out.len() == RECENT_MAX {
-            break;
+    // The starred come first, then the recent ones that aren't starred: a system is listed once.
+    let listed: Vec<(&String, Section)> = favorites
+        .iter()
+        .map(|c| (c, Section::Favorite))
+        .chain(recent.iter().filter(|c| !favorites.iter().any(|f| f.eq_ignore_ascii_case(c))).map(|c| (c, Section::Recent)))
+        .collect();
+    let mut recent_listed = 0;
+    for (code, section) in listed {
+        if section == Section::Recent && recent_listed == RECENT_MAX {
+            continue;
         }
         let Some(found) = crs_search::lookup(code) else { continue };
         let usable = match offer {
@@ -126,7 +134,8 @@ fn rows(text: &str, recent: &[String], offer: Offer) -> Vec<Row> {
             (None, false) => words.is_empty() || crs_search::matches(code, text),
         };
         if hit {
-            out.push(Row { code: code.clone(), name: found.name.clone(), about: None, section: Section::Recent });
+            recent_listed += usize::from(section == Section::Recent);
+            out.push(Row { code: code.clone(), name: found.name.clone(), about: None, section });
         }
     }
     if map && !words.is_empty() {
@@ -143,7 +152,7 @@ fn rows(text: &str, recent: &[String], offer: Offer) -> Vec<Row> {
     // A map's box leaves out what a map can't be drawn in, so it asks for more.
     let limit = if map { LIMIT * 2 } else { LIMIT };
     for Found { code, name, area, method, .. } in crs_search::search(text, offer != Offer::All, limit) {
-        if out.len() >= LIMIT + recent.len() {
+        if out.len() >= LIMIT + recent.len() + favorites.len() {
             break;
         }
         // A projected system a map can't be drawn in (a method RustGIS can't compute) isn't offered.
@@ -253,9 +262,11 @@ pub(crate) fn crs_box(
         state.moved = false;
     }
     let rows = if state.open {
-        let fresh = state.found.as_ref().is_none_or(|(was, o, r, _)| was != text || *o != offer || r.as_slice() != recent);
+        let favs = crate::crsexplorer::favorites(ui.ctx());
+        let key = (favs.clone(), recent.to_vec());
+        let fresh = state.found.as_ref().is_none_or(|(was, o, r, _)| was != text || *o != offer || *r != key);
         if fresh {
-            state.found = Some((text.clone(), offer, recent.to_vec(), Arc::new(rows(text, recent, offer))));
+            state.found = Some((text.clone(), offer, key, Arc::new(rows(text, &favs, recent, offer))));
         }
         state.found.as_ref().map(|f| f.3.clone()).unwrap_or_default()
     } else {
@@ -384,6 +395,7 @@ fn list(ui: &mut Ui, rows: &[Row], at: &mut usize, t: &Tokens) -> Option<usize> 
             let mut heading = None;
             for (i, row) in rows.iter().enumerate() {
                 let section = match row.section {
+                    Section::Favorite => tl!("Favourites"),
                     Section::Recent => tl!("Recently used"),
                     Section::Map => tl!("Map projections"),
                     Section::Catalog => tl!("Coordinate systems"),
@@ -518,29 +530,29 @@ mod tests {
     #[test]
     fn recently_used_systems_come_first_and_only_once() {
         let recent = vec!["EPSG:2056".to_string(), "EPSG:4326".to_string()];
-        let found = rows("lv95", &recent, Offer::All);
+        let found = rows("lv95", &[], &recent, Offer::All);
         assert_eq!(found[0].code, "EPSG:2056");
         assert_eq!(found[0].section, Section::Recent);
         assert_eq!(found.iter().filter(|r| r.code == "EPSG:2056").count(), 1);
         // No text: the recent ones alone.
-        let all = rows("", &recent, Offer::All);
+        let all = rows("", &[], &recent, Offer::All);
         assert_eq!(all.iter().map(|r| r.code.as_str()).collect::<Vec<_>>(), ["EPSG:2056", "EPSG:4326"]);
         assert_eq!(all[1].name, "WGS 84");
         // A map can't be drawn in degrees.
-        assert!(!rows("", &recent, Offer::Map).iter().any(|r| r.code == "EPSG:4326"));
-        assert_eq!(rows("", &recent, Offer::Projected).iter().map(|r| r.code.as_str()).collect::<Vec<_>>(), ["EPSG:2056"]);
-        assert!(!rows("robinson", &[], Offer::Projected).iter().any(|r| r.section == Section::Map), "a preset isn't a system");
+        assert!(!rows("", &[], &recent, Offer::Map).iter().any(|r| r.code == "EPSG:4326"));
+        assert_eq!(rows("", &[], &recent, Offer::Projected).iter().map(|r| r.code.as_str()).collect::<Vec<_>>(), ["EPSG:2056"]);
+        assert!(!rows("robinson", &[], &[], Offer::Projected).iter().any(|r| r.section == Section::Map), "a preset isn't a system");
         // A map's own projections are found by name, before the catalog's systems.
-        let robinson = rows("robinson", &[], Offer::Map);
+        let robinson = rows("robinson", &[], &[], Offer::Map);
         assert_eq!((robinson[0].code.as_str(), robinson[0].section), ("robinson", Section::Map));
         assert!(robinson.iter().any(|r| r.code == "ESRI:54030"));
-        assert!(!rows("robinson", &[], Offer::All).iter().any(|r| r.section == Section::Map), "data is never in a preset");
+        assert!(!rows("robinson", &[], &[], Offer::All).iter().any(|r| r.section == Section::Map), "data is never in a preset");
         // A code typed is that system first, not a recent one holding its digits.
         let recent = vec!["EPSG:23035".to_string(), "EPSG:3031".to_string()];
-        assert_eq!(rows("3035", &recent, Offer::All)[0].code, "EPSG:3035");
-        assert_eq!(rows("EPSG:3035", &recent, Offer::All)[0].code, "EPSG:3035");
+        assert_eq!(rows("3035", &[], &recent, Offer::All)[0].code, "EPSG:3035");
+        assert_eq!(rows("EPSG:3035", &[], &recent, Offer::All)[0].code, "EPSG:3035");
         // A code begun: the recent ones it begins first, and only those.
-        let begun = rows("303", &recent, Offer::All);
+        let begun = rows("303", &[], &recent, Offer::All);
         assert_eq!((begun[0].code.as_str(), begun[0].section), ("EPSG:3031", Section::Recent));
         assert!(!begun.iter().any(|r| r.code == "EPSG:23035" && r.section == Section::Recent));
     }
@@ -552,9 +564,9 @@ mod tests {
         // A code this catalog doesn't list is kept, and only left out of the lists.
         let newer = from_pref("EPSG:99999999\nEPSG:2056");
         assert_eq!(newer, ["EPSG:99999999", "EPSG:2056"]);
-        assert_eq!(rows("", &newer, Offer::All).iter().map(|r| r.code.as_str()).collect::<Vec<_>>(), ["EPSG:2056"]);
+        assert_eq!(rows("", &[], &newer, Offer::All).iter().map(|r| r.code.as_str()).collect::<Vec<_>>(), ["EPSG:2056"]);
         // A recent system found by its area of use is listed as recent.
-        let swiss = rows("switzerland", &["EPSG:2056".to_string()], Offer::Map);
+        let swiss = rows("switzerland", &[], &["EPSG:2056".to_string()], Offer::Map);
         assert_eq!((swiss[0].code.as_str(), swiss[0].section), ("EPSG:2056", Section::Recent));
         assert!(remember(&mut recent, "EPSG:3857"));
         assert_eq!(recent, ["EPSG:3857", "EPSG:2056"]);
@@ -570,6 +582,20 @@ mod tests {
         assert_eq!(longer, saved);
         remember(&mut longer, "EPSG:2056");
         assert_eq!((longer.len(), longer[0].as_str()), (12, "EPSG:2056"));
-        assert_eq!(rows("", &longer, Offer::All).len(), RECENT_MAX);
+        assert_eq!(rows("", &[], &longer, Offer::All).len(), RECENT_MAX);
+    }
+
+    #[test]
+    fn favorites_come_before_the_recent_ones_and_are_listed_once() {
+        let favorites = vec!["EPSG:3857".to_string()];
+        let recent = vec!["EPSG:2056".to_string(), "EPSG:3857".to_string()];
+        let all = rows("", &favorites, &recent, Offer::All);
+        assert_eq!(
+            all.iter().map(|r| (r.code.as_str(), r.section)).collect::<Vec<_>>(),
+            [("EPSG:3857", Section::Favorite), ("EPSG:2056", Section::Recent)]
+        );
+        // A favorite is found by what is typed, as the others are, and a map's box leaves out degrees.
+        assert_eq!(rows("pseudo", &favorites, &[], Offer::All)[0].section, Section::Favorite);
+        assert!(!rows("", &["EPSG:4326".to_string()], &[], Offer::Map).iter().any(|r| r.code == "EPSG:4326"));
     }
 }
