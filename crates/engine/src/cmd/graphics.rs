@@ -758,14 +758,18 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
             off.set(off.get().max(1));
             return c;
         };
-        // A projection reads a place back in -180°..180°: kept in the copy of the world it was in, so
-        // a shape that spans a longitude the reading wraps is not torn by it. Web Mercator keeps
-        // what it is given.
-        let x = if custom { n.x + 360.0 * ((c_in.x - n.x) / 360.0).round() } else { n.x };
-        if world.is_some_and(|lo| x < lo - 1e-6 || x > lo + 360.0 + 1e-6) {
-            off.set(2);
-            return c;
-        }
+        // A projection reads a place back in -180°..180°. On a world drawn once the place is kept in
+        // the copy that lies in the world shown, the only one it is drawn at (a point at 80° on a
+        // pseudo-cylindrical map goes much further in longitude than the grab at the equator, so the
+        // nearest copy of where it started may lie off the map); a move that would cross the edge
+        // has no place there (`back` gives none). Where there is no edge (a regional or polar view),
+        // the copy nearest where it started, so a shape that spans a longitude the reading wraps is
+        // not torn by it. Web Mercator keeps what it is given.
+        let x = match world {
+            Some(lo) => n.x + into_world(lo, n.x),
+            None if custom => n.x + 360.0 * ((c_in.x - n.x) / 360.0).round(),
+            None => n.x,
+        };
         Coord::new(x - k, n.y)
     });
     match off.get() {

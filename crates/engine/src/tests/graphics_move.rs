@@ -389,3 +389,21 @@ fn a_grab_past_the_latitude_mercator_draws_is_refused() {
         assert_eq!((coords(&s, g), s.undo_depth()), before);
     }
 }
+
+/// A place far from the grab on a pseudo-cylindrical map (a degree of longitude is much shorter at
+/// 80° than at the equator, so a long drag at the equator carries a point at 80° most of the way
+/// across) lands where the map draws it, not in the copy of the world nearest where it started.
+#[test]
+fn a_long_drag_carries_a_high_latitude_point_to_where_the_map_draws_it() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+    let g = add(&mut s, "point", json!([[-170.0, 80.0]]));
+    let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [-80.0, 0.0], "to": [80.0, 0.0]}}));
+    assert!(r.is_ok(), "{r:?}");
+    let at = coords(&s, g)[0];
+    assert!(at.x >= -180.0 && at.x <= 180.0 && (at.y - 80.0).abs() < 1e-3, "{at:?}");
+    // The same drag back brings it home, to the place it started at.
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [80.0, 0.0], "to": [-80.0, 0.0]}})).unwrap();
+    let home = coords(&s, g)[0];
+    assert!((home.x - (-170.0)).abs() < 1e-3 && (home.y - 80.0).abs() < 1e-3, "{home:?}");
+}
