@@ -530,9 +530,10 @@ impl Session {
     }
 
     /// Installs the recovered project and its Undo and Redo steps into the live desktop session.
-    pub fn adopt_recovery(&mut self, mut recovered: Self) -> Result<(), String> {
+    /// Returns the offset applied to those states so its journal can continue recording.
+    pub fn adopt_recovery(&mut self, mut recovered: Self) -> Result<u64, String> {
         use std::mem::take;
-        crate::cmd::project::reset_to(self, take(&mut recovered.project))?;
+        crate::cmd::project::install_replayed_project(self, take(&mut recovered.project))?;
         crate::cmd::connections::resolve_project(self);
         for notice in recovered.notices {
             self.relay_notice(notice);
@@ -550,11 +551,12 @@ impl Session {
         self.active_layout = recovered.active_layout;
         self.constructions = recovered.constructions;
         self.edit_counts = recovered.edit_counts;
+        self.terrain_blocks_checked = recovered.terrain_blocks_checked;
         self.restore_recovery_paths(recovered.path, recovered.opened_package);
         self.revision = self.revision.wrapping_add(1);
         self.trim_undo_memory();
         self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
-        Ok(())
+        Ok(offset)
     }
 }
 
@@ -567,6 +569,17 @@ pub struct Replay {
 impl Replay {
     pub fn new(base: u64, s: &Session) -> Self {
         Self { states: [(base, s.state())].into(), previous: base }
+    }
+
+    /// Keeps prior Undo targets usable when recording resumes under the new session's IDs.
+    pub fn continue_after_restore(&mut self, s: &mut Session, offset: u64) -> bool {
+        if s.states.checked_add(offset).is_none() {
+            return false;
+        }
+        self.states = self.states.values().map(|&state| (offset + state, state)).collect();
+        self.previous = offset + s.state();
+        s.merged = None;
+        true
     }
 
     /// Runs one bounded record. Errors or mismatched shapes never commit an edit.

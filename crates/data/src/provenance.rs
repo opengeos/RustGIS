@@ -346,7 +346,8 @@ fn modified_ns(metadata: Option<&Metadata>) -> Option<String> {
 pub struct FileStamp {
     size: u64,
     modified_ns: String,
-    sha256: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    xxh3_128: Option<[u8; 16]>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -354,16 +355,24 @@ pub struct FileStamp {
 pub enum StampedReadError {
     Unavailable,
     Changed,
+    Unverifiable,
     TooLarge,
     Cancelled,
 }
 
 /// Accumulates the bytes passing through a project read or write.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
 pub struct FileHash {
     size: u64,
-    sha256: sha2::Sha256,
+    hash: twox_hash::xxhash3_128::RawHasher<&'static [u8; twox_hash::xxhash3_128::DEFAULT_SECRET_LENGTH]>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for FileHash {
+    fn default() -> Self {
+        use twox_hash::xxhash3_128::{RawHasher, SecretBuffer};
+        Self { size: 0, hash: RawHasher::new(SecretBuffer::default()) }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -376,12 +385,16 @@ impl FileHash {
         if !metadata.is_file() || self.size != metadata.len() {
             return None;
         }
-        Some(FileStamp { size: self.size, modified_ns: modified_ns(Some(metadata))?, sha256: self.sha256.finalize().into() })
+        Some(FileStamp { size: self.size, modified_ns: modified_ns(Some(metadata))?, xxh3_128: Some(self.digest()) })
+    }
+
+    fn digest(&self) -> [u8; 16] {
+        self.hash.finish_128().to_le_bytes()
     }
 
     fn update(&mut self, bytes: &[u8]) {
         self.size += bytes.len() as u64;
-        self.sha256.update(bytes);
+        self.hash.write(bytes);
     }
 }
 
@@ -418,15 +431,21 @@ impl<T: std::io::Write> std::io::Write for HashingIo<'_, T> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FileStamp {
+    /// Earlier development builds stored a different fingerprint.
+    pub fn can_verify(&self) -> bool {
+        self.xxh3_128.is_some()
+    }
+
     pub fn matches_metadata(&self, meta: &Metadata) -> bool {
-        self.verify_metadata(meta).is_ok()
+        self.can_verify() && self.verify_metadata(meta).is_ok()
     }
 
     /// Reads and verifies once on one handle, returning the verified bytes to the parser.
     /// Checks for cancellation without changing the caller's progress count.
     pub fn read_verified(&self, path: &Path, max: u64) -> Result<Vec<u8>, StampedReadError> {
-        use StampedReadError::{Cancelled, Changed, TooLarge, Unavailable};
+        use StampedReadError::{Cancelled, Changed, TooLarge, Unavailable, Unverifiable};
         crate::progress::check().map_err(|_| Cancelled)?;
+        let expected = self.xxh3_128.ok_or(Unverifiable)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -441,9 +460,9 @@ impl FileStamp {
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(usize::try_from(self.size).map_err(|_| TooLarge)?).map_err(|_| TooLarge)?;
-        let sha256 = hash_project_file(&mut file, self.size, |part| bytes.extend_from_slice(part))?;
+        let digest = hash_project_file(&mut file, self.size, |part| bytes.extend_from_slice(part))?;
         self.verify_metadata(&file.metadata().map_err(|_| Unavailable)?)?;
-        if sha256 != self.sha256 {
+        if digest != expected {
             return Err(Changed);
         }
         crate::progress::check().map_err(|_| Cancelled)?;
@@ -461,7 +480,7 @@ impl FileStamp {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn hash_project_file(file: impl std::io::Read, mut remaining: u64, mut read: impl FnMut(&[u8])) -> Result<[u8; 32], StampedReadError> {
+fn hash_project_file(file: impl std::io::Read, mut remaining: u64, mut read: impl FnMut(&[u8])) -> Result<[u8; 16], StampedReadError> {
     use StampedReadError::{Cancelled, Changed, Unavailable};
     use std::io::Read as _;
     let mut hash = FileHash::default();
@@ -478,7 +497,7 @@ fn hash_project_file(file: impl std::io::Read, mut remaining: u64, mut read: imp
     if file.read(&mut [0]).map_err(|_| Unavailable)? != 0 {
         return Err(Changed);
     }
-    Ok(hash.sha256.finalize().into())
+    Ok(hash.digest())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -162,6 +162,12 @@ pub(crate) fn reset_to(s: &mut Session, p: Project) -> Result<(), String> {
     reset(s, p)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn install_replayed_project(s: &mut Session, p: Project) -> Result<(), String> {
+    // The replay session already reported opening-time view notices.
+    reset_with_reports(s, p, false)
+}
+
 /// One kind of loss on opening, gathered over the layers that said it.
 struct ConversionLoss {
     layers: usize,
@@ -397,7 +403,11 @@ pub(crate) fn say_block_layers(s: &mut Session, range: std::ops::Range<usize>) {
 }
 
 /// Replaces project authority, clearing the exchange record, item trust and active connections.
-fn reset(s: &mut Session, mut p: Project) -> Result<(), String> {
+fn reset(s: &mut Session, p: Project) -> Result<(), String> {
+    reset_with_reports(s, p, true)
+}
+
+fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Result<(), String> {
     // Complete the new project's point cloud opens under the authority that started them.
     let warnings = match Session::wait_in_place_point_clouds(&mut p, s.in_place_wait) {
         Ok(warnings) => warnings,
@@ -476,6 +486,12 @@ fn reset(s: &mut Session, mut p: Project) -> Result<(), String> {
     // Its rasters read in place, begun together as it was read: waited for where the session
     // waits (the command line, Python), landing as the map draws on the desktop.
     s.wait_in_place_raster_reads();
+    say_opened_raster_losses(s);
+    repair_and_report_opened_views(s, report_views);
+    Ok(())
+}
+
+fn say_opened_raster_losses(s: &mut Session) {
     // What reading a raster left out (a colour table, names, a sidecar's scale) is said again as
     // the project opens, as when it was added. One still read in the background isn't here yet.
     let mut lost: Vec<(String, rustgis_data::loss::Note)> = Vec::new();
@@ -485,12 +501,18 @@ fn reset(s: &mut Session, mut p: Project) -> Result<(), String> {
         }
     }
     super::raster::say_losses(s, lost);
+}
+
+fn repair_and_report_opened_views(s: &mut Session, report_views: bool) {
     say_conversion_fallbacks(s);
     drop_invalid_terrain_blocks(s);
-    say_terrain_blocks(s);
+    if report_views {
+        say_terrain_blocks(s);
+    }
     repair_terrain_water(s);
-    say_shared_dem_names(s);
-    Ok(())
+    if report_views {
+        say_shared_dem_names(s);
+    }
 }
 
 fn say_project_read_notices(s: &mut Session) {
@@ -978,8 +1000,9 @@ pub fn recovery_base_in(text: &str, package: bool, dir: Option<&std::path::Path>
     // Match Open's persisted repairs before any command takes an Undo snapshot. Keep
     // live login activation and project replacement out of the isolated replay session.
     say_project_read_notices(&mut s);
-    drop_invalid_terrain_blocks(&mut s);
-    repair_terrain_water(&mut s);
+    s.wait_in_place_raster_reads();
+    say_opened_raster_losses(&mut s);
+    repair_and_report_opened_views(&mut s, true);
     let legacy_field = package && legacy_field_package(&s.project);
     unlink_partial_copies(&mut s, legacy_field);
     let title = s.project.name.clone();
