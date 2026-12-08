@@ -139,7 +139,11 @@ fn a_geopackage_row_read_by_its_code_says_its_definitions_grid() {
             epoch: None,
         };
         let read = gpkg_reproject(100001, Some(row), &mut notes).unwrap();
-        assert_eq!(notes, if notice { vec![said] } else { vec![] }, "{definition}");
+        assert_eq!(
+            notes,
+            if notice { vec![crate::loss::Note::loss(crate::loss::LossCode::ApproximatedTransformation, said)] } else { vec![] },
+            "{definition}"
+        );
         let Geometry::Point(at) = read.to_lonlat_geometry(Geometry::Point(xy)).unwrap() else { panic!("not a point") };
         assert!((at.x - by_code.x).abs() < 1e-9 && (at.y - by_code.y).abs() < 1e-9, "{at:?} {by_code:?}");
     }
@@ -327,7 +331,7 @@ fn a_geopackage_rows_unread_bound_definition_is_said_beside_its_code() {
     for (definition, wkt2) in [("undefined", Some(unknown.as_str())), (unknown.as_str(), None)] {
         let (r, notes) = read(row(Some(23031), definition, wkt2));
         assert_eq!(r.crs, Crs::Epsg(23031));
-        assert_eq!(notes, [set_aside]);
+        assert_eq!(notes, [crate::loss::Note::loss(crate::loss::LossCode::ApproximatedTransformation, set_aside)]);
         let (r, notes) = read(row(None, definition, wkt2));
         assert_eq!(r.crs, Crs::LonLat);
         assert_eq!(
@@ -357,7 +361,10 @@ fn a_geopackage_rows_unread_bound_definition_is_said_beside_its_code() {
 #[test]
 fn a_database_crs_read_by_its_code_says_its_definitions_grid() {
     let said = "crs: the definition's NTv2 transformation to WGS 84 (SPED2ETV2.gsb) isn't applied; EPSG:23031's own shift to WGS 84 is used in its place, so positions may be off by the difference between the two";
-    assert_eq!(given_epsg(&ed50_utm31_bound()).unwrap(), (23031, Some(said.to_string())));
+    assert_eq!(
+        given_epsg(&ed50_utm31_bound()).unwrap(),
+        (23031, Some(crate::loss::Note::loss(crate::loss::LossCode::ApproximatedTransformation, said)))
+    );
     assert_eq!(given_epsg(ED50_UTM31).unwrap(), (23031, None));
     assert_eq!(given_epsg("EPSG:23031").unwrap(), (23031, None));
     for refused in [crate::raster::wkt::tests::BOUND_BY_A_GRID, "Mercator"] {
@@ -2697,6 +2704,56 @@ fn points_shapefile(path: &Path) {
         ds.push(Some(Geometry::Point(c)), vec![Value::Text(name), Value::Int(v)]);
     }
     write_shapefile(&ds, path);
+}
+
+#[test]
+fn shapefile_whole_read_budgets_deleted_and_nonfinite_shapes() {
+    let p = dir().join("large.shp");
+    let coords = (0..8192).map(|i| Coord::new(f64::from(i) / 100.0, 1.0)).collect();
+    let mut ds = Dataset::new("large", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push(Some(Geometry::MultiPoint(coords)), vec![Value::Text("row".into())]);
+    write_shapefile(&ds, &p);
+    let dbf = p.with_extension("dbf");
+    let mut rows = std::fs::read(&dbf).unwrap();
+    let start = usize::from(u16::from_le_bytes(rows[8..10].try_into().unwrap()));
+    rows[start] = b'*';
+    std::fs::write(&dbf, &rows).unwrap();
+
+    for deleted in [true, false] {
+        if !deleted {
+            rows[start] = b' ';
+            std::fs::write(&dbf, &rows).unwrap();
+            let mut shp = std::fs::read(&p).unwrap();
+            // File header, record header, then the multipoint prefix before its first XY pair.
+            let x = 100 + 8 + 40;
+            shp[x..x + 8].copy_from_slice(&f64::NAN.to_le_bytes());
+            std::fs::write(&p, shp).unwrap();
+        }
+        let source = shp::ShpSource::open_path(&p, "large").unwrap();
+        let raw = std::cell::Cell::new(0);
+        let calls = std::cell::Cell::new(0);
+        source
+            .visit_whole_rows(
+                &|bytes| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 2 {
+                        raw.set(bytes);
+                    }
+                    Ok(())
+                },
+                &mut |_, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        // Leave room for the raw record and one quarter of the decoded coordinates.
+        assert!(raw.get() > 0);
+        let budget = raw.get() + (32 << 10);
+        let check = |bytes| {
+            if bytes > budget { Err(DataError::Format("decoded shape budget".into())) } else { Ok(()) }
+        };
+        let error = source.visit_whole_rows(&check, &mut |_, _| panic!("oversized row was decoded")).unwrap().unwrap_err();
+        assert!(error.to_string().contains("decoded shape budget"));
+    }
 }
 
 #[test]
