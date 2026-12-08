@@ -521,14 +521,14 @@ fn colour_or(
 
 /// Notes how a marker's outline (its settings `p`, of `what`) is drawn otherwise than QGIS draws
 /// it: RustGIS draws it solid, half a point wide. A width up to a point (about 0.26 mm, QGIS's
-/// hairline 0 among them) passes as that.
+/// hairline 0 among them) passes unnoted.
 fn outline_notes(p: &[(String, String)], what: &str, note: &mut impl FnMut(NoteKind, String)) {
     let style = super::prop(p, "outline_style").map(str::trim).unwrap_or("solid");
     if style != "solid" && style != "no" {
         let shown = super::quoted_expression(style);
         note(NoteKind::Approximated, format!("its {what}'s outline style `{shown}`, drawn solid"));
     }
-    let Some(w) = super::prop(p, "outline_width").and_then(|v| v.trim().parse::<f64>().ok()) else { return };
+    let Some(w) = super::prop(p, "outline_width").and_then(|v| v.trim().parse::<f64>().ok()).filter(|w| w.is_finite()) else { return };
     let unit = super::prop(p, "outline_width_unit").map(str::trim).unwrap_or("MM");
     let points = match unit {
         "MM" => Some(w * crate::layout::PT_PER_MM),
@@ -541,7 +541,15 @@ fn outline_notes(p: &[(String, String)], what: &str, note: &mut impl FnMut(NoteK
         Some(pt) if pt.is_finite() && pt <= 1.0 => {}
         Some(pt) => note(NoteKind::Approximated, format!("its {what}'s outline {} points wide, drawn half a point wide", shown_points(pt))),
         None if w == 0.0 => {}
-        None => note(NoteKind::Approximated, format!("its {what}'s outline width in map units, drawn half a point wide")),
+        None => {
+            let unit = match unit {
+                "MapUnit" => "map units".to_string(),
+                "RenderMetersInMapUnits" => "metres".to_string(),
+                "Percentage" => "percent".to_string(),
+                o => format!("unit `{}`", super::quoted_expression(o)),
+            };
+            note(NoteKind::Approximated, format!("its {what}'s outline width in {unit}, drawn half a point wide"));
+        }
     }
 }
 
@@ -657,8 +665,6 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
         let shown: String = shape.chars().take(40).collect();
         note(NoteKind::Approximated, format!("its point displacement centre symbol's {shown} shape, drawn as a circle"));
     }
-    d.centre =
-        Some(faded(colour_or(&p, "color", crate::Rgba::rgb(255, 0, 0), "point displacement centre symbol's colour", "red", note), alpha));
     // A clear symbol draws nothing, as in QGIS; a partly clear one fades its fill, not the
     // outline RustGIS draws.
     if alpha <= 0.0 {
@@ -674,6 +680,8 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
             ),
         );
     }
+    d.centre =
+        Some(faded(colour_or(&p, "color", crate::Rgba::rgb(255, 0, 0), "point displacement centre symbol's colour", "red", note), alpha));
     // RustGIS outlines it dark grey: another outline, or none, noted.
     if super::prop(&p, "outline_style").map(str::trim) == Some("no") {
         note(NoteKind::Approximated, "its point displacement centre symbol, which has no outline: drawn outlined dark grey".into());
