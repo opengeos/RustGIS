@@ -4347,8 +4347,10 @@ fn drawn_groups(
                 Near::None => None,
                 Near::Point(p, tol) => Some(page(p).map(|(u, v)| Extent::new(u, v, u, v).padded(0.0, tol / res))),
                 Near::Rect(e) if e.is_empty() => None,
-                // On the globe a rectangle's sides curve past the box of its corners: every group.
-                Near::Rect(_) if sphere.is_some() => Some(None),
+                // On the globe a rectangle's sides curve past the box of its corners: bounded by
+                // places along them, with room for the curve between two; every group where the
+                // globe doesn't show one of them.
+                Near::Rect(e) if sphere.is_some() => Some(globe_rect_bound(&e, page)),
                 Near::Rect(e) => Some(
                     [(e.min_x, e.min_y), (e.max_x, e.min_y), (e.min_x, e.max_y), (e.max_x, e.max_y)]
                         .into_iter()
@@ -4399,6 +4401,29 @@ fn drawn_groups(
     }
     out
 }
+
+/// The box on the page of a rectangle `e` of the map shown on the globe, `page` placing a map
+/// coordinate on the globe's screen: of [`GLOBE_RECT_SAMPLES`] places along each side, grown by a
+/// 50th of its size for the curve between two (far more than a side 1/64 of a turn bows away from
+/// its chord). None where the globe doesn't show one of them.
+fn globe_rect_bound(e: &Extent, page: impl Fn(Coord) -> Option<(f64, f64)>) -> Option<Extent> {
+    let n = GLOBE_RECT_SAMPLES;
+    let along = |t: f64| {
+        let (x, y) = (e.min_x + e.width() * t, e.min_y + e.height() * t);
+        [Coord::new(x, e.min_y), Coord::new(x, e.max_y), Coord::new(e.min_x, y), Coord::new(e.max_x, y)]
+    };
+    let mut b = Extent::EMPTY;
+    for i in 0..=n {
+        for c in along(i as f64 / n as f64) {
+            let (u, v) = page(c)?;
+            b = b.union(&Extent::new(u, v, u, v));
+        }
+    }
+    Some(b.padded(0.02, 1.0))
+}
+
+/// How many places along each side of a rectangle bound it on the globe ([`globe_rect_bound`]).
+const GLOBE_RECT_SAMPLES: usize = 64;
 
 /// How far a displaced point's symbol drawn on the globe reaches on the map from `at`, its place:
 /// as far as the farthest of its four `sides` the globe shows (across the antimeridian the short
@@ -4844,6 +4869,32 @@ mod tests {
         let all = Extent::new(-6e6, -1e6, 6e6, 1e6);
         assert_eq!(drawn_groups(l, &rows, &camera, 1e6, None, None, Near::Rect(all)).displaced.len(), 200);
         assert!(drawn_groups(l, &rows, &camera, 1e6, None, None, Near::None).displaced.is_empty());
+    }
+
+    #[test]
+    fn a_globe_rectangle_lays_out_only_the_groups_its_curved_sides_reach() {
+        // A pair at 39°N inside a rectangle from 60°W to 60°E and 20°N to 40°N, its north side
+        // bowing past the box of its corners on the globe, and a pair at 30°S outside it.
+        let mut m = Map::new("Map");
+        m.projection = Projection::Globe;
+        let mut ds = rustgis_data::Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for (i, lat) in [39.0, 39.0, -30.0, -30.0].into_iter().enumerate() {
+            ds.push(Some(Geometry::Point(Coord::new(0.0, lat))), vec![Value::Int(i as i64)]);
+        }
+        let id = m.add_dataset(ds);
+        if let Some(l) = m.layer_mut(id) {
+            let d = effects::Displacement { distance: 20.0, gap: 0.0, ..effects::Displacement::default() };
+            l.aggregation = Some(effects::Aggregation { displacement: Some(d), ..effects::Aggregation::bins(true, 24.0) });
+        }
+        m.camera = camera::Camera::new(Coord::new(0.0, 0.0), rustgis_geom::MERCATOR_R / 400.0);
+        let (flat, key, camera) = (m.flat(), m.projection.code(), m.camera);
+        let l = m.layer_mut(id).unwrap();
+        l.projected_in(&flat, &key);
+        let rows = l.drawn_rows(1e5);
+        let e = Extent::from_points(lonlat_to_merc(Coord::new(-60.0, 20.0)), lonlat_to_merc(Coord::new(60.0, 40.0)));
+        let groups = drawn_groups(l, &rows, &camera, 1e5, None, Some(&flat), Near::Rect(e));
+        assert_eq!(groups.moved, vec![0, 1, 2, 3]);
+        assert_eq!(groups.displaced.iter().map(|(row, ..)| *row).collect::<Vec<_>>(), vec![0, 1]);
     }
 
     /// An actual in-memory file reader with a saved schema that differs from its fresh header.

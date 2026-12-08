@@ -213,6 +213,10 @@ pub(crate) struct DisplacedGroups {
     points: Vec<(u32, u32, bool)>,
     /// The points' styles: symbol, marks, turn (radians) and the size laid out by (points).
     styles: Vec<(Symbol, Vec<LineStroke>, f32, f32)>,
+    /// The largest size laid out by of all `styles`, and how far any one's marks reach beyond its
+    /// place (points): kept as styles are added, so a frame needn't go over them all.
+    largest: f64,
+    marks: f32,
 }
 
 /// How many of the latest styles a point's is looked for among before it is kept anew: a layer
@@ -256,6 +260,8 @@ impl DisplacedGroups {
             let at = match self.styles.iter().skip(from).position(|s| *s == st) {
                 Some(i) => from + i,
                 None => {
+                    self.largest = self.largest.max(f64::from(st.3).max(0.0));
+                    self.marks = self.marks.max(crate::point_marks::reach(&st.0, &st.1));
                     self.styles.push(st);
                     self.styles.len() - 1
                 }
@@ -320,9 +326,9 @@ impl DisplacedGroups {
         let (sin, cos) = turn.sin_cos();
         let (w, h) = (pm.width() as f32, pm.height() as f32);
         // The largest symbol of all, for a group's reach before its layout is worked out.
-        let largest = self.styles.iter().map(|(.., size)| f64::from(*size).max(0.0)).fold(0.0, f64::max);
+        let largest = self.largest;
         // How far any point's marks reach beyond its place (points), offsets and outlines included.
-        let marks = self.styles.iter().map(|(s, m, ..)| crate::point_marks::reach(s, m)).fold(0.0, f32::max);
+        let marks = self.marks;
         // Rings' outlines by their radius in pixels.
         let mut rings: std::collections::HashMap<u32, Option<tiny_skia::Path>> = std::collections::HashMap::new();
         for (k, g) in groups.iter().enumerate().filter(|(_, g)| g.count > 1) {

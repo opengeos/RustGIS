@@ -811,12 +811,15 @@ fn blank_paper(ui: &mut Ui, app: &mut RustGisApp) {
 fn opaque_picker(ui: &mut Ui, app: &mut RustGisApp, current: rustgis_engine::map::Rgba) -> Option<rustgis_engine::map::Rgba> {
     let mut c = crate::theme::c32(current);
     let picked = ui.scope(|ui| egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque));
-    if !picked.inner {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    let colour = rustgis_engine::map::Rgba::rgb(r, g, b);
+    // egui's round trip through its own colour model can report a change that isn't one: only a
+    // colour that differs is picked, and only then is an undo step begun.
+    if !picked.inner || colour == current.with_alpha(255) {
         return None;
     }
     crate::widgets::one_step_per_press(app, &picked.response);
-    let [r, g, b, _] = c.to_srgba_unmultiplied();
-    Some(rustgis_engine::map::Rgba::rgb(r, g, b))
+    Some(colour)
 }
 
 /// [`opaque_picker`] keeping the colour's transparency: a translucent colour stays so, its red,

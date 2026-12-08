@@ -6238,7 +6238,7 @@ fn render_frame(
                     }
                     rustgis_map::raster::CastShadows::Unavailable(why) => {
                         let e = format!("{}: {why}", layer.name);
-                        // A page's frames say it on the page too (see `layout::effect_notices`).
+                        // A page's frames say it on the page too (see `layout::shadow_notices`).
                         SHADOW_NOTICES.with(|n| {
                             let mut n = n.borrow_mut();
                             if !n.contains(&e) {
