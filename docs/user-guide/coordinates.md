@@ -79,8 +79,8 @@ PROJ's GeoTIFF grids). RustGIS uses a grid when it is installed. **Settings › 
 downloads the grids PROJ publishes; it is off by default. Without the grid, RustGIS uses the next
 transformation PROJ lists and says so once, with
 [`approximated.transformation`](loss-codes.md#approximated.transformation): for NAD27 without its
-grid, positions can be off by up to about 10 m. See [Maps](maps.md) for where grids are read from, and when a layer opened
-before its grid arrived follows it.
+grid, positions can be off by up to about 10 m. See [Maps](maps.md) for where grids are read from,
+and when a layer opened before its grid arrived follows it.
 
 A grid named in a file's own definition (a WKT `BOUNDCRS`, or GDAL's `PROJ4_GRIDS` or
 `+nadgrids`) isn't applied today. When the system has an EPSG or Esri code with its own shift to
@@ -119,9 +119,10 @@ projected system for the area, or add vertices first.
 
 Areas, lengths, perimeters and distances on the Earth are measured on the WGS 84 ellipsoid, by
 Karney's geodesic algorithms, through geographiclib-rs, a port of GeographicLib's. Measure, `$area`
-and `$length`, Calculate Geometry Attributes, Mensuration, Spatial Join's largest overlap and the
-network tools agree for the same feature, except a ring that winds around a pole, which Calculate
-Geometry Attributes measures as the smaller polar cap.
+and `$length`, the attribute table's Calculate Geometry, the Calculate Geometry Attributes tool,
+Mensuration, Spatial Join's largest overlap and the network tools agree for the same feature,
+except a ring that winds around a pole: the others measure the region it traces, and the Calculate
+Geometry Attributes tool the smaller polar cap ([Analysis](analysis.md#geoprocessing-tools)).
 
 The exceptions:
 
