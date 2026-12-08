@@ -1379,9 +1379,11 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             id => id,
         };
         if id == "tool.set" {
-            // In the layout's window it stops the layout's tool alone, as the system window's own
-            // Esc does: the map's tool and sketch stay.
-            if pane == Pane::Layout {
+            let explore = p.get("tool").and_then(Value::as_str) == Some("explore");
+            // In the layout's window, Esc (the explore tool) stops the layout's tool alone, as the
+            // system window's own Esc does: the map's tool and sketch stay. Another tool set there
+            // is set as anywhere else.
+            if pane == Pane::Layout && explore {
                 app.layout.cancel_tool();
                 continue;
             }

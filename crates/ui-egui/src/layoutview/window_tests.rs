@@ -767,6 +767,11 @@ fn undo_in_the_layouts_window_and_in_model_designer_each_undo_their_own() {
     run(&mut h, "layout.update", json!({"layout": li, "element": text, "x": x + 10.0}));
     run(&mut h, "layout.update", json!({"layout": li, "element": text, "x": x + 20.0}));
     crate::modeldesigner::open(h.state_mut(), None).unwrap();
+    // One edit on the canvas to undo: a node duplicated.
+    let node = rustgis_engine::project::ModelNode { id: "in".into(), ..Default::default() };
+    h.state_mut().mb.graph.nodes.push(node);
+    h.state_mut().mb.selected = Some("in".into());
+    assert!(h.state_mut().mb.duplicate_selected());
     steps(&mut h);
     let canvas = on_the_map(&h, rect);
     // Undo over Model Designer's canvas, then, in the same frame, Undo in the layout's window.
@@ -782,4 +787,39 @@ fn undo_in_the_layouts_window_and_in_model_designer_each_undo_their_own() {
     ]);
     steps(&mut h);
     assert_eq!(element_x(&h, text), Some(x + 10.0), "the project's last change alone is undone");
+    assert_eq!(h.state().mb.graph.nodes.len(), 1, "and the canvas's duplicate");
+}
+
+#[test]
+fn a_shortcut_of_the_users_that_sets_a_tool_works_in_the_layouts_window() {
+    let (mut h, _) = harness(true);
+    let chord = crate::keymap::Chord::parse("Mod+T").unwrap();
+    assert!(h.state_mut().ui.keymap.assign(chord, "tool.set", json!({"tool": "select"})));
+    run(&mut h, "ui.layout.window", json!({"detached": true}));
+    press(&mut h, Modifiers::COMMAND, Key::T);
+    assert_eq!(h.state().session.tool, rustgis_engine::Tool::Select);
+    // Esc there still stops the layout's tool alone.
+    h.state_mut().layout.navigate = true;
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().layout.navigate);
+    assert_eq!(h.state().session.tool, rustgis_engine::Tool::Select, "the map's tool stays");
+}
+
+#[test]
+fn ctrl_d_held_in_model_designer_keeps_duplicating_beside_a_ctrl_y() {
+    let (mut h, _) = harness(false);
+    crate::modeldesigner::open(h.state_mut(), None).unwrap();
+    let node = rustgis_engine::project::ModelNode { id: "in".into(), ..Default::default() };
+    h.state_mut().mb.graph.nodes.push(node);
+    h.state_mut().mb.selected = Some("in".into());
+    steps(&mut h);
+    h.event(key(Key::D, true, false, Modifiers::COMMAND));
+    steps(&mut h);
+    assert_eq!(h.state().mb.graph.nodes.len(), 2);
+    // Still held, it repeats as Ctrl+Y is pressed, in one frame.
+    h.input_mut().events.extend([key(Key::D, true, true, Modifiers::COMMAND), key(Key::Y, true, false, Modifiers::COMMAND)]);
+    steps(&mut h);
+    assert_eq!(h.state().mb.graph.nodes.len(), 3, "the repeat duplicated again");
+    h.event(key(Key::D, false, false, Modifiers::COMMAND));
+    steps(&mut h);
 }

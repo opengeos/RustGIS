@@ -74,8 +74,13 @@ pub struct InUse {
     /// or went down or up on it.
     clicking: bool,
     /// This frame's key presses and repeats, in order, each with whether a consumer has taken it
-    /// ([`take_keys`]).
-    keys: Vec<(KeyPress, std::cell::Cell<bool>)>,
+    /// ([`take_keys`]) and whether it is dropped (a repeat of a key held from a pane since closed).
+    keys: Vec<(KeyPress, std::cell::Cell<bool>, bool)>,
+    /// The keys held from a pane that has closed since, or from a table since replaced, or from
+    /// another project: no pane is given their repeats until they are let go.
+    orphaned: Vec<Key>,
+    /// The table shown on the last frame (a layer's, a standalone table's).
+    table: (Option<u32>, Option<u32>),
     /// The keys that are down, each with the pane that was in use as it went down: a held key's
     /// repeats are that pane's.
     held: Vec<(Key, Pane)>,
@@ -117,13 +122,16 @@ fn bit(button: PointerButton) -> u8 {
 pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
     let drawn = std::mem::take(&mut app.ui.in_use.drawn);
     let layout_out = crate::layoutview::detached(app) && app.session.active_layout.is_some();
+    let table = (app.session.table_layer, app.session.table_standalone);
     let in_use = &mut app.ui.in_use;
     // Another project is nothing the user has worked in yet: Delete must not remove a layer of it
     // because the last project's layer list was in use.
-    if in_use.project != app.session.opened {
+    let another_project = in_use.project != app.session.opened;
+    if another_project {
         in_use.project = app.session.opened;
         in_use.pane = Pane::default();
     }
+    let table_replaced = std::mem::replace(&mut in_use.table, table) != table;
     // A pane closed (by a key or a command, with no press elsewhere) is no longer in use, and
     // isn't again when it is opened. Nor is one pressed where it was drawn as it closed. And no
     // pane is drawn behind the File menu's backstage, which a command can open with no press.
@@ -143,6 +151,16 @@ pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
     };
     if !open(in_use.pane) {
         in_use.pane = Pane::Other;
+    }
+    // A key held from a pane that closed (or from a table since replaced, or from another project)
+    // has its repeats given to no pane until it is let go. "The rest" never closes: behind the
+    // File menu's backstage, a dialog's text field keeps the repeats of a key held there.
+    let gone = |held: Pane| another_project || (held != Pane::Other && !open(held)) || (table_replaced && held == Pane::Table);
+    let orphaned: Vec<Key> = in_use.held.iter().filter(|(_, held)| gone(*held)).map(|(key, _)| *key).collect();
+    for key in orphaned {
+        if !in_use.orphaned.contains(&key) {
+            in_use.orphaned.push(key);
+        }
     }
     // Where the pointer was at each press, wheel turn and zoom (not where it is by the end of the
     // frame), and for each key how many of them came before it.
@@ -216,8 +234,13 @@ pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
     for (key, pressed) in keys {
         let Some((modifiers, repeat, worked, after_click)) = pressed else {
             in_use.held.retain(|(held, _)| *held != key);
+            in_use.orphaned.retain(|orphan| *orphan != key);
             continue;
         };
+        let orphan = repeat && in_use.orphaned.contains(&key);
+        if !repeat {
+            in_use.orphaned.retain(|orphan| *orphan != key);
+        }
         let now = panes.get(worked).copied().unwrap_or(in_use.pane);
         let held = in_use.held.iter().find(|(held, _)| *held == key).map(|(_, pane)| *pane);
         let pane = match held {
@@ -228,7 +251,7 @@ pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
                 now
             }
         };
-        in_use.keys.push((KeyPress { key, modifiers, repeat, pane, after_click }, Default::default()));
+        in_use.keys.push((KeyPress { key, modifiers, repeat, pane, after_click }, Default::default(), orphan));
     }
 }
 
@@ -297,14 +320,20 @@ pub fn take_keys(
                 .iter()
                 .enumerate()
                 .skip(next)
-                .find(|(_, (k, gone))| !gone.get() && k.key == key && k.repeat == repeat && k.modifiers == modifiers);
+                .find(|(_, (k, gone, _))| !gone.get() && k.key == key && k.repeat == repeat && k.modifiers == modifiers);
             found.map(|(at, record)| {
                 next = at + 1;
                 record
             })
         });
+        // A repeat of a key held from a pane since closed goes to no pane: the first consumer
+        // drops it.
+        if let Some(Some((_, gone, true))) = own {
+            gone.set(true);
+            return false;
+        }
         let press = match own.flatten() {
-            Some((press, _)) => *press,
+            Some((press, ..)) => *press,
             None => {
                 let pane = match window {
                     Some(pane) => pane,
@@ -317,7 +346,7 @@ pub fn take_keys(
         if !take(&press) {
             return true;
         }
-        if let Some(Some((_, gone))) = own {
+        if let Some(Some((_, gone, _))) = own {
             gone.set(true);
         }
         taken.push(press);
@@ -440,7 +469,7 @@ mod tests {
         let (layers, map) = (rect(&h, Pane::Layers).center(), rect(&h, Pane::View).center());
         let k = |key, pressed, repeat| Event::Key { key, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE };
         let (a, b) = (Key::F13, Key::F14);
-        let owners = |h: &Window| h.state().ui.in_use.keys.iter().map(|(k, _)| (k.key, k.repeat, k.pane)).collect::<Vec<_>>();
+        let owners = |h: &Window| h.state().ui.in_use.keys.iter().map(|(k, ..)| (k.key, k.repeat, k.pane)).collect::<Vec<_>>();
         one_frame(
             &mut h,
             [
@@ -469,6 +498,13 @@ mod tests {
         let mut again = vec![k(b, true, false)];
         let taken = take_keys(h.state(), None, &mut again, |_| true);
         assert_eq!(taken.first().map(|k| k.pane), Some(Pane::Other));
+        // Behind the File menu's backstage, a key held there keeps its repeats.
+        h.state_mut().ui.backstage = true;
+        one_frame(&mut h, [k(a, true, false)]);
+        one_frame(&mut h, [k(a, true, true), k(a, false, false)]);
+        let dropped = h.state().ui.in_use.keys.iter().map(|(k, _, orphan)| (k.key, k.repeat, *orphan)).collect::<Vec<_>>();
+        assert_eq!(dropped, [(a, true, false)]);
+        h.state_mut().ui.backstage = false;
         // In a window of its own, every key is its pane's.
         let mut window_keys = vec![k(a, true, false)];
         assert_eq!(take_keys(h.state(), Some(Pane::Layout), &mut window_keys, |_| true).first().map(|k| k.pane), Some(Pane::Layout));

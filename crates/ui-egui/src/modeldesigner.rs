@@ -608,7 +608,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     // is held. Nothing is deleted while a mouse button is down, as with the app's own Delete.
     let deletes = (app.mb.selected.is_some() || app.mb.selected_edge.is_some()) && !crate::inuse::down(app);
     let duplicates = app.mb.selected.is_some();
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq)]
     enum Act {
         Undo,
         Redo,
@@ -637,22 +637,25 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
         }
     };
     let keys = ctx.input_mut(|i| crate::inuse::take_keys(app, None, &mut i.events, |k| act(k).is_some()));
-    // A held key's repeats act once a frame, and not at all on a frame it was pressed.
-    let mut repeated = keys.iter().any(|k| !k.repeat);
+    // A held key's repeats act once a frame, and not at all on a frame its action was pressed.
+    let mut acted: Vec<Act> = keys.iter().filter(|k| !k.repeat).filter_map(act).collect();
     for k in keys {
-        if k.repeat && std::mem::replace(&mut repeated, true) {
-            continue;
+        let Some(a) = act(&k) else { continue };
+        if k.repeat {
+            if acted.contains(&a) {
+                continue;
+            }
+            acted.push(a);
         }
-        match act(&k) {
-            Some(Act::Undo) => app.mb.undo(),
-            Some(Act::Redo) => app.mb.redo(),
-            Some(Act::Delete) => {
+        match a {
+            Act::Undo => app.mb.undo(),
+            Act::Redo => app.mb.redo(),
+            Act::Delete => {
                 app.mb.delete_selected();
             }
-            Some(Act::Duplicate) => {
+            Act::Duplicate => {
                 app.mb.duplicate_selected();
             }
-            None => {}
         }
     }
 }
