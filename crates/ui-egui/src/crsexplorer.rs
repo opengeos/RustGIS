@@ -993,11 +993,13 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = window_on("projectProperties", Offer::All, "EPSG:2056", vec2(1400.0, 900.0));
         h.run_steps(4);
-        let fitted = load(&h.ctx).globe;
+        let fitted = globe::fitted(crs_search::lookup("EPSG:2056").and_then(|f| f.bounds));
+        assert_eq!(load(&h.ctx).globe, fitted);
         let mut st = load(&h.ctx);
         st.globe = globe::Globe { lon: -120.0, lat: -40.0, zoom: 7.0 };
         store(&h.ctx, st);
         h.run_steps(3);
+        assert_ne!(load(&h.ctx).globe, fitted);
         h.get_by_label("Center on the area").click();
         h.run_steps(3);
         assert_eq!(load(&h.ctx).globe, fitted);

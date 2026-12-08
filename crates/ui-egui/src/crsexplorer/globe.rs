@@ -1,8 +1,8 @@
 //! The explorer's picture of where a system is meant to be used: the area of use box on a globe
 //! that turns and zooms, or on a flat map of the world.
 //!
-//! The picture is the explorer's own (not the map's globe) and shows the registry's box, not an
-//! outline. Its edges run along meridians and parallels with a point every few degrees, so that
+//! The picture is the explorer's own (not the map's globe) and draws the registry's box, not the
+//! outline of a country or region. The box's edges run along meridians and parallels with a point every few degrees, so that
 //! the projection bends them as they bend on the ground: a long edge drawn as one segment would
 //! cut across the globe as a straight chord.
 
