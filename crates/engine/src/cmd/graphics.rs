@@ -827,7 +827,6 @@ fn into_world(lo: f64, x: f64) -> f64 {
     if (-1e-13..=1.0 + 1e-13).contains(&u) { 0.0 } else { -360.0 * u.floor() }
 }
 
-/// Sets the style (and a text graphic's text) of one graphic, or else of the selected ones.
 /// Whether a style is given with an edit: a null is no style, as `restyle` reads it, so a graphic
 /// placed or moved with only nulls is just placed or moved.
 fn styled(p: &Value) -> bool {
@@ -836,6 +835,7 @@ fn styled(p: &Value) -> bool {
         .any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
 }
 
+/// Sets the style (and a text graphic's text) of one graphic, or else of the selected ones.
 fn restyle(s: &mut Session, p: &Value, one: Option<(u32, usize)>) -> CmdResult {
     let (fill, outline) = (color(p, "fill")?, color(p, "outline")?);
     let text = ps(p, "text").map(|t| super::within("text", "a graphic's text", t, 2000)).transpose()?;
