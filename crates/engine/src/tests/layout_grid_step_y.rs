@@ -57,3 +57,37 @@ fn a_publication_says_both_steps() {
     let one = say(json!({"step": 1}));
     assert!(one.contains("Graticule: 1°") && !one.contains("1° ×"));
 }
+
+/// A saved import carrying a grid with a step across requires the capability by the key it names,
+/// or by an escaped spelling of it, and one without needs none.
+#[test]
+fn a_saved_import_of_a_grid_with_a_step_across_requires_it() {
+    let mut s = world();
+    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    s.run("layout.addElement", &json!({"kind": "grid", "step": 10, "stepY": 5})).unwrap();
+    let with = serde_json::to_string(&s.project.layouts[0]).unwrap();
+    assert!(with.contains("\"step_y\""), "{with}");
+    let without = with.replace(",\"step_y\":5.0", "");
+    assert_ne!(with, without);
+    let escaped = with.replace("\"step_y\"", "\"step_\\u0079\"");
+    for (command, text, required) in [
+        ("layout.import", &with, true),
+        ("layout.import", &without, false),
+        ("layout.import", &escaped, true),
+        ("report.existingTemplate", &with, true),
+        ("report.existingTemplate", &without, false),
+    ] {
+        let mut document = serde_json::to_value(Project::default()).unwrap();
+        document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Grid", "command": command, "params": {"text": text}}]}]);
+        let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+        assert_eq!(requires(&saved), required, "{command}: {text}");
+    }
+}
+
+#[test]
+fn a_negative_step_across_is_refused() {
+    let mut s = world();
+    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    let err = s.run("layout.addElement", &json!({"kind": "grid", "step": 10, "stepY": -5})).unwrap_err();
+    assert!(err.contains("0 or more"), "{err}");
+}
