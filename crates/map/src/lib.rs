@@ -4153,7 +4153,7 @@ impl Map {
     /// 8c): those in its clusters of more than one point, or displaced around their group's
     /// middle, which [`Map::hits_at`] and [`Map::hits_in`] reach where they are drawn; none for a
     /// layer drawn with neither.
-    pub fn clustered_rows(&mut self, id: u32, scale: f64) -> std::collections::HashSet<usize> {
+    pub fn clustered_rows(&mut self, id: u32, scale: f64) -> Vec<usize> {
         let (flat, key, camera, clip) = (self.flat(), self.projection.code(), self.camera, self.view_clip());
         let on_globe = self.projection.is_globe();
         let Some(l) = self.layer_mut(id).filter(|l| l.clusters().is_some() || l.displacement().is_some()) else {
@@ -4161,7 +4161,7 @@ impl Map {
         };
         let rows = l.drawn_rows(scale);
         l.projected_in(&flat, &key);
-        drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat), Near::None).moved.into_iter().collect()
+        drawn_groups(l, &rows, &camera, scale, clip, on_globe.then_some(&flat), Near::None).moved
     }
 
     /// View Clipping's centre (longitude/latitude) and distance in metres, when it is on: the
@@ -4347,6 +4347,8 @@ fn drawn_groups(
                 Near::None => None,
                 Near::Point(p, tol) => Some(page(p).map(|(u, v)| Extent::new(u, v, u, v).padded(0.0, tol / res))),
                 Near::Rect(e) if e.is_empty() => None,
+                // On the globe a rectangle's sides curve past the box of its corners: every group.
+                Near::Rect(_) if sphere.is_some() => Some(None),
                 Near::Rect(e) => Some(
                     [(e.min_x, e.min_y), (e.max_x, e.min_y), (e.min_x, e.max_y), (e.max_x, e.max_y)]
                         .into_iter()

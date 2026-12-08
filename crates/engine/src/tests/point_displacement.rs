@@ -97,6 +97,20 @@ fn switched_to_clusters_they_keep_its_distance() {
 }
 
 #[test]
+fn a_hand_edited_displacement_out_of_range_is_a_coded_loss_on_open() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../schema/fixtures/point_displacement.rgis")).unwrap();
+    let mut text = fixture.clone();
+    text["maps"][0]["layers"][0]["aggregation"]["displacement"]["distance"] = json!(5000.0);
+    let mut p = Project::from_json(&text.to_string()).unwrap();
+    let said: Vec<_> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| (n.loss, n.text.english())).collect();
+    assert!(
+        said.iter().any(|(code, t)| *code == Some(rustgis_data::loss::LossCode::ChangedRepaired)
+            && t.contains("the displacement's distance, ring width, gap or center size is out of range")),
+        "{said:?}"
+    );
+}
+
+#[test]
 fn a_files_displacement_reads_back() {
     // The fixture (`point_displacement.rgis`) reads back as saved, saying nothing.
     let mut fixture = Project::from_json(include_str!("../../../../schema/fixtures/point_displacement.rgis")).unwrap();

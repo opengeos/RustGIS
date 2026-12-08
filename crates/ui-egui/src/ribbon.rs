@@ -819,6 +819,19 @@ fn opaque_picker(ui: &mut Ui, app: &mut RustGisApp, current: rustgis_engine::map
     Some(rustgis_engine::map::Rgba::rgb(r, g, b))
 }
 
+/// [`opaque_picker`] keeping the colour's transparency: a translucent colour stays so, and is
+/// changed only by an edit.
+fn alpha_picker(ui: &mut Ui, app: &mut RustGisApp, current: rustgis_engine::map::Rgba) -> Option<rustgis_engine::map::Rgba> {
+    let mut c = crate::theme::c32(current);
+    let picked = ui.scope(|ui| egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::OnlyBlend));
+    if !picked.inner {
+        return None;
+    }
+    crate::widgets::one_step_per_press(app, &picked.response);
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    Some(rustgis_engine::map::Rgba::new(r, g, b, a))
+}
+
 pub(crate) fn basemap_gallery(ui: &mut Ui, app: &mut RustGisApp) {
     let t = Tokens::get(ui.ctx());
     ui.label(egui::RichText::new(tl!("Basemaps")).font(semibold(12.5)));
@@ -5240,7 +5253,7 @@ fn displacement_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, d: &rustgis
         if shown.len() == 1 {
             ui.label(tl!(shown[0].0));
         }
-        if let Some(c) = opaque_picker(ui, app, *colour) {
+        if let Some(c) = alpha_picker(ui, app, *colour) {
             set(app, json!({*key: c.hex()}));
         }
     }

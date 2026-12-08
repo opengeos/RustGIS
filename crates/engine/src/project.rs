@@ -2232,7 +2232,7 @@ impl Project {
         // Drop shadows not drawn as saved (#3734), each a loss: the maps' and, as the label audit
         // reads them, the offline snapshots' (not when only the maps are imported).
         let snapshots = p.offline_areas.iter().filter(|_| map_limit.is_none()).map(|a| &a.data);
-        let shadows = label_losses::shadow_notices(p.maps.iter().chain(snapshots).flat_map(|m| &m.layers));
+        let shadows = label_losses::effect_notices(p.maps.iter().chain(snapshots).flat_map(|m| &m.layers));
         p.read_notices.extend(shadows.into_iter().map(|(code, text)| (ReadPart::Maps, ReadNotice::loss(code, text))));
         p.read_notices.extend(repair_notices);
         // What `gp.env` refuses, which only a hand-edited file holds, is left out, and said: a system
