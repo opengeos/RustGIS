@@ -211,6 +211,17 @@ fn complete_gp_file(result: Result<Value, String>, id: u64, completed: &Result<V
 /// in the window's `Ui` and draws the map with [`RustGisApp::map_view`] in what is left.
 pub type Chrome = fn(&mut RustGisApp, &mut egui::Ui);
 
+/// Whether `ui.table.window` or `ui.layout.window` asks for the window, with the part's window
+/// `out` or not: `{"detached": true}`, or the bare toggle while the window isn't out. Not
+/// `{"detached": false}` nor the toggle that puts it back (nor junk, which the command refuses
+/// itself).
+fn asks_a_window(p: &Value, out: bool) -> bool {
+    match p.get("detached") {
+        None | Some(Value::Null) => !out,
+        Some(v) => v == &Value::Bool(true),
+    }
+}
+
 /// Whether opening file `name` replaces the open project (a project, a package or a template),
 /// so a batch opens it before the data that came with it.
 fn replaces_project(name: &str) -> bool {
@@ -5124,10 +5135,22 @@ impl RustGisApp {
             "ui.table.window" if self.chrome.is_some() => {
                 return Err(tl!("The attribute table goes to a window of its own only in the desktop interface.").to_string());
             }
+            // With nothing to show, a window asked for would only be saved, and the next table
+            // would open in it with nothing saying why; putting it back is still taken.
+            "ui.table.window"
+                if self.session.table_layer.is_none()
+                    && self.session.table_standalone.is_none()
+                    && asks_a_window(p, self.table.window.out) =>
+            {
+                return Err(tl!("Open an attribute table first.").to_string());
+            }
             "ui.table.window" => detach::command::<table::Window>(self, p)?,
             // The touch interface shows a layout in its own view, with no window for it.
             "ui.layout.window" if self.chrome.is_some() => {
                 return Err(tl!("A layout goes to a window of its own only in the desktop interface.").to_string());
+            }
+            "ui.layout.window" if self.session.active_layout.is_none() && asks_a_window(p, self.layout.window.out) => {
+                return Err(tl!("Open a layout first.").to_string());
             }
             "ui.layout.window" => detach::command::<layoutview::Window>(self, p)?,
             // The Directions pane; with "from"/"to" (and "via", "mode"), opened on that route.

@@ -74,8 +74,9 @@ pub struct InUse {
     /// or went down or up on it.
     clicking: bool,
     /// This frame's key presses and repeats, in order, each with whether a consumer has taken it
-    /// ([`take_keys`]) and whether it is dropped (a repeat of a key held from a pane since closed).
-    keys: Vec<(KeyPress, std::cell::Cell<bool>, bool)>,
+    /// ([`take_keys`]). The repeats of a key held from a pane since closed aren't among them:
+    /// [`follow`] drops them from the frame's events.
+    keys: Vec<(KeyPress, std::cell::Cell<bool>)>,
     /// The keys held from a pane that has closed since, or from a table since replaced, or from
     /// another project: no pane is given their repeats until they are let go.
     orphaned: Vec<Key>,
@@ -231,6 +232,9 @@ pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
     // Each key's pane, once, in the order they came: a repeat takes its key's before a release
     // later on the frame forgets it.
     in_use.keys.clear();
+    // For each key going down or repeating, in order, whether it is a repeat of a key held from a
+    // pane since closed.
+    let mut dropped: Vec<bool> = Vec::new();
     for (key, pressed) in keys {
         let Some((modifiers, repeat, worked, after_click)) = pressed else {
             in_use.held.retain(|(held, _)| *held != key);
@@ -238,6 +242,10 @@ pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
             continue;
         };
         let orphan = repeat && in_use.orphaned.contains(&key);
+        dropped.push(orphan);
+        if orphan {
+            continue;
+        }
         if !repeat {
             in_use.orphaned.retain(|orphan| *orphan != key);
         }
@@ -251,7 +259,19 @@ pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
                 now
             }
         };
-        in_use.keys.push((KeyPress { key, modifiers, repeat, pane, after_click }, Default::default(), orphan));
+        in_use.keys.push((KeyPress { key, modifiers, repeat, pane, after_click }, Default::default()));
+    }
+    // A repeat of a key held from a pane since closed goes to no pane: it leaves the frame's
+    // events before the app's consumers read them (Command Search's arrows too). Releases stay.
+    if dropped.contains(&true) {
+        ctx.input_mut(|i| {
+            let mut nth = 0;
+            i.events.retain(|e| {
+                let egui::Event::Key { pressed: true, .. } = e else { return true };
+                nth += 1;
+                !dropped.get(nth - 1).copied().unwrap_or(false)
+            });
+        });
     }
 }
 
@@ -320,18 +340,12 @@ pub fn take_keys(
                 .iter()
                 .enumerate()
                 .skip(next)
-                .find(|(_, (k, gone, _))| !gone.get() && k.key == key && k.repeat == repeat && k.modifiers == modifiers);
+                .find(|(_, (k, gone))| !gone.get() && k.key == key && k.repeat == repeat && k.modifiers == modifiers);
             found.map(|(at, record)| {
                 next = at + 1;
                 record
             })
         });
-        // A repeat of a key held from a pane since closed goes to no pane: the first consumer
-        // drops it.
-        if let Some(Some((_, gone, true))) = own {
-            gone.set(true);
-            return false;
-        }
         let press = match own.flatten() {
             Some((press, ..)) => *press,
             None => {
@@ -346,7 +360,7 @@ pub fn take_keys(
         if !take(&press) {
             return true;
         }
-        if let Some(Some((_, gone, _))) = own {
+        if let Some(Some((_, gone))) = own {
             gone.set(true);
         }
         taken.push(press);
@@ -502,8 +516,8 @@ mod tests {
         h.state_mut().ui.backstage = true;
         one_frame(&mut h, [k(a, true, false)]);
         one_frame(&mut h, [k(a, true, true), k(a, false, false)]);
-        let dropped = h.state().ui.in_use.keys.iter().map(|(k, _, orphan)| (k.key, k.repeat, *orphan)).collect::<Vec<_>>();
-        assert_eq!(dropped, [(a, true, false)]);
+        let kept = h.state().ui.in_use.keys.iter().map(|(k, _)| (k.key, k.repeat)).collect::<Vec<_>>();
+        assert_eq!(kept, [(a, true)]);
         h.state_mut().ui.backstage = false;
         // In a window of its own, every key is its pane's.
         let mut window_keys = vec![k(a, true, false)];
