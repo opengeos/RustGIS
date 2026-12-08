@@ -411,7 +411,8 @@ impl DisplacedGroups {
                 alone.insert(k, row);
             } else {
                 // Joining: drawn displaced, as is the point it joined if this chunk drew it (one
-                // an earlier chunk drew alone stays drawn).
+                // an earlier chunk drew alone stays drawn at its place too, as well as displaced
+                // with its group: the user guide says so).
                 for r in std::iter::once(row).chain(alone.remove(&k)) {
                     if let Some(drawn) = rows.get_mut(r) {
                         *drawn = false;

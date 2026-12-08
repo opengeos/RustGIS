@@ -4634,6 +4634,15 @@ fn point_cluster_and_displacement_renderers_are_read() {
     assert_eq!(s.cluster.unwrap().count, Some(Rgba::rgb(255, 255, 255)));
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("text by the expression `@cluster_size * 2`, written as the number of points")), "{t:?}");
+    // A number's colour that doesn't read: QGIS's black, noted.
+    let text = std::fs::read_to_string(dir.join("renderer-pointCluster-symbol-mm.qml"))
+        .unwrap()
+        .replace("value=\"255,230,0,255,rgb:1,0.9019608,0,1\"", "value=\"not a colour\"");
+    let mut report = Report::default();
+    let s = read_style(&text, "points", &mut report).unwrap();
+    assert_eq!(s.cluster.unwrap().count, Some(Rgba::rgb(0, 0, 0)));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("cluster symbol's number colour `not a colour")), "{t:?}");
     // A circle's size that isn't a number: QGIS's default, noted as such (not as map units).
     let text = std::fs::read_to_string(dir.join("renderer-pointCluster-symbol-mm.qml"))
         .unwrap()

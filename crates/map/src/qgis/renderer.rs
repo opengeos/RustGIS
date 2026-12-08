@@ -387,8 +387,16 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
                 Placement::Ring
             }
         };
-        // QGIS draws no ring where its colour doesn't read or is clear.
-        d.ring = r.attribute("circleColor").and_then(super::color).filter(|c| c.a() > 0);
+        // QGIS draws no ring where its colour doesn't read (noted) or is clear.
+        let ring = r.attribute("circleColor");
+        if let Some(v) = ring.filter(|v| super::color(v).is_none()) {
+            let v: String = v.trim().chars().take(40).collect();
+            note(
+                NoteKind::Approximated,
+                format!("its point displacement ring colour `{v}`, which doesn't read: no ring drawn, as in QGIS"),
+            );
+        }
+        d.ring = ring.and_then(super::color).filter(|c| c.a() > 0);
         // In millimetres, as QGIS draws them.
         let mm = |v: f64| v * crate::layout::PT_PER_MM;
         let held = |name: &str, v: Option<f64>, hi: f64, or: f64, note: &mut dyn FnMut(NoteKind, String)| match v {
@@ -493,6 +501,24 @@ fn shown_points(v: f64) -> String {
     if v.is_finite() { two_places(v) } else { "more than RustGIS holds".into() }
 }
 
+/// The colour of a marker's setting `key` in `p`: `or` (QGIS's default, called `shown` in a note)
+/// where it has none, and where it has one that doesn't read, noted as `what`.
+fn colour_or(
+    p: &[(String, String)],
+    key: &str,
+    or: crate::Rgba,
+    what: &str,
+    shown: &str,
+    note: &mut impl FnMut(NoteKind, String),
+) -> crate::Rgba {
+    let Some(v) = super::prop(p, key) else { return or };
+    super::color(v).unwrap_or_else(|| {
+        let v: String = v.trim().chars().take(40).collect();
+        note(NoteKind::Approximated, format!("its {what} `{v}`, which doesn't read: drawn {shown}"));
+        or
+    })
+}
+
 /// `c` faded by a symbol's opacity `alpha`.
 fn faded(c: crate::Rgba, alpha: f32) -> crate::Rgba {
     c.with_alpha((f32::from(c.a()) * alpha).round() as u8)
@@ -533,12 +559,15 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
                 let shown: String = shape.chars().take(40).collect();
                 note(NoteKind::Approximated, format!("its cluster symbol's {shown} shape, drawn as a circle"));
             }
-            c.fill = Some(faded(super::prop(p, "color").and_then(super::color).unwrap_or(crate::Rgba::rgb(255, 0, 0)), alpha));
+            c.fill = Some(faded(colour_or(p, "color", crate::Rgba::rgb(255, 0, 0), "cluster symbol's colour", "red", note), alpha));
             let none = super::prop(p, "outline_style").map(str::trim) == Some("no");
             c.outline = if none {
                 crate::Rgba::new(0, 0, 0, 0)
             } else {
-                faded(super::prop(p, "outline_color").and_then(super::color).unwrap_or(crate::Rgba::rgb(35, 35, 35)), alpha)
+                faded(
+                    colour_or(p, "outline_color", crate::Rgba::rgb(35, 35, 35), "cluster symbol's outline colour", "dark grey", note),
+                    alpha,
+                )
             };
             let (lo, hi) = crate::effects::CLUSTER_SIZE_POINTS;
             match marker_size(p) {
@@ -559,7 +588,7 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
         }
     }
     if let Some((p, expression)) = &count {
-        c.count = Some(faded(super::prop(p, "color").and_then(super::color).unwrap_or(crate::Rgba::rgb(0, 0, 0)), alpha));
+        c.count = Some(faded(colour_or(p, "color", crate::Rgba::rgb(0, 0, 0), "cluster symbol's number colour", "black", note), alpha));
         // RustGIS writes it at four fifths of the circle as drawn, as QGIS's default symbol does.
         if !marker_size(p).is_ok_and(|s| (s / c.size - 0.8).abs() <= 0.1) {
             note(NoteKind::Approximated, "its cluster symbol's number, written at four fifths of the circle's size".into());
@@ -594,11 +623,12 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
         let shown: String = shape.chars().take(40).collect();
         note(NoteKind::Approximated, format!("its point displacement centre symbol's {shown} shape, drawn as a circle"));
     }
-    d.centre = Some(faded(super::prop(&p, "color").and_then(super::color).unwrap_or(crate::Rgba::rgb(255, 0, 0)), alpha));
+    d.centre =
+        Some(faded(colour_or(&p, "color", crate::Rgba::rgb(255, 0, 0), "point displacement centre symbol's colour", "red", note), alpha));
     // RustGIS outlines it dark grey: another outline, or none, noted.
     if super::prop(&p, "outline_style").map(str::trim) == Some("no") {
         note(NoteKind::Approximated, "its point displacement centre symbol, which has no outline: drawn outlined dark grey".into());
-    } else if super::prop(&p, "outline_color").and_then(super::color).is_some_and(|o| o != crate::Rgba::rgb(35, 35, 35)) {
+    } else if super::prop(&p, "outline_color").is_some_and(|o| super::color(o) != Some(crate::Rgba::rgb(35, 35, 35))) {
         note(NoteKind::Approximated, "its point displacement centre symbol's outline, drawn dark grey".into());
     }
     let hi = crate::effects::DISPLACEMENT_CENTRE_POINTS;
