@@ -35,9 +35,10 @@ named source or a calculation from the data.
 
 - **Ground**. Choose a mood from the subject. Mid-tones drawn from it (sea green, slate,
   sand, grey-blue) often suit better than black or cream; use a near-black with a hue for
-  night and light, and a light tone from the place or material for print. Use a blank
-  `map.basemap` with a matching colour. Keep context quiet with thin boundaries and only the
-  reference features that explain the pattern. Hide the rest with `layer.visibility`.
+  night and light, and a light tone from the place or material for print. Use `map.basemap`
+  with `name` `blank` and a matching `color`. Keep context quiet with thin boundaries and
+  only the reference features that explain the pattern. Hide the rest with
+  `layer.visibility`.
 - **Colour**. Reserve an accent for the subject and a distinct second hue for a second
   variable that makes the contrast visible. For ordered values, vary lightness within a hue.
   Use a diverging ramp around a meaningful midpoint. Shade areas by a rate or density and
@@ -46,9 +47,9 @@ named source or a calculation from the data.
 - **Classed glow**. Classify a line measure with `layer.symbology` into at most six classes,
   then give each class two or three `layer.lineStrokes` using its `value` or `index`. Put a
   wide translucent halo under a narrower bright stroke and reserve a thin luminous core for
-  the highest classes. Increase width and brightness with the measure. Enable
-  `layer.strokeLevels` and give the halos lower `level`s than the cores across classes so
-  the cores stay legible at junctions.
+  the highest classes. Increase width and brightness with the measure. Turn on
+  `layer.strokeLevels` (`on` true) and give the halos lower `level`s than the cores across
+  classes so the cores stay legible at junctions.
 - **Dense points**. Small bright translucent markers glow on dark ground, and `layer.blend`
   set to `screen` lightens the layer against it. Screen applies to the layer as a whole, so
   overlapping markers within it don't add up: when how many points fall in a place matters,
@@ -98,10 +99,11 @@ named source or a calculation from the data.
   reads lighter than a bold one. Use `sans` for an infographic; for an art print or an atlas
   page a `serif` title often suits the subject better. Give the body a regular face at a
   smaller size, and use size and spacing to establish rank. For a specific family, check
-  `labels.fonts` on the rendering surface and set `fallback` to `sans` or `serif` to match.
-  Preview where the poster will be exported. Web uses Ubuntu Light for default sans, and
-  native uses an installed default when available. Use modest `letterSpacing` and `case` set
-  to `upper` for a short kicker only if it helps orient the reader.
+  `labels.fonts` on the rendering surface, and give the text element a `fallback` of `sans`
+  or `serif` to match. Preview where the poster will be exported. Web uses Ubuntu Light for
+  default sans, and native uses an installed default when available. Use modest
+  `letterSpacing` and `case` set to `upper` for a short kicker only if it helps orient the
+  reader.
 - **Map labels**. Give each kind a consistent treatment. Set water names in italic blue and
   curve line names along clear stretches. Put area names inside their shapes and point names
   beside their marks, on the correct side of a river or boundary. Move collisions first and
