@@ -152,7 +152,6 @@ pub struct RasterLayer {
 enum NewRgb {
     #[default]
     Inactive,
-    Pending,
     Explicit,
     Assumed([usize; 3]),
 }
@@ -938,7 +937,6 @@ impl RasterLayer {
     pub(crate) fn set_explicit_style(&mut self, style: RasterStyle) {
         self.style = style;
         self.restyle = false;
-        self.look = None;
         self.new_rgb = NewRgb::Explicit;
     }
 
@@ -947,10 +945,10 @@ impl RasterLayer {
         if matches!(self.new_rgb, NewRgb::Explicit) {
             return;
         }
-        match self.data.clone() {
-            Some(raster) if self.style == RasterStyle::default_for(&raster) => self.apply_default_rgb(&raster),
-            None if self.restyle => self.new_rgb = NewRgb::Pending,
-            _ => {}
+        if let Some(raster) = self.data.clone()
+            && self.style == RasterStyle::default_for(&raster)
+        {
+            self.apply_default_rgb(&raster);
         }
     }
 
@@ -964,22 +962,15 @@ impl RasterLayer {
         }
     }
 
-    /// Reports an assumed mapping as a loss once, after the command has applied any saved style.
-    pub fn assumed_rgb_unsaid(&mut self) -> Option<rustgis_data::loss::Note> {
+    /// An assumed mapping to report once, in one-based red, green and blue order.
+    pub fn assumed_rgb_unsaid(&mut self) -> Option<[usize; 3]> {
         let NewRgb::Assumed([red, green, blue]) = self.new_rgb else { return None };
         self.new_rgb = NewRgb::Inactive;
-        matches!(self.style.renderer, RasterRenderer::Rgb { red: r, green: g, blue: b } if (r, g, b) == (red, green, blue)).then(|| {
-            use rustgis_data::loss::{LossCode, Note};
-            Note::loss(
-                LossCode::AssumedBandColours,
-                format!(
-                    "its metadata does not identify all RGB channels, so bands {}, {}, and {} are shown as red, green, and blue",
-                    red + 1,
-                    green + 1,
-                    blue + 1
-                ),
-            )
-        })
+        matches!(self.style.renderer, RasterRenderer::Rgb { red: r, green: g, blue: b } if (r, g, b) == (red, green, blue)).then_some([
+            red + 1,
+            green + 1,
+            blue + 1,
+        ])
     }
 
     /// What reading its pixels left out (`Raster::lost`) or repairing its style changed, the
@@ -1056,18 +1047,18 @@ impl RasterLayer {
             Ok(raster) => {
                 self.pixels_said = false;
                 self.lost_said = false;
+                let look = self.look.take();
+                if let Some(look) = &look {
+                    self.look_lost = RasterStyle::look_lost(&raster, look);
+                }
                 if std::mem::take(&mut self.restyle) {
-                    let look = self.look.take();
-                    self.look_lost = look.as_ref().and_then(|look| RasterStyle::look_lost(&raster, look));
                     let look = look.and_then(|look| RasterStyle::for_look(&raster, &look));
                     match look {
                         Some(style) => self.set_explicit_style(style),
                         None => {
                             self.style = RasterStyle::default_for(&raster);
-                            if matches!(self.new_rgb, NewRgb::Pending) {
-                                self.new_rgb = NewRgb::Inactive;
-                                self.apply_default_rgb(&raster);
-                            }
+                            // The saved restyle flag also covers files saved before pixels landed.
+                            self.apply_default_rgb(&raster);
                         }
                     }
                 } else {
@@ -2783,13 +2774,10 @@ impl RasterStyle {
             || self.mask != RasterMask::default()
     }
 
-    /// The initial style before a new layer chooses its RGB mapping. It follows the file's
-    /// PhotometricInterpretation: the file's colours, RGB for
-    /// colour images and for grey ones of exactly three bands (most remote sensing images are
-    /// grey, whatever their bands: three are taken as red, green and blue), black and white for
-    /// one-bit grey (with or without alpha),
-    /// unique values for a few categories, otherwise a grey stretch of the first band (an image of
-    /// more bands is combined as the user picks).
+    /// The initial style follows the file's colour table or RGB interpretation. Grey rasters
+    /// use RGB for exactly three bands, black and white for one-bit imagery, unique values
+    /// for a few categories, or a grey stretch of the first band. New file layers can choose
+    /// an RGB mapping from their metadata.
     pub fn default_for(r: &Raster) -> RasterStyle {
         RasterStyle::default_with(r, &RasterDefaults::default())
     }

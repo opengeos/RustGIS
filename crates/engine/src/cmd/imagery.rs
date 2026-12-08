@@ -2886,6 +2886,7 @@ fn clip_window(
     for (i, band) in out.bands.iter_mut().enumerate() {
         band.name = r.bands.get(i).map_or_else(|| "Alpha".to_string(), |b| b.name.clone());
         band.wavelength = r.bands.get(i).and_then(|b| b.wavelength);
+        band.rgb_channel = r.bands.get(i).and_then(|b| b.rgb_channel);
     }
     out.white_is_zero = r.white_is_zero;
     out.sample_bits = r.sample_bits;

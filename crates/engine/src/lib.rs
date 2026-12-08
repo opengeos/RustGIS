@@ -3294,6 +3294,8 @@ impl Session {
             self.notify_text(message, true);
         }
         let (mut lost, mut held, mut failed, mut dropped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut assumed_rgb = Vec::new();
+        let mut band_metadata = Vec::new();
         for m in &mut self.project.maps {
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
@@ -3306,7 +3308,7 @@ impl Session {
                 }
                 let (in_place, tiled) = (rl.reads_in_place(), rl.tiled);
                 lost.extend(rl.lost_unsaid().into_iter().map(|what| (l.name.clone(), what)));
-                lost.extend(rl.assumed_rgb_unsaid().map(|what| (l.name.clone(), what)));
+                assumed_rgb.extend(rl.assumed_rgb_unsaid().map(|bands| (l.name.clone(), bands)));
                 let Some(d) = rl.pixels_unsaid() else { continue };
                 if let Some(what) = in_place.then(|| in_place_overview(&d, tiled)).flatten() {
                     held.push((l.name.clone(), what));
@@ -3349,6 +3351,7 @@ impl Session {
                 for (file, shown, info) in hits {
                     t.headers_said.push(file);
                     lost.extend(cmd::layer::cog_tile_losses(&info).into_iter().map(|line| (shown.clone(), line)));
+                    band_metadata.extend(cmd::layer::cog_tile_band_metadata_notice(&shown, &info));
                 }
                 if look_back {
                     // Kept while unsaid and shown now (its read may start as it is drawn), being
@@ -3362,6 +3365,23 @@ impl Session {
         }
         // What a header left out, as adding the layer says it (one notice a kind, with counts).
         cmd::raster::say_losses(self, lost);
+        for notice in band_metadata {
+            self.notify_text(notice, false);
+        }
+        for (name, [red, green, blue]) in assumed_rgb {
+            self.notify_loss(
+                rustgis_data::loss::LossCode::AssumedBandColours,
+                notice_text::NoticeText::format(
+                    "{name}: its metadata does not identify all RGB channels, so bands {red}, {green}, and {blue} are shown as red, green, and blue",
+                    [
+                        ("name", name.into()),
+                        ("red", red.to_string().into()),
+                        ("green", green.to_string().into()),
+                        ("blue", blue.to_string().into()),
+                    ],
+                ),
+            );
+        }
         // The browser uses its own trust; only native clients can fall back.
         #[cfg(not(target_arch = "wasm32"))]
         self.notice_trust();

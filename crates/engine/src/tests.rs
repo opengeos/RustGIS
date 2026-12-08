@@ -72104,9 +72104,11 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
         ("Numbered", tiff(4, ColorHint::Gray, &["B1", "B2", "B3", "B4"], &[], &[]), rgb(0, 1, 2), true),
     ] {
         let mark = s.notice_mark();
-        s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": data, "name": name})).unwrap();
+        let result = s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": data, "name": name})).unwrap();
         let style = &s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().style;
         assert_eq!(style.renderer, expected, "{name}");
+        let RasterRenderer::Rgb { red, green, blue } = expected else { panic!("expected RGB for {name}") };
+        assert_eq!(result["rgb"], json!([red + 1, green + 1, blue + 1]), "{name}");
         assert_eq!(style.stretch, Stretch::default(), "{name}");
         let assumed_notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("does not identify all RGB")).collect();
         if assumed {
@@ -72118,7 +72120,33 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
             assert!(assumed_notes.is_empty(), "{name}: {assumed_notes:?}");
         }
     }
+    let alpha = rustgis_data::raster::cog::example_with(&rustgis_data::raster::cog::Example {
+        size: 64,
+        tile: 16,
+        bands: 4,
+        alpha: true,
+        ..Default::default()
+    });
+    let alpha = base64::engine::general_purpose::STANDARD.encode(alpha);
+    let result = s.run("layer.addDataBytes", &json!({"fileName": "Alpha.tif", "data": alpha})).unwrap();
+    assert_eq!(result["rgb"], json!([1, 3, 4]), "the fallback skips band 2 alpha");
     let mark = s.notice_mark();
+    let mut interpretations = Vec::new();
+    for (cmd, params) in [
+        (
+            "raster.process",
+            json!({"layer": "Interpretations", "operation": "clip", "extent": [10.0, 44.97, 10.03, 45.0], "name": "Clipped"}),
+        ),
+        ("raster.project", json!({"layer": "Interpretations", "crs": 4326, "name": "Projected"})),
+    ] {
+        s.run(cmd, &params).unwrap();
+        let layer = s.map().layer_by_name(params["name"].as_str().unwrap()).unwrap().raster.as_ref().unwrap();
+        assert!(matches!(layer.style.renderer, RasterRenderer::Stretch { band: 0, .. }), "{cmd}");
+        let data = layer.data.as_ref().unwrap();
+        interpretations.push(data.bands.iter().map(|b| b.rgb_channel).collect::<Vec<_>>());
+    }
+    let expected = vec![Some(RgbChannel::Green), Some(RgbChannel::Blue), Some(RgbChannel::Red), None];
+    assert_eq!(interpretations, [expected.clone(), expected], "clip and projection must preserve RGB interpretations");
     let grey = |band| RasterRenderer::Stretch { band, ramp: rustgis_map::Ramp::gray(), invert: false };
     s.run("layer.addDataBytes", &json!({"fileName": "Single.tif", "data": tiff(1, ColorHint::Gray, &[], &[], &[])})).unwrap();
     assert_eq!(s.map().layer_by_name("Single").unwrap().raster.as_ref().unwrap().style.renderer, grey(0));
@@ -72132,15 +72160,17 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
     s.run("layer.addDataBytes", &json!({"fileName": "Palette.tif", "data": palette})).unwrap();
     assert_eq!(s.map().layer_by_name("Palette").unwrap().raster.as_ref().unwrap().style.renderer, RasterRenderer::Colormap);
     let qml = r#"<qgis version="4.2.3" layerType="Raster"><pipe><rasterrenderer type="singlebandgray" grayBand="4"/></pipe></qgis>"#;
-    s.run(
-        "layer.addDataBytes",
-        &json!({
-            "fileName": "Styled.tif",
-            "data": tiff(4, ColorHint::Gray, &[], &[], &[]),
-            "qgisStyleText": qml
-        }),
-    )
-    .unwrap();
+    let result = s
+        .run(
+            "layer.addDataBytes",
+            &json!({
+                "fileName": "Styled.tif",
+                "data": tiff(4, ColorHint::Gray, &[], &[], &[]),
+                "qgisStyleText": qml
+            }),
+        )
+        .unwrap();
+    assert_eq!(result.get("rgb"), Some(&Value::Null));
     let styled = &s.map().layer_by_name("Styled").unwrap().raster.as_ref().unwrap().style;
     assert!(matches!(styled.renderer, RasterRenderer::Stretch { band: 3, .. }));
     assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("does not identify all RGB")));
@@ -72155,12 +72185,18 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
 fn multiband_rasters_use_pam_colours_on_local_add() {
     use rustgis_data::raster::cog::{Example, example_with};
     use rustgis_map::raster::RasterRenderer;
-    let dir = std::env::temp_dir().join(format!("rustgis-rgb-sidecar-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Sidecar.tif");
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-rgb-sidecar-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("Sidecar.tif");
     std::fs::write(&path, example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() })).unwrap();
     std::fs::write(
-        dir.join("Sidecar.tif.aux.xml"),
+        dir.0.join("Sidecar.tif.aux.xml"),
         r#"<PAMDataset>
         <PAMRasterBand band="1"><Description>B1</Description><ColorInterp>Blue</ColorInterp></PAMRasterBand>
         <PAMRasterBand band="3"><Description>red</Description></PAMRasterBand>
@@ -72169,12 +72205,12 @@ fn multiband_rasters_use_pam_colours_on_local_add() {
     )
     .unwrap();
     let mut s = Session::new(Project::default());
-    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let result = s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!(result["rgb"], json!([3, 4, 1]));
     let raster = s.map().layer_by_name("Sidecar").unwrap().raster.as_ref().unwrap();
     assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 2, green: 3, blue: 0 });
     assert_eq!(raster.data.as_ref().unwrap().bands[0].name, "B1");
     assert!(s.notices.iter().all(|n| !n.text.contains("does not identify all RGB") && !n.text.contains("ColorInterp")));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -72206,4 +72242,25 @@ fn multiband_rasters_keep_an_explicit_address_mapping() {
     let renderer = |name| s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().style.renderer.clone();
     assert_eq!(renderer("Explicit"), RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
     assert_eq!(renderer("Automatic"), RasterRenderer::Rgb { red: 2, green: 1, blue: 0 });
+}
+
+#[test]
+fn multiband_rasters_keep_pending_rgb_on_reopen() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::raster::RasterRenderer;
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    let added = s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif"), "name": "Pending"})).unwrap();
+    assert_eq!(added["reading"], true);
+    assert_eq!(added.get("rgb"), Some(&Value::Null));
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text": text})).unwrap();
+    let raster = reopened.map().layer_by_name("Pending").unwrap().raster.as_ref().unwrap();
+    assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, "pending RGB must survive reopening");
+    let notes: Vec<_> = reopened.notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedBandColours)).collect();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].text.starts_with("Pending: its metadata does not identify all RGB"));
 }

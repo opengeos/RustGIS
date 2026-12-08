@@ -184,14 +184,16 @@ and isn't written without them; the web app can't wait, so an export whose tiles
 says so and asks for the rest: export again once they are in (a large archive may take a few
 tries).
 
-A new raster layer with at least three colour or data bands opens as an RGB composite. RustGIS
+A raster added from a file opens as an RGB composite when it has at least three data bands. RustGIS
 uses RGB colour interpretations or literal band names (Red, Green, Blue), including metadata in a
 GeoTIFF or its `.aux.xml` sidecar. It chooses the nearest central wavelengths in the visible
 red, green and blue ranges for channels without a name or interpretation. RustGIS fills any
-remaining channels from the available bands. With no colour information, bands 1, 2 and 3 are
-shown as red, green and blue. For rasters with four or more bands, an assumed mapping is reported
+remaining channels from the available data bands. With no colour information, the first three
+data bands are shown as red, green and blue, skipping alpha. For rasters with four or more bands,
+an assumed mapping is reported
 as [`assumed.band-colours`](loss-codes.md#assumed.band-colours). Band numbers in names such as B4
-do not identify a colour.
+do not identify a colour. When Add Data returns a raster layer, its `rgb` result lists the
+one-based red, green and blue band numbers, or is null when there is no RGB mapping yet.
 
 A palette image uses its colour table, and a greyscale image with fewer than three data bands
 stretches its first band. An alpha band supplies transparency. For greyscale with 0 as white

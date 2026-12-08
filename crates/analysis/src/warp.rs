@@ -685,6 +685,7 @@ impl Canvas {
         for (i, band) in out.bands.iter_mut().enumerate() {
             band.name = r.bands.get(i).map_or_else(|| "Alpha".to_string(), |b| b.name.clone());
             band.wavelength = r.bands.get(i).and_then(|b| b.wavelength);
+            band.rgb_channel = r.bands.get(i).and_then(|b| b.rgb_channel);
             if matches!(method, Method::Sample(Resampling::Nearest) | Method::Mode)
                 && let Some(source) = r.bands.get(i)
             {

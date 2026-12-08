@@ -2332,6 +2332,7 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(answer) = result.as_object_mut() {
             answer.insert("qgisStyle".into(), style);
         }
+        super::raster::refresh_file_rgb(s, &mut result);
         Ok(result)
     }
 }
@@ -6972,6 +6973,9 @@ pub(crate) fn add_cog_with(s: &mut Session, p: &Value, url: &str, strict: bool, 
         for line in cog_tile_losses(&info) {
             s.say(line.prefixed(&shown));
         }
+        if let Some(notice) = cog_tile_band_metadata_notice(&shown, &info) {
+            s.notify_text(notice, false);
+        }
     } else if probed || why.is_some() || r.get("dated").is_some() {
         // Added, but its (first date's) file couldn't be read: the view stays where it was.
         r["warning"] = json!(match why {
@@ -7012,19 +7016,24 @@ pub(crate) fn cog_tile_where(t: &rustgis_map::tiles::TileLayer, address: &str) -
 /// as the layer is added, or once its header lands ([`Session::notice_landed_rasters`]).
 pub(crate) fn cog_tile_losses(info: &crate::render::rustgis_tiles::cog::Info) -> Vec<rustgis_data::loss::Note> {
     let l = &info.layout;
-    let named = l.described.as_ref().is_some_and(|d| {
-        d.bands.iter().any(|b| b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some() || b.rgb_channel.is_some())
-    });
     let mut said: Vec<rustgis_data::loss::Note> = l.lost.to_vec();
     said.extend(l.described.iter().flat_map(|d| d.lost.iter().map(|x| x.clone().prefixed(rustgis_data::raster::pam::GDAL_METADATA))));
     // Its tiles are drawn as stored: a band scale its header or its sidecar gives isn't applied.
     said.extend(rustgis_data::raster::cog::scales_not_applied(l));
-    if named {
-        said.push(rustgis_data::loss::Note::plain(
-            "drawn in place without its band names, class names, wavelengths or RGB interpretations: a window (\"bbox\") reads them",
-        ));
-    }
     said
+}
+
+/// A tile layer uses its own band settings. A window reads the file's band metadata.
+pub(crate) fn cog_tile_band_metadata_notice(
+    name: &str,
+    info: &crate::render::rustgis_tiles::cog::Info,
+) -> Option<crate::notice_text::NoticeText> {
+    info.layout.described.as_ref().is_some_and(|d| {
+        d.bands.iter().any(|b| b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some() || b.rgb_channel.is_some())
+    }).then(|| crate::notice_text::NoticeText::format(
+        "{name}: drawn in place without its band names, class names, wavelengths or RGB interpretations: a window (\"bbox\") reads them",
+        [("name", name.to_string().into())],
+    ))
 }
 
 /// Adds a cloud-optimised GeoTIFF as a raster layer read in place: its overview held (read now
@@ -7078,7 +7087,7 @@ fn add_in_place(
     };
     let layer = layer.with_look(super::tiles::address_look(look));
     let landed = layer.data.is_some();
-    let mut r = super::raster::add_raster_after(s, name, layer, zoom)?;
+    let mut r = super::raster::add_file_raster(s, name, layer, zoom, None)?;
     if anonymous
         && let Some(id) = s.active_layer
         && let Some(l) = s.map_mut().layer_mut(id)
@@ -8014,7 +8023,7 @@ impl WindowRaster {
 /// (`layer.addUrl`, or `layer.addDownload` when the app read it off the frame).
 fn add_window(s: &mut Session, p: &Value, read: CogWindow) -> CmdResult {
     let CogWindow { name, layer, notes, answer } = read;
-    let mut out = super::raster::add_raster_after(s, &name, layer, b(p, "zoom"))?;
+    let mut out = super::raster::add_file_raster(s, &name, layer, b(p, "zoom"), None)?;
     let added = s.active_layer.and_then(|id| s.map().layer(id)).map(|l| l.name.clone()).unwrap_or(name);
     for note in notes {
         s.notify(format!("{added}: {note}"), false);
