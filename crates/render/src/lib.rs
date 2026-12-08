@@ -5566,11 +5566,13 @@ fn render_frame(
         Labels::Tilted(view, out) => Labels::Tilted(view, out),
         Labels::Shared => Labels::Shared,
     };
-    let counted = approximations::obstacles_counted();
-    let mut reuse = LinkedProjectionReuse::Allow;
+    let checkpoint = map.layers.iter().any(|layer| layer.source.is_some()).then(approximations::Checkpoint::capture);
+    let mut reuse = if checkpoint.is_some() { LinkedProjectionReuse::Allow } else { LinkedProjectionReuse::Fresh };
     let frame = render_frame_attempt(map, view, full_res_rasters, backend, attempt_labels, record, failed_source, env, &mut reuse);
-    if reuse == LinkedProjectionReuse::Retry {
-        approximations::obstacles_uncount(counted);
+    if reuse == LinkedProjectionReuse::Retry
+        && let Some(checkpoint) = checkpoint
+    {
+        checkpoint.restore();
         if !cancel::requested() {
             // The first attempt dropped its buffers. Draw with the current source and datum grids.
             return render_frame_attempt(

@@ -18,7 +18,16 @@ impl Projection {
         if layer.projected_own || layer.projected.is_empty() || !layer.is_cached(key) {
             return None;
         }
-        let unplaced = if layer.flat_unplaced.fits(layer) { Some(*layer.flat_unplaced.count.as_ref().ok()?) } else { None };
+        let unplaced = if layer.dataset.coord_crs() == rustgis_data::raster::Crs::LonLat {
+            None
+        } else {
+            // Redraw a held chunk whose projection does not have a current loss count.
+            let counted = &layer.flat_unplaced;
+            if !counted.fits(layer) {
+                return None;
+            }
+            Some(*counted.count.as_ref().ok()?)
+        };
         Some(Self {
             shapes: Arc::clone(&layer.projected),
             extents: Arc::clone(&layer.projected_extents),
@@ -43,9 +52,12 @@ impl Projection {
     }
 
     fn bytes(&self) -> usize {
+        // Each Arc allocation contains a Vec header and its strong and weak reference counts.
+        // Use the same allocator overhead and alignment estimate as for the buffers.
+        let arc_headers = 2 * allocation_block(size_of::<Vec<Extent>>() + 2 * size_of::<usize>());
         rustgis_data::source::memory::geometry_column_bytes(&self.shapes)
             .saturating_add(allocation_block(self.extents.capacity().saturating_mul(size_of::<Extent>())))
-            .saturating_add(2 * allocation_block(size_of::<Vec<Extent>>() + 2 * size_of::<usize>()))
+            .saturating_add(arc_headers)
     }
 }
 
@@ -89,7 +101,7 @@ pub struct ProjectionPause {
 impl Drop for ProjectionPause {
     fn drop(&mut self) {
         let mut slot = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.pauses -= 1;
+        slot.pauses = slot.pauses.saturating_sub(1);
     }
 }
 
@@ -295,6 +307,33 @@ mod tests {
         let tight = ProjectedChunks::begin(&cache, &source, "mercator grids 1", 32).unwrap();
         tight.keep(&old, "mercator");
         assert!(!tight.reuse(&mut live, "mercator"));
+    }
+
+    #[test]
+    fn a_held_projection_reuses_only_a_current_unplaced_count() {
+        let source = source();
+        let cache = Arc::new(Mutex::new(ProjectedChunks::default()));
+        let mut data = Dataset::new("points", GeometryType::Point, Vec::new());
+        data.held_in = rustgis_data::raster::Crs::Epsg(31467);
+        data.push(Some(Geometry::Point(Coord::new(1e15, 5_400_000.0))), Vec::new());
+        let mut drawn = Layer::new(1, data.clone());
+        drawn.projected();
+        assert_eq!(drawn.unplaced(), Some(&Ok(1)));
+
+        let frame = ProjectedChunks::begin(&cache, &source, "counted", 1 << 20).unwrap();
+        frame.keep(&drawn, "mercator");
+        let mut live = Layer::new(1, data.clone());
+        assert!(frame.reuse(&mut live, "mercator"));
+        assert_eq!(live.unplaced(), Some(&Ok(1)));
+
+        // A read can supply a projected buffer independently of its loss count.
+        drawn.flat_unplaced = Unplaced::default();
+        let frame = ProjectedChunks::begin(&cache, &source, "missing count", 1 << 20).unwrap();
+        frame.keep(&drawn, "mercator");
+        let mut live = Layer::new(1, data);
+        assert!(!frame.reuse(&mut live, "mercator"), "a held projection must carry a count");
+        live.projected();
+        assert_eq!(live.unplaced(), Some(&Ok(1)));
     }
 
     #[test]

@@ -193,6 +193,7 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
         first: Chunks,
         moved: Chunks,
         phase: Arc<AtomicU8>,
+        advance: bool,
     }
     impl FeatureSource for Changing {
         fn info(&self) -> &SourceInfo {
@@ -220,7 +221,7 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
                 2 => self.moved.visit_chunks(extent, bytes, visit),
                 phase => {
                     let read = self.first.visit_chunks(extent, bytes, visit)?;
-                    if phase == 1 {
+                    if self.advance && phase == 1 {
                         self.phase.store(2, Relaxed);
                     }
                     Ok(read)
@@ -236,6 +237,14 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
     let mut map = Map::new("changing");
     let obstacle_layer = map.add_dataset(obstacles);
     map.layer_mut(obstacle_layer).unwrap().labels.obstacle_weight = 5;
+    let mut one_line = Dataset::new("dashes", GeometryType::Polyline, vec![]);
+    let line = |y| Some(Geometry::Line(vec![vec![Coord::new(-0.06, y), Coord::new(0.06, y)]]));
+    one_line.push(line(-0.04), vec![]);
+    let mut two_lines = one_line.clone();
+    two_lines.push(line(-0.02), vec![]);
+    let dash_layer = map.add_dataset(one_line.clone());
+    map.layer_mut(dash_layer).unwrap().line_strokes =
+        vec![LineStroke { dash: rustgis_map::symbology::Dash::new(&[0.2, 0.2]), ..Default::default() }];
     map.add_dataset(ds.clone());
     map.camera = Camera::new(Coord::new(0.0, 0.0), 80.0);
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: map.camera, sky: false };
@@ -247,6 +256,7 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
     // Keep the frame's picture out of this test so every attempt gathers its own obstacles.
     let draw = |map: &mut Map| render_cpu(map, &view, true, false, &mut None, &Env::default());
     let expected = draw(&mut reference).unwrap();
+    approximations::take();
     let info = SourceInfo {
         name: ds.name.clone(),
         format: "test",
@@ -260,6 +270,23 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
         zm_dropped: false,
     };
     let phase = Arc::new(AtomicU8::new(0));
+    let dash_info = SourceInfo {
+        name: two_lines.name.clone(),
+        geometry_type: two_lines.geometry_type,
+        extent: two_lines.extent(),
+        count: Some(2),
+        ..info.clone()
+    };
+    map.layer_mut(dash_layer).unwrap().source = Some(SourceLayer::from_path(
+        "dashes.shp",
+        None,
+        Box::new(Changing {
+            first: Chunks { info: dash_info.clone(), ds: two_lines, size: 2 },
+            moved: Chunks { info: dash_info, ds: one_line, size: 2 },
+            phase: Arc::clone(&phase),
+            advance: false,
+        }),
+    ));
     map.layers[0].source = Some(SourceLayer::from_path(
         "changing.shp",
         None,
@@ -267,6 +294,7 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
             first: Chunks { info: info.clone(), ds, size: 1 },
             moved: Chunks { info, ds: moved, size: 1 },
             phase: Arc::clone(&phase),
+            advance: true,
         }),
     ));
 
@@ -281,13 +309,20 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
         phase.store(1, Relaxed);
     }
 
-    let before = approximations::obstacles_counted();
+    let warm_notes = approximations::take();
+    assert!(warm_notes.iter().any(|n| n.text.starts_with("dashes: 2 dashed line(s) drawn solid")), "{warm_notes:?}");
+    approximations::note("earlier".into(), "An earlier frame's notice".into());
     approximations::obstacles_left_out("earlier frame", 3);
     let previous_limit = OBSTACLE_LIMIT.replace(Some(0));
     let retried = draw(&mut map);
     OBSTACLE_LIMIT.set(previous_limit);
     let counted = approximations::obstacles_counted();
-    approximations::obstacles_uncount(before);
+    let notes = approximations::take();
+    assert!(notes.iter().any(|n| n.text == "An earlier frame's notice"), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.text.starts_with("dashes: 1 dashed line(s) drawn solid")),
+        "only the accepted frame's dash notice survives: {notes:?}"
+    );
     assert_eq!(counted.get("earlier frame"), Some(&3));
     assert_eq!(counted.get("obstacles"), Some(&1), "only the accepted frame counts its omissions");
     let retried = retried.unwrap();
