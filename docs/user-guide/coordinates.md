@@ -37,9 +37,9 @@ A layer is held in WGS 84 longitude/latitude when:
   longitude/latitude (most tools do; see [Analysis](analysis.md));
 - it comes from a project saved by a release before layers kept their own systems.
 
-A project can have a coordinate system of its own. New layers and tool results are then held in
-it instead of longitude/latitude, and exports of a layer with no system of its own write in it
-([Maps](maps.md#the-projects-coordinate-system)).
+A project can have a coordinate system of its own. New empty layers from **Layer Templates**, and
+the results of tools that work in longitude/latitude, are then held in it instead, and exports of a
+layer with no system of its own write in it ([Maps](maps.md#the-projects-coordinate-system)).
 
 [Define Projection](data-formats.md#define-projection) keeps a layer's coordinate numbers and
 changes the system they are read in, so the layer moves to where those numbers belong.
