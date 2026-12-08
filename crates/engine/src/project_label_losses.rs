@@ -87,17 +87,24 @@ impl<'de> Visitor<'de> for ExpressionMap {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut count = 0usize;
+        // The reader takes `by` through `serde_json::Value`, which keeps the last value for a
+        // repeated key: keep the latest result too, so a duplicated expression is counted once.
+        let mut latest = [false; 4];
         while let Some(key) = map.next_key::<String>()? {
-            if matches!(key.as_str(), "text" | "size" | "color" | "angle") {
-                if map.next_value::<LongExpression>()?.0 {
-                    count = count.saturating_add(1);
-                }
+            let slot = match key.as_str() {
+                "text" => Some(0),
+                "size" => Some(1),
+                "color" => Some(2),
+                "angle" => Some(3),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                latest[slot] = map.next_value::<LongExpression>()?.0;
             } else {
                 let _: IgnoredAny = map.next_value()?;
             }
         }
-        Ok(LongExpressions(count))
+        Ok(LongExpressions(latest.into_iter().filter(|over| *over).count()))
     }
 
     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
@@ -732,8 +739,19 @@ fn diagram_messages(d: rustgis_map::diagram::DiagramAudit, name: &str, what: &st
 }
 
 /// Compare raw record counts with retained state, including offline snapshots; one notice per kind.
-pub(super) fn notices_for_maps(text: &str, project: &Project, maps_only: bool) -> Result<Vec<(ReadPart, ReadNotice)>, String> {
+pub(super) fn notices_for_maps(
+    text: &str,
+    project: &Project,
+    maps_only: bool,
+    styles_only: bool,
+) -> Result<Vec<(ReadPart, ReadNotice)>, String> {
     let file: File = serde_json::from_str(text).map_err(|e| format!("could not read project label settings: {e}"))?;
+    if styles_only {
+        // Import Styles takes the map layers' labels alone, not `styles` or offline snapshots.
+        let raw = file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers);
+        let retained = project.maps.iter().flat_map(|m| &m.layers).map(|l| &l.labels);
+        return Ok(count(raw, retained, &project.name, "the imported styles"));
+    }
     if maps_only {
         let raw = file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers);
         let retained = project.maps.iter().flat_map(|m| &m.layers).map(|l| &l.labels);
