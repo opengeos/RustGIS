@@ -92,7 +92,7 @@ A value could not be kept and was read or written as empty (null). Examples are 
 
 A raster band's scale or offset was not applied, so its values are as stored rather than in the units the file says they mean. Examples are a band read with its stored values, a band whose values are indexes or classes, and a scale or offset that is not a usable number.
 
-**Where you see it:** reading a GeoTIFF whose GDAL metadata or `.aux.xml` sidecar gives a band a scale or offset that isn't applied: added with `"scaled": false`, drawn as a tile layer (a dated series, a data cube's file, embeddings), in a project saved before RustGIS applied scales, or a band whose values are classes or indexes, a raster with an alpha band, and a scale that isn't usable.
+**Where you see it:** reading a GeoTIFF whose GDAL metadata or `.aux.xml` sidecar gives a band a scale or offset that isn't applied: added with `"scaled": false`, drawn as a tile layer without `"scaled": true` (a dated series, a data cube's file) or as embeddings, in a project saved before RustGIS applied scales, or a band whose values are classes or indexes, a raster with an alpha band, and a scale that isn't usable.
 
 **What to do:** Multiply the values by the band's scale and add its offset (Raster Calculator), or fix the scale in the file's metadata or its .aux.xml sidecar.
 
@@ -256,6 +256,12 @@ A Shapefile had several spellings of a companion file and was read with just one
 
 **What to do:** Keep only the intended companion file beside the Shapefile before reading it again.
 
+### `dropped.recovery-commands` { #dropped.recovery-commands }
+
+Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.
+
+**What to do:** Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.
+
 ### `dropped.source-details` { #dropped.source-details }
 
 Unsupported details of a saved data source were left out when this session replaced its configuration.
@@ -413,6 +419,12 @@ A raster's overview values were used instead of full-resolution samples.
 The map drew a sample of the features in view.
 
 **What to do:** Zoom in to see all features.
+
+### `approximated.grouping` { #approximated.grouping }
+
+Some points of a clustered or displaced layer were drawn alone at their own place, because a view groups only as many points as memory allows.
+
+**What to do:** Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped.
 
 ### `approximated.resolution` { #approximated.resolution }
 
