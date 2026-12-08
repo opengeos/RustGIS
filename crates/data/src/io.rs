@@ -2345,18 +2345,8 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
             None => Err(DataError::Format("GeoJSON: missing \"type\"".into())),
         },
         Err(GeoJsonStreamError::Read(error)) => Err(error),
-        // The streaming parser already found a syntax error. Keep its diagnostic without
-        // planning a whole second decode of the malformed text.
-        Err(GeoJsonStreamError::Syntax(error)) if error.is_syntax() || error.is_eof() => {
-            Err(DataError::Format(format!("GeoJSON: {error}")))
-        }
-        // Preserve the whole-document diagnostic for other input shapes.
-        Err(GeoJsonStreamError::Syntax(error)) => {
-            drop(error);
-            drop(scan);
-            check_geojson_limit(limit, json_decode_workspace(text.as_bytes()), budget)?;
-            read_geojson_value_budget(serde_json::from_str(text).map_err(|e| DataError::Format(format!("GeoJSON: {e}")))?, name, budget)
-        }
+        // A whole-value retry would collapse repeated members before we could count them.
+        Err(GeoJsonStreamError::Syntax(error)) => Err(DataError::Format(format!("GeoJSON: {error}"))),
     }
 }
 
@@ -2841,6 +2831,8 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
         let mut members = FeatureMembers::default();
         let mut root_bytes = 0usize;
         let mut key_scratch = 0usize;
+        // Both eager modes budget root allocations. The linked text scan instead requires
+        // each features member to be an array, as does the buffered linked reader.
         let budgeted = self.sink.budgets_root();
         loop {
             let raw_key = budgeted.then(|| self.root.next_key()).flatten();
@@ -10615,6 +10607,56 @@ mod tests {
         );
         assert_eq!(layer.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["keep"]);
         assert_eq!(layer.features.value(0, 0), &Value::Int(2));
+    }
+
+    #[test]
+    fn geojson_repeated_features_member_shapes() {
+        use crate::source::{FeatureSource, Request, geojson::GeoJsonSource};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.geojson");
+        let first_array = r#"[{"geometry":null,"properties":{"id":1}},{"geometry":null,"properties":{"id":2}}]"#;
+        let last_array = r#"[{"geometry":null,"properties":{"id":3}}]"#;
+        let non_arrays = ["null", r#"{"geometry":null}"#, "true", "42", r#""text""#];
+        for (first, dropped) in [(first_array, 2)].into_iter().chain(non_arrays.map(|member| (member, 0))) {
+            for (last, kept) in [(last_array, 1)].into_iter().chain(non_arrays.map(|member| (member, 0))) {
+                let text = format!(r#"{{"type":"FeatureCollection","features":{first},"features":{last}}}"#);
+                let check_notes = |notes: &crate::loss::Notes| {
+                    let expected = (dropped > 0).then(|| {
+                        crate::loss::Note::loss(
+                            crate::loss::LossCode::DroppedFeature,
+                            format!("Repeated GeoJSON \"features\" member: dropped {dropped} earlier features"),
+                        )
+                    });
+                    assert_eq!(notes.iter().cloned().collect::<Vec<_>>(), expected.into_iter().collect::<Vec<_>>(), "{text}");
+                };
+
+                for (ds, report) in [read_geojson(&text, "points").unwrap(), read_geojson_with_limit(&text, "points", 16 << 10).unwrap()] {
+                    assert_eq!(ds.features.len(), kept, "{text}");
+                    if kept != 0 {
+                        assert_eq!(ds.features.value(0, 0), &Value::Int(3), "{text}");
+                    }
+                    check_notes(&report.messages);
+                }
+
+                std::fs::write(&path, &text).unwrap();
+                for limit in [0, u64::MAX] {
+                    let opened = GeoJsonSource::open_with(&path, "points", limit);
+                    if first == first_array && last == last_array {
+                        let source = opened.unwrap();
+                        let batch = source.read(&Request::all()).unwrap();
+                        assert_eq!(batch.features.len(), kept, "{text} with linked limit {limit}");
+                        assert_eq!(batch.features[0].attrs, [Value::Int(3)], "{text} with linked limit {limit}");
+                        check_notes(&source.info().notes);
+                    } else {
+                        assert!(
+                            matches!(opened, Err(DataError::Format(message)) if message.contains("array of features")),
+                            "{text} with linked limit {limit}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
