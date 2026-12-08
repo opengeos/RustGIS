@@ -2092,12 +2092,17 @@ mod tests {
     }
 
     #[test]
-    fn building_a_new_column_charges_for_its_cells_before_installing_it() {
-        let mut features = Features::from(vec![Feature::new(1, None, vec![])]);
-        let budget = memory::allocation_block(size_of::<Value>()) as u64;
+    fn adding_a_column_charges_for_its_cells_and_table_metadata() {
+        let input = Features::from(vec![Feature::new(1, None, vec![])]);
+        let budget = input.column_edit_bytes(true) as u64;
+        let mut features = input.clone();
         let ((), fired) = before_rows_copy_past(budget - 1, Box::new(|| {}), || features.add_column(Value::Null));
         assert!(fired);
         assert_eq!(features.value(0, 0), &Value::Null);
+
+        let mut features = input.clone();
+        let ((), fired) = before_rows_copy_past(budget, Box::new(|| {}), || features.add_column(Value::Null));
+        assert!(!fired);
         let ((), fired) = before_rows_copy(Box::new(|| panic!("no existing column was copied")), || features.add_column(Value::Null));
         assert!(!fired);
     }

@@ -2520,8 +2520,9 @@ impl Session {
     }
 
     /// Makes room in memory for an edit of a layer's or table's features or fields (#2431 fix 3):
-    /// its first write copies the rows the Undo snapshot shares, so the copy has to fit beside what
-    /// the session holds. Older history is set aside ([`undo_memory::Budget::make_room`]): freed
+    /// its allocations have to fit beside what the session holds. Adding or deleting a field
+    /// shares existing chunks. Other edits allow for copying the rows the Undo snapshot shares.
+    /// Older history is set aside ([`undo_memory::Budget::make_room`]): freed
     /// just before the edit copies, given back by [`Session::put_back`] if it never does. An edit
     /// that wouldn't fit even without history is refused before anything changes (`Err`).
     ///
@@ -2554,7 +2555,11 @@ impl Session {
             }
         };
         let Some((name, features)) = target else { return Ok(None) };
-        let copy = self.undo_memory.rows_bytes(&features);
+        let (copy, why) = match id {
+            "edit.addField" => (features.column_edit_bytes(true) as u64, "the edit allocates a new column and table indexes"),
+            "edit.deleteField" => (features.column_edit_bytes(false) as u64, "the edit copies the table indexes"),
+            _ => (self.undo_memory.rows_bytes(&features), "the edit copies its rows"),
+        };
         drop(features);
         match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, copy, self.state) {
             Ok(aside) => Ok(Some(RoomMade {
@@ -2565,13 +2570,13 @@ impl Session {
                 stamp: self.history_stamp(),
             })),
             Err(undo_memory::NoRoom { free: Some(free), .. }) => Err(format!(
-                "{label}: not enough memory to edit {name}: the edit copies its rows (about {}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
+                "{label}: not enough memory to edit {name}: {why} (about {}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
                 undo_memory::size_said(copy),
                 undo_memory::size_said(free),
                 undo_memory::size_said(self.undo_memory.memory.map_or(0, rustgis_data::memory::margin)),
             )),
             Err(undo_memory::NoRoom { held, usable, free: None }) => Err(format!(
-                "{label}: not enough memory to edit {name}: the edit copies its rows (about {}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
+                "{label}: not enough memory to edit {name}: {why} (about {}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
                 undo_memory::size_said(copy),
                 undo_memory::size_said(held),
                 undo_memory::size_said(usable),

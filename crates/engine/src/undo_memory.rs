@@ -838,7 +838,7 @@ pub(crate) use rustgis_data::memory::allocation_block as block;
 mod tests {
     use super::{Allocations, STEP_BYTES, allocations, key_buffer_bytes, owned_buffer_bytes};
     use crate::Session;
-    use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
+    use rustgis_data::{Dataset, Features, Field, FieldType, GeometryType, Value};
     use serde_json::json;
 
     fn snapshot_overhead(session: &Session) -> usize {
@@ -1520,6 +1520,50 @@ mod tests {
         let memory = (target * 4).div_ceil(3) + 4;
         assert!(rustgis_data::memory::usable(Some(memory)).unwrap() >= target);
         memory
+    }
+
+    #[test]
+    fn column_schema_edits_fit_without_room_for_a_row_copy() {
+        use crate::cmd::reads::read_ahead;
+        for table in [false, true] {
+            for background in [false, true] {
+                let mut s = session(64 << 10);
+                let mut target = if table {
+                    let layer = s.map_mut().layers.pop().unwrap();
+                    json!({"table": s.project.add_table(layer.dataset)})
+                } else {
+                    json!({"layer": "rows"})
+                };
+                fn features(s: &Session, table: bool) -> &Features {
+                    if table { &s.project.tables[0].dataset.features } else { &s.map().layers[0].dataset.features }
+                }
+                let before = features(&s, table).clone();
+                let held = s.undo_memory.held(&s.project, &[], &[]);
+                s.undo_memory.memory = Some(((held + (8 << 10)) * 4).div_ceil(3) + 4);
+                s.undo_memory.limit = 1 << 30;
+                target["name"] = json!("added");
+                if background {
+                    let ahead = read_ahead(&mut s, "edit.addField", &target).unwrap().refresh_table_input(&mut s).unwrap();
+                    let read = ahead.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+                    s.finish_read(read).unwrap();
+                } else {
+                    s.run("edit.addField", &target).unwrap();
+                }
+                let added = features(&s, table);
+                assert_eq!(added.width(), 2);
+                assert_eq!(added.value(0, 1), &Value::Null);
+                assert!(std::ptr::eq(added.value(0, 0), before.value(0, 0)));
+                s.run("edit.undo", &json!({})).unwrap();
+                assert!(features(&s, table).shares(&before));
+                s.run("edit.redo", &json!({})).unwrap();
+                target["field"] = json!("added");
+                s.run("edit.deleteField", &target).unwrap();
+                assert_eq!(features(&s, table).width(), 1);
+                assert!(std::ptr::eq(features(&s, table).value(0, 0), before.value(0, 0)));
+                s.run("edit.undo", &json!({})).unwrap();
+                assert_eq!(features(&s, table).width(), 2);
+            }
+        }
     }
 
     #[test]
