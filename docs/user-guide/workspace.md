@@ -109,10 +109,9 @@ changes?**
 - **Restore** opens the work unsaved, under its file's name, so **Save** writes it back to that
   file. RustGIS warns you if the file was changed since. A project that was never saved stays
   untitled. **Cancel** while it restores keeps what is back so far, and **Undo** steps back
-  through the restored changes. If some changes can't be restored, RustGIS names the first
-  missing one so you can do it again, and **Messages** says why: a file it read has changed, it
-  used a password, it writes outside the project (such as an export), or the Assistant or a
-  plugin ran it.
+  through the restored changes. If some changes can't be restored, do the step RustGIS names, and
+  any after it, again. If it names no step, do your last changes again. **Messages** says why.
+  If the original file changes while restoring, **Save** asks for a new destination.
 - **Discard** deletes the copy.
 - **Later** keeps the copy for the next launch.
 

@@ -485,6 +485,8 @@ struct ReplayJob {
     opened: u64,
     state: u64,
     offered: Recovery,
+    original: Option<rustgis_engine::observe::Observation>,
+    warned_about_original: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -506,6 +508,8 @@ fn start_replay(app: &mut RustGisApp, source: ReplaySource, offered: Recovery) {
     let ctl = control::Control::stoppable();
     let slot = crate::Slot::default();
     let base_only = app.autosave.offer_base_only;
+    let original = offered.path.as_deref().and_then(|path| rustgis_engine::observe::Observation::source(path).ok());
+    let warned_about_original = app.autosave.changed_since;
     let (out, control, about) = (slot.clone(), ctl.clone(), offered.clone());
     crate::work_off_frame("rustgis-recovery-replay", &slot, move || {
         let finish = || {
@@ -516,16 +520,17 @@ fn start_replay(app: &mut RustGisApp, source: ReplaySource, offered: Recovery) {
             if control.is_cancelled() {
                 return Err(String::from("you cancelled").into());
             }
-            let replay = match journal::replay(&source.dir, &about, &mut s, &control) {
-                Ok(replay) => replay,
-                Err(journal::ReplayError::Unavailable) if base_only => {
-                    let mut replay = journal::Replayed { count: 0, stopped: None };
-                    replay.stop("the record of your changes couldn't be opened");
-                    replay
-                }
-                Err(journal::ReplayError::Unavailable) => return Err(ReplayFailure::JournalUnavailable),
-                Err(journal::ReplayError::Newer) => {
-                    return Err(ReplayFailure::Open(tl!("These changes need a newer version of RustGIS.").to_string()));
+            let replay = if base_only {
+                let mut replay = journal::Replayed { count: 0, stopped: None };
+                replay.stop("only the last autosave was restored");
+                replay
+            } else {
+                match journal::replay(&source.dir, &about, &mut s, &control) {
+                    Ok(replay) => replay,
+                    Err(journal::ReplayError::Unavailable) => return Err(ReplayFailure::JournalUnavailable),
+                    Err(journal::ReplayError::Newer) => {
+                        return Err(ReplayFailure::Open(tl!("These changes need a newer version of RustGIS.").to_string()));
+                    }
                 }
             };
             s.restore_recovery_paths(about.path.map(Into::into), about.package.map(Into::into));
@@ -535,7 +540,15 @@ fn start_replay(app: &mut RustGisApp, source: ReplaySource, offered: Recovery) {
             .unwrap_or_else(|_| Err(ReplayFailure::Open(tl!("Restoring stopped unexpectedly.").to_string())));
         *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
     });
-    app.autosave.replay = Some(ReplayJob { out: slot, control: ctl, opened: app.session.opened, state: app.session.state(), offered });
+    app.autosave.replay = Some(ReplayJob {
+        out: slot,
+        control: ctl,
+        opened: app.session.opened,
+        state: app.session.state(),
+        offered,
+        original,
+        warned_about_original,
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -552,8 +565,18 @@ fn finish_replay(app: &mut RustGisApp) {
         app.session.notify(tl!("Restoring was cancelled.").to_string(), false);
         return;
     }
-    let landed = result.and_then(|(session, replay)| {
+    let landed = result.and_then(|(mut session, replay)| {
+        let save_as = job.offered.path.as_deref().is_some_and(|path| {
+            (job.original.is_none() || rustgis_engine::observe::Observation::source(path).ok() != job.original)
+                || (!job.warned_about_original && changed_since(&job.offered))
+        });
+        if save_as {
+            session.path = None;
+        }
         app.session.adopt_recovery(session)?;
+        if save_as {
+            app.session.notify(tl!("The original file changed. Save the restored project under a new name.").to_string(), true);
+        }
         app.reset_replaced_project();
         app.sync_after_session_change();
         crate::layoutview::follow_project(app);
@@ -664,6 +687,8 @@ pub(crate) fn show_replay_progress_for_layout_test(app: &mut RustGisApp) {
         opened: app.session.opened,
         state: app.session.state(),
         offered: Recovery::default(),
+        original: None,
+        warned_about_original: false,
     });
 }
 #[cfg(all(test, target_os = "linux"))]
@@ -1063,7 +1088,9 @@ mod folder {
             return Err(CopyVersion::Newer);
         }
         if is_pending(path, JOURNAL_EXTENSION)
-            && (about.copy_version != Some(COPY_VERSION) || about.copy_rustgis.is_none() || about.journal.is_none())
+            && (about.copy_version != Some(COPY_VERSION)
+                || about.copy_rustgis.as_deref().and_then(rustgis_engine::plugins::manifest::version_parts).is_none()
+                || about.journal.is_none())
         {
             return Err(CopyVersion::Damaged);
         }
@@ -1124,7 +1151,7 @@ mod folder {
                 let durable = match journal::sync_folder(dir) {
                     Ok(()) => true,
                     Err(e) => {
-                        if let Err(gap) = next.stop(dir) {
+                        if let Err(gap) = next.stop() {
                             log::warn!("autosave: could not record the gap: {gap}");
                         }
                         fail(format!("could not finish saving the recovery copy: {e}"));
@@ -1139,6 +1166,15 @@ mod folder {
         // A directory sync failed after installing a copy. Its predecessor can still be
         // the one that survives a crash until a later checkpoint is durable.
         let mut retired = Vec::new();
+        let clean_retired = |anchors: &mut Vec<journal::Anchor>| {
+            anchors.retain(|anchor| match journal::remove(dir, *anchor) {
+                Ok(()) => false,
+                Err(e) => {
+                    fail(format!("could not remove an older recovery journal: {e}"));
+                    true
+                }
+            });
+        };
         let mut journal_enabled = false;
         let mut has_base = false;
         let mut requested_base = false;
@@ -1196,26 +1232,26 @@ mod folder {
                         let mut durable = true;
                         if let Some((next, synced)) = written {
                             durable = synced;
-                            if synced {
-                                journal.reset(dir);
-                                retired.drain(..).for_each(|anchor| journal::remove(dir, anchor));
-                                remove_copy(dir, &live);
-                            } else {
-                                if let Err(e) = journal.stop(dir) {
-                                    log::warn!("autosave: could not record the gap: {e}");
-                                }
-                                retired.extend(journal.existing_anchor());
+                            if !synced && let Err(e) = journal.stop() {
+                                log::warn!("autosave: could not record the gap: {e}");
                             }
+                            retired.extend(journal.existing_anchor());
                             journal = next;
                             has_base = true;
+                            if synced {
+                                clean_retired(&mut retired);
+                                remove_copy(dir, &live);
+                            }
                         } else if adopted_journal_copy {
                             remove_copy(dir, &journal_live);
                             adopted_journal_copy = false;
                         }
                         if durable {
-                            if newest {
+                            if newest && retired.is_empty() {
                                 // All preceding journal jobs are covered. Later jobs can ask again.
                                 status.force.store(false, Ordering::Release);
+                            } else if !retired.is_empty() {
+                                request_copy();
                             }
                             leftover.drain(..).for_each(|p| remove_copy(dir, &p));
                         }
@@ -1234,7 +1270,7 @@ mod folder {
                     clear_live(journal_enabled || adopted_journal_copy);
                     journal.reset(dir);
                     if !retired.is_empty() && journal::sync_folder(dir).is_ok() {
-                        retired.drain(..).for_each(|anchor| journal::remove(dir, anchor));
+                        clean_retired(&mut retired);
                     }
                     status.force.store(false, Ordering::Release);
                     has_base = false;
@@ -1245,7 +1281,7 @@ mod folder {
                     clear_live(true);
                     journal.reset(dir);
                     if !retired.is_empty() && journal::sync_folder(dir).is_ok() {
-                        retired.drain(..).for_each(|anchor| journal::remove(dir, anchor));
+                        clean_retired(&mut retired);
                     }
                     journal_enabled = true;
                     has_base = false;
@@ -1275,7 +1311,7 @@ mod folder {
                     }
                 }
                 Job::JournalGap => {
-                    if let Err(e) = journal.stop(dir) {
+                    if let Err(e) = journal.stop() {
                         fail(format!("could not keep a record of missing changes: {e}"));
                     } else {
                         fail("the recovery journal writer fell behind; keeping a new recovery copy".into());
@@ -1308,7 +1344,7 @@ mod folder {
                 copy_finished();
             }
             if done.is_err() {
-                if let Err(e) = journal.stop(dir) {
+                if let Err(e) = journal.stop() {
                     log::warn!("autosave: could not record the gap: {e}");
                 }
                 if journal_enabled {
@@ -1358,8 +1394,9 @@ mod folder {
         remove(path);
         if !path.exists()
             && let Some(anchor) = anchor
+            && let Err(e) = journal::remove(dir, anchor)
         {
-            journal::remove(dir, anchor);
+            log::warn!("autosave: could not remove the journal for {}: {e}", path.display());
         }
     }
 
@@ -1724,16 +1761,48 @@ mod folder {
 
             let damaged = dir.path().join("recovered-10.journal-recovery");
             std::fs::write(&damaged, "{garbled").unwrap();
+            let malformed_version = dir.path().join("recovered-11.journal-recovery");
+            let mut invalid = about;
+            invalid.copy_version = Some(super::COPY_VERSION);
+            invalid.copy_rustgis = Some("not-a-version".into());
+            std::fs::write(&malformed_version, format!("{}\n{{}}", serde_json::to_string(&invalid).unwrap())).unwrap();
             drop(store);
             let restarted = FolderStore::open_desktop(dir.path()).unwrap();
             assert_eq!(restarted.waiting(), 1);
-            assert_eq!(restarted.take_unreadable(), (1, 1));
+            assert_eq!(restarted.take_unreadable(), (1, 2));
             assert_eq!(restarted.take_unreadable(), (0, 0));
             assert!(restarted.read_pending().is_ok());
             restarted.discard_pending();
             restarted.flush();
             assert_eq!(std::fs::read_to_string(&future).unwrap(), text);
             assert_eq!(std::fs::read_to_string(&damaged).unwrap(), "{garbled");
+            assert!(malformed_version.exists());
+        }
+
+        #[test]
+        fn a_retired_journal_removal_failure_requests_another_checkpoint() {
+            fn block_removal(dir: &std::path::Path, project: Project, about: &Recovery) -> Result<(), String> {
+                if project.name == "Next" {
+                    let old = super::describe(&dir.join(JOURNAL_LIVE)).journal.unwrap();
+                    let path = dir.join(format!("commands-{}.journal", old.id));
+                    std::fs::rename(&path, dir.join("held-journal")).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                }
+                super::write(dir, project, about)
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (tx, rx) = channel();
+            let copy = |name: &str| Job::Write(Box::new(Project::new(name)), Recovery { name: name.into(), ..Recovery::default() });
+            for job in [Job::JournalBase, copy("Initial"), Job::Remove(dir.path().join("unused")), copy("Next")] {
+                tx.send(job).unwrap();
+            }
+            drop(tx);
+            let error = Mutex::new(None);
+            let status = super::WriterStatus::default();
+            work_with(dir.path(), &rx, &error, &Arc::default(), &status, block_removal);
+            assert_eq!(super::describe(&dir.path().join(JOURNAL_LIVE)).name, "Next");
+            assert!(status.force.load(super::Ordering::Acquire));
+            assert!(error.into_inner().unwrap().unwrap().contains("older recovery journal"));
         }
 
         /// A skipped copy is written when the newer one that replaced it fails, and
@@ -2098,8 +2167,21 @@ mod tests {
     fn desktop_confirms_restore_of_an_autosave_without_its_journal() {
         let dir = tempfile::tempdir().unwrap();
         let store = super::FolderStore::open_desktop(dir.path()).unwrap();
+        let original = dir.path().join("Survey.rgis");
+        std::fs::write(&original, "original").unwrap();
         let mut s = Session::new(Project::new("Survey"));
+        s.path = Some(original.clone());
         s.on_journal = store.observe_commands(&s);
+        store.write(
+            s.project.clone(),
+            Recovery {
+                name: s.project.name.clone(),
+                state: s.state(),
+                time: now_secs(),
+                path: Some(original.to_string_lossy().into_owned()),
+                ..Recovery::default()
+            },
+        );
         s.run("project.rename", &json!({"name":"Later"})).unwrap();
         store.flush();
         drop(store);
@@ -2107,7 +2189,9 @@ mod tests {
         let store = super::FolderStore::open_desktop(dir.path()).unwrap();
         let before = store.pending().unwrap();
         let source = store.replay_source().unwrap();
-        super::journal::remove(dir.path(), before.journal.unwrap());
+        let journal = dir.path().join(format!("commands-{}.journal", before.journal.unwrap().id));
+        let hidden = dir.path().join("unavailable");
+        std::fs::rename(&journal, &hidden).unwrap();
         let mut restored = RustGisApp::new(Session::new(Project::new("Open")))
             .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() });
         let wait = |app: &mut RustGisApp| {
@@ -2132,9 +2216,14 @@ mod tests {
         wait(&mut restored);
         assert!(restored.autosave.offer_base_only && source.path.exists());
         assert_eq!(restored.session.project.name, "Changed");
+        std::fs::rename(&hidden, &journal).unwrap();
         restored.run("ui.recover", Value::Null).unwrap();
+        std::fs::write(&original, "another program saved a new version").unwrap();
         wait(&mut restored);
         assert_eq!(restored.session.project.name, "Survey");
+        assert!(restored.session.path.is_none(), "Save must ask for a new destination");
+        assert!(restored.session.notices.iter().any(|n| n.text.contains("Save the restored project under a new name")));
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "another program saved a new version");
         assert!(restored.autosave.replay_summary.is_some());
         restored.services.recovery.as_ref().unwrap().flush();
     }

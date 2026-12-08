@@ -377,7 +377,7 @@ impl Before {
 fn transient_input(id: &str, p: &Value, map_uses_view: bool) -> Option<Stop> {
     let text = |key| p.get(key).and_then(Value::as_str);
     match id {
-        "layout.frameZoom" if text("to").unwrap_or("view") == "view" => Some(Stop::View),
+        "layout.frameZoom" if matches!(text("to").unwrap_or("view"), "view" | "selection") => Some(Stop::View),
         "layout.addFrame" | "layout.publication" => Some(Stop::View),
         "layout.new" if text("template").unwrap_or("map") != "blank" => Some(Stop::View),
         "map.new" if map_uses_view => Some(Stop::View),
