@@ -1379,7 +1379,14 @@ distance changes nothing. A move that would put a part of the graphic where the 
 would leave it past 540° of longitude, what a graphic is kept within (where a whole turn is the
 same place, the graphic is first brought back by whole turns). On a world drawn once a move is also
 refused when it would leave a place on the edge of that world, or for a graphic that lies in more
-than one copy of it; a graphic that starts on the edge can still be moved inward. A graphics layer
-that isn't **Selectable** keeps its texts from being picked, moved or edited. Closing the
+than one copy of it; a graphic that starts on the edge can still be moved inward. Select a shape
+of any other kind (any graphic but a text) and, with the Explore or Select tool, drag it by the
+shape, inside it or on its outline, to move it: a preview shows where it will land, and it is one
+undo step; a drag that starts anywhere else pans the map as usual, and a move the map can't show
+(see above, or a drop where the map shows no place) is said in the status bar and leaves the shape.
+A shape on a hidden layer, or in a row the map doesn't draw (a filter, the time, the view clipping
+distance), isn't grabbed. On the globe the preview slides the shape across the screen; it lands where
+the move puts it, which can differ in size and outline. A graphics layer that isn't **Selectable**
+keeps its texts and shapes from being picked, moved or edited. Closing the
 pane keeps the text selected; double-clicking it or right-clicking it › **Edit Text…** opens the
 pane again. Text sizes go from 2 to 400 points, on the map as on a layout page.

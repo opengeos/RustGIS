@@ -59,6 +59,16 @@ enum DragKind {
         row: usize,
         origin: Pos2,
     },
+    /// Moving the selected shape (a rectangle, circle, ellipse, line, polygon, freehand or point
+    /// graphic), grabbed on it: its layer id and row, and where the press was. Held by the drag
+    /// itself, so it ends with it, however it ends.
+    Shape {
+        layer: u32,
+        row: usize,
+        origin: Pos2,
+        /// The project and the map it was grabbed in: another one shown drops the drag.
+        scene: (u64, usize),
+    },
     /// Moving a layer's label with the Move Label tool: where the press was. The label, and what
     /// it labels, are in `MapView::moving_label`.
     Label {
@@ -2671,6 +2681,84 @@ pub(crate) fn lonlat_to_screen(app: &RustGisApp, rect: Rect, c: Coord) -> Option
     Some(pos2(rect.min.x + x as f32, rect.min.y + y as f32))
 }
 
+/// The parts of a graphic's shape as the map shows them on the screen, each its points and whether
+/// it closes: the rings of a polygon, the parts of a line, the places of a point. A place the map
+/// doesn't show (behind the globe) is left out.
+fn shape_on_screen(
+    app: &RustGisApp,
+    rect: Rect,
+    ds: &rustgis_engine::data::Dataset,
+    g: &rustgis_engine::data::Geometry,
+) -> Vec<(Vec<Pos2>, bool)> {
+    use rustgis_engine::data::{Dataset, Geometry};
+    // In longitude/latitude as the map shows it (the layer may hold another system), as for a text.
+    let Some(g) = ds.shown_conversion().ok().and_then(|to| Dataset::converted_to_lonlat(&to, g)) else {
+        return Vec::new();
+    };
+    let on = |cs: &[Coord]| -> Vec<Pos2> { cs.iter().filter_map(|c| lonlat_to_screen(app, rect, *c)).collect() };
+    match &*g {
+        Geometry::Point(c) => vec![(on(std::slice::from_ref(c)), false)],
+        Geometry::MultiPoint(v) => v.iter().map(|c| (on(std::slice::from_ref(c)), false)).collect(),
+        Geometry::Line(parts) => parts.iter().map(|p| (on(p), false)).collect(),
+        Geometry::Polygon(polygons) => polygons.iter().flatten().map(|ring| (on(ring), true)).collect(),
+    }
+}
+
+/// How far the point `p` is from the segment `a`-`b`.
+fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    let t = if len2 > 0.0 { ((p - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (p - (a + ab * t)).length()
+}
+
+/// Whether `p` is inside the ring, by the even-odd rule.
+fn ring_contains(ring: &[Pos2], p: Pos2) -> bool {
+    let mut inside = false;
+    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// The selected graphic of any shape but a text (a rectangle, circle, ellipse, line, polygon,
+/// freehand, point or picture) under the screen point `p`, as (layer id, row), when it is the only
+/// thing selected: inside it, or within a few pixels of its outline. A graphics layer that isn't
+/// selectable (`layer.selectable`) isn't grabbed, as for a text.
+pub(crate) fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<(u32, usize)> {
+    use rustgis_engine::map::graphics;
+    let (map, scale) = (app.session.map(), app.session.scale());
+    let mut rows = map.layers.iter().flat_map(|l| l.selection.iter().map(move |r| (l, *r)));
+    let (l, row) = rows.next()?;
+    if rows.next().is_some() || !l.graphics || !l.selectable || graphics::kind(&l.dataset, row) == "text" {
+        return None;
+    }
+    // Only a shape drawn as the map draws it, as for a text: not on a hidden layer, at no opacity, in a
+    // row a filter or the time hides, or beyond the view clipping distance.
+    if !map.draws_at(l, scale) || map.layer_opacity(l) <= 0.0 || l.drawn_rows(scale).get(row) != Some(&true) {
+        return None;
+    }
+    let clip = map.view.clip_distance.and_then(|d| Some((map.to_lonlat(map.camera.center)?, d)));
+    if !within_view_distance(clip, &l.dataset.lonlat_conversion().ok()?, l.dataset.features.geometry(row)?) {
+        return None;
+    }
+    let parts = shape_on_screen(app, rect, &l.dataset, l.dataset.features.geometry(row)?);
+    let near = 6.0;
+    let on_outline = parts.iter().any(|(pts, closed)| match pts.as_slice() {
+        [] => false,
+        [only] => (*only - p).length() <= near + 4.0,
+        _ => {
+            pts.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| distance_to_segment(p, *a, *b) <= near))
+                || (*closed && pts.first().zip(pts.last()).is_some_and(|(a, b)| distance_to_segment(p, *b, *a) <= near))
+        }
+    });
+    // Inside a polygon: an odd number of its rings (a hole takes it out again).
+    let inside = parts.iter().filter(|(pts, closed)| *closed && ring_contains(pts, p)).count() % 2 == 1;
+    (on_outline || inside).then_some((l.id, row))
+}
+
 /// The text graphic drawn on top under the screen point `p`, as (layer id, row): one whose text,
 /// with its dynamic values filled in as drawn, covers the point. A layer that isn't selectable
 /// (`layer.selectable`) is passed over: its texts can't be picked, so can't be edited either.
@@ -2688,27 +2776,39 @@ pub(crate) fn text_graphic_at(app: &RustGisApp, ctx: &egui::Context, rect: Rect,
         let to_lonlat = l.dataset.lonlat_conversion().ok()?;
         (0..l.dataset.features.len()).rev().filter(|r| drawn.get(*r) == Some(&true)).find_map(|row| {
             let g = l.dataset.features.geometry(row)?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "View Clipping's draw distance: picks only what the renderer draws, by its test (`within_view_distance`)"
-            )]
-            if let Some((centre, d)) = clip {
-                // No extent (an empty geometry, or one whose conversion isn't a number): nothing
-                // of it is drawn, and clamping to its extent would panic.
-                let e = to_lonlat.feature_extent(&g.extent());
-                if e.is_empty() {
-                    return None;
-                }
-                let near = Coord::new(centre.x.clamp(e.min_x, e.max_x), centre.y.clamp(e.min_y, e.max_y));
-                if rustgis_engine::geom::haversine_m(centre, near) > d {
-                    return None;
-                }
+            if !within_view_distance(clip, &to_lonlat, g) {
+                return None;
             }
             let (at, job) = text_shown(app, rect, &tokens, l, row)?;
             let size = ctx.fonts_mut(|f| f.layout_job(job).size());
             Rect::from_center_size(at, size).expand(3.0).contains(p).then_some((l.id, row))
         })
     })
+}
+
+/// Whether a graphic's geometry is within the view clipping distance `clip` (the view's centre in
+/// longitude/latitude and the distance), as the renderer tests it: always, with no distance set.
+fn within_view_distance(
+    clip: Option<(Coord, f64)>,
+    to_lonlat: &rustgis_engine::data::raster::Reprojection,
+    g: &rustgis_engine::data::Geometry,
+) -> bool {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "View Clipping's draw distance: picks only what the renderer draws, by its test (`within_view_distance`)"
+    )]
+    let within = || {
+        let (centre, d) = clip?;
+        // No extent (an empty geometry, or one whose conversion isn't a number): nothing of it is
+        // drawn, and clamping to its extent would panic.
+        let e = to_lonlat.feature_extent(&g.extent());
+        if e.is_empty() {
+            return Some(false);
+        }
+        let near = Coord::new(centre.x.clamp(e.min_x, e.max_x), centre.y.clamp(e.min_y, e.max_y));
+        Some(rustgis_engine::geom::haversine_m(centre, near) <= d)
+    };
+    within().unwrap_or(true)
 }
 
 /// A text graphic as the map shows it: the screen point its block is centred on, and its text
@@ -3454,14 +3554,21 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     {
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
         // The selected text, grabbed by its text, moves (#516); any other drag is as before.
-        let grabbed = (matches!(tool, Tool::Explore | Tool::Select) && !middle && !shift && !ctrl)
+        let plain_grab = matches!(tool, Tool::Explore | Tool::Select) && !middle && !shift && !ctrl;
+        let grabbed = plain_grab
             .then(|| text_graphic_at(app, ui.ctx(), rect, origin))
             .flatten()
             .filter(|hit| crate::graphicformat::selected(app) == Some(*hit));
         // With the Move Label tool, a layer's label grabbed by its text moves; elsewhere the map pans.
         let label = (tool == Tool::MoveLabel && !middle).then(|| label_at(app, rect, origin)).flatten();
+        // The selected shape, grabbed on it, moves (a text keeps its own grab above); any other drag is as before.
+        // A plugin waiting for a box keeps the drag, as it does over a text.
+        let shape =
+            (grabbed.is_none() && plain_grab && !crate::pluginpanel::picks_box(app)).then(|| shape_graphic_at(app, rect, origin)).flatten();
         let kind = if let Some((layer, row)) = grabbed {
             DragKind::Text { layer, row, origin }
+        } else if let Some((layer, row)) = shape {
+            DragKind::Shape { layer, row, origin, scene: (app.session.opened, app.session.project.active_map) }
         } else if let Some(l) = label
             && let Some((layer, feature, class)) = l.collide.source
             && let Some(class) = label_class_name(app, layer, class)
@@ -3582,6 +3689,69 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             let (pos, r) = place_galley(Align2::CENTER_CENTER, at + (end - origin), &galley);
             painter.galley_with_override_text_color(pos, galley, t.accent);
             painter.rect_stroke(r.expand(3.0), 2.0, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Outside);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            ui.ctx().request_repaint();
+        }
+    }
+    // A dragged shape shows where it will land, moved on the screen as the pointer moves; it is moved
+    // there, as one undo step, on release. A move the engine refuses (a place the map doesn't show)
+    // is said.
+    if let Some((_, DragKind::Shape { layer, row, origin, scene })) = app.map.drag {
+        // Dropped where it was when what was grabbed is no longer what is selected (an undo, another
+        // map or project, a click elsewhere) or the tool is no longer one that grabs it.
+        let mut selected = app.session.map().layers.iter().flat_map(|l| l.selection.iter().map(move |r| (l.id, *r)));
+        let held = selected.next() == Some((layer, row)) && selected.next().is_none();
+        if !held
+            || scene != (app.session.opened, app.session.project.active_map)
+            || !matches!(app.session.tool, Tool::Explore | Tool::Select)
+        {
+            app.map.drag = None;
+            return;
+        }
+        let end = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+        if resp.drag_stopped() {
+            app.map.drag = None;
+            let places = end.and_then(|end| screen_to_lonlat(app, rect, origin).zip(screen_to_lonlat(app, rect, end)));
+            if places.is_none() && end.is_some() {
+                // Past the globe's edge or over a tilted map's sky there is no place to move it to.
+                app.session.notify(tl!("No place there to move the graphic to; it stays where it was."), true);
+            }
+            if let Some((from, to)) = places
+                && from != to
+                && let Err(e) =
+                    app.run("graphics.edit", json!({"layer": layer, "row": row, "move": {"from": [from.x, from.y], "to": [to.x, to.y]}}))
+            {
+                app.session.notify(e, true);
+            }
+            return;
+        }
+        if let Some(end) = end {
+            let t = Tokens::get(ui.ctx());
+            let parts = app
+                .session
+                .map()
+                .layer(layer)
+                .and_then(|l| l.dataset.features.geometry(row).map(|g| shape_on_screen(app, rect, &l.dataset, g)))
+                .unwrap_or_default();
+            let by = end - origin;
+            let painter =
+                ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("shape_drag"))).with_clip_rect(rect);
+            let stroke = Stroke::new(2.0, t.accent);
+            for (pts, closed) in parts {
+                let pts: Vec<Pos2> = pts.into_iter().map(|q| q + by).collect();
+                match pts.as_slice() {
+                    [] => {}
+                    [one] => {
+                        painter.circle_stroke(*one, 5.0, stroke);
+                    }
+                    _ => {
+                        if closed && let Some((a, b)) = pts.first().zip(pts.last()) {
+                            painter.line_segment([*b, *a], stroke);
+                        }
+                        painter.add(egui::Shape::line(pts, stroke));
+                    }
+                }
+            }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             ui.ctx().request_repaint();
         }

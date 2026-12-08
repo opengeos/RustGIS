@@ -5921,6 +5921,209 @@ fn a_selected_text_is_dragged_on_the_map() {
     assert_eq!(h.state().session.undo_label(), Some("Edit Graphic"));
 }
 
+/// A rectangle graphic around the middle of the map, selected: its layer and row, and the screen
+/// point of its centre.
+fn selected_rectangle(h: &mut egui_kittest::Harness<'_, RustGisApp>, select: bool) -> ((u32, usize), egui::Pos2) {
+    h.step();
+    let map = h.state().session.map();
+    let c = map.to_lonlat(map.camera.center).unwrap();
+    let r = h
+        .state_mut()
+        .run("graphics.add", json!({"shape": "rectangle", "points": [[c.x - 10.0, c.y - 6.0], [c.x + 10.0, c.y + 6.0]]}))
+        .unwrap();
+    let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+    if select {
+        h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
+    } else {
+        h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection.clear();
+    }
+    h.run_steps(2);
+    let on_screen = h.state().lonlat_to_screen(c.x, c.y).unwrap();
+    (at, on_screen)
+}
+
+/// The west edge of the rectangle graphic, in the layer's own coordinates.
+fn rectangle_west(h: &egui_kittest::Harness<'_, RustGisApp>, (layer, row): (u32, usize)) -> f64 {
+    use rustgis_ui_egui::rustgis_engine::data::Geometry;
+    match h.state().session.map().layer(layer).unwrap().dataset.features.geometry(row) {
+        Some(Geometry::Polygon(p)) => p.iter().flatten().flatten().map(|c| c.x).fold(f64::MAX, f64::min),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A drag of the primary button from one screen point to another, in steps.
+fn drag_map(h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2) {
+    h.input_mut().events.push(egui::Event::PointerMoved(from));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    h.step();
+    for i in 1..=3 {
+        h.input_mut().events.push(egui::Event::PointerMoved(from + (to - from) * (i as f32 / 3.0)));
+        h.step();
+    }
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    h.step();
+    h.step();
+}
+
+/// The selected shape, grabbed on it, is dragged to another place, as one undo step; the map stays
+/// where it was.
+#[test]
+fn a_selected_shape_is_dragged_on_the_map() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    drag_map(&mut h, centre, centre + egui::vec2(80.0, 0.0));
+    let after = rectangle_west(&h, shape);
+    assert!(after > before + 1e-6, "{before} → {after}");
+    assert_eq!(h.state().session.map().camera.center, camera, "the map didn't pan");
+    assert_eq!(h.state().session.undo_label(), Some("Edit Graphic"));
+}
+
+/// A drag that starts off the selected shape pans the map as usual, and leaves the shape.
+#[test]
+fn a_drag_off_the_selected_shape_pans_the_map() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    drag_map(&mut h, centre + egui::vec2(0.0, 300.0), centre + egui::vec2(80.0, 300.0));
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
+}
+
+/// A shape that isn't selected is not grabbed: the drag pans the map.
+#[test]
+fn a_shape_that_is_not_selected_is_not_dragged() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, false);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    drag_map(&mut h, centre, centre + egui::vec2(80.0, 0.0));
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
+}
+
+/// A selected shape the map doesn't draw (its layer hidden, or drawn at no opacity) is not grabbed:
+/// the drag pans the map, as for a text.
+#[test]
+fn a_selected_shape_the_map_does_not_draw_is_not_dragged() {
+    use rustgis_ui_egui::rustgis_engine::map::Layer;
+    let hides: [fn(&mut Layer); 2] = [|l| l.visible = false, |l| l.transparency = 100.0];
+    for hide in hides {
+        let mut h = harness();
+        let (shape, centre) = selected_rectangle(&mut h, true);
+        hide(h.state_mut().session.map_mut().layer_mut(shape.0).unwrap());
+        h.run_steps(2);
+        let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+        drag_map(&mut h, centre, centre + egui::vec2(80.0, 0.0));
+        assert_eq!(rectangle_west(&h, shape), before);
+        assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
+    }
+}
+
+/// A selected shape beyond the view clipping distance isn't drawn, so isn't grabbed: the drag pans.
+/// (Without the distance the same drag moves it.)
+#[test]
+fn a_selected_shape_beyond_the_view_distance_is_not_dragged() {
+    for (clip, moved) in [(None, true), (Some(1000.0), false)] {
+        let mut h = harness();
+        let (shape, _) = selected_rectangle(&mut h, true);
+        let c = h.state().session.map().to_lonlat(h.state().session.map().camera.center).unwrap();
+        // The view centre goes about 18° east: the rectangle's edge is then far past 1 km from it.
+        h.state_mut().session.map_mut().camera.center.x += 2_000_000.0;
+        h.state_mut().session.map_mut().view.clip_distance = clip;
+        h.run_steps(2);
+        let at = h.state().lonlat_to_screen(c.x, c.y).unwrap();
+        let before = rectangle_west(&h, shape);
+        drag_map(&mut h, at, at + egui::vec2(80.0, 0.0));
+        assert_eq!(rectangle_west(&h, shape) != before, moved, "clip {clip:?}");
+    }
+}
+
+/// A shape held in another coordinate system is grabbed where the map draws it, and moves.
+#[test]
+fn a_shape_held_in_another_system_is_dragged_where_it_is_drawn() {
+    use rustgis_ui_egui::rustgis_engine::data::raster::Crs;
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    h.state_mut().session.map_mut().layer_mut(shape.0).unwrap().dataset.hold_in(Crs::WebMercator).unwrap();
+    h.run_steps(2);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    drag_map(&mut h, centre, centre + egui::vec2(80.0, 0.0));
+    assert!(rectangle_west(&h, shape) > before + 1.0, "the shape moved, in metres");
+    assert_eq!(h.state().session.map().camera.center, camera, "the map didn't pan");
+}
+
+/// A drop where the map shows no place (off the globe) is said, and the shape stays.
+#[test]
+fn a_shape_dropped_off_the_globe_says_so_and_stays() {
+    let mut h = harness();
+    let (shape, _) = selected_rectangle(&mut h, true);
+    h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+    h.run_steps(2);
+    let map = h.state().session.map();
+    let c = map.to_lonlat(map.camera.center).unwrap();
+    let centre = h.state().lonlat_to_screen(c.x, c.y).unwrap();
+    let (before, mark) = (rectangle_west(&h, shape), h.state().session.notice_mark());
+    drag_map(&mut h, centre, centre + egui::vec2(600.0, -330.0));
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert!(h.state().session.notices_since(mark).iter().any(|n| n.error), "the refused drop is said");
+}
+
+/// What the drag holds is checked on release: with the selection changed meanwhile, nothing moves.
+#[test]
+fn a_shape_drag_whose_selection_changed_moves_nothing() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(80.0, 0.0)));
+    h.step();
+    h.step();
+    h.state_mut().session.map_mut().layer_mut(shape.0).unwrap().selection.clear();
+    h.step();
+    h.input_mut().events.push(button(centre + egui::vec2(80.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_eq!(h.state().session.map().camera.center, camera, "the grab happened (a drag that missed would have panned)");
+}
+
+/// With another project shown meanwhile (the same layer id and selection in it), nothing moves.
+#[test]
+fn a_shape_drag_whose_project_changed_moves_nothing() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(80.0, 0.0)));
+    h.step();
+    h.step();
+    h.state_mut().session.opened += 1;
+    h.step();
+    h.input_mut().events.push(button(centre + egui::vec2(80.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_eq!(h.state().session.map().camera.center, camera, "the grab happened (a drag that missed would have panned)");
+}
+
 /// The text of the one text graphic selected, if that is what is selected.
 fn selected_text(h: &egui_kittest::Harness<'_, RustGisApp>) -> Option<String> {
     use rustgis_ui_egui::rustgis_engine::map::graphics;
