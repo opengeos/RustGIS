@@ -7,8 +7,7 @@ description: Make a printable page layout (map frame, title, legend, north arrow
 
 1. Get the map right first: symbology, labels and extent. A layout's map frame shows the map's current view.
 2. For a striking or stylised poster, follow `poster-map` when it is listed; otherwise go on
-   here. For a finished sheet or a figure
-   for a paper in one step, use `layout.publication`
+   here. For a finished sheet or a figure for a paper in one step, use `layout.publication`
    (`search_commands` "publication" for every option). The choices it needs from you:
    - `"profile"`: a page size (`"a4"`, `"letter"`, … `"a0"`, turned to the area's shape), with an
      orientation to choose it (`"a4-portrait"`), or a figure size (`"figure-1col"`, `"thesis-full"`).

@@ -50,7 +50,9 @@ named source or a calculation from the data.
 - **Dense points**. Small bright translucent markers glow on dark ground, and `layer.blend`
   set to `screen` lightens the layer against it. Screen applies to the layer as a whole, so
   overlapping markers within it don't add up: when how many points fall in a place matters,
-  or the marks merge into a mass, use `layer.aggregation` and say what the bins measure. For
+  or the marks merge into a mass, use `layer.aggregation` and say what the bins measure. Hexagon and
+  square bins shade relative to the fullest bin and print no numbers, so when readers need
+  the counts, use `cluster`, which writes each group's count, or state them in a callout. For
   a light ground, try translucent marks.
 - **Texture**. Reach for `layer.fillLayers` for a texture tied to the subject, such as a
   shapeburst along coasts. Use `layer.mask` to keep an effect inside the study area.
@@ -67,11 +69,12 @@ named source or a calculation from the data.
 3. Use the returned frame ID in `layout.update`. Set `center` on the subject and `scale` so the
    subject nearly reaches the frame along its limiting dimension. Start from the denominator
    N = ground span in metres ÷ usable frame span in metres (frame millimetres ÷ 1000), so a
-   50 km span on a 200 mm frame gives 250000. Preview and refine. A smaller scale
+   50 km span on a 200 mm frame gives 250000. Measure the span in the projected CRS; from
+   degrees, convert first (a degree of latitude is about 111 km). Preview and refine. A smaller scale
    denominator zooms in. Nudge the centre to keep important edges and outliers visible
    without leaving broad unused bands.
 4. Put what the page adds in the quiet corners the geography leaves inside the frame, not in
-   a row under the map. In an infographic that is a compact legend and, where the finding
+   a row under the map; a chart alone may take a slim band under the frame. In an infographic that is a compact legend and, where the finding
    calls for them, one or two verified figures with their unit or denominator and a callout
    beside a feature that shows the finding, with a short leader where it helps. In an art
    print it is the title, up to three lines of text, and a legend only if needed. On a dark ground
@@ -102,8 +105,8 @@ named source or a calculation from the data.
   corner of the frame or a slim band under it. Keep it to a few meaningful bars. Use `group`
   and `statistic` for category totals or comparisons. A chart counts the whole layer (after
   its filter), not only what the frame shows, so filter the layer when the chart must cover
-  just the mapped area. Carry the map's accent through
-  `classes` or `barColor`, with light ink (`color`) on dark pages. See the chart section of
+  just the mapped area. Colour the bars as the map does with `classes` true, or set
+  `barColor` to the accent, with light ink (`color`) on dark pages. See the chart section of
   the layout guide for styling.
 - **Figures outside layers**. For a few verified nonnegative values, draw `rectangle` bars
   and `text` labels. Pick a common zero baseline and a positive scale maximum at least as
