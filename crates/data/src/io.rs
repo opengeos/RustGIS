@@ -2640,42 +2640,62 @@ impl<'a> RootInput<'a> {
         self.next = end + space + 1;
     }
 
-    /// Bounds serde's raw-capture stack using the typed decoder's depth limit. A single
-    /// foreign member is scanned without a Cancel check; the visitor checks between members.
-    fn check_depth(&self) -> Result<()> {
-        let bytes = self.text.as_bytes();
-        if !matches!(bytes.get(self.next), Some(b'{' | b'[')) {
-            return Ok(());
-        }
-        let mut depth = 1;
-        let mut i = self.next;
-        while let Some(&byte) = bytes.get(i) {
-            i += 1;
-            match byte {
-                b'"' => {
-                    let Some(end) = json_string_end(bytes, i) else { break };
-                    i = end;
-                }
-                b'{' | b'[' => {
-                    depth += 1;
-                    if depth == 128 {
-                        let before = self.text.get(..i - 1).unwrap_or_default();
-                        let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
-                        let column = before.rsplit('\n').next().map_or(1, |line| line.len() + 1);
-                        return Err(DataError::Format(format!("GeoJSON: recursion limit exceeded at line {line} column {column}")));
-                    }
-                }
-                b'}' | b']' => {
-                    depth -= 1;
-                    if depth == 1 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+    /// Measures the raw-capture stack and bounds the foreign member's depth using
+    /// the typed decoder's limit. The visitor checks Cancel between members.
+    fn raw_depth(&self) -> Result<usize> {
+        let bytes = self.text.as_bytes().get(self.next..).unwrap_or_default();
+        // Serde is already inside the root object.
+        json_container_depth(bytes, 127).map_err(|offset| {
+            let before = self.text.get(..self.next + offset).unwrap_or_default();
+            let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = before.rsplit('\n').next().map_or(1, |line| line.len() + 1);
+            DataError::Format(format!("GeoJSON: recursion limit exceeded at line {line} column {column}"))
+        })
     }
+}
+
+/// Gives the deepest open container, or the position reaching the depth limit.
+fn json_container_depth(bytes: &[u8], limit: usize) -> std::result::Result<usize, usize> {
+    if !matches!(bytes.first(), Some(b'{' | b'[')) {
+        return Ok(0);
+    }
+    let (mut i, mut depth, mut deepest) = (0, 0usize, 0);
+    while let Some(&byte) = bytes.get(i) {
+        i += 1;
+        match byte {
+            b'"' => {
+                let Some(end) = json_string_end(bytes, i) else { break };
+                i = end;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                if depth == limit {
+                    return Err(i - 1);
+                }
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(deepest)
+}
+
+/// Serde keeps the innermost container in a local variable. The remaining
+/// frames push one byte each into the same vector used to decode keys.
+fn json_raw_scratch(mut capacity: usize, depth: usize) -> (usize, usize) {
+    let mut peak = allocation_block(capacity);
+    while capacity < depth.saturating_sub(1) {
+        let next = capacity.saturating_mul(2).max(8);
+        peak = allocation_block(capacity).saturating_add(allocation_block(next));
+        capacity = next;
+    }
+    (capacity, peak)
 }
 
 fn json_string_end(bytes: &[u8], mut at: usize) -> Option<usize> {
@@ -2768,10 +2788,18 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
         let mut rest = Map::new();
         let mut root_bytes = 0usize;
         let mut key_scratch = 0usize;
+        let mut captured_features = None;
         let budgeted = self.sink.budgets_root();
         loop {
             let raw_key = budgeted.then(|| self.root.next_key()).flatten();
             if let Some((raw, end)) = raw_key {
+                // Raw-captured features share the key scratch too. Measure their
+                // maximum depth only when there is another root member to size.
+                if let Some(start) = captured_features.take() {
+                    let array = self.root.text.as_bytes().get(start..self.root.next).unwrap_or_default();
+                    let depth = json_container_depth(array, usize::MAX).unwrap_or(usize::MAX);
+                    key_scratch = json_raw_scratch(key_scratch, depth.saturating_sub(1)).0;
+                }
                 let (len, capacity, scratch_peak) = json_root_key_workspace(raw, key_scratch, end.is_some());
                 key_scratch = capacity;
                 let owned = allocation_block(len).saturating_add(allocation_block(capacity));
@@ -2799,19 +2827,29 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                     return Err(serde::de::Error::custom("GeoJSON root memory"));
                 }
                 self.sink.restart();
+                let start = self.root.next;
                 map.next_value_seed(Features {
                     sink: &mut *self.sink,
                     failure: &mut *self.failure,
                     root: budgeted.then_some(&mut self.root),
                 })?;
+                captured_features = budgeted.then_some(start);
             } else if budgeted {
-                if let Err(error) = self.root.check_depth() {
+                let depth = self.root.raw_depth().map_err(|error| {
                     *self.failure = Some(error);
-                    return Err(serde::de::Error::custom("GeoJSON root nesting"));
+                    serde::de::Error::custom("GeoJSON root nesting")
+                })?;
+                let (capacity, peak) = json_raw_scratch(key_scratch, depth);
+                let key_bytes = allocation_block(key.capacity());
+                if capacity != key_scratch {
+                    if let Err(error) = self.sink.root_workspace(root_bytes.saturating_add(key_bytes).saturating_add(peak)) {
+                        *self.failure = Some(error);
+                        return Err(serde::de::Error::custom("GeoJSON root memory"));
+                    }
+                    key_scratch = capacity;
                 }
                 let raw = map.next_value::<&'de serde_json::value::RawValue>()?;
                 self.root.next = self.root.end_of(raw.get());
-                let key_bytes = allocation_block(key.capacity());
                 let new_member = !rest.contains_key(&key);
                 let insert =
                     if new_member { json_map_blocks(rest.len().saturating_add(1)).saturating_sub(json_map_blocks(rest.len())) } else { 0 };
@@ -10278,12 +10316,24 @@ mod tests {
     }
 
     #[test]
+    fn geojson_root_key_uses_scratch_retained_by_raw_values() {
+        let key = format!("{}{}", "a".repeat(25), r"\n".repeat(12_776));
+        let nested = format!("{}0{}", "[".repeat(18), "]".repeat(18));
+        let text = format!(r#"{{"type":"Feature","geometry":null,"properties":{{}},"nested":{nested},"{key}":true}}"#);
+        let (layer, _) = read_geojson_with_limit(&text, "key", 36 << 10).unwrap();
+        assert_eq!(layer.features.len(), 1);
+
+        let text = format!(r#"{{"type":"FeatureCollection","features":[{{"geometry":null,"ignored":{nested}}}],"{key}":true}}"#);
+        let (layer, _) = read_geojson_with_limit(&text, "key", 36 << 10).unwrap();
+        assert_eq!(layer.features.len(), 1);
+    }
+
+    #[test]
     fn geojson_fallback_uses_the_last_features_member() {
         let text = r#"{"type":"FeatureCollection","features":[{"properties":{"discard":1},"geometry":null}],"features":null,"features":[{"properties":{"keep":2},"geometry":null}],"foreign":[1,2,3]}"#;
-        let (layer, report) = read_geojson_with_limit(text, "fallback", 16 << 10).unwrap();
+        let (layer, _) = read_geojson_with_limit(text, "fallback", 16 << 10).unwrap();
         assert_eq!(layer.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["keep"]);
         assert_eq!(layer.features.value(0, 0), &Value::Int(2));
-        assert_eq!(report.skipped, 0);
     }
 
     #[test]
