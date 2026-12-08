@@ -623,11 +623,10 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
             }
             None => None,
         };
-        let styled = ["text", "fill", "outline", "width", "size", "fontSize", "bold", "italic", "align", "letterSpacing"]
-            .iter()
-            .any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
-        let answer = if styled {
-            restyle(s, p, Some((id, row)))?
+        let answer = if styled(p) {
+            let mut a = restyle(s, p, Some((id, row)))?;
+            a["moved"] = json!(usize::from(wrote));
+            a
         } else {
             // A move of no distance changes nothing: no step to undo, the project as saved.
             s.request_only = !wrote;
@@ -663,11 +662,7 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
         l.dataset.features.set_geometry(row, Some(g));
         l.touch_geometry();
         say_clamped(s, clamped, &plane);
-        // A null is no style, as `restyle` reads it: placed with only nulls, it is just placed.
-        let styled = ["text", "fill", "outline", "width", "size", "fontSize", "bold", "italic", "align", "letterSpacing"]
-            .iter()
-            .any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
-        if !styled {
+        if !styled(p) {
             return Ok(json!({"placed": 1}));
         }
     }
@@ -768,12 +763,12 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
         }
         copy.set(Some(k));
         let c_in = Coord::new(c.x + k, c.y);
-        let moved = (c.y.abs() <= limit)
+        let shifted = (c.y.abs() <= limit)
             .then(|| plane.to(c_in))
             .flatten()
             .and_then(|v| plane.back(Coord::new(v.x + dx, v.y + dy)))
             .filter(|n| n.y.abs() <= limit);
-        let Some(n) = moved else {
+        let Some(n) = shifted else {
             off.set(off.get().max(1));
             return c;
         };
@@ -834,6 +829,14 @@ fn into_world(lo: f64, x: f64) -> f64 {
 }
 
 /// Sets the style (and a text graphic's text) of one graphic, or else of the selected ones.
+/// Whether a style is given with an edit: a null is no style, as `restyle` reads it, so a graphic
+/// placed or moved with only nulls is just placed or moved.
+fn styled(p: &Value) -> bool {
+    ["text", "fill", "outline", "width", "size", "fontSize", "bold", "italic", "align", "letterSpacing"]
+        .iter()
+        .any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+}
+
 fn restyle(s: &mut Session, p: &Value, one: Option<(u32, usize)>) -> CmdResult {
     let (fill, outline) = (color(p, "fill")?, color(p, "outline")?);
     let text = ps(p, "text").map(|t| super::within("text", "a graphic's text", t, 2000)).transpose()?;

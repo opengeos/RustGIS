@@ -115,8 +115,10 @@ fn a_move_keeps_the_style_it_is_given_with() {
     let mut s = session();
     let g = add(&mut s, "rectangle", json!([[8.0, 46.0], [10.0, 47.0]]));
     let (before, depth) = (coords(&s, g), s.undo_depth());
-    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [9.5, 46.5]}, "fill": "#FF0000FF"}))
+    let r = s
+        .run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [9.5, 46.5]}, "fill": "#FF0000FF"}))
         .unwrap();
+    assert_eq!((r["moved"].as_u64(), r["styled"].as_u64()), (Some(1), Some(1)), "the answer says it moved: {r}");
     assert!(coords(&s, g).iter().zip(&before).all(|(b, a)| (b.x - a.x - 0.5).abs() < 1e-6), "moved by half a degree");
     assert_eq!(s.undo_depth(), depth + 1, "the move and the style are one step");
     let fill = s.map().layer(g.0).unwrap().dataset.features[g.1].attrs.clone();
@@ -236,7 +238,10 @@ fn a_shape_stored_past_180_is_not_torn_by_a_short_move_on_another_projection() {
     let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [0.0, 0.0], "to": [1.0, 0.0]}}));
     let after = coords(&s, g);
     let width = after.iter().map(|p| p.x).fold(f64::MIN, f64::max) - after.iter().map(|p| p.x).fold(f64::MAX, f64::min);
-    assert!(r.is_err() && (after.clone(), s.undo_depth()) == before, "{r:?} width {width}: {before:?} -> {after:?}");
+    assert!(
+        r.as_ref().is_err_and(|e| e.contains("draws the world once")) && (after.clone(), s.undo_depth()) == before,
+        "{r:?} width {width}: {before:?} -> {after:?}"
+    );
 }
 
 /// A plugin's step that handles the error of a move given with a refused style, and goes on, leaves
@@ -319,7 +324,7 @@ fn a_whole_turn_typed_in_decimals_is_no_distance_even_when_it_does_not_subtract_
     s.mark_saved();
     let before = (coords(&s, g), s.undo_depth());
     for (a, b) in [(153.8, 513.8), (160.9735, 520.9735), (159.7, 519.7), (157.69, 517.69), (155.140694, 515.140694)] {
-        assert!(f64::from(1u8) * (b - a) != 360.0, "{a} {b} subtract to exactly 360");
+        assert!(b - a != 360.0, "{a} {b} subtract to exactly 360");
         s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [a, 5.0], "to": [b, 5.0]}})).unwrap();
         assert_eq!((coords(&s, g), s.undo_depth()), before, "{a} {b}");
     }
