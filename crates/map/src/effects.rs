@@ -597,6 +597,12 @@ impl ClusterGrouping {
 
     /// Adds a point: the cluster it went to, or None for one with no place.
     pub fn add(&mut self, x: f64, y: f64) -> Option<usize> {
+        self.join(x, y, true)
+    }
+
+    /// Adds a point as [`add`](Self::add) does, but when `may_start` is false only to a cluster
+    /// there is: None for one that would start its own, which is left out of the grouping.
+    pub fn join(&mut self, x: f64, y: f64, may_start: bool) -> Option<usize> {
         if !(x.is_finite() && y.is_finite()) {
             return None;
         }
@@ -621,6 +627,9 @@ impl ClusterGrouping {
                     }
                 }
             }
+        }
+        if best.is_none() && !may_start {
+            return None;
         }
         Some(match best {
             Some((_, k)) => {

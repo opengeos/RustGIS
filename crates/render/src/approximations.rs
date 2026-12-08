@@ -487,7 +487,7 @@ pub(crate) fn grouping_left_out(name: &str, n: usize) {
         note(
             format!("{name}\0grouping"),
             format!(
-                "{name}: {n} of its points aren't clustered or displaced but drawn at their own place, as a frame groups only as many points as memory allows; filter or clip the layer to group them all"
+                "{name}: {n} of its points aren't clustered or displaced but drawn at their own place, as a frame groups only as many points as memory allows; filter or clip the layer to fewer points to group them all"
             ),
         );
     }

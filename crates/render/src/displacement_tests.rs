@@ -490,13 +490,15 @@ fn on_the_globe_a_group_by_the_antimeridian_reaches_no_further_than_its_symbols(
 fn points_past_the_groupings_memory_are_drawn_alone_and_said() {
     let centre = Rgba::rgb(20, 20, 220);
     let d = Displacement { distance: 20.0, centre: Some(centre), centre_size: 6.0, gap: 10.0, ..Displacement::default() };
-    // Two pairs: room for three points, so the second pair's last point isn't grouped.
+    // Two pairs: room for their two groups and three points, so the second pair's last point
+    // isn't kept.
     let mut m = points(&[-1.0, 1.0, 79.0, 81.0], d);
     let style = std::mem::size_of::<(Symbol, Vec<LineStroke>, f32, f32)>();
+    let room = 2 * effects::GROUP_BYTES + 3 * effects::DISPLACED_POINT_BYTES + style;
     approximations::take();
     let whole = render(&mut m.clone(), &view(10.0)).unwrap();
     assert!(like(at(&whole, (80.0, 0.0)), centre), "both pairs displaced: {:?}", at(&whole, (80.0, 0.0)));
-    effects::GROUPING_LIMIT.with(|c| c.set(Some(3 * 112 + style)));
+    effects::GROUPING_LIMIT.with(|c| c.set(Some(room)));
     let r = render(&mut m, &view(10.0));
     effects::GROUPING_LIMIT.with(|c| c.set(None));
     let r = r.unwrap();
@@ -504,4 +506,22 @@ fn points_past_the_groupings_memory_are_drawn_alone_and_said() {
     assert!(!like(at(&r, (80.0, 0.0)), centre), "the second pair drawn alone: {:?}", at(&r, (80.0, 0.0)));
     let notes = approximations::take();
     assert!(notes.iter().any(|n| n.contains("towns: 1 of its points aren't clustered or displaced")), "{notes:?}");
+}
+
+/// Past the grouping's memory a point joining a cluster there is still joins it (a cluster holds
+/// nothing a point), while one that would start a cluster is drawn alone; a point with no place
+/// (out of the projection's area) takes no room.
+#[test]
+fn past_the_groupings_memory_a_point_still_joins_its_cluster() {
+    let at = |x: f64| Geometry::Point(Coord::new(x, 0.0));
+    let shapes = [at(f64::NAN), at(0.0), at(1.0), at(0.5), at(100.0), at(2.0)];
+    let geoms: Vec<Option<&Geometry>> = shapes.iter().map(Some).collect();
+    let mut rows = vec![true; shapes.len()];
+    let mut c = effects::ClusterGroups::default();
+    effects::GROUPING_LIMIT.with(|l| l.set(Some(effects::GROUP_BYTES)));
+    c.add(&geoms, &mut rows, 5.0, None, |_| Rgba::rgb(0, 0, 0), |_| false);
+    effects::GROUPING_LIMIT.with(|l| l.set(None));
+    // The cluster at 0 takes the four points near it; the one at 100 would start another.
+    assert_eq!(rows, [true, false, false, false, true, false]);
+    assert_eq!(c.room.left_out(), 1);
 }
