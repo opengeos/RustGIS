@@ -2308,7 +2308,8 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                 if let Some(error) = scan.refused.take() {
                     return Err(error);
                 }
-                scan.direct.make_room(limit, scan.root_bytes.saturating_add(allocation_block(name.len())));
+                // The streaming deserializer has released its key scratch.
+                scan.direct.make_room(limit, geojson_object_bytes(&rest).saturating_add(allocation_block(name.len())));
                 if let DirectGeoJson::Building(columns) = &scan.direct
                     && !columns.fits_schema(&scan.summary.schema)
                 {
@@ -2337,7 +2338,7 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
                 finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)
             }
             Some(_) => {
-                drop(scan.direct);
+                drop(scan);
                 read_geojson_value_budget(Json::Object(rest), name, budget)
             }
             None => Err(DataError::Format("GeoJSON: missing \"type\"".into())),
@@ -2351,8 +2352,8 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
         // Not an object, or "features" not an array: read whole, as before.
         Err(GeoJsonStreamError::Syntax(error)) => {
             drop(error);
-            scan.check_limit(json_decode_workspace(text.as_bytes()))?;
-            drop(scan.direct);
+            drop(scan);
+            check_geojson_limit(limit, json_decode_workspace(text.as_bytes()), budget)?;
             read_geojson_value_budget(serde_json::from_str(text).map_err(|e| DataError::Format(format!("GeoJSON: {e}")))?, name, budget)
         }
     }
@@ -2599,14 +2600,20 @@ struct RootInput<'a> {
     next: usize,
 }
 
-impl RootInput<'_> {
-    fn next_value(&mut self) -> Option<()> {
+impl<'a> RootInput<'a> {
+    fn next_key(&self) -> Option<(&'a [u8], usize)> {
         let bytes = self.text.as_bytes();
         let key = self.next + bytes.get(self.next..)?.iter().position(|b| !b.is_ascii_whitespace() && !matches!(b, b'{' | b','))?;
         if bytes.get(key) != Some(&b'"') {
             return None;
         }
-        let end = json_string_end(bytes, key + 1)?;
+        let end = json_string_end(bytes, key + 1);
+        let raw = bytes.get(key + 1..end.map_or(bytes.len(), |end| end - 1))?;
+        Some((raw, end.unwrap_or(bytes.len())))
+    }
+
+    fn next_value(&mut self, end: usize) -> Option<()> {
+        let bytes = self.text.as_bytes();
         let colon = end + bytes.get(end..)?.iter().position(|b| !b.is_ascii_whitespace())?;
         if bytes.get(colon) != Some(&b':') {
             return None;
@@ -2675,6 +2682,47 @@ fn json_string_end(bytes: &[u8], mut at: usize) -> Option<usize> {
     None
 }
 
+/// Predicts the owned key and the reusable scratch of serde_json's slice reader.
+/// Unescaped strings borrow the input. An escaped key appends each literal run
+/// and decoded escape to its scratch vector, which also retains its prior capacity.
+fn json_root_key_workspace(mut raw: &[u8], mut capacity: usize) -> (usize, usize, usize) {
+    let mut peak = allocation_block(capacity);
+    let Some(mut escape) = raw.iter().position(|&b| b == b'\\') else {
+        return (raw.len(), capacity, peak);
+    };
+    let mut len = 0usize;
+    let mut append = |bytes: usize| {
+        len = len.saturating_add(bytes);
+        if len > capacity {
+            let next = len.max(capacity.saturating_mul(2)).max(8);
+            peak = peak.max(allocation_block(capacity).saturating_add(allocation_block(next)));
+            capacity = next;
+        }
+    };
+    let hex = |bytes: &[u8]| bytes.iter().try_fold(0_u32, |n, &b| char::from(b).to_digit(16).map(|digit| n * 16 + digit));
+    loop {
+        append(escape);
+        let tail = raw.get(escape + 1..).unwrap_or_default();
+        let (encoded, decoded) = if tail.first() == Some(&b'u') {
+            match tail.get(1..5).and_then(hex) {
+                Some(0xd800..=0xdbff) => (11, 4),
+                Some(cp) => (5, char::from_u32(cp).map_or(3, char::len_utf8)),
+                None => (5, 3),
+            }
+        } else {
+            (1, 1)
+        };
+        append(decoded);
+        raw = tail.get(encoded..).unwrap_or_default();
+        let Some(next) = raw.iter().position(|&b| b == b'\\') else {
+            append(raw.len());
+            break;
+        };
+        escape = next;
+    }
+    (len, capacity, peak)
+}
+
 impl<'de> serde::de::DeserializeSeed<'de> for Streamed<'_> {
     type Value = Map<String, Json>;
 
@@ -2693,18 +2741,36 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
     fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
         let mut rest = Map::new();
         let mut root_bytes = 0usize;
+        let mut key_scratch = 0usize;
         let budgeted = self.sink.budgets_root();
-        while let Some(key) = map.next_key::<String>()? {
+        loop {
+            let raw_key = budgeted.then(|| self.root.next_key()).flatten();
+            if let Some((raw, _)) = raw_key {
+                let (len, capacity, scratch_peak) = json_root_key_workspace(raw, key_scratch);
+                key_scratch = capacity;
+                let owned = allocation_block(len).saturating_add(allocation_block(capacity));
+                let peak = root_bytes.saturating_add(owned.max(scratch_peak));
+                if let Err(error) = self.sink.root_workspace(peak) {
+                    *self.failure = Some(error);
+                    return Err(serde::de::Error::custom("GeoJSON root key memory"));
+                }
+            }
+            let Some(key) = map.next_key::<String>()? else { break };
             if budgeted && let Err(error) = crate::progress::check() {
                 *self.failure = Some(error);
                 return Err(serde::de::Error::custom("cancelled"));
             }
-            if budgeted && self.root.next_value().is_none() {
+            if budgeted && raw_key.and_then(|(_, end)| self.root.next_value(end)).is_none() {
                 // Let serde report the malformed key separator before falling back.
                 map.next_value::<()>()?;
                 return Err(serde::de::Error::custom("GeoJSON root member"));
             }
             if key == "features" {
+                drop(key);
+                if budgeted && let Err(error) = self.sink.root_workspace(root_bytes.saturating_add(allocation_block(key_scratch))) {
+                    *self.failure = Some(error);
+                    return Err(serde::de::Error::custom("GeoJSON root memory"));
+                }
                 self.sink.restart();
                 map.next_value_seed(Features {
                     sink: &mut *self.sink,
@@ -2723,7 +2789,11 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                 let insert =
                     if new_member { json_map_blocks(rest.len().saturating_add(1)).saturating_sub(json_map_blocks(rest.len())) } else { 0 };
                 if let Err(error) = self.sink.root_workspace(
-                    root_bytes.saturating_add(key_bytes).saturating_add(insert).saturating_add(json_decode_workspace(raw.get().as_bytes())),
+                    root_bytes
+                        .saturating_add(allocation_block(key_scratch))
+                        .saturating_add(key_bytes)
+                        .saturating_add(insert)
+                        .saturating_add(json_decode_workspace(raw.get().as_bytes())),
                 ) {
                     *self.failure = Some(error);
                     return Err(serde::de::Error::custom("GeoJSON root memory"));
@@ -2737,7 +2807,7 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
                 if new_member {
                     root_bytes = root_bytes.saturating_add(key_bytes);
                 }
-                if let Err(error) = self.sink.root_workspace(root_bytes) {
+                if let Err(error) = self.sink.root_workspace(root_bytes.saturating_add(allocation_block(key_scratch))) {
                     *self.failure = Some(error);
                     return Err(serde::de::Error::custom("GeoJSON root memory"));
                 }
@@ -3703,16 +3773,26 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>) 
     let mut top = Map::new();
     let rows = match root.get("type").and_then(Json::as_str) {
         Some("FeatureCollection") => {
-            if let Some(crs) = root.get_mut("crs") {
-                top.insert("crs".to_string(), std::mem::take(crs));
+            let features = root.get_mut("features").map(std::mem::take);
+            if let Json::Object(mut members) = root {
+                members.retain(|name, _| name == "crs");
+                top = members;
             }
-            match root.get_mut("features").map(std::mem::take) {
+            match features {
                 Some(Json::Array(rows)) => rows,
                 _ => Vec::new(),
             }
         }
-        Some("Feature") => vec![root],
+        Some("Feature") => {
+            if let Some(feature) = root.as_object_mut() {
+                feature.retain(|key, _| matches!(key.as_str(), "geometry" | "properties"));
+            }
+            vec![root]
+        }
         Some(_) => {
+            if let Some(geometry) = root.as_object_mut() {
+                geometry.retain(|key, _| matches!(key.as_str(), "type" | "coordinates" | "geometries"));
+            }
             let mut feature = Map::new();
             feature.insert("type".into(), Json::String("Feature".into()));
             feature.insert("geometry".into(), root);
@@ -10104,6 +10184,36 @@ mod tests {
         let (layer, report) = read_geojson(&features, "deep feature").unwrap();
         assert!(layer.features.is_empty());
         assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn geojson_checks_root_keys_before_decoding_them() {
+        let long = "x".repeat(4096);
+        // A syntax error immediately after the key distinguishes a workspace refusal
+        // before asking serde for it from a check made while decoding the value.
+        let text = format!(r#"{{"{long}" false}}"#);
+        let error = read_geojson_with_limit(&text, "key", 1024).unwrap_err();
+        assert!(error.to_string().contains("memory budget"), "{error}");
+    }
+
+    #[test]
+    fn geojson_root_key_workspace_counts_decoded_escapes() {
+        let raw = r#"prefix\u0061\u00e9\u20ac\ud83d\udccd\\suffix"#;
+        let expected: String = serde_json::from_str(&format!(r#""{raw}""#)).unwrap();
+        let (len, capacity, growth) = json_root_key_workspace(raw.as_bytes(), 0);
+        assert_eq!(len, expected.len());
+        assert!(capacity >= len);
+        assert!(growth >= allocation_block(capacity));
+        assert_eq!(json_root_key_workspace(b"plain", capacity), (5, capacity, allocation_block(capacity)));
+    }
+
+    #[test]
+    fn geojson_fallback_uses_the_last_features_member() {
+        let text = r#"{"type":"FeatureCollection","features":[{"properties":{"discard":1},"geometry":null}],"features":null,"features":[{"properties":{"keep":2},"geometry":null}],"foreign":[1,2,3]}"#;
+        let (layer, report) = read_geojson_with_limit(text, "fallback", 16 << 10).unwrap();
+        assert_eq!(layer.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["keep"]);
+        assert_eq!(layer.features.value(0, 0), &Value::Int(2));
+        assert_eq!(report.skipped, 0);
     }
 
     #[test]
