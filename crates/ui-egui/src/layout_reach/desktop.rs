@@ -168,6 +168,9 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("pane Script, long script", vec![("ui.pane.script", Value::Null)], |a, _| a.ui.right == Some(RightPane::Script)));
     all.push(Surface::new("Script window", vec![("ui.script.window", json!({"detached": true}))], |a, _| a.workflow.script_window.out));
     all.push(Surface::new("table window", vec![table.clone(), ("ui.table.window", json!({"detached": true}))], |a, _| a.table.window.out));
+    all.push(Surface::new("layout window", vec![layout.clone(), ("ui.layout.window", json!({"detached": true}))], |a, _| {
+        a.layout.window.out && a.session.active_layout.is_some()
+    }));
     let open_assistant = || vec![("ui.pane.assistant", Value::Null)];
     all.push(Surface::new("assistant model and agents menu", open_assistant(), |a, _| {
         a.ui.right == Some(RightPane::Assistant) && !crate::agentthreads::in_pane(a)
@@ -202,7 +205,8 @@ fn surfaces() -> Vec<Surface> {
                 }
             }
             let scope = Scope::assistant(1, std::sync::Arc::new(Live));
-            let call = Call::command("share.exportLayer", json!({"layer":"Cities","path":"output.geojson"}));
+            // A full path: with the sample unsaved, a relative one is refused rather than asked (#3390).
+            let call = Call::command("share.exportLayer", json!({"layer":"Cities","path":std::env::temp_dir().join("output.geojson")}));
             if let Outcome::NeedsApproval(pending) = app.session.review(&scope, &call) {
                 ctx.data_mut(|d| d.insert_temp(Id::unique("connected_agent_approval_fixture"), pending.review().clone()));
             }

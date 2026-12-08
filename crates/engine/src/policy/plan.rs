@@ -340,6 +340,10 @@ pub(crate) struct Node {
     pub(super) targets: Vec<Target>,
     pub(super) places: Vec<Value>,
     pub(super) file_places: Option<Vec<std::path::PathBuf>>,
+    /// The file the call names ([`crate::cmd::Inputs::file_given`]).
+    pub(super) file_given: Option<std::path::PathBuf>,
+    /// Why `file_places` is `None` ([`crate::cmd::Inputs::unlisted`]).
+    pub(super) unlisted: crate::cmd::Unlisted,
     pub(super) display: ReviewDetail,
     pub(super) children: Vec<Node>,
     pub(super) item: Option<(&'static str, String, bool, Value)>,
@@ -427,6 +431,8 @@ struct Builder<'a> {
     outputs: std::collections::BTreeSet<(u64, String)>,
     table_outputs: std::collections::BTreeSet<String>,
     dataset_outputs: std::collections::BTreeMap<String, (u16, u64)>,
+    /// Whether the caller is an agent, for its relative paths ([`Session::given_paths`]).
+    agent: bool,
 }
 impl Session {
     /// Expands a bounded ordered plan and binds project/defaults, namespaces and private identities.
@@ -446,6 +452,7 @@ impl Session {
             outputs: Default::default(),
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
+            agent: scope.kind.is_agent(),
         };
         b.charge(&self.connections)?;
         let accounts = self.policy_accounts();
@@ -502,6 +509,7 @@ impl Session {
             outputs: Default::default(),
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
+            agent: self.policy_agent(),
         }
         .call(scope, call)
         .map_err(String::from)
@@ -523,6 +531,7 @@ impl Session {
             outputs: Default::default(),
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
+            agent: self.policy_agent(),
         }
         .command(id, params, 0)
         .map_err(String::from)
@@ -544,6 +553,7 @@ impl Session {
             outputs: Default::default(),
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
+            agent: self.policy_agent(),
         }
         .tool(name, params)
         .map_err(String::from)
@@ -581,6 +591,7 @@ impl<'a> Builder<'a> {
     }
     /// Shares execution parsing and whole-script refusal preflight with the approval planner.
     fn call(&mut self, scope: &Scope, call: &Call) -> Result<Node, PlanError> {
+        self.agent = scope.kind.is_agent();
         Ok(match &call.kind {
             CallKind::Command { id, params } => self.command(id, params, 0)?,
             CallKind::Script(script) => {
@@ -632,6 +643,8 @@ impl<'a> Builder<'a> {
             targets: Vec::new(),
             places: Vec::new(),
             file_places: None,
+            file_given: None,
+            unlisted: crate::cmd::Unlisted::Unknown,
             display: ReviewDetail { operation: String::new(), targets: Vec::new(), places: Vec::new() },
             children: Vec::new(),
             item: None,
@@ -672,6 +685,10 @@ impl<'a> Builder<'a> {
             return Ok(n);
         }
         let spec = *self.s.registry.get(id).ok_or_else(|| format!("unknown command '{id}'"))?;
+        // `~` and a relative path are resolved first, so the node's effects, its bound files and
+        // the access check all see the file the command will use (#3390).
+        let resolved = self.s.given_paths(self.agent, id, params)?;
+        let params = &*resolved;
         if self.strict && self.selection.names_changed && (spec.inputs.is_some() || params.get("map").is_some()) {
             return Err(
                 "a later map selector follows a rename whose namespace cannot be frozen; split the request or run it yourself".into()
@@ -914,7 +931,11 @@ impl<'a> Builder<'a> {
             if let Some(inputs) = selected {
                 let inputs = match inputs {
                     Ok(inputs) => inputs,
-                    Err(_) if !self.strict => crate::cmd::Inputs::unresolved(),
+                    Err(e) if !self.strict => {
+                        let mut inputs = crate::cmd::Inputs::unresolved();
+                        inputs.unlisted = crate::cmd::Unlisted::Refused(e);
+                        inputs
+                    }
                     Err(e) => return Err(e.into()),
                 };
                 if self.strict && inputs.unresolved {
@@ -929,6 +950,17 @@ impl<'a> Builder<'a> {
                         self.charge(&path.to_string_lossy())?;
                     }
                     n.file_places = inputs.file_places;
+                    if let crate::cmd::Unlisted::Style { files: Some(files), .. } = &inputs.unlisted {
+                        for path in files {
+                            self.charge(&path.to_string_lossy())?;
+                        }
+                    }
+                }
+                // Why the files aren't listed holds for an unresolved call too (its resolver's
+                // refusal); a wired call's paths are known only when it runs.
+                if n.wires.is_empty() {
+                    n.file_given = inputs.file_given;
+                    n.unlisted = inputs.unlisted;
                 }
                 let uses_default = inputs.uses_default;
                 for name in inputs.future_layers {

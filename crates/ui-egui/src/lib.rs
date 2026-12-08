@@ -4271,6 +4271,11 @@ impl RustGisApp {
         if id == "table.open" {
             self.table.window.forward = true;
         }
+        // So does the layout's, the same layout opened again while it is in its window (another
+        // one opened brings it forward too: `layoutview::show_window`).
+        if id == "layout.activate" {
+            self.layout.window.forward = true;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.session.statistics_need_read_ahead(self.reads_off_frame);
         if rustgis_engine::cmd::surface::reads_in_place(&self.session, id, &params)
@@ -5112,6 +5117,11 @@ impl RustGisApp {
                 return Err(tl!("The attribute table goes to a window of its own only in the desktop interface.").to_string());
             }
             "ui.table.window" => detach::command::<table::Window>(self, p)?,
+            // The touch interface shows a layout in its own view, with no window for it.
+            "ui.layout.window" if self.chrome.is_some() => {
+                return Err(tl!("A layout goes to a window of its own only in the desktop interface.").to_string());
+            }
+            "ui.layout.window" => detach::command::<layoutview::Window>(self, p)?,
             // The Directions pane; with "from"/"to" (and "via", "mode"), opened on that route.
             "ui.pane.directions" if p.get("from").is_some() || p.get("to").is_some() => navui::open_with(self, p),
             "ui.pane.directions" => toggle_right(&mut self.ui, RightPane::Directions),
@@ -5288,7 +5298,10 @@ impl RustGisApp {
             // Adds a file as a drop or Add Data does: one holding several layers asks which (#934).
             "ui.addFile" => {
                 let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).ok_or("path is required")?;
-                return layerchooser::add_file(self, path);
+                // The file `layer.addData` will read (#3390), so the layers listed are that file's.
+                let given = json!({"path": path});
+                let path = self.session.command_paths("layer.addData", &given)["path"].as_str().unwrap_or(path).to_string();
+                return layerchooser::add_file(self, &path);
             }
             // Whether a file holding several layers asks which to add.
             "ui.askLayers" => {
@@ -8896,6 +8909,7 @@ impl RustGisApp {
         }
         scriptwindow::show(self, &ctx);
         table::show_window(self, &ctx);
+        layoutview::show_window(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);

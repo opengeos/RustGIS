@@ -638,6 +638,17 @@ pub trait FeatureSource: Send + Sync {
     ) -> Option<Result<Batch>> {
         None
     }
+    /// Like `visit_whole_rows`, with the available decoder workspace in bytes.
+    /// Query it again after emitting a row, because the column builder can grow.
+    #[doc(hidden)]
+    fn visit_whole_rows_with_workspace(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        _workspace_left: &dyn Fn() -> usize,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        self.visit_whole_rows(check_workspace, visit)
+    }
     /// Whether [`FeatureSource::visit_ids_chunks`] is available.
     fn visits_ids(&self) -> bool {
         false
@@ -1368,7 +1379,8 @@ fn read_whole_rows(
     let check_workspace = |scratch: usize| {
         if held.get().saturating_add(scratch) > budget { Err(too_large()) } else { Ok(()) }
     };
-    let result = src.visit_whole_rows(&check_workspace, &mut |row, decoder| {
+    let workspace_left = || budget.saturating_sub(held.get());
+    let result = src.visit_whole_rows_with_workspace(&check_workspace, &workspace_left, &mut |row, decoder| {
         builder.push(row.id, row.geometry, row.attrs, budget.saturating_sub(decoder), &too_large)?;
         held.set(builder.held_bytes());
         Ok(())
@@ -1409,9 +1421,9 @@ fn ext(path: &Path) -> String {
 /// with a note of a shift its WKT gives that the code doesn't apply (#1678). Text without a code is
 /// refused.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn given_epsg(given: &str) -> Result<(u16, Option<String>)> {
+pub(crate) fn given_epsg(given: &str) -> Result<(u16, Option<crate::loss::Note>)> {
     match Crs::parse(given) {
-        Ok(c) if c.epsg() > 0 => Ok((c.epsg(), crate::raster::wkt::unapplied_note(given, c).map(|note| format!("crs: {note}")))),
+        Ok(c) if c.epsg() > 0 => Ok((c.epsg(), crate::raster::wkt::unapplied_note(given, c).map(|note| note.prefixed("crs")))),
         _ => Err(DataError::Format(format!("'{given}': give the coordinate system as EPSG:<code>"))),
     }
 }
@@ -1445,7 +1457,7 @@ impl Reproject {
         Some(match declared(authority, code, wkt)? {
             Declared::Refused(e) => Err(DataError::Format(format!("{what}: {e}"))),
             Declared::LonLat { note, crs } => {
-                notes.push(format!("{what}: {note}"));
+                notes.push(note.prefixed(what));
                 Ok(Reproject::from_crs(crs.unwrap_or(Crs::LonLat), notes))
             }
         })
@@ -1795,7 +1807,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                 if wkt2.is_some() && named != wkt2 {
                     notes.extend(passed_over("its WKT1 definition"));
                 }
-                notes.extend(note.map(|n| format!("{what}: {n}")));
+                notes.extend(note.map(|n| n.prefixed(what)));
                 return Some(Ok(Reproject::from_crs(crs, notes)));
             }
             // Another body's system that can't be read: not returned here, as the definition path
@@ -1808,7 +1820,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                 }
                 // A grid the definition gives isn't applied by the code either (#1678).
                 if let Some(note) = named.and_then(|d| crate::raster::wkt::unapplied_note(d, crs)) {
-                    notes.push(format!("{what}: {note}"));
+                    notes.push(note.prefixed(what));
                 }
                 return Some(Ok(Reproject::from_crs(crs, notes)));
             }
@@ -1844,7 +1856,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
         }
         let crs = match read {
             Ok((crs, note)) => {
-                notes.extend(note.map(|n| format!("{what}: {n}")));
+                notes.extend(note.map(|n| n.prefixed(what)));
                 // An IAU code names another body's system, so an Earth definition read in its
                 // place is said.
                 if !crs.is_planetary()

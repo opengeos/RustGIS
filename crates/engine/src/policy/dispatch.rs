@@ -318,7 +318,7 @@ impl Session {
                         }
                         // An edit without a worker copies here, when it lands.
                         let result = match room.as_ref().filter(|room| room.count > 0) {
-                            Some(room) => room.copying(|| s.invoke(op, Txn::Own)),
+                            Some(room) => room.landing(|| s.invoke(op, Txn::Own)),
                             None => s.invoke(op, Txn::Own),
                         };
                         if result.is_ok()
@@ -440,6 +440,10 @@ impl Session {
             Some(Kind::Plugin { .. }) => Caller::Plugin,
             Some(Kind::Item { .. } | Kind::Peer) => Caller::Imported,
         }
+    }
+    /// Whether the active scope is an agent's ([`Kind::is_agent`]).
+    pub(crate) fn policy_agent(&self) -> bool {
+        self.policy.scopes.last().is_some_and(|s| s.kind.is_agent())
     }
     /// Only the native user scope may record executable-content provenance.
     pub(crate) fn policy_user(&self) -> bool {
@@ -659,7 +663,7 @@ impl Session {
                 let node = self.call_node(&self.scope(), call)?;
                 let decision = node.decision(self, &self.scope())?;
                 if self.policy.cursor.is_none() && decision != Decision::Allow {
-                    return Err("this operation needs your approval".into());
+                    return Err(super::decide::unasked(self, &self.scope(), &node, &DecisionContext::default()));
                 }
                 let node = self.admit(node)?;
                 // Its lines run nested: what they couldn't read as true or false is said here (#1600).
@@ -680,7 +684,7 @@ impl Session {
                 let node = self.call_node(&self.scope(), call)?;
                 let decision = node.decision(self, &self.scope())?;
                 if self.policy.cursor.is_none() && decision != Decision::Allow {
-                    return Err("this operation needs your approval".into());
+                    return Err(super::decide::unasked(self, &self.scope(), &node, &DecisionContext::default()));
                 }
                 let node = self.admit(node)?;
                 self.with_node(node, |_| Ok(Value::Null))
@@ -698,8 +702,10 @@ impl Session {
                 Op::Adapter("script") => Call::script(node.params.get("script").and_then(Value::as_str).ok_or("script is required")?),
                 _ => return Err("this operation's steps cannot be planned".into()),
             };
-            if self.plan_assistant_workflow(&scope, &call, &context)?.is_some_and(|(_, decision)| decision != Decision::Allow) {
-                return Err("this operation needs your approval".into());
+            if let Some((plan, decision)) = self.plan_assistant_workflow(&scope, &call, &context)?
+                && decision != Decision::Allow
+            {
+                return Err(super::decide::unasked(self, &scope, &plan.root, &context));
             }
         }
         let current_sources = self
@@ -853,7 +859,7 @@ impl Session {
             *at += 1;
             node = expected.clone();
         } else if decision != Decision::Allow {
-            return Err("this operation needs your approval".into());
+            return Err(super::decide::unasked(self, &scope, &node, &context));
         }
         // Plugins reach only the internet: so does every command one runs that connects.
         if node.effects.contains(super::Effect::Network) {
@@ -944,6 +950,9 @@ impl Session {
     }
     /// [`Self::authorize`] before the extension check.
     fn authorize_unchecked(&mut self, id: &str, params: &Value) -> Result<Authorized<CommandOp>, String> {
+        // The command runs on the paths its node was checked with ([`Session::given_paths`]).
+        let resolved = self.given_paths(self.policy_agent(), id, params)?;
+        let (given, params) = (params, &*resolved);
         if let Some(id_of_run) = params.get("ran").and_then(Value::as_u64)
             && let Some(c) = self.raster_results.iter().find(|(n, _)| *n == id_of_run).and_then(|(_, m)| m.continuation.clone())
         {
@@ -951,7 +960,12 @@ impl Session {
             if id != c.node.id() {
                 return Err("that run made another command's raster".into());
             }
-            if params.as_object().is_none_or(|p| p.iter().any(|(key, value)| key != "ran" && c.node.params.get(key) != Some(value))) {
+            if params.as_object().is_none_or(|p| {
+                p.iter().any(|(key, value)| {
+                    // As given too: a relative path resolves elsewhere once the project is saved mid-run.
+                    key != "ran" && c.node.params.get(key) != Some(value) && c.node.params.get(key) != given.get(key)
+                })
+            }) {
                 return Err("the raster completion's command or parameters changed".into());
             }
             let mut original = c.node.params.clone();
@@ -1363,6 +1377,8 @@ impl Session {
             targets: Vec::new(),
             places: Vec::new(),
             file_places: None,
+            file_given: None,
+            unlisted: crate::cmd::Unlisted::Unknown,
             display: Default::default(),
             children: Vec::new(),
             item: None,
