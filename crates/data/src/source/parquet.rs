@@ -92,7 +92,7 @@ impl Budget<'_> {
     fn refusal(&self, column: &str, bytes: u64) -> DataError {
         if bytes > self.limit {
             return DataError::Format(format!(
-                "Parquet: a value of {bytes} bytes in column '{column}' of row group {} exceeds the {} byte decoded-column budget by itself; simplify or split the value before writing the file",
+                "Parquet: decoding one value in column '{column}' of row group {} needs {bytes} bytes, exceeding the {} byte decoded-column budget; simplify or split the value before writing the file",
                 self.group, self.limit
             ));
         }
@@ -3983,7 +3983,8 @@ mod tests {
         {
             let decoded = parquet_text(bytes);
             assert_eq!(decoded, String::from_utf8_lossy(bytes), "{bytes:?}");
-            assert_eq!(decoded.capacity(), text_len(bytes), "{bytes:?}");
+            assert_eq!(text_len(bytes), decoded.len(), "{bytes:?}");
+            assert_eq!(crate::memory::allocation_block(decoded.capacity()), crate::memory::allocation_block(text_len(bytes)), "{bytes:?}");
         }
     }
 

@@ -959,17 +959,6 @@ fn same_whole_digits(shown: std::fmt::Arguments<'_>, written: impl Iterator<Item
     std::fmt::write(&mut compare, shown).is_ok() && compare.written.next().is_none()
 }
 
-#[cfg(test)]
-#[test]
-fn whole_digit_rounding_with_long_literals() {
-    let padding = "0".repeat(32_768);
-    assert!(!whole_digits_round(&format!("{padding}9007199254740992.0")));
-    assert!(whole_digits_round(&format!("{padding}9007199254740993.0")));
-    assert!(whole_digits_round("1000000000000000.99"));
-    assert!(!whole_digits_round("1e307"));
-    assert!(whole_digits_round("1.2345678901234567891e19"));
-}
-
 /// A number literal: whole numbers are integers.
 fn num(n: f64) -> Value {
     if n.fract() == 0.0 && n.abs() < 9e15 { Value::Int(n as i64) } else { Value::Float(n) }

@@ -6253,9 +6253,7 @@ fn parquet_value_over_the_whole_budget_is_not_met_by_smaller_row_groups() {
     let error = one.read(&whole).unwrap_err().to_string();
     let text_bytes = crate::memory::allocation_block(1200) as u64;
     assert!(
-        error.contains("column 'label'")
-            && error.contains(&format!("a value of {text_bytes} bytes"))
-            && error.contains("simplify or split"),
+        error.contains("column 'label'") && error.contains(&format!("needs {text_bytes} bytes")) && error.contains("simplify or split"),
         "{error}"
     );
     assert!(!error.contains("smaller row groups"), "{error}");

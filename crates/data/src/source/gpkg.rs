@@ -703,7 +703,7 @@ impl FeatureSource for GpkgSource {
     /// Cancel between them.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         let chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
-        self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks))
+        self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks), None)
     }
 
     fn visit_whole_rows(
@@ -711,12 +711,26 @@ impl FeatureSource for GpkgSource {
         check_workspace: &dyn Fn(usize) -> Result<()>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }))
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, None))
+    }
+
+    fn visit_whole_rows_with_workspace(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left)))
     }
 }
 
 impl GpkgSource {
-    fn visit_rows(&self, extent: Option<Extent>, mut sink: super::chunk_memory::ReadRows<'_>) -> Result<Batch> {
+    fn visit_rows(
+        &self,
+        extent: Option<Extent>,
+        mut sink: super::chunk_memory::ReadRows<'_>,
+        workspace_left: Option<&dyn Fn() -> usize>,
+    ) -> Result<Batch> {
         let Some((path, id)) = &self.file else { return Err(DataError::Format("GeoPackage: no file to read".into())) };
         let same_file = || {
             // A missing file is an error of its own, not a replacement.
@@ -772,7 +786,7 @@ impl GpkgSource {
         let width = self.info.fields.len();
         let mut out = Batch { complete: true, ..Batch::default() };
         let counts = sink.reserve_counts(width, [&mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8], cache_bytes)?;
-        let guarded = workspace.is_some() && has_stored_rows(&conn, &self.table, &self.geom)?;
+        let guarded = workspace.is_some() && can_guard_row_lengths(&conn, &self.table, &self.geom)?;
         if let Some(check) = workspace {
             let names = self
                 .info
@@ -800,11 +814,30 @@ impl GpkgSource {
             // per-field buffers, and for UTF-16 text and its UTF-8 conversion overlapping.
             let copies = if encoding.eq_ignore_ascii_case("utf-8") { 1usize } else { 3 };
             row_bound = page_bytes.saturating_mul(copies).saturating_add(width.saturating_add(2).saturating_mul(64));
-            // The query evaluates the guard before fetching large cells. SQLite's
-            // octet_length() on a stored column reads its length from the record header.
-            // CASE skips those expressions while the logical database size fits.
-            sql.push_str(" WHERE CASE WHEN rustgis_file_fits() THEN 1 ELSE rustgis_row_fits(");
-            let cols = self.pk.as_deref().into_iter().chain([self.geom.as_str()]).chain(self.info.fields.iter().map(|f| f.name.as_str()));
+            // SQLite reads the length of stored text and blobs from the record header.
+            // A cheap upper bound usually fits. Near the limit use the exact charge so
+            // numeric values and short allocations do not cause a false refusal.
+            let cols = self
+                .pk
+                .as_deref()
+                .filter(|_| !matches!(self.row_order, RowOrder::Key))
+                .into_iter()
+                .chain([self.geom.as_str()])
+                .chain(self.info.fields.iter().map(|f| f.name.as_str()));
+            let _ = write!(
+                sql,
+                " WHERE CASE WHEN rustgis_file_fits() THEN 1 WHEN rustgis_row_has_room({} + {copies} * (",
+                32usize.saturating_mul(width.saturating_add(2))
+            );
+            for (i, name) in cols.clone().enumerate() {
+                if i > 0 {
+                    sql.push_str(if i.is_multiple_of(32) { ") + (" } else { " + " });
+                } else {
+                    sql.push('(');
+                }
+                let _ = write!(sql, "coalesce(octet_length({}), 0)", quote(name));
+            }
+            sql.push_str("))) THEN 1 ELSE rustgis_row_fits(");
             for (i, name) in cols.enumerate() {
                 // Keep the depth below SQLite's expression depth limit for wide tables.
                 if i > 0 {
@@ -829,18 +862,33 @@ impl GpkgSource {
         drop(sql);
         let statement_bytes =
             |st: &rusqlite::Statement<'_>| usize::try_from(st.get_status(rusqlite::StatementStatus::MemUsed)).unwrap_or(0);
-        let mut statement = statement_bytes(&st);
+        // The guard uses a fixed stored-table statement in this read snapshot.
+        // MEMUSED walks its prepared program. Row cell buffers are measured separately.
+        let prepared_bytes = if guarded { statement_bytes(&st) } else { 0 };
+        // The fast length check can format numeric arguments in SQLite's registers.
+        // Bound that small workspace separately from actual column payloads.
+        let lengths = if guarded { 128usize.saturating_mul(width.saturating_add(2)) } else { 0 };
+        let fixed = cache_bytes.saturating_add(counts).saturating_add(prepared_bytes).saturating_add(lengths);
         let mut rows = st.query([]).map_err(err)?;
         crate::progress::begin(self.progress_total());
         loop {
             let preflight = |bytes: usize| {
                 if let Some(check) = workspace {
-                    check(cache_bytes.saturating_add(counts).saturating_add(statement).saturating_add(bytes))?;
+                    check(fixed.saturating_add(bytes))?;
                 }
                 Ok(())
             };
             if let Some(budget) = &budget {
-                budget.set_limit(row_bound, preflight)?;
+                if let Some(left) = workspace_left {
+                    let available = left();
+                    if available < fixed {
+                        preflight(0)?;
+                    }
+                    let available = available.saturating_sub(fixed);
+                    budget.limit.store(if row_bound <= available { usize::MAX } else { available }, Relaxed);
+                } else {
+                    budget.set_limit(row_bound, preflight)?;
+                }
             }
             let r = match rows.next() {
                 Ok(Some(r)) => r,
@@ -858,7 +906,7 @@ impl GpkgSource {
             crate::progress::step(1)?;
             let decoder = if let Some(check) = workspace {
                 let st = r.as_ref();
-                statement = statement_bytes(st);
+                let statement = if guarded { prepared_bytes } else { statement_bytes(st) };
                 let cells = (0..st.column_count()).fold(0usize, |bytes, col| {
                     let held = match r.get_ref(col) {
                         Ok(ValueRef::Text(s) | ValueRef::Blob(s)) => block(s.len()),
@@ -866,7 +914,7 @@ impl GpkgSource {
                     };
                     bytes.saturating_add(held)
                 });
-                let decoder = cache_bytes.saturating_add(statement).saturating_add(cells).saturating_add(counts);
+                let decoder = cache_bytes.saturating_add(statement).saturating_add(cells).saturating_add(counts).saturating_add(lengths);
                 let geometry = match r.get_ref(1) {
                     Ok(ValueRef::Blob(blob)) if !is_whole_empty_blob(blob) => {
                         split_blob(blob).map_or(0, |(_, body)| wkb::decode_workspace(body))
@@ -898,14 +946,24 @@ impl GpkgSource {
     }
 }
 
-/// The table's byte lengths can be obtained from record headers only for stored
-/// columns of an ordinary table. Views and generated columns use the existing
-/// accounting after SQLite returns the row. The attribute list comes from
-/// table_info, which already excludes generated columns.
-fn has_stored_rows(conn: &Connection, table: &str, geom: &str) -> Result<bool> {
+/// Only guard ordinary tables whose selected columns can be sized from record
+/// headers. A generated geometry uses the existing accounting after SQLite
+/// returns the row. The attribute list already excludes generated columns.
+fn can_guard_row_lengths(conn: &Connection, table: &str, geom: &str) -> Result<bool> {
+    // SQLite adds a real-affinity conversion after reading the column. This
+    // prevents typeof() and octet_length() from skipping its text/blob payload.
+    // Match SQLite's declared-type rules, including the precedence of INT, the
+    // text types and BLOB over REAL (sqlite.org/datatype3.html#determination_of_column_affinity).
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND name = ?1 COLLATE NOCASE AND type = 'table')
-                AND NOT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1) WHERE name = ?2 COLLATE NOCASE AND hidden != 0)",
+                AND NOT EXISTS(
+                    SELECT 1 FROM (SELECT name, hidden, upper(type) AS decl FROM pragma_table_xinfo(?1, 'main'))
+                    WHERE (name = ?2 COLLATE NOCASE AND hidden != 0)
+                       OR (hidden = 0
+                           AND (instr(decl, 'REAL') > 0 OR instr(decl, 'FLOA') > 0 OR instr(decl, 'DOUB') > 0)
+                           AND instr(decl, 'INT') = 0 AND instr(decl, 'CHAR') = 0 AND instr(decl, 'CLOB') = 0
+                           AND instr(decl, 'TEXT') = 0 AND instr(decl, 'BLOB') = 0)
+                )",
         [table, geom],
         |row| row.get(0),
     )
@@ -925,6 +983,11 @@ impl SqliteRowBudget {
         let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY;
         let limit = Arc::clone(&state);
         conn.create_scalar_function("rustgis_file_fits", 0, flags, move |_| Ok(limit.limit.load(Relaxed) == usize::MAX)).map_err(err)?;
+        let room = Arc::clone(&state);
+        conn.create_scalar_function("rustgis_row_has_room", 1, flags, move |args| {
+            Ok(usize::try_from(args.get::<i64>(0)?).is_ok_and(|bytes| bytes <= room.limit.load(Relaxed)))
+        })
+        .map_err(err)?;
         let row = Arc::clone(&state);
         conn.create_scalar_function("rustgis_row_fits", 1, flags, move |args| {
             let bytes = usize::try_from(args.get::<i64>(0)?).unwrap_or(usize::MAX);
@@ -941,6 +1004,8 @@ impl SqliteRowBudget {
     /// `check` compares the requested workspace with the allowance left after
     /// accounting for the column builder. Find that remainder only when the file
     /// itself no longer bounds the next row within the available memory.
+    /// As the builder grows, that allowance can change even when SQLite's
+    /// statement and page-cache sizes stay the same.
     fn set_limit(&self, upper: usize, check: impl Fn(usize) -> Result<()>) -> Result<()> {
         check(0)?;
         let limit = if check(upper).is_ok() {
@@ -1961,7 +2026,10 @@ mod tests {
             }
             Ok(())
         };
-        let error = source.visit_whole_rows(&check, &mut |_, _| panic!("oversized row was returned")).unwrap().unwrap_err();
+        let error = source
+            .visit_whole_rows_with_workspace(&check, &|| 512 << 10, &mut |_, _| panic!("oversized row was returned"))
+            .unwrap()
+            .unwrap_err();
         assert_eq!(error.to_string(), crate::DataError::Format("row budget".into()).to_string());
         // The rejection includes the two SQLite text cells, before RustGIS
         // counts a second allocation per cell for the converted attributes.
@@ -1979,9 +2047,32 @@ mod tests {
              CREATE VIEW computed AS SELECT id AS rowid, geom FROM stored;",
         )
         .unwrap();
-        assert!(super::has_stored_rows(&conn, "stored", "geom").unwrap());
-        assert!(!super::has_stored_rows(&conn, "generated", "geom").unwrap());
-        assert!(!super::has_stored_rows(&conn, "computed", "geom").unwrap());
+        assert!(super::can_guard_row_lengths(&conn, "stored", "geom").unwrap());
+        assert!(!super::can_guard_row_lengths(&conn, "generated", "geom").unwrap());
+        assert!(!super::can_guard_row_lengths(&conn, "computed", "geom").unwrap());
+    }
+
+    #[test]
+    fn real_affinity_table_uses_existing_row_budget_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.gpkg");
+        let mut points = crate::Dataset::new("points", crate::GeometryType::Point, Vec::new());
+        points.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        super::write(&points, &path).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        // The fixture changes attributes only. The external writer has no spatial trigger functions.
+        writer.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false).unwrap();
+        writer.execute_batch("ALTER TABLE points ADD COLUMN amount FLOATING POINT;").unwrap();
+        assert!(super::can_guard_row_lengths(&writer, "points", "geom").unwrap());
+        writer
+            .execute_batch("ALTER TABLE points ADD COLUMN measure double precision; UPDATE points SET measure = zeroblob(262144);")
+            .unwrap();
+        assert!(!super::can_guard_row_lengths(&writer, "points", "geom").unwrap());
+        drop(writer);
+
+        let source = super::GpkgSource::open(&path, Some("points")).unwrap();
+        let (loaded, _) = super::super::materialize_up_to(&source, 4 << 20, "row budget").unwrap();
+        assert_eq!(loaded.features.len(), 1);
     }
 
     /// Inspection, opening and later traversal all retain the one uploaded database.
