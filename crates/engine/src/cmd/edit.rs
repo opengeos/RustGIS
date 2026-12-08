@@ -2282,7 +2282,7 @@ fn calculate_table(input: &Dataset, fi: usize, p: &Json) -> Result<(Dataset, Wri
     Ok((result, losses))
 }
 
-/// Estimate a layer calculation when its bindings do not require additional copies.
+/// Estimate a fixed-width layer calculation with bounded scratch and no binding copies.
 pub(crate) fn layer_calculation_bytes(
     layer: &rustgis_map::Layer,
     p: &Json,
@@ -2292,26 +2292,16 @@ pub(crate) fn layer_calculation_bytes(
     if layer.edit_versions().is_some() || layer.time.is_some() {
         return Ok(None);
     }
-    calculation_bytes(&layer.dataset, p, Some(&layer.selection), budget, below)
-}
-
-/// Memory for a fixed-width calculation whose evaluator scratch can be bounded.
-pub(crate) fn calculation_bytes(
-    ds: &Dataset,
-    p: &Json,
-    selection: Option<&[usize]>,
-    budget: &mut crate::undo_memory::Budget,
-    below: u64,
-) -> rustgis_data::Result<Option<u64>> {
+    let ds = &layer.dataset;
     let Some(field) = ps(p, "field").and_then(|name| field_in(&ds.fields, name).ok().flatten()) else { return Ok(None) };
     if ds.fields.get(field).is_none_or(|field| field.ty == FieldType::Text) {
         return Ok(None);
     }
-    let n = selection.filter(|rows| !rows.is_empty()).map_or(ds.features.len(), |rows| rows.len());
+    let n = if layer.selection.is_empty() { ds.features.len() } else { layer.selection.len() };
     let buffer = |item: usize| crate::undo_memory::block(n.saturating_mul(item));
     let rows = buffer(size_of::<usize>());
     let results = buffer(size_of::<(usize, Value)>());
-    let changes = if selection.is_some() { buffer(size_of::<super::design::Change<super::design::Before>>()) } else { 0 };
+    let changes = buffer(size_of::<super::design::Change<super::design::Before>>());
     let result_buffers = rows.saturating_add(results);
     let write_buffers = changes.saturating_add(results.max(rows));
     if (result_buffers.max(write_buffers) as u64) >= below {
@@ -2365,8 +2355,9 @@ fn calculation_scratch(ds: &Dataset, text: &str, below: u64) -> rustgis_data::Re
         return Ok(None);
     }
     if measure == Some(rustgis_data::Measure::Area) {
-        // If area validation fails, the legacy calculator may read a field or quoted text.
-        // Check its operand names without parsing another expression or validating areas here.
+        // If area validation fails, a field literally named "$area" can win in the legacy
+        // calculator, as in "$area + 1". Its value can be text. Check whether the legacy
+        // calculator can read every operand before granting the reduced estimate.
         let (lhs, _, rhs) = split_op(text);
         if std::iter::once(lhs).chain(rhs).all(|operand| {
             let operand = operand.trim();

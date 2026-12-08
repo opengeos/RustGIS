@@ -225,9 +225,7 @@ impl ReadAhead {
         let CommandOp::Registered { spec, params } = self.op.op() else { return Ok(()) };
         s.reclaim_rooms();
         // Heights retain no destination rows, and a layer calculation uses the selection at landing.
-        if self.work.as_ref().is_some_and(|work| super::surface::is_prepared_key(&work.key))
-            || layer_calculation_lands_inline(spec.id, params)
-        {
+        if self.work.as_ref().is_some_and(|work| super::surface::is_prepared_key(&work.key)) || is_layer_calculation(spec.id, params) {
             return Ok(());
         }
         let table = s.named_table(spec, params);
@@ -376,7 +374,7 @@ pub fn read_ahead(s: &mut Session, command: &str, p: &Value) -> Result<ReadAhead
 }
 
 /// Layer calculations have no worker and use the selection from the live layer at landing.
-pub(crate) fn layer_calculation_lands_inline(command: &str, params: &Value) -> bool {
+pub(crate) fn is_layer_calculation(command: &str, params: &Value) -> bool {
     command == "edit.calculateField" && params.get("table").is_none_or(Value::is_null)
 }
 

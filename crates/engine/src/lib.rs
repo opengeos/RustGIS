@@ -771,8 +771,6 @@ pub(crate) struct RoomMade {
     name: String,
     /// The copy, counted as held while a background edit runs ([`undo_memory::Budget::reserve`]).
     pub(crate) copy: u64,
-    /// Whether a deferred worker used the reduced Calculate Field estimate.
-    reduced_calculation: bool,
     /// The prepared column still held when a versioned layer's Add Field lands.
     prepared_column_bytes: u64,
     /// The history when the steps were set aside ([`Session::history_stamp`]).
@@ -2578,7 +2576,7 @@ impl Session {
         let edit_layer = layer_id.and_then(|id| self.project.map().layer(id)).filter(|l| !l.is_streamed());
         let calculation = |budget: &mut undo_memory::Budget, below| {
             // The Undo snapshot clones design data even for layers the calculation does not edit.
-            if id == "edit.calculateField"
+            if cmd::reads::is_layer_calculation(id, params)
                 && self
                     .project
                     .maps
@@ -2586,12 +2584,7 @@ impl Session {
                     .chain(self.project.offline_areas.iter().map(|area| &area.data))
                     .all(|map| map.layers.iter().all(|layer| layer.design.is_empty()))
             {
-                match table {
-                    Some(t) => {
-                        self.project.table(t).map_or(Ok(None), |t| cmd::edit::calculation_bytes(&t.dataset, params, None, budget, below))
-                    }
-                    None => edit_layer.map_or(Ok(None), |l| cmd::edit::layer_calculation_bytes(l, params, budget, below)),
-                }
+                edit_layer.map_or(Ok(None), |layer| cmd::edit::layer_calculation_bytes(layer, params, budget, below))
             } else {
                 Ok(None)
             }
@@ -2623,7 +2616,6 @@ impl Session {
                 slot: std::sync::Arc::new(std::sync::Mutex::new(aside)),
                 name,
                 copy,
-                reduced_calculation: copy < full_copy,
                 prepared_column_bytes,
                 stamp: self.history_stamp(),
             })),

@@ -1651,42 +1651,25 @@ mod tests {
 
     #[test]
     fn calculate_field_fits_without_room_for_a_row_copy() {
-        use crate::cmd::reads::read_ahead;
-        for table in [false, true] {
-            let mut s = session(64 << 10);
-            let mut layer = s.map_mut().layers.pop().unwrap();
-            layer.dataset.ensure_field("score", FieldType::Double);
-            let before = layer.dataset.features.clone();
-            let mut params = if table {
-                json!({"table": s.project.add_table(layer.dataset)})
-            } else {
-                s.map_mut().add_layer(layer);
-                json!({"layer": "rows"})
-            };
-            let held = s.undo_memory.held(&s.project, &[], &[]);
-            s.undo_memory.memory = Some(((held + (16 << 10)) * 4).div_ceil(3) + 4);
-            let full_copy = s.undo_memory.rows_bytes(&before);
-            let usable = rustgis_data::memory::usable(s.undo_memory.memory).unwrap();
-            assert!(held + full_copy > usable);
-            s.undo_memory.limit = 1 << 30;
-            params["field"] = json!("score");
-            params["expression"] = json!("5 / 2.0");
-            if table {
-                let ahead = read_ahead(&mut s, "edit.calculateField", &params).unwrap().refresh_table_input(&mut s).unwrap();
-                s.finish_read(ahead.run(&rustgis_analysis::control::Control::stoppable()).unwrap()).unwrap();
-            } else {
-                s.run("edit.calculateField", &params).unwrap();
-            }
-            let features = |s: &Session| {
-                if table { s.project.tables[0].dataset.features.clone() } else { s.map().layers[0].dataset.features.clone() }
-            };
-            assert_eq!(features(&s).value(0, 1), &Value::Float(2.5));
-            assert!(std::ptr::eq(features(&s).value(0, 0), before.value(0, 0)));
-            s.run("edit.undo", &json!({})).unwrap();
-            assert!(features(&s).shares(&before));
-            s.run("edit.redo", &json!({})).unwrap();
-            assert_eq!(features(&s).value(0, 1), &Value::Float(2.5));
-        }
+        let mut s = session(64 << 10);
+        let layer = &mut s.map_mut().layers[0];
+        let field = layer.dataset.ensure_field("score", FieldType::Double);
+        let before = layer.dataset.features.clone();
+        let held = s.undo_memory.held(&s.project, &[], &[]);
+        let usable = held + (16 << 10);
+        assert!(held + s.undo_memory.rows_bytes(&before) > usable);
+        s.undo_memory.memory = Some((usable * 4).div_ceil(3));
+        s.undo_memory.limit = 1 << 30;
+        let params = json!({"layer": "rows", "field": "score", "expression": "5 / 2.0"});
+        s.run("edit.calculateField", &params).unwrap();
+
+        let features = &s.map().layers[0].dataset.features;
+        assert_eq!(features.value(0, field), &Value::Float(2.5));
+        assert!(std::ptr::eq(features.value(0, 0), before.value(0, 0)));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(s.map().layers[0].dataset.features.shares(&before));
+        s.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Float(2.5));
     }
 
     #[test]
@@ -1730,33 +1713,34 @@ mod tests {
     }
 
     #[test]
-    fn calculate_field_rechecks_project_design_when_the_table_edit_lands() {
+    fn calculate_field_table_checks_the_full_copy_only_before_work() {
         use crate::cmd::reads::{read_ahead, read_land};
         use rustgis_analysis::control::Control;
 
         let mut s = session(64 << 10);
-        let mut table = s.map().layers[0].dataset.clone();
-        let field = table.ensure_field("score", FieldType::Double);
-        let table = s.project.add_table(table);
-        s.map_mut().layers[0].dataset.ensure_field("kind", FieldType::Integer);
-        let before = s.project.table(table).unwrap().dataset.features.clone();
-        let held = s.undo_memory.held(&s.project, &s.undo, &s.redo);
-        let usable = held + (16 << 10);
-        assert!(held + s.undo_memory.rows_bytes(&before) > usable);
-        s.undo_memory.memory = Some((usable * 4).div_ceil(3));
+        let mut dataset = s.map_mut().layers.pop().unwrap().dataset;
+        let field = dataset.ensure_field("score", FieldType::Double);
+        let before = dataset.features.clone();
+        let table = s.project.add_table(dataset);
+        let held = s.undo_memory.held(&s.project, &[], &[]);
+        let full_copy = s.undo_memory.rows_bytes(&before);
+        let tight = ((held + (16 << 10)) * 4).div_ceil(3);
+        assert!(rustgis_data::memory::usable(Some(tight)).unwrap() < held + full_copy);
+        s.undo_memory.memory = Some(tight);
         s.undo_memory.limit = 1 << 30;
         let p = json!({"table": table, "field": "score", "expression": "2.5"});
+        let err = read_ahead(&mut s, "edit.calculateField", &p).unwrap().refresh_table_input(&mut s).err().unwrap();
+        assert!(err.contains("the edit copies its rows"), "{err}");
+
+        s.undo_memory.memory = Some(((held + full_copy) * 4).div_ceil(3));
         let ahead = read_ahead(&mut s, "edit.calculateField", &p).unwrap().refresh_table_input(&mut s).unwrap();
         assert!(ahead.reads());
         let read = ahead.run(&Control::stoppable()).unwrap();
-
-        let design = json!({"layer": "rows", "field": "kind", "subtypes": [{"code": 1, "name": "one"}], "symbolize": false});
-        s.run("data.subtypes", &design).unwrap();
-        let err = read_land(&mut s, read).unwrap_err();
-        assert!(err.contains("the edit copies its rows"), "{err}");
+        // The worker's result is ready. Landing must not try to admit another full edit.
+        s.undo_memory.memory = Some(tight);
+        read_land(&mut s, read).unwrap();
         let features = &s.project.table(table).unwrap().dataset.features;
-        assert!(features.shares(&before));
-        assert_eq!(features.value(0, field), &Value::Null);
+        assert_eq!(features.value(0, field), &Value::Float(2.5));
         assert_eq!(s.undo_depth(), 1);
         assert_eq!(s.undo_memory.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
@@ -1854,10 +1838,8 @@ mod tests {
         let redo_depth = s.redo.len();
         assert_eq!((depth, redo_depth), (2, 1));
 
-        // The calculation fits alongside history, but the legacy full row charge does not.
         let held = s.undo_memory.held(&s.project, &s.undo, &s.redo);
-        let usable = held + (16 << 10);
-        assert!(held + s.undo_memory.rows_bytes(&before) > usable);
+        let usable = held + s.undo_memory.rows_bytes(&before);
         s.undo_memory.memory = Some((usable * 4).div_ceil(3));
         let p = json!({"table": "calc", "field": "n", "expression": "n + 1"});
         let ahead = read_ahead(&mut s, "edit.calculateField", &p).unwrap().refresh_table_input(&mut s).unwrap();

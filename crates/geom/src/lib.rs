@@ -664,12 +664,13 @@ fn pole_sine(lat1: f64, lat2: f64) -> Option<f64> {
 /// estimate. With full turns, the outer step list and the ambiguity check's list can both
 /// remain live while the authalic calculation builds another list and its candidates.
 pub fn wgs84_ring_scratch_bytes(vertices: usize, block: impl Fn(usize) -> usize) -> usize {
+    const LIVE_STEP_LISTS: usize = 3;
     if vertices < 3 {
         return 0;
     }
     let steps = block(vertices.saturating_mul(size_of::<(f64, bool)>()));
     let candidates = block(vertices.saturating_mul(size_of::<(f64, Option<f64>)>()));
-    steps.saturating_mul(3).saturating_add(candidates)
+    steps.saturating_mul(LIVE_STEP_LISTS).saturating_add(candidates)
 }
 
 fn ring_has_short_lon_steps(ring: &[Coord]) -> bool {
