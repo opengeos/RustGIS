@@ -2779,7 +2779,8 @@ fn put_cells<T: Sync, const N: usize>(
 
 /// [`write`] (or with `every`, [`write_all`]). Whether a single 8-bit band's cells are all bytes
 /// is one look over the band, on several threads, with no look at Cancel inside it: Cancel is
-/// looked at after it, and between strips as they are written.
+/// checked after it. The writing thread checks Cancel at each strip, including when workers
+/// prepare the strips in parallel.
 fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write + std::io::Seek)) -> Result<()> {
     use super::cogwrite::{Sample, Strips, few_classes, geo_entries};
     // A scan's place is only where it was laid on the view: not coordinates to write into a file.
@@ -2881,9 +2882,6 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
                 super::cogwrite::write_strips(image(&all, $kind, extras)?, out, |rows, buf| {
                     let width = w as usize;
                     for i in rows.start * width..rows.end * width {
-                        if i % (1 << 20) == 0 {
-                            crate::progress::check()?;
-                        }
                         for (bi, band) in r.bands.iter().enumerate() {
                             let value = $sample(bi, band.data.get(i).copied().unwrap_or(f32::NAN));
                             buf.extend_from_slice(&$le(value));

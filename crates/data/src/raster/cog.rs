@@ -295,10 +295,15 @@ impl Layout {
 
     /// Whether opening a window can expose band metadata omitted by the tile layer.
     pub fn has_tile_band_metadata(&self) -> bool {
+        let alpha = self.color.alpha(self.bands).map(|(index, _)| index + 1);
+        let palette = matches!(self.color, ColorHint::Palette(_));
         self.described.iter().chain(self.sidecar.as_deref()).any(|pam| {
             pam.bands.iter().any(|b| {
                 (1..=self.bands).contains(&b.band)
-                    && (b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some() || b.rgb_channel().is_some())
+                    && (b.description.is_some()
+                        || !b.categories.is_empty()
+                        || b.wavelength.is_some()
+                        || (b.rgb_channel().is_some() && b.accepts_colour(&self.color, palette, alpha)))
             })
         })
     }
@@ -1761,6 +1766,20 @@ pub(crate) mod tests {
             .unwrap();
             layout.sidecar = Some(Arc::new(sidecar));
             assert_eq!(layout.has_tile_band_metadata(), available);
+        }
+    }
+
+    #[test]
+    fn tile_metadata_notice_requires_a_role_the_window_can_apply() {
+        let file = example_with(&Example { size: 64, tile: 16, bands: 4, photometric: 2, alpha: true, ..Example::default() });
+        let (_, mut layout) = layout_of(&file);
+        for (band, extra, recoverable) in [(4, "", false), (3, "", true), (4, "<Description>Mask</Description>", true)] {
+            let sidecar = super::super::pam::parse(&format!(
+                r#"<PAMDataset><PAMRasterBand band="{band}"><ColorInterp>Red</ColorInterp>{extra}</PAMRasterBand></PAMDataset>"#
+            ))
+            .unwrap();
+            layout.sidecar = Some(Arc::new(sidecar));
+            assert_eq!(layout.has_tile_band_metadata(), recoverable, "only metadata the window can apply is recoverable");
         }
     }
 
