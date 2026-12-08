@@ -1247,9 +1247,11 @@ any part of an aerial photo, or a line glows on a dark basemap. It is drawn just
 and over its drop shadow, each cast from the layer's own features, and everything said above of
 the shadow holds for it: labels cast none, the layer's transparency, blend and mask apply to it,
 a PDF or SVG keeps it as one more picture under the layer's vectors, and features just outside the
-map's edge cast theirs onto it. A see-through layer is widened at its own opacity; a part of it
-fainter than half its most opaque one (a line thinner than half a pixel) is blurred but not
-widened. When there isn't memory for one of them, the layer is drawn without both, and the frame
+map's edge cast theirs onto it. What is drawn at a quarter of full opacity or more is widened as
+an opaque feature is, and the glow under it is no stronger than it. Fainter parts (a fill under a
+quarter of full opacity, a line thinner than a quarter of a pixel) are blurred but not widened, and
+within the spread of a stronger part (a faint fill inside an opaque outline) the glow under them
+is as strong as round that part. When there isn't memory for one of them, the layer is drawn without both, and the frame
 says so. `layer.glow` sets it (`spread`, `blur`, `color`, `opacity`; `"off": true` removes it, and
 clears one saved with a raster layer, which casts none).
 

@@ -22,8 +22,9 @@
 //! what the layer drew, moved, widened and grown by the blur, as far as the blur reaches past the
 //! map: an `f32` alpha grid (4 bytes a pixel) and the picture, cut to the map (4 more); a glow's
 //! spread takes a second `f32` grid (4 bytes a pixel) before the picture is made. For a layer
-//! covering the whole frame that is about two frame-sized pictures more for each, held while the
-//! layer is drawn; each is reserved without aborting.
+//! covering the whole frame that is about two frame-sized pictures more, and three with both (the
+//! glow's picture held while the shadow is worked out, counted against the shadow's grid), held
+//! while the layer is drawn; each is reserved without aborting.
 
 use rustgis_map::Rgba;
 use rustgis_map::effects::{DropShadow, OuterGlow};
@@ -114,8 +115,14 @@ pub(crate) fn under(target: &mut Canvas, b: impl Into<Beneath>, ppp: f32) -> boo
     // Both or neither: once one can't be cast, the other isn't worked out.
     let cast_all = |drawn: &Pixmap| {
         let mut all = Vec::new();
+        // A picture cast is held while the next is worked out: its pixels (4 bytes, half a cell
+        // of the grid's 8) come out of the next grid's share.
+        let (limit, mut held) = (grid_limit(), 0usize);
         for s in b.casts() {
-            let c = cast(drawn, s, ppp, pad);
+            let c = cast_within(drawn, s, ppp, pad, limit.saturating_sub(held / 2));
+            if let Cast::Shadow { pixmap, .. } = &c {
+                held = held.saturating_add((pixmap.width() as usize).saturating_mul(pixmap.height() as usize));
+            }
             let stop = matches!(c, Cast::NoMemory);
             all.push(c);
             if stop {
@@ -210,7 +217,7 @@ fn reach(s: Spec, ppp: f32) -> i64 {
     widened + blur_reach(s.blur, ppp).1
 }
 
-/// What [`cast`] makes.
+/// What [`cast_within`] makes.
 pub(crate) enum Cast {
     /// The shadow's picture, to be drawn with its top left at (`x`, `y`) on the canvas.
     Shadow {
@@ -223,13 +230,20 @@ pub(crate) enum Cast {
     NoMemory,
 }
 
+/// [`cast_within`] on a grid of at most [`grid_limit`] cells.
+#[cfg(test)]
+pub(crate) fn cast(drawn: &Pixmap, s: impl Into<Spec>, ppp: f32, pad: Pad) -> Cast {
+    cast_within(drawn, s, ppp, pad, grid_limit())
+}
+
 /// What `drawn` (a layer's picture) casts: its alpha moved by the offset, widened by the spread
 /// ([`widen`]), blurred over the blur and painted in the colour at its opacity, `ppp` pixels to a
-/// point, on a picture cut to where it falls on the canvas. It is blurred before being cut, so a
+/// point, on a picture cut to where it falls on the canvas, worked out on a grid of at most `limit`
+/// cells (else [`Cast::NoMemory`]). It is blurred before being cut, so a
 /// shadow moved off the canvas still spreads back onto it. Settings out of range (a file edited
 /// by hand) are drawn held to it ([`DropShadow::drawn`], [`OuterGlow::drawn`]). The map is `drawn`
 /// but for `pad` around it ([`Pad`]): what is drawn there casts onto the map, cut to the map.
-pub(crate) fn cast(drawn: &Pixmap, s: impl Into<Spec>, ppp: f32, pad: Pad) -> Cast {
+fn cast_within(drawn: &Pixmap, s: impl Into<Spec>, ppp: f32, pad: Pad, limit: usize) -> Cast {
     let s = s.into();
     let [r, g, b, a] = s.color.0;
     let strength = s.opacity as f32 * f32::from(a) / 255.0;
@@ -261,7 +275,7 @@ pub(crate) fn cast(drawn: &Pixmap, s: impl Into<Spec>, ppp: f32, pad: Pad) -> Ca
     let mut alpha: Vec<f32> = Vec::new();
     // Past what memory allows (a large picture with a wide blur), it isn't worked out: the layer
     // is drawn without it, and that is said.
-    if bw.checked_mul(bh).is_none_or(|n| n > grid_limit() || alpha.try_reserve_exact(n).is_err()) {
+    if bw.checked_mul(bh).is_none_or(|n| n > limit || alpha.try_reserve_exact(n).is_err()) {
         return Cast::NoMemory;
     }
     // Each cell takes the drawn alpha the offset brings there, between the four pixels nearest.
@@ -314,23 +328,29 @@ pub(crate) fn cast(drawn: &Pixmap, s: impl Into<Spec>, ppp: f32, pad: Pad) -> Ca
     Cast::Shadow { pixmap: out, x: ox0 as i32, y: oy0 as i32 }
 }
 
-/// Widens the shapes on `alpha` (a `w` × `h` grid) by `r` pixels: each cell takes at least the
-/// cover of a disc of that radius round the nearest cell at least half as opaque as the grid's
-/// most opaque one, times that alpha, from its exact distance to it (Felzenszwalb and
-/// Huttenlocher's distance transform: down the columns, then along the rows). So a translucent
-/// layer is widened at its own alpha; a part fainter than half its most opaque one (a line
-/// thinner than half a pixel, a fainter feature beside an opaque one) is blurred but not
-/// widened. False when its distance grid (4 bytes a cell, within what [`grid_limit`] counted for
-/// the picture made after it) can't be reserved.
+/// The alpha a cell needs to be widened from by [`widen`]: a quarter, the same in every frame
+/// and at every resolution.
+const SEED: f32 = 0.25;
+
+/// Widens the shapes on `alpha` (a `w` × `h` grid) by `r` pixels: each cell round them takes at
+/// least the cover of a disc of that radius round the nearest cell of [`SEED`] alpha or more, from
+/// its exact distance to it (Felzenszwalb and Huttenlocher's distance transform: down the
+/// columns, then along the rows). A part drawn at a quarter of full alpha or more is widened as
+/// an opaque one is, and keeps its own alpha (the glow under it is no stronger than it). A
+/// fainter part (a fill under a quarter, a line thinner than a quarter of a pixel) is blurred but
+/// not widened, and within the spread of a stronger part (a faint fill inside an opaque outline)
+/// it is raised as any cell round that part is. False when its distance grid (4 bytes a cell, within what [`grid_limit`] counted for
+/// the picture made after it) or its scratch (four lines as long as the grid's longer side)
+/// can't be reserved.
 fn widen(alpha: &mut [f32], w: usize, h: usize, r: f32) -> bool {
     let mut d: Vec<f32> = Vec::new();
     if d.try_reserve_exact(alpha.len()).is_err() {
         return false;
     }
-    let top = alpha.iter().copied().fold(0.0f32, f32::max);
-    d.extend(alpha.iter().map(|&a| if a > 0.0 && a >= top * 0.5 { 0.0 } else { f32::INFINITY }));
+    d.extend(alpha.iter().map(|&a| if a >= SEED { 0.0 } else { f32::INFINITY }));
     let n = w.max(h);
-    let mut line = Line { f: vec![0.0; n], out: vec![0.0; n], v: vec![0; n], z: vec![0.0; n + 1] };
+    let line = || Some(Line { f: zeros(n, 0.0)?, out: zeros(n, 0.0)?, v: zeros(n, 0)?, z: zeros(n.checked_add(1)?, 0.0)? });
+    let Some(mut line) = line() else { return false };
     for x in 0..w {
         for (y, f) in line.f.iter_mut().take(h).enumerate() {
             *f = d.get(y * w + x).copied().map_or(f64::INFINITY, f64::from);
@@ -352,9 +372,21 @@ fn widen(alpha: &mut [f32], w: usize, h: usize, r: f32) -> bool {
         }
     }
     for (a, d2) in alpha.iter_mut().zip(&d) {
-        *a = a.max((r + 1.0 - d2.sqrt()).clamp(0.0, 1.0) * top);
+        // What the layer drew at a quarter or more keeps its own alpha: the glow under it is no
+        // stronger than it.
+        if *d2 > 0.0 {
+            *a = a.max((r + 1.0 - d2.sqrt()).clamp(0.0, 1.0));
+        }
     }
     true
+}
+
+/// `n` copies of `v`, reserved without aborting.
+fn zeros<T: Clone>(n: usize, v: T) -> Option<Vec<T>> {
+    let mut all = Vec::new();
+    all.try_reserve_exact(n).ok()?;
+    all.resize(n, v);
+    Some(all)
 }
 
 /// The scratch of one line of [`widen`]'s distance transform.
@@ -1150,9 +1182,10 @@ mod tests {
         }
     }
 
-    /// A translucent layer is widened at its own alpha: a 40% fill's glow spreads round it.
+    /// A translucent layer is widened as an opaque one is: a 40% fill's glow spreads round it at
+    /// the glow's full opacity, and under the fill the glow is only as strong as the fill.
     #[test]
-    fn a_translucent_layer_is_widened_at_its_alpha() {
+    fn a_translucent_layer_is_widened_and_stays_see_through() {
         let mut c = Canvas::new(60, 60).unwrap();
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(0, 0, 0, 102));
@@ -1165,8 +1198,29 @@ mod tests {
         );
         assert!(under(&mut c, &white_glow(4.0), 1.0));
         let pm = c.into_pixmap();
-        assert_eq!(alpha(&pm, 16, 30), 102, "4 px beside a side, at the fill's alpha");
+        assert_eq!(alpha(&pm, 16, 30), 255, "4 px beside a side");
         assert_eq!(alpha(&pm, 14, 30), 0);
+        // Inside, the glow beneath keeps the fill's 40%, as a shadow does: 0.4 + 0.6 × 0.4.
+        assert_eq!(alpha(&pm, 30, 30), 163, "inside, not raised to the glow's opacity");
+    }
+
+    /// A hairline alone on its layer, its pixels drawn half covered, glows at the glow's full
+    /// opacity, as the same line drawn wider in a sharper export does (not at the line's alpha).
+    #[test]
+    fn a_hairline_glows_as_a_wide_line_does() {
+        let mut c = Canvas::new(60, 60).unwrap();
+        let mut paint = Paint::default();
+        paint.set_color(Color::BLACK);
+        c.fill_path(
+            &PathBuilder::from_rect(Rect::from_xywh(30.25, 10.0, 0.5, 40.0).unwrap()),
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+        assert!(under(&mut c, &white_glow(2.0), 1.0));
+        let pm = c.into_pixmap();
+        assert_eq!((alpha(&pm, 28, 30), alpha(&pm, 32, 30)), (255, 255), "2 px either side");
     }
 
     /// The spread widens a shape by a disc, not a square: beside a square's side it reaches its
@@ -1237,6 +1291,24 @@ mod tests {
         GRID_LIMIT.with(|l| l.set(None));
         assert!(left_out);
         assert_eq!(c.pixmap().data(), before.data());
+    }
+
+    /// The glow's picture, held while the shadow is cast, counts against the shadow's grid: each
+    /// fits alone (a 32 × 32 and a 36 × 36 grid, under 1,400 cells), not the shadow's grid with the
+    /// glow's 28 × 28 picture (half a cell a pixel), so both are left out.
+    #[test]
+    fn the_glows_picture_counts_against_the_shadows_grid() {
+        let shadow = DropShadow { blur: 6.0, ..hard() };
+        let fits = |b: Beneath| {
+            let mut c = square_on(Canvas::new(60, 60).unwrap());
+            GRID_LIMIT.with(|l| l.set(Some(1_400)));
+            let cast = under(&mut c, b, 1.0);
+            GRID_LIMIT.with(|l| l.set(None));
+            cast
+        };
+        assert!(fits(Beneath { shadow: Some(shadow), glow: None }), "the shadow alone");
+        assert!(fits(Beneath { shadow: None, glow: Some(white_glow(4.0)) }), "the glow alone");
+        assert!(!fits(Beneath { shadow: Some(shadow), glow: Some(white_glow(4.0)) }), "both");
     }
 
     /// End to end: a point's glow lights the map round its marker, and a point just past the

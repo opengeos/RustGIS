@@ -506,11 +506,11 @@ fn solid_dashes_text(name: &str, n: u32) -> String {
 /// Layer `name`'s drop shadow or outer glow (#3734), `what` ([`crate::shadow::Beneath::what`]),
 /// wasn't drawn: the pictures it is cast with couldn't be allocated.
 pub(crate) fn shadow_left_out(name: &str, what: &str) {
-    let isnt = if what.contains(" and ") { "aren't" } else { "isn't" };
+    let (isnt, it_is) = if what.contains(" and ") { ("aren't", "they are") } else { ("isn't", "it is") };
     note(
         format!("{name} shadow"),
         format!(
-            "{name}: its {what} {isnt} drawn, as there isn't memory for the pictures it is cast with; a smaller export or view may draw it"
+            "{name}: its {what} {isnt} drawn, as there isn't memory for the pictures {it_is} cast with; a smaller export or view may draw it"
         ),
     );
 }
