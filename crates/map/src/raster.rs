@@ -88,9 +88,9 @@ pub struct RasterLayer {
     /// A remote reload shared with render snapshots, never serialized.
     #[serde(skip)]
     opening: Option<RasterRead>,
-    /// The grid and metadata available before an in-place read has any held pixels.
+    /// Transient drawing state of an in-place preview.
     #[serde(skip)]
-    display_grid: Option<Arc<Raster>>,
+    overview_display: Option<OverviewDisplay>,
     /// Cancel for the local background hold, shared by all copies of its opening.
     #[serde(skip)]
     overview_progress: Option<Arc<OverviewProgress>>,
@@ -303,6 +303,13 @@ type OpenedRaster = (Arc<Raster>, bool);
 type OverviewSlot = Mutex<Option<Result<OpenedRaster, String>>>;
 type RasterRead = Arc<OverviewSlot>;
 
+#[derive(Clone)]
+enum OverviewDisplay {
+    Opening(Arc<Raster>),
+    Opened,
+    TilesOnly(Arc<Raster>),
+}
+
 #[derive(Default)]
 struct OverviewProgress {
     owner: Weak<OverviewSlot>,
@@ -350,29 +357,18 @@ impl RasterLayer {
         self.in_place || self.tiled
     }
 
-    /// The opened source grid. While the overview is being read, this is a metadata-only raster
-    /// for geometry, revision and band metadata. Data readers must use the source or `data`.
-    pub fn source_grid(&self) -> Option<&Arc<Raster>> {
-        self.data.as_ref().or(self.display_grid.as_ref())
+    /// Geometry and band metadata for drawing. While a linked layer has no overview,
+    /// the screen draws its source tiles. Value readers use `data` or wait for the hold.
+    pub fn drawing_grid(&self) -> Option<&Arc<Raster>> {
+        self.data.as_ref().or(match &self.overview_display {
+            Some(OverviewDisplay::Opening(grid) | OverviewDisplay::TilesOnly(grid)) => Some(grid),
+            _ => None,
+        })
     }
 
-    /// The same raster data or the whole overview landing for the same verified source.
-    pub fn same_source_grid(&self, other: &Self) -> bool {
-        match (&self.data, &other.data) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => match (&self.display_grid, &other.display_grid) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            },
-            #[cfg(not(target_arch = "wasm32"))]
-            _ => {
-                self.read_generation == other.read_generation
-                    && self.source_grid().zip(other.source_grid()).is_some_and(|(a, b)| a.matches_original_source(b))
-            }
-            #[cfg(target_arch = "wasm32")]
-            _ => false,
-        }
+    /// Whether a verified local grid is on the map while its complete overview loads.
+    pub fn has_pending_preview(&self) -> bool {
+        self.is_reading() && matches!(self.overview_display, Some(OverviewDisplay::Opening(_)))
     }
 
     /// Waits for its whole overview on a worker that needs it (for example, a raster export).
@@ -384,14 +380,14 @@ impl RasterLayer {
 
     /// Checks a preview's background hold even while its map isn't being drawn.
     pub fn poll_preview_hold(&mut self) {
-        if self.display_grid.is_some() {
+        if self.has_pending_preview() {
             self.poll_reload();
         }
     }
 
     /// Marks an overview that replaced a preview ready for its Add Data notices, once.
     pub fn take_landed_preview(&mut self) -> bool {
-        self.data.is_some() && self.display_grid.take().is_some()
+        matches!(self.overview_display, Some(OverviewDisplay::Opened)) && self.overview_display.take().is_some()
     }
 
     /// Whether the background overview read offers Cancel, with its count so far.
@@ -448,7 +444,7 @@ impl RasterLayer {
         self.masked = MaskedStats::default();
         self.cast = CastLight::default();
         self.opening = None;
-        self.display_grid = None;
+        self.overview_display = None;
         self.overview_progress = None;
         self.read_still = None;
         self.restyle = false;
@@ -520,7 +516,7 @@ impl RasterLayer {
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             opening: None,
-            display_grid: None,
+            overview_display: None,
             overview_progress: None,
             read_still: None,
             read_generation: next_read_generation(),
@@ -585,7 +581,7 @@ impl RasterLayer {
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             opening: None,
-            display_grid: None,
+            overview_display: None,
             overview_progress: None,
             read_still: None,
             read_generation: next_read_generation(),
@@ -651,7 +647,7 @@ impl RasterLayer {
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             opening: None,
-            display_grid: None,
+            overview_display: None,
             overview_progress: None,
             read_still: None,
             read_generation: next_read_generation(),
@@ -696,8 +692,7 @@ impl RasterLayer {
         let mut layer = RasterLayer::unread_in_place(path).with_scaled(scaled);
         layer.in_place = false;
         layer.tiled = true;
-        layer.display_grid = Some(Arc::new(grid));
-        layer.start_overview(read, true);
+        layer.start_overview(read, Some(grid));
         layer
     }
 
@@ -723,7 +718,7 @@ impl RasterLayer {
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             opening: None,
-            display_grid: None,
+            overview_display: None,
             overview_progress: None,
             read_still: None,
             read_generation: next_read_generation(),
@@ -791,6 +786,7 @@ impl RasterLayer {
     /// Marks the layer as one that couldn't be read, and why (a project opened without the
     /// connection its address needs), for [`RasterLayer::error_unsaid`] to say.
     pub fn fail(&mut self, why: impl Into<String>) {
+        self.keep_preview_tiles();
         self.error = Some(why.into());
         self.error_said = false;
         self.failed_at = None;
@@ -815,11 +811,11 @@ impl RasterLayer {
             return Err(format!("{address}: can't be read in place here"));
         };
         let fetch = self.fetch_address().map_or(address, std::borrow::Cow::into_owned);
-        self.start_overview(|done| reader(&fetch, Box::new(|result| done(result.map(|raster| (raster, false))))), false);
+        self.start_overview(|done| reader(&fetch, Box::new(|result| done(result.map(|raster| (raster, false))))), None);
         Ok(())
     }
 
-    fn start_overview(&mut self, read: impl FnOnce(OverviewRead), counted: bool) {
+    fn start_overview(&mut self, read: impl FnOnce(OverviewRead), grid: Option<Raster>) {
         use rustgis_data::source::remote;
         let still = remote::current_still();
         self.data = None;
@@ -827,15 +823,14 @@ impl RasterLayer {
         let land = Arc::downgrade(&slot);
         self.opening = Some(slot);
         self.read_still = still.clone();
+        self.overview_display = grid.map(|grid| OverviewDisplay::Opening(Arc::new(grid)));
         #[cfg(not(target_arch = "wasm32"))]
-        let _probe = counted.then(|| {
+        let _probe = self.overview_display.is_some().then(|| {
             let progress =
                 Arc::new(OverviewProgress { owner: land.clone(), parent: rustgis_data::progress::current(), ..Default::default() });
             self.overview_progress = Some(progress.clone());
             rustgis_data::progress::install(Some(progress))
         });
-        #[cfg(target_arch = "wasm32")]
-        let _ = counted;
         let scaled = self.scaled;
         let progress = self.overview_progress.clone();
         // In physical units when the layer is ([`physical_units`]): here, where the overview
@@ -919,7 +914,7 @@ impl RasterLayer {
         self.read_generation = next_read_generation();
         self.read_still = still;
         self.opening = None;
-        self.display_grid = None;
+        self.overview_display = None;
         self.overview_progress = None;
         self.error = None;
         self.failed_at = None;
@@ -1216,6 +1211,15 @@ impl RasterLayer {
         self.land(result);
     }
 
+    /// Leaves the verified drawing geometry available when a hold fails. These layers
+    /// can still draw source tiles, but the opening and its progress are over.
+    fn keep_preview_tiles(&mut self) {
+        self.overview_progress = None;
+        if let Some(OverviewDisplay::Opening(grid)) = self.overview_display.as_mut() {
+            self.overview_display = Some(OverviewDisplay::TilesOnly(grid.clone()));
+        }
+    }
+
     /// Installs pixels read (or why they couldn't be): in the file's own look for a layer added
     /// before they arrived, else in its style, repaired for them.
     fn land(&mut self, result: Result<Arc<Raster>, String>) {
@@ -1242,11 +1246,15 @@ impl RasterLayer {
                 }
                 self.say_stored_values(&raster);
                 self.data = Some(raster);
+                if matches!(self.overview_display, Some(OverviewDisplay::Opening(_))) {
+                    self.overview_display = Some(OverviewDisplay::Opened);
+                }
                 self.error = None;
                 self.failed_at = None;
                 self.failures = 0;
             }
             Err(error) => {
+                self.keep_preview_tiles();
                 // A read made again that fails as before (see `read_again`) isn't said again.
                 self.error_said = self.error_said && self.error.as_deref() == Some(error.as_str());
                 self.error = Some(error);
@@ -1311,7 +1319,7 @@ impl RasterLayer {
             masked: _,
             cast: _,
             opening,
-            display_grid: _,
+            overview_display: _,
             overview_progress: _,
             read_still,
             read_generation: _,
@@ -3883,7 +3891,7 @@ impl RasterLayer {
             masked: _,
             cast: _,
             opening: _,
-            display_grid: _,
+            overview_display: _,
             overview_progress: _,
             read_still: _,
             read_generation: _,

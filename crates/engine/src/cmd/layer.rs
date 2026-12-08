@@ -3352,7 +3352,7 @@ pub(crate) fn add_data_ahead(p: &Value, progressive: bool) -> Option<super::read
             return Some(ahead(NAME, key, move || super::raster::read_pdf(&path, page.as_deref())));
         }
         let physical = scaled(p);
-        let key = super::raster::read_key(&path, page.as_deref(), scan, physical);
+        let key = super::raster::read_key(&path, page.as_deref(), scan, physical, progressive);
         return Some(ahead(NAME, key, move || super::raster::read_raster(&path, page.as_deref(), scan, physical, progressive)));
     }
     if rustgis_data::raster::zarr::is_store(Path::new(&path)) {

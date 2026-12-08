@@ -596,7 +596,7 @@ pub fn window_with_info(
 
 /// A screen preview only needs a buffer when something is ready to draw. It can sample a
 /// tile at a smaller size when several of its pixels fit inside one screen pixel.
-#[expect(clippy::too_many_arguments, reason = "the drawing window plus its sampling stride")]
+#[expect(clippy::too_many_arguments, reason = "the drawing window plus its sampling stride and shared request budget")]
 pub fn preview_window(
     info: &Arc<Info>,
     url: &str,
@@ -606,11 +606,15 @@ pub fn preview_window(
     bands: &[usize],
     color: ColorHint,
     stride: u32,
+    requests: &mut usize,
 ) -> Result<Window, String> {
-    window_for_display(info, url, level, cols, rows, bands, color, Some(stride.max(1)))
+    window_for_display(info, url, level, cols, rows, bands, color, Some((stride.max(1), requests)))
 }
 
-#[expect(clippy::too_many_arguments, reason = "the drawing window plus its optional preview stride")]
+/// The number of new chunks that a screen preview can queue per frame, shared by all its windows.
+pub const PREVIEW_REQUESTS: usize = AT_ONCE;
+
+#[expect(clippy::too_many_arguments, reason = "the drawing window plus its optional preview settings")]
 fn window_for_display(
     info: &Arc<Info>,
     url: &str,
@@ -619,7 +623,7 @@ fn window_for_display(
     rows: (u32, u32),
     bands: &[usize],
     color: ColorHint,
-    preview_stride: Option<u32>,
+    preview: Option<(u32, &mut usize)>,
 ) -> Result<Window, String> {
     let file = split(url).0;
     let still = crate::cache::current_still();
@@ -684,7 +688,12 @@ fn window_for_display(
     // tiles needing more would push its own first requests out of the queue, to ask for them all
     // again at the next draw. The rest are asked for as the map draws again (a tile landing draws
     // it), and are on their way till then.
-    for c in ask.into_iter().take(AT_ONCE) {
+    let is_preview = preview.is_some();
+    let mut window_requests = AT_ONCE;
+    let (stride, requests) = preview.unwrap_or((1, &mut window_requests));
+    let asked = ask.len().min(*requests);
+    *requests -= asked;
+    for c in ask.into_iter().take(asked) {
         let key = (file.to_string(), level, c, info.id);
         get_tile(info.clone(), file.to_string(), level, c, Box::new(move |r| tile_landed(key, &r)));
         // A tile the file leaves out (a sparse file's) is kept at once: not waited for.
@@ -701,11 +710,10 @@ fn window_for_display(
         let failed_now = |c: &u32| f.contains_key(&(file.to_string(), level, *c, info.id));
         (missing.iter().any(|c| !failed_now(c)), waiting || missing.iter().any(failed_now))
     };
-    if preview_stride.is_some() && kept.is_empty() {
+    if is_preview && kept.is_empty() {
         return Ok(Window { pending, failed: waiting, ..Window::default() });
     }
     let size = [c1 - c0, r1 - r0];
-    let stride = preview_stride.unwrap_or(1);
     let [width, height] = size.map(|n| n.div_ceil(stride));
     let data = if stride > 1 {
         sample_preview(info, l, [c0, r0], size, [width, height], bands, &kept)

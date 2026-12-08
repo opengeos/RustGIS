@@ -6268,7 +6268,7 @@ fn render_frame_attempt(
                 if rl.is_reading() {
                     tile_out.pending = true;
                     tile_out.pending_in_place.push(layer.id);
-                } else if rl.source_grid().is_some()
+                } else if rl.drawing_grid().is_some()
                     && let Some(error) = &rl.error
                 {
                     tile_out.partial.push((layer.id, format!("{}: {error}", layer.name)));
@@ -6282,14 +6282,14 @@ fn render_frame_attempt(
                     std::borrow::Cow::Borrowed(a)
                 }
             });
-            let remote_grid = (preview && rl.in_place && rl.is_reading() && rl.source_grid().is_none())
+            let remote_grid = (preview && rl.in_place && rl.is_reading() && rl.drawing_grid().is_none())
                 .then(|| {
                     let address = address.as_deref()?;
                     let info = rustgis_tiles::cog::info(address).ok().flatten()?;
                     rustgis_tiles::cog::raster::display_grid(address, &info, rl.scaled).ok()
                 })
                 .flatten();
-            if let Some(data) = rl.source_grid().map(std::sync::Arc::as_ref).or(remote_grid.as_ref()) {
+            if let Some(data) = rl.drawing_grid().map(std::sync::Arc::as_ref).or(remote_grid.as_ref()) {
                 let preview_style = preview.then(|| rl.preview_style(data));
                 let place = match &globe {
                     Some(g) => raster::Place::Globe(g),
@@ -6350,7 +6350,7 @@ fn render_frame_attempt(
                     Some(a) => {
                         #[cfg(not(target_arch = "wasm32"))]
                         let result = if let Some(style) = &preview_style {
-                            raster::draw_preview(pm, a, data, style, view, opacity, place)
+                            raster::draw_preview(pm, a, data, style, view, opacity, place, !rl.is_reading())
                         } else if full_res_rasters && !NO_TILE_WAIT.with(std::cell::Cell::get) && !NO_SHADOW_WAIT.with(std::cell::Cell::get)
                         {
                             raster::export_in_place(pm, a, data, &rl.style, stats, view, opacity, place, light)
@@ -6359,7 +6359,7 @@ fn render_frame_attempt(
                         };
                         #[cfg(target_arch = "wasm32")]
                         let result = if let Some(style) = &preview_style {
-                            raster::draw_preview(pm, a, data, style, view, opacity, place)
+                            raster::draw_preview(pm, a, data, style, view, opacity, place, !rl.is_reading())
                         } else {
                             raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light)
                         };
@@ -9482,7 +9482,7 @@ fn layer_masks(
                 None => raster::Place::Flat(flat, key),
             };
             // A raster of that name, past any other layer named so, as a polygon mask finds polygons.
-            let raster = map.layers.iter().find(|l| l.id != id && l.is_raster() && l.name.eq_ignore_ascii_case(&values.raster));
+            let raster = value_mask_layer(map, id, &values.raster);
             if let Some(rl) = raster.and_then(|l| l.raster.as_ref()) {
                 let shares = value_mask::shares(rl, &values, ctx.view, place, w, h, full_res)?;
                 for (a, s) in m.data_mut().iter_mut().zip(shares) {
@@ -9493,6 +9493,10 @@ fn layer_masks(
         out.push((id, m));
     }
     Some(out)
+}
+
+fn value_mask_layer<'a>(map: &'a Map, target: u32, name: &str) -> Option<&'a rustgis_map::Layer> {
+    map.layers.iter().find(|l| l.id != target && l.is_raster() && l.name.eq_ignore_ascii_case(name))
 }
 
 /// The colour of the space around the globe: the dark sky, or the light space of exports.
@@ -11735,6 +11739,48 @@ fn wait_for_cast_shadows(map: &Map, view: &View) {
     }
 }
 
+/// The raster overviews required by an export include hidden value masks. Preserve why a
+/// needed overview is unavailable, so a missing mask cannot look like an empty one.
+fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)> {
+    let mut camera = view.camera;
+    camera.bearing = rustgis_map::camera::normalize_bearing(camera.bearing);
+    camera.pitch = rustgis_map::camera::normalize_pitch(camera.pitch);
+    let scales = drawn_scales(map, &camera, view);
+    let drawn = map.layers.iter().filter(|l| scales.iter().any(|scale| map.draws_at(l, *scale)));
+    let masks: std::collections::HashSet<_> =
+        drawn.clone().filter_map(|l| value_mask_layer(map, l.id, &l.raster_mask.as_ref()?.raster).map(|mask| mask.id)).collect();
+    let needed: std::collections::HashSet<_> = drawn.map(|l| l.id).chain(masks.iter().copied()).collect();
+    let mut errors = Vec::new();
+    if wait {
+        let (layers, mut rasters): (Vec<_>, Vec<_>) = map
+            .layers
+            .iter_mut()
+            .filter(|l| needed.contains(&l.id))
+            .filter_map(|l| {
+                let raster = l.raster.as_mut()?;
+                (raster.has_pending_preview() || (masks.contains(&l.id) && raster.is_reading() && raster.reads_in_place()))
+                    .then_some(((l.id, &l.name), raster))
+            })
+            .unzip();
+        for (i, reason) in rustgis_map::raster::wait_for_reads(&mut rasters) {
+            if let Some(&(id, name)) = layers.get(i) {
+                errors.push((id, format!("{name}: {reason}")));
+            }
+        }
+    }
+    for layer in map.layers.iter().filter(|l| masks.contains(&l.id)) {
+        if let Some(raster) = &layer.raster
+            && raster.reads_in_place()
+            && raster.data.is_none()
+            && !errors.iter().any(|(id, _)| *id == layer.id)
+        {
+            let reason = raster.error.as_deref().unwrap_or("the raster mask's overview is still being read");
+            errors.push((layer.id, format!("{}: {reason}", layer.name)));
+        }
+    }
+    errors
+}
+
 /// Render passes [`complete`] makes at most with nothing come since the last (the wait ran
 /// out, or nothing was under way): passes that draw what came are bound by its minute alone.
 const IDLE_PASSES: usize = 6;
@@ -11759,22 +11805,26 @@ pub(crate) fn render_complete_recorded(map: &mut Map, view: &View, failed_source
 fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option<u64>, env: &Env) -> Option<Rendered> {
     // Cast shadows still being worked out are waited for first, unless this draws on the
     // interface's thread (see `on_the_interface_thread`).
-    if !NO_SHADOW_WAIT.with(std::cell::Cell::get) {
-        let mut pending: Vec<_> = map
-            .layers
-            .iter_mut()
-            .filter(|layer| layer.visible)
-            .filter_map(|layer| layer.raster.as_mut())
-            .filter(|r| r.is_reading() && r.source_grid().is_some())
-            .collect();
-        rustgis_map::raster::wait_for_reads(&mut pending);
+    let wait = !NO_SHADOW_WAIT.with(std::cell::Cell::get);
+    let overview_errors = export_overviews(map, view, wait);
+    if wait {
         wait_for_cast_shadows(map, view);
     }
     // What it says of cast shadows (still to come, layers drawn without them) is the last pass's
     // to say: an earlier one's may have been drawn again with them. What frames before it said
     // is kept (see `shadows_said`).
     let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), take_shadow_notices(), TURNS_TO_COME.with(|c| c.replace(false)));
-    let r = complete_passes(map, view, record, failed_source, env);
+    let mut r = complete_passes(map, view, record, failed_source, env);
+    if let Some(r) = &mut r {
+        for (id, error) in overview_errors {
+            if !r.tile_errors.contains(&error) {
+                r.tile_errors.push(error.clone());
+            }
+            if !r.partial.iter().any(|(layer, _)| *layer == id) {
+                r.partial.push((id, error));
+            }
+        }
+    }
     SHADOWS_TO_COME.with(|c| c.set(before.0 || c.get()));
     TURNS_TO_COME.with(|c| c.set(before.2 || c.get()));
     let drawn = take_shadow_notices();
@@ -17788,6 +17838,32 @@ mod tests {
             }
             assert_ne!(bytes(&mut west, &view), bytes(&mut none, &view), "{what}: the west block stands up");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_preview_export_waits_for_a_hidden_mask_but_skips_rasters_outside_scale() {
+        let (mut map, target, view) = masked_blocks(true);
+        let mask_id = map.layer_by_name("r").unwrap().id;
+        let raster = map.layer(mask_id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().as_ref().clone();
+        map.layer_mut(target).unwrap().raster_mask =
+            Some(rustgis_map::effects::ValueMask { raster: "r".into(), min: None, max: None, inside: true, feather: 0.0 });
+        let mut missing = None;
+        let pending = |finish: &mut Option<rustgis_map::raster::OverviewRead>| {
+            rustgis_map::RasterLayer::opening_tiled("mask.tif".into(), raster.clone(), false, |done| *finish = Some(done))
+        };
+        map.layer_mut(mask_id).unwrap().raster = Some(pending(&mut missing));
+        missing.take().unwrap()(Err("overview could not be read".into()));
+        let reason = render_png(&mut map, &view).unwrap_err();
+        assert!(reason.contains("r: overview could not be read"), "{reason}");
+        map.layer_mut(mask_id).unwrap().raster = Some(pending(&mut missing));
+        missing.take().unwrap()(Ok((raster.clone(), false)));
+        let excluded = map.add_raster("outside scale", pending(&mut missing));
+        missing.take().unwrap()(Ok((raster.clone(), false)));
+        map.layer_mut(excluded).unwrap().min_scale = Some(1.0);
+        assert!(export_overviews(&mut map, &view, true).is_empty());
+        assert!(map.layer(mask_id).unwrap().raster.as_ref().unwrap().data.is_some());
+        assert!(map.layer(excluded).unwrap().raster.as_ref().unwrap().is_reading());
     }
 
     /// A masked-out block whose middle is just below the view's edge, its walls rising into view,

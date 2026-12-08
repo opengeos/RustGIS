@@ -386,7 +386,8 @@ pub(crate) fn draw_in_place(
 
 /// Draws the part of a linked raster visible before its overview lands. Use the ordinary
 /// decoded tile cache and small windows so a zoomed-out frame can draw the tiles it already
-/// has, even when the complete overview won't fit in one drawing window.
+/// has. If tiles are all the layer can draw, extend to the full view at a level the cache can hold.
+#[expect(clippy::too_many_arguments, reason = "the layer's drawing inputs and whether tiles are its only data")]
 pub(crate) fn draw_preview(
     pm: &mut Pixmap,
     address: &str,
@@ -395,6 +396,7 @@ pub(crate) fn draw_preview(
     view: &View,
     opacity: f32,
     place: Place,
+    tiles_only: bool,
 ) -> Result<bool, String> {
     use rustgis_tiles::cog;
     // The full raster's rotation and a view-wide DRA stretch need the whole image's look.
@@ -404,14 +406,31 @@ pub(crate) fn draw_preview(
     let Some(want) = in_view(grid, view, place, pm.width(), pm.height(), false) else { return Ok(false) };
     let Some(info) = cog::info_for_display(address, grid)? else { return Ok(true) };
     let levels = &info.layout.levels;
-    let level = visible_level(levels, grid, want);
-    let l = levels.get(level).ok_or("the GeoTIFF has no image")?;
-    let x_step = want.per_px * f64::from(l.width) / f64::from(grid.width);
-    let y_step = want.vertical_per_px.map_or(1.0, |step| step * f64::from(l.height) / f64::from(grid.height));
-    let stride = ((x_step.min(y_step) / 2.0) as u32).max(1);
+    let needed = visible_level(levels, grid, want);
     let bands = style.renderer.bands();
     let stats: Vec<_> = bands.iter().map(|&band| grid.bands.get(band).map(|b| b.stats.clone()).unwrap_or_default()).collect();
     let (read, color) = tile_draw_bands(grid, &style.renderer, bands);
+    let extent = |l: &rustgis_data::raster::cog::Level, limit| {
+        let cols: Vec<_> = std::iter::once(want.cols)
+            .chain(want.cols2)
+            .map(|cols| preview_range(cols, grid.width, l.width, l.tile_width.max(1), limit))
+            .collect();
+        (cols, preview_range(want.rows, grid.height, l.height, l.tile_height.max(1), limit))
+    };
+    let fitting = tiles_only
+        .then(|| {
+            levels.iter().enumerate().skip(needed).find(|&(level, l)| {
+                let (cols, rows) = extent(l, None);
+                cog::raster::fits_ranges_with_info(&info, address, level, &cols, rows, &read)
+            })
+        })
+        .flatten();
+    let level = fitting.map_or(needed, |(level, _)| level);
+    let l = levels.get(level).ok_or("the GeoTIFF has no image")?;
+    let (columns, rows) = extent(l, fitting.is_none().then_some(16));
+    let x_step = want.per_px * f64::from(l.width) / f64::from(grid.width);
+    let y_step = want.vertical_per_px.map_or(1.0, |step| step * f64::from(l.height) / f64::from(grid.height));
+    let stride = ((x_step.min(y_step) / 2.0) as u32).max(1);
     let mut style = style.clone();
     style.renderer = renumbered(&style.renderer);
     style.dra = false;
@@ -420,20 +439,19 @@ pub(crate) fn draw_preview(
         style.stretch = rustgis_map::raster::Stretch::MinMax;
     }
     let (tw, th) = (l.tile_width.max(1), l.tile_height.max(1));
-    let rows = preview_range(want.rows, grid.height, l.height, th);
     let (mut pending, mut failed) = (false, false);
+    let mut requests = cog::raster::PREVIEW_REQUESTS;
+    if SCREEN_TILES.get() {
+        cog::raster::protect_window(&info, address, level, &columns, rows, &read);
+    }
     // Each piece ends on a chunk boundary, so a partially ready screen doesn't redraw
     // empty buffers or request the same chunk for several pieces.
-    for cols in std::iter::once(want.cols).chain(want.cols2) {
-        let cols = preview_range(cols, grid.width, l.width, tw);
+    for cols in columns {
         let x_range = cols.0 / tw..cols.1.div_ceil(tw);
         let y_range = rows.0 / th..rows.1.div_ceil(th);
         let (across, down) = (x_range.end.saturating_sub(x_range.start), y_range.end.saturating_sub(y_range.start));
         let chunks = (across as usize).saturating_mul(down as usize).max(1);
         let threads = threads_for((pm.width() as usize * pm.height() as usize) / chunks);
-        if SCREEN_TILES.get() {
-            cog::raster::protect_window(&info, address, level, &[cols], rows, &read);
-        }
         // Queue a few tiles at the centre first, so the first repaint can show them without
         // decoding and drawing a screenful of tiles in the same step.
         let x0 = x_range.start + across.saturating_sub(2) / 2;
@@ -442,12 +460,15 @@ pub(crate) fn draw_preview(
         let tiles = || y_range.clone().flat_map(|y| x_range.clone().map(move |x| (x, y)));
         let mut ready = false;
         for (x, y) in tiles().filter(first).chain(tiles().filter(|xy| !first(xy))) {
+            if crate::cancel::requested() {
+                return Ok(false);
+            }
             if !ready && !first(&(x, y)) {
                 break;
             }
             let rows = ((y * th).max(rows.0), y.saturating_add(1).saturating_mul(th).min(rows.1));
             let cols = ((x * tw).max(cols.0), x.saturating_add(1).saturating_mul(tw).min(cols.1));
-            let mut window = cog::raster::preview_window(&info, address, level, cols, rows, &read, color.clone(), stride)?;
+            let mut window = cog::raster::preview_window(&info, address, level, cols, rows, &read, color.clone(), stride, &mut requests)?;
             pending |= window.pending;
             failed |= window.failed;
             ready |= window.raster.is_some() || window.failed;
@@ -460,23 +481,26 @@ pub(crate) fn draw_preview(
     if failed && !pending {
         return Err("some of its tiles couldn't be read".into());
     }
+    if tiles_only && !pending && (fitting.is_none() || level != needed) {
+        return Err(TOO_LARGE.into());
+    }
     Ok(pending)
 }
 
-fn preview_range(range: (f64, f64), grid: u32, level: u32, chunk: u32) -> (u32, u32) {
+fn preview_range(range: (f64, f64), grid: u32, level: u32, chunk: u32, limit: Option<u32>) -> (u32, u32) {
     // Very large views start near their centre while the hold fills in their full extent.
     // Keep one preview strip under 256 tile positions so it can't flood the fetch queue.
-    const MAX_ACROSS: u32 = 16;
     let scale = f64::from(level) / f64::from(grid);
     let lo = (range.0 * scale).floor() as u32;
     let hi = (range.1 * scale).ceil().min(f64::from(level)) as u32;
+    let Some(limit) = limit else { return (lo, hi) };
     let first = lo / chunk;
     let count = hi.div_ceil(chunk).saturating_sub(first);
-    if count <= MAX_ACROSS {
+    if count <= limit {
         return (lo, hi);
     }
-    let middle = first + (count - MAX_ACROSS) / 2;
-    (lo.max(middle.saturating_mul(chunk)), hi.min((middle + MAX_ACROSS).saturating_mul(chunk)))
+    let middle = first + (count - limit) / 2;
+    (lo.max(middle.saturating_mul(chunk)), hi.min((middle + limit).saturating_mul(chunk)))
 }
 
 fn visible_level(levels: &[rustgis_data::raster::cog::Level], grid: &Raster, view: InView) -> usize {

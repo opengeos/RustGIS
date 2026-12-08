@@ -40,7 +40,7 @@ impl Source {
         self.key() == other.key()
             && self.raster.path == other.raster.path
             && same_arc(&self.raster.embedded, &other.raster.embedded)
-            && self.raster.same_source_grid(&other.raster)
+            && same_arc(&self.raster.data, &other.raster.data)
     }
     pub fn current(&self, s: &Session) -> bool {
         s.map().instance_id() == self.map
@@ -48,7 +48,7 @@ impl Source {
                 l.instance_id() == self.instance
                     && l.replacement_revision() == self.replacement
                     && l.raster.as_ref().is_some_and(|r| {
-                        r.path == self.raster.path && same_arc(&r.embedded, &self.raster.embedded) && r.same_source_grid(&self.raster)
+                        r.path == self.raster.path && same_arc(&r.embedded, &self.raster.embedded) && same_arc(&r.data, &self.raster.data)
                     })
             })
     }
@@ -87,8 +87,11 @@ pub(crate) fn read(r: &RasterLayer) -> Result<Frame, String> {
                 return Err("Original image grids require a GeoTIFF source. Export this image as a GeoTIFF and add that file.".into());
             }
             placed()?;
+            if r.has_pending_preview() {
+                return Err(crate::cmd::raster::OVERVIEW_PENDING.into());
+            }
+            let displayed = r.data.as_ref().ok_or("The image pixels are not loaded. Use Reload Data, then retry the operation.")?;
             let input = rustgis_data::provenance::open(path).map_err(|e| e.to_string())?;
-            let displayed = r.source_grid().ok_or("The image pixels are not loaded. Use Reload Data, then retry the operation.")?;
             displayed.read_original_image_grid(&input, std::path::Path::new(path))
         }
         #[cfg(target_arch = "wasm32")]

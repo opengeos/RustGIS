@@ -64,6 +64,9 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     let (crs, rings) = zone_rings(s, name)?;
     let layer = s.map().layer_by_name(raster_name(s.map(), p)?).ok_or("no raster layer")?;
     let raster = layer.raster.as_ref().ok_or("no raster")?;
+    if raster.has_pending_preview() {
+        return Err(crate::cmd::raster::OVERVIEW_PENDING.into());
+    }
     Ok(Plan {
         source: Source::capture(s, layer.id)?,
         identity: Identity::capture(s, name)?,
@@ -72,7 +75,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
             raster.path.as_deref().ok_or("the in-place raster has no source file")?,
         ),
         name: layer.name.clone(),
-        raster: raster.source_grid().cloned().ok_or("raster pixels are not loaded")?,
+        raster: raster.data.clone().ok_or("raster pixels are not loaded")?,
         crs,
         rings,
     })

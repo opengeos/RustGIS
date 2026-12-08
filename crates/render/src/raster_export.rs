@@ -47,7 +47,7 @@ pub fn export_within(
     #[cfg(not(target_arch = "wasm32"))]
     let mut reading;
     #[cfg(not(target_arch = "wasm32"))]
-    let layer = if layer.data.is_none() && layer.source_grid().is_some() && layer.is_reading() {
+    let layer = if layer.has_pending_preview() {
         reading = layer.clone();
         reading.wait_for_overview()?;
         &reading

@@ -1323,10 +1323,17 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         rustgis_engine::map::source::set_waker(move || ctx.request_repaint());
     });
     let mut key = key;
-    let previewing_raster = app.session.map().layers.iter().any(|l| {
-        l.visible
-            && l.raster.as_ref().is_some_and(|r| r.reads_in_place() && r.data.is_none() && (r.is_reading() || r.source_grid().is_some()))
-    });
+    let rasters_without_pixels = || {
+        app.session
+            .map()
+            .layers
+            .iter()
+            .filter(|l| l.visible)
+            .filter_map(|l| l.raster.as_ref())
+            .filter(|r| r.reads_in_place() && r.data.is_none())
+    };
+    let opening_raster = rasters_without_pixels().any(|r| r.is_reading());
+    let drawing_raster_tiles = opening_raster || rasters_without_pixels().any(|r| r.drawing_grid().is_some());
     // A scene whose tile layers are all live places them for every frame: tiles arriving need no
     // new scene (#635).
     if gpu_ok
@@ -1340,7 +1347,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     } else if fetches_tiles(app.session.map()) {
         key.tiles = rustgis_engine::render::rustgis_tiles::cache::generation();
         // The new layer has no frame to fall back on while its first tiles arrive.
-        if !previewing_raster && let Some(held) = held_tiles(key, app.map.tilt_settle.key(), app.map.key, time - app.map.last_render) {
+        if !opening_raster && let Some(held) = held_tiles(key, app.map.tilt_settle.key(), app.map.key, time - app.map.last_render) {
             key.tiles = held;
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TILE_REDRAW_GAP));
         }
@@ -1407,7 +1414,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         && !globe_view
         && cam.bearing == 0.0
         && cam.pitch == 0.0
-        && (previewing_raster
+        && (drawing_raster_tiles
             || (app.session.map().tiles.is_empty()
                 && (app.map.texture.is_some() || app.map.gpu_frame.is_some())
                 && app.map.key.is_some_and(|k| {

@@ -1640,9 +1640,13 @@ pub(crate) fn tiled_inputs(
         for name in names {
             let Some(l) = map.layer_by_name(name) else { continue };
             let key = l.name.to_ascii_lowercase();
-            let Some(path) = l.raster.as_ref().filter(|rl| rl.tiled).and_then(|rl| rl.path.as_deref()) else { continue };
+            let Some(rl) = l.raster.as_ref().filter(|rl| rl.tiled) else { continue };
+            let Some(path) = rl.path.as_deref() else { continue };
             if !seen.insert(key.clone()) {
                 continue;
+            }
+            if rl.has_pending_preview() {
+                return Err(format!("{}: {}", l.name, super::raster::OVERVIEW_PENDING));
             }
             // A suite tool stages the file by its path: one no longer there would have it stage
             // the overview the layer holds instead, so it is refused.
@@ -1663,7 +1667,7 @@ pub(crate) fn tiled_inputs(
                 }
                 continue;
             }
-            let displayed = l.raster.as_ref().and_then(|r| r.source_grid()).ok_or("the raster pixels are unavailable. Use Reload Data")?;
+            let displayed = rl.data.as_ref().ok_or("the raster pixels are unavailable. Use Reload Data")?;
             // In the units the layer holds.
             let (r, count, lost) = read_tiled(&l.name, path, displayed)?;
             held.push(count);

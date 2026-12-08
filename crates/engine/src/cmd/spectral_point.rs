@@ -97,12 +97,15 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     let name = raster_name(s.map(), p)?;
     let layer = s.map().layer_by_name(name).ok_or("no raster layer")?;
     let raster = layer.raster.as_ref().ok_or("no raster")?;
+    if raster.has_pending_preview() {
+        return Err(crate::cmd::raster::OVERVIEW_PENDING.into());
+    }
     if spectral_zone(s.map(), p)?.is_some() {
         return Ok(Plan {
             source: Source::capture(s, layer.id)?,
             path: String::new(),
             layer: layer.name.clone(),
-            raster: raster.source_grid().cloned().ok_or("raster pixels are not loaded")?,
+            raster: raster.data.clone().ok_or("raster pixels are not loaded")?,
             points: Vec::new(),
             multiple: false,
             profiles: Vec::new(),
@@ -139,7 +142,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
         }
         vec![at]
     };
-    let held = raster.source_grid().cloned().ok_or("raster pixels are not loaded")?;
+    let held = raster.data.clone().ok_or("raster pixels are not loaded")?;
     // JSON profiles retain more than raw f32 samples. Bound the whole answer before reading.
     let budget = rustgis_data::memory::planned(1 << 20, 64 << 20, 1) as u64;
     let profile_bytes = (held.band_count() as u64).saturating_mul(128).max(1);

@@ -29,12 +29,12 @@ pub const MAX_UPLOAD_BYTES: usize = MAX_BROWSER_UPLOAD_BYTES;
 
 pub(crate) const JPEG2000_WEB_LIMITATION: &str = "JPEG 2000 opens in the desktop app, through GDAL; the web app reads GeoTIFFs";
 
+pub(crate) const OVERVIEW_PENDING: &str = "the raster overview is still being read";
+
 pub(crate) fn need_raster(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.raster.as_ref().is_some_and(|r| r.data.is_some()) => None,
-        Some(l) if l.raster.as_ref().is_some_and(|r| r.is_reading() && r.source_grid().is_some()) => {
-            Some("the raster overview is still being read")
-        }
+        Some(l) if l.raster.as_ref().is_some_and(|r| r.has_pending_preview()) => Some(OVERVIEW_PENDING),
         Some(l) if l.is_raster() => Some("the raster's data couldn't be read"),
         _ => Some("select a raster layer in the Layers pane first"),
     }
@@ -231,11 +231,7 @@ pub(crate) fn curve_file(s: &Session, p: &Value) -> Result<(String, Vec<u8>), St
 /// (`tiles`) while another layer is active, or the one picked in the Layers pane. Which, and
 /// why none, is said by the export itself once tile layers are there.
 fn need_exportable(s: &Session) -> Option<&'static str> {
-    if s.active_layer
-        .and_then(|id| s.map().layer(id))
-        .and_then(|l| l.raster.as_ref())
-        .is_some_and(|r| r.is_reading() && r.source_grid().is_some())
-    {
+    if s.active_layer.and_then(|id| s.map().layer(id)).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.has_pending_preview()) {
         return None;
     }
     need_raster(s).filter(|_| s.map().tiles.is_empty())
@@ -257,8 +253,8 @@ fn get(s: &Session, p: &Value) -> Result<(u32, Arc<Raster>), String> {
     let l = s.map().layer(id).ok_or("no such layer")?;
     let rl = l.raster.as_ref().ok_or_else(|| format!("{} isn't a raster layer", l.name))?;
     let data = rl.data.clone().ok_or_else(|| {
-        if rl.is_reading() && rl.source_grid().is_some() {
-            format!("{}: its raster overview is still being read", l.name)
+        if rl.has_pending_preview() {
+            format!("{}: {OVERVIEW_PENDING}", l.name)
         } else {
             format!("{}: the raster's data couldn't be read", l.name)
         }
@@ -853,7 +849,8 @@ pub fn add_path(
     ignored: Option<String>,
     scaled: bool,
 ) -> CmdResult {
-    let read = match super::reads::take::<RasterRead>(s, &read_key(path, page, scan, scaled)) {
+    let preview = !s.in_place_wait;
+    let read = match super::reads::take::<RasterRead>(s, &read_key(path, page, scan, scaled, preview)) {
         Some(r) => r,
         None => read_raster_as(path, page, scan, scaled),
     };
@@ -972,7 +969,7 @@ pub(crate) fn read_pdf(path: &str, page: Option<&str>) -> PdfRead {
 
 /// The key [`read_pdf`]'s read ahead is kept by.
 pub(crate) fn pdf_key(path: &str, page: Option<&str>) -> String {
-    format!("pdf-layers:{}", read_key(path, page, false, false))
+    format!("pdf-layers:{}", read_key(path, page, false, false, false))
 }
 
 /// Opens the PDF at `path` (its `page`) as a group of its PDF layers, or as one picture when it
@@ -1201,7 +1198,9 @@ pub(crate) fn read_raster(path: &str, page: Option<&str>, scan: bool, scaled: bo
         match tiled_admission(&full) {
             Ok(info) => {
                 let name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
-                if preview && let Ok(mut grid) = cog::raster::display_grid(&full, &info, scaled) {
+                if preview {
+                    let mut grid = cog::raster::display_grid(&full, &info, scaled)
+                        .map_err(|error| format!("{path}: could not prepare the in-place preview: {error}"))?;
                     grid.name = name.to_string();
                     return Ok(ReadRaster { raster: grid, admission: RasterAdmission::Preview(info) });
                 }
@@ -1417,14 +1416,21 @@ fn local_layout_admission(info: &crate::render::rustgis_tiles::cog::Info) -> Res
 
 /// The key [`add_path`]'s read of `path` (a PDF's `page`) is taken by (see [`super::reads`]): a
 /// scan's read, without the world file, isn't another's, nor is another page's.
-pub(crate) fn read_key(path: &str, page: Option<&str>, scan: bool, scaled: bool) -> String {
+pub(crate) fn read_key(path: &str, page: Option<&str>, scan: bool, scaled: bool, preview: bool) -> String {
     let path = match page {
         Some(page) => format!("{path}#page={page}"),
         None => path.to_string(),
     };
     // A read with its values as stored isn't one in physical units.
     let path = if scaled { path } else { format!("{path}#stored") };
-    if scan { format!("raster-scan:{path}") } else { format!("raster:{path}") }
+    let kind = if scan {
+        "raster-scan"
+    } else if preview {
+        "raster-preview"
+    } else {
+        "raster"
+    };
+    format!("{kind}:{path}")
 }
 
 /// A raster GDAL converts and the conversion it read.
@@ -2799,7 +2805,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(layer) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).and_then(|l| l.raster.as_ref())
-        && let Some(grid) = layer.source_grid().filter(|_| layer.data.is_none() && layer.is_reading())
+        && let Some(grid) = layer.drawing_grid().filter(|_| layer.has_pending_preview())
     {
         let bi = band(p, "band", grid)?.unwrap_or(0);
         let cog = b(p, "cog") == Some(true);
@@ -3034,8 +3040,18 @@ pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::La
     let pixels = drawn.filter(|(_, l)| l.is_raster() && keep(l) && map.draws_at(l, scale)).filter_map(|(i, l)| {
         let layer = l.raster.as_ref()?;
         if layer.reads_in_place() {
-            layer.source_grid()?.pixel_at(c)?;
-            return Some((i, json!({"layer": l.name, "layerId": l.id, "raster": true, "pixelState": "pending"})));
+            layer.drawing_grid()?.pixel_at(c)?;
+            let mut pixel = json!({"layer": l.name, "layerId": l.id, "raster": true, "pixelState": "pending"});
+            if layer.data.is_none() {
+                let reason = if layer.has_pending_preview() {
+                    OVERVIEW_PENDING
+                } else {
+                    layer.error.as_deref().unwrap_or("the raster overview is unavailable. Use Reload Data")
+                };
+                pixel["pixelState"] = json!("failed");
+                pixel["pixelError"] = json!(reason);
+            }
+            return Some((i, pixel));
         }
         let r = layer.data.as_ref()?;
         let (col, row) = r.pixel_at(c)?;
@@ -3241,9 +3257,9 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn desktop_add_data_publishes_the_grid_before_the_overview() {
+    fn desktop_preview_draws_before_the_overview_and_refuses_value_reads() {
         use crate::cmd::reads;
-        use crate::render::rustgis_tiles::{cache, cog};
+        use crate::render::rustgis_tiles::cog;
 
         // Keep the whole-overview worker paused while the real map renderer fetches tiles.
         struct Pause {
@@ -3285,39 +3301,108 @@ mod tests {
         let id = answer["layer"].as_u64().unwrap() as u32;
         let l = s.map().layer(id).unwrap();
         let rl = l.raster.as_ref().unwrap();
+        let layer_name = l.name.clone();
         assert!(rl.is_reading());
         assert!(rl.data.is_none());
         let bounds = l.extent();
         assert!(!bounds.is_empty());
         let (lon, lat) = ((bounds.min_x + bounds.max_x) / 2.0, (bounds.min_y + bounds.max_y) / 2.0);
-        let full = cog::point_from_file_blocking(name.to_string(), rustgis_geom::Coord::new(lon, lat)).unwrap().unwrap();
-        let result = s.run("identify", &json!({"lon": lon, "lat": lat, "mode": "topmost"})).unwrap();
-        assert_eq!(result["pixelState"], "value");
-        assert_eq!(result["attributes"]["Band 1"], json!(pixel_text(full.values[0].unwrap())));
-        let view = crate::render::View { width: 160.0, height: 160.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
-        let mut empty = s.map().clone();
-        empty.layers.clear();
-        let blank = crate::render::render(&mut empty, &view).unwrap();
-        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(8);
-        loop {
-            let generation = cache::generation();
-            let frame = crate::render::render(s.map_mut(), &view).unwrap();
-            if frame.pixmap.data() != blank.pixmap.data() {
-                break;
-            }
-            assert!(frame.tile_errors.is_empty() && web_time::Instant::now() < deadline, "{:?}", frame.tile_errors);
-            cache::wait_for_news(generation, std::time::Duration::from_millis(100));
-        }
+        let point = json!({"lon": lon, "lat": lat, "mode": "topmost"});
+        let pending = s.run("identify", &point).unwrap();
+        assert_eq!(pending["pixelState"], "failed");
+        assert_eq!(pending["pixelError"], OVERVIEW_PENDING);
+        let spectral = s.run("raster.spectral", &json!({"layer": id, "lon": lon, "lat": lat})).unwrap_err();
+        assert!(spectral.contains(OVERVIEW_PENDING), "{spectral}");
+        let batch = s.run("gp.batch", &json!({"tool": "checkDem", "inputs": [layer_name]})).unwrap_err();
+        assert!(batch.contains(OVERVIEW_PENDING), "{batch}");
+        s.map_mut().editing.settings.elevation = rustgis_map::design::Elevation::Surface(layer_name);
+        let edit = s.run("edit.addPoint", &json!({"x": lon, "y": lat, "newLayer": true})).unwrap_err();
+        assert!(edit.contains(OVERVIEW_PENDING), "{edit}");
+        assert_preview_tiles(&mut s);
         let rl = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
         assert!(rl.data.is_none());
         release.send(()).unwrap();
         let held = rl.wait_for_overview().unwrap();
         assert_eq!((held.width, held.height), (32, 32));
         assert_eq!(held.extent(), bounds);
+        let full = cog::point_from_file_blocking(name.to_string(), rustgis_geom::Coord::new(lon, lat)).unwrap().unwrap();
+        let result = s.run("identify", &point).unwrap();
+        assert_eq!(result["pixelState"], "value");
+        assert_eq!(result["attributes"]["Band 1"], json!(pixel_text(full.values[0].unwrap())));
         s.run("edit.undo", &Value::Null).unwrap();
         assert!(s.map().layer(id).is_none());
         cog::forget_local_file(name);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_preview_tiles(s: &mut Session) {
+        let view = crate::render::View { width: 160.0, height: 160.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+        assert_preview_pixels(s, &view, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_preview_pixels(s: &mut Session, view: &crate::render::View, at: Option<(u32, u32)>) {
+        use crate::render::rustgis_tiles::cache;
+        let mut empty = s.map().clone();
+        empty.layers.clear();
+        let blank = crate::render::render(&mut empty, view).unwrap();
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let generation = cache::generation();
+            let frame = crate::render::render(s.map_mut(), view).unwrap();
+            let draws = match at {
+                Some((x, y)) => frame.pixmap.pixel(x, y) != blank.pixmap.pixel(x, y),
+                None => frame.pixmap.data() != blank.pixmap.data(),
+            };
+            if draws {
+                break;
+            }
+            assert!(frame.tile_errors.is_empty() && web_time::Instant::now() < deadline, "{:?}", frame.tile_errors);
+            cache::wait_for_news(generation, std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_preview_keeps_drawing_tiles_after_overview_cancel_or_failure() {
+        use crate::render::rustgis_tiles::cog;
+
+        for (cancel, expected) in [(true, "overview was cancelled"), (false, "test overview error")] {
+            let path = std::env::temp_dir().join(format!("rustgis-preview-{cancel}-{}.tif", std::process::id()));
+            let name = path.to_str().unwrap();
+            // With 32 × 32 visible tiles, the corner is outside the opening's central crop.
+            let spec = raster::cog::Example { size: if cancel { 512 } else { 32 }, tile: 16, no_overviews: true, ..Default::default() };
+            std::fs::write(&path, raster::cog::example_with(&spec)).unwrap();
+            let info = cog::info_blocking(name).unwrap();
+            let grid = cog::raster::display_grid(name, &info, true).unwrap();
+            let bounds = grid.extent();
+            let c = bounds.center();
+            let mut finish = None;
+            let layer = RasterLayer::opening_tiled(name.to_string(), grid, true, |done| finish = Some(done));
+            let mut s = Session::new(crate::Project::default());
+            s.view_size = (640.0, 640.0);
+            let added = add_file_raster(&mut s, "preview", layer, Some(true), None).unwrap();
+            let id = added["layer"].as_u64().unwrap() as u32;
+            let view = crate::render::View { width: 640.0, height: 640.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+            assert_preview_pixels(&mut s, &view, None);
+            if cancel {
+                s.map().layer(id).unwrap().raster.as_ref().unwrap().cancel_overview();
+            }
+            finish.unwrap()(Err("test overview error".into()));
+            s.notice_landed_rasters();
+            let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+            assert!(rl.data.is_none() && !rl.is_reading() && rl.overview_progress().is_none());
+            assert!(rl.error.as_deref().unwrap().contains(expected));
+            let result = s.run("identify", &json!({"lon":c.x,"lat":c.y,"mode":"topmost","defer":true})).unwrap();
+            assert_eq!(result["pixelState"], "failed");
+            assert!(result["pixelError"].as_str().unwrap().contains(expected));
+            let corner = rustgis_geom::Coord::new(bounds.min_x + bounds.width() * 0.08, bounds.max_y - bounds.height() * 0.08);
+            let (x, y) = view.camera.to_screen(s.map().to_map(corner).unwrap(), view.width, view.height);
+            assert_preview_pixels(&mut s, &view, cancel.then_some((x as u32, y as u32)));
+            cog::forget_local_file(name);
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
