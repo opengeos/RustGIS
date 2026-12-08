@@ -40,9 +40,9 @@ pub(super) fn fitted(bounds: Option<[f64; 4]>) -> Globe {
     let lat = ((s + n) / 2.0).clamp(-MAX_LAT, MAX_LAT);
     // Half the area's reach, a degree of longitude being shorter toward the poles.
     let half = ((e - w) * lat.to_radians().cos().abs().max(0.2)).max(n - s) / 2.0;
-    // Past 70° the sine turns back toward 0 (at 180° it is 0, which would zoom all the way in), so a
+    // Past 90° the sine turns back toward 0 (at 180° it is 0, which would zoom all the way in), so a
     // large area is kept at the whole globe by hand. A tiny one goes as close as the globe does.
-    let zoom = if half >= 70.0 { 1.0 } else { (0.3 / half.max(0.01).to_radians().sin()).clamp(1.0, *ZOOM.end()) };
+    let zoom = if half >= 90.0 { 1.0 } else { (0.3 / half.max(0.01).to_radians().sin()).clamp(1.0, *ZOOM.end()) };
     Globe { lon: wrap(lon), lat, zoom }
 }
 
@@ -129,26 +129,40 @@ fn rings_of(text: &str) -> Vec<Vec<(f32, f32)>> {
 
 type Rings = std::sync::Arc<Vec<Vec<(f32, f32)>>>;
 
+/// The rings of the last countries text read, kept while the text is the same one (its place and
+/// length tell), so a frame doesn't parse it again.
+struct RingCache(std::sync::Mutex<Option<((usize, usize), Rings)>>);
+
+impl RingCache {
+    const fn new() -> Self {
+        RingCache(std::sync::Mutex::new(None))
+    }
+
+    /// The rings of `source`, read now when it isn't the text read last.
+    fn get(&self, source: &'static str) -> Rings {
+        let key = (source.as_ptr() as usize, source.len());
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match &*held {
+            Some((k, rings)) if *k == key => rings.clone(),
+            _ => {
+                let rings = Rings::new(rings_of(source));
+                *held = Some((key, rings.clone()));
+                rings
+            }
+        }
+    }
+}
+
 /// Every ring of the countries of the worldview in use, for the land lines, at the simplified detail
 /// whatever detail the map draws (the original one is megabytes, too much to draw on every frame
 /// for a picture this size). Read again when the worldview changes (its text is another one), not
 /// on every frame.
 fn world() -> Rings {
-    use rustgis_engine::sample::{Detail, View as Worldview, text, worldview};
-    static WORLD: std::sync::Mutex<Option<((usize, usize), Rings)>> = std::sync::Mutex::new(None);
+    use rustgis_engine::sample::{Detail, View as CountriesView, text, worldview};
+    static WORLD: RingCache = RingCache::new();
     // None when only the original detail of this worldview is in memory: no land lines, never the
     // borders of another worldview.
-    let source = text(Worldview::new(worldview(), Detail::Simplified)).unwrap_or("");
-    let key = (source.as_ptr() as usize, source.len());
-    let mut held = WORLD.lock().unwrap_or_else(|e| e.into_inner());
-    match &*held {
-        Some((k, rings)) if *k == key => rings.clone(),
-        _ => {
-            let rings = Rings::new(rings_of(source));
-            *held = Some((key, rings.clone()));
-            rings
-        }
-    }
+    WORLD.get(text(CountriesView::new(worldview(), Detail::Simplified)).unwrap_or(""))
 }
 
 fn ocean(t: &Tokens) -> Color32 {
@@ -211,6 +225,14 @@ fn paint_marker(painter: &egui::Painter, at: Pos2, t: &Tokens) {
 /// The farthest an area is marked rather than drawn, in pixels across.
 const TINY: f32 = 8.0;
 
+/// Where to mark an area whose outline falls on `points` (all on the near side) when it is too small
+/// to see: its footprint on the picture, not its degrees, is what is measured, since a band around
+/// a pole spans every longitude and is a few pixels wide.
+fn tiny_center(points: &[Pos2]) -> Option<Pos2> {
+    let footprint = Rect::from_points(points);
+    (!points.is_empty() && footprint.width().max(footprint.height()) < TINY).then(|| footprint.center())
+}
+
 /// Paints the globe in `rect`, looking where `globe` says, with `bounds` (an area of use) filled
 /// and outlined.
 pub(super) fn paint_globe(painter: &egui::Painter, rect: Rect, globe: &Globe, bounds: Option<[f64; 4]>, t: &Tokens) {
@@ -254,13 +276,13 @@ pub(super) fn paint_globe(painter: &egui::Painter, rect: Rect, globe: &Globe, bo
         ring.pop();
         if ring.iter().all(Option::is_some) {
             // Whole on the near side: a closed shape, so its first corner is joined like the others.
-            painter.add(Shape::closed_line(ring.into_iter().flatten().collect(), stroke));
+            let points: Vec<Pos2> = ring.into_iter().flatten().collect();
+            if let Some(at) = tiny_center(&points) {
+                paint_marker(&painter, at, t);
+            }
+            painter.add(Shape::closed_line(points, stroke));
         } else {
             paint_path(&painter, &view, edge.into_iter(), stroke);
-        }
-        let tiny = (e - w).max(n - s).to_radians() as f32 * view.radius < TINY;
-        if let (true, Some(at)) = (tiny, view.project(wrap((w + e) / 2.0), (s + n) / 2.0)) {
-            paint_marker(&painter, at, t);
         }
     }
     painter.circle_stroke(view.center, view.radius, Stroke::new(1.0, t.border_strong));
@@ -376,7 +398,7 @@ mod tests {
         assert!((small.lon - 8.225).abs() < 1e-9 && (small.lat - 46.815).abs() < 1e-9);
         assert_eq!(fitted(Some([-180.0, -90.0, 180.0, 90.0])).zoom, 1.0);
         // A continent is on the whole globe too, wherever the sine of its reach turns.
-        for reach in [20.0, 45.0, 69.0, 71.0, 120.0, 180.0] {
+        for reach in [20.0, 45.0, 69.0, 89.0, 91.0, 120.0, 175.0, 180.0] {
             assert_eq!(fitted(Some([-reach, -10.0, reach, 10.0])).zoom, 1.0, "{reach}");
         }
         // The pole stays within the turn limit.
@@ -413,14 +435,39 @@ mod tests {
 
     #[test]
     fn the_land_lines_are_read_once_for_a_worldview_and_parsed_as_its_geojson_gives_them() {
-        let first = world();
-        assert!(std::sync::Arc::ptr_eq(&first, &world()), "the same worldview reads the text once");
+        // A cache of its own, so nothing that changes the worldview in use meanwhile can reach it.
+        const ONE: &str = r#"{"features":[{"geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}}]}"#;
+        const OTHER: &str = r#"{"features":[]}"#;
+        let cache = RingCache::new();
+        let first = cache.get(ONE);
+        assert!(std::sync::Arc::ptr_eq(&first, &cache.get(ONE)), "the same text is read once");
+        let other = cache.get(OTHER);
+        assert!(!std::sync::Arc::ptr_eq(&first, &other) && other.is_empty() && first.len() == 1, "another text is read again");
         let ring = |text: &str| rings_of(text);
         let square = r#"{"features":[{"geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}}]}"#;
         let two = r#"{"features":[{"geometry":{"type":"MultiPolygon","coordinates":[[[[0,0],[1,0],[1,1]]],[[[5,5],[6,5],[6,6]]]]}}]}"#;
         assert_eq!(ring(square), vec![vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]]);
         assert_eq!(ring(two).len(), 2);
         assert!(ring("not json").is_empty() && ring("{}").is_empty());
+    }
+
+    #[test]
+    fn an_area_is_marked_by_its_footprint_on_the_picture_not_by_its_degrees() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 180.0));
+        let footprint = |bounds: [f64; 4]| {
+            let globe = fitted(Some(bounds));
+            let view = View { lon0: globe.lon, lat0: globe.lat, center: rect.center(), radius: radius_in(rect, globe.zoom) };
+            let ring: Option<Vec<Pos2>> = outline(bounds, step_for(bounds)).into_iter().map(|(l, p)| view.project(l, p)).collect();
+            tiny_center(&ring.expect("on the near side"))
+        };
+        // EPSG:3293: every longitude, two degrees at the pole, some 6 px across on the globe.
+        assert!(footprint([-180.0, -90.0, 180.0, -88.0]).is_some(), "a polar band a few pixels wide");
+        // A point of an area, and Switzerland fitted close: the first is marked, the second is not.
+        assert!(footprint([7.0, 46.0, 7.01, 46.01]).is_some());
+        assert!(footprint([5.96, 45.82, 10.49, 47.81]).is_none());
+        assert_eq!(tiny_center(&[]), None);
+        // Its center is the middle of its footprint.
+        assert_eq!(tiny_center(&[pos2(10.0, 10.0), pos2(14.0, 16.0)]), Some(pos2(12.0, 13.0)));
     }
 
     /// The shapes `paint` put on a pass over a panel.
