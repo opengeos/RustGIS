@@ -265,10 +265,14 @@ pub(crate) fn crs_box(
         state.moved = false;
     }
     let rows = if state.open {
-        let key = (favorites.to_vec(), recent.to_vec());
-        let fresh = state.found.as_ref().is_none_or(|(was, o, r, _)| was != text || *o != offer || *r != key);
+        // Compared in place: only a rebuild copies the lists.
+        let fresh = state
+            .found
+            .as_ref()
+            .is_none_or(|(was, o, (f, r), _)| was != text || *o != offer || f.as_slice() != favorites || r.as_slice() != recent);
         if fresh {
-            state.found = Some((text.clone(), offer, key, Arc::new(rows(text, favorites, recent, offer))));
+            state.found =
+                Some((text.clone(), offer, (favorites.to_vec(), recent.to_vec()), Arc::new(rows(text, favorites, recent, offer))));
         }
         state.found.as_ref().map(|f| f.3.clone()).unwrap_or_default()
     } else {

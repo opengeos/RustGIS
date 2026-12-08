@@ -54,7 +54,9 @@ struct Key {
 
 impl Key {
     /// What the list holds, as opposed to how it is ranked or where the map's center is: when it
-    /// changes the list starts again from its top, ranked anew. Every field that filters is here.
+    /// changes the list starts again from its top, ranked anew. Every field that filters is here but
+    /// `keep`: with **Favourites only** on, taking a star off drops its row where it is, without
+    /// scrolling the list back to its top.
     fn narrowing(&self) -> (&str, KindFilter, Authority, bool, bool, bool) {
         (&self.query, self.kind, self.authority, self.projected_only, self.covers.is_some(), self.favorites_only)
     }
