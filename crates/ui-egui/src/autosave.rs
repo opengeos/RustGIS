@@ -260,21 +260,20 @@ pub(crate) fn next_offer(app: &mut RustGisApp) {
         app.autosave.offer_base_only = false;
         let (newer, damaged) = store.map_or((0, 0), |s| s.take_unreadable());
         use crate::i18n::fmt;
-        if newer != 0 {
-            let notice = if newer == 1 {
-                tl!("One copy of unsaved changes needs a newer version of RustGIS to restore.").to_string()
-            } else {
-                fmt("{count} copies of unsaved changes need a newer version of RustGIS to restore.", &[("count", &newer.to_string())])
-            };
-            app.session.notify_recovery_stopped(notice);
-        }
-        if damaged != 0 {
-            let notice = if damaged == 1 {
-                tl!("One copy of unsaved changes is damaged.").to_string()
-            } else {
-                fmt("{count} copies of unsaved changes are damaged.", &[("count", &damaged.to_string())])
-            };
-            app.session.notify_recovery_stopped(notice);
+        let newer = match newer {
+            0 => None,
+            1 => Some(tl!("One set of unsaved changes needs a newer version of RustGIS.").to_string()),
+            n => Some(fmt("{count} sets of unsaved changes need a newer version of RustGIS.", &[("count", &n.to_string())])),
+        };
+        let damaged = match damaged {
+            0 => None,
+            1 => Some(tl!("One set of unsaved changes is damaged.").to_string()),
+            n => Some(fmt("{count} sets of unsaved changes are damaged.", &[("count", &n.to_string())])),
+        };
+        match (newer, damaged) {
+            (Some(newer), Some(damaged)) => app.session.notify_recovery_stopped(format!("{newer} {damaged}")),
+            (Some(notice), None) | (None, Some(notice)) => app.session.notify_recovery_stopped(notice),
+            (None, None) => {}
         }
     }
 }
@@ -1784,6 +1783,22 @@ mod folder {
             assert_eq!(std::fs::read_to_string(&future).unwrap(), text);
             assert_eq!(std::fs::read_to_string(&damaged).unwrap(), "{garbled");
             assert!(malformed_version.exists());
+
+            drop(restarted);
+            let store = FolderStore::open_desktop(dir.path()).unwrap();
+            let app = crate::RustGisApp::new(Session::new(Project::default()))
+                .with_services(crate::Services { recovery: Some(Box::new(store)), ..Default::default() });
+            let notices: Vec<_> = app
+                .session
+                .notices
+                .iter()
+                .filter(|n| n.loss() == Some(rustgis_engine::data::loss::LossCode::DroppedRecoveryCommands))
+                .collect();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(
+                notices[0].text,
+                "One set of unsaved changes needs a newer version of RustGIS. 2 sets of unsaved changes are damaged."
+            );
         }
 
         #[test]

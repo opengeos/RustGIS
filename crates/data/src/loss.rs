@@ -116,7 +116,7 @@ loss_codes! {
     DroppedRecoveryCommands => (
         "dropped.recovery-commands",
         Dropped,
-        "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly.",
+        "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.",
         "Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.",
     ),
     DroppedSourceDetails => (

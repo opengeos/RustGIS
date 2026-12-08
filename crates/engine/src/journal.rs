@@ -516,7 +516,7 @@ impl Replay {
         let command = spec.map_or("unavailable command", |spec| spec.id);
         let refuse = |reason: &str| Refusal { command: command.into(), reason: reason.into(), external: false };
         if matches!(record.stop, Some(Stop::Credential)) {
-            return Err(refuse("it used a password, which isn't kept"));
+            return Err(refuse("it used a password or other private detail"));
         }
         if record.caller != Caller::User {
             return Err(refuse("you didn't run it directly"));

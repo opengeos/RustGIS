@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const JOURNAL_EXTERNAL: &str = "it writes outside the project";
+pub(crate) const JOURNAL_EXTERNAL: &str = "it reads or writes outside the project";
 
 #[cfg(not(target_arch = "wasm32"))]
 fn journal_external(node: &Node, reads_local: bool) -> bool {
