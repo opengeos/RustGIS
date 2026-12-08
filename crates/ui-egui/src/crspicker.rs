@@ -120,6 +120,10 @@ fn rows(text: &str, favorites: &[String], recent: &[String], offer: Offer) -> Ve
         let Some(found) = crs_search::lookup(code) else { continue };
         // As the catalog spells it, whatever spelling was saved (a hand-edited preference).
         let code = &found.code;
+        // A system saved twice in different spellings is listed once, as a favourite if it is one.
+        if out.iter().any(|r| r.code.eq_ignore_ascii_case(code)) {
+            continue;
+        }
         let usable = match offer {
             Offer::All => true,
             Offer::Projected => found.kind == Kind::Projected,
@@ -561,6 +565,9 @@ mod tests {
             all.iter().map(|r| (r.code.as_str(), r.section)).collect::<Vec<_>>(),
             [("EPSG:3857", Section::Favorite), ("EPSG:2056", Section::Recent)]
         );
+        // The same system saved in two spellings is listed once, as the favourite.
+        let twice = rows("", &["EPSG:2056".to_string()], &["EPSG 2056".to_string()], Offer::All);
+        assert_eq!(twice.iter().map(|r| (r.code.as_str(), r.section)).collect::<Vec<_>>(), [("EPSG:2056", Section::Favorite)]);
         // The code typed in full lists it once, with the catalog's code.
         let typed = rows("EPSG:3857", &favorites, &[], Offer::All);
         assert_eq!(typed.iter().filter(|r| r.code.eq_ignore_ascii_case("EPSG:3857")).count(), 1);
