@@ -375,6 +375,17 @@ fn world() -> Session {
     s
 }
 
+/// Adds a `map` template layout whose credits leave out `{date}`: the clock's date, so whole pages
+/// drawn either side of midnight would differ (#4020).
+fn map_layout(s: &mut Session) {
+    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    for e in &mut s.project.layouts.last_mut().unwrap().elements {
+        if let rustgis_map::layout::ElementKind::Text { text, .. } = &mut e.kind {
+            *text = text.replace(" · {date}", "");
+        }
+    }
+}
+
 /// Runs a test that owns process-wide state in a fresh instance of the test executable.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn isolate_process_test(name: &str) -> bool {
