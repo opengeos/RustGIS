@@ -577,7 +577,7 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
 
 /// A displacement's centre symbol (`sym`) into `d`: its first simple marker's fill and size, the
 /// circle RustGIS draws (outlined dark grey); none with no layer drawn. Another layer or shape, or
-/// an outline of another colour, noted.
+/// an outline of another colour or none, noted.
 fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut impl FnMut(NoteKind, String)) {
     let (layers, alpha) = marker_layers(sym);
     let first = layers.iter().position(|l| l.attribute("class") == Some("SimpleMarker"));
@@ -595,9 +595,10 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
         note(NoteKind::Approximated, format!("its point displacement centre symbol's {shown} shape, drawn as a circle"));
     }
     d.centre = Some(faded(super::prop(&p, "color").and_then(super::color).unwrap_or(crate::Rgba::rgb(255, 0, 0)), alpha));
-    let outline =
-        super::prop(&p, "outline_color").and_then(super::color).filter(|_| super::prop(&p, "outline_style").map(str::trim) != Some("no"));
-    if outline.is_some_and(|o| o != crate::Rgba::rgb(35, 35, 35)) {
+    // RustGIS outlines it dark grey: another outline, or none, noted.
+    if super::prop(&p, "outline_style").map(str::trim) == Some("no") {
+        note(NoteKind::Approximated, "its point displacement centre symbol, which has no outline: drawn outlined dark grey".into());
+    } else if super::prop(&p, "outline_color").and_then(super::color).is_some_and(|o| o != crate::Rgba::rgb(35, 35, 35)) {
         note(NoteKind::Approximated, "its point displacement centre symbol's outline, drawn dark grey".into());
     }
     let hi = crate::effects::DISPLACEMENT_CENTRE_POINTS;

@@ -4674,6 +4674,18 @@ fn point_cluster_and_displacement_renderers_are_read() {
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("point displacement distance in map units, taken as QGIS's default 3 mm")), "{t:?}");
     assert!(t.iter().any(|t| t.contains("centre symbol's square shape, drawn as a circle")), "{t:?}");
+    // A centre with no outline: drawn outlined dark grey, noted.
+    let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();
+    let (head, centre) = text.split_once("name=\"centerSymbol\"").unwrap();
+    let centre = centre.replacen(
+        "name=\"outline_style\" type=\"QString\" value=\"solid\"",
+        "name=\"outline_style\" type=\"QString\" value=\"no\"",
+        1,
+    );
+    let mut report = Report::default();
+    read_style(&format!("{head}name=\"centerSymbol\"{centre}"), "points", &mut report).unwrap();
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("centre symbol, which has no outline: drawn outlined dark grey")), "{t:?}");
 
     // On a point layer, in place of its heat map (its bins kept); on another, the renderer inside.
     let mut l = points_in(rustgis_data::raster::Crs::LonLat);
