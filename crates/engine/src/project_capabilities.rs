@@ -864,6 +864,7 @@ fn command_scales_tiles(id: &str, params: &Value) -> bool {
         "layer.addUrl" => {
             let url = params.get("url").and_then(Value::as_str);
             let tiled = params.get("cube").and_then(crate::cmd::bool_value) == Some(true)
+                || url.is_some_and(|u| crate::render::rustgis_tiles::cog::split(u).1.cube)
                 || ["start", "end", "unit", "interval", "dates"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
                 || url.is_some_and(rustgis_data::time::is_template);
             url.is_some_and(address_scaled) || (tiled && params.get("scaled").and_then(crate::cmd::bool_value) == Some(true))
@@ -3816,6 +3817,10 @@ mod tests {
         assert!(command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif", "cube": true, "scaled": true})));
         assert!(command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b_{date:YYYY}.tif", "scaled": "yes"})));
         assert!(command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif#cube=1&scaled=1"})));
+        assert!(
+            command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif#cube=1", "scaled": true})),
+            "a cube by its address"
+        );
         assert!(!command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif", "scaled": true})), "a raster");
         assert!(!command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif", "cube": true, "scaled": false})));
         assert!(command_scales_tiles("map.setTiles", &json!({"index": 0, "scaled": true})));

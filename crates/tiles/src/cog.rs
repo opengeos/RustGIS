@@ -522,7 +522,8 @@ impl Info {
             .map(|(j, (lo, hi))| match scalings.get(j).copied().flatten() {
                 Some(s) => {
                     let (a, b) = (s.apply(lo, false).0, s.apply(hi, false).0);
-                    (a.min(b), a.max(b))
+                    // An end past `f32`'s range is held at it: the values within are still drawn.
+                    (a.min(b).max(f32::MIN), a.max(b).min(f32::MAX))
                 }
                 None => (lo, hi),
             })
@@ -2653,7 +2654,7 @@ fn paint(pen: &Pen, spots: &[Option<(u32, usize)>], wanted: &[u32], tiles: &[Pic
             // (a tile's own no-data is masked before), one past `f32`'s range has none; neither is
             // painted, nor counted, as drawing isn't a data path.
             match pen.scalings.get(b).copied().flatten() {
-                Some(s) => Some(s.apply(v, false).0).filter(|x| pen.nodata != Some(*x)).unwrap_or(f32::NAN),
+                Some(s) => Some(s.apply(v, false).0).filter(|x| x.is_finite() && pen.nodata != Some(*x)).unwrap_or(f32::NAN),
                 None => v,
             }
         };
@@ -5386,6 +5387,10 @@ mod tests {
             assert!(b[3] > 0 && (i32::from(a[0]) + i32::from(b[0]) - 255).abs() <= 1, "{a:?} and {b:?}");
         }
         assert!(t[2] == t[3], "embeddings stay stored");
+        // A scale so large the stretch read passes `f32`'s range: the values that don't are still
+        // drawn, not all black.
+        let t = draw(1e37, &["#scaled=1"]);
+        assert!(px(&t[0]).iter().any(|p| p[3] > 0 && p[0] > 0), "drawn past the stretch's overflow");
     }
 
     #[test]

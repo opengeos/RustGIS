@@ -161,6 +161,28 @@ fn a_switch_that_cant_keep_the_range_is_refused() {
     let e = s.run("map.setTiles", &json!({"name": "xyz", "scaled": true})).unwrap_err();
     assert!(e.contains("scaled are for a cloud-optimised GeoTIFF's layer"), "{e}");
     s.run("map.setTiles", &json!({"name": "xyz", "scaled": null})).unwrap();
+    // A negative scale turns the range round, and the greys with it: refused, unless given.
+    let (neg, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, scaled: true, scale: Some(-1.0), ..Example::default() }));
+    s.run("layer.addUrl", &json!({"url": format!("{neg}/n.tif#range=0,100"), "cube": true, "name": "neg"})).unwrap();
+    landed(&mut s, "neg");
+    let e = s.run("map.setTiles", &json!({"name": "neg", "scaled": true})).unwrap_err();
+    assert!(e.contains("as its scale is negative, which would turn its greys round"), "{e}");
+    s.run("map.setTiles", &json!({"name": "neg", "scaled": true, "range": [-100, 0]})).unwrap();
+    // Dates of files of their own, whose scales may differ (one shown read only): refused, unless
+    // given, the layer left as it was.
+    let (one, _) = serve_ranges(file(true));
+    let (other, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, scaled: true, scale: Some(0.2), ..Example::default() }));
+    s.run("layer.addUrl", &json!({"url": format!("{one}/d.tif#range=0,100"), "cube": true, "name": "dated"})).unwrap();
+    landed(&mut s, "dated");
+    let t = s.map_mut().tiles.iter_mut().find(|t| t.name == "dated").unwrap();
+    t.time_urls = vec![(1.0, t.url.clone()), (2.0, format!("{other}/d.tif#range=0,100&cube=1"))];
+    let dates = |s: &Session| s.map().tiles.iter().find(|t| t.name == "dated").map(|t| (t.url.clone(), t.time_urls.clone()));
+    let before = dates(&s);
+    let e = s.run("map.setTiles", &json!({"name": "dated", "scaled": true})).unwrap_err();
+    assert!(e.contains("as its dates are files of their own, whose scales may differ"), "{e}");
+    assert_eq!(dates(&s), before);
+    s.run("map.setTiles", &json!({"name": "dated", "scaled": true, "range": [0, 10]})).unwrap();
+    assert!(dates(&s).unwrap().1.iter().all(|(_, u)| u.ends_with("#range=0,10&cube=1&scaled=1")));
     // What `"scaled"` is given as.
     s.run("layer.addUrl", &json!({"url": format!("{base}/b.tif"), "cube": true, "name": "plain"})).unwrap();
     landed(&mut s, "plain");
