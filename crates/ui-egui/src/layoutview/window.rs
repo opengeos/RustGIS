@@ -13,7 +13,7 @@ pub(crate) struct Window;
 
 /// The Format pane's width beside the sheet, as the main window's right pane opens.
 const FORMAT_WIDTH: f32 = 320.0;
-/// The narrowest it is dragged to, as the main window's right pane, where half the window allows.
+/// The narrowest it is, as the main window's right pane: wider than any one of its controls.
 const FORMAT_MIN: f32 = 260.0;
 
 impl crate::detach::Part for Window {
@@ -65,19 +65,23 @@ impl crate::detach::Part for Window {
             .fill(t.pane)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                // The pane first, so the sheet takes the room left of it: at most half the window.
-                let max = ui.available_width() / 2.0;
+                // The pane first, so the sheet takes the room left of it: at most half the window,
+                // but never under `FORMAT_MIN`, as the main window's right pane. A window squeezed
+                // into a small view (the browser's) gives the sheet less instead.
+                let room = ui.available_width();
+                let max = (room / 2.0).max(FORMAT_MIN).min(room);
                 egui::Panel::right("layout_window_format")
                     .resizable(true)
                     .default_size(FORMAT_WIDTH.min(max))
                     .size_range(FORMAT_MIN.min(max)..=max)
                     .frame(egui::Frame::NONE.fill(t.pane))
                     .show(ui, |ui| {
-                        // As wide as the user made it: wider content is clipped, never reported to
-                        // the panel, as in the main window's right pane (#307).
+                        // As wide as the user made it: wider content is never reported to the
+                        // panel, as in the main window's right pane (#307). Rows wider than it
+                        // scroll sideways, as a narrow window leaves the pane narrow.
                         let rect = ui.available_rect_before_wrap();
                         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
-                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut body, |ui| {
+                        egui::ScrollArea::both().auto_shrink([false, false]).show(&mut body, |ui| {
                             egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| super::format(app, ui, &t));
                         });
                         ui.advance_cursor_after_rect(rect);
