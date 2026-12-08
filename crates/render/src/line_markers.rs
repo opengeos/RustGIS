@@ -220,7 +220,8 @@ fn draw_window(m: &LineMarkers, width: f32, offset: f32, ppp: f32, (w, h): (f64,
 }
 
 /// Where along `runs` (device pixels) the marks `m` of a stroke `width` points wide and shifted
-/// `offset` points are drawn on a picture of `size` device pixels, in turn: those [`draw`] draws.
+/// `offset` points are drawn on a picture of `size` device pixels, in turn: those [`draw`] draws
+/// on a picture without a drop shadow's pad round it.
 pub(crate) fn mark_places(runs: &[Run], m: &LineMarkers, width: f32, offset: f32, ppp: f32, size: (f64, f64)) -> Vec<(f64, f64)> {
     let near = draw_window(m, width, offset, ppp, size);
     let offset = f64::from(offset * ppp);
@@ -270,6 +271,14 @@ pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], m: &LineMarkers, color: Rgba, 
     let stroke = Stroke { width: (width * ppp).max(crate::MIN_STROKE_PX), line_cap: LineCap::Butt, ..Stroke::default() };
     let offset = f64::from(offset * ppp);
     let near = draw_window(m, width, (offset / f64::from(ppp)) as f32, ppp, (f64::from(pm.width()), f64::from(pm.height())));
+    // As far past the map as a drop shadow reaches onto it.
+    let past = pm.drawn_past();
+    let near = Window {
+        x0: near.x0 - f64::from(past.left),
+        y0: near.y0 - f64::from(past.top),
+        x1: near.x1 + f64::from(past.right),
+        y1: near.y1 + f64::from(past.bottom),
+    };
     let mut room = MAX_MARKS;
     for run in runs {
         for ((x, y), (dx, dy)) in places(run, m, f64::from(ppp), near, room) {

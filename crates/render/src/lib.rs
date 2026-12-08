@@ -6889,7 +6889,9 @@ fn render_frame(
                             heat.drawn_radius() * ctx.ppp as f64
                         };
                         if heat_grid.is_none() {
-                            heat_grid = effects::HeatGrid::new((w, h), radius_px as f32);
+                            // Over the pad too, on pixels, for the heat just past the map to cast
+                            // its shadow onto it.
+                            heat_grid = effects::HeatGrid::padded((w, h), radius_px as f32, dest.pad(), &layer.name);
                         }
                         // (`heat_env` is there whenever the layer has a heat map.)
                         if let (Some(grid), Some(env)) = (&mut heat_grid, &heat_env) {
@@ -6998,8 +7000,12 @@ fn render_frame(
                             let e = g.extent();
                             let (x0, y0) = ctx.px(Coord::new(e.min_x, e.max_y));
                             let (x1, y1) = ctx.px(Coord::new(e.max_x, e.min_y));
-                            let (pw, ph) = (dest.width() as f32, dest.height() as f32);
-                            if x0.max(x1) >= 0.0 && x0.min(x1) <= pw && y0.max(y1) >= 0.0 && y0.min(y1) <= ph {
+                            // As far past the map as its shadow reaches onto it.
+                            let past = dest.drawn_past();
+                            let (left, top) = (-(past.left as f32), -(past.top as f32));
+                            let (right, bottom) =
+                                (dest.width().saturating_add(past.right) as f32, dest.height().saturating_add(past.bottom) as f32);
+                            if x0.max(x1) >= left && x0.min(x1) <= right && y0.max(y1) >= top && y0.min(y1) <= bottom {
                                 picture::draw(dest, ds_ptr, row, (x0, y0, x1, y1), if direct { opacity } else { 1.0 });
                             }
                             continue;
