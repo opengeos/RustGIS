@@ -587,6 +587,9 @@ fn style(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// Changes one graphic, named by layer and row, as `graphics.style` changes the selected ones.
+/// On the UI thread: a drag of a graphic needs its answer on release, and the work is that one
+/// graphic's (a pass over its points to place or move them and one to write them back), not its
+/// layer's: a graphics layer is held in longitude/latitude, where no stored place is looked up.
 fn edit(s: &mut Session, p: &Value) -> CmdResult {
     // Never the active layer: a row means nothing without the layer it was read from.
     if !p.get("layer").is_some_and(|v| v.is_number() || v.is_string()) {
