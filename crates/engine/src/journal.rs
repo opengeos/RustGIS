@@ -338,38 +338,34 @@ impl Replay {
     pub fn step(&mut self, s: &mut Session, bytes: &[u8]) -> Result<(), Refusal> {
         let record: Record<Value> = serde_json::from_slice(bytes).map_err(|_| Refusal {
             command: String::new(),
-            reason: "the journal entry is unreadable".into(),
+            reason: "the record of your changes is damaged".into(),
             external: false,
         })?;
         let spec = s.registry.get(record.command.as_str()).copied();
         let command = spec.map_or("unavailable command", |spec| spec.id);
         let refuse = |reason: &str| Refusal { command: command.into(), reason: reason.into(), external: false };
         if matches!(record.stop, Some(Stop::Credential)) {
-            return Err(refuse("the command used credentials"));
+            return Err(refuse("it used a password, which isn't kept"));
         }
         if record.caller != Caller::User {
-            return Err(refuse("the command ran with a restricted caller's permissions"));
+            return Err(refuse("the Assistant or a plugin ran it"));
         }
         if record.inputs.iter().any(|i| !rustgis_data::provenance::still_matches(i)) {
-            let reason = if rustgis_data::progress::check().is_err() {
-                "recovery was cancelled"
-            } else {
-                "an input changed or could not be verified"
-            };
+            let reason = if rustgis_data::progress::check().is_err() { "you cancelled" } else { "a file it read has changed" };
             return Err(refuse(reason));
         }
         if matches!(record.stop, Some(Stop::External)) {
-            return Err(Refusal { external: true, ..refuse("the command could affect files, services or other work") });
+            return Err(Refusal { external: true, ..refuse(crate::policy::JOURNAL_EXTERNAL) });
         }
         if matches!(record.stop, Some(Stop::Size)) {
-            return Err(refuse("the command exceeded the journal's size limit"));
+            return Err(refuse("it was too large to record"));
         }
         let (Some(spec), Some(context), Some(shape)) = (spec, record.context, record.shape) else {
-            return Err(refuse("the command needs context that could not be recorded"));
+            return Err(refuse("it wasn't recorded in full"));
         };
         let (id, mut params) = (spec.id, record.parameters);
         if record.before != self.previous {
-            return Err(refuse("the preceding project state is missing"));
+            return Err(refuse("an earlier change is missing"));
         }
         let local_read = verified_read(id, &params, &record.inputs, record.read_without_style);
         if local_read && let Some(object) = params.as_object_mut() {
@@ -378,7 +374,7 @@ impl Replay {
         }
         context.apply(s).map_err(|reason| refuse(&reason))?;
         if reaches_outside(s, id, &params) && !local_read {
-            return Err(Refusal { external: true, ..refuse("the command could affect files, services or other work") });
+            return Err(Refusal { external: true, ..refuse(crate::policy::JOURNAL_EXTERNAL) });
         }
         let history = match id {
             "edit.undo" => Some(s.undo.last()),
@@ -387,10 +383,10 @@ impl Replay {
         };
         if let Some(step) = history {
             if !step.is_some_and(|step| self.states.get(&record.after) == Some(&step.4) && Shape::of(&step.0) == shape) {
-                return Err(refuse("the command needs history from before the recovery copy"));
+                return Err(refuse("it undoes or redoes a change from before the last autosave"));
             }
         } else if !spec.changes_project() || !spec.mutates {
-            return Err(refuse("the command cannot be rolled back during recovery"));
+            return Err(refuse("it can't be repeated safely"));
         }
         if let Some(group) = record.merge {
             s.merge_undo(format!("recovery {group}"));
@@ -423,7 +419,7 @@ mod tests {
         let Recorded::Entry { bytes, checkpoint } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
         assert!(checkpoint);
         assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-test-value"));
-        assert!(replay.step(&mut restored, &bytes).err().unwrap().reason.contains("credentials"));
+        assert!(replay.step(&mut restored, &bytes).err().unwrap().reason.contains("password"));
         assert!(restored.map().layers.is_empty());
 
         s.run("project.new", &Value::Null).unwrap();
@@ -437,10 +433,10 @@ mod tests {
         assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().external);
         let mut record = original.clone();
         record["caller"] = json!("Assistant");
-        assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().reason.contains("restricted"));
+        assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().reason.contains("Assistant"));
         let mut record = original;
         record["shape"]["layers"] = json!([[]]);
-        assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().reason.contains("counts"));
+        assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().reason.contains("different result"));
         assert!(restored.map().layers.is_empty() && restored.undo_label().is_none());
         replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
         assert!(restored.map().layer_by_name("Sites").is_some());
@@ -479,7 +475,7 @@ mod tests {
         std::fs::write(&file, b"changed").unwrap();
         let mut refused = Session::new(Project::default());
         let error = Replay::new(0, &refused).step(&mut refused, &records[0]).err().unwrap();
-        assert!(error.reason.contains("input changed"));
+        assert!(error.reason.contains("has changed"));
         assert!(refused.map().layers.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

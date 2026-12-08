@@ -250,9 +250,9 @@ A Shapefile had several spellings of a companion file and was read with just one
 
 ### `dropped.recovery-commands` { #dropped.recovery-commands }
 
-Desktop recovery stopped before it could replay all commands in the recovery journal.
+Some unsaved changes couldn't be restored after RustGIS closed unexpectedly.
 
-**What to do:** Review the recovered project and repeat the edits that are missing.
+**What to do:** Do the step the message names, and any after it, again.
 
 ### `dropped.source-details` { #dropped.source-details }
 

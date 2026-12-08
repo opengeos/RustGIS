@@ -16,6 +16,8 @@ use super::Recovery;
 
 const VERSION: u32 = 1;
 const FILE_BYTES: u64 = 64 << 20;
+/// Why replay stopped when the journal itself can't be read past a point.
+const DAMAGED: &str = "the record of your changes is damaged";
 pub(super) const QUEUE_BYTES: usize = 1 << 20;
 
 /// A recovery copy covers exactly this prefix of the journal beside it.
@@ -195,11 +197,11 @@ pub(super) fn replay(dir: &Path, about: &Recovery, session: &mut Session, contro
     let file = match open_read_only(&path(dir, anchor.id)) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(result),
-        Err(e) => return Err(format!("the recovery journal could not be opened: {e}")),
+        Err(e) => return Err(format!("the record of your changes couldn't be opened ({e})")),
     };
     let size = file.metadata().map_or(FILE_BYTES + 1, |m| m.len());
     if size > FILE_BYTES {
-        result.stop("the recovery journal exceeds 64 MiB");
+        result.stop("the record of your changes is too large");
         return Ok(result);
     }
     let mut reader = BufReader::new(file.take(FILE_BYTES));
@@ -207,19 +209,19 @@ pub(super) fn replay(dir: &Path, about: &Recovery, session: &mut Session, contro
     let complete = |line: &[u8]| line.last() == Some(&b'\n');
     if reader.by_ref().take(1024).read_until(b'\n', &mut line).is_err() || !complete(&line) {
         if !line.is_empty() {
-            result.stop("the recovery journal has an incomplete header");
+            result.stop(DAMAGED);
         }
         return Ok(result);
     }
     let Ok(header) = serde_json::from_slice::<Header>(&line) else {
-        result.stop("the recovery journal has an invalid header");
+        result.stop(DAMAGED);
         return Ok(result);
     };
     if header.version != VERSION || rustgis_engine::plugins::manifest::version_cmp(&header.rustgis, env!("CARGO_PKG_VERSION")).is_gt() {
-        return Err("this version of RustGIS cannot read the recovery journal".into());
+        return Err("these changes were made by a newer version of RustGIS".into());
     }
     if header.id != anchor.id || header.position > anchor.position {
-        result.stop("the recovery journal version or base does not match");
+        result.stop(DAMAGED);
         return Ok(result);
     }
 
@@ -231,20 +233,20 @@ pub(super) fn replay(dir: &Path, about: &Recovery, session: &mut Session, contro
     let mut consumed = line.len();
     loop {
         if progress::step(consumed).is_err() {
-            result.stop("recovery was cancelled");
+            result.stop("you cancelled");
             break;
         }
         line.clear();
         match reader.by_ref().take((ENTRY_BYTES + 2) as u64).read_until(b'\n', &mut line) {
             Ok(0) => break,
             Ok(n) if n > ENTRY_BYTES + 1 => {
-                result.stop("a recovery journal record exceeds its size limit");
+                result.stop(DAMAGED);
                 break;
             }
             Ok(_) if !complete(&line) => break,
             Ok(n) => consumed = n,
             Err(_) => {
-                result.stop("the recovery journal could not be read");
+                result.stop(DAMAGED);
                 break;
             }
         }
@@ -340,7 +342,7 @@ mod tests {
         writer.append(dir, b"{}").unwrap();
         let result = replay(dir, &about, &mut s, &Control::new()).unwrap();
         assert_eq!(result.count, 0);
-        assert!(result.stopped.unwrap().reason.contains("unreadable"));
+        assert!(result.stopped.unwrap().reason.contains("damaged"));
         drop(writer);
         let file = path(dir, anchor.id);
         let future = format!(

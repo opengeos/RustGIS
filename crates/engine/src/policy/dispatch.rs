@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const JOURNAL_EXTERNAL: &str = "the command could affect files, services or other work";
+pub(crate) const JOURNAL_EXTERNAL: &str = "it writes outside the project";
 
 #[cfg(not(target_arch = "wasm32"))]
 fn journal_external(node: &Node, reads_local: bool) -> bool {
@@ -1179,21 +1179,21 @@ impl Session {
                             s.trust_after(spec.id, &params, value, editor);
                             #[cfg(not(target_arch = "wasm32"))]
                             if s.journal_replay.is_some() && spec.mutates && rustgis_data::progress::check().is_err() {
-                                return Err("recovery was cancelled".into());
+                                return Err("you cancelled".into());
                             }
                             #[cfg(not(target_arch = "wasm32"))]
                             if s.depth == 1
                                 && spec.mutates
                                 && s.journal_replay.as_ref().is_some_and(|expected| expected.shape != crate::journal::Shape::of(&s.project))
                             {
-                                return Err("the recovered layer or table counts did not match".into());
+                                return Err("it gave a different result this time".into());
                             }
                             #[cfg(not(target_arch = "wasm32"))]
                             if s.depth == 1
                                 && let Some(inputs) = s.journal_replay.as_ref().and_then(|check| check.inputs.as_ref())
                                 && rustgis_data::provenance::current() != *inputs
                             {
-                                return Err("the command read different inputs during recovery".into());
+                                return Err("it read different data this time".into());
                             }
                         }
                         result

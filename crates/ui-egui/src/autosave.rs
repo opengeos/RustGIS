@@ -488,7 +488,7 @@ fn finish_replay(app: &mut RustGisApp) {
     let Some(job) = app.autosave.replay.take() else { return };
     let landed = result.and_then(|(session, replay)| {
         if app.session.opened != job.opened || app.session.state() != job.state || app.session.dirty() {
-            return Err(tl!("The open project changed during recovery. The recovery copy is still available.").to_string());
+            return Err(tl!("The project changed while restoring. Your unsaved changes are still kept.").to_string());
         }
         app.session.adopt_recovery(session)?;
         app.reset_replaced_project();
@@ -500,28 +500,24 @@ fn finish_replay(app: &mut RustGisApp) {
     match landed {
         Ok(replay) => {
             use crate::i18n::fmt;
-            let mut summary = fmt("Commands replayed: {count}.", &[("count", &replay.count.to_string())]);
-            let incomplete = replay.stopped.is_some();
-            if let Some(stopped) = replay.stopped {
-                let line = if stopped.command.is_empty() {
-                    fmt("Recovery stopped: {reason}.", &[("reason", &stopped.reason)])
-                } else {
-                    fmt("Recovery stopped at {command}: {reason}.", &[("command", &stopped.command), ("reason", &stopped.reason)])
-                };
-                summary.push('\n');
-                summary.push_str(&line);
-                if stopped.external {
-                    summary.push('\n');
-                    summary.push_str(tl!("Skipped 1 command that could affect files, services or other work."));
-                }
-            }
             complete_recovery(app, job.offered);
-            if incomplete {
-                app.session.notify_recovery_stopped(summary.clone());
-            } else {
-                app.session.notify(summary.clone(), false);
+            // Restored in full: the notice from `complete_recovery` says so, with nothing to ask.
+            if let Some(stopped) = replay.stopped {
+                let step = app.session.registry.get(&stopped.command).map(|spec| tl_raw!(spec.label).trim_end_matches('…').to_string());
+                // Messages keeps why; the dialog says only what to do again.
+                let (notice, shown) = match &step {
+                    Some(step) => (
+                        fmt("Changes from “{step}” on weren't restored: {reason}.", &[("step", step), ("reason", &stopped.reason)]),
+                        fmt("Changes before “{step}” are back. Do that step and any after it again.", &[("step", step)]),
+                    ),
+                    None => (
+                        fmt("The last changes weren't restored: {reason}.", &[("reason", &stopped.reason)]),
+                        tl!("Your last changes are missing. Do them again.").to_string(),
+                    ),
+                };
+                app.session.notify_recovery_stopped(notice);
+                app.autosave.replay_summary = Some(shown);
             }
-            app.autosave.replay_summary = Some(summary);
             if app.autosave.minutes > 0
                 && let Some(store) = &app.services.recovery
             {
@@ -537,14 +533,14 @@ fn finish_replay(app: &mut RustGisApp) {
 pub(crate) fn recover(app: &mut RustGisApp, p: &Value) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if app.autosave.replay.is_some() {
-        return Err("recovery is already running".into());
+        return Err("already restoring".into());
     }
     let discard = match p.get("discard") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("discard is true or false".into()),
     };
-    let none = "there is no unsaved work to recover";
+    let none = "there are no unsaved changes to restore";
     let (Some(store), Some(offered)) = (&app.services.recovery, app.autosave.offer.clone()) else { return Err(none.into()) };
     if discard {
         store.discard_pending();
@@ -554,7 +550,7 @@ pub(crate) fn recover(app: &mut RustGisApp, p: &Value) -> Result<Value, String> 
     // Opening it replaces the open project: never one with work of its own not saved (after
     // Later), which it would lose with its recovery copy.
     if app.session.dirty() {
-        return Err("the open project has unsaved changes: save them before recovering other work".into());
+        return Err("save the open project first".into());
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(source) = store.replay_source() {
@@ -583,7 +579,7 @@ fn complete_recovery(app: &mut RustGisApp, offered: Recovery) {
         app.autosave.last = Some(Instant::now());
     }
     next_offer(app);
-    let text = crate::i18n::fmt("Recovered unsaved work in {name}. Save to keep it.", &[("name", &app.session.project.name)]);
+    let text = crate::i18n::fmt("Restored unsaved changes to {name}. Save to keep them.", &[("name", &app.session.project.name)]);
     app.session.notify(text, false);
     for notice in offered.notices {
         app.session.notify(notice, false);
@@ -592,24 +588,8 @@ fn complete_recovery(app: &mut RustGisApp, offered: Recovery) {
     let waiting = waiting(app);
     if waiting > 0 {
         app.autosave.later = true;
-        let text =
-            crate::i18n::fmt("Other copies of unsaved work will be offered at the next start ({n}).", &[("n", &waiting.to_string())]);
-        app.session.notify(text, false);
+        app.session.notify(tl!("More unsaved changes will be offered next time RustGIS starts.").to_string(), false);
     }
-}
-
-/// The dialog's second line: what was kept, and how long ago (`then`, seconds since 1970).
-/// Whole sentences, one per unit, so each translates as a sentence; only data is filled in.
-fn kept_line(name: &str, then: u64) -> String {
-    let secs = now_secs().saturating_sub(then);
-    let (template, n) = match secs {
-        0..60 => ("A copy of {name} with unsaved changes was kept less than a minute ago.", 0),
-        60..120 => ("A copy of {name} with unsaved changes was kept a minute ago.", 1),
-        120..7_200 => ("A copy of {name} with unsaved changes was kept {n} minutes ago.", secs / 60),
-        7_200..172_800 => ("A copy of {name} with unsaved changes was kept {n} hours ago.", secs / 3_600),
-        _ => ("A copy of {name} with unsaved changes was kept {n} days ago.", secs / 86_400),
-    };
-    crate::i18n::fmt(template, &[("name", name), ("n", &n.to_string())])
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -633,7 +613,7 @@ pub(crate) fn offer(app: &mut RustGisApp, ctx: &egui::Context) {
     {
         if let Some(job) = &app.autosave.replay {
             egui::Modal::new(egui::Id::unique("replay_progress")).show(ctx, |ui| {
-                ui.heading(tl!("Recovering unsaved work"));
+                ui.heading(tl!("Restoring changes…"));
                 if let Some((done, total)) = job.control.progress() {
                     let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
                     ui.add(egui::ProgressBar::new(fraction));
@@ -649,7 +629,7 @@ pub(crate) fn offer(app: &mut RustGisApp, ctx: &egui::Context) {
         }
         if let Some(summary) = &app.autosave.replay_summary {
             let closed = egui::Modal::new(egui::Id::unique("replay_complete")).show(ctx, |ui| {
-                ui.heading(tl!("Recovered unsaved work"));
+                ui.heading(tl!("Some changes couldn't be restored"));
                 ui.label(summary);
                 ui.button(tl!("OK")).clicked()
             });
@@ -671,60 +651,39 @@ pub(crate) fn offer(app: &mut RustGisApp, ctx: &egui::Context) {
     let width = crate::widgets::dialog_width(ctx, 420.0, frame);
     let height = (ctx.content_rect().height() - frame.total_margin().sum().y - 16.0).max(0.0);
     let contents = |ui: &mut egui::Ui| {
-        ui.label(egui::RichText::new(tl!("Recover unsaved work?")).font(semibold(15.0)));
+        ui.label(egui::RichText::new(tl!("Restore unsaved changes?")).font(semibold(15.0)));
         ui.add_space(4.0);
-        // On a phone the OS can stop a backgrounded app as part of normal use.
-        if !app.autosave.phone {
-            ui.label(if r.quit {
-                tl!("RustGIS was quit last time without saving your changes.")
-            } else {
-                tl!("RustGIS didn't close properly last time.")
-            });
-        }
-        ui.label(kept_line(&name, r.time));
-        #[cfg(not(target_arch = "wasm32"))]
-        if r.journal.is_some() && !app.autosave.phone {
-            ui.label(tl!("Recovery tries to replay edits through the last journal entry synced to disk."));
-        }
-        ui.add_space(4.0);
-        match &file {
-            _ if app.autosave.phone => {
-                ui.label(tl!("It opens unsaved. Save to keep it."));
-            }
-            Some(f) => {
-                ui.label(crate::i18n::fmt("It opens unsaved; saving replaces {file}.", &[("file", f)]));
-                if app.autosave.changed_since {
-                    ui.label(
-                        egui::RichText::new(crate::i18n::fmt("{file} has changed since this copy was made.", &[("file", f)])).color(t.red),
-                    );
-                }
-            }
-            None => {
-                ui.label(tl!("It was never saved: it opens unsaved, and Save asks where to write it."));
-            }
+        ui.label(crate::i18n::fmt("{name} has changes that weren't saved.", &[("name", &name)]));
+        // The one case where restoring and then saving loses something.
+        if let Some(f) = &file
+            && app.autosave.changed_since
+            && !app.autosave.phone
+        {
+            ui.label(
+                egui::RichText::new(crate::i18n::fmt("{file} has been changed since. Saving will replace it.", &[("file", f)]))
+                    .color(t.red),
+            );
         }
         if app.autosave.more > 0 {
-            ui.label(crate::i18n::fmt("Older copies waiting: {n}.", &[("n", &app.autosave.more.to_string())]));
+            ui.label(tl!("Older unsaved changes will be offered after this."));
         }
         // Recovering replaces the open project: not one with unsaved work of its own (an edit
         // made before answering). Recover comes back once that work is saved.
         let blocked = app.session.dirty();
         if blocked {
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(tl!("The open project has unsaved changes: save them, then recover this copy.")).color(t.text_dim),
-            );
+            ui.label(egui::RichText::new(tl!("Save the open project first.")).color(t.text_dim));
         }
         if let Some(e) = &app.autosave.offer_error {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(crate::i18n::fmt("It didn't open: {error}", &[("error", e)])).color(t.red));
+            ui.label(egui::RichText::new(crate::i18n::fmt("Couldn't restore: {error}", &[("error", e)])).color(t.red));
         }
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true), |ui| {
             // A copy that didn't open isn't offered again; Discard and Later remain.
             if app.autosave.offer_error.is_none()
                 && !blocked
-                && crate::widgets::dialog_button(ui, tl!("Recover"), Some(t.accent), vec2(84.0, 28.0)).clicked()
+                && crate::widgets::dialog_button(ui, tl!("Restore"), Some(t.accent), vec2(84.0, 28.0)).clicked()
             {
                 decision = Some("recover");
             }
@@ -1576,7 +1535,7 @@ mod tests {
     use rustgis_engine::{Project, Session};
     use serde_json::{Value, json};
 
-    use super::{Duration, Instant, PHONE_INTERVAL, Recovery, RecoveryStore, kept_line, now_secs, tick, tick_at};
+    use super::{Duration, Instant, PHONE_INTERVAL, Recovery, RecoveryStore, now_secs, tick, tick_at};
     use crate::{RustGisApp, Services};
 
     /// A store that counts the copies and removals asked of it and fails the next copy when
@@ -1943,29 +1902,16 @@ mod tests {
             let notices: Vec<_> = restored.session.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedRecoveryCommands)).collect();
             assert_eq!(notices.len(), usize::from(stopped));
             if let Some(notice) = notices.first() {
-                assert!(notice.text.contains("Commands replayed: 2") && notice.text.contains("credentials"), "{}", notice.text);
+                assert!(notice.text.contains("password"), "{}", notice.text);
+                assert_eq!(
+                    restored.autosave.replay_summary.as_deref(),
+                    Some("Changes before “Layer Template” are back. Do that step and any after it again.")
+                );
             }
             assert!(restored.session.map().layer_by_name("Later").is_none());
             restored.run("edit.undo", Value::Null).unwrap();
             assert!(restored.session.map().layer_by_name("Sites").unwrap().dataset.features.is_empty());
             restored.services.recovery.as_ref().unwrap().flush();
         }
-    }
-
-    /// The dialog's age reads as a whole sentence in every range: never "1 minutes ago".
-    #[test]
-    fn the_copy_s_age_reads_naturally() {
-        let now = now_secs();
-        for (ago, says) in [
-            (5, "less than a minute ago"),
-            (90, "a minute ago"),
-            (150, "2 minutes ago"),
-            (3 * 3_600, "3 hours ago"),
-            (3 * 86_400, "3 days ago"),
-        ] {
-            let line = kept_line("Parcels", now - ago);
-            assert!(line.contains(says) && line.contains("Parcels"), "{ago}: {line}");
-        }
-        assert!(!kept_line("Parcels", now - 61).contains("1 minutes"));
     }
 }

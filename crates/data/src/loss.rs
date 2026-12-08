@@ -116,8 +116,8 @@ loss_codes! {
     DroppedRecoveryCommands => (
         "dropped.recovery-commands",
         Dropped,
-        "Desktop recovery stopped before it could replay all commands in the recovery journal.",
-        "Review the recovered project and repeat the edits that are missing.",
+        "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly.",
+        "Do the step the message names, and any after it, again.",
     ),
     DroppedSourceDetails => (
         "dropped.source-details",

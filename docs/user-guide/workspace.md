@@ -99,20 +99,20 @@ does. It is kept in the `recovery` folder of the app's
 [data folder](../installation.md#settings-data-and-cache-folders), not beside your project.
 Saving, opening or starting another project, and choosing **Don't Save** when you quit remove it.
 
-Between copies, the desktop also records project edits in a private recovery journal. It writes
-and syncs the journal in the background. For a new untitled project it can start from the initial
-project. Recovery can bring back feature edits through the last entry synced to disk. Edits still
-waiting to be written when the app closes unexpectedly can be lost.
+Between copies, the desktop also keeps a record of each change as you make it, in the same
+folder. After a crash, RustGIS uses it to bring back the changes made since the last copy, up to
+the last one written to disk. The record holds no passwords. Saving clears it.
 
-If RustGIS crashes, is closed by the system or loses power, the next launch asks **Recover unsaved
-work?** and says how old the copy is.
+If RustGIS crashes, is closed by the system or loses power, the next launch asks **Restore unsaved
+changes?**
 
-- **Recover** opens the work unsaved, under its file's name, so **Save** writes it back to that
-  file. RustGIS warns you if the file was changed after the copy was made. A project that was never
-  saved stays untitled, and **Save** asks where to write it. The recovery dialog reports how many
-  commands it replayed. A changed input, a command with credentials or external effects, a
-  restricted caller, or a command that cannot be checked ends replay at that point. **Cancel**
-  keeps the commands already replayed. Those edits are available in **Undo**.
+- **Restore** opens the work unsaved, under its file's name, so **Save** writes it back to that
+  file. RustGIS warns you if the file was changed since. A project that was never saved stays
+  untitled. **Cancel** while it restores keeps what is back so far, and **Undo** steps back
+  through the restored changes. If some changes can't be restored, RustGIS names the first
+  missing one so you can do it again, and **Messages** says why: a file it read has changed, it
+  used a password, it writes outside the project (such as an export), or the Assistant or a
+  plugin ran it.
 - **Discard** deletes the copy.
 - **Later** keeps the copy for the next launch.
 
