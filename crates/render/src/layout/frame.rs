@@ -677,11 +677,24 @@ fn ring_turn(mid: Option<Coord>, ring: &[Option<Coord>], from_globe: bool) -> Ri
 /// Strokes the ring `ring` (longitude, latitude) on a frame's map `width` points wide: another
 /// frame's extent, as an extent indicator shows it, broken at each `None`. `from_globe`: the ring
 /// is a frame on the globe's, its longitudes run on across ±180° rather than kept in a world.
-pub(super) fn outline_lonlat(pm: &mut Canvas, map: &Map, view: &View, ring: &[Option<Coord>], from_globe: bool, color: Rgba, width: f32) {
+pub(super) fn outline_lonlat(
+    pm: &mut Canvas,
+    map: &Map,
+    view: &View,
+    ring: &[Option<Coord>],
+    from_globe: bool,
+    color: Rgba,
+    width: f32,
+    fill: Option<Rgba>,
+) {
     let ppp = view.pixels_per_point as f32;
     // On a globe, through the globe as the frame draws it, breaking behind its horizon (#2348):
     // through the flat camera the outline lands off the area once it is away from the centre.
     let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(&view.camera, view.width, view.height));
+    // What the outline encloses, under it (#4019): a clear fill draws nothing.
+    if let Some(fill) = fill.filter(|f| f.a() > 0) {
+        fill_ring(pm, map, view, globe.as_ref(), ring, from_globe, fill);
+    }
     let placed;
     let ring = match globe {
         Some(_) => ring,
@@ -739,6 +752,69 @@ pub(super) fn outline_lonlat(pm: &mut Canvas, map: &Map, view: &View, ring: &[Op
     }
     if let Some(p) = pb.finish() {
         pm.stroke_path(&p, &paint(color, 1.0), &Stroke { width: width * ppp, ..Stroke::default() }, Transform::identity(), None);
+    }
+}
+
+/// Fills what the ring `ring` encloses on a frame's map, cut as the map cuts a polygon: along the
+/// limb on a globe, and on a world projection at its edge, each side filled to it.
+// shortcut: a ring with a gap (a source edge with no place on the Earth) is outlined, not filled,
+// and one past a projection's domain or behind a tilted view's eye is closed straight across.
+fn fill_ring(
+    pm: &mut Canvas,
+    map: &Map,
+    view: &View,
+    globe: Option<&rustgis_map::globe::Globe>,
+    ring: &[Option<Coord>],
+    from_globe: bool,
+    fill: Rgba,
+) {
+    use rustgis_data::Geometry;
+    let Some(mut closed) = ring.iter().copied().collect::<Option<Vec<Coord>>>() else { return };
+    let ppp = view.pixels_per_point;
+    let mut pb = PathBuilder::new();
+    let mut add = |points: &mut dyn Iterator<Item = (f64, f64)>| {
+        for (n, (x, y)) in points.enumerate() {
+            let (x, y) = ((x * ppp) as f32, (y * ppp) as f32);
+            if n == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+        }
+        pb.close();
+    };
+    if let Some(g) = globe {
+        add(&mut crate::globe_ring_vectors(g, &closed).into_iter().map(|v| g.project(v)));
+    } else {
+        let RingTurn { shift, around_pole, .. } = ring_turn(map.to_lonlat(view.camera.center), ring, from_globe);
+        closed.iter_mut().for_each(|c| c.x += shift);
+        // A ring round a pole runs a whole turn without closing: closed over the pole.
+        if around_pole && let (Some(&a), Some(&z)) = (closed.first(), closed.last()) {
+            let pole = if a.y < 0.0 { -90.0 } else { 90.0 };
+            closed.extend([Coord::new(z.x, pole), Coord::new(a.x, pole), a]);
+        }
+        let edge = match &map.flat() {
+            rustgis_map::projection::Flat::Custom(p) => p.edge().copied(),
+            rustgis_map::projection::Flat::Mercator => None,
+        };
+        let mut polygon = Geometry::Polygon(vec![vec![closed]]);
+        if edge.is_some() || around_pole {
+            let (lon0, margin) = edge.map_or((0.0, None), |e| (e.lon - 180.0, Some(e)));
+            polygon = rustgis_map::antimeridian::cut_with_margin(&polygon, lon0, &|lat| margin.map_or(0.0, |e| e.stray_at(lat)));
+        }
+        let Geometry::Polygon(pieces) = polygon else { return };
+        for piece in pieces.iter().filter_map(|p| p.first()) {
+            // In steps of a degree, as the side cut along the map's edge is two points on a curve.
+            let dense = piece.windows(2).flat_map(|w| {
+                let (a, z) = (w[0], w[1]);
+                let n = (a.x - z.x).abs().max((a.y - z.y).abs()).ceil().clamp(1.0, 360.0) as u32;
+                (0..n).map(move |i| {
+                    let t = f64::from(i) / f64::from(n);
+                    Coord::new(a.x + (z.x - a.x) * t, a.y + (z.y - a.y) * t)
+                })
+            });
+            let on_map = dense.filter_map(|c| map.to_map(c));
+            add(&mut on_map.filter_map(|m| view.camera.try_to_screen(m, view.width, view.height)));
+        }
+    }
+    if let Some(p) = pb.finish() {
+        pm.fill_path(&p, &paint(fill, 1.0), FillRule::Winding, Transform::identity(), None);
     }
 }
 

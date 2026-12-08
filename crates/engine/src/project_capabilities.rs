@@ -535,6 +535,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-extent-numbers", command_numbers_extents),
+    ("layout-extent-fill", command_fills_extents),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-legend-one-row", command_uses_legend_one_row),
@@ -1365,6 +1366,29 @@ fn command_numbers_extents(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a map frame that numbers its extent indicators.
 fn extent_numbers_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.numbers_extents()
+}
+
+/// A layout command that fills an extent indicator (#4019): an older reader refuses the key (on
+/// adding) or ignores it (on updating), and a frame saved with a fill draws the outline alone.
+/// Any value but `null` counts, as `null` asks for no fill.
+fn command_fills_extents(id: &str, params: &Value) -> bool {
+    let gives = |p: &Value| p.get("fill").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("extentIndicator")) && gives(params)
+        }
+        "layout.update" => params.get("extentIndicator").is_some_and(gives),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(id, params, &["\"extent_fill\"", "\"fill\""], extent_fill_features)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_fills_extents)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame with an extent indicator filled.
+fn extent_fill_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.has_extent_fill()
 }
 
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
@@ -3218,6 +3242,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(extent_numbers_features), "layout-extent-numbers"),
+        (elements().any(extent_fill_features), "layout-extent-fill"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(legend_in_one_row), "layout-legend-one-row"),
@@ -3761,6 +3786,18 @@ mod tests {
                 let frame = element(&s, "mapFrame");
                 s.run("layout.update", &json!({"element": frame, "extentNumbers": true})).unwrap();
             }
+            "layout-extent-fill" if wanted => {
+                let frame = element(&s, "mapFrame");
+                s.run("layout.addFrame", &json!({"shape": "rectangle", "x": 10, "y": 10, "w": 40, "h": 30})).unwrap();
+                let other = s.project.layouts[0]
+                    .elements
+                    .iter()
+                    .filter(|e| e.kind.code() == "mapFrame")
+                    .map(|e| e.id)
+                    .find(|id| *id != frame)
+                    .unwrap();
+                s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": frame, "of": other, "fill": "#FF000040"})).unwrap();
+            }
             "layout-legend-patch-size" if wanted => {
                 s.run("layout.new", &json!({"template": "map"})).unwrap();
                 let legend = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id;
@@ -3839,6 +3876,7 @@ mod tests {
             "layout-legend-level-style",
             "layout-legend-level-size",
             "layout-extent-numbers",
+            "layout-extent-fill",
             "layout-north-arrow-font",
             "layout-scale-bar-font",
             "layout-scale-bar-halo",
@@ -4557,6 +4595,11 @@ mod tests {
             (&["layout-legend-nested-sizes"], "layout.update", json!({"element": 1, "sizes": "nested"})),
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
             (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
+            (
+                &["layout-extent-indicators", "layout-extent-fill"],
+                "layout.addElement",
+                json!({"kind": "extentIndicator", "frame": 1, "of": 2, "fill": "#FF000040"}),
+            ),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),

@@ -1,0 +1,60 @@
+//! An extent indicator's fill, under its outline (#4019).
+
+use super::*;
+
+/// The outline of a box over 20°W–20°E and 10°S–10°N on a 600 × 400 canvas, drawn with `fill`; its
+/// pixels, and where its middle and its left edge are.
+fn drawn(fill: Option<Rgba>) -> (Pixmap, (u32, u32), (u32, u32)) {
+    let map = Map::new("overview");
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(0.0, 0.0), 1e8, 0.0, 0.0);
+    let view = View { width: 600.0, height: 400.0, pixels_per_point: 1.0, camera, sky: false };
+    let at = |lon, lat| {
+        let (x, y) = camera.try_to_screen(map.to_map(Coord::new(lon, lat)).unwrap(), view.width, view.height).unwrap();
+        (x as u32, y as u32)
+    };
+    let ring: Vec<_> = [(-20.0, -10.0), (20.0, -10.0), (20.0, 10.0), (-20.0, 10.0), (-20.0, -10.0)]
+        .into_iter()
+        .map(|(lon, lat)| Some(Coord::new(lon, lat)))
+        .collect();
+    let mut canvas = Canvas::new(600, 400).unwrap();
+    outline_lonlat(&mut canvas, &map, &view, &ring, false, Rgba::rgb(255, 0, 0), 4.0, fill);
+    (canvas.into_pixmap(), at(0.0, 0.0), at(-20.0, 0.0))
+}
+
+#[test]
+fn an_outline_without_a_fill_leaves_what_it_encloses_clear() {
+    let (pm, middle, _) = drawn(None);
+    assert_eq!(pm.pixel(middle.0, middle.1).unwrap().alpha(), 0);
+}
+
+#[test]
+fn a_fill_covers_what_the_outline_encloses_and_nothing_outside_it() {
+    let (pm, middle, left) = drawn(Some(Rgba::rgb(0, 0, 255)));
+    let p = pm.pixel(middle.0, middle.1).unwrap();
+    assert_eq!((p.red(), p.green(), p.blue(), p.alpha()), (0, 0, 255, 255));
+    // Outside the box there is nothing.
+    assert_eq!(pm.pixel(left.0 - 20, left.1).unwrap().alpha(), 0);
+}
+
+/// The outline is drawn over the fill, so its colour holds where the two meet.
+#[test]
+fn the_outline_is_drawn_over_the_fill() {
+    let (pm, _, left) = drawn(Some(Rgba::rgb(0, 0, 255)));
+    let p = pm.pixel(left.0, left.1).unwrap();
+    assert_eq!((p.red(), p.green(), p.blue()), (255, 0, 0));
+}
+
+/// A clear fill is stored and draws nothing, as a clear outline does.
+#[test]
+fn a_clear_fill_draws_nothing() {
+    let (pm, middle, _) = drawn(Some(Rgba::new(0, 0, 255, 0)));
+    assert_eq!(pm.pixel(middle.0, middle.1).unwrap().alpha(), 0);
+}
+
+/// A half-clear fill lets what is under it show through.
+#[test]
+fn a_translucent_fill_keeps_its_alpha() {
+    let (pm, middle, _) = drawn(Some(Rgba::new(0, 0, 255, 128)));
+    let a = pm.pixel(middle.0, middle.1).unwrap().alpha();
+    assert!((120..=136).contains(&a), "alpha {a}");
+}

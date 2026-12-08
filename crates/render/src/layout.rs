@@ -910,7 +910,7 @@ fn draw_page(
                         let ring = frame_outline_lonlat(om, &other.2, other.3, other.4);
                         if let Some(map) = maps.get(mi) {
                             let from_globe = om.projection.is_globe();
-                            outline_lonlat(&mut frame_pm, map, &view, &ring, from_globe, i.color, i.width as f32);
+                            outline_lonlat(&mut frame_pm, map, &view, &ring, from_globe, i.color, i.width as f32, i.fill);
                             // Its number's place, for an outline there is (a frame showing the
                             // whole globe has none): the middle of what that frame shows.
                             let middle = om.to_lonlat(other.2.center).filter(|_| ring.iter().any(Option::is_some));

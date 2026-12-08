@@ -395,9 +395,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Extent Indicator**, whose menu ticks the ones it outlines already. The **Extent Indicator**
   section of its properties (**Extent Indicators** with more than one) sets each outline's
   **Color** and **Line width** (red and 2 pt to begin with), so it can sit quietly on a muted page,
-  and **Remove Extent Indicator** takes that one away. Scripts set the same with `color` and `width`
-  on `layout.addElement` (`kind` `extentIndicator`, with `of` the frame to outline), or
-  `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1}`. With several
+  and **Remove Extent Indicator** takes that one away. **Fill** paints what the outline encloses,
+  under the outline, in a colour of its own (the outline's at a quarter of its strength to begin
+  with, so the map shows through); a fill with no opacity draws nothing. Scripts set the same with
+  `color`, `width` and `fill` on `layout.addElement` (`kind` `extentIndicator`, with `of` the frame
+  to outline), or `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1,
+  "fill": "#55555540"}` (`"fill": null` takes the fill away). With several
   indicators, `of` says which: `{"of": 3, "width": 1}`, or `{"of": 3, "remove": true}`; `false`
   removes them all. **Number them**, in the same section, draws 1, 2, 3… in their order at the
   centre of each outline, in its colour, so a key map points to numbered detail maps; the numbers of

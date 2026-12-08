@@ -360,7 +360,7 @@ fn globe_outline(globe: &rustgis_map::Globe, mut ring: Vec<Coord>) -> Vec<(f32, 
     {
         ring.push(first);
     }
-    let seen = super::Ctx::globe_ring_vectors(globe, &ring);
+    let seen = super::globe_ring_vectors(globe, &ring);
     seen.into_iter().map(|v| globe.project(v)).map(|(x, y)| (x as f32, y as f32)).collect()
 }
 
