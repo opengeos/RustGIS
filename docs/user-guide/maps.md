@@ -83,8 +83,8 @@ files, and exported maps are drawn turned and tilted. A tilted map keeps the sca
 of the view: nearer ground is larger, farther ground smaller and drawn coarser, fading into fog
 and, past about 72 degrees, a sky above the horizon. Labels stay upright, and those too far away
 to read are left out. Point markers stand upright, facing you, as MapLibre's circles do, smaller
-with distance and fading into the fog, image markers too (aggregated, masked, blended or diagrammed
-point layers, and layers of more than 50,000 points, keep their markers on the ground). Extruded
+with distance and fading into the fog, image markers too (aggregated, masked, blended, shadowed or
+diagrammed point layers, and layers of more than 50,000 points, keep their markers on the ground). Extruded
 layers (Style › Extrusion) stand up in perspective on a tilted map, as in MapLibre: walls lit by the
 way they face and darker toward their foot, roofs at their height, with the labels of extruded
 features on their roofs. While a tilted map moves, the picture drawn last is laid over the ground
@@ -794,9 +794,10 @@ saved with the map.
 
 The basemaps come from [OpenPlanetaryMap](https://www.openplanetary.org/opm) and
 [USGS Astrogeology](https://astrogeology.usgs.gov/). OpenPlanetaryMap's mosaics sit in storage
-that browsers can't read from another site, and USGS serves its mosaics in lon/lat only, so both
-are read through the opengeos tile service (`tiles.geolibre.app`, shared with GeoLibre), which
-adds what browsers need, reprojects the USGS mosaics and caches the tiles. From scripts:
+that browsers can't read from another site, so they are read through the opengeos tile service
+(`tiles.geolibre.app`, shared with GeoLibre), which adds what browsers need and caches the tiles.
+USGS serves its mosaics in lon/lat only: RustGIS asks its WMS for each tile's area and reprojects
+the picture, as for any WMS layer in another coordinate system. From scripts:
 `map.body={"name": "mars"}` (`"basemap"` picks another of its basemaps, or `false` adds none, still
 taking other bodies' basemaps off) and `map.bodies`.
 
@@ -950,12 +951,17 @@ System** applies it.
 The globe button beside a box in a dialog or in the analysis environment opens the **Coordinate
 Systems** window, titled with what it sets (such as *Coordinate system of the project*). It searches
 the catalog by name, code, method or place, and lists every system when the search is empty.
-Choosing a system shows its name, code and type, and **Use** puts it in the box (it does not apply
-the dialog; press Apply or OK as usual). A box that takes only projected systems lists no geographic
-ones, and **Use** is off for a system it can't take. The window lists the catalog only: the map's
-own projections (such as Robinson or Equal Earth) stay in the Coordinate System dialog's box. The
-window closes with the dialog it serves. The boxes inside the graticule and start-up menus have no
-globe button yet.
+The list can be narrowed by type (geographic or projected), by registry (EPSG or ESRI) and by
+whether the system's area of use covers the center of the map; that last choice is off when the map
+has no center in longitude and latitude (such as a map of another planet). Each time the window
+opens it lists every system again. Choosing a system shows its card: name, code, type, projection
+method, area of use and the rectangle of that area in degrees (the registry's rectangle, not the
+border of a country or region). **Use** puts the system in the box (it does not apply the dialog;
+press Apply or OK as usual). A box that takes only projected systems lists no geographic ones and
+offers no geographic filter, and **Use** is off for a system it can't take. The window lists the
+catalog only: the map's own projections (such as Robinson or Equal Earth) stay in the Coordinate
+System dialog's box. The window closes with the dialog it serves. The boxes inside the graticule and
+start-up menus have no globe button yet.
 
 Enter in an empty box leaves it empty (no system, or the map's own for the measured grid) unless ↑
 or ↓ chose a row. A box for the map, the measured grid or the analysis environment lists projected

@@ -38,6 +38,7 @@ pub mod post;
 mod raster;
 pub mod raster_export;
 pub mod report;
+mod shadow;
 mod single_image;
 mod square_labels;
 mod stroke_paths;
@@ -331,8 +332,7 @@ pub mod sample_data {
         let names = |d: &rustgis_data::Dataset| d.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
         // The built-in countries' fields, read once.
         static BUILT_IN: OnceLock<Vec<String>> = OnceLock::new();
-        let built_in =
-            BUILT_IN.get_or_init(|| rustgis_data::io::read_geojson(COUNTRIES, "Countries").map(|(d, _)| names(&d)).unwrap_or_default());
+        let built_in = BUILT_IN.get_or_init(|| built_in_countries().as_ref().map(names).unwrap_or_default());
         let (ds, report) = rustgis_data::io::read_geojson(text, "Countries").map_err(|e| e.to_string())?;
         if report.skipped > 0 {
             return Err(format!("{} of its features can't be read", report.skipped));
@@ -355,10 +355,17 @@ pub mod sample_data {
     pub fn dataset(v: View) -> Option<&'static rustgis_data::Dataset> {
         let slot = SETS.get(v.index())?;
         if v.built_in() {
-            return slot.get_or_init(|| rustgis_data::io::read_geojson(COUNTRIES, "Countries").ok().map(|(d, _)| d)).as_ref();
+            return slot.get_or_init(built_in_countries).as_ref();
         }
         // A downloaded view's dataset is kept by `install`, which read it.
         slot.get()?.as_ref()
+    }
+
+    /// The fixed bundled outline initializes shared state. An export's Cancel probe must not
+    /// leave that state empty for later draws or worldview checks.
+    fn built_in_countries() -> Option<rustgis_data::Dataset> {
+        let _probe = rustgis_data::progress::install(None);
+        rustgis_data::io::read_geojson(COUNTRIES, "Countries").ok().map(|(d, _)| d)
     }
 
     /// A view's countries GeoJSON, if it is built in or has been downloaded.
@@ -657,7 +664,7 @@ pub enum RenderOutput {
 /// the same z-order.
 /// A pass spanning a linked archive reload returns `None`; redraw against the new source.
 pub fn render_backend(map: &mut Map, view: &View, backend: Backend) -> Option<RenderOutput> {
-    render_with_backend(map, view, false, backend)
+    raster::with_screen_tiles(true, || render_with_backend(map, view, false, backend))
 }
 
 /// Decodes PNG bytes into a pixmap.
@@ -1034,6 +1041,10 @@ struct Ctx<'a> {
     wireframe: bool,
     /// Visible Mercator extent with a margin, for culling.
     cull: Extent,
+    /// How far past the image, in device pixels, the layer is drawn: a drop shadow's pad
+    /// ([`shadow::Pad`]), so that features just past the map cast their shadows onto it. Paths
+    /// are clipped that much further out ([`Ctx::clip_box`]).
+    past: f64,
     /// Set when drawing the globe; coordinates are then longitude/latitude, not Web Mercator.
     globe: Option<Globe>,
     /// Point marker sprites drawn so far, by symbol and quarter-pixel offset.
@@ -1261,11 +1272,12 @@ impl Ctx<'_> {
     }
 
     /// The box, in device pixels, paths are clipped to: the image with a wide margin, so a cut
-    /// edge and its stroke stay out of sight.
+    /// edge and its stroke stay out of sight, widened by how far past it the layer is drawn
+    /// ([`Ctx::past`]).
     fn clip_box(&self) -> Extent {
         let (w, h) = self.view.pixel_size();
         let (w, h) = (w as f64, h as f64);
-        let m = w.max(h) / 2.0 + 64.0;
+        let m = w.max(h) / 2.0 + 64.0 + self.past;
         Extent { min_x: -m, min_y: -m, max_x: w + m, max_y: h + m }
     }
 
@@ -1479,7 +1491,7 @@ impl Ctx<'_> {
         }
         // Off the image by more than any marker's reach: nothing to draw.
         let reach = (s.size.max(1.0) * marker_reach(s.marker).max(0.6) + s.stroke_width.max(0.0) + 4.0) * self.ppp;
-        if x < -reach || y < -reach || x > pm.width() as f32 + reach || y > pm.height() as f32 + reach {
+        if off_the_map(pm, f64::from(x), f64::from(y), f64::from(reach)) {
             return;
         }
         let _ = draw_marker(pm, x, y, s, opacity, halo, self.ppp);
@@ -1502,7 +1514,7 @@ impl Ctx<'_> {
         let (ix, iy) = (fx as i64 + (qx >= 4.0) as i64, fy as i64 + (qy >= 4.0) as i64);
         let (qx, qy) = ((qx as u8) % 4, (qy as u8) % 4);
         let reach = ((s.size.max(1.0) * marker_reach(s.marker) + s.stroke_width.max(0.0)) * self.ppp).ceil() as i64 + 3;
-        if ix < -reach || iy < -reach || ix > pm.width() as i64 + reach || iy > pm.height() as i64 + reach {
+        if off_the_map(pm, ix as f64, iy as f64, reach as f64) {
             return;
         }
         // A recording keeps the marker itself, not a sprite's pixels.
@@ -1701,8 +1713,7 @@ impl Ctx<'_> {
     fn marks(&self, pm: &mut Canvas, c: Coord, s: &Symbol, strokes: &[LineStroke], turn: f32, halo: Option<Rgba>) {
         let (x, y) = self.px(c);
         let reach = (point_marks::reach(s, strokes) + 4.0) * self.ppp;
-        if !(x.is_finite() && y.is_finite()) || x < -reach || y < -reach || x > pm.width() as f32 + reach || y > pm.height() as f32 + reach
-        {
+        if !(x.is_finite() && y.is_finite()) || off_the_map(pm, f64::from(x), f64::from(y), f64::from(reach)) {
             return;
         }
         point_marks::draw(pm, x, y, s, strokes, turn, halo, self.ppp);
@@ -2038,6 +2049,17 @@ fn contours(path: &tiny_skia::Path) -> Vec<tiny_skia::Path> {
     out
 }
 
+/// Whether a point marker at (`x`, `y`) device pixels, reaching `reach` around it, lies wholly off
+/// the map on `pm`, and as far past it as drawing still counts there (a layer's drop shadow,
+/// [`Canvas::drawn_past`]): nothing of it to draw.
+fn off_the_map(pm: &Canvas, x: f64, y: f64, reach: f64) -> bool {
+    let past = pm.drawn_past();
+    x < -reach - f64::from(past.left)
+        || y < -reach - f64::from(past.top)
+        || x > f64::from(pm.width()) + reach + f64::from(past.right)
+        || y > f64::from(pm.height()) + reach + f64::from(past.bottom)
+}
+
 /// Blends `color` at `coverage` (in pixels, spread bilinearly) around (`cx`, `cy`) device pixels.
 fn splat_color(pm: &mut tiny_skia::PixmapMut, cx: f32, cy: f32, color: Rgba, coverage: f32) {
     if color.a() == 0 || coverage.is_nan() || coverage <= 0.0 || !cx.is_finite() || !cy.is_finite() {
@@ -2366,19 +2388,25 @@ pub fn archive_revisions<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Archive
     })))
 }
 
-/// Draws the map for the screen. Layers are drawn bottom-up (the last layer in the list first).
+/// Draws the on-screen map and gives its local COG tiles cache priority. Off-screen previews
+/// and exports at interactive resolution use [`render_offscreen`].
+/// Layers are drawn bottom-up (the last layer in the list first).
 /// On high-density screens rasters are computed at logical-pixel resolution, for speed.
 /// A pass spanning a linked archive reload returns `None`, without publishing its mixed pixels.
 pub fn render(map: &mut Map, view: &View) -> Option<Rendered> {
-    render_with(map, view, false)
+    raster::with_screen_tiles(true, || render_cpu(map, view, false, false, &mut None, &Env::default()))
 }
 
-/// [`render_with_backend`] on the CPU, as pixels.
-fn render_with(map: &mut Map, view: &View, full_res_rasters: bool) -> Option<Rendered> {
-    render_cpu(map, view, full_res_rasters, false, &mut None, &Env::default())
+/// Draws an off-screen map at interactive resolution without changing screen tile priority.
+pub fn render_offscreen(map: &mut Map, view: &View) -> Option<Rendered> {
+    render_offscreen_with(map, view, &Env::default())
 }
 
-/// [`render_with`] on the CPU, kept as vectors where it can be (`record`, see
+fn render_offscreen_with(map: &mut Map, view: &View, env: &Env) -> Option<Rendered> {
+    raster::with_screen_tiles(false, || render_cpu(map, view, false, false, &mut None, env))
+}
+
+/// Renders on the CPU, kept as vectors where it can be (`record`, see
 /// [`render_frame`]).
 fn render_cpu(
     map: &mut Map,
@@ -2423,6 +2451,19 @@ pub(crate) fn flush_acc(pm: &mut Pixmap, cmds: &mut Vec<gpu_scene::DrawCmd>, dir
         *dirty = false;
     }
     Some(())
+}
+
+/// Draws layer `name`'s drop shadow, if it has one, under what `target` holds of it (its features,
+/// bins or heat map, extrusions, shore band); when the pictures it needs can't be allocated, the
+/// layer is left without it, that is said, and it gives `false`.
+fn cast_shadow(target: &mut Canvas, shadow: Option<&rustgis_map::effects::DropShadow>, name: &str, ppp: f32) -> bool {
+    if let Some(s) = shadow
+        && !shadow::under(target, s, ppp)
+    {
+        approximations::shadow_left_out(name);
+        return false;
+    }
+    true
 }
 
 /// Places a see-through layer's own picture over what is drawn so far, at its `opacity`
@@ -4073,8 +4114,8 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
 }
 
 /// Whether a turned or tilted `view` of `map` may be drawn on the GPU ([`gpu_turned`]): only
-/// what the GPU draws itself shows (no tiles, rasters, see-through, masked, swiped or blended
-/// layers, aggregations, graphics or stacked line strokes; no view effects; extrusions only
+/// what the GPU draws itself shows (no tiles, rasters, see-through, masked, swiped, blended or
+/// shadowed layers, aggregations, graphics or stacked line strokes; no view effects; extrusions only
 /// stand up in a tilted one; nor characters or images standing up, which the GPU has no
 /// template for). A cheap check made before any drawing; labels with icons can still decline
 /// the scene once it is drawn.
@@ -4099,6 +4140,7 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
             && l.mask.is_none()
             && l.raster_mask.is_none()
             && l.blend == rustgis_map::effects::Blend::Normal
+            && l.shadow.is_none_or(|s| !s.drawn().shows())
             && map.swipe.is_none_or(|(id, _)| id != l.id)
             && l.aggregation.is_none()
             && !l.graphics
@@ -4434,8 +4476,8 @@ const MAX_UPRIGHT_POINTS: usize = 50_000;
 const UPRIGHT_SCALE: (f64, f64) = (0.25, 2.0);
 
 /// Whether a tilted view of `map` stands `layer`'s point markers up, facing the viewer (as
-/// MapLibre's circles do), rather than drawing them flat on the ground. A masked, swiped or
-/// blended layer, an aggregation, graphics or a diagram keep theirs on the ground.
+/// MapLibre's circles do), rather than drawing them flat on the ground. A masked, swiped,
+/// blended or shadowed layer, an aggregation, graphics or a diagram keep theirs on the ground.
 fn stands_up(map: &Map, layer: &rustgis_map::Layer) -> bool {
     // Complete sources must use their total, never the pan-dependent interaction sample.
     // An unknown total conservatively uses complete ground-marker traversal.
@@ -4450,6 +4492,7 @@ fn stands_up(map: &Map, layer: &rustgis_map::Layer) -> bool {
         && layer.mask.is_none()
         && layer.raster_mask.is_none()
         && layer.blend == rustgis_map::effects::Blend::Normal
+        && layer.shadow.is_none_or(|s| !s.drawn().shows())
         && map.swipe.is_none_or(|(id, _)| id != layer.id)
         // Marks and turned markers stay on the ground, drawn as the flat map draws them.
         && !layer.has_strokes()
@@ -4963,6 +5006,7 @@ fn standing(
             ppp: ppp as f32,
             wireframe: false,
             cull: cull_extent(&v, CULL_MARGIN),
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -5060,6 +5104,10 @@ fn extrusions_tilted(
         let opacity = (layer.opacity() * group_opacity.get(&layer.id).copied().unwrap_or(1.0)).clamp(0.0, 1.0);
         if opacity <= 0.0 {
             continue;
+        }
+        // Stood up apart from the layer's flat drawing, they cast none of its drop shadow (#3734).
+        if layer.shadow.is_some_and(|s| s.drawn().shows()) {
+            approximations::shadow_not_stood_up(&layer.name);
         }
         let mut rows = layer.drawn_rows_with(scale, env);
         // A masked or swiped layer's features stand up where its ground shows them.
@@ -5578,6 +5626,7 @@ fn render_frame(
         ppp: view.pixels_per_point as f32,
         wireframe: map.view.wireframe,
         cull: cull_extent(view, CULL_MARGIN),
+        past: 0.0,
         globe,
         sprites: Default::default(),
         bursts: Default::default(),
@@ -5681,6 +5730,9 @@ fn render_frame(
     let alone_at = cached.as_ref().and_then(|p| p.alone_at);
     let mut drawn_alone: Option<(usize, std::sync::Arc<Pixmap>)> = None;
     let mut captured_alone: Option<(usize, frame_cache::Alone)> = None;
+    // A layer drawn without its drop shadow, as the pictures it needs couldn't be had: the frame
+    // isn't kept, so the next one draws the layer again, with its shadow once they can be.
+    let mut shadow_left_out = false;
     // The label candidates each layer drawn gives the frame, kept for the next (see `frame_cache`).
     let mut layer_labels: frame_cache::LayerLabels = Vec::new();
     // What they take ([`Candidate::bytes`]).
@@ -6109,10 +6161,16 @@ fn render_frame(
         let opacity = layer.opacity() * group_opacity.get(&layer.id).copied().unwrap_or(1.0);
         let mask = masks.iter().find(|(id, _)| *id == layer.id).map(|(_, m)| m);
         let (blend, layer_blend) = (blend_mode(layer.blend), layer.blend);
-        // Drawn on its own and composited when it is see-through, masked or blended.
-        let offscreen = opacity < 0.999 || mask.is_some() || layer.blend != rustgis_map::effects::Blend::Normal;
+        // A vector layer's drop shadow (#3734), cast from its own drawing: none from one that
+        // shows nothing (no opacity, or a colour with no alpha), nor under a layer that shows
+        // nothing, so neither is drawn on a canvas of its own for it.
+        let mut drop_shadow = layer.shadow.filter(|s| layer.raster.is_none() && opacity > 0.0 && s.drawn().shows());
+        // Drawn on its own and composited when it is see-through, masked, blended or casts a
+        // shadow.
+        let mut offscreen =
+            opacity < 0.999 || mask.is_some() || layer.blend != rustgis_map::effects::Blend::Normal || drop_shadow.is_some();
         // On the GPU, a picture of its own placed at its opacity (see `GPU_ALONE`).
-        let gpu_own = gpu && offscreen && mask.is_none() && layer.blend == rustgis_map::effects::Blend::Normal && gpu_alone < GPU_ALONE;
+        let mut gpu_own = gpu && offscreen && mask.is_none() && layer.blend == rustgis_map::effects::Blend::Normal && gpu_alone < GPU_ALONE;
         let composite = |pm: &mut Canvas, target: &Pixmap| {
             // A recording keeps the masked layer as a picture cut by its mask, placed with its
             // opacity and blend over the vectors beneath.
@@ -6462,11 +6520,46 @@ fn render_frame(
 
         // A recording keeps a see-through or blended layer as a group of its own; a masked one
         // (its mask is pixels) is drawn as pixels and composited as a picture.
-        let mut target = match (offscreen, pm.is_recording() && mask.is_none()) {
-            (true, true) => pm.sub(w, h)?,
-            (true, false) => Canvas::new(w, h)?,
-            (false, _) => Canvas::new(1, 1)?,
+        let records = pm.is_recording() && mask.is_none();
+        // A layer with a drop shadow (#3734) is drawn on pixels with a pad round the map, where its
+        // features just past the map's edges are drawn for their shadows to fall onto it (cut off
+        // once the shadow is cast); a recording keeps those features as they are drawn. Its
+        // picture is reserved without aborting, its pad within what memory allows, and when it
+        // can't be, the layer is drawn as without the shadow, which is said.
+        let size_factor = layer.size_factor(scale);
+        let pad =
+            drop_shadow.filter(|_| !records).map_or(crate::shadow::Pad::default(), |s| crate::shadow::Pad::of(&s, ctx.ppp * size_factor));
+        // A recording draws as far past its canvas as the pad (pictures it keeps, the replay the
+        // shadow is cast from): within what memory allows, checked before anything is drawn.
+        let reserved = drop_shadow
+            .filter(|s| !records || crate::shadow::pad_fits(w, h, crate::shadow::Pad::of(s, ctx.ppp * size_factor)))
+            .and_then(|_| crate::shadow::try_padded(w, h, pad));
+        if drop_shadow.is_some() && reserved.is_none() {
+            approximations::shadow_left_out(&layer.name);
+            shadow_left_out = true;
+            drop_shadow = None;
+            // Drawn on its own only for its shadow: drawn directly instead.
+            if opacity >= 0.999 && mask.is_none() && layer.blend == rustgis_map::effects::Blend::Normal {
+                (offscreen, gpu_own) = (false, false);
+            }
+        }
+        let mut target = match (offscreen, records, reserved) {
+            (true, true, Some(pic)) => Canvas::recording_on(pic),
+            (true, false, Some(pic)) => Canvas::padded(pic, pad),
+            (true, true, None) => pm.sub(w, h)?,
+            (true, false, None) => Canvas::new(w, h)?,
+            (false, ..) => Canvas::new(1, 1)?,
         };
+        if let Some(s) = drop_shadow.filter(|_| records) {
+            target.keep_past(crate::shadow::Pad::of(&s, ctx.ppp * size_factor));
+        }
+        // How far past the map, in map units, the layer's features are drawn: as far as their
+        // shadows reach onto it.
+        let shadow_px = drop_shadow.map_or(0.0, |s| {
+            let p = crate::shadow::Pad::of(&s, ctx.ppp * size_factor);
+            f64::from(p.left.max(p.top).max(p.right).max(p.bottom))
+        });
+        let shadow_reach = shadow_px * map_per_px;
         let direct = !offscreen;
         let mut bins = effects::AggregationBins::default();
         // A heat map's densities, made at the first batch that has points to add.
@@ -6513,14 +6606,26 @@ fn render_frame(
         };
         // A layer with a reference scale draws its symbols (and labels) grown or shrunk
         // with the map (built once for all of a streamed layer's batches): its points are wider or narrower in pixels.
-        let size_factor = layer.size_factor(scale);
+        // One with a drop shadow draws its features as far past the map as their shadows reach.
         let scaled_ctx;
-        let ctx = if size_factor == 1.0 {
+        let ctx = if size_factor == 1.0 && shadow_reach == 0.0 {
             &ctx
         } else {
             // Its own sprite cache: the sprites are drawn at the scaled size.
-            scaled_ctx = Ctx { ppp: ctx.ppp * size_factor, sprites: Default::default(), bursts: std::rc::Rc::clone(&ctx.bursts), ..ctx };
+            let cull = ctx.cull.padded(0.0, shadow_reach);
+            scaled_ctx = Ctx {
+                ppp: ctx.ppp * size_factor,
+                cull,
+                past: shadow_px,
+                sprites: Default::default(),
+                bursts: std::rc::Rc::clone(&ctx.bursts),
+                ..ctx
+            };
             &scaled_ctx
+        };
+        let visible = |e: &Extent| match &globe {
+            Some(g) => g.may_see(e),
+            None => e.intersects(&ctx.cull),
         };
         // An extruded layer's diagrams, drawn on a sheet of their own until the spool has drawn its
         // polygons.
@@ -7062,6 +7167,11 @@ fn render_frame(
                     layer_drew = true;
                 }
                 if !direct {
+                    shadow_left_out |= !cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
+                    // The pad its shadow was cast from cut off.
+                    let no_target = || rustgis_data::DataError::Format("cannot allocate render target".into());
+                    let empty = Canvas::new(1, 1).ok_or_else(no_target)?;
+                    target = std::mem::replace(&mut target, empty).into_map().ok_or_else(no_target)?;
                     if target.is_recording() {
                         if let Some(empty) = Canvas::new(1, 1) {
                             pm.place(std::mem::replace(&mut target, empty), Transform::identity(), opacity, layer_blend, None);
@@ -8598,7 +8708,8 @@ fn render_frame(
             // It is read a margin wider than it draws, so a short pan still finds it, unless a view
             // this coarse was too large to keep. It is kept for the projection, the datum grids and
             // the way the frame read, within what the source's share of the map's view memory
-            // leaves beside its interaction rows and its index; its boxes are in map units.
+            // leaves beside its interaction rows and its index; its boxes are in map units. A
+            // layer with a drop shadow reads it as far past the map as its shadows reach, at least.
             // These paths make drawing decisions per chunk. Pruning changes row sizes and
             // thus chunk boundaries, which can change layering, tessellation or thinning.
             let fields = if gpu || chunk.stroke_levels || chunk.diagram.is_some() || !selected_order.is_empty() {
@@ -8611,7 +8722,7 @@ fn render_frame(
             let share = owner.map_or(0, |o| o.budget().saturating_sub(layer.view_cache_bytes()));
             let room = share.saturating_sub(owner.map_or(0, |o| o.drawn_index_bytes())).min(rustgis_map::source::KEPT_VIEW_BYTES);
             let kept = near.filter(|_| unchanged).and_then(|n| owner?.kept_view(&view_key, &n, room));
-            let wide = cull_extent(view, KEEP_MARGIN);
+            let wide = cull_extent(view, KEEP_MARGIN).union(&ctx.cull);
             let keep = (near.is_some() && unchanged && kept.is_none() && owner.is_some_and(|o| o.view_worth_keeping(&view_key, res)))
                 .then(|| read_of(&wide).map(|r| (wide, r)))
                 .flatten();
@@ -8832,6 +8943,9 @@ fn render_frame(
                 layer_drew = true;
             }
             if !direct {
+                shadow_left_out |= !cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
+                // The pad its shadow was cast from cut off.
+                let target = target.into_map()?;
                 if target.is_recording() {
                     pm.place(target, Transform::identity(), opacity, layer_blend, None);
                 } else if gpu_own {
@@ -8876,8 +8990,10 @@ fn render_frame(
             return None;
         }
     }
-    // Kept once the frame is done: not a GPU scene that the CPU draws whole instead.
-    let keep = cached.take().map(|plan| move || frame_cache::keep(plan, captured, captured_alone, layer_labels));
+    // Kept once the frame is done: not a GPU scene that the CPU draws whole instead, nor a frame
+    // that left a layer's shadow out.
+    let keep =
+        cached.take().filter(|_| !shadow_left_out).map(|plan| move || frame_cache::keep(plan, captured, captured_alone, layer_labels));
     // A band of a tilted view: the sun's glint on the terrain's water, over the water's own fill.
     if matches!(labels_to, Labels::Tilted(..) | Labels::Shared)
         && let Some(g) = TILT_GLINT.with(|g| g.borrow().clone())
@@ -9615,7 +9731,7 @@ fn render_globe_drape_drawn(map: &mut Map, view: &View, boxes: &[Extent], max_si
         // The picture is given the box asked for, though rounding to whole points made it show
         // up to a point less: stretched by under a point, its edges stay exactly where asked, so
         // one at the Web Mercator limit is still stretched on to the pole (drape_mesh).
-        if let Some(r) = render(map, &v) {
+        if let Some(r) = render_offscreen(map, &v) {
             out.push(DrapePatch { pixmap: r.pixmap, merc });
         }
     }
@@ -12110,6 +12226,62 @@ mod tests {
         let mut labels = vec![label("Lost", f32::NAN, None, 0.0), label("Far", f32::INFINITY, None, f32::NAN)];
         leave_out_labels_over(&mut labels, &mut Vec::new(), &mut LabelLayers::default(), &[[f32::NAN, 0.0, f32::INFINITY, 1e30]]);
         assert_eq!(labels.len(), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn both_cog_layers_keep_their_visible_tiles_during_export() {
+        use rustgis_data::raster::cog::{Example, example_with};
+        use rustgis_tiles::cog::raster::{asked, overview_blocking, protected};
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = [dir.path().join("west.tif"), dir.path().join("east.tif")];
+        let mut map = Map::new("Map");
+        map.basemap = rustgis_map::Basemap::Blank;
+        let bytes = example_with(&Example { size: 1024, bands: 3, photometric: 2, ..Example::default() });
+        for path in &files {
+            std::fs::write(path, &bytes).unwrap();
+            let address = path.to_str().unwrap();
+            let overview = overview_blocking(address).unwrap();
+            assert!(overview.width < 1024);
+            let mut layer = rustgis_map::RasterLayer::from_path(overview, address);
+            layer.in_place = true;
+            map.add_raster("COG", layer);
+        }
+        let view = View {
+            width: 96.0,
+            height: 96.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(10.15, 45.85)), 35.0),
+            sky: false,
+        };
+        let mut complete = false;
+        for _ in 0..20 {
+            let generation = rustgis_tiles::cache::generation();
+            if !render(&mut map, &view).unwrap().tiles_pending {
+                complete = true;
+                break;
+            }
+            // test-wait: completion of the screen draw's local tiles.
+            rustgis_tiles::cache::wait_for_news_unless(generation, web_time::Duration::from_secs(5), || false);
+        }
+        assert!(complete);
+        let protected_now = || files.each_ref().map(|p| protected(p.to_str().unwrap(), 0));
+        let shown = protected_now();
+        assert!(shown.iter().all(|chunks| !chunks.is_empty()), "both layers must protect their screen tiles: {shown:?}");
+
+        // Export a different part of both files, so it cannot accidentally preserve the same window.
+        let export = View { camera: Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(10.8, 45.2)), 35.0), ..view };
+        let address = files[0].to_str().unwrap();
+        let before = asked(address, 0);
+        assert!(layout::frame_map_preview(&mut map, export.camera, export.width, export.height, export.pixels_per_point).is_some());
+        assert!(asked(address, 0) > before, "the preview asks for a different part of the same file");
+        assert_eq!(protected_now(), shown, "the coarse frame must leave both screen windows protected");
+        assert!(render_drawing(&mut map, &export).is_ok());
+        assert_eq!(protected_now(), shown, "export must leave both screen windows protected");
+        for path in &files {
+            rustgis_tiles::cog::forget_local_file(path.to_str().unwrap());
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -15448,6 +15620,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -15505,6 +15678,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18006,6 +18180,7 @@ mod tests {
             ppp: 2.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18034,6 +18209,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18179,6 +18355,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18189,6 +18366,7 @@ mod tests {
             ppp: 1.0,
             wireframe: true,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18200,6 +18378,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18211,6 +18390,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18228,6 +18408,7 @@ mod tests {
             ppp: 2.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18263,6 +18444,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18409,6 +18591,7 @@ mod tests {
             ppp: 2.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -18444,6 +18627,7 @@ mod tests {
             ppp: 2.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -19683,6 +19867,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -19752,6 +19937,7 @@ mod tests {
             ppp: 1.0,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),

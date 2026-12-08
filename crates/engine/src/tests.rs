@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 
 use crate::{Project, Session, sample};
 
+#[path = "tests/drop_shadow.rs"]
+mod drop_shadow;
 #[path = "tests/raster_palette.rs"]
 mod raster_palette;
 
@@ -11,6 +13,8 @@ mod raster_palette;
 mod export_own_source;
 #[path = "tests/formats_out.rs"]
 mod formats_out;
+#[path = "tests/graphics_delete.rs"]
+mod graphics_delete;
 #[path = "tests/graphics_frames.rs"]
 mod graphics_frames;
 #[cfg(not(target_arch = "wasm32"))]
@@ -268,6 +272,8 @@ mod layout_publication_moves;
 
 #[path = "tests/layer_ids.rs"]
 mod layer_ids;
+#[path = "tests/zip_geotiff.rs"]
+mod zip_geotiff;
 
 #[path = "tests/layout_table.rs"]
 mod layout_table;
@@ -375,15 +381,28 @@ fn world() -> Session {
     s
 }
 
+/// `name` in the temporary folder, in full: an agent's relative path is refused while the
+/// project isn't saved (#3390).
+fn temp_path(name: &str) -> String {
+    std::env::temp_dir().join(name).display().to_string()
+}
+
 /// Runs a test that owns process-wide state in a fresh instance of the test executable.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn isolate_process_test(name: &str) -> bool {
+    isolate_process_test_with(name, &[])
+}
+
+/// [`isolate_process_test`], the fresh instance started with `vars` set in its environment.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn isolate_process_test_with(name: &str, vars: &[(&str, &std::path::Path)]) -> bool {
     if std::env::var("RUSTGIS_ISOLATED_SCENARIO").as_deref() == Ok(name) {
         return false;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name])
         .env("RUSTGIS_ISOLATED_SCENARIO", name)
+        .envs(vars.iter().copied())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -407,6 +426,28 @@ fn cached_sample_projects_have_distinct_instance_ids() {
     for (la, lb) in a.map().layers.iter().zip(&b.map().layers) {
         assert_eq!(la.id, lb.id);
         assert_ne!(la.instance_id(), lb.instance_id(), "layer {} must get a fresh instance id", la.name);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelling_the_first_world_sample_keeps_the_cached_layers() {
+    if isolate_process_test("tests::cancelling_the_first_world_sample_keeps_the_cached_layers") {
+        return;
+    }
+    {
+        let control = rustgis_analysis::control::Control::cancelled_at_look(2);
+        let _probe = rustgis_data::progress::install(Some(control));
+        rustgis_data::progress::check().unwrap();
+        // The next look would cancel the first bundled read if it inherited this probe.
+        let _ = sample::world_project();
+        assert!(matches!(rustgis_data::progress::check(), Err(rustgis_data::DataError::Cancelled)));
+    }
+    let sample = sample::world_project();
+    let map = sample.maps.first().unwrap();
+    for name in ["Countries", "Lakes", "Rivers", "Cities"] {
+        let layer = map.layer_by_name(name).unwrap_or_else(|| panic!("missing sample layer {name}"));
+        assert!(!layer.dataset.features.is_empty(), "sample layer {name} is empty");
     }
 }
 
@@ -8453,6 +8494,9 @@ fn missing_datum_grids_are_said_from_a_background_export_and_counted() {
     let said = grid(&s, mark);
     assert_eq!(said.len(), 1, "{:?}", s.notices);
     assert!(said[0].starts_with("EPSG:4267: "), "{said:?}");
+    // A loss, coded, so `--strict`, Python and MCP see it.
+    let coded = s.notices_since(mark).iter().filter(|n| n.text.contains("needs a grid")).map(|n| n.loss()).collect::<Vec<_>>();
+    assert_eq!(coded, [Some(rustgis_data::loss::LossCode::ApproximatedTransformation)]);
     std::fs::remove_dir_all(&dir).ok();
     // A layer in NAD27 longitude/latitude on a map in NAD27's UTM: both said at once, counted.
     let mut s = world();
@@ -21135,6 +21179,22 @@ fn a_coded_domain_refuses_codes_it_would_leave_out() {
         Some(rustgis_map::design::DomainKind::Coded(pairs)) => assert_eq!(pairs.len(), 2),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn contingent_values_refuse_more_combinations_than_they_hold() {
+    let mut s = world();
+    s.run("layer.template", &json!({"template": "routes", "name": "Roads"})).unwrap();
+    s.run("edit.addField", &json!({"layer": "Roads", "name": "kind", "type": "long"})).unwrap();
+    let combos: Vec<Value> = (0..100_001).map(|i| json!([i, "paved"])).collect();
+    let p = json!({"layer": "Roads", "name": "Big", "fields": ["kind", "surface"], "combos": combos});
+    let err = s.run("data.contingentValues", &p).unwrap_err();
+    assert_eq!(err, "contingent values hold at most 100000 combinations, not 100001");
+    assert!(s.map().layer_by_name("Roads").unwrap().design.contingent.is_empty(), "nothing is kept, not the first 100000");
+    // At the limit, every combination is kept.
+    let combos: Vec<Value> = (0..100_000).map(|i| json!([i, "paved"])).collect();
+    s.run("data.contingentValues", &json!({"layer": "Roads", "name": "Big", "fields": ["kind", "surface"], "combos": combos})).unwrap();
+    assert_eq!(s.map().layer_by_name("Roads").unwrap().design.contingent[0].combos.len(), 100_000);
 }
 
 #[test]
@@ -61835,7 +61895,9 @@ fn polygons_burned_onto_a_chosen_grid() {
     assert_eq!((v["width"].as_u64(), v["height"].as_u64(), v["corner"].clone()), (Some(10), Some(10), json!([0.0, 10.0])), "{v}");
     assert_eq!(v["classes"], json!([{"code": 1, "value": "Argissolo"}, {"code": 2, "value": "Latossolo"}]));
     assert_eq!((v["features"].as_u64(), v["skipped"].clone()), (Some(2), json!({"noValue": 1})));
-    assert!(s.notices_since(mark).iter().any(|n| n.text == "soils: features skipped: 1 with no value"), "lossy input is said");
+    let skipped = |n: &&crate::Notice| n.text == "soils: features skipped: 1 with no value";
+    assert!(s.notices_since(mark).iter().filter(skipped).all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature)), "coded");
+    assert!(s.notices_since(mark).iter().any(|n| skipped(&n)), "lossy input is said");
     // 60 cells of the holed square and 36 of the other, 15 of them in both.
     assert_eq!(v["cells"].as_u64(), Some(81));
     let r = out_raster(&s, &v);
@@ -61912,8 +61974,11 @@ fn polygons_burned_onto_a_chosen_grid() {
         r.value(0, p.0.floor() as i64, p.1.floor() as i64)
     };
     assert_eq!((cell(1.5, 1.5), cell(9.0, 9.0), cell(3.8, 3.8)), (Some(2.0), Some(1.0), None), "{on}");
-    // The same crs and cellSize as a projection line up with it, without the template.
+    // The same crs and cellSize as a projection line up with it, without the template; with
+    // nothing skipped, rounded or left out, nothing is said as a loss.
+    let mark = s.notice_mark();
     let same = s.run("raster.rasterize", &json!({"layer": "soils", "crs": 3857, "cellSize": 50_000, "name": "same"})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
     assert_eq!((same["corner"][0].as_f64().unwrap() / 50_000.0).fract(), 0.0, "{same}");
 
     // Written to a file, as bytes with 0 for no-data.
@@ -61945,13 +62010,13 @@ fn polygons_burned_onto_a_chosen_grid() {
     assert!(e.contains("no-data value"), "{e}");
     let mark = s.notice_mark();
     let v = s.run("raster.rasterize", &json!({"layer": "big", "field": "clay", "nodata": -1, "cellSize": 1, "name": "rounded"})).unwrap();
-    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    let said: Vec<(String, Option<rustgis_data::loss::LossCode>)> =
+        s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
     assert_eq!((v["features"].as_u64(), v["skipped"].clone()), (Some(1), json!({"noCell": 1})), "{v}");
-    assert!(said.iter().any(|n| n == "big: 2 value(s) of clay rounded to the raster's 32-bit pixels"), "{said:?}");
-    assert!(
-        said.iter().any(|n| n == "big: features skipped: 1 that hold no cell centre (narrower than a cell, or off the grid)"),
-        "{said:?}"
-    );
+    let rounded = "big: 2 value(s) of clay rounded to the raster's 32-bit pixels";
+    assert!(said.iter().any(|(n, code)| n == rounded && *code == Some(rustgis_data::loss::LossCode::ChangedRounded)), "{said:?}");
+    let no_cell = "big: features skipped: 1 that hold no cell centre (narrower than a cell, or off the grid)";
+    assert!(said.iter().any(|(n, code)| n == no_cell && *code == Some(rustgis_data::loss::LossCode::DroppedFeature)), "{said:?}");
     // A template read from its overview: its grid is taken, and said.
     let mut over = Raster::new("over", 20, 20, vec![vec![1.0; 400]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
     over.overview = Some((80, 80));
@@ -63390,6 +63455,19 @@ fn ortho_mosaic_is_made_in_its_images_projected_system() {
     let (r, v, notices) = build(&mut s, "Fields");
     assert_eq!((r.crs, r.width, r.height), (utm, 10, 5), "{v}");
     assert!(v.get("messages").is_none() && notices.is_empty(), "{v} {notices:?}");
+    // Degrees asked for by a definition that names a grid it doesn't apply: said, coded; by the
+    // code, nothing.
+    let wgs84 = r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]]"#;
+    let gridded = format!(
+        r#"BOUNDCRS[SOURCECRS[{wgs84}],TARGETCRS[{wgs84}],ABRIDGEDTRANSFORMATION["t",METHOD["NTv2",ID["EPSG",9615]],PARAMETERFILE["Latitude and longitude difference file","conus",ID["EPSG",8656]]]]"#
+    );
+    let coded = |s: &mut Session, crs: &str| {
+        let mark = s.notice_mark();
+        s.run("imagery.workspaceOptions", &json!({"name": "Fields", "crs": crs, "cellSize": 0.0005})).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation)).count()
+    };
+    assert_eq!(coded(&mut s, &gridded), 1);
+    assert_eq!(coded(&mut s, "EPSG:4326"), 0);
     // Degrees asked for: the degree cell size, nothing said.
     s.run("imagery.workspaceOptions", &json!({"name": "Fields", "crs": "EPSG:4326", "cellSize": 0.0005})).unwrap();
     let (r, v, notices) = build(&mut s, "Fields");

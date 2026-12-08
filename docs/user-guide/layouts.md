@@ -1056,6 +1056,20 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   series still turns its pages. **Duplicate** makes an unlocked copy, and a map frame isn't
   deleted while one of its surrounds is locked. Scripts lock and unlock with `layout.update`
   `{"locked": true}` or `{"locked": false}`.
+- **Anchor to map**: an element other than a map frame, a line or a profile can follow a place on
+  a map frame's map, a mark or a label that stays on its city when the frame is panned or zoomed.
+  Tick **Anchor to map**, under **Visible** in the Format pane, with the element over the frame:
+  it stays where it is drawn and is anchored to the place its centre shows. **Frame**,
+  **Longitude** and **Latitude** then say where, and **X** and **Y** only show where the page draws
+  it. Drag an anchored element to move its anchor within its frame (dropped where the frame shows no
+  place, it stays where it was), drag a handle to size it about the anchor (the pointer's change counts on both
+  sides), or use the arrow keys to nudge the anchor by the same distance on the page. Untick **Anchor to map**
+  to leave the element where it is drawn. An element whose place the frame doesn't show (outside
+  it, or off the Earth) isn't drawn, and the frame's **Anchored elements** section lists each of
+  them as *not shown*, with a **Select** button for every anchored element. From a command:
+  `layout.update={"element":7,"anchor":{"frame":2,"lon":-74.08,"lat":4.6}}`, or `"anchor":null`,
+  which only clears the anchor: the box stays where it is stored, so send `"x"` and `"y"` with it
+  to keep the element where it is drawn.
 - **Rotation**: every element but a map frame, a line or an arrow turns with **Rotation**, under
   **Visible** in the Format pane, in degrees clockwise about the centre of its box, as a map frame's
   bearing turns: 90 reads a text top to bottom and -90 bottom to top, for a source line up the
@@ -1327,6 +1341,24 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   typed. A page that would pass 16 million pixels, or 12,000 pixels on a side, is copied at a lower
   dpi, and the notice says so; a page that would need less than 36 dpi is too large to copy, so
   export it instead.
+
+### A layout in a window of its own
+
+**Layout Window**, in the Publish tab's Export group, moves the open layout to a window of its own,
+for a second monitor: a system window on the desktop, a window inside the app in the browser. The
+main window's view shows the map again, so the map and the sheet are both in sight. It is the same
+layout, not a copy: the Publish tab, the Format pane (still in the main window) and the `layout.*`
+commands act on it, and its zoom and selected element come along. Clicking another map's tab leaves
+the layout open in its window; clicking the layout's tab brings the window forward. **Layout
+Window** again, or closing the window, puts it back in the view, and `ui.layout.window` does either
+(`{"detached": true}` or `{"detached": false}`; the other of the two without it). Closing the layout
+leaves the window shut, and the next layout opened goes to it until it is put back. In the window,
+the system's or the one inside the app, Delete and Backspace delete the selected element, the arrow
+keys nudge it, F2 renames the layout, Esc stops a drawing tool, and the shortcuts with Ctrl (⌘) work
+as in the app; in the main window, Delete, Backspace, the arrows and F2 act as before, on the map,
+its layers or Model Designer. Inside the app, the window stays over the view, clear of the ribbon
+and the tabs. Whether the layout is in its window, and where the system window was and how large,
+are kept in your settings, as the attribute table's are. The touch interface has no layout window.
 
 ## Map series
 

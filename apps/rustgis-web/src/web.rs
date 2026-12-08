@@ -758,7 +758,7 @@ async fn fetch_reached(
     diagnostics.omit_statuses(omit);
     let answer = async {
         use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{address, cache, copernicus, earthdata, logins};
-        let (promise, abort, range, tail, max, url, bound, authenticated, follows) = crate::request::prepare_and_send(
+        let (promise, abort, range, tail, max, url, bound, authenticated, follows, carries) = crate::request::prepare_and_send(
             &still,
             || async {
                 let window = web_sys::window().ok_or("no window")?;
@@ -817,7 +817,7 @@ async fn fetch_reached(
                 address::check_reach(&normalized.href(), ceiling)?;
                 let others = prepared.signed || arcgis.is_some() || login.is_some() || copernicus.is_some();
                 let authenticated = others || earthdata.is_some();
-                let redirects = crate::request::redirects(authenticated, earthdata.is_some() && !others);
+                let redirects = crate::request::redirects_for(earthdata.is_some(), others, url);
                 let err = |e: wasm_bindgen::JsValue| {
                     if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
                 };
@@ -853,8 +853,9 @@ async fn fetch_reached(
                     init.set_headers(&headers);
                 }
                 // Fetch hides a manual redirect's Location, so the app cannot check its next
-                // destination: refused unless the Earthdata token is the request's one credential,
-                // whose redirect is followed and its destination checked below (`redirects`).
+                // destination: refused unless the Earthdata token is the request's one credential and
+                // it goes to Harmony, whose redirect is followed and its landing address checked
+                // below (`redirects_for`).
                 init.set_redirect(redirect_mode(redirects));
                 // A credential-bearing address goes nowhere else: no referrer from it, no cookies with it.
                 // An anonymous request sends no cookies either.
@@ -863,10 +864,10 @@ async fn fetch_reached(
                     init.set_credentials(web_sys::RequestCredentials::Omit);
                 }
                 let follows = redirects == crate::request::Redirects::Follow;
-                Ok((window, normalized.href(), init, abort, range, tail, max, destination, bound.to_string(), authenticated, follows))
+                Ok((window, normalized.href(), init, abort, range, tail, max, destination, bound.to_string(), authenticated, follows, !bare && login.is_none()))
             },
-            |(window, request, init, abort, range, tail, max, url, bound, authenticated, follows)| {
-                (window.fetch_with_str_and_init(&request, &init), abort, range, tail, max, url, bound, authenticated, follows)
+            |(window, request, init, abort, range, tail, max, url, bound, authenticated, follows, carries)| {
+                (window.fetch_with_str_and_init(&request, &init), abort, range, tail, max, url, bound, authenticated, follows, carries)
             },
         )
         .await?;
@@ -925,7 +926,7 @@ async fn fetch_reached(
                 return Err(copernicus::refused_message(&url));
             }
             // As on the desktop, by the address that answered: a presigned hop isn't NASA's.
-            if resp.status() == 401 && earthdata::is_data_host(reached.as_deref().unwrap_or(&url)) {
+            if crate::request::earthdata_refused(resp.status(), carries, reached.as_deref().unwrap_or(&url)) {
                 return Err(earthdata::refused_message(&url));
             }
             if !resp.ok() {
@@ -943,13 +944,21 @@ async fn fetch_reached(
             if range.is_some_and(|(a, _)| whole && a > 0) {
                 return Err(message_with_address(&url, cache::NO_RANGES));
             }
+            // One byte past such a range is read, no further (#3936): a longer file is a server
+            // without ranges, however large. The decoded bytes only: a gzipped answer's header gives
+            // its wire length, which can pass the range while the file fits.
+            let range_cap =
+                range.filter(|_| whole).and_then(|(a, b)| cache::range_len(a, b)).map(|n| n.saturating_add(1)).filter(|&n| n <= max);
+            let read_max = range_cap.unwrap_or(max);
+            let no_ranges = whole_tail.is_some() || range_cap.is_some();
             // Fonts are at most about 10 MB and plugins 64 MB; refuse anything larger than allowed, by
             // header when there is one and by the downloaded size otherwise.
             if let Ok(Some(len)) = resp.headers().get("content-length").map(|v| v.and_then(|s| s.parse::<u64>().ok()))
                 && len > max
             {
-                // The last bytes asked for and a longer file answered: no ranges, so it is downloaded whole.
-                if whole_tail.is_some() {
+                // The last bytes or a range asked for and a longer file answered: no ranges, as on
+                // the desktop, so it is downloaded whole.
+                if no_ranges {
                     return Err(message_with_address(&url, cache::NO_RANGES));
                 }
                 return Err(format!("{len} bytes is too large"));
@@ -958,7 +967,7 @@ async fn fetch_reached(
             // off as soon as it is, never held whole.
             // Sized by the header when there is one (checked above), so the chunks don't reallocate.
             let len = resp.headers().get("content-length").ok().flatten().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let mut bytes: Vec<u8> = Vec::with_capacity(usize::try_from(len.min(max)).unwrap_or(0));
+            let mut bytes: Vec<u8> = Vec::with_capacity(usize::try_from(len.min(read_max)).unwrap_or(0));
             if let Some(body) = resp.body() {
                 let reader: web_sys::ReadableStreamDefaultReader =
                     body.get_reader().dyn_into().map_err(|_| "the response has no readable body".to_string())?;
@@ -975,9 +984,12 @@ async fn fetch_reached(
                     }
                     let value = js_sys::Uint8Array::new(&js_sys::Reflect::get(&chunk, &"value".into()).map_err(err)?);
                     let n = value.length() as usize;
-                    if (bytes.len() + n) as u64 > max {
+                    // The byte past a range already shows a longer file: refused now, not after
+                    // waiting for a chunk that may never come.
+                    let limit = range_cap.map_or(read_max, |c| c.saturating_sub(1));
+                    if (bytes.len() + n) as u64 > limit {
                         let _ = reader.cancel();
-                        if whole_tail.is_some() {
+                        if no_ranges {
                             return Err(message_with_address(&url, cache::NO_RANGES));
                         }
                         return Err(format!("{LARGER_THAN} {max} bytes"));
@@ -988,7 +1000,7 @@ async fn fetch_reached(
                 }
             }
             if let Some((a, b)) = range.filter(|_| whole)
-                && bytes.len() as u64 > b - a + 1
+                && cache::range_len(a, b).is_some_and(|len| bytes.len() as u64 > len)
             {
                 return Err(message_with_address(&url, cache::NO_RANGES));
             }
@@ -1148,7 +1160,7 @@ async fn head(
                 // The Earthdata Login token, as `fetch_reached` sends it (#3884).
                 let earthdata = crate::request::earthdata_authorization(prepared.anonymous, login.is_some(), &destination);
                 let authenticated = login.is_some() || earthdata.is_some();
-                let redirects = crate::request::redirects(authenticated, earthdata.is_some() && login.is_none());
+                let redirects = crate::request::redirects_for(earthdata.is_some(), login.is_some(), &destination);
                 let err = |e: wasm_bindgen::JsValue| {
                     if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
                 };
@@ -1177,16 +1189,16 @@ async fn head(
                     init.set_credentials(web_sys::RequestCredentials::Omit);
                 }
                 let follows = redirects == crate::request::Redirects::Follow;
-                Ok(Some((window, request, init, destination, authenticated, follows)))
+                Ok(Some((window, request, init, destination, authenticated, follows, !prepared.anonymous && login.is_none())))
             },
             |request| {
-                request.map(|(window, request, init, url, authenticated, follows)| {
-                    (window.fetch_with_str_and_init(&request, &init), url, authenticated, follows)
+                request.map(|(window, request, init, url, authenticated, follows, carries)| {
+                    (window.fetch_with_str_and_init(&request, &init), url, authenticated, follows, carries)
                 })
             },
         )
         .await?;
-        let Some((promise, reached, authenticated, follows)) = sent else { return Ok(cache::Head::default()) };
+        let Some((promise, reached, authenticated, follows, carries)) = sent else { return Ok(cache::Head::default()) };
         let err = |e: wasm_bindgen::JsValue| {
             if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
         };
@@ -1219,7 +1231,7 @@ async fn head(
                 None
             };
             // As the GET does, by the address that answered: a presigned hop isn't NASA's.
-            if resp.status() == 401 && earthdata::is_data_host(answered.as_deref().unwrap_or(&reached)) {
+            if crate::request::earthdata_refused(resp.status(), carries, answered.as_deref().unwrap_or(&reached)) {
                 return Err(earthdata::refused_message(&reached));
             }
             if !resp.ok() {
