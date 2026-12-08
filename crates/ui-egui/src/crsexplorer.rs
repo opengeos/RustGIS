@@ -159,17 +159,6 @@ pub(crate) fn toggle(favorites: &mut Vec<String>, code: &str) -> bool {
     }
 }
 
-/// The starred systems saved as [`FAVORITES_PREF`]: one code per line, each once.
-pub(crate) fn from_pref(value: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in value.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if !out.iter().any(|c| c.eq_ignore_ascii_case(line)) {
-            out.push(line.to_string());
-        }
-    }
-    out
-}
-
 fn is_listed(codes: &[String], code: &str) -> bool {
     codes.iter().any(|c| c.eq_ignore_ascii_case(code))
 }
@@ -1226,14 +1215,14 @@ mod tests {
 
     #[test]
     fn favorites_toggle_and_read_back_without_repeats() {
-        let mut favorites = from_pref("EPSG:2056\n\nepsg:2056\nEPSG:3857\n");
+        let mut favorites = crate::crspicker::from_pref("EPSG:2056\n\nepsg:2056\nEPSG:3857\n");
         assert_eq!(favorites, ["EPSG:2056", "EPSG:3857"]);
         assert!(!toggle(&mut favorites, "epsg:2056"));
         assert_eq!(favorites, ["EPSG:3857"]);
         assert!(toggle(&mut favorites, "ESRI:102033"));
         assert_eq!(favorites, ["EPSG:3857", "ESRI:102033"]);
         // The catalog isn't read here, at start-up: a code it doesn't list is kept as it was.
-        assert_eq!(from_pref("epsg:2056\nEPSG:2056\nEPSG:99999999"), ["epsg:2056", "EPSG:99999999"]);
+        assert_eq!(crate::crspicker::from_pref("epsg:2056\nEPSG:2056\nEPSG:99999999"), ["epsg:2056", "EPSG:99999999"]);
     }
 
     #[test]

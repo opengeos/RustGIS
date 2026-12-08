@@ -2413,7 +2413,7 @@ impl RustGisApp {
             .load_pref
             .as_ref()
             .and_then(|load| load(crsexplorer::FAVORITES_PREF))
-            .map(|v| crsexplorer::from_pref(&v))
+            .map(|v| crspicker::from_pref(&v))
             .unwrap_or_default();
         // The parts of the main window that were in windows of their own, and where.
         let detached = self.services.load_pref.as_ref().and_then(|load| load(detach::PREF));
