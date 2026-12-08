@@ -570,7 +570,14 @@ fn a_point_that_draws_nothing_is_not_grouped() {
     };
     let mut rows = vec![true; shapes.len()];
     let mut c = effects::ClusterGroups::default();
-    c.add(&geoms, &mut rows, 5.0, None, |r| (!rustgis_map::effects::draws_nothing(&symbol(r), &[])).then_some(symbol(r).fill), |_| false);
+    c.add(
+        &geoms,
+        &mut rows,
+        5.0,
+        None,
+        |r| (!rustgis_map::effects::draws_nothing(&symbol(r), || false)).then_some(symbol(r).fill),
+        |_| false,
+    );
     assert_eq!(rows, [true, true, false, false]);
     let mut rows = vec![true; shapes.len()];
     let mut d = effects::DisplacedGroups::default();

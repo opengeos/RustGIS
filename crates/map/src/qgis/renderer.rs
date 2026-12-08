@@ -595,7 +595,7 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
         }
         // Only the number itself, as QGIS's default symbol writes it.
         if expression.trim() != "@cluster_size" {
-            let shown: String = expression.trim().chars().take(80).collect();
+            let shown = super::quoted_expression(expression);
             note(NoteKind::Approximated, format!("its cluster symbol's text by the expression `{shown}`, written as the number of points"));
         }
     }

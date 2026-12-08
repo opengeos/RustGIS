@@ -4351,11 +4351,12 @@ fn drawn_groups(
         if rows.get(row) != Some(&true) {
             continue;
         }
+        let Some(c) = g.as_ref().and_then(|g| effects::cluster_point(g)) else { continue };
         let (sym, strokes) = styler.style(row);
-        if effects::draws_nothing(&sym, &styler.marks(row, strokes)) {
+        if effects::draws_nothing(&sym, || !styler.marks(row, strokes).is_empty()) {
             continue;
         }
-        if let Some(k) = g.as_ref().and_then(|g| effects::cluster_point(g)).and_then(|c| grouping.add(c.x, c.y)) {
+        if let Some(k) = grouping.add(c.x, c.y) {
             went.push((row, k));
         }
     }

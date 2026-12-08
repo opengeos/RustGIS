@@ -660,8 +660,9 @@ impl ClusterGrouping {
 /// Whether a point drawn with `symbol` and its marks `strokes` draws nothing: a switched-off
 /// class's (QGIS's categories and rules left unticked), sized 0 and clear, with no marks. It isn't
 /// grouped, as QGIS groups only the points its renderer draws; a clear symbol of some size is.
-pub fn draws_nothing(symbol: &crate::Symbol, strokes: &[crate::LineStroke]) -> bool {
-    symbol.size <= 0.0 && symbol.fill.a() == 0 && symbol.stroke.a() == 0 && strokes.is_empty()
+/// (`has_marks` is asked only of a symbol sized 0 and clear.)
+pub fn draws_nothing(symbol: &crate::Symbol, has_marks: impl FnOnce() -> bool) -> bool {
+    symbol.size <= 0.0 && symbol.fill.a() == 0 && symbol.stroke.a() == 0 && !has_marks()
 }
 
 /// The point a feature is clustered by: a point's own, or a multipoint's one point; none for a

@@ -378,7 +378,7 @@ impl DisplacedGroups {
             }
             let st = style(row);
             // One that draws nothing isn't grouped (as clusters leave it out).
-            if rustgis_map::effects::draws_nothing(&st.0, &st.1) {
+            if rustgis_map::effects::draws_nothing(&st.0, || !st.1.is_empty()) {
                 continue;
             }
             let from = self.styles.len().saturating_sub(DISPLACED_STYLE_LOOKBACK);

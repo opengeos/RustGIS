@@ -6852,7 +6852,7 @@ fn render_frame_attempt(
                 // A point that draws nothing (a switched-off class's) isn't grouped.
                 let fill = |r: usize| {
                     let (sym, strokes) = styler.style(r);
-                    (!rustgis_map::effects::draws_nothing(&sym, &styler.marks(r, strokes))).then_some(sym.fill)
+                    (!rustgis_map::effects::draws_nothing(&sym, || !styler.marks(r, strokes).is_empty())).then_some(sym.fill)
                 };
                 clusters.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), fill, |r| {
                     picked.contains(&r)
