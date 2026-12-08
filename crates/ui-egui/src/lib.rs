@@ -7747,7 +7747,8 @@ impl RustGisApp {
         let watch = std::sync::Arc::downgrade(&slot);
         let claim = remote::current_still();
         let wanted: remote::Still = std::sync::Arc::new(move || watch.strong_count() > 1 && claim.as_ref().is_none_or(|still| still()));
-        let address = url.clone();
+        let anonymous = params.get("anonymous").and_then(Value::as_bool) == Some(true);
+        let address = rustgis_engine::service_logins::fetch_url(area.is_some() && anonymous, &url);
         let rows = area.map(|_| rustgis_engine::analysis::control::Control::new());
         let probe_rows = rows.clone();
         let filter = params.get("where").and_then(Value::as_str).map(str::to_string);
@@ -7760,7 +7761,18 @@ impl RustGisApp {
                     *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                 };
                 if let Some(extent) = area {
-                    rustgis_engine::cmd::layer::read_vector_url_extent(&address, extent, filter, Box::new(move |r| done(r.map(Some))));
+                    let fetched = address.clone();
+                    rustgis_engine::cmd::layer::read_vector_url_extent(
+                        &address,
+                        extent,
+                        filter,
+                        Box::new(move |r| {
+                            if anonymous {
+                                remote::forget_file(&fetched);
+                            }
+                            done(r.map(Some));
+                        }),
+                    );
                 } else {
                     rustgis_engine::data::source::read_table_url(&address, fields, Box::new(move |r| done(r.map_err(|e| e.to_string()))));
                 }
@@ -8087,8 +8099,8 @@ impl RustGisApp {
         self.add_download(landed, current);
     }
 
-    /// Adds a service layer's features that landed read already (its protocol buffer pages,
-    /// joined), as [`Self::add_landed`] adds a download.
+    /// Adds a decoded vector area or a service's joined feature pages, as [`Self::add_landed`]
+    /// adds a download.
     pub(crate) fn add_landed_read(
         &mut self,
         landed: serviceui::Landed,
@@ -10598,11 +10610,30 @@ mod record_tests {
         let step = &app.ws.recording.as_ref().unwrap()[2].params;
         assert_eq!(step, &json!({"url": unnamed, "bytes": [0, 87], "format": "grib", "bbox": [10, 59, 11, 60]}));
         assert_eq!(rustgis_engine::cmd::layer::byte_range(step, unnamed), Ok(Some((0, 87))), "replayed, the range is read");
+    }
+
+    #[test]
+    fn a_landed_vector_area_adds_its_layer_and_records_the_read() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Value};
+        let mut app = RustGisApp::with_sample();
+        app.ws.recording = Some(Vec::new());
         let url = "https://example.com/roads.fgb";
-        app.record_step("layer.addDownload", &json!({"id": 4, "url": url, "bbox": [1, 2, 3, 4], "where": "kind = 2"}), None);
-        let step = &app.ws.recording.as_ref().unwrap()[3];
+        let params = json!({"url": url, "bbox": [1, 2, 3, 4], "where": "kind = 2", "name": "Area"});
+        let mut rows = Dataset::new("areas", GeometryType::Point, vec![Field::new("kind", FieldType::Integer)]);
+        rows.push(Some(Geometry::Point(Coord::new(2.0, 3.0))), vec![Value::Int(2)]);
+        let id = app.session.download_started();
+        app.add_landed_read(
+            crate::serviceui::Landed { id, url: url.into(), params: params.clone(), origin: None },
+            rows,
+            ReadReport::default(),
+        );
+        let layer = app.session.map().layer_by_name("Area").unwrap();
+        assert_eq!(layer.dataset.features.value(0, 0), &Value::Int(2));
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert_eq!(steps.len(), 1);
+        let step = &steps[0];
         assert_eq!(step.command, "layer.addUrl");
-        assert_eq!(step.params, json!({"url": url, "bbox": [1, 2, 3, 4], "where": "kind = 2"}));
+        assert_eq!(step.params, params);
     }
 
     /// `ui.addUrl` with `"bbox"`: a slow server doesn't hold the

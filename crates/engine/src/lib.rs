@@ -1933,9 +1933,8 @@ impl Session {
         self.downloaded_reach.push((id, reach));
     }
 
-    /// Hands over a download read already (an ArcGIS layer's protocol buffer pages, joined, see
-    /// [`ogc::Step::Decoded`](rustgis_data::ogc::Step::Decoded)), for `layer.addDownload {"id"}`
-    /// as [`Session::download_landed`] does.
+    /// Hands over a decoded vector area or a service layer's joined feature pages for
+    /// `layer.addDownload {"id"}`, as [`Session::download_landed`] does for bytes.
     pub fn download_landed_read(&mut self, id: u64, dataset: rustgis_data::Dataset, report: rustgis_data::ReadReport) -> bool {
         let landed = self.landed(id);
         if landed {

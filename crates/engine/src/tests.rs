@@ -43241,6 +43241,44 @@ fn flatgeobuf_and_geoparquet_by_address_are_read_in_place() {
 }
 
 #[test]
+fn area_import_finishes_before_the_next_automation_step() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let mut rows = Dataset::new("points", GeometryType::Point, Vec::new());
+    rows.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), Vec::new());
+    let bytes = rustgis_data::source::fgb::write(&rows).unwrap();
+    for script in [false, true] {
+        let (base, _) = serve_ranges(bytes.clone());
+        let mut s = Session::new(Project::default());
+        s.vector_area_off_frame = true;
+        let import = json!({"url": format!("{base}/points.fgb"), "bbox": [0, 0, 2, 2], "name": "Area"});
+        let rename = json!({"layer": "Area", "name": "Renamed"});
+        if script {
+            s.run("script.run", &json!({"script": format!("layer.addUrl {import}\nlayer.rename {rename}")})).unwrap();
+        } else {
+            s.run(
+                "task.new",
+                &json!({"name": "Import and rename", "steps": [
+                    {"title": "Import", "command": "layer.addUrl", "params": import},
+                    {"title": "Rename", "command": "layer.rename", "params": rename},
+                ]}),
+            )
+            .unwrap();
+            let cancel = rustgis_analysis::control::Control::new();
+            cancel.cancel();
+            {
+                let _progress = rustgis_data::progress::install(Some(cancel));
+                let error = s.run("task.run", &json!({"task": "Import and rename"})).unwrap_err();
+                assert!(error.contains("cancelled"), "{error}");
+                assert!(s.map().layer_by_name("Area").is_none());
+            }
+            s.run("task.run", &json!({"task": "Import and rename"})).unwrap();
+        }
+        assert_eq!(s.map().layer_by_name("Renamed").unwrap().dataset.features.len(), 1);
+        assert!(s.take_url_requests().is_empty());
+    }
+}
+
+#[test]
 fn add_url_bbox_materializes_whole_features_from_both_range_readers() {
     use rustgis_data::{Coord, Dataset, Feature, Geometry, GeometryType};
     let mut roads = Dataset::new("Roads", GeometryType::Polyline, Vec::new());

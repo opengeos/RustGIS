@@ -2572,6 +2572,30 @@ fn big(n: usize, parquet: bool) -> Vec<u8> {
 }
 
 #[test]
+fn flatgeobuf_area_temporal_filter_agrees_with_and_without_ranges() {
+    let mut ds =
+        Dataset::new("ordered", GeometryType::Point, vec![Field::new("issued", FieldType::DateTime), Field::new("raw", FieldType::Text)]);
+    let text = Value::Text("2026-03-05T01:00:00+01:00".into());
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![text.clone(), text]);
+    let bytes = fgb::write(&ds).unwrap();
+    let url = "https://test.example/area-timestamps.fgb";
+    remote::testing::serve(url, bytes.clone());
+    let extent = Extent::new(0.0, 0.0, 2.0, 2.0);
+    let filter = "issued = '2026-03-05T00:00:00Z' AND raw <> '2026-03-05T00:00:00Z'";
+    let (send, receive) = std::sync::mpsc::channel();
+    read_url_extent(url, extent, Some(filter.into()), Box::new(move |result| send.send(result).unwrap()));
+    // test-wait: a range reader that fails to deliver its result should fail the test.
+    let (ranged, _) = receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+    let (fallback, _) = read_downloaded_extent(url, bytes, extent, Some(filter)).unwrap();
+    for result in [ranged, fallback] {
+        assert_eq!(result.features.len(), 1);
+        assert_eq!(result.fields[0].ty, FieldType::DateTime);
+        assert_eq!(result.fields[1].ty, FieldType::Text);
+        assert_eq!(result.features.value(0, 1), &Value::Text("2026-03-05T01:00:00+01:00".into()));
+    }
+}
+
+#[test]
 fn vector_area_query_counts_only_matching_rows() {
     let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("kind", FieldType::Integer)]);
     for (x, kind) in [(1.0, 1), (2.0, 2), (3.0, 1)] {

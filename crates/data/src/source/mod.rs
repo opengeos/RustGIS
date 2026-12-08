@@ -287,6 +287,16 @@ pub struct Batch {
     pub not_utf8: Vec<usize>,
 }
 
+/// A vector area read leaves out features whose geometry has no location.
+fn unlocated_area_note(count: usize) -> Option<crate::loss::Note> {
+    let text = match count {
+        0 => return None,
+        1 => "1 feature without a location was left out of the area".into(),
+        _ => format!("{count} features without a location were left out of the area"),
+    };
+    Some(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text))
+}
+
 /// Counts one more value of the field at `k` that wasn't a date, or one date-time rounded to the
 /// microsecond ([`Batch::unread_dates`], [`Batch::rounded_dates`]).
 pub(crate) fn unread_date(counts: &mut Vec<usize>, k: usize) {
@@ -919,12 +929,16 @@ pub fn open_url_now(url: &str) -> Result<Box<dyn FeatureSource>> {
 /// [`open_url_now`] from `file`: a drive's reads note what they miss on the file it fetches for,
 /// even after other files pushed it out of those kept.
 fn open_file_now(file: std::sync::Arc<remote::Remote>) -> Result<Box<dyn FeatureSource>> {
+    open_file_for(file, false)
+}
+
+fn open_file_for(file: std::sync::Arc<remote::Remote>, area: bool) -> Result<Box<dyn FeatureSource>> {
     let url = crate::login_address::inner(crate::s3_address::inner(file.url()));
     let name = url_name(url);
     let lower = url.to_ascii_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or(&lower);
     if path.ends_with(".fgb") {
-        Ok(Box::new(fgb::FgbSource::open_remote(file, &name)?))
+        Ok(Box::new(fgb::FgbSource::open_remote_for(file, &name, area)?))
     } else if path.ends_with(".parquet") || path.ends_with(".geoparquet") {
         Ok(Box::new(parquet::ParquetSource::open_remote(file, &name)?))
     } else {
@@ -982,7 +996,7 @@ pub fn read_url_extent(url: &str, extent: Extent, filter: Option<String>, done: 
         file,
         std::sync::Arc::new(move || {
             read_area_with_progress(progress.clone(), || {
-                let src = open_file_now(input.clone())?;
+                let src = open_file_for(input.clone(), true)?;
                 read_area(src.as_ref(), extent, filter.as_deref(), true)
             })
         }),
@@ -996,7 +1010,7 @@ pub fn read_downloaded_extent(url: &str, bytes: Vec<u8>, extent: Extent, filter:
         let name = url_name(url);
         let path = crate::login_address::inner(crate::s3_address::inner(url)).split(['?', '#']).next().unwrap_or(url);
         if path.to_ascii_lowercase().ends_with(".fgb") {
-            read_area(&fgb::FgbSource::open_bytes(bytes, &name)?, extent, filter, false)
+            read_area(&fgb::FgbSource::open_area_bytes(bytes, &name)?, extent, filter, false)
         } else {
             read_area(&parquet::ParquetSource::open_bytes(bytes, &name)?, extent, filter, false)
         }
@@ -1039,10 +1053,12 @@ fn read_area(src: &dyn FeatureSource, extent: Extent, filter: Option<&str>, rang
     let batch = src.read_url_area(&req, filter.as_ref())?;
     let (ds, mut report) = finish_extent(src, batch, read_budget::bytes())?;
     if report.skipped > 0 {
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
-            format!("{}: {} unreadable rows were left out of the area read", ds.name, report.skipped),
-        ));
+        let text = if report.skipped == 1 {
+            format!("{}: 1 unreadable row was left out of the area read", ds.name)
+        } else {
+            format!("{}: {} unreadable rows were left out of the area read", ds.name, report.skipped)
+        };
+        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text));
     }
     let method = if ranged { "read by range" } else { "read after downloading the whole file" };
     let count = ds.features.len();

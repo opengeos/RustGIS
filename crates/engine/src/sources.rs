@@ -727,6 +727,10 @@ impl Sources {
 
     /// Notes a source just added (the most recent first, each once).
     pub fn note(&mut self, s: Source) {
+        if private_source_filter(&s) {
+            self.kept.secrets += 1;
+            return;
+        }
         let Ok(s) = clean(s) else { return };
         // Only details this session changed from what it had drop the kept ones (a new name or
         // place keeps them). A source new here brings details of its own, which win over a
@@ -933,6 +937,9 @@ pub fn secrets_notice(n: usize) -> String {
 
 /// A source made safe to keep: a known kind, bounded text, and an address without secrets.
 pub fn clean(mut s: Source) -> Result<Source, String> {
+    if private_source_filter(&s) {
+        return Err("a source's filter holds a password, key or token".into());
+    }
     if !KINDS.contains(&s.kind.as_str()) {
         return Err(format!("unknown kind '{}' ({})", s.kind, KINDS.join(", ")));
     }
@@ -964,7 +971,8 @@ pub fn clean(mut s: Source) -> Result<Source, String> {
                 .filter(|(k, v)| {
                     k.len() <= 32
                         && !secret_key(k)
-                        && v.as_str().is_some_and(|t| t.len() <= if k == "where" { rustgis_data::query::MAX_LEN } else { 512 })
+                        && v.as_str()
+                            .is_some_and(|t| if k == "where" { t.chars().count() <= rustgis_data::query::MAX_LEN } else { t.len() <= 512 })
                 })
                 .take(8)
                 .collect(),
@@ -975,6 +983,10 @@ pub fn clean(mut s: Source) -> Result<Source, String> {
         s.extra = Value::Null;
     }
     Ok(s)
+}
+
+fn private_source_filter(source: &Source) -> bool {
+    source.extra.get("where").is_some_and(holds_secret)
 }
 
 /// A name from an address: its last part, without the extension.
@@ -2345,6 +2357,29 @@ MIIE
         let message = message_with_address(shp, &label);
         assert!(message.contains("roads.dbf") && message.contains("404") && !message.contains("hidden"), "{message}");
         assert_eq!(message.matches("://").count(), 1, "{message}");
+    }
+
+    #[test]
+    fn recent_area_sources_keep_multibyte_filters_and_refuse_private_ones() {
+        let source = |filter: &str| Source {
+            kind: "url".into(),
+            name: "Area".into(),
+            address: "https://example.com/points.fgb".into(),
+            extra: serde_json::json!({"bbox": "[0,0,2,2]", "where": filter}),
+        };
+        let text = format!("name = '{}'", "山".repeat(4000));
+        let mut session = crate::Session::new(crate::Project::default());
+        session.note_source(source(&text));
+        assert_eq!(session.sources.recent[0].extra["where"], text);
+        let mut private = source("asset = 'https://example.com/tile?token=fixture'");
+        private.address = "https://example.com/private.fgb".into();
+        let mark = session.notice_mark();
+        session.note_source(private);
+        assert_eq!(session.sources.recent.len(), 1);
+        assert_eq!(session.sources.recent[0].extra["where"], text);
+        assert_eq!(session.sources.secrets_left_out(), 1);
+        assert!(session.notices_since(mark).iter().any(|n| n.text.contains("password, key or token")));
+        assert!(!session.sources.to_json().contains("token=fixture"));
     }
 
     #[test]

@@ -1205,14 +1205,7 @@ impl ParquetSource {
         }
         let matched = (if late { sample.seen() } else { matched }).saturating_mul(thinned as u64);
         let mut notes = crate::loss::Notes::default();
-        if unlocated > 0 {
-            let text = if unlocated == 1 {
-                "1 feature without a location was left out of the area".to_string()
-            } else {
-                format!("{unlocated} features without a location were left out of the area")
-            };
-            notes.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text));
-        }
+        notes.extend(super::unlocated_area_note(unlocated));
         Ok(Batch {
             matched,
             complete: sample.complete() && thinned == 1,
