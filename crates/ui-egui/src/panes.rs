@@ -70,10 +70,16 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         app.workflow.pick = None;
     }
     // A failed renderer switch waits for a field only while the Symbology pane shows its layer.
-    if app.ui.right == Some(RightPane::Symbology) {
+    if app.ui.shows(RightPane::Symbology) {
         let _ = pending_symbology(app, ui.ctx());
     } else {
         clear_pending_symbology(ui.ctx());
+    }
+    // A pane in a window of its own isn't in the right pane too: put in view some other way, its
+    // window comes forward instead.
+    if let Some(right) = app.ui.right.filter(|r| app.ui.pane_out(*r)) {
+        app.ui.right = app.ui.right_open.iter().copied().find(|p| *p != right);
+        app.ui.open_right(right);
     }
     // The pane in view always has its tab, however it was set.
     if let Some(right) = app.ui.right
@@ -135,7 +141,7 @@ pub(crate) fn close_pane_of(app: &mut RustGisApp, id: &str) -> bool {
 }
 
 /// A right pane's title (its tab) and the command that opens, shows or closes it.
-fn right_title(pane: RightPane) -> (&'static str, &'static str) {
+pub(crate) fn right_title(pane: RightPane) -> (&'static str, &'static str) {
     match pane {
         RightPane::Geoprocessing => ("Tools", "ui.pane.geoprocessing"),
         RightPane::Symbology => ("Symbology", "ui.pane.symbology"),
@@ -183,6 +189,12 @@ fn right_name(app: &RustGisApp, pane: RightPane) -> String {
 
 fn right_pane(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens) {
     right_header(app, ui, right, t);
+    pane_body(app, ui, right, t);
+}
+
+/// What right pane `right` shows under its tab: in the right pane, or in a window of its own
+/// (`panewindow`).
+pub(crate) fn pane_body(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens) {
     // The chat lays out its own scrolling, with the message box kept at the bottom.
     if right == RightPane::Assistant {
         crate::assistantpane::show(app, ui, t);
@@ -371,6 +383,14 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
             };
             if let Some(panes) = close {
                 close_right_panes(app, &panes);
+                ui.close();
+            }
+            // To a window of its own, for a second monitor (#3930). Not in the touch interface.
+            if app.chrome.is_none()
+                && let Some(key) = crate::panewindow::name(pane)
+                && ui.button(tl!("Detach")).on_hover_text(tl!("Show this pane in a window of its own")).clicked()
+            {
+                let _ = app.run("ui.pane.window", json!({"pane": key, "detached": true}));
                 ui.close();
             }
         });

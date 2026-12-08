@@ -1,6 +1,6 @@
 //! A part of the main window in a window of its own (#3824, #3930): a system window where the app
-//! can open one, and a window inside it where it can't (the browser). The Script editor and the
-//! attribute table use it. Each part is a [`Part`]: what it draws, and what it does as it leaves
+//! can open one, and a window inside it where it can't (the browser). The Script editor, the
+//! attribute table, the layout and the right pane's tabs use it. Each part is a [`Part`]: what it draws, and what it does as it leaves
 //! the main window and comes back; this module does the rest, the same for each: the window, the
 //! wait for a question in the main window, the keys, going back, and remembering the window.
 //!
@@ -513,6 +513,9 @@ pub(crate) fn restore(app: &mut RustGisApp, text: Option<&str>) {
     read_entry(&mut app.workflow.script_window, all.get(crate::scriptwindow::Script::KEY));
     read_entry(&mut app.table.window, all.get(crate::table::Window::KEY));
     read_entry(&mut app.layout.window, all.get(crate::layoutview::Window::KEY));
+    for (w, (_, key)) in app.ui.pane_windows.iter_mut().zip(crate::panewindow::PANES) {
+        read_entry(w, all.get(key));
+    }
     app.ui.detached.all = all;
 }
 
@@ -523,7 +526,8 @@ impl RustGisApp {
         self.ui.detached.monitors.is_none()
             && (opening::<crate::scriptwindow::Script>(self)
                 || opening::<crate::table::Window>(self)
-                || opening::<crate::layoutview::Window>(self))
+                || opening::<crate::layoutview::Window>(self)
+                || self.ui.pane_windows.iter().any(opens))
     }
 
     /// The monitors, each in points as a window's position is given (`outer_rect`), for the
@@ -537,8 +541,26 @@ impl RustGisApp {
 /// Whether part `P`'s system window may open this frame at a saved position: also while it has
 /// nothing to show yet, as what it shows (a table) may be opened later in the same frame.
 fn opening<P: Part>(app: &RustGisApp) -> bool {
-    let w = P::state_ref(app);
+    opens(P::state_ref(app))
+}
+
+fn opens(w: &Detached) -> bool {
     w.out && w.placed.is_none() && w.saved.is_some_and(|s| s.pos.is_some())
+}
+
+/// A right pane going to its window (`out`) or coming back: its tab closes, and comes back where
+/// it was among the others.
+pub(crate) fn move_tab(app: &mut RustGisApp, pane: crate::RightPane, out: bool, tab: fn(&mut RustGisApp) -> &mut Option<usize>) {
+    if out {
+        *tab(app) = app.ui.right_open.iter().position(|p| *p == pane);
+        app.ui.close_right(pane);
+        return;
+    }
+    app.ui.open_right(pane);
+    if let (Some(was), Some(now)) = (tab(app).take(), app.ui.right_open.iter().position(|p| *p == pane)) {
+        let moved = app.ui.right_open.remove(now);
+        app.ui.right_open.insert(was.min(app.ui.right_open.len()), moved);
+    }
 }
 
 /// Tries once more, until `deadline`, to save the windows' settings left while another copy of

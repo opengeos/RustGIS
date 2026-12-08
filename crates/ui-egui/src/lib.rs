@@ -120,6 +120,7 @@ mod annotation;
 mod annotation_classes;
 mod boxedit;
 mod circleedit;
+mod panewindow;
 #[cfg(not(target_arch = "wasm32"))]
 mod relayshot;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1224,6 +1225,8 @@ pub struct UiState {
     pub right: Option<RightPane>,
     /// The right panes open as tabs, in the order they were opened (#303).
     pub right_open: Vec<RightPane>,
+    /// The right panes that go to windows of their own, in `panewindow::PANES`'s order (#3930).
+    pub(crate) pane_windows: [detach::Detached; panewindow::COUNT],
     /// The Diagnostics pane's filter (it also picks what **Copy diagnostics** copies).
     pub diagnostic_filter: rustgis_engine::data::diagnostics::Filter,
     diagnostic_snapshot: Option<(u64, Vec<rustgis_engine::data::diagnostics::Record>)>,
@@ -1540,6 +1543,11 @@ pub struct UiState {
 impl UiState {
     /// Opens right pane `pane` as a tab (after the others, if it isn't one yet) and shows it.
     pub fn open_right(&mut self, pane: RightPane) {
+        // In a window of its own, the window comes forward instead.
+        if let Some(w) = panewindow::index(pane).and_then(|i| self.pane_windows.get_mut(i)).filter(|w| w.out) {
+            w.forward = true;
+            return;
+        }
         if !self.right_open.contains(&pane) {
             self.right_open.push(pane);
         }
@@ -1561,6 +1569,16 @@ impl UiState {
         }
     }
 
+    /// Whether right pane `pane` is in a window of its own.
+    pub fn pane_out(&self, pane: RightPane) -> bool {
+        panewindow::index(pane).and_then(|i| self.pane_windows.get(i)).is_some_and(|w| w.out)
+    }
+
+    /// Whether right pane `pane` is shown: in view in the right pane, or in its window.
+    pub fn shows(&self, pane: RightPane) -> bool {
+        self.right == Some(pane) || self.pane_out(pane)
+    }
+
     /// A ribbon toggle: closes `pane` when it is in view, and otherwise opens or shows it (a toggle
     /// never hides the other panes open).
     pub fn toggle_right(&mut self, pane: RightPane) {
@@ -1578,6 +1596,7 @@ impl Default for UiState {
             left: Some(LeftPane::Contents),
             right: None,
             right_open: Vec::new(),
+            pane_windows: Default::default(),
             diagnostic_filter: rustgis_engine::data::diagnostics::Filter::All,
             diagnostic_snapshot: None,
             web_data: "opendata",
@@ -5113,6 +5132,7 @@ impl RustGisApp {
                 return Err(tl!("A layout goes to a window of its own only in the desktop interface.").to_string());
             }
             "ui.layout.window" => detach::command::<layoutview::Window>(self, p)?,
+            "ui.pane.window" => panewindow::command(self, p)?,
             // The Directions pane; with "from"/"to" (and "via", "mode"), opened on that route.
             "ui.pane.directions" if p.get("from").is_some() || p.get("to").is_some() => navui::open_with(self, p),
             "ui.pane.directions" => toggle_right(&mut self.ui, RightPane::Directions),
@@ -8901,6 +8921,7 @@ impl RustGisApp {
         scriptwindow::show(self, &ctx);
         table::show_window(self, &ctx);
         layoutview::show_window(self, &ctx);
+        panewindow::show(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);

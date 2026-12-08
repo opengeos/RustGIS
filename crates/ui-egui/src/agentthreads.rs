@@ -578,10 +578,7 @@ pub(crate) fn use_builtin_from_command(app: &mut RustGisApp) {
 pub(crate) fn stop_unavailable_pane(app: &mut RustGisApp) {
     let Some(pane) = &mut app.assistant.threads.pane else { return };
     if pane.live()
-        && (pane.opened != app.session.opened
-            || app.ui.right != Some(crate::RightPane::Assistant)
-            || app.ui.backstage
-            || app.relay.is_none())
+        && (pane.opened != app.session.opened || !app.ui.shows(crate::RightPane::Assistant) || app.ui.backstage || app.relay.is_none())
     {
         pane.end(tl!("Agent stopped. Send a message to start a new session."));
         stop_relay_if_unused(app);
