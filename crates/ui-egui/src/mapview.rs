@@ -189,7 +189,7 @@ pub(crate) fn start_pixel_read(app: &mut RustGisApp, ahead: rustgis_engine::cmd:
     let Some(popup) = &mut app.map.popup else {
         return;
     };
-    if !results_of(&popup.info).iter().any(|v| v["pixelState"] == "pending") {
+    if !results_of(&popup.info).iter().any(|v| v["pixelState"] == "pending" && v["overviewPending"] != true) {
         return;
     }
     let slot = crate::Slot::default();
@@ -211,7 +211,7 @@ pub(crate) fn start_pixel_read(app: &mut RustGisApp, ahead: rustgis_engine::cmd:
 }
 
 fn fail_pixels(info: &mut Value, error: &str) {
-    if info["pixelState"] == "pending" {
+    if info["pixelState"] == "pending" && info["overviewPending"] != true {
         info["pixelState"] = json!("failed");
         info["pixelError"] = json!(error);
     }
@@ -4785,6 +4785,9 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     };
     let mut attrs = info["attributes"].as_object().cloned().unwrap_or_default();
     match info["pixelState"].as_str() {
+        Some("pending") if info["overviewPending"] == true => {
+            attrs.insert(tl!("Status").into(), json!(tl!("The raster overview is still being read. Identify again when it finishes.")));
+        }
         Some("pending") => {
             attrs.insert(tl!("Status").into(), json!(tl!("Reading full-resolution pixel…")));
         }

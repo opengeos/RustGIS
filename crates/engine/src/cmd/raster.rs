@@ -582,8 +582,10 @@ fn add_raster_with_reason(
         v["note"] = json!(note);
     }
     // Callers that only read the result (the MCP server, scripts) learn about the overview too.
-    if let (Some(o), Some((fw, fh))) = (v.as_object_mut(), overview) {
-        o.insert("overviewOf".into(), json!([fw, fh]));
+    if let Some(o) = v.as_object_mut() {
+        if let Some((fw, fh)) = overview {
+            o.insert("overviewOf".into(), json!([fw, fh]));
+        }
         if let Some(reason) = reason {
             o.insert("inPlaceReason".into(), json!(Session::redacted(&reason.english()).into_string()));
         }
@@ -628,6 +630,17 @@ pub(crate) fn take_read_notices(
             overview
         };
         notices.push(ReadNotice::loss(LossCode::ApproximatedOverview, overview));
+    }
+    if pixels.as_deref().is_some_and(|r| r.overview.is_none())
+        && let Some(reason) = reason
+    {
+        notices.push(
+            NoticeText::format(
+                "{name}: opened with the standard raster reader because {reason}",
+                [("name", name.to_string().into()), ("reason", reason.clone())],
+            )
+            .into(),
+        );
     }
     notices.extend(lost.into_iter().map(|note| ReadNotice { loss: note.loss, text: note.prefixed(name).text.into() }));
     if let Some(r) = pixels.as_deref() {
@@ -840,6 +853,8 @@ pub(crate) fn loss_lines(losses: Vec<(String, rustgis_data::loss::Note)>) -> Vec
 
 /// Opens a raster file by path; `ignored` is said with what reading it lost (options given that
 /// don't apply to it).
+/// Sessions that wait for in-place reads return the completed size. An interactive session can
+/// return `pending: true` and null sizes while the layer's overview is still being read.
 pub fn add_path(
     s: &mut Session,
     path: &str,
@@ -852,7 +867,7 @@ pub fn add_path(
     let preview = !s.in_place_wait;
     let read = match super::reads::take::<RasterRead>(s, &read_key(path, page, scan, scaled, preview)) {
         Some(r) => r,
-        None => read_raster_as(path, page, scan, scaled),
+        None => read_raster(path, page, scan, scaled, preview),
     };
     add_path_read(s, path, name, page, scan, ignored, read, scaled)
 }
@@ -1196,14 +1211,18 @@ pub(crate) fn read_raster(path: &str, page: Option<&str>, scan: bool, scaled: bo
         use crate::render::rustgis_tiles::cog;
         let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
         match tiled_admission(&full) {
-            Ok(info) => {
-                let name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
-                if preview {
-                    let mut grid = cog::raster::display_grid(&full, &info, scaled)
-                        .map_err(|error| format!("{path}: could not prepare the in-place preview: {error}"))?;
-                    grid.name = name.to_string();
+            Ok(info) if preview => match cog::raster::display_grid(&full, &info, scaled) {
+                Ok(mut grid) => {
+                    grid.name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
                     return Ok(ReadRaster { raster: grid, admission: RasterAdmission::Preview(info) });
                 }
+                Err(error) => {
+                    rustgis_data::progress::check().map_err(|error| error.to_string())?;
+                    Some(AdmissionRefusal::PreviewGrid(error))
+                }
+            },
+            Ok(info) => {
+                let name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
                 match cog::raster::local_overview_blocking(&full, info.clone()) {
                     Ok(mut raster) => {
                         raster.name = name.to_string();
@@ -1233,17 +1252,19 @@ pub(crate) fn read_raster(path: &str, page: Option<&str>, scan: bool, scaled: bo
         Ok(mut raster) => {
             rustgis_map::raster::physical_units(&mut raster, scaled);
             #[cfg(not(target_arch = "wasm32"))]
-            let reason = refusal.filter(|_| raster.overview.is_some()).map(AdmissionRefusal::message);
+            let reason = refusal
+                .filter(|refusal| raster.overview.is_some() || matches!(refusal, AdmissionRefusal::PreviewGrid(_)))
+                .map(AdmissionRefusal::message);
             #[cfg(target_arch = "wasm32")]
             let reason = None;
             Ok(ReadRaster { raster, admission: RasterAdmission::Held(reason) })
         }
         Err(error) => {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(overview @ AdmissionRefusal::OverviewRead(_)) = refusal
+            if let Some(refusal @ (AdmissionRefusal::OverviewRead(_) | AdmissionRefusal::PreviewGrid(_))) = refusal
                 && !matches!(error, rustgis_data::DataError::Cancelled)
             {
-                return Err(format!("{path}: {error}\n{}", overview.message().english()));
+                return Err(format!("{path}: {error}\n{}", refusal.message().english()));
             }
             Err(format!("{path}: {error}"))
         }
@@ -1315,6 +1336,7 @@ enum AdmissionRefusal {
     HeaderNotice(String),
     OverviewLimit(crate::render::rustgis_tiles::cog::raster::OverviewRefusal),
     OverviewRead(String),
+    PreviewGrid(String),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1353,6 +1375,9 @@ impl AdmissionRefusal {
             ),
             Self::OverviewRead(error) => {
                 NoticeText::format("its in-place overview could not be read ({detail})", [("detail", error.into())])
+            }
+            Self::PreviewGrid(error) => {
+                NoticeText::format("its in-place preview could not be prepared ({detail})", [("detail", error.into())])
             }
         }
     }
@@ -3023,6 +3048,21 @@ pub fn identify(s: &Session, lon: f64, lat: f64) -> Option<Value> {
     pixels_at(s, lon, lat, |_| true, true).into_iter().next().map(|(_, v)| v)
 }
 
+/// Whether an identify point is within a raster's grid. An opening COG may have a cached
+/// header before it has an overview. Identify can use that geometry without starting a read.
+pub(super) fn covers_point(s: &Session, layer: &rustgis_map::Layer, point: rustgis_geom::Coord) -> bool {
+    use crate::render::rustgis_tiles::cog;
+    let Some(raster) = layer.raster.as_ref() else { return false };
+    if let Some(grid) = raster.drawing_grid() {
+        return grid.pixel_at(point).is_some();
+    }
+    let Some(path) = raster.path.as_deref().filter(|_| raster.reads_in_place() && raster.is_reading()) else { return false };
+    let address = crate::service_logins::fetch_url(s.web_logins.is_anonymous() || layer.anonymous || raster.anonymous, path);
+    cog::info_landed(&address)
+        .and_then(|info| cog::raster::display_grid(&address, &info, raster.scaled).ok())
+        .is_some_and(|grid| grid.pixel_at(point).is_some())
+}
+
 /// The pixel values under a longitude/latitude point of each visible raster `keep` takes that has
 /// a value there, with the raster's index in the map's layers, the one drawn on top first (the
 /// map's drawing order, a higher depth priority above whatever the order); with `first`, the
@@ -3040,14 +3080,14 @@ pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::La
     let pixels = drawn.filter(|(_, l)| l.is_raster() && keep(l) && map.draws_at(l, scale)).filter_map(|(i, l)| {
         let layer = l.raster.as_ref()?;
         if layer.reads_in_place() {
-            layer.drawing_grid()?.pixel_at(c)?;
+            if !covers_point(s, l, c) {
+                return None;
+            }
             let mut pixel = json!({"layer": l.name, "layerId": l.id, "raster": true, "pixelState": "pending"});
-            if layer.data.is_none() {
-                let reason = if layer.has_pending_preview() {
-                    OVERVIEW_PENDING
-                } else {
-                    layer.error.as_deref().unwrap_or("the raster overview is unavailable. Use Reload Data")
-                };
+            if layer.is_reading() {
+                pixel["overviewPending"] = json!(true);
+            } else if layer.data.is_none() {
+                let reason = layer.error.as_deref().unwrap_or("the raster overview is unavailable. Use Reload Data");
                 pixel["pixelState"] = json!("failed");
                 pixel["pixelError"] = json!(reason);
             }
@@ -3309,8 +3349,9 @@ mod tests {
         let (lon, lat) = ((bounds.min_x + bounds.max_x) / 2.0, (bounds.min_y + bounds.max_y) / 2.0);
         let point = json!({"lon": lon, "lat": lat, "mode": "topmost"});
         let pending = s.run("identify", &point).unwrap();
-        assert_eq!(pending["pixelState"], "failed");
-        assert_eq!(pending["pixelError"], OVERVIEW_PENDING);
+        assert_eq!(pending["pixelState"], "pending");
+        assert_eq!(pending["overviewPending"], true);
+        assert!(pending.get("attributes").is_none());
         let spectral = s.run("raster.spectral", &json!({"layer": id, "lon": lon, "lat": lat})).unwrap_err();
         assert!(spectral.contains(OVERVIEW_PENDING), "{spectral}");
         let batch = s.run("gp.batch", &json!({"tool": "checkDem", "inputs": [layer_name]})).unwrap_err();
@@ -3331,6 +3372,25 @@ mod tests {
         assert_eq!(result["attributes"]["Band 1"], json!(pixel_text(full.values[0].unwrap())));
         s.run("edit.undo", &Value::Null).unwrap();
         assert!(s.map().layer(id).is_none());
+        for wait in [false, true] {
+            s.in_place_wait = wait;
+            let answer = HELD_WHOLE.with(|limit| {
+                let before = limit.replace(Some(1));
+                let answer = s.run("layer.addData", &p);
+                limit.set(before);
+                answer.unwrap()
+            });
+            if wait {
+                assert_eq!((answer["width"].as_u64(), answer["height"].as_u64()), (Some(32), Some(32)));
+                assert!(answer.get("pending").is_none());
+            } else {
+                assert_eq!(answer["pending"], true);
+                assert!(answer["width"].is_null() && answer["height"].is_null());
+                let id = answer["layer"].as_u64().unwrap() as u32;
+                s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().wait_for_overview().unwrap();
+            }
+            s.run("edit.undo", &Value::Null).unwrap();
+        }
         cog::forget_local_file(name);
         std::fs::remove_file(&path).unwrap();
     }
@@ -3359,6 +3419,7 @@ mod tests {
                 break;
             }
             assert!(frame.tile_errors.is_empty() && web_time::Instant::now() < deadline, "{:?}", frame.tile_errors);
+            // test-wait: tile fetches wake the cache generation; the timeout bounds the retry.
             cache::wait_for_news(generation, std::time::Duration::from_millis(100));
         }
     }

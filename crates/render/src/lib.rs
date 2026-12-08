@@ -11899,17 +11899,37 @@ fn wait_for_cast_shadows(map: &Map, view: &View) {
     }
 }
 
-/// The raster overviews required by an export include hidden value masks. Preserve why a
-/// needed overview is unavailable, so a missing mask cannot look like an empty one.
+/// An export needs overview pixels for its value masks and terrain even if their layers
+/// are hidden. Preserve the reason for any missing pixels instead of drawing without them.
 fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)> {
     let mut camera = view.camera;
     camera.bearing = rustgis_map::camera::normalize_bearing(camera.bearing);
     camera.pitch = rustgis_map::camera::normalize_pitch(camera.pitch);
     let scales = drawn_scales(map, &camera, view);
     let drawn = map.layers.iter().filter(|l| scales.iter().any(|scale| map.draws_at(l, *scale)));
-    let masks: std::collections::HashSet<_> =
+    let mut dependencies: std::collections::HashSet<_> =
         drawn.clone().filter_map(|l| value_mask_layer(map, l.id, &l.raster_mask.as_ref()?.raster).map(|mask| mask.id)).collect();
-    let needed: std::collections::HashSet<_> = drawn.map(|l| l.id).chain(masks.iter().copied()).collect();
+    let dem = map.view.terrain.as_ref().and_then(|terrain| {
+        if map.projection != rustgis_map::Projection::WebMercator {
+            return None;
+        }
+        let water_drawn = terrain.water.as_ref().is_some_and(|water| {
+            let shore = map.layer_by_name(&water.layer).filter(|_| water.shore > 0.0).map(|layer| layer.id);
+            drawn.clone().any(|layer| {
+                shore == Some(layer.id)
+                    || layer.raster.as_ref().is_some_and(|r| matches!(r.style.renderer, rustgis_map::RasterRenderer::ShadedRelief { .. }))
+            })
+        });
+        if camera.pitch == 0.0 && !water_drawn {
+            return None;
+        }
+        match &terrain.source {
+            rustgis_map::view::TerrainSource::Layer(name) => map.layer_by_name(name).map(|layer| layer.id),
+            rustgis_map::view::TerrainSource::Tiles { .. } => None,
+        }
+    });
+    dependencies.extend(dem);
+    let needed: std::collections::HashSet<_> = drawn.map(|l| l.id).chain(dependencies.iter().copied()).collect();
     let mut errors = Vec::new();
     if wait {
         let (layers, mut rasters): (Vec<_>, Vec<_>) = map
@@ -11918,7 +11938,7 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
             .filter(|l| needed.contains(&l.id))
             .filter_map(|l| {
                 let raster = l.raster.as_mut()?;
-                (raster.has_pending_preview() || (masks.contains(&l.id) && raster.is_reading() && raster.reads_in_place()))
+                (raster.has_pending_preview() || (dependencies.contains(&l.id) && raster.is_reading() && raster.reads_in_place()))
                     .then_some(((l.id, &l.name), raster))
             })
             .unzip();
@@ -11928,13 +11948,17 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
             }
         }
     }
-    for layer in map.layers.iter().filter(|l| masks.contains(&l.id)) {
+    for layer in map.layers.iter().filter(|l| dependencies.contains(&l.id)) {
         if let Some(raster) = &layer.raster
             && raster.reads_in_place()
             && raster.data.is_none()
             && !errors.iter().any(|(id, _)| *id == layer.id)
         {
-            let reason = raster.error.as_deref().unwrap_or("the raster mask's overview is still being read");
+            let reason = raster.error.as_deref().unwrap_or(if dem == Some(layer.id) {
+                "the terrain DEM's overview is unavailable"
+            } else {
+                "the raster mask's overview is still being read"
+            });
             errors.push((layer.id, format!("{}: {reason}", layer.name)));
         }
     }
@@ -18024,6 +18048,44 @@ mod tests {
         assert!(export_overviews(&mut map, &view, true).is_empty());
         assert!(map.layer(mask_id).unwrap().raster.as_ref().unwrap().data.is_some());
         assert!(map.layer(excluded).unwrap().raster.as_ref().unwrap().is_reading());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_preview_export_waits_for_a_hidden_terrain_dem() {
+        let mut map = hill_map();
+        let dem = map.layer_by_name("dem").unwrap().id;
+        let layer = map.layer_mut(dem).unwrap();
+        let raster = layer.raster.as_ref().unwrap().data.as_deref().unwrap().clone();
+        assert!(!layer.visible);
+        layer.min_scale = Some(1.0);
+        map.view.terrain = Some(rustgis_map::view::Terrain {
+            source: rustgis_map::view::TerrainSource::Layer("dem".into()),
+            exaggeration: 1.0,
+            block: None,
+            water: None,
+        });
+        let view = View {
+            width: 160.0,
+            height: 120.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 600.0, bearing: 0.0, pitch: 60.0 },
+            sky: false,
+        };
+        let mut finish = None;
+        let pending = |finish: &mut Option<rustgis_map::raster::OverviewRead>| {
+            rustgis_map::RasterLayer::opening_tiled("dem.tif".into(), raster.clone(), false, |done| *finish = Some(done))
+        };
+        map.layer_mut(dem).unwrap().raster = Some(pending(&mut finish));
+        finish.take().unwrap()(Err("overview could not be read".into()));
+        let flat = View { camera: Camera { pitch: 0.0, ..view.camera }, ..view };
+        assert!(render_png(&mut map, &flat).is_ok(), "a flat view without water does not need the hidden DEM");
+        let reason = render_png(&mut map, &view).unwrap_err();
+        assert!(reason.contains("dem: overview could not be read"), "{reason}");
+        map.layer_mut(dem).unwrap().raster = Some(pending(&mut finish));
+        finish.take().unwrap()(Ok((raster, false)));
+        assert!(render_png(&mut map, &view).is_ok());
+        assert!(terrain::Ground::has_heights(&map, &view.camera));
     }
 
     /// A masked-out block whose middle is just below the view's edge, its walls rising into view,

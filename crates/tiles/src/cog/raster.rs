@@ -201,7 +201,10 @@ pub fn display_grid(path: &str, info: &Info, scaled: bool) -> Result<Raster, Str
     if scaled {
         raster.to_physical_counted();
     }
-    let range = super::type_range(layout, false);
+    let range = match layout.sample_bits {
+        Some(bits @ (1 | 2 | 4)) => (0.0, f32::from((1u16 << bits) - 1)),
+        _ => super::type_range(layout, false),
+    };
     #[cfg(not(target_arch = "wasm32"))]
     let sidecar = info.revision.get().and_then(|revision| revision.pam.parsed());
     #[cfg(target_arch = "wasm32")]

@@ -39428,6 +39428,32 @@ fn a_cog_added_before_its_header_is_in_says_it_is_being_read() {
     assert_eq!(rl.data.as_ref().map(|d| (d.width, d.band_count())), Some((512, 1)), "{:?}", rl.error);
 }
 
+#[test]
+fn identify_reports_a_cog_with_an_unfinished_overview_as_pending() {
+    use crate::render::rustgis_tiles::cog;
+
+    let (base, _) = serve_ranges(rustgis_data::raster::cog::example(512, 256));
+    let url = format!("{base}/scene.tif");
+    let [west, south, east, north] = cog::info_blocking(&url).unwrap().bounds;
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    let added = crate::cmd::layer::add_cog(&mut s, &json!({"name": "Scene"}), &url, true).unwrap();
+    let id = added["layer"].as_u64().unwrap() as u32;
+    let raster = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    assert!(raster.is_reading() && raster.drawing_grid().is_none());
+    let point = json!({"lon": (west + east) / 2., "lat": (south + north) / 2., "mode": "topmost"});
+    for defer in [true, false] {
+        let mut p = point.clone();
+        p["defer"] = json!(defer);
+        let pending = s.run("identify", &p).unwrap();
+        assert_eq!(pending["layerId"], id, "{pending}");
+        assert_eq!(pending["pixelState"], "pending");
+        assert!(pending.get("attributes").is_none() && pending.get("pixelError").is_none());
+    }
+    s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().wait_for_overview().unwrap();
+    assert_eq!(s.run("identify", &point).unwrap()["pixelState"], "value");
+}
+
 /// A raster layer read in place whose read can't start (a project edited by hand keeps an address
 /// that can't be read) says so once, and a repair of the project (a layer file added, maps
 /// imported) leaves it as it is: not started over, not said again.
