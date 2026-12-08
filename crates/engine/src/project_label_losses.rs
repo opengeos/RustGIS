@@ -280,6 +280,8 @@ struct Labels {
 #[derive(Deserialize)]
 struct Layer {
     #[serde(default)]
+    id: Option<serde_json::Value>,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     labels: Labels,
@@ -438,13 +440,17 @@ impl ClassLosses {
     }
 }
 
-/// The raw and retained feature layers Import Styles takes, matched by name: normalization may
-/// reorder a map's layers, so position alone would pair the wrong ones.
+/// The raw and retained feature layers Import Styles takes, matched by id (and by name when a
+/// hand-written file has none): normalization may reorder layers and names need not be unique.
 fn pairs_for_styles<'a>(raw: &'a [Layer], retained: &'a [rustgis_map::Layer]) -> Vec<(&'a Layer, &'a rustgis_map::Layer)> {
     retained
         .iter()
         .filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None)
-        .filter_map(|l| raw.iter().find(|r| r.name == l.name).map(|r| (r, l)))
+        .filter_map(|l| {
+            let by_id = raw.iter().find(|r| r.id.as_ref().and_then(serde_json::Value::as_u64) == Some(u64::from(l.id)));
+            let raw = by_id.or_else(|| raw.iter().find(|r| r.name == l.name))?;
+            Some((raw, l))
+        })
         .collect()
 }
 
@@ -873,7 +879,7 @@ pub(crate) fn map_notices(text: &str, map: &rustgis_map::Map, diagrams: bool, st
     };
     if styles_only {
         let pairs = pairs_for_styles(&raw.layers, &map.layers);
-        let mut notices = count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), &map.name, "the imported styles");
+        let mut notices = count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), &map.name, "the map file");
         notices.extend(as_notices(unfollowed_guides_of(pairs.iter().map(|(_, l)| (map, *l)))));
         return only(notices, false);
     }
@@ -966,7 +972,7 @@ pub(crate) fn group_file_notices(
     };
     if styles_only {
         let pairs = pairs_for_styles(&raw.layers, layers);
-        return only(count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), name, "the imported styles"), false);
+        return only(count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), name, "the layer file"), false);
     }
     let mut notices = count(raw.layers.iter(), layers.iter().map(|l| &l.labels), name, "the layer file");
     if diagrams {
@@ -985,7 +991,7 @@ pub(crate) fn layer_notices(text: &str, layer: &rustgis_map::Layer, diagrams: bo
         if layer.is_raster() || layer.geometry_type() == rustgis_data::GeometryType::None {
             return Vec::new();
         }
-        return only(count(std::iter::once(&raw), std::iter::once(&layer.labels), &layer.name, "the imported styles"), false);
+        return only(count(std::iter::once(&raw), std::iter::once(&layer.labels), &layer.name, "the layer file"), false);
     }
     let mut notices = count(std::iter::once(&raw), std::iter::once(&layer.labels), &layer.name, "the layer file");
     if diagrams {
