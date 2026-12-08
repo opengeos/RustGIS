@@ -1164,7 +1164,12 @@ selects all its points, as a selection rectangle reaching it does; selecting by 
 radius goes by where the points lie. A cluster holding a selected point is ringed in the selection's
 colour. A layer read from its source in parts (a large file kept in place) groups each part's points
 with the clusters before it, so a point alone in its part that a later part's point joins is drawn
-under its cluster's circle. The **Clusters** menu beside **Aggregation** sets:
+under its cluster's circle. A view holds only as many clusters as memory allows (at least about
+a million): past that, a point that would start another is drawn alone at its own place, while a
+later point near an existing cluster still joins it, and a notice (`approximated.grouping`) says how
+many were left out; filtering or clipping the layer to fewer groups than that groups them all. A
+click still finds such a point where the clusters would take it, as a click groups the layer in
+memory without that limit. The **Clusters** menu beside **Aggregation** sets:
 
 - **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
 - **Symbol size**, the circle's diameter in points (11.3 by default, QGIS's 4 mm; 4 to 100);
@@ -1184,6 +1189,51 @@ size saved out of range (a file edited by hand) draws, and is saved at its next 
 range. Bins or a heat map in the clusters' place keep none of their settings. A project, map or
 layer file with clusters lists the `point-clusters` capability, so a RustGIS from before it refuses
 the file instead of drawing bins.
+
+**Aggregation › Displacement** draws points that lie near one another on the page apart, each with
+its own symbol, around the middle of their group, as QGIS's point displacement renderer does. The
+points are grouped as clusters are (above). A group's points are placed as QGIS 4.4 places them: on
+one **Ring** around the middle (the first below it, the others in turn counter-clockwise), on
+**Concentric rings** around the center symbol, each holding as many as fit, or on a **Grid** filled
+row by row, its places joined by lines. A ring grows with the number of points and the group's
+largest symbol; symbols turned or not round may still touch unless a gap is set. Concentric rings
+draw the outermost one. A point with no other near it is drawn where it is. A displaced point keeps
+its own symbol, size, marks and turn; its label and diagram stay at its own place, as in QGIS.
+Clicking a displaced point's symbol identifies or selects that point, as a selection rectangle
+reaching it does, and a selected point is ringed where it is drawn; selecting by a drawn outline or
+a radius goes by where the points lie. The places are on the page, so they stay upright when the map
+turns, and grow with the layer's symbols at a reference scale. On a tilted map they are grouped
+and laid out at the scale the map shows, its display filters and symbol sizes by `@map_scale`
+included, as a click finds them, nearer and farther alike. A layer read in parts groups as
+clusters do: a point alone in its part that a later part's point joins is drawn both at its place
+and in its group, and a click reaches it in its group. Past the points memory allows (each
+grouped point is kept until all are in), a point that doesn't fit is drawn alone at its own place,
+as for clusters, while a later one may still fit; filtering or clipping the layer to fewer points
+than that groups them all. A QGIS style with a renderer of its own, or a
+heat map, imported onto the layer takes the displacement's place (said). The **Displacement** menu
+beside **Aggregation** sets:
+
+- the placement (**Ring**, **Concentric rings** or **Grid**);
+- **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
+- **Gap**, more room between the middle and the ring, or between a grid's places, in points (0 by
+  default; up to 100);
+- **Ring width** (1.1 points by default, QGIS's 0.4 mm; up to 20) and **Show ring**, which on a
+  grid are its lines;
+- **Center size** (5.7 points by default, QGIS's 2 mm; up to 100) and **Show center**, a circle at
+  the group's middle;
+- **Ring color** (grey by default) or **Center color** (red by default), picked one at a time.
+
+```text
+layer.aggregation={"layer":"Museums","shape":"displacement"}
+layer.aggregation={"layer":"Museums","shape":"displacement","placement":"grid","gap":4,"ring":"#2850C8"}
+layer.aggregation={"layer":"Museums","shape":"displacement","center":false,"ringWidth":0.5}
+```
+
+A displacement key left out keeps the layer's setting; switching from clusters, or back to
+them, keeps the distance. `ring` and `center` take a colour, `true` to show it (in the default
+colour when it was off), or `false` for none. A number saved out of range (a file edited by hand) draws, and is saved at its next change, held to its
+range. A project, map or layer file with displacement lists the `point-displacement` capability, so
+a RustGIS from before it refuses the file instead of drawing bins.
 
 An extrusion can stand on a **base**: its walls rise from the base to the base plus the height,
 so a balcony or a bridge floats above the ground. The base is a numeric field's value (such as the
@@ -1288,7 +1338,20 @@ looks the same on the map and in an exported map. Each change is one undo step o
 (`graphics.edit` does the same by layer and row, with `text`, `fontSize`, `fill` for the colour,
 `bold`, `italic`, `align` and `letterSpacing`). Once a text is selected, drag it by
 its text to move it, as one undo step (`points` on `graphics.edit`); a drag anywhere else, or on a
-text that isn't selected, pans the map as usual. A graphics layer that isn't **Selectable** keeps
-its texts from being picked, moved or edited. Closing the
+text that isn't selected, pans the map as usual. Any graphic, of any shape, is moved by `move` on
+`graphics.edit` (`{"from": [lon, lat], "to": [lon, lat]}`: every point goes by what the map shows
+between the two places, on a map in any flat projection and on a turned one; the globe moves as
+Web Mercator), with editing off, as one undo step; it can't be given with `points`. On the globe
+and on a regional or a polar view, where a longitude and the same a whole turn on are one place,
+longitudes more than half a turn apart are read the short way round. On flat Web Mercator, which
+draws a graphic once, at the longitude it is stored at, and on a projection that draws the world
+once, the drag is what is given, so the place grabbed lands where it is dropped. A move of no
+distance changes nothing. A move that would put a part of the graphic where the map doesn't show it
+(past 85.05° of latitude on Web Mercator, or off a world drawn once) is refused, and so is one that
+would leave it past 540° of longitude, what a graphic is kept within (where a whole turn is the
+same place, the graphic is first brought back by whole turns). On a world drawn once a move is also
+refused when it would leave a place on the edge of that world, or for a graphic that lies in more
+than one copy of it; a graphic that starts on the edge can still be moved inward. A graphics layer
+that isn't **Selectable** keeps its texts from being picked, moved or edited. Closing the
 pane keeps the text selected; double-clicking it or right-clicking it › **Edit Text…** opens the
 pane again. Text sizes go from 2 to 400 points, on the map as on a layout page.

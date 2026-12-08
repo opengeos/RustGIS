@@ -176,6 +176,9 @@ use serde_json::{Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use autosave::FolderStore;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use autosave::ReplaySource;
 pub use autosave::{Recovery, RecoveryStore};
 pub use chrome::{DoubleClick, TitlebarMetrics};
 pub use coordreadout::{CoordReadout, MapSystem};
@@ -3967,6 +3970,12 @@ impl RustGisApp {
         }
     }
 
+    /// Starts command recovery after the desktop shell has opened its startup project.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_recovery_journal(&mut self) {
+        autosave::start_journal(self);
+    }
+
     /// As the app closes (the desktop app's `on_exit`): the data sources and other settings left
     /// to save are tried once more, all within `wait` (a second and a half on the desktop) while
     /// another copy of the app keeps the preferences busy. What still isn't saved is logged with
@@ -4138,6 +4147,12 @@ impl RustGisApp {
     /// asked for without parameters (`null` or `{}`), opens it. Scripts, the AI Assistant and attached agents run
     /// commands without asking ([`Self::run`]).
     pub fn run_by_user(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // Text still being typed in the Format pane is an unsaved change too: saved first, so the
+        // replacement asks about it rather than dropping it (#4062). A shell that doesn't ask
+        // (the browser) leaves it as before: a map text's is dropped with a notice.
+        if saveprompt::replaces(id) && saveprompt::can_ask(self) {
+            graphicformat::commit_drafts(self);
+        }
         if saveprompt::asks(self, id) {
             // The dialog already asks about another replacement: this one isn't queued behind
             // it, and says so rather than going nowhere.
@@ -5086,6 +5101,12 @@ impl RustGisApp {
         // whatever else the command is given (SQL to run, a question to ask).
         if p.get("close").and_then(Value::as_bool) == Some(true) && panes::close_pane_of(self, id) {
             return Ok(Value::Null);
+        }
+        // What is saved holds the text still being typed in the Format pane (#4062): a shortcut or
+        // the ribbon runs before the pane is drawn, and so before its field could end the edit.
+        // The project, an item made from it (a package, a template, a map file), or the layout.
+        if matches!(id, "ui.save" | "ui.saveAs" | "ui.saveItem" | "ui.saveLayout" | "ui.exportLayout" | "ui.printLayout") {
+            graphicformat::commit_drafts(self);
         }
         let toggle_right = |ui: &mut UiState, pane: RightPane| ui.toggle_right(pane);
         match id {
@@ -8903,6 +8924,9 @@ impl RustGisApp {
         }
         i18n::set_current(self.lang());
         let t = theme::Tokens::get(&ctx);
+        // Before the shortcuts and the panes: the text being typed in the Format pane is saved
+        // while the window is behind another.
+        graphicformat::follow_focus(self, &ctx);
         // Before the shortcuts and the fields: the row picked in a text field's menu, as its keys.
         fieldmenu::play(self, &ctx);
         // Before the shortcuts: a key acts on the pane this frame's press is in.
