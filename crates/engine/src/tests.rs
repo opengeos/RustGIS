@@ -72089,7 +72089,6 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
     };
     let mut s = Session::new(Project::default());
     let rgb = |red, green, blue| RasterRenderer::Rgb { red, green, blue };
-    let note = "its metadata does not identify all RGB channels, so bands 1, 2, and 3 are shown as red, green, and blue";
     for (name, data, expected, assumed) in [
         ("Named", tiff(4, ColorHint::Gray, &["NIR", " blue ", "RED", "Green"], &[], &[]), rgb(2, 3, 1), false),
         ("Wavelengths", tiff(5, ColorHint::Gray, &[], &[840.0, 470.0, 665.0, 554.0, 442.0], &[]), rgb(2, 3, 4), false),
@@ -72110,10 +72109,11 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
         let RasterRenderer::Rgb { red, green, blue } = expected else { panic!("expected RGB for {name}") };
         assert_eq!(result["rgb"], json!([red + 1, green + 1, blue + 1]), "{name}");
         assert_eq!(style.stretch, Stretch::default(), "{name}");
-        let assumed_notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("does not identify all RGB")).collect();
+        let assumed_notes: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::AssumedBandColours)).collect();
         if assumed {
             assert_eq!(assumed_notes.len(), 1, "{name}");
-            assert_eq!(assumed_notes[0].text, format!("{name}: {note}"));
+            assert!(assumed_notes[0].text.starts_with("1 raster layer(s)"));
             assert_eq!(assumed_notes[0].loss(), Some(LossCode::AssumedBandColours));
             assert!(!assumed_notes[0].error);
         } else {
@@ -72138,6 +72138,7 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
             json!({"layer": "Interpretations", "operation": "clip", "extent": [10.0, 44.97, 10.03, 45.0], "name": "Clipped"}),
         ),
         ("raster.project", json!({"layer": "Interpretations", "crs": 4326, "name": "Projected"})),
+        ("raster.process", json!({"layer": "Interpretations", "operation": "resample", "factor": 2, "name": "Resampled"})),
     ] {
         s.run(cmd, &params).unwrap();
         let layer = s.map().layer_by_name(params["name"].as_str().unwrap()).unwrap().raster.as_ref().unwrap();
@@ -72146,7 +72147,11 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
         interpretations.push(data.bands.iter().map(|b| b.rgb_channel).collect::<Vec<_>>());
     }
     let expected = vec![Some(RgbChannel::Green), Some(RgbChannel::Blue), Some(RgbChannel::Red), None];
-    assert_eq!(interpretations, [expected.clone(), expected], "clip and projection must preserve RGB interpretations");
+    assert_eq!(
+        interpretations,
+        [expected.clone(), expected.clone(), expected],
+        "clip, projection and resample must preserve RGB interpretations"
+    );
     let grey = |band| RasterRenderer::Stretch { band, ramp: rustgis_map::Ramp::gray(), invert: false };
     s.run("layer.addDataBytes", &json!({"fileName": "Single.tif", "data": tiff(1, ColorHint::Gray, &[], &[], &[])})).unwrap();
     assert_eq!(s.map().layer_by_name("Single").unwrap().raster.as_ref().unwrap().style.renderer, grey(0));
@@ -72173,12 +72178,12 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
     assert_eq!(result.get("rgb"), Some(&Value::Null));
     let styled = &s.map().layer_by_name("Styled").unwrap().raster.as_ref().unwrap().style;
     assert!(matches!(styled.renderer, RasterRenderer::Stretch { band: 3, .. }));
-    assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("does not identify all RGB")));
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::AssumedBandColours)));
     let text = serde_json::to_string(&s.project).unwrap();
     let mut reopened = Session::new(Project::default());
     reopened.run("project.openText", &json!({"text": text})).unwrap();
     assert_eq!(&reopened.map().layer_by_name("Styled").unwrap().raster.as_ref().unwrap().style, styled);
-    assert!(reopened.notices.iter().all(|n| !n.text.contains("does not identify all RGB")));
+    assert!(reopened.notices.iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::AssumedBandColours)));
 }
 
 #[test]
@@ -72210,7 +72215,9 @@ fn multiband_rasters_use_pam_colours_on_local_add() {
     let raster = s.map().layer_by_name("Sidecar").unwrap().raster.as_ref().unwrap();
     assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 2, green: 3, blue: 0 });
     assert_eq!(raster.data.as_ref().unwrap().bands[0].name, "B1");
-    assert!(s.notices.iter().all(|n| !n.text.contains("does not identify all RGB") && !n.text.contains("ColorInterp")));
+    assert!(
+        s.notices.iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::AssumedBandColours) && !n.text.contains("ColorInterp"))
+    );
 }
 
 #[test]
@@ -72226,7 +72233,7 @@ fn multiband_rasters_choose_and_report_rgb_when_the_overview_lands() {
     let raster = s.map().layer_by_name("Cloud").unwrap().raster.as_ref().unwrap();
     assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
     s.notice_landed_rasters();
-    let notes: Vec<_> = s.notices.iter().filter(|n| n.text.starts_with("Cloud: its metadata does not identify all RGB")).collect();
+    let notes: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedBandColours)).collect();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].loss(), Some(LossCode::AssumedBandColours));
 }
@@ -72262,5 +72269,44 @@ fn multiband_rasters_keep_pending_rgb_on_reopen() {
     assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, "pending RGB must survive reopening");
     let notes: Vec<_> = reopened.notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedBandColours)).collect();
     assert_eq!(notes.len(), 1);
-    assert!(notes[0].text.starts_with("Pending: its metadata does not identify all RGB"));
+    assert!(notes[0].text.starts_with("1 raster layer(s)"));
+}
+
+#[test]
+fn multiband_rasters_report_partial_three_band_mapping() {
+    use base64::Engine;
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 45.0, pixel_width: 0.01, pixel_height: -0.01 };
+    let mut raster = Raster::new("partial", 2, 2, vec![vec![12.0; 4]; 3], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    raster.bands[0].name = "Blue".into();
+    let data = base64::engine::general_purpose::STANDARD.encode(geotiff::write_all(&raster).unwrap());
+    let mut s = Session::new(Project::default());
+    let result = s.run("layer.addDataBytes", &json!({"fileName": "partial.tif", "data": data})).unwrap();
+    assert_eq!(result["rgb"], json!([2, 3, 1]));
+    assert_eq!(
+        s.notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedBandColours)).count(),
+        1,
+        "a partial three-band mapping is assumed",
+    );
+}
+
+#[test]
+fn multiband_rasters_count_assumptions_once_per_pass() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::cog::{Example, example_with};
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    for name in ["First", "Second"] {
+        s.run("layer.addUrl", &json!({"url": format!("{base}/{name}.tif"), "name": name})).unwrap();
+    }
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text": text})).unwrap();
+    reopened.notice_landed_rasters();
+    let notes: Vec<_> = reopened.notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedBandColours)).collect();
+    assert_eq!(notes.len(), 1, "one RGB assumption notice for both layers");
+    assert!(notes[0].text.contains("2 raster layer(s)"));
+    assert!(notes[0].translated(|template, _| template.into()).is_some_and(|text| text.contains("{n}")));
 }

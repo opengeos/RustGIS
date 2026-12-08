@@ -438,9 +438,9 @@ The file does not say which coordinate system its coordinates are in, or says on
 
 ### `assumed.band-colours` { #assumed.band-colours }
 
-RustGIS chose bands for the RGB display of a raster with four or more bands because its metadata did not identify all three colour channels.
+RustGIS chose bands for the RGB display of a raster because its metadata did not identify all three colour channels.
 
-**Where you see it:** adding a raster with four or more bands and no explicit style when its band metadata leaves colour channels unidentified.
+**Where you see it:** adding a raster with no explicit style and incomplete colour metadata, or an unlabelled raster with four or more bands.
 
 **What to do:** Choose the intended red, green and blue bands in the Symbology pane or with the Band Combination command.
 

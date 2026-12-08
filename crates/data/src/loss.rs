@@ -356,7 +356,7 @@ loss_codes! {
     AssumedBandColours => (
         "assumed.band-colours",
         Assumed,
-        "RustGIS chose bands for the RGB display of a raster with four or more bands because its metadata did not identify all three colour channels.",
+        "RustGIS chose bands for the RGB display of a raster because its metadata did not identify all three colour channels.",
         "Choose the intended red, green and blue bands in the Symbology pane or with the Band Combination command."
     ),
     AssumedEncoding => (

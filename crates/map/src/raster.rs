@@ -962,15 +962,11 @@ impl RasterLayer {
         }
     }
 
-    /// An assumed mapping to report once, in one-based red, green and blue order.
-    pub fn assumed_rgb_unsaid(&mut self) -> Option<[usize; 3]> {
-        let NewRgb::Assumed([red, green, blue]) = self.new_rgb else { return None };
+    /// Whether an assumed mapping still needs to be reported after applying any explicit style.
+    pub fn assumed_rgb_unsaid(&mut self) -> bool {
+        let NewRgb::Assumed([red, green, blue]) = self.new_rgb else { return false };
         self.new_rgb = NewRgb::Inactive;
-        matches!(self.style.renderer, RasterRenderer::Rgb { red: r, green: g, blue: b } if (r, g, b) == (red, green, blue)).then_some([
-            red + 1,
-            green + 1,
-            blue + 1,
-        ])
+        matches!(self.style.renderer, RasterRenderer::Rgb { red: r, green: g, blue: b } if (r, g, b) == (red, green, blue))
     }
 
     /// What reading its pixels left out (`Raster::lost`) or repairing its style changed, the
@@ -3661,7 +3657,9 @@ fn default_rgb(raster: &Raster) -> Option<([usize; 3], bool)> {
                 .map(|(b, _)| b)
         };
     }
-    let assumed = raster.band_count() >= 4 && selected.contains(&None);
+    let assumed = selected.contains(&None)
+        && (raster.band_count() >= 4
+            || raster.bands.iter().any(|b| b.rgb_channel.is_some() || RgbChannel::from_name(&b.name).is_some() || b.wavelength.is_some()));
     for i in 0..selected.len() {
         if selected[i].is_none() {
             selected[i] = if available(i, &selected) { Some(i) } else { (0..raster.band_count()).find(|b| available(*b, &selected)) };

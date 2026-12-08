@@ -350,13 +350,14 @@ fn pam_band_records_are_reported_before_admission() {
     let folder = dir("unsupported-pam-band");
     let _held = HeldWhole::at(512);
     let code = rustgis_data::loss::LossCode::DroppedValue;
-    for (name, unsupported) in [("unsupported", true), ("supported", false)] {
+    for (name, interpretation, unsupported) in [("unsupported", "Unrecognized", true), ("supported", "Gray", false)] {
         let path = folder.join(format!("{name}.tif"));
         std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
-        let extra = if unsupported { "<ColorInterp>Alpha</ColorInterp>" } else { "" };
         std::fs::write(
             path.with_extension("tif.aux.xml"),
-            format!("<PAMDataset><PAMRasterBand band=\"1\"><Description>Height</Description>{extra}</PAMRasterBand></PAMDataset>"),
+            format!(
+                "<PAMDataset><PAMRasterBand band=\"1\"><Description>Height</Description><ColorInterp>{interpretation}</ColorInterp></PAMRasterBand></PAMDataset>"
+            ),
         )
         .unwrap();
         let mut session = Session::new(Project::default());

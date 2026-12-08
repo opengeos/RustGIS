@@ -979,6 +979,16 @@ impl RgbChannel {
 }
 
 impl Band {
+    /// Copies the band's description, colour interpretation and wavelength to its counterpart.
+    /// The result has its own pixels and statistics. Callers keep class names separately
+    /// when their operation preserves the classes.
+    pub fn copy_identity_from(&mut self, source: &Self) {
+        let Self { name, rgb_channel, wavelength, data: _, stats: _, classes: _ } = source;
+        self.name.clone_from(name);
+        self.rgb_channel = *rgb_channel;
+        self.wavelength = *wavelength;
+    }
+
     /// The name of the class of value `v`: `None` when `v` isn't a whole number or has no name.
     pub fn class_name(&self, v: f64) -> Option<&str> {
         if v < 0.0 || v.fract() != 0.0 {

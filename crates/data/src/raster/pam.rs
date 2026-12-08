@@ -657,11 +657,12 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
             continue;
         }
         let interpretation = b.children().find(|n| n.has_tag_name("ColorInterp"));
-        let rgb_channel = interpretation.and_then(|n| n.text()).and_then(super::RgbChannel::from_name);
+        let colour = interpretation.and_then(|n| n.text()).and_then(colour_interpretation);
+        let rgb_channel = colour.flatten();
         // The other supported or separately reported records are handled below.
         for record in b.children().filter(|n| n.is_element()) {
             let tag = record.tag_name().name();
-            if Some(record) == interpretation && rgb_channel.is_some() {
+            if Some(record) == interpretation && colour.is_some() {
                 continue;
             }
             if !matches!(
@@ -1003,6 +1004,17 @@ fn table_names(table: roxmltree::Node<'_, '_>, kept: &mut dyn FnMut(&str) -> Str
     categories
 }
 
+/// Recognizes interpretations already represented by the file's colour type, and explicit
+/// RGB roles that can reorder the bands. Neither grey nor alpha is an RGB channel.
+fn colour_interpretation(text: &str) -> Option<Option<super::RgbChannel>> {
+    let text = text.trim();
+    if ["Gray", "Alpha", "Undefined", "Palette"].iter().any(|name| text.eq_ignore_ascii_case(name)) {
+        Some(None)
+    } else {
+        super::RgbChannel::from_name(text).map(Some)
+    }
+}
+
 /// The band descriptions a GeoTIFF holds itself, in GDAL's metadata tag (`GDAL_METADATA`, 42112),
 /// where GDAL and rasterio write them: `None` when it names no band and loses nothing.
 /// Its `sample` counts from 0. Class names may be dataset items named `CLASS_<value>`, as the
@@ -1072,7 +1084,7 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .and_then(|s| s.checked_add(1))
             .filter(|n| *n <= MAX_BANDS);
-        if let Some((band, colour)) = band.zip(item.text().and_then(super::RgbChannel::from_name))
+        if let Some((band, colour)) = band.zip(item.text().and_then(colour_interpretation))
             && let std::collections::btree_map::Entry::Vacant(slot) = colours.entry(band)
         {
             slot.insert(colour);
@@ -1081,9 +1093,10 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
         }
     }
     for band in &mut pam.bands {
-        band.rgb_channel = colours.remove(&band.band);
+        band.rgb_channel = colours.remove(&band.band).flatten();
     }
-    pam.bands.extend(colours.into_iter().map(|(band, colour)| PamBand { band, rgb_channel: Some(colour), ..PamBand::default() }));
+    pam.bands
+        .extend(colours.into_iter().filter_map(|(band, colour)| Some(PamBand { band, rgb_channel: Some(colour?), ..PamBand::default() })));
     let (odd_wavelengths, other_wavelengths, units_again) = read_wavelengths(root, &mut pam);
     let (odd_scales, scales_again, not_numbers) = read_scales(root, &mut pam);
     if not_numbers > 0 {
@@ -1372,6 +1385,25 @@ pub fn gdal_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiband_rasters_recognize_standard_non_rgb_interpretations() {
+        let pam = parse(
+            r#"<PAMDataset>
+                <PAMRasterBand band="1"><ColorInterp>Gray</ColorInterp></PAMRasterBand>
+                <PAMRasterBand band="2"><ColorInterp>Alpha</ColorInterp></PAMRasterBand>
+                <PAMRasterBand band="3"><ColorInterp>Undefined</ColorInterp></PAMRasterBand>
+            </PAMDataset>"#,
+        )
+        .unwrap();
+        assert!(pam.lost.is_empty(), "standard PAM colours are recognized: {:?}", pam.lost);
+        let invalid =
+            parse(r#"<PAMDataset><PAMRasterBand band="1"><ColorInterp>unexpected</ColorInterp></PAMRasterBand></PAMDataset>"#).unwrap();
+        assert!(!invalid.lost.is_empty());
+        let inline =
+            parse_gdal_metadata(r#"<GDALMetadata><Item name="COLORINTERP" sample="0" role="colorinterp">Gray</Item></GDALMetadata>"#);
+        assert!(inline.is_none_or(|pam| pam.lost.is_empty()));
+    }
 
     /// What says a document's scales aren't applied counts those of the bands a raster has (1 to
     /// `bands`) alone: a scale and an offset that change the values count one each, a band past

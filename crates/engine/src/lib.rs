@@ -742,16 +742,15 @@ impl Notice {
     }
 }
 
-/// One counted, already-redacted loss, independent of the changes a command can roll back.
+/// One counted loss, independent of the changes a command can roll back.
 struct LossNotice {
     code: Option<rustgis_data::loss::LossCode>,
     template: &'static str,
     count: u32,
-    text: rustgis_data::diagnostics::Redacted,
     source: Option<&'static str>,
 }
 
-/// At most 256 KiB of redacted text per outer command (32 kinds, redaction's 8 KiB bound).
+/// At most 32 counted kinds per outer command.
 /// Further losses are counted in one overflow notice rather than silently discarded.
 const MAX_LOSS_NOTICE_KINDS: usize = 32;
 
@@ -3294,7 +3293,7 @@ impl Session {
             self.notify_text(message, true);
         }
         let (mut lost, mut held, mut failed, mut dropped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut assumed_rgb = Vec::new();
+        let mut assumed_rgb = 0u32;
         let mut band_metadata = Vec::new();
         for m in &mut self.project.maps {
             for l in &mut m.layers {
@@ -3308,7 +3307,7 @@ impl Session {
                 }
                 let (in_place, tiled) = (rl.reads_in_place(), rl.tiled);
                 lost.extend(rl.lost_unsaid().into_iter().map(|what| (l.name.clone(), what)));
-                assumed_rgb.extend(rl.assumed_rgb_unsaid().map(|bands| (l.name.clone(), bands)));
+                assumed_rgb = assumed_rgb.saturating_add(u32::from(rl.assumed_rgb_unsaid()));
                 let Some(d) = rl.pixels_unsaid() else { continue };
                 if let Some(what) = in_place.then(|| in_place_overview(&d, tiled)).flatten() {
                     held.push((l.name.clone(), what));
@@ -3368,20 +3367,11 @@ impl Session {
         for notice in band_metadata {
             self.notify_text(notice, false);
         }
-        for (name, [red, green, blue]) in assumed_rgb {
-            self.notify_loss(
-                rustgis_data::loss::LossCode::AssumedBandColours,
-                notice_text::NoticeText::format(
-                    "{name}: its metadata does not identify all RGB channels, so bands {red}, {green}, and {blue} are shown as red, green, and blue",
-                    [
-                        ("name", name.into()),
-                        ("red", red.to_string().into()),
-                        ("green", green.to_string().into()),
-                        ("blue", blue.to_string().into()),
-                    ],
-                ),
-            );
-        }
+        self.notify_counted(
+            Some(rustgis_data::loss::LossCode::AssumedBandColours),
+            "{n} raster layer(s) use an assumed RGB mapping. See the band choices in Symbology.",
+            assumed_rgb,
+        );
         // The browser uses its own trust; only native clients can fall back.
         #[cfg(not(target_arch = "wasm32"))]
         self.notice_trust();
@@ -4054,14 +4044,13 @@ impl Session {
         if count == 0 {
             return;
         }
-        let text = |n: u32| Self::redacted(&template.replace("{n}", &n.to_string()));
         if self.depth == 0 {
-            self.publish_counted(text(count), code, self.diagnostic_source);
+            let text = notice_text::NoticeText::format(template, [("n", count.to_string().into())]);
+            self.publish_counted(text, code, self.diagnostic_source);
         } else if let Some(loss) = self.loss_notices.iter_mut().find(|loss| loss.code == code && loss.template == template) {
             loss.count = loss.count.saturating_add(count);
-            loss.text = text(loss.count);
         } else if self.loss_notices.len() < MAX_LOSS_NOTICE_KINDS {
-            self.loss_notices.push(LossNotice { code, template, count, text: text(count), source: self.diagnostic_source });
+            self.loss_notices.push(LossNotice { code, template, count, source: self.diagnostic_source });
         } else if let Some(over) = self.loss_notice_overflow.iter_mut().find(|(c, _)| *c == code) {
             over.1 = over.1.saturating_add(count);
         } else {
@@ -4072,12 +4061,16 @@ impl Session {
     /// Publishes and empties runtime notices after outermost cleanup, retaining the originating command.
     fn flush_loss_notices(&mut self) {
         for loss in std::mem::take(&mut self.loss_notices) {
-            self.publish_counted(loss.text, loss.code, loss.source);
+            let text = notice_text::NoticeText::format(loss.template, [("n", loss.count.to_string().into())]);
+            self.publish_counted(text, loss.code, loss.source);
         }
         for (code, n) in std::mem::take(&mut self.loss_notice_overflow) {
             match code {
                 Some(code) => {
-                    let text = Self::redacted(&format!("{n} further {} occurrence(s) could not be described", code.spec().id));
+                    let text = notice_text::NoticeText::format(
+                        "{n} further {code} occurrence(s) could not be described",
+                        [("n", n.to_string().into()), ("code", code.spec().id.to_string().into())],
+                    );
                     self.publish_counted(text, Some(code), self.diagnostic_source);
                 }
                 None => self.warn(format!("{n} further counted notice occurrence(s) could not be described")),
@@ -4085,15 +4078,14 @@ impl Session {
         }
     }
 
-    fn publish_counted(
-        &mut self,
-        text: rustgis_data::diagnostics::Redacted,
-        code: Option<rustgis_data::loss::LossCode>,
-        source: Option<&'static str>,
-    ) {
+    fn publish_counted(&mut self, text: notice_text::NoticeText, code: Option<rustgis_data::loss::LossCode>, source: Option<&'static str>) {
         use rustgis_data::diagnostics::Severity;
         let severity = if code.is_some() { Severity::Warning } else { Severity::Info };
-        self.publish_notice(text, severity, source, None, false, code);
+        let english = text.english();
+        let redacted = Self::redacted(&english);
+        // A counted template can itself contain text that must be redacted before publication.
+        let localized = (redacted.as_str() == english).then_some(text);
+        self.publish_notice(redacted, severity, source, localized, false, code);
     }
 
     fn notice_redacted(&mut self, text: rustgis_data::diagnostics::Redacted, severity: rustgis_data::diagnostics::Severity) {
