@@ -472,18 +472,36 @@ mod tests {
         assert!(shades_left_of(&shaded, &plain, 120, Some(20)), "the bin past the edge shades the map; the one on it keeps its shade");
     }
 
-    /// A hexagon whose points are all over a bin past the map's bottom edge, but which reaches
-    /// onto the map, is left out with a shadow as without: the map's bins are the same.
+    /// A hexagon that reaches onto the map from past its bottom edge, its only point more than a
+    /// bin past the edge, is drawn, and with a drop shadow casts it (#4080).
     #[test]
-    fn a_hexagon_reaching_the_map_from_past_its_edge_is_drawn_as_without_a_shadow() {
+    fn a_hexagon_reaching_the_map_from_past_its_edge_is_drawn_and_casts_its_shadow() {
         use rustgis_map::effects::Aggregation;
         // 24-point hexagons: the one centred 62.35 points from the left and 108 down spans 84 to
-        // 132 down, and its point 128 down is past the bin's reach (124).
+        // 132 down, 16 points onto the map 100 tall, and its point is 128 down: 28 points past
+        // the edge, between a bin (24) and the hexagon's width (41.6).
         let (shaded, plain, _) =
             with_and_without_a_shadow(points_at_rows(&[(2.35, -78.0)]), |l| l.aggregation = Some(Aggregation::bins(true, 24.0)));
         let (blank, inside) = (plain.pixel(5, 5), (62, 95));
-        assert_eq!(plain.pixel(inside.0, inside.1), blank, "not drawn without a shadow");
-        assert_eq!(shaded.pixel(inside.0, inside.1), blank, "nor with one");
+        assert_ne!(plain.pixel(inside.0, inside.1), blank, "drawn without a shadow");
+        assert_ne!(shaded.pixel(inside.0, inside.1), blank, "and with one");
+        // Its shadow, 40 points to the left, where the map is blank without it.
+        let red = |pm: &Pixmap| pm.pixel(15, 95).map_or(0, |p| i32::from(p.red()));
+        assert_eq!(plain.pixel(15, 95), blank, "nothing there without a shadow");
+        assert!(red(&shaded) + 8 < red(&plain), "its shadow falls there: {:?}", shaded.pixel(15, 95));
+    }
+
+    /// That hexagon counts its point more than a bin past the edge with the one within a bin: it
+    /// is shaded as the hexagon on the map holding two points is (#4080).
+    #[test]
+    fn a_hexagon_reaching_the_map_from_past_its_edge_counts_all_its_points() {
+        use rustgis_map::effects::Aggregation;
+        // The edge hexagon's points 128 and 120 down (28 and 20 points past the edge); the
+        // hexagon centred 62.35 from the left and 36 down holds two, 36 and 40 down.
+        let at = [(2.35, -78.0), (2.35, -70.0), (2.35, 14.0), (2.35, 10.0)];
+        let (_, plain, _) = with_and_without_a_shadow(points_at_rows(&at), |l| l.aggregation = Some(Aggregation::bins(true, 24.0)));
+        assert_ne!(plain.pixel(62, 30), plain.pixel(5, 5), "the hexagon on the map is drawn");
+        assert_eq!(plain.pixel(62, 95), plain.pixel(62, 30), "both hold two points");
     }
 
     /// A heat map's heat 30 points past the map's right edge casts its shadow onto it, on pixels;
