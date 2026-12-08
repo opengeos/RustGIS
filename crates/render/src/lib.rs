@@ -5536,6 +5536,13 @@ fn keeps_pictures(map: &Map, view: &View) -> bool {
             .all(|l| l.mask.is_none() && l.raster_mask.is_none() && l.labels.in_order().all(|c| c.square_to.is_none() && c.guide.is_none()))
 }
 
+#[derive(PartialEq, Eq)]
+enum LinkedProjectionReuse {
+    Allow,
+    Retry,
+    Fresh,
+}
+
 /// Draws one north-up frame. `labels_to` says where its labels go: a turned or tilted view the
 /// frame stands in for places them itself (and draws their icons). `full_res_rasters` marks an
 /// export, which draws everything as it will stay: rasters at full resolution, and labels in
@@ -5547,10 +5554,45 @@ fn render_frame(
     view: &View,
     full_res_rasters: bool,
     backend: Backend,
+    labels_to: Labels<'_>,
+    record: bool,
+    failed_source: &mut Option<u64>,
+    env: &Env,
+) -> Option<RenderOutput> {
+    let retry_labels = match labels_to {
+        Labels::Own => Some(Labels::Own),
+        Labels::Turned(view) => Some(Labels::Turned(view)),
+        _ => None,
+    };
+    let mut reuse = LinkedProjectionReuse::Allow;
+    let frame = render_frame_attempt(map, view, full_res_rasters, backend, labels_to, record, failed_source, env, &mut reuse);
+    if reuse == LinkedProjectionReuse::Retry && !cancel::requested() {
+        // The first attempt dropped its buffers. Draw with the current source and datum grids.
+        return render_frame_attempt(
+            map,
+            view,
+            full_res_rasters,
+            backend,
+            retry_labels?,
+            record,
+            failed_source,
+            env,
+            &mut LinkedProjectionReuse::Fresh,
+        );
+    }
+    frame
+}
+
+fn render_frame_attempt(
+    map: &mut Map,
+    view: &View,
+    full_res_rasters: bool,
+    backend: Backend,
     mut labels_to: Labels<'_>,
     record: bool,
     failed_source: &mut Option<u64>,
     env: &Env,
+    reuse: &mut LinkedProjectionReuse,
 ) -> Option<RenderOutput> {
     *failed_source = None;
     let (w, h) = view.pixel_size();
@@ -6356,8 +6398,11 @@ fn render_frame(
             let drawn = view_only && !own_units && !lonlat_box_holds && !mercator_lonlat && source.visits_ids();
             // Only while the source is as it was opened: a file changed since reads again, and
             // one gone fails as a read of it would.
-            let may_keep_projection =
-                globe.is_none() && !own_map && matches!(labels_to, Labels::Own | Labels::Turned(_)) && source.visits_ids();
+            let may_keep_projection = *reuse == LinkedProjectionReuse::Allow
+                && globe.is_none()
+                && !own_map
+                && matches!(labels_to, Labels::Own | Labels::Turned(_))
+                && source.visits_ids();
             let unchanged = match (own || lonlat || drawn || may_keep_projection).then(|| source.same_as_opened()) {
                 Some(Err(e)) => {
                     if let Some(s) = &mut layer.source {
@@ -8658,13 +8703,9 @@ fn render_frame(
             let keep = (near.is_some() && unchanged && kept.is_none() && owner.is_some_and(|o| o.view_worth_keeping(&view_key, res)))
                 .then(|| read_of(&wide).map(|r| (wide, r)))
                 .flatten();
-            if keep.is_some()
-                && let Some(owner) = owner
-            {
-                // Give the retained view room for both rows and geometry before building it.
-                owner.clear_projected_chunks();
-            }
-            let view_room = room.saturating_sub(owner.map_or(0, |o| o.projected_bytes()));
+            // Reserve the kept view's room until the chunks are installed or dropped. A render
+            // from another snapshot shares this source and can otherwise keep projections here.
+            let _keep_room = owner.filter(|_| keep.is_some() || kept.is_some()).map(|owner| owner.pause_projected_chunks());
             let mut keeping: Option<(Vec<rustgis_map::Layer>, usize)> = (keep.is_some() || kept.is_some()).then(|| (Vec::new(), 0));
             // A frame reading every feature gathers their boxes as drawn, to index them, unless an
             // index is kept or was too large for this key.
@@ -8679,7 +8720,7 @@ fn render_frame(
             let count = source.info().count.and_then(|n| usize::try_from(n).ok());
             let gathered_too_much = wanted && count.is_some_and(|n| n.saturating_mul(rustgis_map::source::PACKING_BYTES) > share);
             let mut gathering = count.filter(|_| wanted && !gathered_too_much).and_then(|n| {
-                let packing = owner?.suspend_projection_for_index();
+                let packing = owner?.pause_projected_chunks();
                 let mut boxes = Vec::new();
                 boxes.try_reserve_exact(n).ok().map(|()| (boxes, packing))
             });
@@ -8711,7 +8752,7 @@ fn render_frame(
                 }
                 if let Some((chunks, bytes)) = &mut keeping {
                     *bytes = bytes.saturating_add(chunk.view_cache_bytes());
-                    if *bytes <= view_room {
+                    if *bytes <= room {
                         chunks.push(chunk.clone());
                     } else {
                         chunks.clear();
@@ -8744,7 +8785,7 @@ fn render_frame(
                 chunk.dataset.features = Vec::new().into();
                 Ok(())
             };
-            let mut result = match &kept {
+            let result = match &kept {
                 Some(kept) => kept.iter().try_for_each(|rows| {
                     // A frame no longer wanted draws no further (see `cancel`).
                     if cancel::requested() {
@@ -8802,7 +8843,8 @@ fn render_frame(
             {
                 frame.invalidate();
                 if reused && result.is_ok() {
-                    result = Err(rustgis_data::DataError::Format("linked geometry changed during the redraw; draw it again".into()));
+                    *reuse = LinkedProjectionReuse::Retry;
+                    return None;
                 }
             }
             if result.is_ok()
@@ -8818,7 +8860,7 @@ fn render_frame(
                 // Not a view a record was left out of: one it couldn't read this time may read on
                 // another.
                 if let Some((chunks, bytes)) = keeping.filter(|_| skipped == 0) {
-                    let fits = bytes <= view_room;
+                    let fits = bytes <= room;
                     match (keep, &kept) {
                         (Some((read, _)), _) => owner.keep_view(&view_key, read, res, fits.then_some((chunks, bytes))),
                         (None, Some(drawn)) if fits => owner.refresh_kept_view(&view_key, drawn, chunks, bytes),
@@ -9170,7 +9212,7 @@ fn render_frame(
             // them, as they were before they could be (`GPU_ALONE`), so the same scenes stay on
             // the GPU.
             if runs.count > 4 {
-                return render_frame(map, view, full_res_rasters, Backend::Cpu, labels_to, record, failed_source, env);
+                return render_frame_attempt(map, view, full_res_rasters, Backend::Cpu, labels_to, record, failed_source, env, reuse);
             }
             if let Some(keep) = keep {
                 keep();

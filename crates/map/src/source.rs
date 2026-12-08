@@ -25,7 +25,7 @@ mod drawn_index;
 mod own_tests;
 mod render_lod;
 mod render_projection;
-pub use render_projection::{DrawnBoxPacking, ProjectionFrame};
+pub use render_projection::{ProjectionFrame, ProjectionPause};
 mod render_view;
 pub use drawn_index::{DrawnBoxes, PACKING_BYTES};
 pub use render_view::KEPT_VIEW_BYTES;
@@ -1506,9 +1506,9 @@ impl SourceLayer {
         render_projection::ProjectedChunks::begin(&self.render_projection, handle, key, limit)
     }
 
-    /// Makes room for a drawn-box index before its frame allocates the boxes.
-    pub fn suspend_projection_for_index(&self) -> DrawnBoxPacking {
-        render_projection::ProjectedChunks::suspend_for_packing(&self.render_projection)
+    /// Makes room for a kept view or drawn-box index before allocating its buffers.
+    pub fn pause_projected_chunks(&self) -> ProjectionPause {
+        render_projection::ProjectedChunks::pause(&self.render_projection)
     }
 
     /// Lets the drawn-box index, kept view and chunk projections go when they hold more than `room` bytes
@@ -1545,7 +1545,7 @@ impl SourceLayer {
     /// of the map's view memory beside its interaction rows), the kept view then trimmed to what
     /// is left; otherwise none is gathered again for `key`. Nothing is packed when an index is
     /// kept or being packed for `key`; one whose worker can't start is gathered again.
-    pub fn index_drawn_boxes(&self, key: &str, pending: (Vec<(u32, [f32; 4])>, DrawnBoxPacking), share: usize) {
+    pub fn index_drawn_boxes(&self, key: &str, pending: (Vec<(u32, [f32; 4])>, ProjectionPause), share: usize) {
         let Some(handle) = self.handle.as_ref() else { return };
         let lock =
             |m: &Mutex<drawn_index::DrawnIndex>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).begin(handle, key, share);

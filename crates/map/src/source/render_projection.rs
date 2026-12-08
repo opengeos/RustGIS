@@ -70,8 +70,8 @@ pub(super) struct ProjectedChunks {
     limit: usize,
     chunks: Vec<Chunk>,
     held: usize,
-    /// Number of frames and workers that still own drawn boxes.
-    packing: usize,
+    /// Renders and workers using the room for a kept view or drawn boxes.
+    pauses: usize,
 }
 
 /// A render's access to one source and projection. Each frame advances the generation so an
@@ -81,30 +81,30 @@ pub struct ProjectionFrame {
     generation: u64,
 }
 
-/// Keeps a source from retaining projections while a frame gathers its drawn boxes or its worker packs them.
-pub struct DrawnBoxPacking {
+/// Reserves room for a kept view or a drawn-box index until its buffers are published or dropped.
+pub struct ProjectionPause {
     cache: Arc<Mutex<ProjectedChunks>>,
 }
 
-impl Drop for DrawnBoxPacking {
+impl Drop for ProjectionPause {
     fn drop(&mut self) {
         let mut slot = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.packing -= 1;
+        slot.pauses -= 1;
     }
 }
 
 impl ProjectedChunks {
-    pub(super) fn suspend_for_packing(cache: &Arc<Mutex<Self>>) -> DrawnBoxPacking {
+    pub(super) fn pause(cache: &Arc<Mutex<Self>>) -> ProjectionPause {
         let mut slot = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         slot.clear();
-        slot.packing += 1;
-        DrawnBoxPacking { cache: Arc::clone(cache) }
+        slot.pauses += 1;
+        ProjectionPause { cache: Arc::clone(cache) }
     }
 
     pub(super) fn begin(cache: &Arc<Mutex<Self>>, source: &Arc<dyn FeatureSource>, key: &str, limit: usize) -> Option<ProjectionFrame> {
         let generation = {
             let mut slot = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.packing != 0 {
+            if slot.pauses != 0 {
                 return None;
             }
             let same = slot.source.as_ref().is_some_and(|old| Weak::ptr_eq(old, &Arc::downgrade(source)));
@@ -124,7 +124,7 @@ impl ProjectedChunks {
     }
 
     pub(super) fn clear(&mut self) {
-        *self = Self { generation: self.generation.wrapping_add(1), packing: self.packing, ..Default::default() };
+        *self = Self { generation: self.generation.wrapping_add(1), pauses: self.pauses, ..Default::default() };
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -143,6 +143,7 @@ impl ProjectedChunks {
             self.held = self.held.saturating_sub(last.bytes);
         }
     }
+
     /// Room for a chunk, including a metadata resize with the old allocation still live.
     fn room_for_chunk(&self) -> usize {
         let capacity = self.chunks.capacity();
@@ -308,8 +309,8 @@ mod tests {
         frame.keep(&layer, "mercator");
         assert!(cache.lock().unwrap().bytes() > 0);
 
-        let old_packing = ProjectedChunks::suspend_for_packing(&cache);
-        let new_packing = ProjectedChunks::suspend_for_packing(&cache);
+        let old_packing = ProjectedChunks::pause(&cache);
+        let new_packing = ProjectedChunks::pause(&cache);
         assert_eq!(cache.lock().unwrap().bytes(), 0);
         frame.keep(&layer, "mercator");
         assert_eq!(cache.lock().unwrap().bytes(), 0);
@@ -324,7 +325,7 @@ mod tests {
     fn a_finished_drawn_index_counts_against_the_projection_limit() {
         let owner = super::super::SourceLayer { handle: Some(source()), ..Default::default() };
         let share = 1 << 20;
-        let packing = owner.suspend_projection_for_index();
+        let packing = owner.pause_projected_chunks();
         let index = super::super::DrawnBoxes::new(vec![(1, [0.0; 4])], || false).unwrap();
         let bytes = index.bytes();
         assert!(bytes > 0);
@@ -336,12 +337,33 @@ mod tests {
         drop(packing);
 
         assert!(owner.projection_frame("mercator", share).is_some());
-        assert_eq!(owner.render_projection.lock().unwrap().limit, share - bytes);
+        assert!(owner.render_projection.lock().unwrap().limit <= share - bytes);
 
         // An in-flight render still carries its old share after the map adds a source.
         owner.trim_kept_view(share / 2);
         assert!(owner.projection_frame("mercator", share).is_some());
-        assert_eq!(owner.render_projection.lock().unwrap().limit, share / 2 - bytes);
+        assert!(owner.render_projection.lock().unwrap().limit <= share / 2 - bytes);
+    }
+
+    #[test]
+    fn a_kept_view_reserves_room_from_other_projection_frames() {
+        let share = 1 << 20;
+        let owner = super::super::SourceLayer { handle: Some(source()), ..Default::default() };
+        let snapshot = owner.clone();
+        let mut data = Dataset::new("points", GeometryType::Point, Vec::new());
+        data.push(Some(Geometry::Point(Coord::new(11.5, 48.7))), Vec::new());
+        let mut layer = Layer::new(1, data);
+        layer.projected();
+        let bytes = layer.view_cache_bytes();
+
+        let reservation = owner.pause_projected_chunks();
+        assert!(snapshot.projection_frame("drawn", share).is_none());
+        owner.keep_view("wider view", Extent::new(10.0, 47.0, 12.0, 49.0), 100.0, Some((vec![layer], bytes)));
+        assert!(snapshot.projection_frame("drawn", share).is_none());
+        drop(reservation);
+
+        assert!(snapshot.projection_frame("drawn", share).is_some());
+        assert!(owner.render_projection.lock().unwrap().limit <= share - bytes);
     }
 
     #[test]

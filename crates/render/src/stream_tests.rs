@@ -181,6 +181,111 @@ fn complete_chunks_preserve_painter_order_filters_transparency_labels_and_select
 }
 
 #[test]
+fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering::Relaxed},
+    };
+
+    // The file is unchanged at the beginning of the second frame. Once that frame reads its
+    // chunk, the source reports a changed version and subsequent reads see the moved feature.
+    struct Changing {
+        first: Chunks,
+        moved: Chunks,
+        phase: Arc<AtomicU8>,
+    }
+    impl FeatureSource for Changing {
+        fn info(&self) -> &SourceInfo {
+            self.first.info()
+        }
+        fn read(&self, request: &Request) -> rustgis_data::Result<Batch> {
+            if self.phase.load(Relaxed) == 2 { self.moved.read(request) } else { self.first.read(request) }
+        }
+        fn streams_chunks(&self) -> bool {
+            true
+        }
+        fn visits_ids(&self) -> bool {
+            true
+        }
+        fn same_as_opened(&self) -> rustgis_data::Result<bool> {
+            Ok(self.phase.load(Relaxed) != 2)
+        }
+        fn visit_chunks(
+            &self,
+            extent: Option<Extent>,
+            bytes: usize,
+            visit: &mut dyn FnMut(Vec<Feature>) -> rustgis_data::Result<()>,
+        ) -> rustgis_data::Result<Batch> {
+            match self.phase.load(Relaxed) {
+                2 => self.moved.visit_chunks(extent, bytes, visit),
+                phase => {
+                    let read = self.first.visit_chunks(extent, bytes, visit)?;
+                    if phase == 1 {
+                        self.phase.store(2, Relaxed);
+                    }
+                    Ok(read)
+                }
+            }
+        }
+    }
+
+    let mut ds = Dataset::new("changing", GeometryType::Point, vec![]);
+    ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+    let mut map = Map::new("changing");
+    map.add_dataset(ds.clone());
+    map.camera = Camera::new(Coord::new(0.0, 0.0), 80.0);
+    let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: map.camera, sky: false };
+
+    let mut moved = ds.clone();
+    moved.features.set_geometry(0, Some(Geometry::Point(Coord::new(0.05, 0.0))));
+    let mut reference = map.clone();
+    reference.layers[0].dataset.features = moved.features.clone();
+    let expected = render(&mut reference, &view).unwrap();
+    let info = SourceInfo {
+        name: ds.name.clone(),
+        format: "test",
+        geometry_type: ds.geometry_type,
+        fields: vec![],
+        extent: ds.extent().union(&moved.extent()),
+        count: Some(1),
+        crs: "EPSG:4326".into(),
+        indexed: false,
+        notes: Default::default(),
+        zm_dropped: false,
+    };
+    let phase = Arc::new(AtomicU8::new(0));
+    map.layers[0].source = Some(SourceLayer::from_path(
+        "changing.shp",
+        None,
+        Box::new(Changing {
+            first: Chunks { info: info.clone(), ds, size: 1 },
+            moved: Chunks { info, ds: moved, size: 1 },
+            phase: Arc::clone(&phase),
+        }),
+    ));
+
+    let first = render(&mut map, &view).unwrap();
+    assert!(first.pixmap.data() != expected.pixmap.data(), "the moved point changes the frame");
+    let cached = map.layers[0].source.as_ref().unwrap().projected_bytes();
+    if cached == 0 && rustgis_data::memory::planned(0, 128 << 20, 1) < 1024 {
+        return; // This host provides no room for the projection cache.
+    }
+    assert!(cached > 0);
+    phase.store(1, Relaxed);
+
+    let retried = render(&mut map, &view).unwrap();
+    assert_eq!(phase.load(Relaxed), 2);
+    assert!(retried.pixmap.data() == expected.pixmap.data());
+    let source = map.layers[0].source.as_ref().unwrap();
+    assert!(source.error.is_none());
+    assert_eq!(source.projected_bytes(), 0);
+
+    let next = render(&mut map, &view).unwrap();
+    assert!(next.pixmap.data() == expected.pixmap.data());
+    assert_eq!(map.layers[0].source.as_ref().unwrap().projected_bytes(), 0);
+}
+
+#[test]
 fn complete_chunks_accumulate_point_bins_across_boundaries() {
     let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
     for i in 0..211 {
