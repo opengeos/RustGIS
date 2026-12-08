@@ -1132,7 +1132,7 @@ impl Host for Between<'_> {
         rustgis_data::provenance::without(|| {
             self.s
                 .as_session_plugin(plugin.clone(), |s| {
-                    let _inputs = s.log.on().then(rustgis_data::provenance::Capture::start);
+                    let _inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
                     let (at, start) = (crate::project_log::now_ms(), web_time::Instant::now());
                     let res = s.guarded(leak(&plugin.manifest.name), mutates, |s| {
                         let (res, changed, requested) = bridge(s);

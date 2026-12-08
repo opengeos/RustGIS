@@ -2256,7 +2256,7 @@ impl Session {
     }
 
     /// Background inputs must reach the journal even when the user turned the audit log off.
-    pub(crate) fn capture_project_inputs(&self) -> bool {
+    pub fn capture_project_inputs(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if self.on_journal.is_some() {
             return true;

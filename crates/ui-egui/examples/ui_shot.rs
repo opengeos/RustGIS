@@ -188,11 +188,17 @@ fn main() {
     app.watch_files = lines.first().and_then(|l| l.get("watchFiles")).and_then(Value::as_bool).unwrap_or(false);
     if let Some(dir) = lines.first().and_then(|l| l.get("recovery")).and_then(Value::as_str) {
         let dir = std::path::Path::new(dir);
+        let store = if touch { rustgis_ui_egui::FolderStore::open(dir) } else { rustgis_ui_egui::FolderStore::open_desktop(dir) };
+        let store = match store {
+            Ok(store) => store,
+            Err(error) => {
+                eprintln!("could not open recovery folder: {error}");
+                std::process::exit(2);
+            }
+        };
         if touch {
-            let store = rustgis_ui_egui::FolderStore::open(dir).expect("recovery folder");
             app = app.with_edit_recovery(Box::new(store));
         } else {
-            let store = rustgis_ui_egui::FolderStore::open_desktop(dir).expect("recovery folder");
             app = app.with_services(rustgis_ui_egui::Services { recovery: Some(Box::new(store)), ..Default::default() });
             app.start_recovery_journal();
         }

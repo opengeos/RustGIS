@@ -1547,7 +1547,8 @@ mod folder {
         // The description line goes in place: a copy near the size limit isn't held twice.
         let mut text = String::from_utf8(bytes).map_err(|_| "the recovery copy isn't text".to_string())?;
         let header = text.find('\n').filter(|n| *n < MAX_HEADER as usize).ok_or("the recovery copy is incomplete")?;
-        let about = serde_json::from_str::<Recovery>(&text[..header]).unwrap_or_default();
+        let line = text.get(..header).ok_or("the recovery copy is incomplete")?;
+        let about = serde_json::from_str::<Recovery>(line).unwrap_or_default();
         check_copy_version(path, &about).map_err(|reason| match reason {
             CopyVersion::Newer => tl!("These changes need a newer version of RustGIS.").to_string(),
             CopyVersion::Damaged => tl!("The saved copy of your changes is damaged.").to_string(),

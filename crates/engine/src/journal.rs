@@ -153,6 +153,7 @@ impl Context {
         let previous_view = self.view.as_ref().map(|_| ViewContext::take(s));
         let map = s.project.maps.get_mut(self.map).ok_or("the map is missing")?;
         if self.layer.is_some_and(|id| map.layer(id).is_none())
+            || self.layers.iter().any(|id| map.layer(*id).is_none())
             || self.selected.iter().any(|(id, rows)| map.layer(*id).is_none_or(|l| rows.iter().any(|row| *row >= l.dataset.features.len())))
         {
             return Err("the selection is missing");
@@ -632,6 +633,9 @@ mod tests {
         let refusal = replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap();
         assert!(refusal.external);
         assert_eq!(refusal.reason, crate::policy::JOURNAL_EXTERNAL);
+        let mut record = original.clone();
+        record["context"]["layers"] = json!([999]);
+        assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().reason.contains("selection"));
         let mut record = original.clone();
         record["caller"] = json!("Assistant");
         assert!(replay.step(&mut restored, &encode(&record).unwrap()).err().unwrap().reason.contains("directly"));
