@@ -30,6 +30,7 @@ enum Stop {
     Context,
     View,
     Clipboard,
+    RasterStyle,
     UncheckedData,
 }
 
@@ -268,7 +269,7 @@ pub(crate) struct Before {
 
 impl Before {
     pub(crate) fn capture(s: &Session, id: &str, params: &Value) -> Option<Self> {
-        if s.on_journal.is_none() || !crate::project_log::is_logged(s, id, params) {
+        if s.on_journal.is_none() || !(id == "host.addLayer" || crate::project_log::is_logged(s, id, params)) {
             return None;
         }
         let merge = s.merge.as_ref().map(|_| if s.merge == s.merged && !s.undo.is_empty() { s.journal_group } else { s.revision });
@@ -339,6 +340,14 @@ impl Before {
                         Some(Stop::External)
                     } else if let Some(stop) = transient_input(id, params, self.map_uses_view) {
                         Some(stop)
+                    } else if id == "layer.addDataBytes"
+                        && s.raster_defaults != rustgis_map::RasterDefaults::default()
+                        && crate::cmd::ps(params, "fileName")
+                            .and_then(crate::cmd::raster::bytes_file_name)
+                            .is_some_and(rustgis_data::raster::is_raster_name)
+                    {
+                        // This style is an app preference, outside the recovered project.
+                        Some(Stop::RasterStyle)
                     } else if outcome.is_err() || self.context.is_none() || params.get("ran").is_some() || id == "gp.finish" {
                         Some(Stop::Context)
                     } else {
@@ -471,7 +480,7 @@ impl Session {
         crate::cmd::project::reset_to(self, take(&mut recovered.project))?;
         crate::cmd::connections::resolve_project(self);
         for notice in recovered.notices {
-            self.notify(notice.text, notice.error);
+            self.relay_notice(notice);
         }
         let offset = self.states;
         let offset_state = |state: u64| offset.wrapping_add(state);
@@ -532,6 +541,7 @@ impl Replay {
         match stop {
             Some(Stop::View) => return Err(refuse("it used the map view at the time")),
             Some(Stop::Clipboard) => return Err(refuse("it used what was copied at the time")),
+            Some(Stop::RasterStyle) => return Err(refuse("it used your default raster style")),
             Some(Stop::UncheckedData) => return Err(refuse("it used data that couldn't be kept safely")),
             Some(_) => return Err(refuse("it wasn't recorded in full")),
             None => {}
@@ -754,6 +764,45 @@ mod tests {
                 assert_eq!(record["parameters"]["text"], text);
             }
         }
+    }
+
+    #[test]
+    fn a_raster_upload_with_a_changed_default_style_requests_a_copy() {
+        use base64::Engine as _;
+        let mut live = Session::new(Project::default());
+        let mut restored = Session::new(live.project.clone());
+        let mut replay = Replay::new(live.state(), &restored);
+        let captured = Arc::new(Mutex::new(None));
+        let out = captured.clone();
+        live.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        let grid = "ncols 2\nnrows 2\nxllcorner 10\nyllcorner 45\ncellsize 0.1\n28 30\n46 3\n";
+        let data = base64::engine::general_purpose::STANDARD.encode(grid);
+        let params = json!({"fileName":"Elevation.asc","data":data});
+        live.run("layer.addDataBytes", &params).unwrap();
+        let Recorded::Entry { bytes, checkpoint: false, .. } = captured.lock().unwrap().take().unwrap() else {
+            panic!("expected a replayable raster with the built-in style");
+        };
+        replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
+        live.run("raster.setDefaultStyle", &json!({"ramp":"viridis","resampling":"bilinear"})).unwrap();
+        live.run("layer.addDataBytes", &params).unwrap();
+        let Recorded::Entry { bytes, checkpoint: true, .. } = captured.lock().unwrap().take().unwrap() else {
+            panic!("expected a checkpoint for the changed style");
+        };
+        assert_eq!(replay.step(&mut restored, &bytes).err().unwrap().reason, "it used your default raster style");
+        assert_eq!(restored.map().layers.len(), 1);
+    }
+
+    #[test]
+    fn adopting_recovery_preserves_loss_notices() {
+        use rustgis_data::loss::LossCode;
+        let mut recovered = Session::new(Project::default());
+        let mut live = Session::new(Project::default());
+        recovered.notify_loss(LossCode::DroppedValue, crate::notice_text::NoticeText::term("One value was dropped."));
+        let original = recovered.notices.last().unwrap().clone();
+        live.adopt_recovery(recovered).unwrap();
+        let relayed = live.notices.last().unwrap();
+        assert_eq!(relayed, &original);
+        assert_eq!(relayed.loss(), Some(LossCode::DroppedValue));
     }
 
     #[test]
