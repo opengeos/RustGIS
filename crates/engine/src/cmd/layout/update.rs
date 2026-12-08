@@ -381,15 +381,6 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         };
         let mut said = held_to_limits(p, Shape::of_kind(kind));
-        // MGRS turned on over a step across drops it (an MGRS grid has one step both ways): said,
-        // unless the call itself gave `stepY` (#4019).
-        if let (ElementKind::MapFrame { grid: Some(old), .. }, Some(Some(new))) = (kind, &grid)
-            && old.step_y.is_some()
-            && new.step_y.is_none()
-            && p.get("grid").is_some_and(|g| g.get("stepY").is_none())
-        {
-            said.push("grid: its step across was dropped, as an MGRS grid has one step both ways".into());
-        }
         if matches!(kind, ElementKind::Table { .. }) {
             said.extend(held_rows(p));
         }

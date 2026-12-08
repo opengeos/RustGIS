@@ -55,7 +55,8 @@ fn an_mgrs_grid_has_one_step_whatever_a_file_says() {
     let frame = [Coord::new(9.0, 47.0), Coord::new(9.1, 47.0), Coord::new(9.1, 47.1), Coord::new(9.0, 47.1)];
     measured_lines(&g, &tr, &frame, false, &mut with);
     measured_lines(&wide, &tr, &frame, false, &mut without);
-    assert_eq!(with.len(), without.len());
+    assert!(!with.is_empty());
+    assert_eq!(with, without, "the same lines, whatever step across a file gives");
 }
 
 #[test]

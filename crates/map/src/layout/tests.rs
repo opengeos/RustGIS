@@ -1669,12 +1669,12 @@ fn loaded_grids_and_scale_bars_are_limited() {
         (step_y("measured", "1e12"), step_y("measured", "0.25"), step_y("measured", "null")),
         (Some(MAX_MEASURED_STEP), Some(MIN_MEASURED_STEP), None)
     );
-    // MGRS has one step both ways, whatever a file says.
+    // An MGRS grid's step across is kept, limited like any: not drawn while MGRS is on.
     let mgrs = text.replace(r#""step":10"#, r#""step":1000,"step_y":7000,"kind":"measured","mgrs":true"#);
     let mut l: Layout = serde_json::from_str(&mgrs).unwrap();
     l.clamp();
     let Some(ElementKind::MapFrame { grid: Some(g), .. }) = l.element(1).map(|e| &e.kind) else { panic!() };
-    assert!(g.mgrs && g.step_y.is_none());
+    assert!(g.mgrs && g.step_y == Some(MAX_MEASURED_STEP.min(7000.0)));
 }
 
 /// A background (#2257) is left out of a saved element that has none, so older layouts read and

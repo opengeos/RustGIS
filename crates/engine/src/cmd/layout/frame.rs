@@ -141,12 +141,10 @@ pub(in crate::cmd::layout) fn grid_params(p: &Value, base: Grid) -> Result<Grid,
             }
         };
     }
-    if g.mgrs && g.step_y.is_some() {
-        // Asked for together it is a mistake; MGRS turned on over a step across drops it.
-        if p.get("stepY").is_some_and(|v| !v.is_null()) {
-            return Err("stepY: an MGRS grid has one step both ways".into());
-        }
-        g.step_y = None;
+    // An MGRS grid has one step both ways: a step across asked for with it is a mistake. One
+    // already set is kept, not drawn while MGRS is on, and back when it is off (nothing is lost).
+    if g.mgrs && p.get("stepY").is_some_and(|v| !v.is_null()) && g.step_y.is_some() {
+        return Err("stepY: an MGRS grid has one step both ways".into());
     }
     g.color = color(p, "color", g.color)?;
     if let Some(v) = b(p, "labels") {

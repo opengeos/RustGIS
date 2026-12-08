@@ -1623,17 +1623,15 @@ mod tests {
         s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"stepY": 4}})).unwrap();
         s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"type": "measured"}})).unwrap();
         assert_eq!((grid(&s).step, grid(&s).step_y), (0.0, None));
-        // MGRS turned on over a step across drops it; both asked together is refused.
+        // MGRS turned on over a step across keeps it (not drawn then, back when MGRS is off), and
+        // says nothing as nothing is lost; both asked together is refused.
         s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"stepY": 4000}})).unwrap();
         let mark = s.notice_mark();
         s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"mgrs": true}})).unwrap();
-        assert_eq!(grid(&s).step_y, None);
-        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("step across was dropped")), "{:?}", s.notices_since(mark));
-        // Not said when nothing was dropped.
-        let mark = s.notice_mark();
-        s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"color": "#112233"}})).unwrap();
-        assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("step across")), "{:?}", s.notices_since(mark));
+        assert_eq!(grid(&s).step_y, Some(4000.0));
+        assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
         s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"mgrs": false}})).unwrap();
+        assert_eq!(grid(&s).step_y, Some(4000.0));
         let err = s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"mgrs": true, "stepY": 4000}})).unwrap_err();
         assert!(err.contains("one step both ways"), "{err}");
     }

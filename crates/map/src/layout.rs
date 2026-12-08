@@ -872,10 +872,6 @@ impl Layout {
                                 b.mgrs = false;
                             }
                         }
-                        // (An MGRS grid has one step both ways, whatever a file says.)
-                        if g.mgrs {
-                            g.step_y = None;
-                        }
                         g.width = finite_or(g.width, grid_width()).clamp(0.0, MAX_GRID_WIDTH);
                         g.label_size = layout_text_in_range(g.label_size, GRID_LABEL_PT);
                     }
