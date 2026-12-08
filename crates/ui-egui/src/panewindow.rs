@@ -169,14 +169,16 @@ pub(crate) fn command(app: &mut RustGisApp, params: &Value) -> Result<(), String
     for_pane!(i, detach::command, app, params)
 }
 
-/// Closes pane `pane`'s window, if it is in one: it goes back without its tab. Whether it was.
+/// Closes pane `pane`'s window, if it is in one: it goes back without its tab. Whether it was. A
+/// move out asked for and not done yet is dropped either way, as the pane closes.
 pub(crate) fn close(app: &mut RustGisApp, pane: RightPane) -> bool {
-    let Some(i) = index(pane).filter(|_| app.ui.pane_out(pane)) else { return false };
+    let Some(i) = index(pane) else { return false };
+    let out = app.ui.pane_out(pane);
     if let Some(w) = app.ui.pane_windows.get_mut(i) {
-        w.closing = true;
+        w.closing |= out;
     }
     for_pane!(i, detach::attach, app);
-    true
+    out
 }
 
 /// The panes' windows, while they are out, and then the moves asked for.

@@ -392,6 +392,17 @@ fn the_window_command_with_close_closes_the_pane_wherever_it_is() {
 }
 
 #[test]
+fn a_pane_asked_out_and_closed_in_one_frame_stays_closed() {
+    for system in [true, false] {
+        let mut h = harness(system);
+        h.state_mut().run("ui.pane.window", json!({"pane": "Bookmarks", "detached": true})).unwrap();
+        run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "close": true}));
+        assert!(!h.state().ui.pane_out(RightPane::Bookmarks), "system windows: {system}");
+        assert_eq!(h.state().ui.right_open, vec![RightPane::History]);
+    }
+}
+
+#[test]
 fn a_query_counted_in_its_window_lands() {
     for system in [true, false] {
         WINDOWS.take();

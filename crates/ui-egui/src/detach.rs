@@ -1,8 +1,9 @@
 //! A part of the main window in a window of its own (#3824, #3930): a system window where the app
 //! can open one, and a window inside it where it can't (the browser). The Script editor, the
-//! attribute table, the layout and the right pane's tabs use it. Each part is a [`Part`]: what it draws, and what it does as it leaves
-//! the main window and comes back; this module does the rest, the same for each: the window, the
-//! wait for a question in the main window, the keys, going back, and remembering the window.
+//! attribute table, the layout and the right pane's tabs use it. Each part is a [`Part`]: what it
+//! draws, and what it does as it leaves the main window and comes back; this module does the
+//! rest, the same for each: the window, the wait for a question in the main window, the keys,
+//! going back, and remembering the window.
 //!
 //! Which parts are out, and where each system window was, are the user's settings
 //! ([`PREF`]), not the project's: the monitors belong to the computer.

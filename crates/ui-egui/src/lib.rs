@@ -1579,6 +1579,11 @@ impl UiState {
         panewindow::index(pane).and_then(|i| self.pane_windows.get(i)).is_some_and(|w| w.out)
     }
 
+    /// Whether right pane `pane` is open: a tab in the right pane, or in its window.
+    pub fn tab_or_window(&self, pane: RightPane) -> bool {
+        self.right_open.contains(&pane) || self.pane_out(pane)
+    }
+
     /// Whether right pane `pane` is shown: in view in the right pane, or in its window.
     pub fn shows(&self, pane: RightPane) -> bool {
         self.right == Some(pane) || self.pane_out(pane)
@@ -5096,10 +5101,7 @@ impl RustGisApp {
             "ui.pane.geoprocessing" => toggle_right(&mut self.ui, RightPane::Geoprocessing),
             "ui.pane.symbology" => {
                 // Showing its tab already open needs no layer.
-                if self.session.active_layer.is_none()
-                    && !self.ui.right_open.contains(&RightPane::Symbology)
-                    && !self.ui.pane_out(RightPane::Symbology)
-                {
+                if self.session.active_layer.is_none() && !self.ui.tab_or_window(RightPane::Symbology) {
                     return Err("select a layer in the Layers pane first".into());
                 }
                 toggle_right(&mut self.ui, RightPane::Symbology)
@@ -5170,7 +5172,7 @@ impl RustGisApp {
                     None => None,
                 };
                 // Showing its tab already open needs no layer.
-                if given.is_some() || !(self.ui.right_open.contains(&RightPane::Labeling) || self.ui.pane_out(RightPane::Labeling)) {
+                if given.is_some() || !self.ui.tab_or_window(RightPane::Labeling) {
                     match given.or(self.session.active_layer).and_then(|id| self.session.map().layer(id)) {
                         None => return Err("select a layer in the Layers pane first".into()),
                         Some(l) if l.is_raster() => return Err("labels are drawn for feature layers, not rasters".into()),
@@ -5200,7 +5202,7 @@ impl RustGisApp {
                 };
                 let layer = given.or(self.session.active_layer).and_then(|id| self.session.map().layer(id));
                 // Showing its tab already open needs no layer.
-                let open = self.ui.right_open.contains(&RightPane::LayerProperties) || self.ui.pane_out(RightPane::LayerProperties);
+                let open = self.ui.tab_or_window(RightPane::LayerProperties);
                 if (given.is_some() || tab.is_some() || !open) && layer.is_none() {
                     return Err("select a layer in the Layers pane first".into());
                 }
