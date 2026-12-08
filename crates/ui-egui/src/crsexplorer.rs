@@ -747,7 +747,10 @@ fn picture(ui: &mut Ui, st: &mut Explorer, bounds: Option<[f64; 4]>, t: &Tokens)
         }
     });
     let size = vec2(ui.available_width(), (ui.available_width() * 0.6).clamp(160.0, 420.0));
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    // Only the globe is dragged; the flat map is a picture, and a drag over it scrolls the pane.
+    let (rect, response) = ui.allocate_exact_size(size, if st.flat { Sense::hover() } else { Sense::drag() });
+    let name = if st.flat { tl!("Area of use on a flat map") } else { tl!("Area of use on a globe") };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name.clone()));
     if st.flat {
         globe::paint_flat(ui.painter(), rect, bounds, t);
         return;
@@ -756,10 +759,11 @@ fn picture(ui: &mut Ui, st: &mut Explorer, bounds: Option<[f64; 4]>, t: &Tokens)
         st.globe = globe::dragged(st.globe, response.drag_delta(), globe::radius_in(rect, st.globe.zoom));
     }
     if response.hovered() {
-        // The wheel zooms the globe and is not left to scroll the pane under it.
-        let scroll = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
-        if scroll != 0.0 {
-            st.globe = globe::zoomed(st.globe, scroll);
+        // Ctrl with the wheel, or a pinch, zooms the globe; the wheel alone is left to scroll the pane,
+        // which a short window would otherwise lose under the globe.
+        let factor = ui.input(|i| i.zoom_delta());
+        if factor != 1.0 {
+            st.globe = globe::zoomed(st.globe, factor);
         }
     }
     globe::paint_globe(ui.painter(), rect, &st.globe, bounds, t);
@@ -1000,25 +1004,20 @@ mod tests {
     }
 
     #[test]
-    fn the_picture_paints_an_area_across_the_antimeridian_and_one_without_a_box_on_both_views() {
+    fn the_picture_has_a_name_on_each_view_and_is_turned_to_an_area_across_the_antimeridian() {
         use egui_kittest::kittest::Queryable;
-        // A system whose box passes 180°, then one the catalog gives no box.
         let across = crs_search::catalog().find(|f| f.bounds.is_some_and(|b| b[0] > b[2])).expect("a system across the antimeridian");
-        let boxless = crs_search::catalog().find(|f| f.bounds.is_none());
         let code: &'static str = Box::leak(across.code.clone().into_boxed_str());
         let mut h = window_on("projectProperties", Offer::All, code, vec2(1400.0, 900.0));
         h.run_steps(4);
+        assert_eq!(load(&h.ctx).globe, globe::fitted(across.bounds));
+        assert!(h.query_by_label("Area of use on a globe").is_some());
         h.get_by_label("Flat").click();
         h.run_steps(3);
-        if let Some(f) = boxless {
-            let mut st = load(&h.ctx);
-            st.selected = Some(f.code.clone());
-            store(&h.ctx, st);
-            h.run_steps(3);
-            h.get_by_label("Globe").click();
-            h.run_steps(3);
-            assert_eq!(load(&h.ctx).globe, globe::Globe::default());
-        }
+        assert!(h.query_by_label("Area of use on a flat map").is_some() && h.query_by_label("Area of use on a globe").is_none());
+        h.get_by_label("Globe").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Area of use on a globe").is_some());
     }
 
     #[test]

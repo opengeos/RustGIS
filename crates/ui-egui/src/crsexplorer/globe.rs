@@ -31,8 +31,9 @@ const MAX_LAT: f64 = 85.0;
 /// How close the globe goes, as a multiple of the one that fits the window.
 const ZOOM: std::ops::RangeInclusive<f64> = 0.8..=60.0;
 
-/// Where the globe looks to show `bounds`, and how close: the area about 30% of the way to the
-/// globe's edge, or the whole hemisphere for a large one.
+/// Where the globe looks to show `bounds`, and how close: a small area reaches about 30% of the way
+/// to the globe's edge, and one too large for that (past about 17° from its center) is shown on the
+/// whole globe, as it is.
 pub(super) fn fitted(bounds: Option<[f64; 4]>) -> Globe {
     let Some(b) = bounds else { return Globe::default() };
     let (w, s, e, n) = run(b);
@@ -40,7 +41,9 @@ pub(super) fn fitted(bounds: Option<[f64; 4]>) -> Globe {
     let lat = ((s + n) / 2.0).clamp(-MAX_LAT, MAX_LAT);
     // Half the area's reach, a degree of longitude being shorter toward the poles.
     let half = ((e - w) * lat.to_radians().cos().abs().max(0.2)).max(n - s) / 2.0;
-    let zoom = if half >= 70.0 { 1.0 } else { (0.3 / half.max(0.5).to_radians().sin()).clamp(1.0, 40.0) };
+    // Past 70° the sine turns back toward 0 (at 180° it is 0, which would zoom all the way in), so a
+    // large area is kept at the whole globe by hand. A tiny one goes as close as the globe does.
+    let zoom = if half >= 70.0 { 1.0 } else { (0.3 / half.max(0.01).to_radians().sin()).clamp(1.0, *ZOOM.end()) };
     Globe { lon: wrap(lon), lat, zoom }
 }
 
@@ -94,38 +97,57 @@ fn step_for(bounds: [f64; 4]) -> f64 {
     ((e - w).max(n - s) / 60.0).clamp(0.5, 3.0)
 }
 
-/// Every ring of the countries bundled with the app, `(lon, lat)`, for the land lines.
-fn world() -> &'static [Vec<(f32, f32)>] {
-    static WORLD: OnceLock<Vec<Vec<(f32, f32)>>> = OnceLock::new();
-    WORLD.get_or_init(|| {
-        let mut rings: Vec<Vec<(f32, f32)>> = Vec::new();
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(rustgis_engine::sample::countries()) else { return rings };
-        let ring = |v: &serde_json::Value| -> Vec<(f32, f32)> {
-            v.as_array()
-                .map(|pts| pts.iter().filter_map(|p| Some((p.get(0)?.as_f64()? as f32, p.get(1)?.as_f64()? as f32))).collect::<Vec<_>>())
-                .unwrap_or_default()
-        };
-        for feature in doc.get("features").and_then(|f| f.as_array()).into_iter().flatten() {
-            let Some(g) = feature.get("geometry") else { continue };
-            let coords = g.get("coordinates");
-            match g.get("type").and_then(|t| t.as_str()) {
-                Some("Polygon") => {
-                    for r in coords.and_then(|c| c.as_array()).into_iter().flatten() {
+/// The rings of a countries GeoJSON, `(lon, lat)`, for the land lines.
+fn rings_of(text: &str) -> Vec<Vec<(f32, f32)>> {
+    let mut rings: Vec<Vec<(f32, f32)>> = Vec::new();
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) else { return rings };
+    let ring = |v: &serde_json::Value| -> Vec<(f32, f32)> {
+        v.as_array()
+            .map(|pts| pts.iter().filter_map(|p| Some((p.get(0)?.as_f64()? as f32, p.get(1)?.as_f64()? as f32))).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    for feature in doc.get("features").and_then(|f| f.as_array()).into_iter().flatten() {
+        let Some(g) = feature.get("geometry") else { continue };
+        let coords = g.get("coordinates");
+        match g.get("type").and_then(|t| t.as_str()) {
+            Some("Polygon") => {
+                for r in coords.and_then(|c| c.as_array()).into_iter().flatten() {
+                    rings.push(ring(r));
+                }
+            }
+            Some("MultiPolygon") => {
+                for poly in coords.and_then(|c| c.as_array()).into_iter().flatten() {
+                    for r in poly.as_array().into_iter().flatten() {
                         rings.push(ring(r));
                     }
                 }
-                Some("MultiPolygon") => {
-                    for poly in coords.and_then(|c| c.as_array()).into_iter().flatten() {
-                        for r in poly.as_array().into_iter().flatten() {
-                            rings.push(ring(r));
-                        }
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
-        rings
-    })
+    }
+    rings
+}
+
+type Rings = std::sync::Arc<Vec<Vec<(f32, f32)>>>;
+
+/// Every ring of the countries of the worldview in use, for the land lines, at the simplified detail
+/// whatever detail the map draws (the original one is megabytes, too much to draw on every frame
+/// for a picture this size). Read again when the worldview changes (its text is another one), not
+/// on every frame.
+fn world() -> Rings {
+    use rustgis_engine::sample::{COUNTRIES, Detail, View as Worldview, text, worldview};
+    static WORLD: std::sync::Mutex<Option<((usize, usize), Rings)>> = std::sync::Mutex::new(None);
+    let text = text(Worldview::new(worldview(), Detail::Simplified)).unwrap_or(COUNTRIES);
+    let key = (text.as_ptr() as usize, text.len());
+    let mut held = WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    match &*held {
+        Some((k, rings)) if *k == key => rings.clone(),
+        _ => {
+            let rings = Rings::new(rings_of(text));
+            *held = Some((key, rings.clone()));
+            rings
+        }
+    }
 }
 
 fn ocean(t: &Tokens) -> Color32 {
@@ -160,20 +182,33 @@ pub(super) fn radius_in(rect: Rect, zoom: f64) -> f32 {
     rect.width().min(rect.height()) / 2.0 * 0.94 * zoom as f32
 }
 
-/// The globe after the pointer dragged it by `delta` pixels: the point under the pointer follows it.
+/// The globe after the pointer dragged it by `delta` pixels: the point under the pointer follows it
+/// (a degree of longitude is shorter toward the poles, so the same pixels turn it further there,
+/// within a limit that keeps it from spinning at the pole).
 pub(super) fn dragged(globe: Globe, delta: egui::Vec2, radius: f32) -> Globe {
     let per_pixel = 57.3 / radius.max(1.0) as f64;
+    let shorter = globe.lat.to_radians().cos().max(0.1);
     Globe {
-        lon: wrap(globe.lon - delta.x as f64 * per_pixel),
+        lon: wrap(globe.lon - delta.x as f64 * per_pixel / shorter),
         lat: (globe.lat + delta.y as f64 * per_pixel).clamp(-MAX_LAT, MAX_LAT),
         zoom: globe.zoom,
     }
 }
 
-/// The globe after scrolling by `scroll` points: closer or farther, within the limits.
-pub(super) fn zoomed(globe: Globe, scroll: f32) -> Globe {
-    Globe { zoom: (globe.zoom * (1.0 + scroll as f64 * 0.003)).clamp(*ZOOM.start(), *ZOOM.end()), ..globe }
+/// The globe after a zoom by `factor` (egui's zoom of the pass: above 1 closer, below 1 farther),
+/// within the limits.
+pub(super) fn zoomed(globe: Globe, factor: f32) -> Globe {
+    Globe { zoom: (globe.zoom * factor as f64).clamp(*ZOOM.start(), *ZOOM.end()), ..globe }
 }
+
+/// A ring and a dot at `at`, for an area too small to see on the picture.
+fn paint_marker(painter: &egui::Painter, at: Pos2, t: &Tokens) {
+    painter.circle_stroke(at, 7.0, Stroke::new(1.8, t.accent));
+    painter.circle_filled(at, 2.0, t.accent);
+}
+
+/// The farthest an area is marked rather than drawn, in pixels across.
+const TINY: f32 = 8.0;
 
 /// Paints the globe in `rect`, looking where `globe` says, with `bounds` (an area of use) filled
 /// and outlined.
@@ -189,7 +224,7 @@ pub(super) fn paint_globe(painter: &egui::Painter, rect: Rect, globe: &Globe, bo
         paint_path(&painter, &view, along(-180.0, 180.0, 3.0).into_iter().map(|l| (l, lat as f64)), faint);
     }
     let land = Stroke::new(0.7, t.text_dim.gamma_multiply(0.8));
-    for ring in world() {
+    for ring in world().iter() {
         paint_path(&painter, &view, ring.iter().map(|&(l, p)| (l as f64, p as f64)), land);
     }
     if let Some(b) = bounds {
@@ -211,7 +246,19 @@ pub(super) fn paint_globe(painter: &egui::Painter, rect: Rect, globe: &Globe, bo
             }
         }
         painter.add(Shape::mesh(mesh));
-        paint_path(&painter, &view, outline(b, step).into_iter(), Stroke::new(1.8, t.accent));
+        let stroke = Stroke::new(1.8, t.accent);
+        let ring: Vec<Option<Pos2>> = outline(b, step).into_iter().map(|(l, p)| view.project(l, p)).collect();
+        if ring.iter().all(Option::is_some) {
+            // Whole on the near side: a closed shape, so its first corner is joined like the others.
+            painter.add(Shape::closed_line(ring.into_iter().flatten().collect(), stroke));
+        } else {
+            paint_path(&painter, &view, outline(b, step).into_iter(), stroke);
+        }
+        if (e - w).max(n - s).to_radians() as f32 * view.radius < TINY {
+            if let Some(at) = view.project(wrap((w + e) / 2.0), (s + n) / 2.0) {
+                paint_marker(&painter, at, t);
+            }
+        }
     }
     painter.circle_stroke(view.center, view.radius, Stroke::new(1.0, t.border_strong));
 }
@@ -238,14 +285,17 @@ pub(super) fn paint_flat(painter: &egui::Painter, rect: Rect, bounds: Option<[f6
         painter.line_segment([at(-180.0, lat as f64), at(180.0, lat as f64)], faint);
     }
     let land = Stroke::new(0.7, t.text_dim.gamma_multiply(0.8));
-    for ring in world() {
+    for ring in world().iter() {
         painter.add(Shape::line(ring.iter().map(|&(l, p)| at(l as f64, p as f64)).collect(), land));
     }
     if let Some(b) = bounds {
-        let (_, s, _, n) = run(b);
+        let (w, s, e, n) = run(b);
         for (a, z) in flat_spans(b) {
             let r = Rect::from_two_pos(at(a, n), at(z, s));
             painter.rect(r, 0.0, area_fill(t), Stroke::new(1.8, t.accent), egui::StrokeKind::Inside);
+        }
+        if (e - w).max(n - s) as f32 * scale < TINY {
+            paint_marker(&painter, at(wrap((w + e) / 2.0), (s + n) / 2.0), t);
         }
     }
     painter.rect_stroke(map, 0.0, Stroke::new(1.0, t.border_strong), egui::StrokeKind::Inside);
@@ -312,22 +362,97 @@ mod tests {
         assert_eq!(fitted(None), Globe::default());
         let small = fitted(Some([5.96, 45.82, 10.49, 47.81]));
         assert!(small.zoom > 3.0, "{small:?}");
+        // The area's half reach is about 30% of the way to the globe's edge, as the doc says.
+        for half in [0.5_f64, 1.0, 2.0, 5.0, 10.0] {
+            let g = fitted(Some([-half, -half, half, half]));
+            assert!((g.zoom * half.to_radians().sin() - 0.3).abs() < 1e-9, "{half}: {g:?}");
+        }
+        // A tiny area goes as close as the globe does, a point included.
+        assert_eq!(fitted(Some([-74.74, 8.79, -74.69, 8.83])).zoom, 60.0);
+        assert_eq!(fitted(Some([7.0, 46.0, 7.0, 46.0])).zoom, 60.0);
         assert!((small.lon - 8.225).abs() < 1e-9 && (small.lat - 46.815).abs() < 1e-9);
         assert_eq!(fitted(Some([-180.0, -90.0, 180.0, 90.0])).zoom, 1.0);
+        // A continent is on the whole globe too, wherever the sine of its reach turns.
+        for reach in [20.0, 45.0, 69.0, 71.0, 120.0, 180.0] {
+            assert_eq!(fitted(Some([-reach, -10.0, reach, 10.0])).zoom, 1.0, "{reach}");
+        }
         // The pole stays within the turn limit.
         assert_eq!(fitted(Some([-180.0, 80.0, 180.0, 90.0])).lat, 85.0);
     }
 
     #[test]
     fn dragging_turns_the_globe_by_what_the_pointer_moved_and_stops_short_of_the_pole() {
-        let g = Globe { lon: 170.0, lat: 80.0, zoom: 1.0 };
-        let turned = dragged(g, vec2(-20.0, 1000.0), 57.3);
-        assert!((turned.lon - wrap(170.0 + 20.0)).abs() < 1e-3, "{turned:?}");
+        let at = |lat: f64| Globe { lon: 100.0, lat, zoom: 1.0 };
+        // On the equator a pixel turns it by its own degrees; toward the pole the same pixels turn it
+        // further, as a degree of longitude is shorter there, and never more than ten times over.
+        for (lat, times) in [(0.0, 1.0), (60.0, 2.0), (85.0, 10.0)] {
+            let turned = dragged(at(lat), vec2(-20.0, 0.0), 57.3);
+            assert!((turned.lon - wrap(100.0 + 20.0 * times)).abs() < 1e-3, "{lat}: {turned:?}");
+        }
+        let turned = dragged(at(80.0), vec2(0.0, 1000.0), 57.3);
         assert_eq!(turned.lat, 85.0);
-        assert_eq!(dragged(g, vec2(0.0, 0.0), 100.0), g);
-        // Zoom is kept and never leaves its limits.
+        assert_eq!(dragged(at(10.0), vec2(0.0, 0.0), 100.0), at(10.0));
+        // Across the antimeridian it wraps.
+        assert!((dragged(Globe { lon: 170.0, lat: 0.0, zoom: 1.0 }, vec2(-20.0, 0.0), 57.3).lon - -170.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn zooming_multiplies_by_the_factor_and_never_leaves_its_limits() {
+        let g = Globe { lon: 0.0, lat: 0.0, zoom: 4.0 };
+        assert_eq!(zoomed(g, 2.0).zoom, 8.0);
+        // In and out by the same factor come back to where they were.
+        assert!((zoomed(zoomed(g, 1.5), 1.0 / 1.5).zoom - 4.0).abs() < 1e-6);
         assert_eq!(zoomed(g, 1e6).zoom, 60.0);
-        assert_eq!(zoomed(g, -1e6).zoom, 0.8);
+        assert_eq!(zoomed(g, 1e-6).zoom, 0.8);
+        assert_eq!(zoomed(g, 0.0).zoom, 0.8);
+        assert_eq!(zoomed(g, 2.0).lon, 0.0);
+    }
+
+    #[test]
+    fn the_land_lines_follow_the_worldview_in_use_and_are_read_again_only_when_it_changes() {
+        let first = world();
+        assert!(std::sync::Arc::ptr_eq(&first, &world()), "the same worldview reads the text once");
+        let ring = |text: &str| rings_of(text);
+        let square = r#"{"features":[{"geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}}]}"#;
+        let two = r#"{"features":[{"geometry":{"type":"MultiPolygon","coordinates":[[[[0,0],[1,0],[1,1]]],[[[5,5],[6,5],[6,6]]]]}}]}"#;
+        assert_eq!(ring(square), vec![vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]]);
+        assert_eq!(ring(two).len(), 2);
+        assert!(ring("not json").is_empty() && ring("{}").is_empty());
+    }
+
+    /// The shapes `paint` put on a pass over a panel.
+    fn painted(paint: impl Fn(&egui::Painter, Rect, &Tokens)) -> usize {
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let t = Tokens::get(ui.ctx());
+            paint(ui.painter(), Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 240.0)), &t);
+        });
+        let mut out = out;
+        out.textures_delta.clear();
+        out.shapes.len()
+    }
+
+    #[test]
+    fn both_views_paint_with_an_area_across_the_antimeridian_without_one_and_on_a_tiny_one() {
+        let fiji = Some([177.0, -19.0, -178.0, -16.0]);
+        let globe = Globe { lon: 179.0, lat: -17.0, zoom: 12.0 };
+        let bare = painted(|p, r, t| paint_globe(p, r, &globe, None, t));
+        let with = painted(|p, r, t| paint_globe(p, r, &globe, fiji, t));
+        assert!(with > bare, "the area adds shapes to the globe: {with} <= {bare}");
+        let bare = painted(|p, r, t| paint_flat(p, r, None, t));
+        // Wide enough to see: its rectangles, one or two across the antimeridian, and nothing else.
+        let wide = Some([170.0, -20.0, -170.0, 20.0]);
+        assert_eq!(painted(|p, r, t| paint_flat(p, r, wide, t)), bare + 2, "two rectangles across the antimeridian");
+        assert_eq!(painted(|p, r, t| paint_flat(p, r, Some([0.0, 40.0, 40.0, 60.0]), t)), bare + 1);
+        // Too small to see (Fiji is 5° wide on a 400 px map): its rectangles and a ring with a dot.
+        assert_eq!(painted(|p, r, t| paint_flat(p, r, fiji, t)), bare + 4);
+        let tiny = painted(|p, r, t| paint_globe(p, r, &Globe::default(), Some([7.0, 46.0, 7.01, 46.01]), t));
+        assert!(tiny > 0);
+        // A point of an area, a whole world, and one over the far side, never panic.
+        for b in [[7.0, 46.0, 7.0, 46.0], [-180.0, -90.0, 180.0, 90.0], [-120.0, -10.0, -100.0, 10.0]] {
+            painted(|p, r, t| paint_globe(p, r, &Globe::default(), Some(b), t));
+            painted(|p, r, t| paint_flat(p, r, Some(b), t));
+        }
     }
 
     #[test]

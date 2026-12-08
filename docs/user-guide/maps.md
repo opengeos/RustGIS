@@ -956,12 +956,13 @@ whether the system's area of use covers the center of the map; that last choice 
 has no center in longitude and latitude (such as a map of another planet). Each time the window
 opens it lists every system again. Choosing a system shows its card: name, code, type, projection
 method, area of use and the rectangle of that area in degrees (the registry's rectangle, not the
-border of a country or region). Under the card, that rectangle is drawn on a globe with the
-countries bundled with the app: drag it to turn it, scroll over it to zoom, and **Center on the area**
-brings it back to the area. The rectangle's edges follow meridians and parallels, so a long edge
-bends as it does on the ground. **Flat** shows the world as longitude and latitude instead, with an
-area that crosses the 180° meridian drawn as two rectangles. **Use** puts the system in the box (it does not apply the dialog;
-press Apply or OK as usual). A box that takes only projected systems lists no geographic ones and
+border of a country or region). Under the card, that rectangle is drawn on a globe over the
+countries of the map's worldview (simplified, whatever detail the map draws): drag it to turn it,
+hold Ctrl and scroll over it (or pinch) to zoom, and **Center on the area** brings it back to the
+area. The rectangle's edges follow meridians and parallels, so a long edge bends as it does on the
+ground, and an area too small to see is marked with a ring. **Flat** shows the world as longitude
+and latitude instead, with an area that crosses the 180° meridian drawn as two rectangles. **Use**
+puts the system in the box (it does not apply the dialog; press Apply or OK as usual). A box that takes only projected systems lists no geographic ones and
 offers no geographic filter, and **Use** is off for a system it can't take. The window lists the
 catalog only: the map's own projections (such as Robinson or Equal Earth) stay in the Coordinate
 System dialog's box. The window closes with the dialog it serves. The boxes inside the graticule and
