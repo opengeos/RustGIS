@@ -412,7 +412,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   usual border).
   From a command:
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
-  (given again, it changes only the options it names), or `layout.update` with
+  (given again, it changes only the options it names; `"stepY"` spaces the lines across, latitudes
+  or northings, apart from `"step"`, which then spaces the ones up; 0 or null makes it the same as
+  `"step"` again, and an MGRS grid has one step), or `layout.update` with
   `"grid": {…}` (`false` removes the grid). On a map on the globe the lines are drawn on the
   globe, and stop at its horizon. A frame that shows the whole globe has nothing beyond its rim,
   and so no labels along its edges. Its labels and MGRS square names have a thin white border, their
