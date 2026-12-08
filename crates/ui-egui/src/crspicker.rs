@@ -470,10 +470,10 @@ pub(crate) fn remember(recent: &mut Vec<String>, code: &str) -> bool {
 }
 
 /// The recently used codes saved as [`RECENT_PREF`], and the favourites saved as
-/// [`crate::crsexplorer::FAVORITES_PREF`] (both are one code per line), every distinct line kept (a line repeated in
-/// another case is one system): a code this catalog doesn't
-/// list, and lines past [`RECENT_MAX`] (a newer RustGIS's), are saved again as they were and only
-/// left out of the lists. The catalog isn't read here, at start-up.
+/// [`crate::crsexplorer::FAVORITES_PREF`] (both one code per line). Every distinct line is kept (a
+/// line repeated in another case is one system), and a code this catalog doesn't list is saved
+/// again as it was. Recent lines past [`RECENT_MAX`] (a newer RustGIS's) are kept too and only left
+/// out of the recent list; favourites have no cap. The catalog isn't read here, at start-up.
 pub(crate) fn from_pref(value: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in value.lines().map(str::trim).filter(|l| !l.is_empty()) {
