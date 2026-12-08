@@ -690,14 +690,6 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
         }
     };
     let (from, to) = (place("from")?, place("to")?);
-    // Two longitudes more than half a turn apart are read the short way round: a cursor over the
-    // antimeridian of a map that repeats the world reports 179° and then -179°, two degrees east and
-    // not a world away.
-    let turns = ((to.x - from.x) / 360.0).round();
-    // What is left past the whole turns, a rounding's worth of it taken for none (typed decimals a
-    // turn apart, such as 153.8 and 513.8, subtract to 360 less an ulp): the same place.
-    let rest = (to.x - from.x) - 360.0 * turns;
-    let (mut from, mut to) = (from, Coord::new(from.x + if turns != 0.0 && rest.abs() < 1e-9 { 0.0 } else { rest }, to.y));
     let plane = Plane::view(s);
     let custom = matches!(plane, Plane::View { flat: rustgis_map::projection::Flat::Custom(_), .. });
     // The 360° of longitude a projection that draws the world once shows, from its edge back a whole
@@ -708,20 +700,32 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
     };
     let seam = "this map draws the world once: a move across its edge, or from a place already past it, is refused";
     let here = "the map doesn't show where the graphic is moved from or to";
+    let (mut from, mut to) = (from, to);
+    match world {
+        // Each longitude has one place on a world drawn once: the two are put in it, and the drag is
+        // what is given, even one of more than half a turn (a point at 80° goes most of the way
+        // across such a map for a drag at the equator).
+        Some(lo) => {
+            from.x += into_world(lo, from.x);
+            to.x += into_world(lo, to.x);
+        }
+        // On a map that repeats the world, two longitudes more than half a turn apart are read the
+        // short way round: a cursor over the antimeridian reports 179° and then -179°, two degrees
+        // east and not a world away.
+        None => {
+            let turns = ((to.x - from.x) / 360.0).round();
+            // What is left past the whole turns, a rounding's worth of it taken for none (typed
+            // decimals a turn apart, such as 153.8 and 513.8, subtract to 360 less an ulp): the same place.
+            let rest = (to.x - from.x) - 360.0 * turns;
+            to.x = from.x + if turns != 0.0 && rest.abs() < 1e-9 { 0.0 } else { rest };
+        }
+    }
     // Past the latitude the map draws a place is squashed against it, not kept (85.05° on Web
     // Mercator, the pole elsewhere): refused whether the grab is there, the graphic starts there or
     // the move takes it there.
     let limit = if custom { 90.0 } else { rustgis_geom::MAX_LAT } + 1e-6;
     if from.y.abs() > limit || to.y.abs() > limit {
         return Err(here.into());
-    }
-    if let Some(lo) = world {
-        // Both places in the world drawn once, by the same turns; `to` beyond it crossed the edge.
-        let k = into_world(lo, from.x);
-        (from.x, to.x) = (from.x + k, to.x + k);
-        if to.x < lo - 1e-6 || to.x > lo + 360.0 + 1e-6 {
-            return Err(seam.into());
-        }
     }
     let (a, b) = plane.to(from).zip(plane.to(to)).ok_or(here)?;
     let (dx, dy) = (b.x - a.x, b.y - a.y);
@@ -770,8 +774,34 @@ fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_d
             None if custom => n.x + 360.0 * ((c_in.x - n.x) / 360.0).round(),
             None => n.x,
         };
+        // A place within a hair of the edge has no side to be put on: it could be written at the far
+        // end of the shape.
+        if world.is_some_and(|lo| (x - lo).abs() < 1e-6 || (x - lo - 360.0).abs() < 1e-6) {
+            off.set(2);
+            return c;
+        }
         Coord::new(x - k, n.y)
     });
+    // Without an edge (Web Mercator, a regional or polar view) the longitudes a move leaves would
+    // grow with every move: past what `graphics.add` keeps (540°) the shape is brought back by whole
+    // turns, the same place on a map that repeats the world.
+    let done = if world.is_none() {
+        let mut first = None;
+        done.for_each_coord(|c| {
+            if first.is_none() && c.is_finite() {
+                first = Some(c.x);
+            }
+        });
+        match first.filter(|x| x.abs() > 540.0) {
+            Some(x) => {
+                let turns = 360.0 * (x / 360.0).round();
+                done.map_coords(&|c: Coord| if c.is_finite() { Coord::new(c.x - turns, c.y) } else { c })
+            }
+            None => done,
+        }
+    } else {
+        done
+    };
     match off.get() {
         0 => Ok(Some(done)),
         1 => Err("part of the graphic would fall where the map doesn't show it".into()),

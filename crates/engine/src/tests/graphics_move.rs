@@ -208,12 +208,12 @@ fn an_ordinary_move_works_on_another_world_projection() {
     s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [12.0, 48.0]}})).unwrap();
     let at = coords(&s, g)[0];
     assert!((at.x - 12.0).abs() < 1e-6 && (at.y - 48.0).abs() < 1e-6, "{at:?}");
-    // The world is drawn once there, so a cursor can't cross its seam: such a move is refused, and
+    // A drag from one side of the map to the other carries a point at 12° E off it: refused, and
     // the graphic stays where it was.
     let before = (coords(&s, g), s.undo_depth());
     let err =
         s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap_err();
-    assert!(err.contains("its edge"), "{err}");
+    assert!(err.contains("doesn't show"), "{err}");
     assert_eq!((coords(&s, g), s.undo_depth()), before);
 }
 
@@ -258,18 +258,17 @@ fn a_move_of_a_whole_turn_is_a_move_of_no_distance() {
     assert!(!s.dirty());
 }
 
-/// On a world projection that draws the world once, a move whose short way crosses the seam is
-/// refused, whatever the graphic: a point beside the seam doesn't jump across the map.
+/// On a world projection that draws the world once each longitude has one place, so a drag from
+/// 179° to -179° is a drag from the east edge of the map to its west edge: a point beside the east
+/// edge goes across the map, to where -179° is drawn.
 #[test]
-fn a_move_across_the_seam_of_a_world_projection_is_refused_for_a_point_beside_it() {
+fn a_drag_from_edge_to_edge_of_a_world_drawn_once_carries_a_point_across() {
     let mut s = session();
     s.run("map.projection", &json!({"type": "ESRI:54030"})).unwrap();
     let g = add(&mut s, "point", json!([[179.0, 10.0]]));
-    let before = (coords(&s, g), s.undo_depth());
-    let err =
-        s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap_err();
-    assert!(err.contains("its edge"), "{err}");
-    assert_eq!((coords(&s, g), s.undo_depth()), before);
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap();
+    let at = coords(&s, g)[0];
+    assert!((at.x - (-179.0)).abs() < 1e-3 && (at.y - 10.0).abs() < 1e-3, "{at:?}");
 }
 
 /// `from` and `to` a whole turn apart are the same place whichever way their difference rounds:
@@ -357,13 +356,12 @@ fn the_seam_of_a_world_projection_centred_elsewhere_is_where_it_puts_it() {
     s.run("graphics.edit", &json!({"layer": mid.0, "row": mid.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap();
     let at = coords(&s, mid)[0];
     assert!((at.x - 181.0).abs() < 1e-3 && (at.y - 10.0).abs() < 1e-3, "kept in the copy of the world it was in: {at:?}");
-    // And -29° to -31° crosses the real seam, at -30°.
+    // And -29° to -31° is a drag from the west edge of the map to its east edge (the seam is at
+    // -30°): the point goes across the whole map, to 329° (= -31°), where it is drawn.
     let near = add(&mut s, "point", json!([[-29.0, 10.0]]));
-    let before = (coords(&s, near), s.undo_depth());
-    let err =
-        s.run("graphics.edit", &json!({"layer": near.0, "row": near.1, "move": {"from": [-29.0, 10.0], "to": [-31.0, 10.0]}})).unwrap_err();
-    assert!(err.contains("its edge"), "{err}");
-    assert_eq!((coords(&s, near), s.undo_depth()), before);
+    s.run("graphics.edit", &json!({"layer": near.0, "row": near.1, "move": {"from": [-29.0, 10.0], "to": [-31.0, 10.0]}})).unwrap();
+    let at = coords(&s, near)[0];
+    assert!((at.x - 329.0).abs() < 1e-3 && (at.y - 10.0).abs() < 1e-3, "{at:?}");
 }
 
 /// A polar view has no seam to cross: the date line is an ordinary place there.
@@ -406,4 +404,76 @@ fn a_long_drag_carries_a_high_latitude_point_to_where_the_map_draws_it() {
     s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [80.0, 0.0], "to": [-80.0, 0.0]}})).unwrap();
     let home = coords(&s, g)[0];
     assert!((home.x - (-170.0)).abs() < 1e-3 && (home.y - 80.0).abs() < 1e-3, "{home:?}");
+}
+
+/// A drag of more than half a turn on a world drawn once is the drag given, not the short way round:
+/// both places are drawn once, and a point at 9° goes 200° east.
+#[test]
+fn a_drag_of_more_than_half_a_turn_on_a_world_drawn_once_is_not_folded() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+    let g = add(&mut s, "point", json!([[-170.0, 46.5]]));
+    let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [-100.0, 0.0], "to": [100.0, 0.0]}}));
+    assert!(r.is_ok(), "{r:?}");
+    let at = coords(&s, g)[0];
+    assert!(at.x > -170.0 && at.x <= 180.0 && (at.y - 46.5).abs() < 1e-3, "{at:?}");
+}
+
+/// A result within a hair of the edge of a world drawn once has no side to be put on, and is refused
+/// rather than written at the far end of the shape.
+#[test]
+fn a_result_on_the_edge_of_a_world_drawn_once_is_refused() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+    let g = add(&mut s, "point", json!([[0.0, 0.0]]));
+    let before = (coords(&s, g), s.undo_depth());
+    let err =
+        s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [0.0, 0.0], "to": [179.999_999_9, 0.0]}})).unwrap_err();
+    assert!(err.contains("its edge"), "{err}");
+    assert_eq!((coords(&s, g), s.undo_depth()), before);
+}
+
+/// Stored longitudes don't grow with every move: past 540° (what `graphics.add` keeps) a shape is
+/// brought back by whole turns, the same place on a map that repeats the world.
+#[test]
+fn moves_on_web_mercator_do_not_carry_the_longitudes_past_what_add_keeps() {
+    let mut s = session();
+    let g = add(&mut s, "rectangle", json!([[170.0, 10.0], [175.0, 14.0]]));
+    let mut at = 172.5;
+    for _ in 0..8 {
+        s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [at, 12.0], "to": [at + 170.0, 12.0]}})).unwrap();
+        at += 170.0;
+        if at > 180.0 {
+            at -= 360.0;
+        }
+    }
+    let xs: Vec<f64> = coords(&s, g).iter().map(|c| c.x).collect();
+    assert!(xs.iter().all(|x| x.abs() <= 540.0), "{xs:?}");
+    // And it is the same place: its width is what it was.
+    let (lo, hi) = (xs.iter().cloned().fold(f64::MAX, f64::min), xs.iter().cloned().fold(f64::MIN, f64::max));
+    assert!((hi - lo - 5.0).abs() < 1e-3, "{xs:?}");
+}
+
+/// A vertex stored in another copy of the world than the one a world projection shows is moved there
+/// and written back in the copy it was stored in.
+#[test]
+fn a_place_stored_in_another_copy_of_the_world_is_written_back_in_it() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+    let g = add(&mut s, "point", json!([[-350.0, 10.0]]));
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [10.0, 10.0], "to": [11.0, 10.0]}})).unwrap();
+    let at = coords(&s, g)[0];
+    assert!((at.x - (-349.0)).abs() < 1e-3 && (at.y - 10.0).abs() < 1e-3, "{at:?}");
+}
+
+/// A shape on a world projection centred elsewhere (lon_0 150), nowhere near its edge, moves like any.
+#[test]
+fn a_shape_on_a_world_projection_centred_elsewhere_moves() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "robinson", "lon_0": 150})).unwrap();
+    let g = add(&mut s, "rectangle", json!([[100.0, 10.0], [110.0, 14.0]]));
+    let before = coords(&s, g);
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [105.0, 12.0], "to": [106.0, 12.0]}})).unwrap();
+    let after = coords(&s, g);
+    assert!(after.iter().zip(&before).all(|(b, a)| (b.x - a.x - 1.0).abs() < 0.05 && (b.y - a.y).abs() < 0.05), "{before:?} {after:?}");
 }
