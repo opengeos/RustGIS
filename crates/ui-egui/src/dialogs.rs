@@ -664,12 +664,14 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 ui.label(tl!("Choose the source coordinate system before importing. It replaces a missing or incorrect .prj without changing the original file."));
                 let input_label = ui.label(tl!("Source coordinate system"));
                 let recent = app.ui.recent_crs.clone();
+                let favorites = app.ui.favorite_crs.clone();
                 let width = ui.available_width();
                 let (response, _) = crate::crspicker::crs_box(
                     ui,
                     "addShapefile",
                     &mut app.dialogs.text,
                     &recent,
+                    &favorites,
                     crate::crspicker::Offer::All,
                     width,
                     "EPSG:2263",
@@ -690,12 +692,14 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 ui.label(tl!("Interpret the layer's native coordinates in this coordinate system. This changes where it draws; the source file is unchanged."));
                 let input_label = ui.label(tl!("Source coordinate system"));
                 let recent = app.ui.recent_crs.clone();
+                let favorites = app.ui.favorite_crs.clone();
                 let width = ui.available_width();
                 let (label, _) = crate::crspicker::crs_box(
                     ui,
                     "defineProjection",
                     &mut app.dialogs.text,
                     &recent,
+                    &favorites,
                     crate::crspicker::Offer::All,
                     width,
                     "EPSG:2263",
@@ -726,12 +730,14 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 ui.label(tl!("New maps are drawn in the project's coordinate system, and new empty layers hold their coordinates in it. Maps and layers already in the project keep theirs."));
                 let input_label = ui.label(tl!("Coordinate system"));
                 let recent = app.ui.recent_crs.clone();
+                let favorites = app.ui.favorite_crs.clone();
                 let width = ui.available_width();
                 let (r, taken) = crate::crspicker::crs_box(
                     ui,
                     "projectProperties",
                     &mut app.dialogs.text,
                     &recent,
+                    &favorites,
                     crate::crspicker::Offer::All,
                     width,
                     tl!("None: new maps in Web Mercator"),
@@ -1579,11 +1585,13 @@ fn add_dxf(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     egui::Grid::new("dxf").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let input_label = ui.label(tl!("Coordinate system"));
         let recent = app.ui.recent_crs.clone();
+        let favorites = app.ui.favorite_crs.clone();
         let (response, _) = crate::crspicker::crs_box(
             ui,
             "dxf",
             &mut app.dialogs.text,
             &recent,
+            &favorites,
             crate::crspicker::Offer::All,
             260.0,
             "EPSG:3857",
@@ -1743,11 +1751,13 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         }
         let input_label = ui.label(tl!("Coordinate system"));
         let recent = app.ui.recent_crs.clone();
+        let favorites = app.ui.favorite_crs.clone();
         let (response, taken) = crate::crspicker::crs_box(
             ui,
             "csv",
             &mut app.dialogs.text,
             &recent,
+            &favorites,
             crate::crspicker::Offer::All,
             240.0,
             "EPSG:4326",
@@ -3343,11 +3353,13 @@ fn coordinate_system(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> boo
             ui.set_width(270.0);
             let input_label = ui.label(tl!("Search by name or code"));
             let recent = app.ui.recent_crs.clone();
+            let favorites = app.ui.favorite_crs.clone();
             let (r, taken) = crate::crspicker::crs_box(
                 ui,
                 "map",
                 &mut app.dialogs.a,
                 &recent,
+                &favorites,
                 crate::crspicker::Offer::Map,
                 262.0,
                 tl!("e.g. 3035, lv95, vn2000tm3"),

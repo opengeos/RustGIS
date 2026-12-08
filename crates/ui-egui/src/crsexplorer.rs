@@ -52,6 +52,14 @@ struct Key {
     rank_recent: Vec<String>,
 }
 
+impl Key {
+    /// What the list holds, as opposed to how it is ranked or where the map's center is: when it
+    /// changes the list starts again from its top, ranked anew. Every field that filters is here.
+    fn narrowing(&self) -> (&str, KindFilter, Authority, bool, bool, bool) {
+        (&self.query, self.kind, self.authority, self.projected_only, self.covers.is_some(), self.favorites_only)
+    }
+}
+
 #[derive(Clone, Default)]
 struct Explorer {
     open: bool,
@@ -132,15 +140,6 @@ pub(crate) fn open_for(ctx: &egui::Context, salt: &str, offer: Offer, current: &
     ctx.data_mut(|d| d.insert_temp(seen_id(salt), pass));
     state.selected = crs_search::lookup(current.trim()).map(|f| f.code.clone());
     store(ctx, state);
-}
-
-fn favorites_id() -> Id {
-    Id::unique("crs_explorer_favorites")
-}
-
-/// The starred systems, for the lists of the boxes; as of the last pass [`show`] ran.
-pub(crate) fn favorites(ctx: &egui::Context) -> Vec<String> {
-    ctx.data(|d| d.get_temp::<Vec<String>>(favorites_id())).unwrap_or_default()
 }
 
 /// Stars `code`, or takes its star off; whether it is starred after. Codes are compared without
@@ -360,8 +359,6 @@ fn window_title(target: Option<&(String, Offer)>) -> String {
 /// as [`Actions`].
 fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, favorites: &[String], recent: &[String]) -> Actions {
     let center = center.filter(|(lon, lat)| lon.is_finite() && lat.is_finite());
-    // For the boxes' lists, whether or not the window is open.
-    ctx.data_mut(|d| d.insert_temp(favorites_id(), favorites.to_vec()));
     let mut st = load(ctx);
     st.favorites = favorites.to_vec();
     st.recent = recent.to_vec();
@@ -405,8 +402,7 @@ fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, fa
     // What the list holds changed (the search, a filter, the center filter being turned on or off,
     // a new window), not just the map's center moving under the filter or a star: it starts again
     // from its top, ranked by the starred and recent systems as they are now.
-    let narrowing = |k: &Key| (k.query.clone(), k.kind, k.authority, k.projected_only, k.covers.is_some(), k.favorites_only);
-    let narrowed = st.found.as_ref().is_none_or(|(k, _)| narrowing(k) != narrowing(&key));
+    let narrowed = st.found.as_ref().is_none_or(|(k, _)| k.narrowing() != key.narrowing());
     if narrowed {
         st.ranking = (st.favorites.clone(), st.recent.clone());
         key.rank_favorites = st.ranking.0.clone();

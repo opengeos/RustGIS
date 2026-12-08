@@ -118,6 +118,8 @@ fn rows(text: &str, favorites: &[String], recent: &[String], offer: Offer) -> Ve
             continue;
         }
         let Some(found) = crs_search::lookup(code) else { continue };
+        // As the catalog spells it, whatever spelling was saved (a hand-edited preference).
+        let code = &found.code;
         let usable = match offer {
             Offer::All => true,
             Offer::Projected => found.kind == Kind::Projected,
@@ -196,6 +198,7 @@ pub(crate) fn crs_box(
     salt: &str,
     text: &mut String,
     recent: &[String],
+    favorites: &[String],
     offer: Offer,
     width: f32,
     hint: &str,
@@ -262,11 +265,10 @@ pub(crate) fn crs_box(
         state.moved = false;
     }
     let rows = if state.open {
-        let favs = crate::crsexplorer::favorites(ui.ctx());
-        let key = (favs.clone(), recent.to_vec());
+        let key = (favorites.to_vec(), recent.to_vec());
         let fresh = state.found.as_ref().is_none_or(|(was, o, r, _)| was != text || *o != offer || *r != key);
         if fresh {
-            state.found = Some((text.clone(), offer, key, Arc::new(rows(text, &favs, recent, offer))));
+            state.found = Some((text.clone(), offer, key, Arc::new(rows(text, favorites, recent, offer))));
         }
         state.found.as_ref().map(|f| f.3.clone()).unwrap_or_default()
     } else {
@@ -516,15 +518,49 @@ mod tests {
         let mut text = String::new();
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(600.0, 400.0)).build_ui(move |ui| {
             let t = Tokens::get(ui.ctx());
-            crs_box(ui, "outside", &mut String::new(), &[], Offer::All, 200.0, "hint", &t);
+            crs_box(ui, "outside", &mut String::new(), &[], &[], Offer::All, 200.0, "hint", &t);
             egui::containers::menu::MenuButton::new("Open menu").ui(ui, |ui| {
-                crs_box(ui, "inside", &mut text, &[], Offer::All, 200.0, "hint", &t);
+                crs_box(ui, "inside", &mut text, &[], &[], Offer::All, 200.0, "hint", &t);
             });
         });
         h.run_steps(3);
         h.get_by_label("Open menu").click();
         h.run_steps(4);
         assert_eq!(h.query_all_by_label("Browse coordinate systems").count(), 1, "only the box outside the menu has one");
+    }
+
+    /// A box lists the favourites it is given, with no window drawn beside it.
+    #[test]
+    fn a_box_lists_the_favorites_it_is_given() {
+        use egui_kittest::kittest::Queryable;
+        let favorites = vec!["EPSG:3857".to_string()];
+        let mut text = String::new();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(600.0, 400.0)).build_ui(move |ui| {
+            let t = Tokens::get(ui.ctx());
+            crs_box(ui, "alone", &mut text, &[], &favorites, Offer::All, 200.0, "hint", &t);
+        });
+        h.run_steps(3);
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run_steps(4);
+        assert!(h.query_by_label("Favourites").is_some(), "its heading");
+        assert!(h.query_by_label_contains("Pseudo-Mercator").is_some(), "its system");
+    }
+
+    /// A system saved in another spelling (a hand-edited preference) is listed as the catalog
+    /// spells it, so taking it is the same as taking the catalog's.
+    #[test]
+    fn a_favorite_saved_in_another_spelling_is_listed_with_the_catalogs_code() {
+        let favorites = vec!["epsg:3857".to_string()];
+        let recent = vec!["epsg:2056".to_string()];
+        let all = rows("", &favorites, &recent, Offer::All);
+        assert_eq!(
+            all.iter().map(|r| (r.code.as_str(), r.section)).collect::<Vec<_>>(),
+            [("EPSG:3857", Section::Favorite), ("EPSG:2056", Section::Recent)]
+        );
+        // The code typed in full lists it once, with the catalog's code.
+        let typed = rows("EPSG:3857", &favorites, &[], Offer::All);
+        assert_eq!(typed.iter().filter(|r| r.code.eq_ignore_ascii_case("EPSG:3857")).count(), 1);
+        assert_eq!((typed[0].code.as_str(), typed[0].section), ("EPSG:3857", Section::Favorite));
     }
 
     #[test]
