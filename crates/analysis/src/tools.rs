@@ -5892,8 +5892,12 @@ fn raster_crs_of(layer_crs: Option<Crs>, how: &str, name: &str, p: &Json, tool: 
             ),
             None => (Crs::LonLat, None),
         }),
-        // Asked for by name: degrees, with nothing to say.
-        text if Crs::parse(text).is_ok_and(|c| c == Crs::LonLat) => Ok((Crs::LonLat, None)),
+        // Asked for: degrees, with what its definition says (a grid it names that isn't applied).
+        text if Crs::parse(text).is_ok_and(|c| c == Crs::LonLat) => Ok((
+            Crs::LonLat,
+            rustgis_data::raster::wkt::typed_crs_note(text, Crs::LonLat)
+                .map(|note| note.prefixed(&format!("{tool}: its coordinate system"))),
+        )),
         text => {
             let (crs, note) = projected_crs(text).map_err(|e| match Crs::parse(text) {
                 Ok(c) if c.is_geographic() => format!("{e}; EPSG:4326 makes it in degrees"),
@@ -13139,13 +13143,24 @@ mod tests {
             pts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float(i as f64)]);
         }
         let m = Map(HashMap::from([("pts".to_string(), pts)]));
-        let coded = |crs: &str| {
-            let p = serde_json::json!({"input": "pts", "field": "v", "pixelSize": 100, "crs": crs});
+        let coded = |crs: &str, cell: f64| {
+            let p = serde_json::json!({"input": "pts", "field": "v", "pixelSize": cell, "crs": crs});
             let r = crate::run("idwInterpolation", &m, &p).unwrap_or_else(|e| panic!("{e}"));
             r.losses.iter().filter(|l| l.code == rustgis_data::loss::LossCode::ApproximatedTransformation).count()
         };
-        assert_eq!(coded(BOUND), 1);
-        assert_eq!(coded(source), 0);
+        assert_eq!(coded(BOUND, 100.0), 1);
+        assert_eq!(coded(source, 100.0), 0);
+        // WGS 84 bound by a grid, which makes the grid in degrees: said too; WGS 84 by its code isn't.
+        let (geog_start, geog_end) =
+            (BOUND.find("TARGETCRS[").unwrap() + "TARGETCRS[".len(), BOUND.find("],ABRIDGEDTRANSFORMATION").unwrap());
+        let wgs84 = &BOUND[geog_start..geog_end];
+        let on_wgs84 = format!(
+            "BOUNDCRS[SOURCECRS[{wgs84}],TARGETCRS[{wgs84}],ABRIDGEDTRANSFORMATION{}",
+            &BOUND[geog_end + ",ABRIDGEDTRANSFORMATION".len() + 1..]
+        );
+        assert_eq!(rustgis_data::raster::Crs::parse(&on_wgs84), Ok(Crs::LonLat), "{on_wgs84}");
+        assert_eq!(coded(&on_wgs84, 0.001), 1);
+        assert_eq!(coded("EPSG:4326", 0.001), 0);
     }
 
     #[test]

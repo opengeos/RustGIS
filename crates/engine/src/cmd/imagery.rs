@@ -834,22 +834,33 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                 if no_polygon > 0 {
                     why.push(format!("{no_polygon} with no valid polygon"));
                 }
-                if !burned.unplaced.is_empty() {
-                    why.push(format!(
-                        "{} with a part that can't be placed on the grid (any other parts were burned)",
-                        burned.unplaced.len()
-                    ));
+                // A feature with a part that can't be placed lost that part when its other parts
+                // were burned, and the whole feature when none was.
+                let part_only = burned.unplaced.len().saturating_sub(burned.unplaced_whole);
+                if burned.unplaced_whole > 0 {
+                    why.push(format!("{} with a part that can't be placed on the grid and no other part burned", burned.unplaced_whole));
                 }
                 if burned.missed > 0 {
                     why.push(format!("{} that hold no cell centre (narrower than a cell, or off the grid)", burned.missed));
                 }
-                notes.push((
-                    rustgis_data::loss::Note::loss(
-                        rustgis_data::loss::LossCode::DroppedFeature,
-                        format!("{ln}: features skipped: {}", why.join(", ")),
-                    ),
-                    false,
-                ));
+                if !why.is_empty() {
+                    notes.push((
+                        rustgis_data::loss::Note::loss(
+                            rustgis_data::loss::LossCode::DroppedFeature,
+                            format!("{ln}: features skipped: {}", why.join(", ")),
+                        ),
+                        false,
+                    ));
+                }
+                if part_only > 0 {
+                    notes.push((
+                        rustgis_data::loss::Note::loss(
+                            rustgis_data::loss::LossCode::DroppedGeometry,
+                            format!("{ln}: {part_only} feature(s) with a part that can't be placed on the grid, left out; their other parts were burned"),
+                        ),
+                        false,
+                    ));
+                }
             }
             // Whole numbers few enough to list are classes, drawn with unique values.
             let distinct = out.bands.first().is_some_and(|b| b.stats.categories.is_some());
@@ -3282,6 +3293,8 @@ fn set_grid(p: &Value, w: &mut Workspace) -> Result<Option<rustgis_data::loss::N
                 _ => v.as_str().unwrap_or_default().trim().to_string(),
             };
             if Crs::parse(&text).is_ok_and(|c| c == Crs::LonLat) {
+                // With what its definition says (a grid it names that isn't applied).
+                note = rustgis_data::raster::wkt::typed_crs_note(&text, Crs::LonLat);
                 Some(Crs::LonLat)
             } else {
                 let (crs, compatibility) = rustgis_analysis::projected_crs(&text).map_err(|e| match Crs::parse(&text) {

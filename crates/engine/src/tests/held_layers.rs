@@ -2738,6 +2738,35 @@ fn rasterize_says_the_vertices_left_out_of_its_extent() {
     assert_eq!(dropped(&s, mark), 0, "{b:?}");
 }
 
+/// A feature with a part Rasterize can't place on its grid lost that part when its other parts
+/// were burned (a dropped geometry), and the whole feature when none was (a dropped feature):
+/// a square and a polygon with a vertex far beyond any place UTM holds, as one feature, and the
+/// far polygon alone, burned onto a grid in degrees.
+#[test]
+fn rasterize_tells_a_part_left_out_from_a_feature_left_out() {
+    use rustgis_data::loss::LossCode;
+    let (x0, y0) = (784_000.0, 5_401_300.0);
+    let square: Vec<Coord> =
+        [(0.0, 0.0), (1000.0, 0.0), (1000.0, 1000.0), (0.0, 1000.0), (0.0, 0.0)].iter().map(|(x, y)| Coord::new(x0 + x, y0 + y)).collect();
+    let far = vec![Coord::new(x0, y0), Coord::new(1e12, 1e12), Coord::new(x0, y0 + 500.0), Coord::new(x0, y0)];
+    let mut s = Session::new(Project::default());
+    let both = Geometry::Polygon(vec![vec![square.clone()], vec![far.clone()]]);
+    add_in(&mut s, "Parts", GeometryType::Polygon, vec![both, Geometry::Polygon(vec![vec![far]])], UTM);
+    add_in(&mut s, "Clean", GeometryType::Polygon, vec![Geometry::Polygon(vec![vec![square]])], UTM);
+    let coded = |s: &mut Session, layer: &str| {
+        let mark = s.notice_mark();
+        let p = json!({"layer": layer, "crs": "EPSG:4326", "cellSize": 0.001, "extent": [12.8, 48.6, 12.9, 48.8], "name": format!("{layer} burned")});
+        s.run("raster.rasterize", &p).unwrap();
+        let notices = s.notices_since(mark);
+        let of = |code| notices.iter().filter(|n| n.loss() == Some(code)).map(|n| n.text.clone()).collect::<Vec<_>>();
+        (of(LossCode::DroppedFeature), of(LossCode::DroppedGeometry))
+    };
+    let (features, parts) = coded(&mut s, "Parts");
+    assert_eq!(features, ["Parts: features skipped: 1 with a part that can't be placed on the grid and no other part burned"]);
+    assert_eq!(parts, ["Parts: 1 feature(s) with a part that can't be placed on the grid, left out; their other parts were burned"]);
+    assert_eq!(coded(&mut s, "Clean"), (Vec::new(), Vec::new()));
+}
+
 /// Clean input says nothing of places left out: points and a polygon held in UTM, all of which the
 /// systems on each side hold, interpolated and smoothed onto Web Mercator and burned onto a grid
 /// in degrees with no extent given.
