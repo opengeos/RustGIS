@@ -133,6 +133,7 @@ impl Writer {
         Anchor { id: self.id, position: self.position, state }
     }
 
+    /// Identifies a journal for retirement without reserving a new identity.
     pub(super) fn existing_anchor(&self) -> Option<Anchor> {
         (self.id != 0).then_some(Anchor { id: self.id, position: self.position, state: 0 })
     }
@@ -295,7 +296,6 @@ pub(super) fn replay(dir: &Path, about: &Recovery, session: &mut Session, contro
             let at = u64::from_le_bytes(bytes);
             (at != GAP_CLEAR).then_some(at)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound && header.version < VERSION => None,
         Err(e) => {
             log::warn!("autosave: could not read the journal gap: {e}");
             result.stop(DAMAGED);
@@ -445,6 +445,12 @@ mod tests {
         assert_eq!(result.count, 1);
         assert_eq!(restored.project.name, "First edit");
         assert!(result.stopped.unwrap().reason.contains("kept"));
+
+        drop(writer);
+        std::fs::remove_file(gap_path(dir, anchor.id)).unwrap();
+        let missing_gap = replay(dir, &about, &mut restored, &Control::new()).unwrap();
+        assert_eq!(missing_gap.count, 0);
+        assert_eq!(missing_gap.stopped.unwrap().reason, DAMAGED);
 
         std::fs::write(gap_path(dir, anchor.id), GAP_CLEAR.to_le_bytes()).unwrap();
         let about = Recovery { journal: Some(Anchor { position: 2, ..anchor }), ..Recovery::default() };

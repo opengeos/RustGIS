@@ -590,14 +590,15 @@ fn finish_replay(app: &mut RustGisApp) {
             // Restored in full: the notice from `complete_recovery` says so, with nothing to ask.
             if let Some(stopped) = replay.stopped {
                 let step = app.session.registry.get(&stopped.command).map(|spec| tl_raw!(spec.label).trim_end_matches('…').to_string());
+                let reason = tl_raw!(&stopped.reason);
                 // Messages keeps why; the dialog says only what to do again.
                 let (notice, shown) = match &step {
                     Some(step) => (
-                        fmt("Changes from “{step}” on weren't restored: {reason}.", &[("step", step), ("reason", &stopped.reason)]),
+                        fmt("Changes from “{step}” on weren't restored: {reason}.", &[("step", step), ("reason", reason)]),
                         fmt("Changes before “{step}” are back. Do that step and any after it again.", &[("step", step)]),
                     ),
                     None => (
-                        fmt("The last changes weren't restored: {reason}. Do your last changes again.", &[("reason", &stopped.reason)]),
+                        fmt("The last changes weren't restored: {reason}. Do your last changes again.", &[("reason", reason)]),
                         tl!("Your last changes are missing. Do them again.").to_string(),
                     ),
                 };
