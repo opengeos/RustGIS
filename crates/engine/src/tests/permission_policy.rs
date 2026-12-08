@@ -2955,6 +2955,11 @@ fn permission_policy_full_access_save_over_another_file_asks() {
     {
         let link = dir.join("gone.rgis");
         std::os::unix::fs::symlink(dir.join("nowhere.rgis"), &link).unwrap();
+        // A name a project can't take is refused as such, a broken link there or not (#4044).
+        let shp_link = dir.join("broken.shp");
+        std::os::unix::fs::symlink(dir.join("nowhere.shp"), &shp_link).unwrap();
+        let error = s.run_scoped(standalone.clone(), &Call::command("project.saveAs", json!({"path": shp_link}))).unwrap_err();
+        assert!(error.contains("a project saves to a .rgis file, not a .shp one.") && !error.contains("couldn't resolve"), "{error}");
         let mut stored = world();
         stored.path = Some(link);
         let error = stored.run_scoped(standalone.clone(), &Call::command("project.save", json!({}))).unwrap_err();
@@ -3023,6 +3028,11 @@ fn permission_policy_full_access_refusal_names_a_protected_file() {
     std::fs::write(&there, "{}").unwrap();
     let error = s.run_scoped(outside_agent(AssistantAccess::Full), &Call::command("project.saveAs", json!({"path": there}))).unwrap_err();
     assert!(error.contains("there.rgis is in, or links into, RustGIS's own settings") && !error.contains("exists"), "{error}");
+    // A name a project can't take is refused as such there too, as anywhere else (#4044).
+    let error = s
+        .run_scoped(outside_agent(AssistantAccess::Full), &Call::command("project.saveAs", json!({"path": protected.join("atlas.shp")})))
+        .unwrap_err();
+    assert!(error.contains("was not run: a project saves to a .rgis file, not a .shp one.") && !error.contains("links into"), "{error}");
     // A raster there isn't offered "qgisStyle": false, which would still be refused.
     let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data");
     let dem = protected.join("dem.tif");

@@ -1474,13 +1474,14 @@ pub(crate) fn saved_file(path: PathBuf) -> PathBuf {
 fn saved_place(input: &super::InputContext<'_>, inputs: &mut super::Inputs, named: PathBuf) {
     use super::Unlisted;
     let path = saved_file(named.clone());
-    inputs.file_given = Some(path.clone());
     // A name a project can't take is refused as such, whatever is on disk: the save refuses it too.
     // Every refusal here is decided without the disk: the policy gives it below Full access too.
+    // No file is given for it, so its place (protected, a broken link) doesn't replace the reason.
     if let Err(refused) = project_path(named) {
         inputs.unlisted = Unlisted::Refused(refused);
         return;
     }
+    inputs.file_given = Some(path.clone());
     // The browser binds no files (the policy holds none back there): its disk isn't probed.
     if cfg!(target_arch = "wasm32") {
         inputs.file_places = Some(vec![path]);

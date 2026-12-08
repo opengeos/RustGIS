@@ -9971,6 +9971,8 @@ mod tests {
         assert_eq!(super::raster_file_places(&tif, 10).unwrap(), expected);
         // Five entries: past a limit of four, nothing is listed, and the folder is the reason.
         assert_eq!(super::raster_file_places(&tif, 4), Err(crate::cmd::Unlisted::LargeFolder(dir.clone())));
+        // A folder that can't be read keeps the generic reason.
+        assert_eq!(super::raster_file_places(&dir.join("absent").join("dem.tif"), 10), Err(crate::cmd::Unlisted::Unknown));
         assert!(super::native_raster(&tif) && !super::native_raster(&dir.join("map.pdf")));
         // A final capital sigma lowers the same in the raster's name and its sidecar's.
         let greek = dir.join("ΟΣ.png");
@@ -10026,6 +10028,28 @@ mod tests {
         assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
         std::fs::remove_file(dir.join("sites.qml")).unwrap();
         assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A raster in a folder too large to list keeps that reason over the QGIS style's: leaving the
+    /// style unread wouldn't let its files be listed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_large_folder_is_add_datas_reason_over_a_style() {
+        use crate::cmd::InputSource;
+        let dir = std::env::temp_dir().join(format!("rustgis-large-folder-style-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tif = dir.join("dem.tif");
+        std::fs::write(&tif, "x").unwrap();
+        std::fs::write(dir.join("dem.qml"), "<qgis/>").unwrap();
+        // Folders, not files: the entries count, and folders are quicker to make.
+        for i in 0..super::RASTER_FOLDER_LISTED {
+            std::fs::create_dir(dir.join(format!("d{i}"))).unwrap();
+        }
+        let s = Session::new(crate::Project::default());
+        let inputs = super::add_data_inputs(&s.input_context(), &json!({"path": tif})).unwrap();
+        assert_eq!(inputs.unlisted, crate::cmd::Unlisted::LargeFolder(dir.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
