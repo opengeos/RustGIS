@@ -66,6 +66,9 @@ struct Class {
     /// The class's name as written (a missing one is "Default", as the reader takes it).
     #[serde(default)]
     name: Option<serde_json::Value>,
+    /// The class's expressions by feature, as written, to count those a reader drops for length.
+    #[serde(default)]
+    by: Option<serde_json::Value>,
     #[serde(default)]
     moved: MoveCount,
     #[serde(default)]
@@ -97,6 +100,9 @@ struct Labels {
     /// The Default class's name as written.
     #[serde(default)]
     name: Option<serde_json::Value>,
+    /// The Default class's expressions by feature, as written.
+    #[serde(default)]
+    by: Option<serde_json::Value>,
     #[serde(default)]
     moved: MoveCount,
     #[serde(default)]
@@ -284,6 +290,20 @@ impl ClassLosses {
     }
 }
 
+/// Expressions in a label class's `by` object past the length a reader keeps, which it drops.
+fn dropped_expressions(by: Option<&serde_json::Value>) -> usize {
+    let Some(fields) = by.and_then(serde_json::Value::as_object) else { return 0 };
+    ["text", "size", "color", "angle"]
+        .into_iter()
+        .filter(|name| {
+            fields
+                .get(*name)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() > rustgis_data::query::MAX_LEN)
+        })
+        .count()
+}
+
 /// Count what the raw layers hold against what the read labels kept; one notice per kind, each
 /// naming the item read (`name`) and what it was (`what`: "the project", "the map file", ...).
 fn count<'a>(
@@ -296,12 +316,13 @@ fn count<'a>(
     let mut classes = ClassLosses::default();
     let (mut moves, mut callouts, mut offsets, mut flags, mut squares, mut stretches) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut guides, mut weights, mut clearances, mut duplicates) = (0usize, 0usize, 0usize, 0usize);
-    let (mut obstacles, mut stacks, mut least) = (0usize, 0usize, 0usize);
+    let (mut obstacles, mut stacks, mut least, mut expressions) = (0usize, 0usize, 0usize, 0usize);
     let mut diagrams = rustgis_map::diagram::DiagramAudit::default();
     for layer in raw {
         diagrams = diagrams.plus(layer.diagram);
         let labels = &layer.labels;
         classes.add(labels);
+        expressions = expressions.saturating_add(dropped_expressions(labels.by.as_ref()));
         moves = moves.saturating_add(labels.moved.0);
         callouts = callouts.saturating_add(usize::from(adjusted_callout(labels.callout.as_ref())));
         offsets = offsets.saturating_add(usize::from(adjusted_line_offset(labels.line_offset.as_ref())));
@@ -317,6 +338,7 @@ fn count<'a>(
         guides = guides.saturating_add(usize::from(dropped_guide(labels.guide.as_ref())));
         stretches = stretches.saturating_add(usize::from(adjusted_stretch(labels.stretch.as_ref())));
         for class in &labels.classes {
+            expressions = expressions.saturating_add(dropped_expressions(class.by.as_ref()));
             moves = moves.saturating_add(class.moved.0);
             callouts = callouts.saturating_add(usize::from(adjusted_callout(class.callout.as_ref())));
             offsets = offsets.saturating_add(usize::from(adjusted_line_offset(class.line_offset.as_ref())));
@@ -379,6 +401,12 @@ fn count<'a>(
     }
     if stretches > 0 {
         messages.push(format!("{name}: {stretches} label stretch setting(s) out of range or not a number adjusted while opening {what}"));
+    }
+    if expressions > 0 {
+        messages.push(format!(
+            "{name}: {expressions} label expression(s) longer than {} characters dropped while opening {what}",
+            rustgis_data::query::MAX_LEN
+        ));
     }
     if classes.cut > 0 {
         messages.push(format!(
