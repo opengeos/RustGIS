@@ -1673,6 +1673,29 @@ mod tests {
     }
 
     #[test]
+    fn calculate_field_limits_the_columns_scanned_for_reduced_admission() {
+        let mut s = session(64 << 10);
+        let layer = &mut s.map_mut().layers[0];
+        let score = layer.dataset.ensure_field("score", FieldType::Double);
+        for n in 1..=5 {
+            let field = layer.dataset.ensure_field(&format!("n{n}"), FieldType::Integer);
+            layer.dataset.features.set_value(0, field, Value::Int(n));
+        }
+        let before = layer.dataset.features.clone();
+        let held = s.undo_memory.held(&s.project, &[], &[]);
+        let usable = held + (16 << 10);
+        assert!(held + s.undo_memory.rows_bytes(&before) > usable);
+        s.undo_memory.memory = Some((usable * 4).div_ceil(3));
+        s.undo_memory.limit = 1 << 30;
+        let params = |expression| json!({"layer": "rows", "field": "score", "expression": expression});
+        let err = s.run("edit.calculateField", &params("n1 + n2 + n3 + n4 + n5")).unwrap_err();
+        assert!(err.contains("the edit copies its rows"), "{err}");
+        assert!(s.map().layers[0].dataset.features.shares(&before));
+        s.run("edit.calculateField", &params("n1 + n2 + n3 + n4 + n1")).unwrap();
+        assert_eq!(s.map().layers[0].dataset.features.value(0, score), &Value::Float(11.0));
+    }
+
+    #[test]
     fn calculate_field_admits_the_selection_at_read_landing() {
         use crate::cmd::reads::{read_ahead, read_land};
         use rustgis_analysis::control::Control;

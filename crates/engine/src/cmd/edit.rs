@@ -2327,12 +2327,15 @@ pub(crate) fn layer_calculation_bytes(
 fn calculation_scratch(ds: &Dataset, text: &str, below: u64) -> rustgis_data::Result<Option<usize>> {
     use rustgis_data::query::{Expr, Var, parse_fields};
 
+    // Limit full column scans on the thread admitting the calculation.
+    const MAX_NUMERIC_FIELDS: usize = 4;
+
     fn numeric(e: &Expr, fields: &mut std::collections::BTreeSet<usize>, measure: &mut Option<rustgis_data::Measure>) -> bool {
         match e {
             Expr::Lit(Value::Null | Value::Int(_) | Value::Float(_) | Value::Bool(_)) => true,
             Expr::Field(field) => {
                 fields.insert(*field);
-                true
+                fields.len() <= MAX_NUMERIC_FIELDS
             }
             Expr::Var(Var::RowNumber | Var::Id) => true,
             Expr::Var(Var::Measure(kind, _)) => {
