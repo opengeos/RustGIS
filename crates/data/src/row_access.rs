@@ -385,11 +385,6 @@ impl Features {
         self.table.column_write_bytes(field, measure)
     }
 
-    /// Geometry chunks, for bounding scratch that processes one geometry at a time.
-    pub fn geometry_pieces(&self) -> impl Iterator<Item = crate::Piece> + '_ {
-        self.table.geometry_pieces()
-    }
-
     /// Adds a column after the last, holding `value` in every row (Add Field): one new column,
     /// nothing else changed or copied.
     pub fn add_column(&mut self, value: Value) {

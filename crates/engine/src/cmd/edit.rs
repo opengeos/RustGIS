@@ -2301,7 +2301,7 @@ pub(crate) fn calculation_bytes(
     if ds.fields.get(field)?.ty == FieldType::Text {
         return None;
     }
-    let scratch = calculation_scratch(ds, ps(p, "expression")?.trim(), budget)?;
+    let scratch = calculation_scratch(ds, ps(p, "expression")?.trim())?;
     let n = selection.filter(|rows| !rows.is_empty()).map_or(ds.features.len(), |rows| rows.len());
     let buffer = |item: usize| crate::undo_memory::block(n.saturating_mul(item));
     let rows = buffer(size_of::<usize>());
@@ -2315,9 +2315,8 @@ pub(crate) fn calculation_bytes(
 }
 
 /// Check the expression tree without running the area validation pass. The evaluator borrows or
-/// copies fixed-width values here. An area measurement can copy one geometry for projection and
-/// can hold two ring-step buffers, each with one entry the size of a coordinate per vertex.
-fn calculation_scratch(ds: &Dataset, text: &str, budget: &mut crate::undo_memory::Budget) -> Option<usize> {
+/// copies fixed-width values. Measurements process one geometry at a time.
+fn calculation_scratch(ds: &Dataset, text: &str) -> Option<usize> {
     use rustgis_data::query::{Expr, Var, parse_fields};
 
     fn numeric(e: &Expr, fields: &mut std::collections::BTreeSet<usize>, measures: &mut bool) -> bool {
@@ -2363,7 +2362,8 @@ fn calculation_scratch(ds: &Dataset, text: &str, budget: &mut crate::undo_memory
         }
     }
     Some(if measures {
-        ds.features.geometry_pieces().map(|piece| budget.piece_bytes(&piece)).max().unwrap_or(0).saturating_mul(3)
+        let reproject = ds.coord_crs() != rustgis_data::raster::Crs::LonLat;
+        ds.features.rows().filter_map(|row| row.geometry()).map(|g| g.wgs84_measure_scratch_bytes(reproject)).max().unwrap_or(0)
     } else {
         0
     })

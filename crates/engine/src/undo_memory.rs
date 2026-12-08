@@ -649,7 +649,7 @@ impl Budget {
         undo: &mut Vec<Step>,
         redo: &mut Vec<Step>,
         copy: u64,
-        alongside_history: Option<u64>,
+        alongside_history: impl FnOnce(&mut Self) -> Option<u64>,
         state: u64,
     ) -> Result<(Option<Aside>, u64), NoRoom> {
         let Some(memory) = self.memory else { return Ok((None, copy)) };
@@ -666,23 +666,22 @@ impl Budget {
         let fits = |held: u64, bytes: u64| {
             planned(held, bytes) && free.is_none_or(|free| bytes <= free.saturating_add(before.saturating_sub(held)).saturating_sub(margin))
         };
-        // Calculate Field's temporary buffers don't go through the history release hook. Use
-        // its narrower estimate when it fits beside history. Count a second copy of owned
-        // metadata here: `before` includes the live project's copy, and the snapshot owns another.
-        if let Some(bytes) = alongside_history.map(|bytes| bytes.saturating_add(live_buffers as u64))
-            && bytes < copy
+        if fits(before, copy) {
+            return Ok((None, copy));
+        }
+        // Calculate Field's temporary buffers don't go through the history release hook.
+        // Count a second copy of the owned metadata for its snapshot.
+        let smaller = alongside_history(self).map(|bytes| bytes.saturating_add(live_buffers as u64)).filter(|&bytes| bytes < copy);
+        if let Some(bytes) = smaller
             && fits(before, bytes)
         {
             return Ok((None, bytes));
         }
-        if fits(before, copy) {
-            return Ok((None, copy));
-        }
         let open = self.held_with_live_buffers(live, &[], &[], live_buffers);
         if !fits(open, copy) {
-            // Said by what refuses it: the memory RustGIS plans to use, or what is free now.
-            let free = if planned(open, copy) { free } else { None };
-            return Err(NoRoom { held: open.saturating_add(running), usable, free });
+            let held = if smaller.is_some() { before } else { open };
+            let free = if planned(held, smaller.unwrap_or(copy)) { free } else { None };
+            return Err(NoRoom { held: held.saturating_add(running), usable, free, calculation: smaller });
         }
         // The largest copy that fits beside everything held now.
         let room = usable.saturating_sub(before.saturating_add(running));
@@ -730,6 +729,7 @@ impl Budget {
         self.private_bytes(&features.pieces().collect(), &mut HashSet::new()) as u64
     }
 
+    /// Cached allocation size of a shared chunk, including heap storage owned by its cells.
     pub(crate) fn piece_bytes(&mut self, key: &Piece) -> usize {
         self.estimates
             .entry(key.id())
@@ -790,6 +790,8 @@ pub(crate) struct NoRoom {
     pub(crate) held: u64,
     pub(crate) usable: u64,
     pub(crate) free: Option<u64>,
+    /// Calculation peak tried with history still present.
+    pub(crate) calculation: Option<u64>,
 }
 
 /// A background edit's copy, counted as held while it runs ([`Budget::reserve`]).
@@ -1689,6 +1691,54 @@ mod tests {
             assert!(features(&s).shares(&before));
             s.run("edit.redo", &json!({})).unwrap();
             assert_eq!(features(&s).value(0, 1), &Value::Float(2.5));
+        }
+    }
+
+    #[test]
+    fn calculate_field_preserves_undo_history_with_the_smaller_allowance() {
+        let mut s = session(64 << 10);
+        let field = s.map_mut().layers[0].dataset.ensure_field("score", FieldType::Double);
+        s.undo_memory.limit = 1 << 30;
+        s.run("edit.setValue", &json!({"layer": "rows", "row": 0, "field": "score", "value": 4.0})).unwrap();
+        let held = s.undo_memory.held(&s.project, &s.undo, &s.redo);
+        s.undo_memory.memory = Some(((held + (16 << 10)) * 4).div_ceil(3) + 4);
+        s.run("edit.calculateField", &json!({"layer": "rows", "field": "score", "expression": "score + 2"})).unwrap();
+        assert_eq!(s.undo_depth(), 2);
+        assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Float(6.0));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Float(4.0));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Null);
+    }
+
+    #[test]
+    fn calculate_field_accounts_for_nested_full_turn_ring_scratch() {
+        use rustgis_data::Geometry;
+        use rustgis_geom::Coord;
+
+        for longitude in [180.0, 10.0] {
+            let mut s = session(1 << 20);
+            let layer = &mut s.map_mut().layers[0];
+            layer.dataset.geometry_type = GeometryType::Polygon;
+            let field = layer.dataset.ensure_field("score", FieldType::Double);
+            let latitudes = (0..2048).map(|i| -90.0 + 180.0 * f64::from(i) / 2047.0);
+            let ring =
+                latitudes.clone().map(|y| Coord::new(-longitude, y)).chain(latitudes.rev().map(|y| Coord::new(longitude, y))).collect();
+            layer.dataset.features.set_geometry(0, Some(Geometry::Polygon(vec![vec![ring]])));
+            let held = s.undo_memory.held(&s.project, &[], &[]);
+            // 230 KiB fits the previous three-times-chunk allowance (~192 KiB), but not
+            // the 288 KiB of simultaneously live buffers the full-turn ring can allocate.
+            s.undo_memory.memory = Some(((held + (230 << 10)) * 4).div_ceil(3) + 4);
+            let p = json!({"layer": "rows", "field": "score", "expression": "$perimeter"});
+            if longitude == 180.0 {
+                let err = s.run("edit.calculateField", &p).unwrap_err();
+                assert!(err.contains("working memory for the calculation"), "{err}");
+                assert_eq!(s.map().layers[0].dataset.features.value(0, field), &Value::Null);
+                assert_eq!(s.undo_depth(), 0);
+            } else {
+                s.run("edit.calculateField", &p).unwrap();
+                assert!(s.map().layers[0].dataset.features.value(0, field).as_f64().unwrap() > 0.0);
+            }
         }
     }
 

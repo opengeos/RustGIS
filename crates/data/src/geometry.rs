@@ -237,6 +237,23 @@ impl Geometry {
         }
     }
 
+    /// Upper bound for measuring this shape, including the transformed copy when needed.
+    /// Rings are processed in sequence, so only the largest ring's scratch is needed.
+    pub fn wgs84_measure_scratch_bytes(&self, reproject: bool) -> usize {
+        use crate::{columns::CellBytes, memory::allocation_block};
+        let projection = if reproject { self.heap_bytes(&allocation_block) } else { 0 };
+        let rings = match self {
+            Geometry::Polygon(polys) => polys
+                .iter()
+                .flatten()
+                .map(|ring| rustgis_geom::wgs84_ring_scratch_bytes(ring, reproject, allocation_block))
+                .max()
+                .unwrap_or(0),
+            _ => 0,
+        };
+        projection.saturating_add(rings)
+    }
+
     pub fn coord_count(&self) -> usize {
         let mut n = 0;
         self.for_each_coord(|_| n += 1);
