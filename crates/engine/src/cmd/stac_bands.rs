@@ -140,6 +140,9 @@ mod desktop {
         if given(p, "index") {
             return Err("index is for stac.addIndex (stac.addBands takes a combination, or red, green and blue)".into());
         }
+        if given(p, "formula") {
+            return Err("formula is for stac.addIndex (stac.addBands takes a combination, or red, green and blue)".into());
+        }
         // The three bands: a combination, or the three named.
         let named = ["red", "green", "blue"].map(|k| text(p, k)).into_iter().collect::<Result<Vec<_>, _>>()?;
         let named: [Option<&str>; 3] = named.try_into().map_err(|_| "red, green and blue are names".to_string())?;
@@ -1124,6 +1127,8 @@ mod tests {
         assert!(
             super::bands_work(&s, &with(json!({}), "index", json!("ndvi"))).err().is_some_and(|e| e.contains("index is for stac.addIndex"))
         );
+        let formula = super::bands_work(&s, &with(json!({}), "formula", json!("nir / red"))).err();
+        assert!(formula.is_some_and(|e| e.contains("formula is for stac.addIndex")));
         for k in ["combination", "red", "green", "blue"] {
             let err = super::index_work(&s, &with(json!({"index": "ndvi"}), k, json!("red"))).err();
             assert!(err.is_some_and(|e| e.contains(&format!("{k} is for stac.addBands"))), "{k}");
