@@ -148,9 +148,11 @@ pub(crate) fn open_for(ctx: &egui::Context, salt: &str, offer: Offer, current: &
 /// catalog doesn't list (a newer RustGIS's) is kept as it was.
 fn canonical(codes: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    // Linear in the codes, however many a preference holds: the window asks for this every frame.
+    let mut seen = std::collections::HashSet::new();
     for code in codes {
         let code = crs_search::lookup(code).map_or(code.as_str(), |f| f.code.as_str());
-        if !is_listed(&out, code) {
+        if seen.insert(code.to_ascii_lowercase()) {
             out.push(code.to_string());
         }
     }
@@ -563,9 +565,15 @@ fn left(ui: &mut Ui, st: &mut Explorer, list: &Arc<Vec<&'static Found>>, no_degr
         }
     });
     if list.is_empty() && st.favorites_only {
-        // Nothing starred yet, or the search and the other filters leave none of them.
-        let note =
-            if st.favorites.is_empty() { tl!("No favourites yet. Star a system to keep it here.") } else { tl!("No favourite matches.") };
+        // Nothing starred yet, none this catalog lists (a newer RustGIS's), or the search and the other
+        // filters leave none of them.
+        let note = if st.favorites.is_empty() {
+            tl!("No favourites yet. Star a system to keep it here.")
+        } else if st.favorites.iter().all(|c| crs_search::lookup(c).is_none()) {
+            tl!("Your favourites aren't in this version's catalog.")
+        } else {
+            tl!("No favourite matches.")
+        };
         ui.label(egui::RichText::new(note).size(11.0).color(t.text_dim));
     }
     // A short list is drawn whole, so every row is a control that stays; a long one only the rows in view.
@@ -623,8 +631,9 @@ fn draw_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, found: &'static Found, h
             ui.spacing_mut().item_spacing.x = 4.0;
             let starred = is_listed(&st.favorites, &found.code);
             let label = if starred { tl!("Remove from Favourites") } else { tl!("Add to Favourites") };
-            // Named with the system, so a screen reader tells one star from another.
-            let name = crate::i18n::fmt("{action}: {code}", &[("action", label), ("code", &found.code)]);
+            // Named with the system, so a screen reader tells one star from another, and reporting
+            // whether it is on, as a toggle does elsewhere.
+            let name = crate::i18n::fmt("{action}: {code}", &[("action", tl!("Favourite")), ("code", &found.code)]);
             if star_button(ui, starred, t, label, &name, height) {
                 st.toggled = Some(found.code.clone());
             }
@@ -676,8 +685,8 @@ fn paint_star(painter: &egui::Painter, center: Pos2, radius: f32, on: bool, colo
     }
 }
 
-/// A star button `height` tall, `hover` on hover and named `name` for screen readers (what it does
-/// changes with the star, so no state is reported besides); whether it was clicked.
+/// A star button `height` tall, `hover` on hover and named `name` for screen readers, which also
+/// hear whether it is on; whether it was clicked.
 fn star_button(ui: &mut Ui, on: bool, t: &Tokens, hover: &str, name: &str, height: f32) -> bool {
     let (rect, r) = ui.allocate_exact_size(vec2(20.0, height), Sense::click());
     let color = if on { t.amber } else { t.text_dim };
@@ -685,7 +694,7 @@ fn star_button(ui: &mut Ui, on: bool, t: &Tokens, hover: &str, name: &str, heigh
         ui.painter().rect_filled(rect, 4.0, t.hover);
     }
     paint_star(ui.painter(), rect.center(), 7.5, on, color);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
     r.on_hover_text(hover).clicked()
 }
 
@@ -1249,24 +1258,29 @@ mod tests {
 
     #[test]
     fn a_row_star_and_the_cards_button_star_and_unstar_a_system_and_a_star_leaves_the_list_as_it_is() {
-        use egui_kittest::kittest::Queryable;
+        use egui_kittest::kittest::{NodeT, Queryable};
         let mut h = window_on("projectProperties", Offer::All, "", vec2(1400.0, 900.0));
         h.run_steps(4);
         let first = rows_first_code(&h);
         // Each star is named with its system, so a screen reader tells them apart.
         let other = load(&h.ctx).found.and_then(|(_, list)| list.get(1).map(|f| f.code.clone())).unwrap();
         assert_ne!(first, other);
-        h.get_by_label(&format!("Add to Favourites: {other}")).click();
+        let label = format!("Favourite: {other}");
+        let starred = |h: &egui_kittest::Harness<'static, crate::RustGisApp>| {
+            h.get_by_label(&label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+        };
+        assert!(!starred(&h), "not starred yet");
+        h.get_by_label(&label).click();
         h.run_steps(4);
         assert_eq!(h.state().ui.favorite_crs, [other.as_str()]);
-        assert!(h.query_by_label(&format!("Remove from Favourites: {other}")).is_some());
+        assert!(starred(&h), "the star reports that it is on");
         assert_eq!(rows_first_code(&h), first, "the row stays where it was under the pointer");
         // The next filter ranks it first.
         h.get_by_label(other.split(':').next().unwrap()).click();
         h.run_steps(4);
         let ranked_first = rows_first_code(&h);
         assert_eq!(ranked_first, other, "a starred system comes first once the list is made again");
-        h.get_by_label(&format!("Remove from Favourites: {other}")).click();
+        h.get_by_label(&label).click();
         h.run_steps(4);
         assert!(h.state().ui.favorite_crs.is_empty(), "the row's star took it off");
         // The card's button, for the chosen system.
@@ -1316,6 +1330,11 @@ mod tests {
         store(&h.ctx, state);
         h.run_steps(4);
         assert!(h.query_by_label("No favourite matches.").is_some());
+        // Saved by a newer RustGIS and not in this catalog: the note says so, not that a search missed.
+        h.state_mut().ui.favorite_crs = vec!["EPSG:99999999".to_string()];
+        h.run_steps(4);
+        assert!(h.query_by_label("Your favourites aren't in this version's catalog.").is_some());
+        assert!(h.query_by_label("No favourite matches.").is_none());
     }
 
     #[test]
