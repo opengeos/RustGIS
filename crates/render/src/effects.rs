@@ -211,8 +211,8 @@ pub(crate) struct DisplacedGroups {
     /// its style (in `styles`) and whether it is selected. 12 bytes a point; a style is kept once
     /// for points that share one of the latest few kept ([`DISPLACED_STYLE_LOOKBACK`]).
     points: Vec<(u32, u32, bool)>,
-    /// The points' styles: symbol, marks and turn (radians).
-    styles: Vec<(Symbol, Vec<LineStroke>, f32)>,
+    /// The points' styles: symbol, marks, turn (radians) and the size laid out by (points).
+    styles: Vec<(Symbol, Vec<LineStroke>, f32, f32)>,
 }
 
 /// How many of the latest styles a point's is looked for among before it is kept anew: a layer
@@ -222,15 +222,16 @@ const DISPLACED_STYLE_LOOKBACK: usize = 16;
 impl DisplacedGroups {
     /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates, as
     /// [`ClusterGroups::add`] does: each point that joins another is left out of `rows`, to be
-    /// drawn displaced. `style` gives a row's symbol, marks and turn, `selected` whether it is
-    /// selected. Returns the rows left out, ascending.
+    /// drawn displaced. `style` gives a row's symbol, marks, turn and the size it is laid out by
+    /// (its symbol's in the view shown), `selected` whether it is selected. Returns the rows left
+    /// out, ascending.
     pub fn add(
         &mut self,
         geoms: &[Option<&Geometry>],
         rows: &mut [bool],
         distance: f64,
         plane: Option<&rustgis_map::projection::Flat>,
-        style: impl Fn(usize) -> (Symbol, Vec<LineStroke>, f32),
+        style: impl Fn(usize) -> (Symbol, Vec<LineStroke>, f32, f32),
         selected: impl Fn(usize) -> bool,
     ) -> Vec<usize> {
         if self.grouping.is_none() {
@@ -319,9 +320,9 @@ impl DisplacedGroups {
         let (sin, cos) = turn.sin_cos();
         let (w, h) = (pm.width() as f32, pm.height() as f32);
         // The largest symbol of all, for a group's reach before its layout is worked out.
-        let largest = self.styles.iter().map(|(s, ..)| f64::from(s.size).max(0.0)).fold(0.0, f64::max);
+        let largest = self.styles.iter().map(|(.., size)| f64::from(*size).max(0.0)).fold(0.0, f64::max);
         // How far any point's marks reach beyond its place (points), offsets and outlines included.
-        let marks = self.styles.iter().map(|(s, m, _)| crate::point_marks::reach(s, m)).fold(0.0, f32::max);
+        let marks = self.styles.iter().map(|(s, m, ..)| crate::point_marks::reach(s, m)).fold(0.0, f32::max);
         // Rings' outlines by their radius in pixels.
         let mut rings: std::collections::HashMap<u32, Option<tiny_skia::Path>> = std::collections::HashMap::new();
         for (k, g) in groups.iter().enumerate().filter(|(_, g)| g.count > 1) {
@@ -347,7 +348,7 @@ impl DisplacedGroups {
             let members: Vec<&(u32, u32, bool)> =
                 order.get(from..from + g.count as usize).unwrap_or_default().iter().filter_map(|i| self.points.get(*i)).collect();
             let style = |p: &(u32, u32, bool)| self.styles.get(p.1 as usize);
-            let side = members.iter().filter_map(|p| style(p)).map(|(s, ..)| f64::from(s.size).max(0.0)).fold(0.0, f64::max);
+            let side = members.iter().filter_map(|p| style(p)).map(|(.., size)| f64::from(*size).max(0.0)).fold(0.0, f64::max);
             let layout = rustgis_map::effects::displaced_layout(members.len(), side, centre, gap, d.placement);
             let at = |(dx, dy): (f64, f64)| {
                 let (dx, dy) = (dx as f32 * place, dy as f32 * place);
@@ -390,7 +391,7 @@ impl DisplacedGroups {
                 let _ = crate::draw_marker(pm, x, y, &s, 1.0, None, ppp);
             }
             for (p, off) in members.iter().zip(&layout.offsets) {
-                let Some((sym, marks, turn)) = style(p) else { continue };
+                let Some((sym, marks, turn, _)) = style(p) else { continue };
                 let (px, py) = at(*off);
                 // Only one near enough the picture to reach a label, as the layer's other points:
                 // one further off keeps no label off, and would take the frame's room for obstacles

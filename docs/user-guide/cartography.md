@@ -1197,7 +1197,9 @@ its own symbol, size, marks and turn; its label and diagram stay at its own plac
 Clicking a displaced point's symbol identifies or selects that point, as a selection rectangle
 reaching it does, and a selected point is ringed where it is drawn; selecting by a drawn outline or
 a radius goes by where the points lie. The places are on the page, so they stay upright when the map
-turns, and grow with the layer's symbols at a reference scale. A layer read in parts groups as
+turns, and grow with the layer's symbols at a reference scale. On a tilted map they are grouped
+and laid out at the scale the map shows, its display filters and symbol sizes by `@map_scale`
+included, as a click finds them, nearer and farther alike. A layer read in parts groups as
 clusters do: a point alone in its part that a later part's point joins is drawn both at its place
 and in its group, and a click reaches it in its group. A QGIS style with a renderer of its own, or a
 heat map, imported onto the layer takes the displacement's place (said). The **Displacement** menu

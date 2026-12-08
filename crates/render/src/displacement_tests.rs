@@ -218,6 +218,80 @@ fn a_tilted_view_draws_the_places_where_a_click_finds_them() {
     }
 }
 
+/// A tilted view of the map, 10 m a pixel at its middle.
+fn tilted() -> View {
+    View { camera: Camera { pitch: 60.0, ..view(10.0).camera }, ..view(10.0) }
+}
+
+/// Two points together near the bottom of a tilted view (a band nearer the eye, drawn at a finer
+/// scale than the view's), laid out as the view shown lays them out: each place a click there
+/// finds, and the view shows its symbol at.
+fn tilted_places_match(m: &mut Map, size: f64) {
+    let v = tilted();
+    m.camera = v.camera;
+    let scale = m.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+    let own = m.layers[0].symbol(0);
+    let layout = displaced_layout(2, size, 0.0, 40.0, Placement::Ring);
+    let r = render(m, &v).unwrap();
+    let (u, w) = m.camera.ground_px(near_the_eye());
+    for (i, off) in layout.offsets.iter().enumerate() {
+        let p = m.camera.ground_to_map(u + off.0, w + off.1);
+        assert_eq!(m.hits_at(p, 1.0, scale, |_| true, false, 10), vec![(m.layers[0].id, i)], "{i}");
+        let (sx, sy) = v.camera.to_screen(p, 200.0, 200.0);
+        let c = at(&r, (sx - 100.0, sy - 100.0));
+        assert!(like(c, own.fill), "{i} at {off:?}, shown at {:?}: {c:?}", (sx, sy));
+    }
+}
+
+/// Where the bottom of [`tilted`]'s view shows, on the map.
+fn near_the_eye() -> Coord {
+    tilted().camera.to_map(100.0, 150.0, 200.0, 200.0)
+}
+
+/// Two points together at [`near_the_eye`], displaced by `d`.
+fn pair_near_the_eye(d: Displacement) -> Map {
+    let mut m = Map::new("Map");
+    m.basemap = rustgis_map::Basemap::Blank;
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..2 {
+        ds.push(Some(Geometry::Point(rustgis_geom::merc_to_lonlat(near_the_eye()))), vec![Value::Int(i)]);
+    }
+    let id = m.add_dataset(ds);
+    if let Some(l) = m.layer_mut(id) {
+        l.aggregation = Some(Aggregation { displacement: Some(d), ..Aggregation::bins(true, 24.0) });
+    }
+    m
+}
+
+#[test]
+fn a_tilted_view_lays_out_symbols_sized_by_the_scale_as_shown() {
+    // A size by `@map_scale`: 10 points at the view's scale, much larger in a band drawn finer
+    // (about 43 at the band's 1:29,757 to the view's 1:35,714).
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
+    let mut m = pair_near_the_eye(d);
+    let scale = m.ground_res_at(&tilted().camera) / rustgis_geom::PIXEL_M;
+    let finer = vec![format!("{scale} / @map_scale"); 8].join(" * ");
+    m.layers[0].symbol_by.size = Some(format!("10 * {finer}"));
+    tilted_places_match(&mut m, 10.0);
+}
+
+#[test]
+fn a_tilted_view_groups_the_points_its_scale_shows() {
+    // A display filter keeping only the first point applies to a band drawn finer than the view,
+    // not to the view shown: both points are grouped and drawn apart, as a click finds them.
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
+    let mut m = pair_near_the_eye(d);
+    let scale = m.ground_res_at(&tilted().camera) / rustgis_geom::PIXEL_M;
+    m.layers[0].display_filters = vec![rustgis_map::effects::DisplayFilter {
+        name: "near".into(),
+        min_scale: Some(scale * 0.9),
+        max_scale: None,
+        where_: "n = 0".into(),
+    }];
+    let size = f64::from(m.layers[0].symbol(0).size);
+    tilted_places_match(&mut m, size);
+}
+
 #[test]
 fn on_the_globe_a_click_finds_a_displaced_point_where_it_is_drawn() {
     // Two points together at 45°E, seen from over (0, 0): their places are laid out on the screen

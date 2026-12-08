@@ -6549,8 +6549,11 @@ fn render_frame(
             let chunk_style_env = style_env.at_row_offset(row_offset);
             let chunk_label_env = label_env.at_row_offset(row_offset);
             // The definition query and the display filters that apply at this scale (a feature draws
-            // only if it matches all of them).
-            let mut rows = layer.drawn_rows_with(scale, &chunk_env);
+            // only if it matches all of them). A tilted view's band groups clusters and displaced
+            // points of those the view shown draws, at its scale, as a click finds them.
+            let grouped = layer.clusters().is_some() || layer.displacement().is_some();
+            let rows_scale = if grouped { label_scale } else { scale };
+            let mut rows = layer.drawn_rows_with(rows_scale, &chunk_env);
             // View clipping: features entirely beyond the distance from the view's centre are left
             // out; one reaching into it (its box's nearest point within the distance) still draws.
             if let Some((centre, d)) = clip {
@@ -6659,9 +6662,13 @@ fn render_frame(
                 // symbol moves: its label and diagram stay at its own place, as QGIS keeps them.
                 let (points, ..) = d.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
+                // Laid out by the symbols' sizes in the view shown, as a click finds them: a tilted
+                // view's band styles them at its own scale (`@map_scale`) to draw them.
+                let shown_styler = matches!(labels_to, Labels::Tilted(..)).then(|| layer.styler_with(chunk_label_env.clone()));
                 let style = |r: usize| {
                     let (sym, strokes) = styler.style(r);
-                    (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r))
+                    let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
+                    (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size)
                 };
                 moved =
                     displaced.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), style, |r| {
