@@ -150,6 +150,8 @@ pub(crate) fn command<P: Part>(app: &mut RustGisApp, params: &Value) -> Result<(
         Some(_) => return Err(tl!("\"detached\" is true or false").to_string()),
     };
     w.asked = (out != w.out).then_some(out);
+    // Asked out again: a close asked for before is off.
+    w.closing &= !out;
     Ok(())
 }
 

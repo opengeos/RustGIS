@@ -1546,6 +1546,8 @@ impl UiState {
         // In a window of its own, the window comes forward instead.
         if let Some(w) = panewindow::index(pane).and_then(|i| self.pane_windows.get_mut(i)).filter(|w| w.out) {
             w.forward = true;
+            // Opened again after a close asked for in the same frame: it comes back as a tab.
+            w.closing = false;
             return;
         }
         if !self.right_open.contains(&pane) {

@@ -644,7 +644,8 @@ plugin's panel) stay in the right pane.
 Opening a pane that is in its window, from the ribbon or Command Search, brings its window forward
 instead of opening a tab, even with no layer selected for Symbology, Labeling or Layer Properties.
 A saved pane set gives no tab to a pane that is in its window. Turning the AI Assistant extension
-off closes its window. In the desktop window the shortcuts with Ctrl (⌘) work as in the app and
+off closes its window. While the File menu is open, the pane windows are hidden, as the right
+pane is. In the desktop window the shortcuts with Ctrl (⌘) work as in the app and
 other keys stay in the window. A modal dialog, a question or the command search comes up in the
 main window, which comes forward; the pane's window waits, greyed, and says why. Which panes are
 out, and where each desktop window was and how large, are kept in your settings, not in the

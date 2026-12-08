@@ -128,14 +128,14 @@ pub(crate) fn close_pane_of(app: &mut RustGisApp, id: &str) -> bool {
     if !id.starts_with("ui.pane.") || id == "ui.pane.window" {
         return false;
     }
+    // Details is the Layer Properties pane on its Source tab (#1803): closing it closes that pane.
+    let id = if id == "ui.pane.details" { "ui.pane.layerProperties" } else { id };
     // In a window of its own: the window closes, and the pane with it.
     if let Some(pane) = crate::panewindow::PANES.iter().map(|(p, _)| *p).find(|p| right_title(*p).1 == id)
         && crate::panewindow::close(app, pane)
     {
         return true;
     }
-    // Details is the Layer Properties pane on its Source tab (#1803): closing it closes that pane.
-    let id = if id == "ui.pane.details" { "ui.pane.layerProperties" } else { id };
     if let Some((pane, ..)) = LEFT_PANES.iter().find(|p| p.3 == id) {
         if app.ui.left == Some(*pane) {
             app.ui.left = None;

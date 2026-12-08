@@ -73,9 +73,15 @@ impl<const I: usize> Part for PaneWindow<I> {
         &app.ui.pane_windows[I]
     }
 
-    /// Only in the desktop interface: the touch one has no right pane's tabs.
+    /// Only in the desktop interface (the touch one has no right pane's tabs), not under the File
+    /// menu's backstage, as the right pane, and not once the pane is closed or its extension off:
+    /// a pane closed is never drawn again, so it loads or asks nothing.
     fn shown(app: &RustGisApp) -> bool {
+        let pane = PANES[I].0;
         app.chrome.is_none()
+            && !app.ui.backstage
+            && !app.ui.pane_windows[I].closing
+            && app.session.extensions().blocks(crate::panes::right_title(pane).1).is_none()
     }
 
     fn project(app: &RustGisApp) -> Option<u64> {

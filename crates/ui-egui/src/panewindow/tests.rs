@@ -280,19 +280,25 @@ fn the_panes_windows_are_read_back_from_the_settings() {
 fn closing_a_pane_in_its_window_closes_the_window_and_leaves_no_tab() {
     let mut h = harness(true);
     run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
-    // A tab's ✕, a script or an assistant closing it.
+    // A tab's ✕, a script or an assistant closing it: the window isn't drawn again.
+    let passes = WINDOWS.with_borrow(|w| w.passes.get(&viewport::<BOOKMARKS>()).copied());
     run(&mut h, "ui.pane.bookmarks", json!({"close": true}));
     assert!(!h.state().ui.pane_out(RightPane::Bookmarks));
     assert_eq!(h.state().ui.right_open, vec![RightPane::History]);
-    let passes = WINDOWS.with_borrow(|w| w.passes.get(&viewport::<BOOKMARKS>()).copied());
-    steps(&mut h);
     assert_eq!(WINDOWS.with_borrow(|w| w.passes.get(&viewport::<BOOKMARKS>()).copied()), passes, "no window");
-    // Opened again, it is a tab, and a later move back is as before.
-    run(&mut h, "ui.pane.bookmarks", Value::Null);
-    assert_eq!(h.state().ui.right, Some(RightPane::Bookmarks));
+    // Closed and asked out again in one frame, it stays out, and comes back later as a tab.
     run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
+    h.state_mut().run("ui.pane.bookmarks", json!({"close": true})).unwrap();
+    run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
+    assert!(h.state().ui.pane_out(RightPane::Bookmarks));
     run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": false}));
     assert!(h.state().ui.right_open.contains(&RightPane::Bookmarks));
+    // Details closes Layer Properties in its window, as it closes its tab.
+    h.state_mut().ui.open_right(RightPane::LayerProperties);
+    run(&mut h, "ui.pane.window", json!({"pane": "LayerProperties", "detached": true}));
+    run(&mut h, "ui.pane.details", json!({"close": true}));
+    assert!(!h.state().ui.pane_out(RightPane::LayerProperties));
+    assert!(!h.state().ui.right_open.contains(&RightPane::LayerProperties));
 }
 
 #[test]
@@ -349,4 +355,20 @@ fn in_the_touch_interface_a_pane_out_from_the_settings_opens_as_a_pane() {
     assert!(!h.state().ui.pane_out(RightPane::Bookmarks));
     h.state_mut().ui.open_right(RightPane::Bookmarks);
     assert_eq!(h.state().ui.right, Some(RightPane::Bookmarks));
+}
+
+#[test]
+fn the_file_menu_hides_the_panes_windows_as_it_does_the_right_pane() {
+    let mut h = harness(true);
+    run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
+    h.state_mut().ui.backstage = true;
+    steps(&mut h);
+    let passes = WINDOWS.with_borrow(|w| w.passes.get(&viewport::<BOOKMARKS>()).copied());
+    steps(&mut h);
+    assert_eq!(WINDOWS.with_borrow(|w| w.passes.get(&viewport::<BOOKMARKS>()).copied()), passes);
+    // Still out: it comes back as the backstage closes.
+    assert!(h.state().ui.pane_out(RightPane::Bookmarks));
+    h.state_mut().ui.backstage = false;
+    steps(&mut h);
+    assert!(WINDOWS.with_borrow(|w| w.passes.get(&viewport::<BOOKMARKS>()).copied()) > passes);
 }
