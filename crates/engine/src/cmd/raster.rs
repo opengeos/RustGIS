@@ -104,7 +104,7 @@ pub fn commands() -> Vec<C> {
             .when(need_raster)
             .params(r#"{"layer"?, "path": "*.acv (a Photoshop curves file of the layer's composite, red, green and blue curves; a channel without a curve is the straight line)"}"#),
         C::new("raster.setDefaultStyle", "Save as Default Raster Style", "Style › Rendering", set_default_style).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(
-            r#"{"fromLayer"?: bool (the active or named layer's colour ramp stretch; the settings apply to every raster added later that would be a grey stretch, opened files and analysis results alike), "layer"?, "ramp"?, "invert"?: bool, "stretch"?: "none"|"minMax"|"percentClip"|"standardDeviation"|"histogramEqualize", "low"?, "high"?: %, "n"?: deviations, "resampling"?: "nearest"|"bilinear", "reset"?: bool (back to the black-to-white grey stretch)}"#,
+            r#"{"fromLayer"?: bool (the active or named layer's colour ramp stretch; the ramp and inversion apply to grey stretches, and stretch and resampling also apply to new file RGB composites), "layer"?, "ramp"?, "invert"?: bool, "stretch"?: "none"|"minMax"|"percentClip"|"standardDeviation"|"histogramEqualize", "low"?, "high"?: %, "n"?: deviations, "resampling"?: "nearest"|"bilinear", "reset"?: bool (back to the black-to-white grey stretch)}"#,
         ),
         C::new("raster.info", "Raster Information", "Data › Information", info).view().when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?}"#),
         C::new("share.exportRaster", "Export Raster", "Data › Information", |s, p| super::exports::write_here(s, p, "share.exportRaster")).export("Export Raster", export_work).view().when(need_exportable).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
@@ -418,9 +418,9 @@ pub(crate) fn add_overlay(s: &mut Session, name: &str, r: raster::Raster, zoom: 
     add_raster_after(s, name, RasterLayer::from_written(r, format!("{name}.tif"), tif), zoom)
 }
 
-/// Sets how rasters added from now on are drawn when they hold a single band of continuous values
-/// (`Session::raster_defaults`): from a layer's colour ramp stretch, from parameters, or both (the
-/// parameters win). With none, it returns the settings as they are.
+/// Sets the defaults for new raster stretches and file RGB composites (`Session::raster_defaults`).
+/// Takes settings from a layer's colour ramp stretch, from parameters, or both (parameters win).
+/// With none, it returns the settings as they are.
 fn set_default_style(s: &mut Session, p: &Value) -> CmdResult {
     let mut d = if b(p, "reset") == Some(true) { RasterDefaults::default() } else { s.raster_defaults.clone() };
     if b(p, "fromLayer") == Some(true) {
@@ -491,7 +491,7 @@ pub(crate) fn add_file_raster(
     zoom: Option<bool>,
     reason: Option<crate::notice_text::NoticeText>,
 ) -> CmdResult {
-    layer.choose_default_rgb();
+    layer.choose_default_rgb(&s.raster_defaults);
     let mut result = add_raster_with_reason(s, name, layer, zoom, reason)?;
     result["rgb"] = Value::Null;
     refresh_file_rgb(s, &mut result);
@@ -535,8 +535,8 @@ fn add_raster_with_reason(
         layer.placement = Some(bbox);
         laid = Some(bbox);
     }
-    // User defaults are for single-band stretch styling. A file's RGB selection
-    // has already been applied and takes precedence.
+    // File RGB styles already have the default stretch and resampling. Other default styles
+    // can take the default ramp when their renderer is a single-band stretch.
     if let Some(d) = layer.data.clone()
         && s.raster_defaults != RasterDefaults::default()
         && layer.style == RasterStyle::default_for(&d)

@@ -7012,6 +7012,7 @@ pub(crate) fn cog_tile_where(t: &rustgis_map::tiles::TileLayer, address: &str) -
 pub(crate) fn cog_tile_losses(info: &crate::render::rustgis_tiles::cog::Info) -> Vec<rustgis_data::loss::Note> {
     let l = &info.layout;
     let mut said: Vec<rustgis_data::loss::Note> = l.lost.to_vec();
+    said.extend(l.pam_colour_loss.clone());
     said.extend(l.described.iter().flat_map(|d| d.lost.iter().map(|x| x.clone().prefixed(rustgis_data::raster::pam::GDAL_METADATA))));
     // Its tiles are drawn as stored: a band scale its header or its sidecar gives isn't applied.
     said.extend(rustgis_data::raster::cog::scales_not_applied(l));
@@ -7690,6 +7691,7 @@ pub(crate) fn finish_window(
     }
     // What the header holds but isn't read (a colour table, names): said when the layer is added.
     r.lost.extend(layout.lost.iter().cloned());
+    r.lost.extend(layout.pam_colour_loss.clone());
     r.lost.extend(palette_lost);
     if let Some(described) = &layout.described {
         r.apply_pam(described, rustgis_data::raster::pam::GDAL_METADATA);

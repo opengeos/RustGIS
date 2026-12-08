@@ -350,7 +350,11 @@ fn pam_band_records_are_reported_before_admission() {
     let folder = dir("unsupported-pam-band");
     let _held = HeldWhole::at(512);
     let code = rustgis_data::loss::LossCode::DroppedValue;
-    for (name, interpretation, unsupported) in [("unsupported", "Unrecognized", true), ("supported", "Gray", false)] {
+    for (name, interpretation, tiled, expected_loss) in [
+        ("unsupported", "Unrecognized", false, Some("unsupported PAM band record")),
+        ("supported", "Gray", true, None),
+        ("mismatch", "Alpha", true, Some("colour interpretation")),
+    ] {
         let path = folder.join(format!("{name}.tif"));
         std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
         std::fs::write(
@@ -364,12 +368,12 @@ fn pam_band_records_are_reported_before_admission() {
         let mark = session.notice_mark();
         session.run("layer.addData", &json!({"path":path})).unwrap();
         let layer = raster(&session, name);
-        assert_eq!(layer.tiled, !unsupported);
+        assert_eq!(layer.tiled, tiled, "{name}");
         assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Height");
         let notices = session.notices_since(mark);
-        assert_eq!(notices.iter().filter(|n| n.loss() == Some(code)).count(), usize::from(unsupported));
-        if unsupported {
-            assert!(notices.iter().any(|n| n.text.contains("unsupported PAM band record")));
+        assert_eq!(notices.iter().filter(|n| n.loss() == Some(code)).count(), usize::from(expected_loss.is_some()), "{name}");
+        if let Some(text) = expected_loss {
+            assert!(notices.iter().any(|n| n.loss() == Some(code) && n.text.contains(text)), "{notices:?}");
         }
     }
 }

@@ -49824,10 +49824,12 @@ fn default_raster_style_applies_to_new_rasters() {
     assert_eq!(st.renderer, RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Viridis, invert: false });
     assert_eq!(st.stretch, Stretch::StandardDeviation { n: 2.5 });
     assert_eq!(st.resampling, Resampling::Bilinear);
-    // Colour images keep their colours.
+    // RGB keeps its channels and takes the default stretch and resampling.
     s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": two_class_b64()})).unwrap();
-    assert!(matches!(style(&s).renderer, RasterRenderer::Rgb { .. }), "{:?}", style(&s).renderer);
-    assert_eq!(style(&s).resampling, Resampling::Nearest);
+    let st = style(&s);
+    assert!(matches!(st.renderer, RasterRenderer::Rgb { .. }), "{:?}", st.renderer);
+    assert_eq!(st.stretch, Stretch::StandardDeviation { n: 2.5 });
+    assert_eq!(st.resampling, Resampling::Bilinear);
 
     // From a layer: its ramp, inversion, stretch and resampling.
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64(), "name": "dem2"})).unwrap();
@@ -72252,6 +72254,33 @@ fn multiband_rasters_keep_an_explicit_address_mapping() {
 }
 
 #[test]
+fn multiband_rasters_use_custom_rgb_defaults() {
+    use base64::Engine;
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::raster::{RasterRenderer, Stretch};
+    let bytes = example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() });
+    let mut s = Session::new(Project::default());
+    s.run("raster.setDefaultStyle", &json!({"stretch":"minmax", "resampling":"bilinear"})).unwrap();
+    let expected = (Stretch::MinMax, rustgis_map::raster::Resampling::Bilinear);
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    s.run("layer.addDataBytes", &json!({"fileName":"Local.tif", "data":data})).unwrap();
+    let style = |s: &Session, name| s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().style.clone();
+    let local = style(&s, "Local");
+    assert!(matches!(local.renderer, RasterRenderer::Rgb { .. }));
+    assert_eq!((local.stretch, local.resampling), expected, "RGB selection respects the user's defaults");
+
+    let (base, _) = serve_ranges(bytes);
+    s.in_place_wait = false;
+    let added = s.run("layer.addUrl", &json!({"url":format!("{base}/scene.tif"), "name":"Pending"})).unwrap();
+    assert_eq!(added["reading"], true);
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text":serde_json::to_string(&s.project).unwrap()})).unwrap();
+    let pending = style(&reopened, "Pending");
+    assert!(matches!(pending.renderer, RasterRenderer::Rgb { .. }));
+    assert_eq!((pending.stretch, pending.resampling), expected, "the pending RGB default survives reopening");
+}
+
+#[test]
 fn multiband_rasters_keep_pending_rgb_on_reopen() {
     use rustgis_data::loss::LossCode;
     use rustgis_data::raster::cog::{Example, example_with};
@@ -72312,7 +72341,7 @@ fn multiband_rasters_count_assumptions_once_per_pass() {
 }
 
 #[test]
-fn rgb_review_classified_file_keeps_unique_values() {
+fn classified_multiband_file_keeps_unique_values() {
     use base64::Engine;
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
     use rustgis_map::raster::RasterRenderer;
@@ -72328,7 +72357,7 @@ fn rgb_review_classified_file_keeps_unique_values() {
 }
 
 #[test]
-fn rgb_review_cog_tile_losses_are_counted() {
+fn cog_tile_band_metadata_losses_are_counted() {
     use rustgis_data::raster::cog::{Example, example_with};
     for wavelengths in [false, true] {
         let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 3, wavelengths, ..Example::default() }));
@@ -72350,7 +72379,7 @@ fn rgb_review_cog_tile_losses_are_counted() {
 }
 
 #[test]
-fn rgb_review_mosaics_keep_agreed_interpretations_and_report_differences() {
+fn mosaics_keep_agreed_rgb_interpretations_and_report_differences() {
     use rustgis_data::loss::LossCode;
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, RgbChannel, geotiff};
     use rustgis_map::raster::RasterLayer;

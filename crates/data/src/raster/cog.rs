@@ -251,6 +251,8 @@ pub struct Layout {
     // A metadata precedence notice, independent of the header losses that can block admission.
     /// Overrides are reported on the resulting raster, including when it can be read in place.
     pam_override: Option<crate::loss::Note>,
+    /// A sidecar role disagrees with the TIFF layout. Its pixels can still be read as stored.
+    pub pam_colour_loss: Option<crate::loss::Note>,
     pub bands: usize,
     pub color: ColorHint,
     pub data_type: &'static str,
@@ -537,9 +539,7 @@ fn read_layout(r: Sparse, sidecar: Option<&Arc<super::pam::Pam>>) -> Result<Pars
         },
         _ => None,
     };
-    if let Some(note) = pam.and_then(|p| p.unapplied_colours(&color, palette.is_some(), bands, super::pam::SIDECAR)) {
-        return Err(err(note.as_str()));
-    }
+    let pam_colour_loss = pam.and_then(|p| p.unapplied_colours(&color, palette.is_some(), bands, super::pam::SIDECAR));
     let described = match tag(&mut dec, Tag::Unknown(42112))? {
         Ok(None) => None,
         Ok(Some(v)) => match v.into_string() {
@@ -811,6 +811,7 @@ fn read_layout(r: Sparse, sidecar: Option<&Arc<super::pam::Pam>>) -> Result<Pars
         nodata_exact,
         sidecar: sidecar.cloned(),
         pam_override: geo.pam_override,
+        pam_colour_loss,
         bands,
         color,
         data_type,

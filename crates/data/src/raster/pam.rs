@@ -76,6 +76,16 @@ pub struct PamBand {
 }
 
 impl PamBand {
+    pub(crate) fn accepts_colour(&self, colour: &super::ColorHint, palette: bool, alpha: Option<usize>) -> bool {
+        match self.colour {
+            Some(BandColour::Gray) => self.band == 1 && !palette && matches!(colour, super::ColorHint::Gray | super::ColorHint::GrayAlpha),
+            Some(BandColour::Alpha) => Some(self.band) == alpha,
+            Some(BandColour::Palette) => self.band == 1 && palette,
+            Some(BandColour::Rgb(_) | BandColour::Undefined) => true,
+            None => false,
+        }
+    }
+
     pub fn rgb_channel(&self) -> Option<super::RgbChannel> {
         match self.colour {
             Some(BandColour::Rgb(channel)) => Some(channel),
@@ -174,12 +184,7 @@ impl Pam {
     /// pixel layout. PAM cannot change that layout.
     pub fn unapplied_colours(&self, colour: &super::ColorHint, palette: bool, bands: usize, from: &str) -> Option<crate::loss::Note> {
         let alpha = colour.alpha(bands).map(|(index, _)| index + 1);
-        let mut unapplied = self.bands.iter().filter(|band| match band.colour {
-            Some(BandColour::Gray) => band.band != 1 || palette || !matches!(colour, super::ColorHint::Gray | super::ColorHint::GrayAlpha),
-            Some(BandColour::Alpha) => Some(band.band) != alpha,
-            Some(BandColour::Palette) => band.band != 1 || !palette,
-            _ => false,
-        });
+        let mut unapplied = self.bands.iter().filter(|band| band.colour.is_some() && !band.accepts_colour(colour, palette, alpha));
         let first = unapplied.next()?.band;
         let count = 1 + unapplied.count();
         Some(crate::loss::Note::loss(
@@ -2227,35 +2232,34 @@ mod tests {
         let p = sidecar_paths(Path::new("/d/scene.tif"));
         assert_eq!(p, vec![PathBuf::from("/d/scene.tif.aux.xml"), PathBuf::from("/d/scene.aux.xml")]);
     }
-}
 
-#[cfg(test)]
-#[test]
-fn rgb_review_pam_alpha_must_match_the_raster() {
-    use super::cog::{self, Example, Parse, Sparse};
-    let sidecar = parse(r#"<PAMDataset><PAMRasterBand band="2"><ColorInterp>Alpha</ColorInterp></PAMRasterBand></PAMDataset>"#).unwrap();
-    let inline =
-        parse_gdal_metadata(r#"<GDALMetadata><Item name="COLORINTERP" sample="1" role="colorinterp">Alpha</Item></GDALMetadata>"#).unwrap();
-    for alpha in [false, true] {
-        let file = cog::example_with(&Example { size: 64, tile: 16, bands: 2, alpha, ..Example::default() });
-        let mut r = super::geotiff::read(std::io::Cursor::new(&file), "alpha").unwrap();
-        r.apply_tiff_pam(&sidecar);
-        let count = |r: &super::Raster| {
-            r.lost
-                .iter()
-                .filter(|n| n.loss == Some(crate::loss::LossCode::DroppedValue) && n.text.contains("colour interpretation"))
-                .count()
-        };
-        assert_eq!(count(&r), usize::from(!alpha), "PAM Alpha is reported when the TIFF has no alpha");
-        let bytes = Sparse::default().with_len(file.len() as u64).with(0, file);
-        let admission = cog::layout_with_pam(&bytes, Some(&sidecar));
-        if alpha {
-            assert!(matches!(admission, Ok(Parse::Done(_))), "{admission:?}");
-        } else {
-            assert!(admission.unwrap_err().to_string().contains("colour interpretation"));
+    #[test]
+    fn pam_alpha_must_match_the_raster() {
+        use crate::raster::cog::{self, Example, Parse, Sparse};
+        let sidecar =
+            parse(r#"<PAMDataset><PAMRasterBand band="2"><ColorInterp>Alpha</ColorInterp></PAMRasterBand></PAMDataset>"#).unwrap();
+        let inline =
+            parse_gdal_metadata(r#"<GDALMetadata><Item name="COLORINTERP" sample="1" role="colorinterp">Alpha</Item></GDALMetadata>"#)
+                .unwrap();
+        for alpha in [false, true] {
+            let file = cog::example_with(&Example { size: 64, tile: 16, bands: 2, alpha, ..Example::default() });
+            let mut r = crate::raster::geotiff::read(std::io::Cursor::new(&file), "alpha").unwrap();
+            r.apply_tiff_pam(&sidecar);
+            let count = |r: &crate::raster::Raster| {
+                r.lost
+                    .iter()
+                    .filter(|n| n.loss == Some(crate::loss::LossCode::DroppedValue) && n.text.contains("colour interpretation"))
+                    .count()
+            };
+            assert_eq!(count(&r), usize::from(!alpha), "PAM Alpha is reported when the TIFF has no alpha");
+            let bytes = Sparse::default().with_len(file.len() as u64).with(0, file);
+            let Parse::Done(layout) = cog::layout_with_pam(&bytes, Some(&sidecar)).unwrap() else { panic!("the COG remains readable") };
+            assert_eq!(layout.pam_colour_loss.as_ref().and_then(|note| note.loss), (!alpha).then_some(crate::loss::LossCode::DroppedValue));
+            cog::describe_overview(&mut r, "alpha", &layout, 0, Vec::new());
+            assert_eq!(count(&r), usize::from(!alpha), "an overview reports the mismatch once");
+            r.lost = Default::default();
+            r.apply_pam(&inline, GDAL_METADATA);
+            assert_eq!(count(&r), usize::from(!alpha), "the TIFF's inline GDAL metadata uses the same check");
         }
-        r.lost = Default::default();
-        r.apply_pam(&inline, GDAL_METADATA);
-        assert_eq!(count(&r), usize::from(!alpha), "the TIFF's inline GDAL metadata uses the same check");
     }
 }

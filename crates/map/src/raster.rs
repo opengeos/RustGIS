@@ -941,18 +941,22 @@ impl RasterLayer {
     }
 
     /// Starts a newly added raster in RGB if it still has its original default style.
-    pub fn choose_default_rgb(&mut self) {
+    pub fn choose_default_rgb(&mut self, defaults: &RasterDefaults) {
         if matches!(self.new_rgb, NewRgb::Explicit) {
             return;
         }
         if let Some(raster) = self.data.clone()
             && self.style == RasterStyle::default_for(&raster)
         {
-            self.apply_default_rgb(&raster);
+            self.apply_default_rgb(&raster, defaults.stretch, defaults.resampling);
+        } else if self.data.is_none() && self.restyle {
+            // The placeholder already saves these settings if the project is saved while waiting.
+            self.style.stretch = defaults.stretch;
+            self.style.resampling = defaults.resampling;
         }
     }
 
-    fn apply_default_rgb(&mut self, raster: &Raster) {
+    fn apply_default_rgb(&mut self, raster: &Raster, stretch: Stretch, resampling: Resampling) {
         // The existing default for a small set of integer classes keeps its categories.
         if matches!(self.style.renderer, RasterRenderer::UniqueValues { .. }) {
             return;
@@ -960,8 +964,9 @@ impl RasterLayer {
         if let Some((bands @ [red, green, blue], assumed)) = default_rgb(raster) {
             let native_rgb = matches!(raster.color, ColorHint::Rgb { .. }) && bands == [0, 1, 2];
             self.style.renderer = RasterRenderer::Rgb { red, green, blue };
-            self.style.stretch = if native_rgb && raster.data_type == "UInt8" { Stretch::None } else { Stretch::default() };
-            self.style.resampling = Resampling::Nearest;
+            self.style.stretch =
+                if native_rgb && raster.data_type == "UInt8" && stretch == Stretch::default() { Stretch::None } else { stretch };
+            self.style.resampling = resampling;
             self.new_rgb = if assumed { NewRgb::Assumed(bands) } else { NewRgb::Inactive };
         }
     }
@@ -1056,9 +1061,9 @@ impl RasterLayer {
                     match look {
                         Some(style) => self.set_explicit_style(style),
                         None => {
+                            let (stretch, resampling) = (self.style.stretch, self.style.resampling);
                             self.style = RasterStyle::default_for(&raster);
-                            // The saved restyle flag also covers files saved before pixels landed.
-                            self.apply_default_rgb(&raster);
+                            self.apply_default_rgb(&raster, stretch, resampling);
                         }
                     }
                 } else {
@@ -2485,9 +2490,9 @@ impl RasterRenderer {
     }
 }
 
-/// How a newly added single-band raster of continuous values is drawn: a colour ramp stretch with
-/// these settings (`raster.setDefaultStyle`). The app keeps them with its preferences, not the
-/// project; the default is a black-to-white grey stretch clipping 0.5 % at each end.
+/// Default stretch and resampling for new raster layers, with a colour ramp and inversion for
+/// layers drawn as a single-band stretch (`raster.setDefaultStyle`). The app keeps these settings
+/// with its preferences. The default is a grey stretch clipping 0.5 % at each end.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RasterDefaults {

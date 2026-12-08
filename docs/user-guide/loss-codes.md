@@ -448,7 +448,7 @@ The file does not say which coordinate system its coordinates are in, or says on
 
 RustGIS chose bands for the RGB display of a raster because its metadata did not identify all three colour channels.
 
-**Where you see it:** adding a raster with no explicit style and incomplete colour metadata, or an unlabelled raster with four or more bands. An unlabelled three-band raster uses conventional RGB order without a notice.
+**Where you see it:** adding a raster with no explicit style and incomplete colour metadata, or an unlabelled raster with four or more bands. A three-band raster with no colour information, including channel wavelengths, uses conventional RGB order without a notice. A partial mapping from names, interpretations or wavelengths can still produce this notice.
 
 **What to do:** Choose the intended red, green and blue bands in the Symbology pane or with the Band Combination command.
 
