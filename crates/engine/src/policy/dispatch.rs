@@ -223,7 +223,7 @@ impl Session {
                 // On the file the import will read, beside a saved project (#4045): the read is
                 // authorized on these paths, so the opened import matches it.
                 let given = Value::Object(params.clone());
-                let read = self.command_paths(command, &given).into_owned();
+                let read = self.command_paths(command, &given);
                 self.import_opened = crate::cmd::qgis::open_import_logins(self, &read);
             }
         }
