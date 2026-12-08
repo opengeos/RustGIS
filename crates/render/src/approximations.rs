@@ -484,8 +484,9 @@ pub(crate) fn shadow_not_stood_up(name: &str) {
 /// drawn alone at their own place, as a frame's grouping holds only as many as memory allows.
 pub(crate) fn grouping_left_out(name: &str, n: usize) {
     if n > 0 {
-        note(
+        note_loss(
             format!("{name}\0grouping"),
+            LossCode::ApproximatedGrouping,
             format!(
                 "{name}: {n} of its points aren't clustered or displaced but drawn at their own place, as a frame groups only as many points as memory allows; filter or clip the layer to fewer points to group them all"
             ),

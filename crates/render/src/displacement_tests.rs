@@ -505,7 +505,11 @@ fn points_past_the_groupings_memory_are_drawn_alone_and_said() {
     assert!(like(at(&r, (0.0, 0.0)), centre), "the first pair displaced: {:?}", at(&r, (0.0, 0.0)));
     assert!(!like(at(&r, (80.0, 0.0)), centre), "the second pair drawn alone: {:?}", at(&r, (80.0, 0.0)));
     let notes = approximations::take();
-    assert!(notes.iter().any(|n| n.contains("towns: 1 of its points aren't clustered or displaced")), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedGrouping)
+            && n.contains("towns: 1 of its points aren't clustered or displaced")),
+        "{notes:?}"
+    );
 }
 
 /// Past the grouping's memory a point joining a cluster there is still joins it (a cluster holds

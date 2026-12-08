@@ -209,8 +209,10 @@ impl ClusterGroups {
             self.plane = plane.cloned();
         }
         let grouping = self.grouping.get_or_insert_with(|| ClusterGrouping::new(distance));
-        // The cluster each of the chunk's points went to, to leave out those not alone.
-        let mut joined: Vec<(usize, usize)> = Vec::new();
+        // The row of each cluster this chunk started while it is alone: left out once another
+        // point joins it. (Kept by cluster started, which the grouping's limit bounds, rather
+        // than by point.)
+        let mut alone: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
         for (row, g) in geoms.iter().enumerate() {
             let Some(c) = g.and_then(rustgis_map::effects::cluster_point) else { continue };
             let Some(c) = (match &self.plane {
@@ -229,24 +231,27 @@ impl ClusterGroups {
                 self.room.leave_out();
                 continue;
             };
-            if k == self.fills.len() {
-                self.room.hold(GROUP_BYTES);
-            }
             let colour = fill(row);
             if k == self.fills.len() {
+                self.room.hold(GROUP_BYTES);
                 self.fills.push(Some(colour));
                 self.selected.push(false);
-            } else if let Some(f) = self.fills.get_mut(k).filter(|f| **f != Some(colour)) {
-                *f = None;
+                alone.insert(k, row);
+            } else {
+                if let Some(f) = self.fills.get_mut(k).filter(|f| **f != Some(colour)) {
+                    *f = None;
+                }
+                // Joining: drawn in its cluster, as is the point it joined if this chunk drew it
+                // (one an earlier chunk drew alone stays drawn).
+                if let Some(r) = rows.get_mut(row) {
+                    *r = false;
+                }
+                if let Some(r) = alone.remove(&k).and_then(|first| rows.get_mut(first)) {
+                    *r = false;
+                }
             }
             if let Some(s) = self.selected.get_mut(k) {
                 *s |= selected(row);
-            }
-            joined.push((row, k));
-        }
-        for (row, k) in joined {
-            if grouping.groups().get(k).is_some_and(|g| g.count > 1) {
-                rows[row] = false;
             }
         }
     }

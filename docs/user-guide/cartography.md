@@ -1165,9 +1165,11 @@ radius goes by where the points lie. A cluster holding a selected point is ringe
 colour. A layer read from its source in parts (a large file kept in place) groups each part's points
 with the clusters before it, so a point alone in its part that a later part's point joins is drawn
 under its cluster's circle. A view holds only as many clusters as memory allows (at least about
-a million): past that, a point that would start another is drawn alone at its own place, while one
-near a cluster still joins it, and a notice says how many were left out; filtering or clipping the
-layer to fewer groups than that groups them all. The **Clusters** menu beside **Aggregation** sets:
+a million): past that, a point that would start another is drawn alone at its own place, while a
+later point near a cluster there is still joins it, and a notice (`approximated.grouping`) says how
+many were left out; filtering or clipping the layer to fewer groups than that groups them all. A
+click still finds such a point where the clusters would take it, as a click groups the layer in
+memory without that limit. The **Clusters** menu beside **Aggregation** sets:
 
 - **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
 - **Symbol size**, the circle's diameter in points (11.3 by default, QGIS's 4 mm; 4 to 100);
@@ -1205,8 +1207,9 @@ and laid out at the scale the map shows, its display filters and symbol sizes by
 included, as a click finds them, nearer and farther alike. A layer read in parts groups as
 clusters do: a point alone in its part that a later part's point joins is drawn both at its place
 and in its group, and a click reaches it in its group. Past the points memory allows (each
-grouped point is kept until all are in), the further ones are drawn alone at their own place, as
-for clusters; filtering or clipping the layer to fewer points than that groups them all. A QGIS style with a renderer of its own, or a
+grouped point is kept until all are in), a point that doesn't fit is drawn alone at its own place,
+as for clusters, while a later one may still fit; filtering or clipping the layer to fewer points
+than that groups them all. A QGIS style with a renderer of its own, or a
 heat map, imported onto the layer takes the displacement's place (said). The **Displacement** menu
 beside **Aggregation** sets:
 
