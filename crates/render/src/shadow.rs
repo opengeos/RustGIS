@@ -340,13 +340,14 @@ const SEED: f32 = 0.25;
 /// least the cover of a disc of that radius round the nearest cell of [`SEED`] alpha or more, from
 /// its exact distance to it (Felzenszwalb and Huttenlocher's distance transform: down the
 /// columns, then along the rows). A part drawn at a quarter of full alpha or more is widened as
-/// an opaque one is, and keeps its own alpha (the glow under it is no stronger than it). A
-/// fainter part (a fill under a quarter, a line thinner than a quarter of a pixel) is blurred but
-/// not widened, and within the spread of a stronger part (a faint fill inside an opaque outline)
-/// it is raised as any cell round that part is. False when its distance grid (4 bytes a cell, within what [`grid_limit`] counted for
-/// the picture made after it) or its scratch (four lines as long as the grid's longer side)
-/// can't be reserved. Its passes run whole: a stopped frame is checked for before it and after it
-/// ([`cast_within`]), not within.
+/// an opaque one is, and keeps its own alpha: before the blur, the glow under it is no stronger
+/// than it (the blur can then spread a stronger part's glow under it). A fainter part (a fill
+/// under a quarter, a line thinner than a quarter of a pixel) is blurred but not widened, and
+/// within the spread of a stronger part (a faint fill inside an opaque outline) it is raised as
+/// any cell round that part is. False when its distance grid (4 bytes a cell, within what
+/// [`grid_limit`] counted for the picture made after it) or its scratch (four lines as long as
+/// the grid's longer side) can't be reserved. Its passes run whole: a stopped frame is checked
+/// for before it and after it ([`cast_within`]), not within.
 fn widen(alpha: &mut [f32], w: usize, h: usize, r: f32) -> bool {
     let mut d: Vec<f32> = Vec::new();
     if d.try_reserve_exact(alpha.len()).is_err() {
@@ -775,6 +776,32 @@ mod tests {
         let said = crate::approximations::take();
         PAD_LIMIT.with(|l| l.set(None));
         assert!(!format!("{said:?}").contains("casts no drop shadow"), "{said:?}");
+    }
+
+    /// A layer with a glow and no shadow, whose heat past the edge has no room for its grid, says
+    /// its outer glow is left out there, not a drop shadow it doesn't have.
+    #[test]
+    fn heat_past_the_edge_of_a_glowing_layer_names_its_glow() {
+        use rustgis_data::Coord;
+        use rustgis_map::effects::{Aggregation, HeatMap};
+        use rustgis_map::{Basemap, Camera, Map};
+        let mut map = Map::new("Map");
+        map.basemap = Basemap::Blank;
+        map.graticule = false;
+        let id = map.add_dataset(points_at(&[90.0, 90.0, 90.0]));
+        let l = map.layer_mut(id).unwrap();
+        l.aggregation = Some(Aggregation { heat: Some(HeatMap { radius: 10.0, ..HeatMap::default() }), ..Aggregation::bins(true, 24.0) });
+        l.glow = Some(OuterGlow { spread: 40.0, blur: 0.0, opacity: 1.0, ..OuterGlow::default() });
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 20.0, bearing: 0.0, pitch: 0.0 };
+        let view = crate::View { width: 120.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        crate::approximations::take();
+        // Room for the pad's pixels (42 round a 120 × 100 map), not with its grid's cells too.
+        PAD_LIMIT.with(|l| l.set(Some(30_000)));
+        crate::render_pixmap(&mut map, &view).unwrap();
+        let said = format!("{:?}", crate::approximations::take());
+        PAD_LIMIT.with(|l| l.set(None));
+        assert!(said.contains("its heat just past the map's edge casts no outer glow"), "{said}");
+        assert!(!said.contains("drop shadow"), "{said}");
     }
 
     /// A point whose heat reaches the pad only once it is rounded to its cell (95.1 pixels from
