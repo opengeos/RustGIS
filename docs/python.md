@@ -213,7 +213,7 @@ s.redo()
 ```
 
 A command's `path` of `~`, `~/…` (or `~\…` on Windows) is in your home folder; `~x.png` and
-`~user/file` are used as given. A relative one is read from the saved project's folder, or, before
+`~user/file` are used as given, as is `gp.setGeolibre`'s `path` (a program). A relative one is read from the saved project's folder, or, before
 the project is saved, from Python's working folder. On Windows, `C:out.png` stays relative to drive
 C's working folder: give a full path.
 

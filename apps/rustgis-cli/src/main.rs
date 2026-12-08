@@ -1012,7 +1012,8 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
     use rustgis_assistant::AssistantAccess;
     let allow_access = args.iter().any(|a| a == "--yes");
     let level = opt(args, "--access");
-    let save = opt(args, "--save");
+    // Trimmed once, so the file checked is the file saved.
+    let save = opt(args, "--save").map(str::trim);
     if allow_access && level.is_some() {
         return Err("mcp: choose either --yes or --access".into());
     }

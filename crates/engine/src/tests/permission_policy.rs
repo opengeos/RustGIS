@@ -3188,6 +3188,10 @@ fn permission_policy_relative_paths_are_checked_beside_the_project() {
         assert!(matches!(unsaved.review(&scope, &call), Outcome::Refused(ref e) if e == refusal));
         assert_eq!(unsaved.run_scoped(scope, &call).unwrap_err(), refusal);
     }
+    // An import's `dir`, the folder its data is read from, is held to the same rule.
+    let import = Call::command("project.importQgis", json!({"path": temp_path("never-read-3390.qgs"), "dir": "data"}));
+    let error = unsaved.run_scoped(standalone(AssistantAccess::Full), &import).unwrap_err();
+    assert!(error.starts_with("data is relative and the project isn't saved yet"), "{error}");
     // Saving is how it gets a folder, so a relative save is told to give the full path.
     let save = Call::command("project.saveAs", json!({"path": "rel-3390.rgis"}));
     let error = unsaved.run_scoped(standalone(AssistantAccess::Full), &save).unwrap_err();

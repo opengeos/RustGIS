@@ -643,9 +643,22 @@ fn scan(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Strin
     let control = Control::stoppable();
     let (ctl, slot) = (control.clone(), crate::Slot::default());
     let out = slot.clone();
-    // The file the command will read (#3390): a relative path is beside the saved project. The
-    // read keeps it, so the scan is used by the read it was made for.
-    let params = app.session.command_paths(asked.command, &p).into_owned();
+    // The file the command will read (#3390): a relative path is beside the saved project, else
+    // in the working folder, made full so a save during the scan doesn't move it. The read keeps
+    // it, so the scan is used by the read it was made for.
+    let resolved = match app.session.command_paths(asked.command, &p) {
+        std::borrow::Cow::Owned(resolved) => Some(resolved),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    let mut params = resolved.unwrap_or(p);
+    for key in ["path", "dir"] {
+        if let Some(text) = params.get(key).and_then(Value::as_str) {
+            let full = rustgis_engine::cmd::given_paths::from_working_folder(text);
+            if full != text {
+                params[key] = Value::String(full);
+            }
+        }
+    }
     asked.params = params.clone();
     let log_inputs = app.session.log.on();
     let diagnostics = app.session.diagnostics.capture();

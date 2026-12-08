@@ -380,7 +380,7 @@ resource (`rustgis://docs/cli.md`, `rustgis://docs/user-guide/maps.md`…) that 
 to a conversation. The server's instructions tell the model to check parameters in
 `search_commands`, give file paths in full and discover enabled skills with `resources/list`. Clients that offer
 prompts can also use `prompts/list`.
-A command's `path` (and `coverage` in `layout.publication`) may be `~` or start with `~/`, the
+A command's `path` (and `coverage` in `layout.publication`, `dir` in a QGIS or GeoLibre import) may be `~` or start with `~/`, the
 home folder, or be relative: it is then read from the saved project's folder, and refused while
 the project isn't saved. The access level is checked against the full path. Used as given, so
 give them in full: other file parameters (a mosaic's `inputs`, a tool's `output`) and a plugin
