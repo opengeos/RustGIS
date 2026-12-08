@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 
 /// The parameters of command `id` that name a file or folder on this computer to read or write.
 /// Elsewhere `path` names something else: a prefix in a remote bucket (`sourcecoop.list`), or a
-/// program that may be looked up on `PATH` (`gp.setGeolibre`).
+/// program that may be looked up on `PATH` (`gp.setGeolibre`). Other keys that name files (a
+/// database's `database`, `layer.addPhotos`'s `folder`, a mosaic's `inputs`, a tool's `output`)
+/// are left as given for now, from the working folder: the docs and the MCP instructions ask for
+/// them in full.
 fn file_keys(id: &str) -> &'static [&'static str] {
     match id {
         "sourcecoop.list" | "gp.setGeolibre" => &[],
@@ -46,23 +49,37 @@ fn relative(text: &str) -> bool {
 /// folder it was typed in, so a project opened before it doesn't change where it is read from;
 /// anything else as given. Desktop only: the browser has no such folder.
 pub fn from_working_folder(text: &str) -> String {
-    if cfg!(target_arch = "wasm32") || !relative(text) {
+    // Trimmed, as the command trims it, so ` out.png` is still read from the working folder.
+    let trimmed = text.trim();
+    if cfg!(target_arch = "wasm32") || !relative(trimmed) {
         return text.to_string();
     }
-    std::path::absolute(text).map_or_else(|_| text.to_string(), |full| full.to_string_lossy().into_owned())
+    std::path::absolute(trimmed).map_or_else(|_| text.to_string(), |full| full.to_string_lossy().into_owned())
+}
+
+/// The file a user's command will use for `text` typed in a shell, before the command runs: `~`
+/// is the home folder, a relative path is in the working folder; anything else as given.
+pub fn in_shell(text: &str) -> String {
+    match below_home(text.trim()).zip(home_folder()) {
+        Some((rest, home)) if !cfg!(target_arch = "wasm32") => {
+            (if rest.is_empty() { home } else { home.join(rest) }).to_string_lossy().into_owned()
+        }
+        _ => from_working_folder(text),
+    }
 }
 
 impl Session {
-    /// `params` with the file parameters of command `id` resolved ([`resolve_given`]) for a caller
-    /// that is an `agent` or not. Unchanged where files are downloaded (the browser), which keeps
-    /// only a path's file name, and for a plugin's command, whose parameters RustGIS doesn't know.
-    /// `params` with the file parameters of command `id` as the command will read them, for the
-    /// current caller; as given where they are refused (the command's own run says why). For a
-    /// front end that looks at a file before the command runs (a scan, a watched file).
+    /// For a front end that looks at a file before the command runs (a scan, a watched file):
+    /// [`Self::given_paths`] for the current caller, or `params` as given where that is refused
+    /// (the command's own run then says why).
     pub fn command_paths<'a>(&self, id: &str, params: &'a Value) -> Cow<'a, Value> {
         self.given_paths(self.policy_agent(), id, params).unwrap_or(Cow::Borrowed(params))
     }
 
+    /// `params` with the file parameters of command `id` as the command will read them, resolved
+    /// ([`resolve_given`]) for a caller that is an `agent` or not. As given where files are
+    /// downloaded (the browser), which keeps only a path's file name, and for a plugin's command,
+    /// whose parameters RustGIS doesn't know.
     pub(crate) fn given_paths<'a>(&self, agent: bool, id: &str, params: &'a Value) -> Result<Cow<'a, Value>, String> {
         if cfg!(target_arch = "wasm32") || self.downloads_files() || id.starts_with(rustgis_plugins::PREFIX) {
             return Ok(Cow::Borrowed(params));
@@ -71,15 +88,11 @@ impl Session {
         for key in file_keys(id) {
             // Commands trim their paths, so ` out.png` is the relative `out.png`.
             let Some(text) = params.get(*key).and_then(Value::as_str).map(str::trim) else { continue };
-            let full = resolve_given(text, self.path.as_deref(), agent, home_folder).map_err(|why| {
-                // Saving is how the project gets a folder, so it needs the full path itself.
-                if id.starts_with("project.save") && why.contains("isn't saved yet") {
-                    format!("{text} is relative and the project isn't saved yet: give the full path to save it to.")
-                } else {
-                    why
-                }
-            })?;
-            if let Some(full) = full {
+            // Saving is how the project gets a folder, so an agent's save needs the full path itself.
+            if agent && self.path.is_none() && id.starts_with("project.save") && relative(text) {
+                return Err(format!("{text} is relative and the project isn't saved yet: give the full path to save it to."));
+            }
+            if let Some(full) = resolve_given(text, self.path.as_deref(), agent, home_folder)? {
                 resolved.get_or_insert_with(|| params.clone())[*key] = Value::String(full);
             }
         }

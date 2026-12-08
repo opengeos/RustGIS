@@ -3188,6 +3188,11 @@ fn permission_policy_relative_paths_are_checked_beside_the_project() {
         assert!(matches!(unsaved.review(&scope, &call), Outcome::Refused(ref e) if e == refusal));
         assert_eq!(unsaved.run_scoped(scope, &call).unwrap_err(), refusal);
     }
+    // Saving is how it gets a folder, so a relative save is told to give the full path.
+    let save = Call::command("project.saveAs", json!({"path": "rel-3390.rgis"}));
+    let error = unsaved.run_scoped(standalone(AssistantAccess::Full), &save).unwrap_err();
+    assert_eq!(error, "rel-3390.rgis is relative and the project isn't saved yet: give the full path to save it to.");
+    assert!(unsaved.path.is_none() && !std::path::Path::new("rel-3390.rgis").exists());
     // A task an agent runs is held to the agent, so its step's relative path is refused too.
     let step = json!({"title": "Step", "command": "share.exportLayer", "params": {"layer": "Cities", "path": "rel-3390.geojson"}});
     unsaved.run("task.new", &json!({"name": "Relative", "steps": [step]})).unwrap();

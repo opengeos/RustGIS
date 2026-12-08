@@ -380,10 +380,11 @@ resource (`rustgis://docs/cli.md`, `rustgis://docs/user-guide/maps.md`…) that 
 to a conversation. The server's instructions tell the model to check parameters in
 `search_commands`, give file paths in full and discover enabled skills with `resources/list`. Clients that offer
 prompts can also use `prompts/list`.
-A command's `path` (and `coverage` in `layout.publication`) may start with `~`, the home folder,
-or be relative: it is then read from the saved project's folder, and refused while the project
-isn't saved. The access level is checked against the full path. Other file parameters (a
-mosaic's `inputs`, a tool's `output`) are used as given: give those in full.
+A command's `path` (and `coverage` in `layout.publication`) may be `~` or start with `~/`, the
+home folder, or be relative: it is then read from the saved project's folder, and refused while
+the project isn't saved. The access level is checked against the full path. Used as given, so
+give them in full: other file parameters (a mosaic's `inputs`, a tool's `output`) and a plugin
+command's parameters. `sourcecoop.list`'s `path` is a prefix in the bucket, not a file.
 An “ignores” notice says which keys the command reads, if any. After a successful call,
 check the result and apply any remaining changes using accepted keys. After a failure,
 check the project state before retrying. Successful JSON tool results use the default

@@ -44,7 +44,7 @@ macro_rules! out {
 }
 
 use rustgis_assistant::{Config, provider};
-use rustgis_engine::cmd::given_paths::from_working_folder;
+use rustgis_engine::cmd::given_paths::{from_working_folder, in_shell};
 use rustgis_engine::data::loss::{LossCode, LossKind};
 use rustgis_engine::data::secrets::SecretStore;
 use rustgis_engine::{Project, Session};
@@ -1113,14 +1113,18 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
 /// that isn't a project file, and an existing file other than the project the session opened
 /// (`--project`), which the save would overwrite.
 fn save_target(path: &str, opened: Option<&str>) -> Result<(), String> {
-    let target = std::path::Path::new(path);
+    // The file the save will write: `~` is the home folder (#3390).
+    let (path_given, opened) = (path, opened.map(in_shell));
+    let full = in_shell(path_given);
+    let target = std::path::Path::new(&full);
     let target =
         if target.extension().is_none() { target.with_extension(rustgis_engine::project::EXTENSION) } else { target.to_path_buf() };
     if !rustgis_engine::project::is_project_file(&target.to_string_lossy()) {
         return Err(format!("mcp --save {path}: a project saves to a .rgis file"));
     }
     let same = |a: &std::path::Path, b: &std::path::Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
-    if target.exists() && !opened.is_some_and(|o| same(std::path::Path::new(o), &target)) {
+    let path = path_given;
+    if target.exists() && !opened.is_some_and(|o| same(std::path::Path::new(&o), &target)) {
         return Err(format!(
             "mcp --save {path}: that file exists and the session didn't open it; name a new file, or open it with --project to save over it"
         ));

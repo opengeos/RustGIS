@@ -2260,8 +2260,11 @@ mod tests {
         assert!(matches!(parent.receive(parent.generation(), say_msg("done"), &mut s), Step::Send(_)));
         assert_eq!(parent.always.len(), 64);
         // Re-running the oldest approved call must still be covered without prompting again.
-        let repeat_first =
-            call_msg("k0-again", "run_command", json!({"command": "layer.addData", "params": {"path": "nonexistent-0.geojson"}}));
+        let repeat_first = call_msg(
+            "k0-again",
+            "run_command",
+            json!({"command": "layer.addData", "params": {"path": std::env::temp_dir().join("nonexistent-0.geojson")}}),
+        );
         assert!(
             matches!(parent.receive(parent.generation(), repeat_first, &mut s), Step::Send(_)),
             "duplicate key from child evicted oldest approval"

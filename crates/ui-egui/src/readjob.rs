@@ -638,13 +638,15 @@ fn start(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Stri
 /// own, with Cancel, for the web addresses its layers name. When it is done, [`land`] opens their
 /// logins here and starts the import itself, which takes the project as parsed ([`scanned`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn scan(app: &mut RustGisApp, asked: Asked, p: Value) -> Result<Value, String> {
+fn scan(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, String> {
     let name = called(asked.command, "");
     let control = Control::stoppable();
     let (ctl, slot) = (control.clone(), crate::Slot::default());
     let out = slot.clone();
-    // The file the command will read (#3390): a relative path is beside the saved project.
+    // The file the command will read (#3390): a relative path is beside the saved project. The
+    // read keeps it, so the scan is used by the read it was made for.
     let params = app.session.command_paths(asked.command, &p).into_owned();
+    asked.params = params.clone();
     let log_inputs = app.session.log.on();
     let diagnostics = app.session.diagnostics.capture();
     let spawn = || {
