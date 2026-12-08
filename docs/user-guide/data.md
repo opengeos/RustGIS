@@ -1090,11 +1090,12 @@ Data Sources** also opens it) gathers the places data comes from:
   service layer or a STAC collection, **Add With Options…** opens the database, service or STAC
   add dialog on it; on a connection, it opens the kind's add dialog. Right-click a connection to
   edit, test, duplicate, copy its address or remove it.
-- **Library**: well-known public sources: OpenStreetMap tiles, EOX Sentinel-2 cloudless and
-  NASA GIBS (WMTS), USGS imagery, topographic and hydrography maps (ArcGIS), GEBCO bathymetry
-  (WMS), swisstopo's maps and imagery (geo.admin.ch) as WMTS tiles and as a WMS (most of its
-  layers answer Identify), Earth Search and Planetary Computer (STAC), and the Natural Earth
-  sample layers.
+- **Library**: well-known public sources: OpenStreetMap tiles, EOX Sentinel-2 cloudless
+  mosaics (2016 as ready tiles under CC BY 4.0; the latest year for non-commercial use only,
+  and the WMTS service), NASA GIBS (WMTS), USGS imagery, topographic and hydrography maps
+  (ArcGIS), GEBCO bathymetry (WMS), swisstopo's maps and imagery (geo.admin.ch) as WMTS tiles
+  and as a WMS (most of its layers answer Identify), Earth Search and Planetary Computer (STAC),
+  and the Natural Earth sample layers.
 
 A click on a file, a web address, a tile layer or a sample adds it at once. The lists are kept
 with the app's preferences, never in a project. They hold no secrets: a web address loses its
@@ -1713,9 +1714,16 @@ evapotranspiration, stored in tenths of a millimetre, reads as millimetres), and
 range of 32-bit floats, has no value and is said. A band whose values are classes or a colour
 table's indexes, every band of a raster with an alpha band, and a scale of 0 or one that isn't a
 number keep their stored values, and that is said. `"scaled": false` on Add Data and
-`layer.addUrl` keeps the stored values. A cloud-optimised GeoTIFF read in place keeps them too (its
-tiles are drawn as stored), and says so; a window of one (`"bbox"`) is scaled. A raster in a project
-saved before RustGIS applied scales opens as it was, with its stored values. A Zarr store's CF
+`layer.addUrl` keeps the stored values. A raster read in place (a cloud-optimised GeoTIFF by its
+address, a large tiled GeoTIFF on this computer) is scaled too: its overview, the map, identify,
+spectral profiles and the tools that read its file all give the values in physical units, and a
+window of one (`"bbox"`) is scaled as well. A raster from a web service (Add Service Layer: a
+GeoTIFF answer or a WCS coverage) and a raster a geoprocessing tool, a GeoLibre tool or a plugin
+makes are scaled in the same way; `"scaled": false` on `service.add` keeps a service's stored values.
+A dated series, a data cube's file and embeddings, drawn as tile layers, keep their stored values,
+and say so. A raster in a project saved before RustGIS
+applied scales (to a raster read in place, before it applied them to those) opens as it was, with
+its stored values. A Zarr store's CF
 `scale_factor` and `add_offset` are applied as it is read, as before, whatever `"scaled"` says.
 Exporting a raster opened from an overview writes that overview; the results of adding and of
 exporting it (`layer.addData`, `share.exportRaster`) give the full size as `overviewOf`, so scripts
@@ -1813,6 +1821,15 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | Style › Rendering | **Symbology**: Stretch, RGB, Classify, Unique Values, Colormap, Shaded Relief; **Stretch Type**: None, Minimum Maximum, Custom Min/Max (your own bounds, one pair per colour channel on an RGB layer), Percent Clip, Standard Deviation, Histogram Equalize; **DRA** (stretch the pixels in view); **Resampling** (nearest or bilinear); **Band Combination** (natural colour, colour infrared, or any bands) |
 | Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
+
+Stretch and the elevation colours in Shaded Relief sample a colour ramp at each value's
+position on the stretch without rounding that position to a 256-step grid. Continuous ramps
+interpolate between their stops, so closely spaced stops remain distinct even over wide custom bounds.
+Qualitative ramps still choose a single swatch without blending, but Stretch and Shaded Relief
+may choose a different swatch near a boundary than older versions that rounded the position.
+Classify keeps its explicit class breaks and swatch assignments.
+The output colour channels are still 8-bit; brightness, contrast, gamma and the tone curve apply
+after the ramp.
 
 **Curve** (`raster.curve`) gives a raster layer a tone curve: points that map the tones it draws
 (0 to 255) to new ones, so you can lift the darkest shadows without greying the lit slopes, or

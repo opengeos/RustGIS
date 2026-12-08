@@ -1,0 +1,1018 @@
+//! The coordinate systems explorer: one window, opened from the globe beside a coordinate system
+//! box, to search and filter the systems RustGIS can use and read a system's card. A system taken
+//! there goes back to the box that asked, as if it had been typed.
+//!
+//! The area shown on a card is the bounding box of the system's area of use as the registry gives
+//! it, in longitude and latitude, not the outline of a country or region.
+//!
+//! The window's state lives in the interface (like the list of a box), not in a command: it holds
+//! which box asked, a notion that means nothing without a screen.
+
+use crate::crspicker::{Offer, map_usable};
+use crate::theme::Tokens;
+use egui::{Id, Ui, vec2};
+use rustgis_engine::data::raster::crs_search::{self, Found, Kind};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum KindFilter {
+    #[default]
+    All,
+    Geographic,
+    Projected,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum Authority {
+    #[default]
+    All,
+    Epsg,
+    Esri,
+}
+
+/// What the list was last made for, so it is made again only when that changes.
+#[derive(Clone, PartialEq)]
+struct Key {
+    query: String,
+    kind: KindFilter,
+    authority: Authority,
+    projected_only: bool,
+    /// The place the systems must cover: the map's center, as the bits of its `(lon, lat)`.
+    covers: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Default)]
+struct Explorer {
+    open: bool,
+    /// The box that asked for a system (its salt) and what it may take.
+    target: Option<(String, Offer)>,
+    query: String,
+    kind: KindFilter,
+    authority: Authority,
+    /// Only the systems whose area of use holds the map's center.
+    covers_center: bool,
+    /// The list starts again from its top: what it lists changed under a view scrolled down it.
+    scroll_top: bool,
+    selected: Option<String>,
+    /// A system taken for a box: its salt and the code, until the box collects it.
+    picked: Option<(String, String)>,
+    /// The pass the system was taken in: a box that no longer draws never collects it, so it expires.
+    picked_at: u64,
+    found: Option<(Key, Arc<Vec<&'static Found>>)>,
+    /// The list before the center filter, kept while the search and the filters are the same: a
+    /// pan of the map only runs the center filter over it.
+    base: Option<(BaseKey, Arc<Vec<&'static Found>>)>,
+    /// How many times `base` was made (a test counts them).
+    #[cfg(test)]
+    base_builds: u32,
+    focus_search: bool,
+    /// Which opening of a dialog the box belongs to ([`crate::dialogs::Dialogs::opened`]), known
+    /// once the window is first drawn; a different one is another dialog.
+    dialog: Option<u64>,
+}
+
+fn state_id() -> Id {
+    Id::unique("crs_explorer_state")
+}
+
+fn load(ctx: &egui::Context) -> Explorer {
+    ctx.data(|d| d.get_temp::<Explorer>(state_id())).unwrap_or_default()
+}
+
+fn store(ctx: &egui::Context, state: Explorer) {
+    ctx.data_mut(|d| d.insert_temp(state_id(), state));
+}
+
+/// Opens the explorer for the coordinate system box `salt`, which holds `current` and accepts
+/// what `offer` says.
+pub(crate) fn open_for(ctx: &egui::Context, salt: &str, offer: Offer, current: &str) {
+    let mut state = load(ctx);
+    state.open = true;
+    state.focus_search = true;
+    state.target = Some((salt.to_string(), offer));
+    state.query.clear();
+    // A new window starts with every system listed, not narrowed by what an earlier box chose.
+    state.kind = KindFilter::default();
+    state.authority = Authority::default();
+    state.covers_center = false;
+    state.scroll_top = true;
+    state.picked = None;
+    state.dialog = None;
+    let pass = ctx.cumulative_pass_nr();
+    state.picked_at = pass;
+    ctx.data_mut(|d| d.insert_temp(seen_id(salt), pass));
+    state.selected = crs_search::lookup(current.trim()).map(|f| f.code.clone());
+    store(ctx, state);
+}
+
+/// Where a box says it is drawn this pass, so the window knows when the box it serves is gone.
+fn seen_id(salt: &str) -> Id {
+    Id::unique("crs_explorer_seen").with(salt)
+}
+
+/// The system the explorer took for box `salt`, once. Called in every pass the box is drawn, which
+/// also tells the window the box is still there.
+pub(crate) fn take_pick(ctx: &egui::Context, salt: &str) -> Option<String> {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(seen_id(salt), pass));
+    let mut state = load(ctx);
+    let code = match &state.picked {
+        Some((to, code)) if to == salt => Some(code.clone()),
+        _ => None,
+    };
+    if code.is_some() {
+        state.picked = None;
+        store(ctx, state);
+    }
+    code
+}
+
+#[cfg(test)]
+pub(crate) fn is_open(ctx: &egui::Context) -> bool {
+    load(ctx).open
+}
+
+/// How many passes a system taken waits for its box; past them the box is gone (its dialog closed).
+const PICK_PASSES: u64 = 3;
+
+fn pick_is_stale(picked_at: u64, pass: u64) -> bool {
+    pass > picked_at + PICK_PASSES
+}
+
+/// The passes a box may go undrawn before the window serving it closes: the window is drawn ahead of
+/// its dialog, so one is how long a closed dialog is still seen.
+const SEEN_PASSES: u64 = 1;
+
+/// Whether the box `salt` is drawn in a dialog, so another dialog opening ends its window: the
+/// analysis environment's box is in a pane, and the grid's and the start-up system's in menus of
+/// the ribbon, which another dialog opening leaves be.
+fn box_is_in_a_dialog(salt: &str) -> bool {
+    !matches!(salt, "environment" | "graticule" | "startProjection")
+}
+
+/// Whether the box the window serves stopped being drawn (its dialog closed or changed): nothing
+/// would collect a system taken, so the window closes instead of offering a **Use** that does nothing.
+fn target_is_gone(ctx: &egui::Context, target: Option<&(String, Offer)>) -> bool {
+    let Some((salt, _)) = target else { return false };
+    let seen = ctx.data(|d| d.get_temp::<u64>(seen_id(salt))).unwrap_or(0);
+    box_is_gone(seen, ctx.cumulative_pass_nr())
+}
+
+/// Whether a box last drawn in pass `seen` is gone by `pass`.
+fn box_is_gone(seen: u64, pass: u64) -> bool {
+    pass > seen + SEEN_PASSES
+}
+
+/// What the list before the center filter was last made for.
+#[derive(Clone, PartialEq)]
+struct BaseKey {
+    query: String,
+    kind: KindFilter,
+    authority: Authority,
+    projected_only: bool,
+}
+
+/// The systems of `list` whose area of use holds `covers`, `(lon, lat)`; all of them when it is none.
+fn covering(list: &[&'static Found], covers: Option<(f64, f64)>) -> Vec<&'static Found> {
+    list.iter().copied().filter(|f| covers.is_none_or(|(lon, lat)| f.bounds.is_some_and(|b| holds(b, lon, lat)))).collect()
+}
+
+/// The search and the type, registry and projected filters, before the center filter: the costly
+/// part, which a pan of the map doesn't change.
+fn base_matching(key: &BaseKey) -> Vec<&'static Found> {
+    let BaseKey { query, kind, authority, projected_only } = key;
+    let (kind, authority, projected_only) = (*kind, *authority, *projected_only);
+    let query = query.trim();
+    let base: Vec<&'static Found> = if query.is_empty() {
+        crs_search::catalog().collect()
+    } else {
+        crs_search::search(query, false, 20_000).iter().filter_map(|f| crs_search::lookup(&f.code)).collect()
+    };
+    base.into_iter()
+        .filter(|f| match kind {
+            KindFilter::All => true,
+            KindFilter::Geographic => f.kind == Kind::Geographic,
+            KindFilter::Projected => f.kind == Kind::Projected,
+        })
+        .filter(|f| match authority {
+            Authority::All => true,
+            Authority::Epsg => f.code.starts_with("EPSG:"),
+            Authority::Esri => f.code.starts_with("ESRI:"),
+        })
+        .filter(|f| !projected_only || f.kind == Kind::Projected)
+        .collect()
+}
+
+/// Whether the box `bounds` (west, south, east, north; west past east across the antimeridian)
+/// holds the place `lon`, `lat`.
+fn holds(bounds: [f64; 4], lon: f64, lat: f64) -> bool {
+    let (w, s, e, n) = run(bounds);
+    let lon = wrap(lon);
+    // 180° and -180° are one meridian: a run that starts at one holds the other.
+    (s..=n).contains(&lat) && [lon, lon + 360.0, lon - 360.0].iter().any(|l| (w..=e).contains(l))
+}
+
+/// The west, south, east and north of a box as a longitude run `west..=east` that may pass 180.
+fn run(bounds: [f64; 4]) -> (f64, f64, f64, f64) {
+    let [w, s, e, n] = bounds;
+    let e = if w > e { e + 360.0 } else { e };
+    (w, s, e, n)
+}
+
+fn wrap(lon: f64) -> f64 {
+    let l = (lon + 180.0).rem_euclid(360.0) - 180.0;
+    if l == -180.0 && lon > 0.0 { 180.0 } else { l }
+}
+
+/// `value` in degrees with its side: east or west, north or south.
+fn degrees(value: f64, positive: &str, negative: &str) -> String {
+    // Rounded first, so a hair below zero reads as 0.00° on the positive side, not 0.00° W.
+    let value = (value * 100.0).round() / 100.0;
+    let degrees = format!("{:.2}", value.abs());
+    // In logical order: the card's line is put in display form once, as a whole.
+    crate::i18n::fmt_raw("{degrees}° {side}", &[("degrees", &degrees), ("side", if value >= 0.0 { positive } else { negative })])
+}
+
+/// Whether a box that offers `offer` takes `found`.
+fn can_take(offer: Offer, found: &Found) -> bool {
+    let usable = offer != Offer::Map || map_usable(&found.code);
+    usable && (offer == Offer::All || found.kind == Kind::Projected)
+}
+
+/// Whether only projected systems can be taken: a box that offers projected systems (a measured
+/// grid, an analysis's cells) or what a map can be drawn in.
+fn projected_only(target: Option<&(String, Offer)>) -> bool {
+    matches!(target, Some((_, Offer::Projected | Offer::Map)))
+}
+
+/// What the window chooses the system of, for its title: a name that tells the user which setting
+/// a pick will change.
+fn window_title(target: Option<&(String, Offer)>) -> String {
+    let what = match target.map(|(salt, _)| salt.as_str()) {
+        Some("addShapefile") => tl_raw!("the Shapefile being added").to_string(),
+        Some("defineProjection") => tl_raw!("the layer being defined").to_string(),
+        Some("projectProperties") => tl_raw!("the project").to_string(),
+        Some("dxf") => tl_raw!("the DXF being imported").to_string(),
+        Some("csv") => tl_raw!("the CSV being imported").to_string(),
+        Some("environment") => tl_raw!("the geoprocessing environment").to_string(),
+        Some("graticule") => tl_raw!("the measured grid").to_string(),
+        Some("startProjection") => tl_raw!("the start-up projection").to_string(),
+        Some("map") => tl_raw!("the map").to_string(),
+        _ => return tl!("Coordinate Systems").to_string(),
+    };
+    crate::i18n::fmt("Coordinate system of {what}", &[("what", &what)])
+}
+
+/// The window: search, filters and the list on the left, the system's card on the right. Draws
+/// nothing while closed. `center` is the map's center, `(lon, lat)`, for the filter on what covers
+/// it; none when the map has no such center to give (another body, or a view with no lon/lat).
+pub(crate) fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>) {
+    let center = center.filter(|(lon, lat)| lon.is_finite() && lat.is_finite());
+    let mut st = load(ctx);
+    if st.picked.is_some() && pick_is_stale(st.picked_at, ctx.cumulative_pass_nr()) {
+        st.picked = None;
+    }
+    // Another dialog opened since the window did: its box is not the one that asked, though it may
+    // share the name and keep drawing without a pass between.
+    let in_a_dialog = st.target.as_ref().is_some_and(|(salt, _)| box_is_in_a_dialog(salt));
+    if st.open && in_a_dialog && *st.dialog.get_or_insert(dialogs_opened) != dialogs_opened {
+        st.open = false;
+    }
+    if st.open && target_is_gone(ctx, st.target.as_ref()) {
+        st.open = false;
+    }
+    if !st.open {
+        store(ctx, st);
+        return;
+    }
+    // Nothing else draws a frame when the dialog behind closes, so look again shortly.
+    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    let t = Tokens::get(ctx);
+    let only_projected = projected_only(st.target.as_ref());
+    // A projected-only box has no geographic filter: one left from another box would list nothing.
+    // ESRI's systems are all projected, so degrees are no choice under that registry either.
+    let no_degrees = only_projected || st.authority == Authority::Esri;
+    if no_degrees && st.kind == KindFilter::Geographic {
+        st.kind = KindFilter::All;
+    }
+    let key = Key {
+        query: st.query.clone(),
+        kind: st.kind,
+        authority: st.authority,
+        projected_only: only_projected,
+        covers: center.filter(|_| st.covers_center).map(|(lon, lat)| (lon.to_bits(), lat.to_bits())),
+    };
+    if st.found.as_ref().is_none_or(|(k, _)| *k != key) {
+        // What is searched, or the center filter being turned on or off, puts the list back at its
+        // top; the map's center moving under the filter doesn't.
+        if st.found.as_ref().is_some_and(|(k, _)| {
+            let narrowing = |k: &Key| (k.query.clone(), k.kind, k.authority, k.projected_only, k.covers.is_some());
+            narrowing(k) != narrowing(&key)
+        }) {
+            st.scroll_top = true;
+        }
+        let base_key = BaseKey { query: key.query.clone(), kind: key.kind, authority: key.authority, projected_only: key.projected_only };
+        if st.base.as_ref().is_none_or(|(k, _)| *k != base_key) {
+            #[cfg(test)]
+            {
+                st.base_builds += 1;
+            }
+            st.base = Some((base_key.clone(), Arc::new(base_matching(&base_key))));
+        }
+        let base = st.base.as_ref().map(|b| b.1.clone()).unwrap_or_default();
+        let covers = key.covers.map(|(lon, lat)| (f64::from_bits(lon), f64::from_bits(lat)));
+        let rows = covering(&base, covers);
+        st.found = Some((key, Arc::new(rows)));
+    }
+    let list = st.found.as_ref().map(|f| f.1.clone()).unwrap_or_default();
+    let mut open = true;
+    let mut taken: Option<String> = None;
+    let title = window_title(st.target.as_ref());
+    // Within the screen, so its buttons are never past the edge of a short one.
+    let room = ctx.content_rect().size() - vec2(24.0, 64.0);
+    egui::Window::new(title)
+        .id(Id::unique("crs_explorer_window"))
+        .open(&mut open)
+        .default_pos(ctx.content_rect().center() - vec2(470.0, 320.0))
+        .default_size([940.0_f32.min(room.x), 600.0_f32.min(room.y)])
+        .min_size([760.0_f32.min(room.x), 380.0_f32.min(room.y)])
+        .max_size(room)
+        .resizable(true)
+        .show(ctx, |ui| {
+            let height = ui.available_height().max(240.0);
+            // Both halves shrink with a narrow screen, so the card and Use are never past its edge.
+            let left_width = (ui.available_width() * 0.42).clamp(150.0, 350.0);
+            let right_width = (ui.available_width() - left_width - 24.0).max(120.0);
+            ui.horizontal_top(|ui| {
+                let down = egui::Layout::top_down(egui::Align::Min);
+                ui.allocate_ui_with_layout(vec2(left_width, height), down, |ui| {
+                    ui.set_width(left_width);
+                    left(ui, &mut st, &list, no_degrees, center.is_some(), &t);
+                });
+                ui.separator();
+                ui.allocate_ui_with_layout(vec2(right_width, height), down, |ui| {
+                    ui.set_width(right_width);
+                    // Scrolls when the window is short, so Use stays reachable.
+                    egui::ScrollArea::vertical().id_salt("crs_right").auto_shrink([false, false]).show(ui, |ui| {
+                        right(ui, &st, &t, &mut taken);
+                    });
+                });
+            });
+        });
+    if let Some(code) = taken {
+        if let Some((salt, _)) = st.target.clone() {
+            st.picked = Some((salt, code));
+            st.picked_at = ctx.cumulative_pass_nr();
+        }
+        open = false;
+    }
+    st.open = open;
+    store(ctx, st);
+}
+
+/// The longest list drawn whole: past it only the rows in view are, so a long list stays fast.
+const WHOLE_LIST: usize = 400;
+
+/// The height of a row of the list, which a long list needs to know to draw only the rows in view.
+const ROW_HEIGHT: f32 = 24.0;
+
+/// The rows drawn past each edge of a long list's view, as `show_rows` doesn't: a row just out of
+/// view is still there to be reached (by a screen reader, or by scrolling to a control) while the
+/// list moves under it.
+const ROWS_AROUND: usize = 12;
+
+fn left(ui: &mut Ui, st: &mut Explorer, list: &Arc<Vec<&'static Found>>, no_degrees: bool, has_center: bool, t: &Tokens) {
+    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+    let name = ui.label(egui::RichText::new(tl!("Search")).size(11.0).color(t.text_dim));
+    let search = ui
+        .add(egui::TextEdit::singleline(&mut st.query).hint_text(tl!("Search by name, code, method or place")).desired_width(f32::INFINITY))
+        .labelled_by(name.id);
+    if std::mem::take(&mut st.focus_search) {
+        search.request_focus();
+    }
+    // The list was made before this edit: draw again at once so it follows the text.
+    if search.changed() {
+        ui.ctx().request_repaint();
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(tl!("Type")).size(11.0).color(t.text_dim));
+        ui.selectable_value(&mut st.kind, KindFilter::All, tl!("All"));
+        // Degrees are no choice where only projected systems can be taken: listing them would only
+        // offer an option that shows nothing.
+        if !no_degrees {
+            ui.selectable_value(&mut st.kind, KindFilter::Geographic, tl!("Geographic"));
+        }
+        ui.selectable_value(&mut st.kind, KindFilter::Projected, tl!("Projected"));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(tl!("Registry")).size(11.0).color(t.text_dim));
+        ui.selectable_value(&mut st.authority, Authority::All, tl!("Any"));
+        ui.selectable_value(&mut st.authority, Authority::Epsg, "EPSG");
+        // No ESRI system is in degrees: the two choices together would only show nothing.
+        if st.kind != KindFilter::Geographic {
+            ui.selectable_value(&mut st.authority, Authority::Esri, "ESRI");
+        }
+    });
+    // Off, and unticked, while the map has no center to test, so it never filters on a place nobody
+    // chose; the choice itself is kept for when the map has a center again.
+    let mut ticked = st.covers_center && has_center;
+    let covers = ui.add_enabled(has_center, egui::Checkbox::new(&mut ticked, tl!("Cover the center of the map")));
+    if has_center {
+        st.covers_center = ticked;
+    }
+    if !has_center {
+        covers.on_disabled_hover_text(tl!("The map has no center in longitude and latitude."));
+    }
+    let count = list.len().to_string();
+    let counted = if list.len() == 1 { tl!("1 system").to_string() } else { crate::i18n::fmt("{count} systems", &[("count", &count)]) };
+    ui.label(egui::RichText::new(counted).size(11.0).color(t.text_dim));
+    // A short list is drawn whole, so every row is a control that stays; a long one only the rows in view.
+    let area = egui::ScrollArea::vertical().id_salt("crs_list").auto_shrink([false, false]);
+    // What the list holds changed: it starts again from its top, not from where the old one was.
+    let area = if std::mem::take(&mut st.scroll_top) { area.vertical_scroll_offset(0.0) } else { area };
+    let row = row_height(ui);
+    if list.len() <= WHOLE_LIST {
+        area.show(ui, |ui| {
+            for found in list.iter() {
+                draw_row(ui, st, t, found, row);
+            }
+        });
+    } else {
+        let total = list.len();
+        let gap = ui.spacing().item_spacing.y;
+        area.show_viewport(ui, |ui, viewport| {
+            ui.set_height(((row + gap) * total as f32 - gap).max(0.0));
+            let (first, last) = rows_in_view(viewport.min.y, viewport.max.y, row + gap, total);
+            let top = ui.max_rect().top() + first as f32 * (row + gap);
+            let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + (last - first) as f32 * (row + gap));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.skip_ahead_auto_ids(first);
+                for found in &list[first..last] {
+                    draw_row(ui, st, t, found, row);
+                }
+            });
+        });
+    }
+}
+
+/// The height of a row: [`ROW_HEIGHT`], or more where the theme's buttons are taller (a button is
+/// never shorter than its text and padding, nor than the theme's row height). Every row takes
+/// exactly this, which a long list needs to put the row at an offset where the scroll area expects it.
+fn row_height(ui: &Ui) -> f32 {
+    let s = ui.spacing();
+    ROW_HEIGHT.max(s.interact_size.y).max(ui.text_style_height(&egui::TextStyle::Body) + 2.0 * s.button_padding.y)
+}
+
+/// The rows of a list of `total` to draw for a view from `min_y` to `max_y` when each takes `stride`
+/// (its height and the space after it): those in view and [`ROWS_AROUND`] past each edge, as
+/// `first..last`.
+fn rows_in_view(min_y: f32, max_y: f32, stride: f32, total: usize) -> (usize, usize) {
+    let first = ((min_y / stride).floor().max(0.0) as usize).saturating_sub(ROWS_AROUND).min(total);
+    // `as usize` saturates for an infinite bound: the sum must not overflow past it.
+    let last = ((max_y / stride).ceil().max(0.0) as usize).saturating_add(1 + ROWS_AROUND).min(total);
+    (first, last.max(first))
+}
+
+/// One system of the list: its code and its name.
+fn draw_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, found: &'static Found, height: f32) {
+    // Named by what the row is, so it is the same control wherever the list is scrolled.
+    ui.push_id(&found.code, |ui| {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&found.code, 0.0, egui::TextFormat { font_id: egui::FontId::monospace(11.5), color: t.text_dim, ..Default::default() });
+        job.append(
+            &found.name,
+            8.0,
+            egui::TextFormat { font_id: egui::FontId::proportional(13.0), color: ui.visuals().text_color(), ..Default::default() },
+        );
+        let chosen = st.selected.as_deref() == Some(found.code.as_str());
+        // As tall as the list assumes ([`row_height`]): a shorter row drifts from where the scroll area
+        // puts it, and a row scrolled to is no longer the one drawn there.
+        let row = egui::Button::selectable(chosen, job).truncate().min_size(vec2(ui.available_width(), height));
+        if ui.add(row).clicked() {
+            st.selected = Some(found.code.clone());
+        }
+    });
+}
+
+fn right(ui: &mut Ui, st: &Explorer, t: &Tokens, taken: &mut Option<String>) {
+    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+    let Some(found) = st.selected.as_deref().and_then(crs_search::lookup) else {
+        ui.add_space(40.0);
+        ui.label(egui::RichText::new(tl!("Pick a system to see its card.")).color(t.text_dim));
+        return;
+    };
+    card(ui, found, t);
+    if let Some((_, offer)) = &st.target {
+        let allowed = can_take(*offer, found);
+        let button = ui.add_enabled(allowed, egui::Button::new(crate::i18n::fmt("Use {code}", &[("code", &found.code)])));
+        if !allowed {
+            button.on_disabled_hover_text(tl!("This box can't take this system."));
+        } else if button.clicked() {
+            *taken = Some(found.code.clone());
+        }
+    }
+}
+
+fn card(ui: &mut Ui, found: &'static Found, t: &Tokens) {
+    ui.label(egui::RichText::new(&found.name).strong().size(16.0));
+    ui.label(egui::RichText::new(&found.code).monospace().color(t.text_dim));
+    egui::Grid::new("crs_card").num_columns(2).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+        let kind = match found.kind {
+            Kind::Geographic => tl!("Geographic, in degrees"),
+            Kind::Projected => tl!("Projected, on a map projection"),
+        };
+        ui.label(egui::RichText::new(tl!("Type")).color(t.text_dim));
+        ui.label(kind);
+        ui.end_row();
+        if let Some(method) = &found.method {
+            ui.label(egui::RichText::new(tl!("Projection")).color(t.text_dim));
+            ui.label(method);
+            ui.end_row();
+        }
+        if let Some(area) = &found.area {
+            ui.label(egui::RichText::new(tl!("Area of use")).color(t.text_dim));
+            egui::ScrollArea::vertical().id_salt("crs_area_text").max_height(84.0).show(ui, |ui| {
+                ui.add(egui::Label::new(area).wrap());
+            });
+            ui.end_row();
+        }
+        if let Some(b) = found.bounds {
+            let (w, s, e, n) = run(b);
+            ui.label(egui::RichText::new(tl!("Box", context = "area of use")).color(t.text_dim));
+            let (east, west) = (tl_raw!("E", context = "compass"), tl_raw!("W", context = "compass"));
+            let (north, south) = (tl_raw!("N", context = "compass"), tl_raw!("S", context = "compass"));
+            ui.label(crate::i18n::fmt(
+                "{west} – {east}, {south} – {north}",
+                &[
+                    ("west", &degrees(wrap(w), east, west)),
+                    ("east", &degrees(wrap(e), east, west)),
+                    ("south", &degrees(s, north, south)),
+                    ("north", &degrees(n, north, south)),
+                ],
+            ));
+            ui.end_row();
+        }
+    });
+    ui.label(
+        egui::RichText::new(tl!(
+            "The area is where the system is meant to be used, as its registry gives it, not the border of a country or region."
+        ))
+        .size(11.0)
+        .color(t.text_dim),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(query: &str, kind: KindFilter, authority: Authority, projected_only: bool, covers: Option<(f64, f64)>) -> Vec<&'static Found> {
+        let key = BaseKey { query: query.to_string(), kind, authority, projected_only };
+        covering(&base_matching(&key), covers)
+    }
+
+    #[test]
+    fn the_filters_narrow_the_list_and_combine() {
+        let geographic = all("", KindFilter::Geographic, Authority::All, false, None);
+        assert!(!geographic.is_empty() && geographic.iter().all(|f| f.kind == Kind::Geographic));
+        let esri = all("", KindFilter::Projected, Authority::Esri, false, None);
+        assert!(!esri.is_empty() && esri.iter().all(|f| f.kind == Kind::Projected && f.code.starts_with("ESRI:")));
+        let epsg = all("wgs 84", KindFilter::All, Authority::Epsg, false, None);
+        assert!(epsg.iter().all(|f| f.code.starts_with("EPSG:")) && epsg.iter().any(|f| f.code == "EPSG:4326"));
+        // Where only projected systems fit, degrees are left out whatever the filter says.
+        assert!(all("", KindFilter::All, Authority::All, true, None).iter().all(|f| f.kind == Kind::Projected));
+        assert!(all("", KindFilter::Geographic, Authority::All, true, None).is_empty());
+    }
+
+    #[test]
+    fn a_box_reads_its_area_in_degrees_with_the_side() {
+        assert_eq!(degrees(7.456, "E", "W"), "7.46° E");
+        assert_eq!(degrees(-178.15, "E", "W"), "178.15° W");
+        assert_eq!(degrees(-12.48, "N", "S"), "12.48° S");
+    }
+
+    #[test]
+    fn a_geographic_filter_left_from_another_box_is_dropped_where_degrees_do_not_fit() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = window("environment", Offer::Projected, vec2(1400.0, 900.0));
+        let mut st = load(&h.ctx);
+        st.kind = KindFilter::Geographic;
+        store(&h.ctx, st);
+        h.run_steps(4);
+        assert_eq!(load(&h.ctx).kind, KindFilter::All);
+        assert!(h.query_by_label("0 systems").is_none(), "the list isn't left empty by a filter that can't be seen");
+        // ESRI has no system in degrees: choosing it takes the geographic filter away, and the other way round.
+        let mut any = window("projectProperties", Offer::All, vec2(1400.0, 900.0));
+        let mut state = load(&any.ctx);
+        state.authority = Authority::Esri;
+        state.kind = KindFilter::Geographic;
+        store(&any.ctx, state);
+        any.run_steps(4);
+        assert_eq!((load(&any.ctx).authority, load(&any.ctx).kind), (Authority::Esri, KindFilter::All));
+        assert!(any.query_by_label("Geographic").is_none());
+        let mut geo = window("projectProperties", Offer::All, vec2(1400.0, 900.0));
+        let mut state = load(&geo.ctx);
+        state.kind = KindFilter::Geographic;
+        store(&geo.ctx, state);
+        geo.run_steps(4);
+        assert!(geo.query_by_label("ESRI").is_none(), "no ESRI choice beside degrees");
+    }
+
+    #[test]
+    fn a_system_covers_the_center_of_the_map_when_its_box_holds_it() {
+        let bern = Some((7.45, 46.95));
+        let here = all("", KindFilter::Projected, Authority::Epsg, false, bern);
+        assert!(here.iter().any(|f| f.code == "EPSG:2056"), "LV95 covers Bern");
+        assert!(here.len() < all("", KindFilter::Projected, Authority::Epsg, false, None).len());
+        assert!(here.iter().all(|f| f.bounds.is_some_and(|b| holds(b, 7.45, 46.95))));
+        // Across the antimeridian (Fiji's grid, west past east), on either side of 180°.
+        assert!(holds([176.81, -20.67, -178.15, -12.48], 179.5, -17.0));
+        assert!(holds([176.81, -20.67, -178.15, -12.48], -179.5, -17.0));
+        assert!(!holds([176.81, -20.67, -178.15, -12.48], 170.0, -17.0));
+        assert!(!holds([5.9, 45.8, 10.5, 47.8], 7.0, 50.0), "north of the box");
+    }
+
+    #[test]
+    fn the_center_filter_lists_what_covers_the_map_center_and_is_off_without_one() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let search = |h: &mut egui_kittest::Harness<'static, crate::RustGisApp>| {
+            h.get_by_role_and_label(Role::TextInput, "Search").click();
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::TextInput, "Search").type_text("lv95");
+            h.run_steps(3);
+        };
+        let mut bern = window_at("projectProperties", Offer::All, "", vec2(1400.0, 900.0), Some((7.45, 46.95)));
+        bern.run_steps(4);
+        search(&mut bern);
+        bern.get_by_label("Cover the center of the map").click();
+        bern.run_steps(3);
+        assert!(bern.query_by_label_contains("CH1903+ / LV95").is_some(), "LV95 covers Bern");
+        let mut sydney = window_at("projectProperties", Offer::All, "", vec2(1400.0, 900.0), Some((151.2, -33.9)));
+        sydney.run_steps(4);
+        search(&mut sydney);
+        sydney.get_by_label("Cover the center of the map").click();
+        sydney.run_steps(3);
+        assert!(sydney.query_by_label_contains("CH1903+ / LV95").is_none(), "LV95 doesn't cover Sydney");
+        let mut none = window_at("projectProperties", Offer::All, "", vec2(1400.0, 900.0), None);
+        none.run_steps(4);
+        assert!(none.get_by_label("Cover the center of the map").accesskit_node().is_disabled(), "no center to test");
+        // A box left ticked for a map that then has no center doesn't stay ticked while listing everything.
+        let mut ticked = window_at("projectProperties", Offer::All, "", vec2(1400.0, 900.0), None);
+        let mut state = load(&ticked.ctx);
+        state.covers_center = true;
+        store(&ticked.ctx, state);
+        ticked.run_steps(4);
+        let state = load(&ticked.ctx);
+        assert!(state.covers_center, "the choice is kept");
+        assert!(state.found.as_ref().is_some_and(|(k, _)| k.covers.is_none()), "but it filters on nothing without a center");
+    }
+
+    #[test]
+    fn filters_and_the_list_start_again_with_each_window() {
+        let ctx = egui::Context::default();
+        let mut state = load(&ctx);
+        state.kind = KindFilter::Projected;
+        state.authority = Authority::Esri;
+        state.covers_center = true;
+        store(&ctx, state);
+        open_for(&ctx, "dxf", Offer::All, "");
+        let state = load(&ctx);
+        assert_eq!((state.kind, state.authority, state.covers_center), (KindFilter::All, Authority::All, false));
+    }
+
+    #[test]
+    fn the_card_shows_the_method_the_area_and_its_box() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = window_on("projectProperties", Offer::All, "EPSG:2056", vec2(1400.0, 900.0));
+        h.run_steps(4);
+        let lv95 = crs_search::lookup("EPSG:2056").unwrap();
+        assert!(h.query_by_label("Projection").is_some() && h.query_by_label("Area of use").is_some());
+        assert!(h.query_by_label(lv95.method.as_deref().unwrap()).is_some(), "its method");
+        assert!(h.query_by_label_contains("Switzerland").is_some(), "its area");
+        assert!(h.query_by_label_contains("° E").is_some() && h.query_by_label_contains("° N").is_some(), "its box in degrees");
+    }
+
+    #[test]
+    fn a_long_list_draws_the_rows_in_view_and_some_past_each_edge() {
+        // 30 px a row: a view of rows 100 to 110 of 6,000.
+        const { assert!(ROWS_AROUND > 0, "a row just out of view stays drawn") };
+        let (first, last) = rows_in_view(3000.0, 3300.0, 30.0, 6000);
+        assert_eq!((first, last), (100 - ROWS_AROUND, 110 + 1 + ROWS_AROUND));
+        assert_eq!(rows_in_view(0.0, 300.0, 30.0, 6000).0, 0, "no row before the first");
+        // Scrolled to the end, the last row is drawn; a list that shrank under the view draws nothing past it.
+        assert_eq!(rows_in_view(179_700.0, 180_000.0, 30.0, 6000).1, 6000);
+        assert_eq!(rows_in_view(179_700.0, 180_000.0, 30.0, 500), (500, 500));
+        assert_eq!(rows_in_view(-50.0, 100.0, 30.0, 10).0, 0, "a bounce above the top");
+    }
+
+    #[test]
+    fn a_row_is_as_tall_as_the_theme_makes_a_button() {
+        let mut heights = (0.0, 0.0);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 300.0)).build_ui(|ui| {
+            let plain = row_height(ui);
+            ui.spacing_mut().interact_size.y = 40.0;
+            heights = (plain, row_height(ui));
+        });
+        h.run();
+        drop(h);
+        assert_eq!(heights.0, ROW_HEIGHT, "the row the list is made for, in the default theme");
+        assert_eq!(heights.1, 40.0, "a theme with taller rows");
+    }
+
+    #[test]
+    fn a_pan_of_the_map_runs_only_the_center_filter_over_the_list_already_made() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let center = std::rc::Rc::new(std::cell::Cell::new(Some((7.45, 46.95))));
+        let mut h = window_over("projectProperties", Offer::All, "", vec2(1400.0, 900.0), center.clone());
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::TextInput, "Search").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::TextInput, "Search").type_text("zone");
+        h.run_steps(3);
+        h.get_by_label("Cover the center of the map").click();
+        h.run_steps(3);
+        let made = load(&h.ctx).base_builds;
+        let bern = load(&h.ctx).found.map(|f| f.1.len()).unwrap_or(0);
+        // A pan across the map: the search and its filters are not made again, the list follows the center.
+        for (lon, lat) in [(10.0, 47.0), (-100.0, 40.0), (151.2, -33.9), (7.45, 46.95)] {
+            center.set(Some((lon, lat)));
+            h.run_steps(2);
+        }
+        assert_eq!(load(&h.ctx).base_builds, made, "a pan doesn't search the catalog again");
+        assert_eq!(load(&h.ctx).found.map(|f| f.1.len()).unwrap_or(0), bern, "back at Bern, the list of Bern");
+        // The search changing does.
+        h.get_by_role_and_label(Role::TextInput, "Search").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::TextInput, "Search").type_text(" 32");
+        h.run_steps(3);
+        assert_eq!(load(&h.ctx).base_builds, made + 1);
+    }
+
+    #[test]
+    fn a_tick_kept_without_a_center_filters_again_when_the_map_has_one() {
+        let center = std::rc::Rc::new(std::cell::Cell::new(None));
+        let mut h = window_over("projectProperties", Offer::All, "", vec2(1400.0, 900.0), center.clone());
+        let mut state = load(&h.ctx);
+        state.covers_center = true;
+        store(&h.ctx, state);
+        h.run_steps(4);
+        assert!(load(&h.ctx).found.is_some_and(|(k, _)| k.covers.is_none()), "no center, nothing to test");
+        center.set(Some((7.45, 46.95)));
+        h.run_steps(3);
+        assert!(load(&h.ctx).found.is_some_and(|(k, _)| k.covers.is_some()), "the choice was kept");
+    }
+
+    #[test]
+    fn a_view_with_no_finite_extent_draws_no_more_than_the_list_has() {
+        assert_eq!(rows_in_view(0.0, f32::INFINITY, 30.0, 6000), (0, 6000));
+        assert_eq!(rows_in_view(f32::INFINITY, f32::INFINITY, 30.0, 6000), (6000, 6000));
+        assert_eq!(rows_in_view(f32::NAN, f32::NAN, 30.0, 6000).0, 0);
+    }
+
+    #[test]
+    fn the_antimeridian_and_the_sides_of_a_box_read_right() {
+        // UTM zone 1 starts at -180°: a center at +180° is on its edge.
+        assert!(holds([-180.0, 0.0, -174.0, 84.0], 180.0, 10.0));
+        assert!(holds([174.0, 0.0, 180.0, 84.0], -180.0, 10.0));
+        assert!(!holds([-180.0, 0.0, -174.0, 84.0], 0.0, 10.0));
+        assert_eq!(wrap(190.0), -170.0);
+        assert_eq!(wrap(-180.0), -180.0);
+        assert_eq!(wrap(180.0), 180.0);
+        assert_eq!(degrees(-0.004, "E", "W"), "0.00° E", "a hair below zero is not west");
+    }
+
+    #[test]
+    fn the_window_searches_as_a_box_does_and_blank_lists_the_whole_catalog() {
+        let blank = all("", KindFilter::All, Authority::All, false, None);
+        assert_eq!(blank.len(), crs_search::catalog().count());
+        let lv95 = all("lv95", KindFilter::All, Authority::All, false, None);
+        let boxes: Vec<String> = crs_search::search("lv95", false, 20_000).into_iter().map(|f| f.code).collect();
+        assert_eq!(lv95.iter().map(|f| f.code.clone()).collect::<Vec<_>>(), boxes, "the box's results, in its order");
+        assert_eq!(lv95[0].code, "EPSG:2056");
+    }
+
+    #[test]
+    fn degrees_are_left_out_where_only_projected_systems_fit() {
+        assert!(all("", KindFilter::All, Authority::All, true, None).iter().all(|f| f.kind == Kind::Projected));
+        assert!(all("", KindFilter::All, Authority::All, false, None).iter().any(|f| f.kind == Kind::Geographic));
+        assert!(all("wgs 84", KindFilter::All, Authority::All, true, None).iter().all(|f| f.code != "EPSG:4326"));
+    }
+
+    #[test]
+    fn a_box_takes_what_it_offers() {
+        let lv95 = crs_search::lookup("EPSG:2056").unwrap();
+        let wgs84 = crs_search::lookup("EPSG:4326").unwrap();
+        assert!(can_take(Offer::All, lv95) && can_take(Offer::All, wgs84));
+        assert!(can_take(Offer::Projected, lv95) && !can_take(Offer::Projected, wgs84));
+        assert!(!can_take(Offer::Map, wgs84), "a map can't be drawn in degrees");
+        assert!(can_take(Offer::Map, lv95));
+    }
+
+    #[test]
+    fn use_is_shown_off_for_a_system_a_map_cannot_be_drawn_in() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = window_on("map", Offer::Map, "EPSG:4326", vec2(1400.0, 900.0));
+        h.run_steps(4);
+        assert!(h.get_by_label("Use EPSG:4326").accesskit_node().is_disabled(), "degrees can't be taken by the map");
+    }
+
+    #[test]
+    fn the_window_closes_when_the_box_it_serves_is_no_longer_drawn() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = window("environment", Offer::Projected, vec2(1400.0, 900.0));
+        h.run_steps(4);
+        assert!(is_open(&h.ctx), "open while its box is drawn");
+        // The box's dialog closes: nobody draws it, so nothing would collect a pick.
+        let mut opened = false;
+        let mut gone = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_ui_state(
+            move |ui, _app: &mut crate::RustGisApp| {
+                let ctx = ui.ctx().clone();
+                if !opened {
+                    opened = true;
+                    open_for(&ctx, "environment", Offer::Projected, "");
+                    return;
+                }
+                show(&ctx, 0, None);
+            },
+            crate::RustGisApp::with_sample(),
+        );
+        gone.run_steps(12);
+        assert!(!is_open(&gone.ctx), "closed once its box stopped being drawn");
+        assert!(gone.query_by_label("Coordinate system of the geoprocessing environment").is_none());
+    }
+
+    #[test]
+    fn the_window_closes_when_another_dialog_opens_under_the_same_name() {
+        // The drawings of a drop, one after the other: the next dialog opens as one closes, its box
+        // drawn without a pass between, so the box never looks gone.
+        let mut h = window("dxf", Offer::All, vec2(1400.0, 900.0));
+        h.run_steps(4);
+        assert!(is_open(&h.ctx), "open for the first dialog");
+        h.state_mut().dialogs.opened += 1;
+        h.run_steps(2);
+        assert!(!is_open(&h.ctx), "the next dialog's Use is not for the one that asked");
+    }
+
+    #[test]
+    fn a_pane_boxs_window_stays_when_a_dialog_opens() {
+        let mut h = window("environment", Offer::Projected, vec2(1400.0, 900.0));
+        h.run_steps(4);
+        h.state_mut().dialogs.opened += 1;
+        h.run_steps(3);
+        assert!(is_open(&h.ctx), "the box is still drawn: its search and choice are kept");
+        assert!(box_is_in_a_dialog("dxf") && box_is_in_a_dialog("projectProperties") && !box_is_in_a_dialog("environment"));
+    }
+
+    #[test]
+    fn the_window_closes_within_a_pass_or_two_of_its_dialog_closing() {
+        // The window is drawn ahead of its dialog: the pass after the last draw is still the dialog's.
+        assert!(!box_is_gone(10, 10) && !box_is_gone(10, 11), "drawn this pass or the one before");
+        assert!(box_is_gone(10, 12), "a pass with no draw in between: gone");
+    }
+
+    #[test]
+    fn the_card_and_use_fit_a_narrow_screen() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = window_on("projectProperties", Offer::All, "EPSG:2056", vec2(400.0, 700.0));
+        h.run_steps(4);
+        let use_button = h.get_by_label("Use EPSG:2056");
+        assert!(h.ctx.content_rect().contains_rect(use_button.rect()), "Use is past the screen's edge");
+    }
+
+    /// A harness that draws only the window, opened for the box `salt` as `offer` says.
+    fn window(salt: &'static str, offer: Offer, size: egui::Vec2) -> egui_kittest::Harness<'static, crate::RustGisApp> {
+        window_on(salt, offer, "", size)
+    }
+
+    /// Like [`window`], the box holding `current`; the box is drawn each pass, as its dialog does.
+    fn window_on(
+        salt: &'static str,
+        offer: Offer,
+        current: &'static str,
+        size: egui::Vec2,
+    ) -> egui_kittest::Harness<'static, crate::RustGisApp> {
+        window_at(salt, offer, current, size, Some((7.45, 46.95)))
+    }
+
+    /// Like [`window_on`], the map centered at `center`.
+    fn window_at(
+        salt: &'static str,
+        offer: Offer,
+        current: &'static str,
+        size: egui::Vec2,
+        center: Option<(f64, f64)>,
+    ) -> egui_kittest::Harness<'static, crate::RustGisApp> {
+        window_over(salt, offer, current, size, std::rc::Rc::new(std::cell::Cell::new(center)))
+    }
+
+    /// Like [`window_at`], the map's center read from `center` each pass, so a test can move it.
+    fn window_over(
+        salt: &'static str,
+        offer: Offer,
+        current: &'static str,
+        size: egui::Vec2,
+        center: std::rc::Rc<std::cell::Cell<Option<(f64, f64)>>>,
+    ) -> egui_kittest::Harness<'static, crate::RustGisApp> {
+        let mut opened = false;
+        egui_kittest::Harness::builder().with_size(size).with_max_steps(64).build_ui_state(
+            move |ui, app: &mut crate::RustGisApp| {
+                let ctx = ui.ctx().clone();
+                if !opened {
+                    crate::theme::install_fonts(&ctx, &[], None);
+                    open_for(&ctx, salt, offer, current);
+                    opened = true;
+                    return;
+                }
+                let pass = ctx.cumulative_pass_nr();
+                ctx.data_mut(|d| d.insert_temp(seen_id(salt), pass));
+                show(&ctx, app.dialogs.opened, center.get());
+            },
+            crate::RustGisApp::with_sample(),
+        )
+    }
+
+    #[test]
+    fn a_box_that_takes_only_projected_systems_is_not_offered_degrees() {
+        use egui_kittest::kittest::Queryable;
+        let mut projected = window("environment", Offer::Projected, vec2(1400.0, 900.0));
+        projected.run_steps(4);
+        assert!(projected.query_by_label("Projected").is_some());
+        assert!(projected.query_by_label("Geographic").is_none(), "no filter that always shows nothing");
+        let mut any = window("projectProperties", Offer::All, vec2(1400.0, 900.0));
+        any.run_steps(4);
+        assert!(any.query_by_label("Geographic").is_some());
+    }
+
+    #[test]
+    fn a_box_that_takes_only_projected_systems_lists_no_degrees() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        for (salt, offer, listed) in [("environment", Offer::Projected, false), ("projectProperties", Offer::All, true)] {
+            let mut h = window(salt, offer, vec2(1400.0, 900.0));
+            h.run_steps(4);
+            h.get_by_role_and_label(Role::TextInput, "Search").click();
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::TextInput, "Search").type_text("wgs 84");
+            h.run_steps(3);
+            assert_eq!(h.query_by_label_contains("EPSG:4326").is_some(), listed, "{salt}");
+        }
+    }
+
+    #[test]
+    fn use_is_off_for_a_system_the_box_cannot_take_and_reachable_in_a_short_window() {
+        use egui::accesskit::{Action, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = window("environment", Offer::Projected, vec2(1000.0, 360.0));
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::TextInput, "Search").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::TextInput, "Search").type_text("lv95");
+        h.run_steps(3);
+        h.get_by_label_contains("CH1903+ / LV95").click();
+        h.run_steps(3);
+        // Use sits below the card: scrolling brings it into view, whatever the window's height.
+        let (node, tree) = h.get_by_label("Use EPSG:2056").accesskit_node().locate();
+        h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::ScrollIntoView,
+            target_tree: tree,
+            target_node: node,
+            data: None,
+        }));
+        h.run_steps(3);
+        let use_button = h.get_by_label("Use EPSG:2056");
+        assert!(h.ctx.content_rect().contains_rect(use_button.rect()), "Use is outside the viewport");
+        use_button.click();
+        h.run_steps(3);
+        assert!(!is_open(&h.ctx), "taken and closed");
+        assert_eq!(take_pick(&h.ctx, "environment").as_deref(), Some("EPSG:2056"));
+        assert_eq!(take_pick(&h.ctx, "environment"), None, "once");
+    }
+
+    #[test]
+    fn a_system_nobody_collects_expires_and_a_new_window_starts_clean() {
+        assert!(!pick_is_stale(10, 10) && !pick_is_stale(10, 13));
+        assert!(pick_is_stale(10, 14), "the box's dialog closed: it never collects");
+        let ctx = egui::Context::default();
+        let mut state = load(&ctx);
+        state.picked = Some(("dxf".into(), "EPSG:2056".into()));
+        store(&ctx, state);
+        open_for(&ctx, "csv", Offer::All, "EPSG:4326");
+        assert_eq!(take_pick(&ctx, "dxf"), None, "an earlier pick doesn't reach a later window");
+        let state = load(&ctx);
+        assert_eq!(state.selected.as_deref(), Some("EPSG:4326"), "it opens on what the box holds");
+        assert_eq!(state.target.as_ref().map(|t| t.0.as_str()), Some("csv"));
+    }
+
+    #[test]
+    fn the_title_says_what_the_window_sets_and_degrees_are_not_offered_where_they_cannot_fit() {
+        let projected = Some(("environment".to_string(), Offer::Projected));
+        let any = Some(("projectProperties".to_string(), Offer::All));
+        assert!(projected_only(projected.as_ref()) && !projected_only(any.as_ref()));
+        assert!(!projected_only(None));
+        assert_eq!(window_title(any.as_ref()), "Coordinate system of the project");
+        assert_eq!(window_title(projected.as_ref()), "Coordinate system of the geoprocessing environment");
+        assert_eq!(window_title(None), "Coordinate Systems");
+    }
+}

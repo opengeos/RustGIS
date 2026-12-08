@@ -64,8 +64,13 @@ fn explicit_method_1028_warns_for_known_geopackage_authorities() {
     let wkt1 = crate::raster::wkt::to_wkt(Crs::from_epsg(4087).unwrap()).unwrap();
     for (definition, code, warned) in [(wkt, 4087, true), (&sphere, 4087, false), (&wkt1, 4087, false), (wkt, 3857, false)] {
         let mut notes = crate::loss::Notes::new();
-        let row =
-            GpkgSrs { organization: Some("EPSG".into()), code: Some(code), definition: Some(definition.into()), definition_12_063: None };
+        let row = GpkgSrs {
+            organization: Some("EPSG".into()),
+            code: Some(code),
+            definition: Some(definition.into()),
+            definition_12_063: None,
+            epoch: None,
+        };
         let read = gpkg_reproject(100001, Some(row), &mut notes).unwrap();
         assert_eq!(notes.iter().filter(|n| n.contains("EPSG method 1028")).count(), usize::from(warned), "{definition}: {notes:?}");
         if warned {
@@ -92,6 +97,7 @@ fn explicit_method_1028_warns_for_known_geopackage_authorities() {
             code: Some(4087),
             definition: Some(wkt.into()),
             definition_12_063: Some(wkt2.into()),
+            epoch: None,
         };
         gpkg_reproject(100001, Some(row), &mut notes).unwrap();
         assert_eq!(notes.iter().filter(|n| n.contains("EPSG method 1028")).count(), usize::from(warned), "{wkt2}: {notes:?}");
@@ -130,6 +136,7 @@ fn a_geopackage_row_read_by_its_code_says_its_definitions_grid() {
             code: Some(23031),
             definition: (!wkt2).then(|| definition.into()),
             definition_12_063: wkt2.then(|| definition.into()),
+            epoch: None,
         };
         let read = gpkg_reproject(100001, Some(row), &mut notes).unwrap();
         assert_eq!(notes, if notice { vec![said] } else { vec![] }, "{definition}");
@@ -156,6 +163,7 @@ fn a_geopackage_rows_code_gives_way_to_its_definitions_shift() {
         code: Some(code),
         definition: Some(definition.into()),
         definition_12_063: wkt2.map(Into::into),
+        epoch: None,
     };
     let read = |row: GpkgSrs| {
         let mut notes = crate::loss::Notes::new();
@@ -241,6 +249,7 @@ fn a_geopackage_rows_unread_wkt2_is_said_beside_its_code() {
         code,
         definition: Some(definition.into()),
         definition_12_063: Some(wkt2.into()),
+        epoch: None,
     };
     let read = |row: GpkgSrs| {
         let mut notes = crate::loss::Notes::new();
@@ -305,6 +314,7 @@ fn a_geopackage_rows_unread_bound_definition_is_said_beside_its_code() {
         code,
         definition: Some(definition.into()),
         definition_12_063: wkt2.map(Into::into),
+        epoch: None,
     };
     let read = |row: GpkgSrs| {
         let mut notes = crate::loss::Notes::new();
@@ -908,6 +918,47 @@ fn a_budgeted_read_of_a_geojson_stops_before_all_its_geometry_is_held() {
     assert_eq!(ds.features.to_vec(), src.inner.read(&Request::all()).unwrap().features);
     assert_eq!(report.skipped, 0);
     assert!(report.messages.is_empty(), "{:?}", report.messages);
+}
+
+#[test]
+fn linked_geojson_budget_counts_the_decoded_tree_beside_serialized_properties() {
+    let nested = format!(r#"["{}"]"#, "x".repeat(768 << 10));
+    let feature = format!(r#"{{"type":"Feature","geometry":null,"properties":{{"nested":{nested}}}}}"#);
+    let path = dir().join("budget-nested.geojson");
+    std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{feature}]}}"#)).unwrap();
+    let source = open_path(&path, None).unwrap();
+    // The file buffer, feature text and output string fit, but the decoded JSON tree also
+    // holds the nested string until the property has been serialized into the output row.
+    let kept_bytes = (1 << 20) + feature.len() + nested.len();
+    let budget = kept_bytes as u64 + (128 << 10);
+    assert!(matches!(
+        materialize_up_to(source.as_ref(), budget, "over the budget"),
+        Err(DataError::Format(e)) if e == "over the budget"
+    ));
+    let (ds, report) = materialize_up_to(source.as_ref(), budget + (1 << 20), "over the budget").unwrap();
+    assert_eq!(ds.features.value(0, 0), &Value::Text(nested));
+    assert!(report.messages.is_empty());
+}
+
+#[test]
+fn geojson_review_boundary_releases_oversized_linked_record_text() {
+    let metadata = "m".repeat(1280 << 10);
+    let nested = format!(r#"["{}"]"#, "x".repeat(768 << 10));
+    let path = dir().join("budget-buffer.geojson");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"type":"FeatureCollection","features":[{{"geometry":null,"foreign":"{metadata}"}},{{"geometry":null,"properties":{{"nested":{nested}}}}}]}}"#
+        ),
+    )
+    .unwrap();
+    let source = open_path(&path, None).unwrap();
+    // Both rows fit on their own. The larger raw buffer and the second row's decoded
+    // and serialized text together exceed the budget.
+    let budget = (3 << 20) + (640 << 10);
+    let (ds, _) = materialize_up_to(source.as_ref(), budget, "over the budget").unwrap();
+    assert_eq!(ds.features.len(), 2);
+    assert_eq!(ds.features.value(1, 0), &Value::Text(nested));
 }
 
 /// A file read by its web address can only be read at once, and its count doesn't say what its
@@ -1713,6 +1764,38 @@ fn a_flatgeobuf_headers_system_is_read_as_a_geopackage_rows_is() {
     for (geometry, notes) in read(Some("EPSG"), 0, None, lonlat) {
         assert_placed("no code", geometry.as_ref(), lonlat);
         assert!(notes.is_empty(), "{notes:?}");
+    }
+}
+
+/// A GeoPackage row's coordinate epoch (the `epoch` column GeoPackage 1.4's `gpkg_crs_wkt_1_1`
+/// extension adds) isn't kept, which the desktop and browser readers both say, coded
+/// `dropped.epoch`, with the value as it is written: a real, a whole number, or text that isn't a
+/// number. A row without the column, or with a null epoch, says nothing.
+#[test]
+fn a_gpkg_coordinate_epoch_is_said_to_be_dropped() {
+    let p = dir().join("epoch.gpkg");
+    let notes = |p: &Path| -> Vec<Vec<(Option<crate::loss::LossCode>, String)>> {
+        let desktop = open_path(p, None).unwrap();
+        let browser = gpkg_mem::GpkgMemSource::open_shared(Shared(Arc::new(std::fs::read(p).unwrap())), None).unwrap();
+        [desktop.as_ref(), &browser as &dyn FeatureSource]
+            .into_iter()
+            .map(|src| src.info().notes.iter().map(|n| (n.loss, n.text.clone())).collect())
+            .collect()
+    };
+    write_custom_srs_gpkg(&p, "CUSTOM", 0, ORIGEN_NACIONAL);
+    assert_eq!(notes(&p), [vec![], vec![]]);
+    let c = rusqlite::Connection::open(&p).unwrap();
+    // Declared without a type, so each value stays as it is written, as another writer may leave it.
+    c.execute("ALTER TABLE gpkg_spatial_ref_sys ADD COLUMN epoch", []).unwrap();
+    assert_eq!(notes(&p), [vec![], vec![]]);
+    for (value, shown) in [(rusqlite::types::Value::Real(2021.5), "(2021.5)"), (2021i64.into(), "(2021)"), ("x".to_string().into(), "(x)")]
+    {
+        c.execute("UPDATE gpkg_spatial_ref_sys SET epoch = ?1", [value]).unwrap();
+        for said in notes(&p) {
+            let [(code, text)] = said.as_slice() else { panic!("{shown}: {said:?}") };
+            assert_eq!(*code, Some(crate::loss::LossCode::DroppedEpoch));
+            assert!(text.contains("srs_id 300001") && text.contains(shown), "{text}");
+        }
     }
 }
 
@@ -3888,6 +3971,11 @@ fn shapefile_complete_chunks_keep_all_rows_order_attributes_and_budget() {
     let source = shp::ShpSource::open_path(&path, "chunks").unwrap();
     let expected = source.read(&Request::all()).unwrap();
     assert!(source.streams_chunks());
+    // The shape and attribute read buffers alone take 2 MiB, before any rows are kept.
+    assert!(matches!(materialize_up_to(&source, 2 << 20, "test budget"), Err(DataError::Format(e)) if e == "test budget"));
+    let (whole, report) = materialize_up_to(&source, 4 << 20, "test budget").unwrap();
+    assert_eq!(whole.features.to_rows(), expected.features);
+    assert!(report.messages.is_empty());
     for budget in [256, 1024, 8192] {
         let mut rows = Vec::new();
         let mut calls = 0;
@@ -4048,6 +4136,9 @@ fn geopackage_flatgeobuf_and_geoparquet_visit_what_a_whole_read_gives() {
         assert!(src.visits_chunks() && !src.streams_chunks(), "{format}");
         let whole = src.read(&Request::all()).unwrap();
         assert!(whole.complete && whole.features.len() == 600, "{format}");
+        let (dataset, report) = materialize(src.as_ref()).unwrap();
+        assert_eq!(dataset.features.to_rows(), whole.features, "{format}");
+        assert_eq!(report.skipped, whole.skipped + src.skipped_at_open(), "{format}");
         for budget in [256, 4096, 1 << 20] {
             let (rows, summary, calls) = visit_all(src.as_ref(), None, budget);
             assert_eq!(rows, whole.features, "{format} at {budget} bytes");

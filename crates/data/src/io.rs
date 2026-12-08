@@ -10,7 +10,9 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{Map, Value as Json, json};
 
 use crate::capped::Limit;
+use crate::columns::{CellBytes, ReadBuilder};
 use crate::formats::{CrsSupport, by_extension};
+use crate::memory::allocation_block;
 use crate::raster::{Crs, planetary};
 use crate::{Coord, DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
@@ -2297,15 +2299,60 @@ pub fn read_geojson_with_limit(text: &str, name: &str, bytes: usize) -> Result<(
 }
 
 fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<(Dataset, ReadReport)> {
-    let mut features = Collector { budget, ..Collector::default() };
-    match stream_features(text, &mut features) {
+    let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
+    let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
+    let mut scan = CollectionScan { start: text.as_ptr() as usize, limit, paste_budget: budget, ..CollectionScan::default() };
+    match stream_features(text, &mut scan) {
         Ok(rest) => match rest.get("type").and_then(Json::as_str) {
-            Some("FeatureCollection") => features.finish(name, &rest),
-            Some(_) => read_geojson_value_budget(Json::Object(rest), name, budget),
+            Some("FeatureCollection") => {
+                if let Some(error) = scan.refused.take() {
+                    return Err(error);
+                }
+                scan.direct.make_room(limit, scan.root_bytes.saturating_add(allocation_block(name.len())));
+                if let DirectGeoJson::Building(columns) = &scan.direct
+                    && !columns.fits_schema(&scan.summary.schema)
+                {
+                    scan.direct = DirectGeoJson::Off;
+                }
+                if let DirectGeoJson::Building(columns) = scan.direct {
+                    let skipped = scan.summary.skipped;
+                    drop(scan.summary);
+                    drop(scan.ranges);
+                    let mut ds = Dataset::new(
+                        copy_read_text(name).map_err(|_| geojson_workspace_error(budget))?,
+                        GeometryType::None,
+                        columns.fields,
+                    );
+                    ds.features = columns.builder.finish();
+                    let mut report = geojson_report(skipped);
+                    let declared = declared_crs(&rest, &mut report.messages)?;
+                    return settle_geojson(ds, report, declared, columns.zm);
+                }
+                let staging = crate::memory::allocation_block(scan.ranges.capacity().saturating_mul(size_of::<(usize, usize)>()));
+                let rows = scan.ranges.into_iter().map(|(start, end)| {
+                    text.get(start..end)
+                        .map(|value| (GeoJsonRow::Raw(value), 0))
+                        .ok_or_else(|| DataError::Format("GeoJSON: a feature could not be read a second time".into()))
+                });
+                finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)
+            }
+            Some(_) => {
+                drop(scan.direct);
+                read_geojson_value_budget(Json::Object(rest), name, budget)
+            }
             None => Err(DataError::Format("GeoJSON: missing \"type\"".into())),
         },
+        Err(GeoJsonStreamError::Read(error)) => Err(error),
+        // The streaming parser already found a syntax error. Keep its diagnostic without
+        // planning a whole second decode of the malformed text.
+        Err(GeoJsonStreamError::Syntax(error)) if error.is_syntax() || error.is_eof() => {
+            Err(DataError::Format(format!("GeoJSON: {error}")))
+        }
         // Not an object, or "features" not an array: read whole, as before.
-        Err(_) => {
+        Err(GeoJsonStreamError::Syntax(error)) => {
+            drop(error);
+            scan.check_limit(json_decode_workspace(text.as_bytes()))?;
+            drop(scan.direct);
             read_geojson_value_budget(serde_json::from_str(text).map_err(|e| DataError::Format(format!("GeoJSON: {e}")))?, name, budget)
         }
     }
@@ -2501,28 +2548,131 @@ pub(crate) trait FeatureSink {
     /// The `"features"` member starts (again, when a document repeats it: the last one wins).
     fn restart(&mut self);
     /// One element of `"features"`, as its text.
-    fn feature(&mut self, raw: &str);
+    fn feature(&mut self, raw: &str) -> Result<()>;
     /// Whether the read is to stop now (Cancel pressed): it then ends with an error.
     fn stopped(&self) -> bool {
         false
     }
+
+    fn budgets_root(&self) -> bool {
+        false
+    }
+
+    fn root_workspace(&mut self, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) enum GeoJsonStreamError {
+    Syntax(serde_json::Error),
+    Read(DataError),
 }
 
 /// Reads a GeoJSON document's top level, handing each element of `"features"` to `sink` as it is
 /// read; returns the other members. Fails for a document that isn't an object, or whose
 /// `"features"` isn't an array.
-pub(crate) fn stream_features(text: &str, sink: &mut dyn FeatureSink) -> std::result::Result<Map<String, Json>, serde_json::Error> {
+pub(crate) fn stream_features(text: &str, sink: &mut dyn FeatureSink) -> std::result::Result<Map<String, Json>, GeoJsonStreamError> {
     use serde::de::DeserializeSeed;
     let mut de = serde_json::Deserializer::from_str(text);
-    let rest = Streamed { sink }.deserialize(&mut de)?;
+    let mut failure = None;
+    let rest = Streamed { sink, failure: &mut failure, root: RootInput { text, next: 0 } }.deserialize(&mut de);
+    if let Some(error) = failure {
+        return Err(GeoJsonStreamError::Read(error));
+    }
+    let rest = rest.map_err(GeoJsonStreamError::Syntax)?;
     // Only whitespace may follow, as when read whole.
-    de.end()?;
+    de.end().map_err(GeoJsonStreamError::Syntax)?;
     Ok(rest)
 }
 
 /// The top level of a GeoJSON document: its members, but for `"features"`, which go to a sink.
 struct Streamed<'a> {
     sink: &'a mut dyn FeatureSink,
+    failure: &'a mut Option<DataError>,
+    root: RootInput<'a>,
+}
+
+/// Offsets for checking foreign root members before asking serde for their raw value.
+/// The feature visitor jumps over the array using its last borrowed feature.
+struct RootInput<'a> {
+    text: &'a str,
+    next: usize,
+}
+
+impl RootInput<'_> {
+    fn next_value(&mut self) -> Option<()> {
+        let bytes = self.text.as_bytes();
+        let key = self.next + bytes.get(self.next..)?.iter().position(|b| !b.is_ascii_whitespace() && !matches!(b, b'{' | b','))?;
+        if bytes.get(key) != Some(&b'"') {
+            return None;
+        }
+        let end = json_string_end(bytes, key + 1)?;
+        let colon = end + bytes.get(end..)?.iter().position(|b| !b.is_ascii_whitespace())?;
+        if bytes.get(colon) != Some(&b':') {
+            return None;
+        }
+        self.next = colon + 1 + bytes.get(colon + 1..)?.iter().position(|b| !b.is_ascii_whitespace())?;
+        Some(())
+    }
+
+    fn end_of(&self, raw: &str) -> usize {
+        (raw.as_ptr() as usize).saturating_sub(self.text.as_ptr() as usize).saturating_add(raw.len())
+    }
+
+    fn after_features(&mut self, last: Option<&str>) {
+        let end = last.map_or(self.next + 1, |raw| self.end_of(raw));
+        let space = self.text.as_bytes().get(end..).and_then(|rest| rest.iter().position(|b| !b.is_ascii_whitespace())).unwrap_or(0);
+        self.next = end + space + 1;
+    }
+
+    /// Bounds serde's raw-capture stack using the typed decoder's depth limit. A single
+    /// foreign member is scanned without a Cancel check; the visitor checks between members.
+    fn check_depth(&self) -> Result<()> {
+        let bytes = self.text.as_bytes();
+        if !matches!(bytes.get(self.next), Some(b'{' | b'[')) {
+            return Ok(());
+        }
+        let mut depth = 1;
+        let mut i = self.next;
+        while let Some(&byte) = bytes.get(i) {
+            i += 1;
+            match byte {
+                b'"' => {
+                    let Some(end) = json_string_end(bytes, i) else { break };
+                    i = end;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth == 128 {
+                        let before = self.text.get(..i - 1).unwrap_or_default();
+                        let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                        let column = before.rsplit('\n').next().map_or(1, |line| line.len() + 1);
+                        return Err(DataError::Format(format!("GeoJSON: recursion limit exceeded at line {line} column {column}")));
+                    }
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    if depth == 1 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn json_string_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        match byte {
+            b'"' => return Some(at),
+            b'\\' => at += 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for Streamed<'_> {
@@ -2540,12 +2690,57 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
         f.write_str("a GeoJSON object")
     }
 
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+    fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
         let mut rest = Map::new();
+        let mut root_bytes = 0usize;
+        let budgeted = self.sink.budgets_root();
         while let Some(key) = map.next_key::<String>()? {
+            if budgeted && let Err(error) = crate::progress::check() {
+                *self.failure = Some(error);
+                return Err(serde::de::Error::custom("cancelled"));
+            }
+            if budgeted && self.root.next_value().is_none() {
+                // Let serde report the malformed key separator before falling back.
+                map.next_value::<()>()?;
+                return Err(serde::de::Error::custom("GeoJSON root member"));
+            }
             if key == "features" {
                 self.sink.restart();
-                map.next_value_seed(Features { sink: &mut *self.sink })?;
+                map.next_value_seed(Features {
+                    sink: &mut *self.sink,
+                    failure: &mut *self.failure,
+                    root: budgeted.then_some(&mut self.root),
+                })?;
+            } else if budgeted {
+                if let Err(error) = self.root.check_depth() {
+                    *self.failure = Some(error);
+                    return Err(serde::de::Error::custom("GeoJSON root nesting"));
+                }
+                let raw = map.next_value::<&'de serde_json::value::RawValue>()?;
+                self.root.next = self.root.end_of(raw.get());
+                let key_bytes = allocation_block(key.capacity());
+                let new_member = !rest.contains_key(&key);
+                let insert =
+                    if new_member { json_map_blocks(rest.len().saturating_add(1)).saturating_sub(json_map_blocks(rest.len())) } else { 0 };
+                if let Err(error) = self.sink.root_workspace(
+                    root_bytes.saturating_add(key_bytes).saturating_add(insert).saturating_add(json_decode_workspace(raw.get().as_bytes())),
+                ) {
+                    *self.failure = Some(error);
+                    return Err(serde::de::Error::custom("GeoJSON root memory"));
+                }
+                let value = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                let value_bytes = geojson_decoded_bytes(&value);
+                let replaced = rest.insert(key, value);
+                let replaced_bytes = replaced.as_ref().map_or(0, geojson_decoded_bytes);
+                drop(replaced);
+                root_bytes = root_bytes.saturating_sub(replaced_bytes).saturating_add(value_bytes).saturating_add(insert);
+                if new_member {
+                    root_bytes = root_bytes.saturating_add(key_bytes);
+                }
+                if let Err(error) = self.sink.root_workspace(root_bytes) {
+                    *self.failure = Some(error);
+                    return Err(serde::de::Error::custom("GeoJSON root memory"));
+                }
             } else {
                 rest.insert(key, map.next_value()?);
             }
@@ -2555,11 +2750,13 @@ impl<'de> serde::de::Visitor<'de> for Streamed<'_> {
 }
 
 /// A FeatureCollection's `"features"` array, a feature at a time.
-struct Features<'a> {
+struct Features<'a, 'input> {
     sink: &'a mut dyn FeatureSink,
+    failure: &'a mut Option<DataError>,
+    root: Option<&'a mut RootInput<'input>>,
 }
 
-impl<'de> serde::de::DeserializeSeed<'de> for Features<'_> {
+impl<'de> serde::de::DeserializeSeed<'de> for Features<'_, '_> {
     type Value = ();
 
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
@@ -2567,7 +2764,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for Features<'_> {
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for Features<'_> {
+impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
     type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -2576,11 +2773,28 @@ impl<'de> serde::de::Visitor<'de> for Features<'_> {
 
     /// Hands each element to the sink as its text, ending with an error once the sink is stopped.
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
-        while let Some(raw) = seq.next_element::<&'de serde_json::value::RawValue>()? {
-            self.sink.feature(raw.get());
-            if self.sink.stopped() {
+        let mut last = None;
+        loop {
+            // In-place sinks already check Cancel as their scan advances.
+            if self.root.is_some()
+                && let Err(error) = crate::progress::check()
+            {
+                *self.failure = Some(error);
                 return Err(serde::de::Error::custom("cancelled"));
             }
+            let Some(raw) = seq.next_element::<&'de serde_json::value::RawValue>()? else { break };
+            last = Some(raw.get());
+            if let Err(error) = self.sink.feature(raw.get()) {
+                *self.failure = Some(error);
+                return Err(serde::de::Error::custom("GeoJSON feature read"));
+            }
+            if self.sink.stopped() {
+                *self.failure = Some(DataError::Cancelled);
+                return Err(serde::de::Error::custom("cancelled"));
+            }
+        }
+        if let Some(root) = self.root {
+            root.after_features(last);
         }
         Ok(())
     }
@@ -2593,6 +2807,7 @@ impl<'de> serde::de::Visitor<'de> for Features<'_> {
 pub(crate) struct Schema {
     order: Vec<(String, Option<FieldType>)>,
     index: std::collections::HashMap<String, usize>,
+    names_bytes: usize,
 }
 
 impl Schema {
@@ -2610,11 +2825,50 @@ impl Schema {
                 i
             }
             None => {
+                self.names_bytes = self.names_bytes.saturating_add(allocation_block(k.len()).saturating_mul(2));
                 self.index.insert(k.to_string(), self.order.len());
                 self.order.push((k.to_string(), ty));
                 self.order.len() - 1
             }
         }
+    }
+
+    fn bytes(&self) -> usize {
+        self.names_bytes
+            .saturating_add(allocation_block(self.order.capacity().saturating_mul(size_of::<(String, Option<FieldType>)>())))
+            .saturating_add(schema_index_bytes(self.index.capacity()))
+    }
+
+    fn see_checked(
+        &mut self,
+        key: &str,
+        value: &Json,
+        check: &mut impl FnMut(usize) -> Result<()>,
+        paste_budget: Option<usize>,
+    ) -> Result<()> {
+        if self.index.contains_key(key) {
+            self.see(key, value);
+            return Ok(());
+        }
+        let capacity = self.order.capacity();
+        let order_growth = if self.order.len() == capacity { capacity.saturating_mul(2).max(4) } else { 0 };
+        let capacity = self.index.capacity();
+        let index_growth = if self.index.len() == capacity { schema_index_bytes(capacity.saturating_mul(2).max(8)) } else { 0 };
+        let order_growth_bytes = allocation_block(order_growth.saturating_mul(size_of::<(String, Option<FieldType>)>()));
+        let names = allocation_block(key.len()).saturating_mul(2);
+        // One reserve at a time needs its old array. Include the growth left by the first
+        // reserve before checking the second one's overlap.
+        check(self.bytes().saturating_add(order_growth_bytes).saturating_add(index_growth).saturating_add(names))?;
+        if order_growth != 0 {
+            self.order.try_reserve_exact(order_growth - self.order.len()).map_err(|_| geojson_workspace_error(paste_budget))?;
+        }
+        self.index.try_reserve(1).map_err(|_| geojson_workspace_error(paste_budget))?;
+        let order_key = copy_read_text(key).map_err(|_| geojson_workspace_error(paste_budget))?;
+        let index_key = copy_read_text(key).map_err(|_| geojson_workspace_error(paste_budget))?;
+        self.index.insert(index_key, self.order.len());
+        self.order.push((order_key, json_type(value)));
+        self.names_bytes = self.names_bytes.saturating_add(names);
+        Ok(())
     }
 
     /// A property's field, once seen.
@@ -2628,14 +2882,352 @@ impl Schema {
     }
 }
 
-/// A feature's attributes from its properties, for `fields` (see [`Schema::fields`]).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn geojson_attrs(f: &Json, fields: &[Field]) -> Vec<Value> {
-    let props = f.get("properties").and_then(Json::as_object);
-    fields
-        .iter()
-        .map(|field| coerce(props.and_then(|p| p.get(&field.name)).map(Value::from_json).unwrap_or(Value::Null), field.ty))
-        .collect()
+fn schema_index_bytes(capacity: usize) -> usize {
+    // The usable capacity is below the bucket count. Allow control bytes and spare buckets.
+    allocation_block(capacity.saturating_mul(2).saturating_mul(size_of::<(String, usize)>() + 1).saturating_add(if capacity == 0 {
+        0
+    } else {
+        16
+    }))
+}
+
+fn geojson_workspace_error(paste_budget: Option<usize>) -> DataError {
+    DataError::Format(match paste_budget {
+        Some(_) => "GeoJSON: the reader's working data exceed the memory budget; paste fewer features or fields at a time".into(),
+        None => "GeoJSON: the reader's working data exceed the memory budget; use fewer fields or split the file".into(),
+    })
+}
+
+fn check_geojson_limit(limit: usize, held: usize, paste_budget: Option<usize>) -> Result<()> {
+    if held > limit { Err(geojson_workspace_error(paste_budget)) } else { Ok(()) }
+}
+
+/// A feature's attributes in schema order. Strings already in the parsed property move
+/// into the row. A serialized nested value or formatted scalar needs a new allocation.
+pub(crate) fn geojson_attrs(f: &mut Json, fields: &[Field], check: impl Fn(usize) -> Result<()>) -> Result<Vec<Value>> {
+    let no_memory = |_| DataError::Format("not enough memory for GeoJSON attributes".into());
+    let mut attrs = Vec::new();
+    let mut converted = allocation_block(fields.len().saturating_mul(size_of::<Value>()));
+    check(converted)?;
+    attrs.try_reserve_exact(fields.len()).map_err(no_memory)?;
+    let mut props = f.get_mut("properties").and_then(Json::as_object_mut);
+    for field in fields {
+        let value = match props.as_deref_mut().and_then(|p| p.get_mut(&field.name)) {
+            Some(Json::String(text)) => Value::Text(std::mem::take(text)),
+            Some(value @ (Json::Array(_) | Json::Object(_))) => {
+                let text = geojson_nested_text(value, |bytes| check(converted.saturating_add(bytes)))?;
+                converted = converted.saturating_add(allocation_block(text.capacity()));
+                Value::Text(text)
+            }
+            Some(value) => {
+                let value = Value::from_json(value);
+                if field.ty == FieldType::Text && !value.is_null() {
+                    let reserve = |len| {
+                        converted = converted.saturating_add(allocation_block(len));
+                        check(converted)
+                    };
+                    // Value's Display rounds floats to six decimals. Keep their file precision.
+                    match value {
+                        Value::Float(n) => geojson_scalar_text(n, reserve)?,
+                        value => geojson_scalar_text(value, reserve)?,
+                    }
+                } else {
+                    coerce(value, field.ty)
+                }
+            }
+            None => Value::Null,
+        };
+        attrs.push(value);
+    }
+    Ok(attrs)
+}
+
+/// Writes nested text once while growth fits, then releases spare capacity before retaining it.
+/// Only a value that cannot grow or be compacted within the budget is serialized again.
+fn geojson_nested_text(value: &Json, check: impl Fn(usize) -> Result<()>) -> Result<String> {
+    let no_memory = |_| DataError::Format("not enough memory for a GeoJSON attribute".into());
+    let mut writer = GeoJsonText { bytes: Vec::new(), check: &check, needs_exact: false };
+    let known_size = match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => {
+            let size = writer.bytes.len();
+            let exact = allocation_block(size);
+            let grown = allocation_block(writer.bytes.capacity());
+            if grown <= exact {
+                return String::from_utf8(writer.bytes).map_err(bad_geojson_value);
+            }
+            if check(grown.saturating_add(exact)).is_ok() {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(size).map_err(no_memory)?;
+                bytes.extend_from_slice(&writer.bytes);
+                return String::from_utf8(bytes).map_err(bad_geojson_value);
+            }
+            Some(size)
+        }
+        Err(_) if writer.needs_exact => None,
+        Err(error) => return Err(bad_geojson_value(error)),
+    };
+    drop(writer);
+    let size = match known_size {
+        Some(size) => size,
+        None => {
+            let mut size = TextSize::default();
+            serde_json::to_writer(&mut size, value).map_err(bad_geojson_value)?;
+            size.0
+        }
+    };
+    check(allocation_block(size))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(no_memory)?;
+    serde_json::to_writer(&mut bytes, value).map_err(bad_geojson_value)?;
+    String::from_utf8(bytes).map_err(bad_geojson_value)
+}
+
+struct GeoJsonText<'a> {
+    bytes: Vec<u8>,
+    check: &'a dyn Fn(usize) -> Result<()>,
+    needs_exact: bool,
+}
+
+impl std::io::Write for GeoJsonText<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let needed = self.bytes.len().saturating_add(bytes.len());
+        let old = self.bytes.capacity();
+        if needed > old {
+            let capacity = needed.max(old.saturating_add(old / 2)).max(16);
+            // The original allocation can still be live while the new buffer is reserved.
+            let peak = allocation_block(old).saturating_add(allocation_block(capacity));
+            if (self.check)(peak).is_err() {
+                self.needs_exact = true;
+                return Err(std::io::Error::other("GeoJSON text growth exceeds the memory budget"));
+            }
+            self.bytes.try_reserve_exact(capacity - self.bytes.len()).map_err(std::io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn geojson_scalar_text(value: impl std::fmt::Display, mut reserve: impl FnMut(usize) -> Result<()>) -> Result<Value> {
+    use std::fmt::Write as _;
+
+    let mut size = TextSize::default();
+    let _ = write!(size, "{value}");
+    reserve(size.0)?;
+    let mut text = String::new();
+    text.try_reserve_exact(size.0).map_err(|_| DataError::Format("not enough memory for a GeoJSON attribute".into()))?;
+    let _ = write!(text, "{value}");
+    Ok(Value::Text(text))
+}
+
+fn bad_geojson_value(error: impl std::fmt::Display) -> DataError {
+    DataError::Format(format!("GeoJSON: could not store an attribute: {error}"))
+}
+
+/// Measures text when an exact reservation is needed for JSON or display formatting.
+#[derive(Default)]
+struct TextSize(usize);
+
+impl std::io::Write for TextSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::fmt::Write for TextSize {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 = self.0.saturating_add(text.len());
+        Ok(())
+    }
+}
+
+/// Bounds the allocations of one parsed JSON value without constructing its tree. Arrays
+/// grow geometrically, objects have partially filled B-tree nodes, and serde_json's reusable
+/// buffer for escaped strings and long numeric significands remains live beside the tree.
+pub(crate) fn json_decode_workspace(raw: &[u8]) -> usize {
+    #[derive(Clone, Copy)]
+    struct Shape {
+        array: bool,
+        slots: usize,
+        value: bool,
+    }
+
+    // The typed serde_json decoder refuses nesting past its 128-level bound.
+    let mut stack = [Shape { array: false, slots: 0, value: false }; 128];
+    let (mut depth, mut bytes, mut resizing, mut scratch_len) = (0usize, 0usize, 0usize, 0usize);
+    let mut finish = |shape: Shape| {
+        if shape.array {
+            let entries = shape.slots.saturating_add(usize::from(shape.value));
+            if entries > 0 {
+                let capacity = entries.checked_next_power_of_two().unwrap_or(usize::MAX).max(4);
+                bytes = bytes.saturating_add(allocation_block(capacity.saturating_mul(size_of::<Json>())));
+                if capacity > 4 {
+                    resizing = resizing.max(allocation_block((capacity / 2).saturating_mul(size_of::<Json>())));
+                }
+            }
+        } else {
+            bytes = bytes.saturating_add(json_map_blocks(shape.slots));
+        }
+    };
+    let mut strings = 0usize;
+    let mut i = 0;
+    while let Some(&byte) = raw.get(i) {
+        i += 1;
+        let parent = depth.checked_sub(1).and_then(|p| stack.get_mut(p));
+        match byte {
+            b'[' | b'{' => {
+                if let Some(parent) = parent {
+                    parent.value = true;
+                }
+                let Some(slot) = stack.get_mut(depth) else { break };
+                *slot = Shape { array: byte == b'[', slots: 0, value: false };
+                depth += 1;
+            }
+            b']' | b'}' => {
+                if let Some(parent) = parent {
+                    finish(*parent);
+                    depth -= 1;
+                }
+            }
+            b',' | b':' => {
+                if let Some(parent) = parent
+                    && parent.array == (byte == b',')
+                {
+                    parent.slots = parent.slots.saturating_add(1);
+                }
+            }
+            b'"' => {
+                if let Some(parent) = parent {
+                    parent.value = true;
+                }
+                let start = i;
+                let mut escaped = false;
+                while let Some(&c) = raw.get(i) {
+                    i += 1;
+                    if c == b'"' {
+                        break;
+                    }
+                    if c == b'\\' {
+                        escaped = true;
+                        i = i.saturating_add(1);
+                    }
+                }
+                let len = i.saturating_sub(start).saturating_sub(1);
+                strings = strings.saturating_add(allocation_block(len));
+                if escaped {
+                    scratch_len = scratch_len.max(len);
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                if let Some(parent) = parent {
+                    parent.value = true;
+                }
+                let start = i - 1;
+                while raw.get(i).is_some_and(|b| b.is_ascii_digit() || *b == b'.') {
+                    i += 1;
+                }
+                let len = i - start;
+                // With float_roundtrip, overflowing u64 makes serde_json buffer the
+                // significand's digits. Exponent digits are consumed without buffering.
+                if len >= 20 {
+                    scratch_len = scratch_len.max(len);
+                }
+                if matches!(raw.get(i), Some(b'e' | b'E')) {
+                    i += 1;
+                    if matches!(raw.get(i), Some(b'+' | b'-')) {
+                        i += 1;
+                    }
+                    while raw.get(i).is_some_and(u8::is_ascii_digit) {
+                        i += 1;
+                    }
+                }
+            }
+            b if b.is_ascii_whitespace() => {}
+            _ => {
+                if let Some(parent) = parent {
+                    parent.value = true;
+                }
+            }
+        }
+    }
+    for &shape in stack.get(..depth).unwrap_or_default() {
+        finish(shape);
+    }
+    // The shared scratch can resize while every earlier string and container is live.
+    let scratch = allocation_block(scratch_len.saturating_mul(3).max(if scratch_len > 0 { 32 } else { 0 }));
+    bytes.saturating_add(strings).saturating_add(resizing).saturating_add(scratch)
+}
+
+/// A shortcut when there is room for the worst case of [`json_decode_workspace`]. An array
+/// entry costs at most four JSON slots including spare capacity, plus that much again for
+/// growth. An object entry costs at most one B-tree node. Each such entry and each string
+/// consumes an input byte, and string contents together fit in the length of the input.
+pub(crate) fn json_decode_workspace_bound(len: usize) -> usize {
+    let array = allocation_block(4 * size_of::<Json>()).saturating_mul(2);
+    let strings = allocation_block(1).saturating_add(1);
+    let scratch = allocation_block(len.saturating_mul(3).max(32));
+    len.saturating_mul(array.saturating_add(json_map_blocks(1)).saturating_add(strings)).saturating_add(scratch)
+}
+
+fn json_decode_workspace_within(raw: &[u8], available: usize) -> usize {
+    let bound = json_decode_workspace_bound(raw.len());
+    if bound <= available { bound } else { json_decode_workspace(raw) }
+}
+
+/// Scratch for parsed JSON while it is converted to geometry and typed attributes.
+pub(crate) fn geojson_decoded_bytes(value: &Json) -> usize {
+    match value {
+        Json::String(s) => allocation_block(s.capacity()),
+        Json::Array(cells) => cells
+            .iter()
+            .fold(allocation_block(cells.capacity().saturating_mul(size_of::<Json>())), |n, v| n.saturating_add(geojson_decoded_bytes(v))),
+        Json::Object(fields) => geojson_object_bytes(fields),
+        _ => 0,
+    }
+}
+
+fn geojson_object_bytes(fields: &Map<String, Json>) -> usize {
+    fields.iter().fold(json_map_blocks(fields.len()), |n, (key, value)| {
+        n.saturating_add(allocation_block(key.capacity())).saturating_add(geojson_decoded_bytes(value))
+    })
+}
+
+fn json_map_blocks(entries: usize) -> usize {
+    if entries == 0 {
+        return 0;
+    }
+    // Each non-root node holds at least five entries and can hold eleven entries and twelve children.
+    let node = allocation_block(12 * size_of::<(String, Json, usize)>() + 4 * size_of::<usize>());
+    node.saturating_mul(1 + entries / 5)
+}
+
+/// Geometry's coordinate arrays and part indexes are smaller than their decoded JSON tree.
+/// Allow for growth while collecting its coordinates.
+pub(crate) fn geojson_geometry_workspace(feature: &Json) -> usize {
+    feature.get("geometry").map_or(0, |shape| geojson_decoded_bytes(shape).saturating_mul(2))
+}
+
+/// Measures the decoded feature and its geometry conversion without visiting the coordinates twice.
+fn geojson_feature_workspace(feature: &Json) -> (usize, usize) {
+    let Some(fields) = feature.as_object() else { return (geojson_decoded_bytes(feature), 0) };
+    let mut decoded = json_map_blocks(fields.len());
+    let mut geometry = 0;
+    for (key, value) in fields {
+        let bytes = geojson_decoded_bytes(value);
+        decoded = decoded.saturating_add(allocation_block(key.capacity())).saturating_add(bytes);
+        if key == "geometry" {
+            geometry = bytes.saturating_mul(2);
+        }
+    }
+    (decoded, geometry)
 }
 
 /// Whether a feature's geometry has a third value in any position (a height, which reading drops),
@@ -2668,149 +3260,489 @@ pub(crate) fn geojson_geometry(f: &Json) -> std::result::Result<Option<Geometry>
     }
 }
 
-/// Features as they're read, and the schema so far.
+/// Feature text still in the input and the schema it declares. A second pass decodes each
+/// feature into final columns once the last one has fixed the column order and types.
 #[derive(Default)]
-struct Collector {
-    budget: Option<usize>,
+struct CollectionScan {
+    start: usize,
+    limit: usize,
+    summary: CollectionSummary,
+    ranges: Vec<(usize, usize)>,
+    root_bytes: usize,
+    paste_budget: Option<usize>,
+    direct: DirectGeoJson,
+    /// A later features member can replace a collection that exceeds its workspace.
+    refused: Option<DataError>,
+}
+
+/// A collection with stable field names and types can install its first decoded rows as they
+/// arrive. Retain the offsets so widening the schema or releasing these columns for workspace
+/// can fall back to the same two-pass read.
+#[derive(Default)]
+enum DirectGeoJson {
+    Start,
+    Building(DirectGeoJsonColumns),
+    #[default]
+    Off,
+}
+
+struct DirectGeoJsonColumns {
+    fields: Vec<Field>,
+    fields_bytes: usize,
+    builder: ReadBuilder,
+    zm: usize,
+}
+
+impl DirectGeoJsonColumns {
+    fn fits_schema(&self, schema: &Schema) -> bool {
+        self.fields.len() == schema.order.len()
+            && self.fields.iter().zip(&schema.order).all(|(field, (_, ty))| field.ty == ty.unwrap_or(FieldType::Text))
+    }
+}
+
+impl DirectGeoJson {
+    fn held_bytes(&self) -> usize {
+        match self {
+            Self::Building(columns) => columns.fields_bytes.saturating_add(columns.builder.held_bytes()),
+            _ => 0,
+        }
+    }
+
+    fn make_room(&mut self, limit: usize, fixed: usize) {
+        if fixed.saturating_add(self.held_bytes()) > limit {
+            *self = Self::Off;
+        }
+    }
+
+    fn append(
+        &mut self,
+        limit: usize,
+        fixed: usize,
+        decoded: usize,
+        schema: &Schema,
+        mut feature: Json,
+        geometry: Option<Geometry>,
+    ) -> Result<()> {
+        let too_large = || geojson_workspace_error(None);
+        let geometry_bytes = geometry.heap_bytes(&allocation_block);
+        let mut columns = match std::mem::take(self) {
+            Self::Off => return Ok(()),
+            Self::Start => {
+                let width = schema.order.len();
+                // Inference keeps a name in both its order and lookup. These fields add one copy.
+                let fields_bytes = allocation_block(width.saturating_mul(size_of::<Field>())).saturating_add(schema.names_bytes / 2);
+                if fixed
+                    .saturating_add(decoded)
+                    .saturating_add(geometry_bytes)
+                    .saturating_add(fields_bytes)
+                    .saturating_add(ReadBuilder::empty_bytes())
+                    > limit
+                {
+                    return Ok(());
+                }
+                let mut fields = Vec::new();
+                fields.try_reserve_exact(width).map_err(|_| too_large())?;
+                for (key, ty) in &schema.order {
+                    fields.push(Field::new(copy_read_text(key).map_err(|_| too_large())?, ty.unwrap_or(FieldType::Text)));
+                }
+                let builder = ReadBuilder::new(&fields);
+                DirectGeoJsonColumns { fields, fields_bytes, builder, zm: 0 }
+            }
+            Self::Building(columns) => {
+                if !columns.fits_schema(schema) {
+                    return Ok(());
+                }
+                columns
+            }
+        };
+        let available = limit.saturating_sub(fixed.saturating_add(columns.fields_bytes));
+        let refused = std::cell::Cell::new(false);
+        let refuse = || {
+            refused.set(true);
+            too_large()
+        };
+        let used = columns.builder.held_bytes().saturating_add(geometry_bytes);
+        let attrs = match geojson_attrs(&mut feature, &columns.fields, |bytes| {
+            // A nested value may retry an estimated resize with an exact size.
+            if used.saturating_add(decoded).saturating_add(bytes) > available {
+                Err(refuse())
+            } else {
+                refused.set(false);
+                Ok(())
+            }
+        }) {
+            Ok(attrs) => attrs,
+            Err(_) if refused.get() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        columns.zm += usize::from(geometry.is_some() && geojson_has_z(&feature));
+        drop(feature);
+        match columns.builder.push_next(geometry, attrs, available, refuse) {
+            Ok(()) => *self = Self::Building(columns),
+            Err(_) if refused.get() => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CollectionSummary {
     schema: Schema,
-    /// Each feature's geometry, its values by field (typed once every feature is in) and whether
-    /// its geometry had heights, which are dropped.
-    features: Vec<(Option<Geometry>, Vec<(usize, Value)>, bool)>,
+    kept: usize,
     skipped: usize,
 }
 
-impl FeatureSink for Collector {
-    fn restart(&mut self) {
-        *self = Collector { budget: self.budget, ..Collector::default() };
-    }
-
-    fn feature(&mut self, raw: &str) {
-        // Valid JSON, but its numbers may not fit (1e400): such a feature is skipped and counted.
-        match serde_json::from_str::<Json>(raw) {
-            Ok(f) => self.add(&f),
-            Err(_) => self.skipped += 1,
+impl CollectionSummary {
+    fn observe(
+        &mut self,
+        feature: &Json,
+        geometry_workspace: usize,
+        check: &mut impl FnMut(usize) -> Result<()>,
+        paste_budget: Option<usize>,
+    ) -> Result<Option<Option<Geometry>>> {
+        // Every feature's properties count, even when its geometry can't be read.
+        let props = feature.get("properties").and_then(Json::as_object);
+        for (key, value) in props.into_iter().flatten() {
+            self.schema.see_checked(key, value, check, paste_budget)?;
         }
+        check(self.schema.bytes().saturating_add(geometry_workspace))?;
+        let geometry = geojson_geometry(feature).ok();
+        let valid = geometry.is_some();
+        self.kept += usize::from(valid);
+        self.skipped += usize::from(!valid);
+        Ok(geometry)
     }
 }
 
-impl Collector {
-    /// Takes one feature: its properties into the schema, its geometry (or counts it unreadable),
-    /// and whether it had heights.
-    fn add(&mut self, f: &Json) {
-        let props = f.get("properties").and_then(Json::as_object);
-        // Every feature's properties count in the schema, those with unreadable geometry too.
-        let attrs: Vec<(usize, Value)> = props.into_iter().flatten().map(|(k, v)| (self.schema.see(k, v), Value::from_json(v))).collect();
-        match geojson_geometry(f) {
-            Ok(geom) => {
-                let zm = geom.is_some() && geojson_has_z(f);
-                self.features.push((geom, attrs, zm));
+impl CollectionScan {
+    fn range_bytes(&self) -> usize {
+        allocation_block(self.ranges.capacity().saturating_mul(size_of::<(usize, usize)>()))
+    }
+
+    fn check_limit(&self, held: usize) -> Result<()> {
+        check_geojson_limit(self.limit, held, self.paste_budget)
+    }
+
+    fn defer_refusal(&mut self, error: DataError) {
+        self.restart();
+        self.direct = DirectGeoJson::Off;
+        self.refused = Some(error);
+    }
+
+    fn observe_raw(&mut self, raw: &str, check_budget: &impl Fn(usize) -> Result<()>) -> Result<()> {
+        let fixed = self.root_bytes.saturating_add(self.range_bytes());
+        let before = fixed.saturating_add(self.summary.schema.bytes());
+        let available = self.limit.saturating_sub(before.saturating_add(self.direct.held_bytes()));
+        let parse = before.saturating_add(json_decode_workspace_within(raw.as_bytes(), available));
+        check_budget(parse)?;
+        self.direct.make_room(self.limit, parse);
+        // Valid JSON can have a number the parser can't hold, which skips that feature.
+        let valid = match serde_json::from_str::<Json>(raw) {
+            Ok(feature) => {
+                let (decoded, geometry_workspace) = geojson_feature_workspace(&feature);
+                let limit = self.limit;
+                let paste_budget = self.paste_budget;
+                let direct = &mut self.direct;
+                let mut check = |bytes| {
+                    let live = fixed.saturating_add(decoded).saturating_add(bytes);
+                    check_budget(live)?;
+                    direct.make_room(limit, live);
+                    Ok(())
+                };
+                if let Some(geometry) = self.summary.observe(&feature, geometry_workspace, &mut check, paste_budget)? {
+                    self.direct.append(
+                        limit,
+                        fixed.saturating_add(self.summary.schema.bytes()),
+                        decoded,
+                        &self.summary.schema,
+                        feature,
+                        geometry,
+                    )?;
+                    true
+                } else {
+                    false
+                }
             }
-            Err(()) => self.skipped += 1,
+            Err(_) => {
+                self.summary.skipped += 1;
+                false
+            }
+        };
+        if valid {
+            let old = self.ranges.capacity();
+            if self.ranges.len() == old {
+                let candidate = old.saturating_mul(2).max(4);
+                let next = allocation_block(candidate.saturating_mul(size_of::<(usize, usize)>()));
+                let live = fixed.saturating_add(self.summary.schema.bytes()).saturating_add(next);
+                check_budget(live)?;
+                self.direct.make_room(self.limit, live);
+                self.ranges.try_reserve_exact(candidate - old).map_err(|_| geojson_workspace_error(self.paste_budget))?;
+            }
+            let start = (raw.as_ptr() as usize).saturating_sub(self.start);
+            self.ranges.push((start, start.saturating_add(raw.len())));
+        }
+        Ok(())
+    }
+}
+
+impl FeatureSink for CollectionScan {
+    fn restart(&mut self) {
+        let direct = if self.paste_budget.is_none() { DirectGeoJson::Start } else { DirectGeoJson::Off };
+        *self = Self {
+            start: self.start,
+            limit: self.limit,
+            root_bytes: self.root_bytes,
+            paste_budget: self.paste_budget,
+            direct,
+            ..Self::default()
+        };
+    }
+
+    fn feature(&mut self, raw: &str) -> Result<()> {
+        if self.refused.is_some() {
+            // The visitor still checks syntax and Cancel while it looks for another member.
+            return Ok(());
+        }
+        let refused = std::cell::Cell::new(false);
+        let limit = self.limit;
+        let paste_budget = self.paste_budget;
+        let check_budget = |held| {
+            let checked = check_geojson_limit(limit, held, paste_budget);
+            refused.set(checked.is_err());
+            checked
+        };
+        match self.observe_raw(raw, &check_budget) {
+            Err(error) if refused.get() => {
+                self.defer_refusal(error);
+                Ok(())
+            }
+            result => result,
         }
     }
 
-    /// The dataset; `root` is the document's top level (for its `crs`, see [`declared_crs`]).
-    fn finish(self, name: &str, root: &Map<String, Json>) -> Result<(Dataset, ReadReport)> {
-        let mut report = ReadReport { skipped: self.skipped, ..ReadReport::default() };
-        let fields = self.schema.fields();
-        // Every feature gets a cell for every field, those it lacks too: many features with
-        // properties spread over many fields would take far more than the file. Refused when the
-        // table alone takes more than a file at the limit is planned to ([`MEMORY_PER_BYTE`]). In
-        // the browser that plan is 2 GiB, more than its memory may hold beside the document: this
-        // guards the desktop, and the browser no less than before #2408.
-        let cells = (self.features.len() as u64).saturating_mul(fields.len() as u64);
-        let table = cells.saturating_mul(std::mem::size_of::<Value>() as u64);
-        if let Some(budget) = self.budget {
-            let rows = (self.features.len() as u64).saturating_mul(std::mem::size_of::<crate::Feature>() as u64);
-            let schema = (fields.len() as u64).saturating_mul(PASTE_SCHEMA_BYTES_PER_FIELD as u64);
-            if table.saturating_add(rows).saturating_add(schema) > budget as u64 {
-                return Err(DataError::Format(format!(
-                    "{name}: the expanded features exceed {budget} bytes of paste preparation; paste fewer features or fields at a time"
-                )));
-            }
+    fn budgets_root(&self) -> bool {
+        true
+    }
+
+    fn root_workspace(&mut self, bytes: usize) -> Result<()> {
+        let held = bytes.saturating_add(self.range_bytes()).saturating_add(self.summary.schema.bytes());
+        self.root_bytes = bytes;
+        self.check_limit(bytes)?;
+        if let Err(error) = self.check_limit(held) {
+            self.defer_refusal(error);
+        } else {
+            self.direct.make_room(self.limit, held);
         }
-        let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
-        if table > planned {
+        Ok(())
+    }
+}
+
+enum GeoJsonRow<'a> {
+    Raw(&'a str),
+    Parsed(Json),
+}
+
+/// Installs decoded rows after the schema is fixed. Nothing except the input and the
+/// feature being decoded is held as rows beside the output.
+fn finish_geojson<'a>(
+    name: &str,
+    root: &Map<String, Json>,
+    summary: CollectionSummary,
+    budget: Option<usize>,
+    staging: usize,
+    initial_rows: usize,
+    rows: impl Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>,
+) -> Result<(Dataset, ReadReport)> {
+    let CollectionSummary { schema, kept, skipped } = summary;
+    let mut report = geojson_report(skipped);
+    let width = schema.order.len();
+    // Every feature gets a cell for every field, those it lacks too: many features with
+    // properties spread over many fields would take far more than the file. Refused when the
+    // table alone takes more than a file at the limit is planned to ([`MEMORY_PER_BYTE`]). In
+    // the browser that plan is 2 GiB, more than its memory may hold beside the document: this
+    // guards the desktop, and the browser no less than before #2408.
+    let cells = (kept as u64).saturating_mul(width as u64);
+    let table = cells.saturating_mul(std::mem::size_of::<Value>() as u64);
+    if let Some(budget) = budget {
+        let rows = (kept as u64).saturating_mul(std::mem::size_of::<crate::Feature>() as u64);
+        let schema = (width as u64).saturating_mul(PASTE_SCHEMA_BYTES_PER_FIELD as u64);
+        if table.saturating_add(rows).saturating_add(schema) > budget as u64 {
             return Err(DataError::Format(format!(
-                "{name}: its attribute table would take {} MiB ({} features × {} fields), more than the {} MiB planned for a file read into memory; a file with fewer fields, or split into parts, would fit",
-                table.div_ceil(1 << 20),
-                self.features.len(),
-                fields.len(),
-                planned >> 20
+                "{name}: the expanded features exceed {budget} bytes of paste preparation; paste fewer features or fields at a time"
             )));
         }
-        let mut ds = Dataset::new(name, GeometryType::None, fields);
-        if report.skipped > 0 {
-            report.messages.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedFeature,
-                format!("{} features had unreadable geometry", report.skipped),
-            ));
-        }
-        let mut said = crate::loss::Notes::new();
-        let declared = declared_crs(root, &mut said)?;
-        report.messages.extend(said);
-        let (mut unconverted, mut placed) = (0usize, 0usize);
-        let mut beyond = 0usize;
-        // Only features kept count toward the heights dropped.
-        let mut zm = 0usize;
-        // Features kept, as longitude/latitude, with a latitude past the poles.
-        let mut swapped = 0usize;
-        for (n, (geom, values, had_z)) in self.features.into_iter().enumerate() {
-            // Kept as the file holds it, in its declared system, and counted when it has no place
-            // in longitude/latitude ([`places_lonlat_extent`]), as when the file is read in place.
-            if let (Some((_, t)), Some(g)) = (&declared, &geom) {
-                match places_lonlat_extent(g, t) {
-                    Some(e) => {
-                        placed += 1;
-                        beyond += usize::from(e.beyond_lonlat());
-                    }
-                    None => unconverted += 1,
+    }
+    let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
+    let too_large = || {
+        DataError::Format(if let Some(budget) = budget {
+            format!("{name}: the expanded features exceed {budget} bytes of paste preparation; paste fewer features or fields at a time")
+        } else {
+            format!("{name}: the expanded GeoJSON features exceed the planned memory; use fewer fields or split the file")
+        })
+    };
+    if table > planned {
+        return Err(DataError::Format(format!(
+            "{name}: its attribute table would take {} MiB ({} features × {} fields), more than the {} MiB planned for a file read into memory; a file with fewer fields, or split into parts, would fit",
+            table.div_ceil(1 << 20),
+            kept,
+            width,
+            planned >> 20
+        )));
+    }
+    let Schema { order, index, .. } = schema;
+    drop(index);
+    let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
+    let scratch = staging.saturating_add(geojson_object_bytes(root));
+    let schema_slots = allocation_block(width.saturating_mul(size_of::<Field>())).saturating_add(allocation_block(name.len()));
+    let mut schema_peak = scratch
+        .saturating_add(initial_rows)
+        .saturating_add(schema_slots)
+        .saturating_add(ReadBuilder::empty_bytes())
+        .saturating_add(allocation_block(order.capacity().saturating_mul(size_of::<(String, Option<FieldType>)>())));
+    for (name, _) in &order {
+        schema_peak = schema_peak.saturating_add(allocation_block(name.capacity()));
+    }
+    if schema_peak > limit {
+        return Err(too_large());
+    }
+    let mut fields = Vec::new();
+    fields.try_reserve_exact(width).map_err(|_| too_large())?;
+    fields.extend(order.into_iter().map(|(name, ty)| Field::new(name, ty.unwrap_or(FieldType::Text))));
+    let mut ds = Dataset::new(copy_read_text(name).map_err(|_| too_large())?, GeometryType::None, fields);
+    let mut builder = ReadBuilder::new(&ds.fields);
+    let left = limit.checked_sub(scratch.saturating_add(read_schema_bytes(&ds))).ok_or_else(too_large)?;
+    let declared = declared_crs(root, &mut report.messages)?;
+    // Only features kept count toward the heights dropped.
+    let mut zm = 0usize;
+    for row in rows {
+        crate::progress::check()?;
+        let (row, staged_rows) = row?;
+        let row_limit = left.checked_sub(staged_rows).ok_or_else(too_large)?;
+        let mut row = match row {
+            GeoJsonRow::Raw(raw) => {
+                let held = builder.held_bytes();
+                let workspace = json_decode_workspace_within(raw.as_bytes(), row_limit.saturating_sub(held));
+                if held.saturating_add(workspace) > row_limit {
+                    return Err(too_large());
                 }
+                serde_json::from_str(raw)
+                    .map_err(|e| DataError::Format(format!("GeoJSON: a feature could not be read a second time: {e}")))?
             }
-            let mut attrs = vec![Value::Null; ds.fields.len()];
-            for (i, v) in values {
-                if let (Some(slot), Some(field)) = (attrs.get_mut(i), ds.fields.get(i)) {
-                    *slot = coerce(v, field.ty);
-                }
-            }
-            zm += usize::from(had_z);
-            // Only what is read as longitude/latitude can be swapped.
-            swapped += usize::from(declared.is_none() && geom.as_ref().is_some_and(latitude_past_poles));
-            ds.features.push_row(crate::Feature { id: n as u64 + 1, geometry: geom, attrs });
+            GeoJsonRow::Parsed(row) => row,
+        };
+        let (decoded, geometry_workspace) = geojson_feature_workspace(&row);
+        let conversion = row_limit.checked_sub(decoded).ok_or_else(too_large)?;
+        if builder.held_bytes().saturating_add(geometry_workspace) > conversion {
+            return Err(too_large());
         }
-        ds.geometry_type = dominant_type(&ds);
-        if let Some((crs, _)) = &declared {
-            ds.crs = Some(*crs);
-            ds.held_in = *crs;
-            report.messages.extend(kept_unplaced_note("features", unconverted, placed == 0, *crs));
-            report.messages.extend(beyond_lonlat_note("features", beyond, *crs));
+        let Ok(geom) = geojson_geometry(&row) else { continue };
+        let had_z = geom.is_some() && geojson_has_z(&row);
+        let fixed = builder.held_bytes().saturating_add(geom.heap_bytes(&allocation_block));
+        let attrs =
+            geojson_attrs(&mut row, &ds.fields, |bytes| if fixed.saturating_add(bytes) > conversion { Err(too_large()) } else { Ok(()) })?;
+        drop(row);
+        zm += usize::from(had_z);
+        builder.push_next(geom, attrs, row_limit, too_large)?;
+    }
+    ds.features = builder.finish();
+    settle_geojson(ds, report, declared, zm)
+}
+
+fn geojson_report(skipped: usize) -> ReadReport {
+    let mut report = ReadReport { skipped, ..ReadReport::default() };
+    if skipped > 0 {
+        report
+            .messages
+            .push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{skipped} features had unreadable geometry")));
+    }
+    report
+}
+
+fn settle_geojson(
+    mut ds: Dataset,
+    mut report: ReadReport,
+    declared: Option<(Crs, crate::raster::Transformer)>,
+    zm: usize,
+) -> Result<(Dataset, ReadReport)> {
+    ds.geometry_type = dominant_type(&ds);
+    if let Some((crs, t)) = &declared {
+        // Count the places that the declared system cannot give in longitude/latitude.
+        // The coordinates are kept in their declared system, as for linked reads.
+        let (mut unconverted, mut placed, mut beyond) = (0usize, 0usize, 0usize);
+        for geometry in ds.features.rows().filter_map(|row| row.geometry()) {
+            crate::progress::check()?;
+            match places_lonlat_extent(geometry, t) {
+                Some(extent) => {
+                    placed += 1;
+                    beyond += usize::from(extent.beyond_lonlat());
+                }
+                None => unconverted += 1,
+            }
+        }
+        ds.crs = Some(*crs);
+        ds.held_in = *crs;
+        report.messages.extend(kept_unplaced_note("features", unconverted, placed == 0, *crs));
+        report.messages.extend(beyond_lonlat_note("features", beyond, *crs));
+    } else {
+        let mut swapped = 0;
+        for geometry in ds.features.rows().filter_map(|row| row.geometry()) {
+            crate::progress::check()?;
+            swapped += usize::from(latitude_past_poles(geometry));
         }
         report.messages.extend(swapped_latitude_note(swapped));
-        // Last, as a source read in place notes it.
-        ds.drop_zm(&mut report, zm);
-        Ok((ds, report))
     }
+    // Last, as a source read in place notes it.
+    ds.drop_zm(&mut report, zm);
+    Ok((ds, report))
 }
 
 /// Reads a GeoJSON document already parsed: a FeatureCollection, Feature or bare geometry. Only a
 /// FeatureCollection's `crs` is read (a Feature's or a geometry's isn't part of the legacy text).
-fn read_geojson_value_budget(root: Json, name: &str, budget: Option<usize>) -> Result<(Dataset, ReadReport)> {
-    let mut features = Collector { budget, ..Collector::default() };
+fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>) -> Result<(Dataset, ReadReport)> {
     let mut top = Map::new();
-    match root.get("type").and_then(Json::as_str) {
+    let rows = match root.get("type").and_then(Json::as_str) {
         Some("FeatureCollection") => {
-            for f in root.get("features").and_then(Json::as_array).into_iter().flatten() {
-                features.add(f);
+            if let Some(crs) = root.get_mut("crs") {
+                top.insert("crs".to_string(), std::mem::take(crs));
             }
-            if let Some(crs) = root.get("crs") {
-                top.insert("crs".to_string(), crs.clone());
+            match root.get_mut("features").map(std::mem::take) {
+                Some(Json::Array(rows)) => rows,
+                _ => Vec::new(),
             }
         }
-        Some("Feature") => features.add(&root),
-        Some(_) => features.add(&json!({"type": "Feature", "geometry": &root, "properties": {}})),
+        Some("Feature") => vec![root],
+        Some(_) => {
+            let mut feature = Map::new();
+            feature.insert("type".into(), Json::String("Feature".into()));
+            feature.insert("geometry".into(), root);
+            vec![Json::Object(feature)]
+        }
         None => return Err(DataError::Format("GeoJSON: missing \"type\"".into())),
+    };
+    let mut summary = CollectionSummary::default();
+    let mut decoded = allocation_block(rows.capacity().saturating_mul(size_of::<Json>()));
+    for row in &rows {
+        crate::progress::check()?;
+        decoded = decoded.saturating_add(geojson_decoded_bytes(row));
     }
-    features.finish(name, &top)
+    let limit = usize::try_from(max_bytes().saturating_mul(MEMORY_PER_BYTE)).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
+    let fixed = decoded.saturating_add(geojson_object_bytes(&top));
+    for row in &rows {
+        crate::progress::check()?;
+        let _ = summary.observe(
+            row,
+            geojson_geometry_workspace(row),
+            &mut |bytes| check_geojson_limit(limit, fixed.saturating_add(bytes), budget),
+            budget,
+        )?;
+    }
+    let initial_rows = decoded;
+    let rows = rows.into_iter().map(move |row| {
+        decoded = decoded.saturating_sub(geojson_decoded_bytes(&row));
+        Ok((GeoJsonRow::Parsed(row), decoded))
+    });
+    finish_geojson(name, &top, summary, budget, 0, initial_rows, rows)
 }
 
 fn json_type(v: &Json) -> Option<FieldType> {
@@ -3302,18 +4234,18 @@ fn geographic_tier(header: &str, lat: bool) -> Option<usize> {
     hits.iter().position(|hit| *hit)
 }
 
-/// The number of [`geographic_tier`]s.
-const GEOGRAPHIC_TIERS: usize = 6;
-
 /// A complete longitude/latitude pair: for each, the first column of the best tier of names
 /// that has one ([`geographic_tier`]). A longitude that also means length ([`AMBIGUOUS_LON`])
 /// is taken only when there is no other, beside its own language's latitude (with or without a
 /// note), whatever other latitude the file has.
 fn found_geographic_xy(headers: &[String]) -> Option<(usize, usize)> {
     let best = |lat: bool, keep: &dyn Fn(&str) -> bool| {
-        let tiers: Vec<Option<usize>> = headers.iter().map(|h| geographic_tier(h, lat)).collect();
-        (0..GEOGRAPHIC_TIERS)
-            .find_map(|tier| (0..tiers.len()).find(|&i| tiers.get(i) == Some(&Some(tier)) && headers.get(i).is_some_and(|h| keep(h))))
+        headers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| geographic_tier(h, lat).filter(|_| keep(h)).map(|tier| (i, tier)))
+            .min_by_key(|&(_, tier)| tier)
+            .map(|(i, _)| i)
     };
     let lat = best(true, &|_| true);
     if let (Some(lon), Some(lat)) = (best(false, &|h| !ambiguous_lon(h)), lat) {
@@ -3328,25 +4260,46 @@ fn found_geographic_xy(headers: &[String]) -> Option<(usize, usize)> {
     })
 }
 
-/// Names candidate columns when both axes are present without a matching pair.
-fn unmatched_coordinates_note(headers: &[String]) -> Option<String> {
-    let mut candidates = Vec::new();
+const UNMATCHED_COORDINATES_PREFIX: &str = "Opened as a table. No matching coordinate pair among ";
+const UNMATCHED_COORDINATES_SUFFIX: &str = ". Choose x and y to import points.";
+
+/// Measures the candidate list without storing an index or allocating the note.
+fn unmatched_coordinate_names(headers: &[String]) -> Option<(usize, impl Iterator<Item = &str>)> {
+    let candidates = || {
+        headers.iter().map(|h| h.trim()).filter_map(|header| {
+            let is = |name| header.eq_ignore_ascii_case(name);
+            // A word that also means length isn't named on its own.
+            let x = is("x") || X_NAMES.iter().copied().any(is) || (geographic_tier(header, false).is_some() && !ambiguous_lon(header));
+            let y = is("y") || Y_NAMES.iter().copied().any(is) || geographic_tier(header, true).is_some();
+            (x || y).then_some((header, x, y))
+        })
+    };
     let mut has_x = false;
     let mut has_y = false;
-    for header in headers.iter().map(|h| h.trim()) {
-        let name = header.to_ascii_lowercase();
-        // (A word that also means length isn't named on its own.)
-        let x = name == "x" || X_NAMES.contains(&name.as_str()) || (geographic_tier(header, false).is_some() && !ambiguous_lon(header));
-        let y = name == "y" || Y_NAMES.contains(&name.as_str()) || geographic_tier(header, true).is_some();
-        if x || y {
-            candidates.push(header);
-            has_x |= x;
-            has_y |= y;
+    let bytes = header_list_len(candidates().map(|(header, x, y)| {
+        has_x |= x;
+        has_y |= y;
+        header
+    }));
+    (has_x && has_y).then(|| (bytes, candidates().map(|(header, _, _)| header)))
+}
+
+fn header_list_len<'a>(names: impl Iterator<Item = &'a str>) -> usize {
+    names.enumerate().fold(0usize, |n, (i, name)| n.saturating_add(name.len()).saturating_add(2 * usize::from(i != 0)))
+}
+
+fn try_header_list<'a>(prefix: &str, names: impl Iterator<Item = &'a str>, suffix: &str, bytes: usize) -> Result<String> {
+    let mut text = String::new();
+    text.try_reserve_exact(bytes).map_err(|_| DataError::Format("not enough memory to report the delimited field names".into()))?;
+    text.push_str(prefix);
+    for (i, name) in names.enumerate() {
+        if i != 0 {
+            text.push_str(", ");
         }
+        text.push_str(name);
     }
-    (has_x && has_y).then(|| {
-        format!("Opened as a table. No matching coordinate pair among {}. Choose x and y to import points.", candidates.join(", "))
-    })
+    text.push_str(suffix);
+    Ok(text)
 }
 
 /// Whether a position can be counted as evidence for inferring geographic coordinate columns.
@@ -3357,7 +4310,7 @@ fn usable_degree_point(p: Coord) -> bool {
 /// Compares complete pairs by usable degree positions regardless of header order, preferring
 /// longitude/latitude on a tie. With no usable positions, retains finite X/Y for the import notices.
 /// Explicit columns and projected systems bypass this inference.
-fn found_xy_in_rows(headers: &[String], rows: &[Vec<String>]) -> Result<Option<(usize, usize)>> {
+fn found_xy_in_rows(headers: &[String], rows: &[impl TextRow]) -> Result<Option<(usize, usize)>> {
     let Some(xy) = found_non_geographic_xy(headers) else { return Ok(found_geographic_xy(headers)) };
     let Some(geographic) = found_geographic_xy(headers) else { return Ok(Some(xy)) };
     let (mut xy_usable, mut geographic_usable) = (0usize, 0usize);
@@ -3365,8 +4318,8 @@ fn found_xy_in_rows(headers: &[String], rows: &[Vec<String>]) -> Result<Option<(
     for row in rows {
         crate::progress::check()?;
         let point = |(x, y): (usize, usize)| {
-            let x = row.get(x)?.trim().parse::<f64>().ok()?;
-            let y = row.get(y)?.trim().parse::<f64>().ok()?;
+            let x = row.cell(x)?.trim().parse::<f64>().ok()?;
+            let y = row.cell(y)?.trim().parse::<f64>().ok()?;
             let p = Coord::new(x, y);
             p.is_finite().then_some(p)
         };
@@ -3380,10 +4333,10 @@ fn found_xy_in_rows(headers: &[String], rows: &[Vec<String>]) -> Result<Option<(
 }
 
 /// A WKT column found: one named like geometry whose first value reads as WKT.
-fn found_wkt(headers: &[String], rows: &[Vec<String>]) -> Option<usize> {
+fn found_wkt(headers: &[String], rows: &[impl TextRow]) -> Option<usize> {
     // The name first: looking for a column's first value costs a pass over the rows.
     headers.iter().enumerate().filter(|(_, h)| WKT_NAMES.contains(&h.trim().to_ascii_lowercase().as_str())).find_map(|(i, _)| {
-        let first = rows.iter().filter_map(|r| r.get(i)).map(|s| s.trim()).find(|s| !s.is_empty())?;
+        let first = rows.iter().filter_map(|r| r.cell(i)).map(str::trim).find(|s| !s.is_empty())?;
         crate::interop::parse_wkt(first).is_ok().then_some(i)
     })
 }
@@ -3519,11 +4472,55 @@ pub fn gzip_text_prefix(reader: impl std::io::Read, limit: usize) -> Result<Vec<
 }
 
 /// Reads UTF-8 gzip-compressed delimited text, streaming records without holding the whole
-/// expanded file. Other encodings can be decompressed and added as .txt. The existing table
-/// builder retains rows for type inference; this isn't a read-in-place provider.
+/// expanded file. Other encodings can be decompressed and added as .txt.
 pub fn read_gzip_text(reader: impl std::io::Read, file_name: &str, opts: &CsvOptions) -> Result<(Dataset, ReadReport)> {
     read_gzip_text_budget(reader, file_name, opts, &mut csv_memory_budget())
 }
+
+/// Appends up to `limit` sample bytes, optionally stopping at the next newline. Check the
+/// prefix allocation before each growth, while both its old and new buffers may be live.
+fn extend_gzip_prefix(
+    reader: &mut impl std::io::BufRead,
+    prefix: &mut Vec<u8>,
+    limit: usize,
+    finish_line: bool,
+    allowance: usize,
+) -> std::io::Result<usize> {
+    let mut read = 0;
+    while read < limit {
+        let bytes = match reader.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        let bytes = bytes.get(..bytes.len().min(limit - read)).unwrap_or_default();
+        if bytes.is_empty() {
+            break;
+        }
+        let newline = finish_line.then(|| bytes.iter().position(|&b| b == b'\n')).flatten();
+        let count = newline.map_or(bytes.len(), |i| i + 1);
+        let wanted = prefix.len().saturating_add(count);
+        let capacity = prefix.capacity();
+        if wanted > capacity {
+            let peak = |n| GZIP_DECODE_BYTES.saturating_add(allocation_block(capacity)).saturating_add(allocation_block(n));
+            let grown = capacity.saturating_mul(2).max(wanted);
+            let target = if peak(grown) <= allowance { grown } else { wanted };
+            if peak(target) > allowance {
+                return Err(std::io::Error::other(csv_budget_error(allowance)));
+            }
+            prefix.try_reserve_exact(target - prefix.len()).map_err(std::io::Error::other)?;
+        }
+        prefix.extend_from_slice(bytes.get(..count).unwrap_or_default());
+        reader.consume(count);
+        read += count;
+        if newline.is_some() {
+            break;
+        }
+    }
+    Ok(read)
+}
+
+// Inflate state and buffered compressed and decompressed input.
+const GZIP_DECODE_BYTES: usize = 128 << 10;
 
 /// Reads a gzip member against the remaining retained-table allowance shared by its archive.
 fn read_gzip_text_budget(
@@ -3532,24 +4529,30 @@ fn read_gzip_text_budget(
     opts: &CsvOptions,
     budget: &mut usize,
 ) -> Result<(Dataset, ReadReport)> {
-    use std::io::{BufRead, Read};
+    use std::io::Read;
     if !is_gzip_text_name(file_name) {
         return Err(DataError::Unsupported(format!("{file_name}: decompress it first, then add the supported file inside")));
+    }
+    let allowance = *budget;
+    if GZIP_DECODE_BYTES > allowance {
+        return Err(csv_budget_error(allowance));
     }
     let mut decoder = std::io::BufReader::new(GzipText::new(reader));
     let mut prefix = Vec::new();
     let result = (|| -> std::io::Result<()> {
-        decoder.by_ref().take(64 << 10).read_to_end(&mut prefix)?;
+        // With an explicit delimiter, look ahead only far enough to recognise the UTF-8 BOM.
+        let sample_bytes = if opts.delimiter.is_some() { 3 } else { 64 << 10 };
+        extend_gzip_prefix(&mut decoder, &mut prefix, sample_bytes, false, allowance)?;
         if opts.delimiter.is_none() {
             // The existing sniffer compares physical lines. Finish its sampled line and include
             // a data line even when the header or first row exceeds the usual prefix size.
             if prefix.last().is_some_and(|c| *c != b'\n') {
-                decoder.read_until(b'\n', &mut prefix)?;
+                extend_gzip_prefix(&mut decoder, &mut prefix, usize::MAX, true, allowance)?;
             }
             let mut lines = prefix.split(|b| *b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).count();
             while lines < 2 {
                 let start = prefix.len();
-                if decoder.read_until(b'\n', &mut prefix)? == 0 {
+                if extend_gzip_prefix(&mut decoder, &mut prefix, usize::MAX, true, allowance)? == 0 {
                     break;
                 }
                 if prefix.get(start..).is_some_and(|line| !line.iter().all(u8::is_ascii_whitespace)) {
@@ -3565,9 +4568,22 @@ fn read_gzip_text_budget(
     if prefix.starts_with(b"\xEF\xBB\xBF") {
         prefix.drain(..3);
     }
-    let delimiter = opts.delimiter.unwrap_or_else(|| sniff_delimiter(&String::from_utf8_lossy(&prefix)));
+    let decode_bytes = allocation_block(prefix.capacity()).saturating_add(GZIP_DECODE_BYTES);
+    let delimiter = if let Some(delimiter) = opts.delimiter {
+        delimiter
+    } else {
+        // A lossy UTF-8 preview can allocate up to three output bytes per input byte. Its
+        // string grows geometrically, so reserve for the transient old and new allocations.
+        if std::str::from_utf8(&prefix).is_err()
+            && decode_bytes.saturating_add(allocation_block(prefix.len().saturating_mul(9))) > allowance
+        {
+            return Err(csv_budget_error(allowance));
+        }
+        sniff_delimiter(&String::from_utf8_lossy(&prefix))
+    };
     let plain = file_name.get(..file_name.len().saturating_sub(3)).unwrap_or(file_name);
     let name = Path::new(plain).file_stem().and_then(|n| n.to_str()).unwrap_or("table");
+    // The prefix stays with the reader, beside the inflate state and buffered input.
     let mut rdr = csv::ReaderBuilder::new().flexible(true).delimiter(delimiter).from_reader(std::io::Cursor::new(prefix).chain(decoder));
     // The sample can end inside a record. Parse the complete header from the stream before
     // deciding whether an ambiguous DAT is delimited text.
@@ -3583,14 +4599,14 @@ fn read_gzip_text_budget(
     }
     // The encoding hint only on text that isn't UTF-8 (told by the reader), not past the size
     // limit or the memory budget.
-    let result = read_csv_records(&mut rdr, name, opts, budget, Some("; if not UTF-8, decompress and add as .txt"));
+    let result = read_csv_records(rdr, name, opts, budget, decode_bytes, Some("; if not UTF-8, decompress and add as .txt"));
     crate::progress::check()?;
     let (mut dataset, report) = result.map_err(|e| DataError::Format(format!("{file_name}: {e}")))?;
     dataset.source = Some(file_name.to_string());
     Ok((dataset, report))
 }
 
-/// Estimated memory for retained CSV rows and the dataset built alongside them: a quarter
+/// Estimated memory for CSV inference and the retained table: a quarter
 /// of physical memory, between 256 MiB (also the browser limit) and 4 GiB.
 /// Less once RustGIS holds more than half the memory, never below the floor ([`crate::memory::planned`], #2431).
 fn csv_memory_budget() -> usize {
@@ -3598,51 +4614,154 @@ fn csv_memory_budget() -> usize {
     crate::memory::planned(256 << 20, ceiling, 1)
 }
 
-/// Collects records for type inference, charging text and row/cell objects before copying.
-/// The estimate includes the dataset built while these rows remain alive and room for vector
-/// capacity. Reader failures and a spent memory budget refuse the whole import; text that isn't
-/// UTF-8 is refused with `utf8_hint` after the reader's error, where given.
+/// A row of text before its column types and geometry have been resolved.
+trait TextRow {
+    fn cell(&self, index: usize) -> Option<&str>;
+    fn len(&self) -> usize;
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl TextRow for Vec<String> {
+    fn cell(&self, index: usize) -> Option<&str> {
+        self.get(index).map(String::as_str)
+    }
+
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+}
+
+/// One buffer of decoded UTF-8 per record, with field offsets. Even a reader that
+/// cannot rewind, such as gzip, can infer types without allocating a string per cell.
+struct CsvRow {
+    text: String,
+    ends: Vec<usize>,
+}
+
+impl TextRow for CsvRow {
+    fn cell(&self, index: usize) -> Option<&str> {
+        let end = *self.ends.get(index)?;
+        let start = index.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or(0);
+        self.text.get(start..end)
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        csv_row_bytes(self.text.capacity(), self.ends.capacity())
+    }
+}
+
+fn csv_row_bytes(bytes: usize, cells: usize) -> usize {
+    allocation_block(bytes).saturating_add(allocation_block(cells.saturating_mul(size_of::<usize>())))
+}
+
+/// Copies reader text with a fallible allocation.
+fn copy_read_text(text: &str) -> std::result::Result<String, std::collections::TryReserveError> {
+    let mut owned = String::new();
+    owned.try_reserve_exact(text.len())?;
+    owned.push_str(text);
+    Ok(owned)
+}
+
+fn csv_budget_error(allowance: usize) -> DataError {
+    DataError::Format(format!("CSV retained table exceeds the {allowance}-byte remaining memory budget; import a smaller file"))
+}
+
+/// Collects compact inference records and then consumes them as columns are filled,
+/// charging both the unfinished input and the installed output while they overlap.
 fn read_csv_records(
-    reader: &mut csv::Reader<impl std::io::Read>,
+    mut reader: csv::Reader<impl std::io::Read>,
     name: &str,
     opts: &CsvOptions,
     budget: &mut usize,
+    decode_bytes: usize,
     utf8_hint: Option<&str>,
 ) -> Result<(Dataset, ReadReport)> {
     let refused = |e: csv::Error| {
         let hint = if matches!(e.kind(), csv::ErrorKind::Utf8 { .. }) { utf8_hint.unwrap_or("") } else { "" };
         DataError::Format(format!("CSV: {e}{hint}"))
     };
-    let cost = |r: &csv::StringRecord, columns: usize| {
-        r.as_slice()
-            .len()
-            .saturating_mul(2)
-            .saturating_add(r.len().saturating_mul(2 * std::mem::size_of::<String>()))
-            .saturating_add(columns.saturating_mul(2 * std::mem::size_of::<Value>()))
-            .saturating_add(2 * (std::mem::size_of::<Vec<String>>() + std::mem::size_of::<crate::Feature>()))
-    };
     let allowance = *budget;
-    let too_large =
-        || DataError::Format(format!("CSV retained table exceeds the {allowance}-byte remaining memory budget; import a smaller file"));
+    let too_large = || csv_budget_error(allowance);
     let header = reader.headers().map_err(refused)?;
-    let mut left = budget.checked_sub(cost(header, header.len())).ok_or_else(too_large)?;
-    let headers: Vec<String> = header.iter().map(str::to_string).collect();
-    let mut malformed = 0;
-    let mut rows = Vec::new();
-    for record in reader.records() {
-        crate::progress::check()?;
-        match record {
-            Ok(r) => {
-                left = left.checked_sub(cost(&r, headers.len())).ok_or_else(too_large)?;
-                rows.push(r.iter().map(str::to_string).collect());
-            }
-            Err(e) if e.is_io_error() || matches!(e.kind(), csv::ErrorKind::Utf8 { .. }) => return Err(refused(e)),
-            Err(_) => malformed += 1,
-        }
+    let header_bytes = header
+        .iter()
+        .fold(allocation_block(header.len().saturating_mul(size_of::<String>())), |n, text| n.saturating_add(allocation_block(text.len())));
+    let record_bytes = |text: usize, cells: usize| csv_row_bytes(text.saturating_mul(2).max(4), cells.saturating_mul(2).max(4));
+    let header_peak = header_bytes
+        .saturating_add(record_bytes(header.as_slice().len(), header.len()).saturating_mul(2))
+        .saturating_add(decode_bytes)
+        .saturating_add(8 << 10); // csv reader's input buffer
+    if header_peak > allowance {
+        return Err(too_large());
     }
-    let result = read_rows(&headers, &rows, malformed, name, opts, None)?;
-    *budget = left;
-    Ok(result)
+    let no_memory = |_| DataError::Format("not enough memory for the CSV header".into());
+    let mut headers = Vec::new();
+    headers.try_reserve_exact(header.len()).map_err(no_memory)?;
+    for text in header {
+        headers.push(copy_read_text(text).map_err(no_memory)?);
+    }
+    let mut malformed = 0;
+    let mut rows: Vec<CsvRow> = Vec::new();
+    let mut raw_bytes = 0usize;
+    let mut record = csv::StringRecord::new();
+    let (mut max_text, mut max_cells) = (0usize, 0usize);
+    loop {
+        let read = reader.read_record(&mut record);
+        if !matches!(read, Ok(false)) {
+            crate::progress::check()?;
+        }
+        match read {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(e) if e.is_io_error() || matches!(e.kind(), csv::ErrorKind::Utf8 { .. }) => return Err(refused(e)),
+            Err(_) => {
+                malformed += 1;
+                continue;
+            }
+        }
+        let text = record.as_slice();
+        max_text = max_text.max(text.len());
+        max_cells = max_cells.max(record.len());
+        let capacity = rows.capacity();
+        let growing = rows.len() == capacity;
+        let wanted = if growing { capacity.saturating_mul(2).max(4) } else { capacity };
+        let index = |n: usize| allocation_block(n.saturating_mul(size_of::<CsvRow>()));
+        raw_bytes = raw_bytes.saturating_add(csv_row_bytes(text.len(), record.len()));
+        let peak = header_peak
+            .saturating_add(record_bytes(max_text, max_cells))
+            .saturating_add(raw_bytes)
+            .saturating_add(index(wanted))
+            .saturating_add(if growing { index(capacity) } else { 0 });
+        if peak > allowance {
+            return Err(too_large());
+        }
+        let no_memory = |_| DataError::Format("not enough memory for CSV inference records".into());
+        if growing {
+            rows.try_reserve_exact(wanted - capacity).map_err(no_memory)?;
+        }
+        let mut saved = String::new();
+        let mut ends = Vec::new();
+        saved.try_reserve_exact(text.len()).map_err(no_memory)?;
+        ends.try_reserve_exact(record.len()).map_err(no_memory)?;
+        saved.push_str(text);
+        let mut end = 0;
+        for cell in &record {
+            end += cell.len();
+            ends.push(end);
+        }
+        rows.push(CsvRow { text: saved, ends });
+    }
+    drop(record);
+    drop(reader);
+    let scratch =
+        raw_bytes.saturating_add(header_bytes).saturating_add(allocation_block(rows.capacity().saturating_mul(size_of::<CsvRow>())));
+    read_text_rows(&headers, rows, malformed, name, opts, None, Some(CsvReadBudget { left: budget, scratch }))
 }
 
 /// Reads delimited text with explicit columns/separator, including gzip. Uncompressed text
@@ -3667,7 +4786,7 @@ fn read_delimited_bytes_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions,
         )));
     }
     let name = Path::new(file_name).file_stem().and_then(|n| n.to_str()).unwrap_or("table");
-    let (mut ds, mut report) = read_csv_with_budget(&text, name, opts, budget)?;
+    let (mut ds, mut report) = read_csv_with_budget(text, name, opts, budget)?;
     ds.source = Some(file_name.to_string());
     report.messages.extend(note);
     Ok((ds, report))
@@ -3681,16 +4800,24 @@ pub fn read_csv(text: &str, name: &str) -> Result<(Dataset, ReadReport)> {
 /// Reads delimited text: points from x/y columns (longitude/latitude unless `crs` says
 /// otherwise), or geometry from a WKT column; without either it is a table.
 pub fn read_csv_with(text: &str, name: &str, opts: &CsvOptions) -> Result<(Dataset, ReadReport)> {
-    read_csv_with_budget(text, name, opts, &mut csv_memory_budget())
+    read_csv_with_budget(Cow::Borrowed(text), name, opts, &mut csv_memory_budget())
 }
 
 /// Parses a text member using the same retained-table accounting as streamed gzip records.
-fn read_csv_with_budget(text: &str, name: &str, opts: &CsvOptions, budget: &mut usize) -> Result<(Dataset, ReadReport)> {
+fn read_csv_with_budget(text: Cow<'_, str>, name: &str, opts: &CsvOptions, budget: &mut usize) -> Result<(Dataset, ReadReport)> {
+    let decoded = match &text {
+        Cow::Borrowed(_) => 0,
+        Cow::Owned(decoded) => allocation_block(decoded.capacity()),
+    };
     // Spreadsheet exports often start with a byte-order mark, which would hide the first header.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let delimiter = opts.delimiter.unwrap_or_else(|| sniff_delimiter(text));
-    let mut rdr = csv::ReaderBuilder::new().flexible(true).delimiter(delimiter).from_reader(text.as_bytes());
-    read_csv_records(&mut rdr, name, opts, budget, None)
+    let rdr = csv::ReaderBuilder::new().flexible(true).delimiter(delimiter).from_reader(text.as_bytes());
+    let allowance = *budget;
+    let mut left = allowance.checked_sub(decoded).ok_or_else(|| csv_budget_error(allowance))?;
+    let result = read_csv_records(rdr, name, opts, &mut left, 0, None)?;
+    *budget = left + decoded;
+    Ok(result)
 }
 
 /// What a workbook knows of a sheet's columns beyond their text, by column ([`read_rows`]).
@@ -3716,12 +4843,93 @@ pub(crate) fn read_rows(
     opts: &CsvOptions,
     workbook: Option<Workbook<'_>>,
 ) -> Result<(Dataset, ReadReport)> {
+    read_text_rows(headers, rows, malformed, name, opts, workbook, None)
+}
+
+struct CsvReadBudget<'a> {
+    left: &'a mut usize,
+    scratch: usize,
+}
+
+const CSV_LOSS_COUNTS: usize = 4;
+
+/// CSV and gzip CSV share this width check. The copied headers, compact inference text and
+/// cell ends are already charged as scratch. Plan the inferred fields and names, decoded
+/// values, unread-date, null-marker, whitespace and rounding counters, candidate-name note,
+/// and the builder's column pointers, shared headers and value buffers before allocating
+/// them. Inference uses iterators and loss notes name at most five fields, so neither needs a
+/// second column index. Each subsequent part checks its own growth before reserving storage.
+fn preflight_csv_columns<'a>(
+    budget: &CsvReadBudget<'_>,
+    width: usize,
+    names: impl Iterator<Item = &'a str>,
+    name: &str,
+    coordinate_note_bytes: usize,
+    first_row: Option<usize>,
+) -> Result<usize> {
+    let arrays = allocation_block(width.saturating_mul(size_of::<Field>())).saturating_add(allocation_block(name.len()));
+    let schema = names.fold(arrays, |n, h| n.saturating_add(allocation_block(h.len())));
+    let mut fixed = schema.saturating_add(coordinate_note_bytes);
+    if first_row.is_some() {
+        fixed = fixed.saturating_add(CSV_LOSS_COUNTS.saturating_mul(allocation_block(width.saturating_mul(size_of::<usize>()))));
+    }
+    let inference = fixed.saturating_add(budget.scratch).saturating_add(ReadBuilder::empty_bytes());
+    let peak = first_row.map_or(inference, |input| {
+        let attrs = allocation_block(width.saturating_mul(size_of::<Value>()));
+        let conversion = inference.saturating_add(attrs);
+        let install = fixed
+            .saturating_add(budget.scratch.saturating_sub(input))
+            .saturating_add(attrs)
+            .saturating_add(ReadBuilder::first_part_bytes(width));
+        conversion.max(install)
+    });
+    if peak > *budget.left {
+        return Err(csv_budget_error(*budget.left));
+    }
+    Ok(fixed)
+}
+
+fn read_schema_bytes(ds: &Dataset) -> usize {
+    ds.fields.iter().fold(
+        allocation_block(ds.fields.capacity().saturating_mul(size_of::<Field>())).saturating_add(allocation_block(ds.name.capacity())),
+        |n, field| n.saturating_add(allocation_block(field.name.capacity())),
+    )
+}
+
+fn read_text_rows<R: TextRow, Rows>(
+    headers: &[String],
+    text_rows: Rows,
+    malformed: usize,
+    name: &str,
+    opts: &CsvOptions,
+    workbook: Option<Workbook<'_>>,
+    mut csv_budget: Option<CsvReadBudget<'_>>,
+) -> Result<(Dataset, ReadReport)>
+where
+    Rows: AsRef<[R]> + IntoIterator,
+    Rows::Item: std::borrow::Borrow<R>,
+{
+    use std::borrow::Borrow;
+
+    let rows = text_rows.as_ref();
     let types = workbook.map(|wb| wb.types);
     let position = |n: &str| headers.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
     let named = |n: &Option<String>, what: &str| -> Result<Option<usize>> {
         match n.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) => {
-                position(n).map(Some).ok_or_else(|| DataError::Format(format!("no {what} column '{n}' (columns: {})", headers.join(", "))))
+                if let Some(i) = position(n) {
+                    return Ok(Some(i));
+                }
+                let prefix = format!("no {what} column '{n}' (columns: ");
+                let names = || headers.iter().map(String::as_str);
+                let bytes = header_list_len(names()).saturating_add(prefix.len()).saturating_add(1);
+                if let Some(budget) = &csv_budget
+                    && budget.scratch.saturating_add(allocation_block(bytes)).saturating_add(allocation_block(prefix.capacity()))
+                        > *budget.left
+                {
+                    return Err(csv_budget_error(*budget.left));
+                }
+                Err(DataError::Format(try_header_list(&prefix, names(), ")", bytes)?))
             }
             None => Ok(None),
         }
@@ -3760,26 +4968,43 @@ pub(crate) fn read_rows(
     let xy = x.zip(y);
     // A WKT column: the one named, or (without x/y columns) one found.
     let wkt = wkt_given.or_else(|| if xy.is_some() { None } else { found_wkt(headers, rows) });
-    // Infer each column's type from its values; a WKT column is the geometry, not an attribute.
-    let columns: Vec<usize> = (0..headers.len()).filter(|&i| Some(i) != wkt).collect();
-    let fields: Vec<Field> = columns
-        .iter()
-        .filter_map(|&i| {
-            let ty = types
-                .and_then(|t| t.get(i).copied().flatten())
-                // `<Null>` is read as empty, so it types a column no more than an empty cell does.
-                .unwrap_or_else(|| {
-                    text_type(rows.iter().filter_map(|r| r.get(i)).map(|s| s.as_str()).filter(|s| !Value::is_null_marker(s)))
-                });
-            Some(Field::new(headers.get(i)?.trim(), ty))
-        })
-        .collect();
+    // A WKT column is geometry. Walk the attribute columns in order without an index of them.
+    let columns = || headers.iter().enumerate().filter(|(i, _)| Some(*i) != wkt);
+    let width = headers.len() - usize::from(wkt.is_some());
+    let coordinate_names = if xy.is_none() && wkt.is_none() { unmatched_coordinate_names(headers) } else { None };
+    let coordinate_note_len = coordinate_names.as_ref().map_or(0, |(bytes, _)| {
+        bytes.saturating_add(UNMATCHED_COORDINATES_PREFIX.len()).saturating_add(UNMATCHED_COORDINATES_SUFFIX.len())
+    });
+    let coordinate_note_bytes = allocation_block(coordinate_note_len);
+    let mut counts: [Vec<usize>; CSV_LOSS_COUNTS] = std::array::from_fn(|_| Vec::new());
+    let csv_fixed = if let Some(budget) = &csv_budget {
+        let first_row = rows.first().map(TextRow::heap_bytes);
+        let names = columns().map(|(_, h)| h.trim());
+        let fixed = preflight_csv_columns(budget, width, names, name, coordinate_note_bytes, first_row)?;
+        if first_row.is_some() {
+            for counts in &mut counts {
+                counts.try_reserve_exact(width).map_err(|_| DataError::Format("not enough memory for delimited field counts".into()))?;
+            }
+        }
+        fixed
+    } else {
+        0
+    };
+    let [mut unread_dates, mut null_text, mut whitespace, mut rounded_dates] = counts;
+    let no_memory = |_| DataError::Format("not enough memory for the inferred field names".into());
+    let mut fields = Vec::new();
+    fields.try_reserve_exact(width).map_err(no_memory)?;
+    for (i, header) in columns() {
+        let ty = types
+            .and_then(|t| t.get(i).copied().flatten())
+            // `<Null>` is read as empty, so it types a column no more than an empty cell does.
+            .unwrap_or_else(|| text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))));
+        fields.push(Field::new(copy_read_text(header.trim()).map_err(no_memory)?, ty));
+    }
     let mut report = ReadReport { skipped: malformed, ..ReadReport::default() };
     report.columns_lacking = lacking.map(Box::new);
-    if xy.is_none()
-        && wkt.is_none()
-        && let Some(note) = unmatched_coordinates_note(headers)
-    {
+    if let Some((_, names)) = coordinate_names {
+        let note = try_header_list(UNMATCHED_COORDINATES_PREFIX, names, UNMATCHED_COORDINATES_SUFFIX, coordinate_note_len)?;
         report.messages.push(note);
     }
     if malformed > 0 {
@@ -3788,10 +5013,10 @@ pub(crate) fn read_rows(
             .push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{malformed} rows were malformed and skipped")));
     }
     let gt = if xy.is_some() { GeometryType::Point } else { GeometryType::None };
-    let mut ds = Dataset::new(name, gt, fields);
+    let mut ds = Dataset::new(copy_read_text(name).map_err(no_memory)?, gt, fields);
+    let mut builder = csv_budget.as_ref().map(|_| ReadBuilder::new(&ds.fields));
     let mut srid: Option<u32> = None;
-    let (mut unread_dates, mut null_text, mut whitespace, mut rounded_dates) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (k, &i) in columns.iter().enumerate() {
+    for (k, (i, _)) in columns().enumerate() {
         crate::source::unread_dates_by(&mut unread_dates, k, workbook.and_then(|wb| wb.phantom_dates.get(i)).copied().unwrap_or(0));
         // Combine rounded workbook serials with the date-time text rounded below.
         crate::source::unread_dates_by(&mut rounded_dates, k, workbook.and_then(|wb| wb.rounded_dates.get(i)).copied().unwrap_or(0));
@@ -3816,13 +5041,14 @@ pub(crate) fn read_rows(
     }
     let (mut bad_wkt, mut zm_rows, mut collection_rows) = (0usize, 0usize, 0usize);
     let (mut extra_cells, mut extra_rows) = (0usize, 0usize);
-    for r in rows {
+    for row in text_rows {
+        let r = row.borrow();
         crate::progress::step(1)?;
         // Only header-defined columns are retained below; count actual cells, including empty ones.
         let extra = r.len().saturating_sub(headers.len());
         extra_cells += extra;
         extra_rows += usize::from(extra > 0);
-        let cell = |i: usize| r.get(i).map(|s| s.trim()).unwrap_or("");
+        let cell = |i: usize| r.cell(i).map(str::trim).unwrap_or("");
         let geom = if let Some((x, y)) = xy {
             match cell(x).parse::<f64>().ok().zip(cell(y).parse::<f64>().ok()) {
                 Some((x, y)) if x.is_finite() && y.is_finite() => Some(Geometry::Point(Coord::new(x, y))),
@@ -3850,37 +5076,69 @@ pub(crate) fn read_rows(
         } else {
             None
         };
-        let attrs = columns
-            .iter()
-            .zip(&ds.fields)
-            .enumerate()
-            .map(|(k, (&i, f))| {
-                let text = unguard(r.get(i).map(|s| s.as_str()).unwrap_or(""));
-                let marker = Value::is_null_marker(&text);
-                if marker {
-                    crate::source::null_text_at(&mut null_text, k);
-                }
-                // A date-time with digits past the microsecond (a workbook's ISO cell, as .NET
-                // writes them) is rounded to it and counted, not dropped.
-                let (value, rounded) = match f.ty {
-                    FieldType::DateTime => Value::parse_stored_counted(&text, f.ty),
-                    _ => (Value::parse_file(&text, f.ty), false),
-                };
-                if rounded {
-                    crate::source::unread_date(&mut rounded_dates, k);
-                }
-                if value.is_null() && f.ty != FieldType::Text && !text.is_empty() && text.trim().is_empty() {
-                    crate::source::null_text_at(&mut whitespace, k);
-                }
-                // The marker is counted once, as one, not also as a date that isn't one.
-                if f.ty.is_temporal() && !marker && !text.trim().is_empty() && value.is_null() {
-                    crate::source::unread_date(&mut unread_dates, k);
-                }
-                value
-            })
-            .collect();
-        ds.push_next(geom, attrs);
+        let cells = || columns().zip(&ds.fields).map(|((i, _), f)| (unguard(r.cell(i).unwrap_or("")), f.ty));
+        let text_bytes = |text: &str, ty| {
+            if ty == FieldType::Text && !Value::is_null_marker(text) { allocation_block(text.len()) } else { 0 }
+        };
+        if let (Some(budget), Some(builder)) = (&csv_budget, &builder) {
+            let fixed = csv_fixed
+                .saturating_add(budget.scratch)
+                .saturating_add(builder.held_bytes())
+                .saturating_add(geom.heap_bytes(&allocation_block))
+                .saturating_add(allocation_block(width.saturating_mul(size_of::<Value>())));
+            let peak = cells().fold(fixed, |n, (text, ty)| n.saturating_add(text_bytes(text, ty)));
+            if peak > *budget.left {
+                return Err(csv_budget_error(*budget.left));
+            }
+        }
+        let no_memory = |_| DataError::Format("not enough memory for the decoded delimited row".into());
+        let mut attrs = Vec::new();
+        attrs.try_reserve_exact(width).map_err(no_memory)?;
+        for (k, (text, ty)) in cells().enumerate() {
+            let marker = Value::is_null_marker(text);
+            if marker {
+                crate::source::null_text_at(&mut null_text, k);
+            }
+            // A date-time with digits past the microsecond (a workbook's ISO cell, as .NET
+            // writes them) is rounded to it and counted, not dropped.
+            let (value, rounded) = match ty {
+                FieldType::Text if !text.is_empty() && !marker => (Value::Text(copy_read_text(text).map_err(no_memory)?), false),
+                FieldType::DateTime => Value::parse_stored_counted(text, ty),
+                _ => (Value::parse_file(text, ty), false),
+            };
+            if rounded {
+                crate::source::unread_date(&mut rounded_dates, k);
+            }
+            if value.is_null() && ty != FieldType::Text && !text.is_empty() && text.trim().is_empty() {
+                crate::source::null_text_at(&mut whitespace, k);
+            }
+            // The marker is counted once, as one, not also as a date that isn't one.
+            if ty.is_temporal() && !marker && !text.trim().is_empty() && value.is_null() {
+                crate::source::unread_date(&mut unread_dates, k);
+            }
+            attrs.push(value);
+        }
+        if let (Some(budget), Some(builder)) = (&mut csv_budget, &mut builder) {
+            let allowance = *budget.left;
+            let consumed = r.heap_bytes();
+            // Conversion above checked both forms. Only unconverted records are still live.
+            drop(row);
+            budget.scratch = budget.scratch.saturating_sub(consumed);
+            let peak_left = allowance.saturating_sub(csv_fixed.saturating_add(budget.scratch));
+            builder.push_next(geom, attrs, peak_left, || csv_budget_error(allowance))?;
+        } else {
+            ds.push_next(geom, attrs);
+        }
     }
+    let csv_remaining = if let (Some(budget), Some(builder)) = (csv_budget, builder) {
+        let allowance = *budget.left;
+        let retained = read_schema_bytes(&ds).saturating_add(coordinate_note_bytes).saturating_add(builder.held_bytes());
+        let left = allowance.checked_sub(retained).ok_or_else(|| csv_budget_error(allowance))?;
+        ds.features = builder.finish();
+        Some((budget.left, left))
+    } else {
+        None
+    };
     if extra_cells > 0 {
         let cells = if extra_cells == 1 { "cell" } else { "cells" };
         let was = if extra_cells == 1 { "was" } else { "were" };
@@ -3987,6 +5245,9 @@ pub(crate) fn read_rows(
             crate::loss::LossCode::DroppedValue,
             format!("{what} read as empty (null), in {}", named_fields(&ds.fields, &whitespace)),
         ));
+    }
+    if let Some((budget, left)) = csv_remaining {
+        *budget = left;
     }
     Ok((ds, report))
 }
@@ -4194,10 +5455,10 @@ fn is_long_number(v: &str) -> bool {
 }
 
 /// Undoes the export formula guard: `'=x` reads back as `=x`.
-fn unguard(cell: &str) -> std::borrow::Cow<'_, str> {
+fn unguard(cell: &str) -> &str {
     match cell.strip_prefix('\'') {
-        Some(rest) if rest.starts_with(FORMULA_START) => std::borrow::Cow::Owned(rest.to_string()),
-        _ => std::borrow::Cow::Borrowed(cell),
+        Some(rest) if rest.starts_with(FORMULA_START) => rest,
+        _ => cell,
     }
 }
 
@@ -5153,7 +6414,14 @@ struct DbfRead {
 
 /// Opens dBASE attributes with the Shapefile reader's code-page and date/number handling.
 /// `name` is the layer's, for the error of a `.dbf` it can't open.
-fn dbf_reader(mut bytes: Vec<u8>, cpg: Option<&[u8]>, name: &str, override_name: Option<&str>) -> Result<DbfRead> {
+fn dbf_reader(
+    mut bytes: Vec<u8>,
+    cpg: Option<&[u8]>,
+    name: &str,
+    override_name: Option<&str>,
+    deleted_allowance: usize,
+    too_large: impl FnOnce() -> DataError,
+) -> Result<DbfRead> {
     use std::io::Cursor;
     let mut declared = crate::loss::Notes::new();
     let encoding = match override_name {
@@ -5164,7 +6432,8 @@ fn dbf_reader(mut bytes: Vec<u8>, cpg: Option<&[u8]>, name: &str, override_name:
     // Counted before a date column is marked a character one below: its values aren't text.
     let (names, not_utf8) = crate::dbf::not_utf8(&bytes, &encoding);
     encoding_notes.extend(crate::dbf::not_utf8_names_note(&names, encoding.name()));
-    let deleted = crate::dbf::take_deleted(&mut bytes);
+    let remaining = deleted_allowance.saturating_sub(allocation_block(not_utf8.capacity().saturating_mul(size_of::<usize>())));
+    let deleted = crate::dbf::take_deleted(&mut bytes, remaining, too_large)?;
     crate::dbf::readable_header_date(&mut bytes);
     let date_columns = crate::dbf::dates_as_text(&mut bytes);
     crate::dbf::floats_as_numeric(&mut bytes);
@@ -5210,12 +6479,40 @@ fn read_dbf(
     budget: &mut usize,
     override_name: Option<&str>,
 ) -> Result<(Dataset, ReadReport)> {
-    let DbfRead { mut reader, fields, decimals, mut report, not_utf8, deleted, encoding } = dbf_reader(bytes, cpg, name, override_name)?;
+    let allowance = *budget;
+    let too_large = || {
+        DataError::Format(format!(
+            "{name}: dBASE retained table exceeds the {allowance}-byte remaining memory budget; import a smaller file"
+        ))
+    };
+    let file_bytes = allocation_block(bytes.capacity());
+    if file_bytes > allowance {
+        return Err(too_large());
+    }
+    let DbfRead { mut reader, fields, decimals, mut report, not_utf8, deleted, encoding } =
+        dbf_reader(bytes, cpg, name, override_name, allowance - file_bytes, too_large)?;
     let mut ds = Dataset::new(name, GeometryType::None, fields);
     ds.dbf_encoding = override_name.map(str::to_owned);
     let mut counts = DbfCounts::new(ds.fields.len(), not_utf8, encoding);
-    let allowance = *budget;
-    let mut left = allowance;
+    let schema = read_schema_bytes(&ds);
+    let count_bytes = |cap: usize| allocation_block(cap.saturating_mul(size_of::<usize>()));
+    // The dbase iterator allocates a raw record buffer before yielding the decoded map.
+    let raw_record = reader.fields().iter().map(|f| usize::from(f.length())).sum::<usize>();
+    let fixed = file_bytes
+        .saturating_add(schema)
+        .saturating_add(allocation_block(raw_record))
+        .saturating_add(allocation_block(decimals.capacity()))
+        .saturating_add(count_bytes(deleted.capacity()))
+        .saturating_add(count_bytes(counts.not_utf8.capacity()))
+        .saturating_add(count_bytes(counts.unread_dates.capacity()))
+        .saturating_add(count_bytes(counts.nonfinite.capacity()))
+        // Null-marker counts fill on demand, up to the schema width, with room to grow.
+        .saturating_add(count_bytes(ds.fields.len().saturating_mul(3).max(8)));
+    let mut builder = ReadBuilder::new(&ds.fields);
+    let row_budget = allowance.checked_sub(fixed).ok_or_else(too_large)?;
+    if builder.held_bytes() > row_budget {
+        return Err(too_large());
+    }
     crate::progress::begin(reader.header().num_records as usize);
     let (mut is_deleted, mut left_out) = (deleted_by_position(&deleted), 0);
     for (k, record) in reader.iter_records().enumerate() {
@@ -5225,26 +6522,16 @@ fn read_dbf(
             continue;
         }
         match record {
-            Ok(record) => {
-                let attrs = dbf_attrs(&record, &ds.fields, &mut counts);
-                let cost = attrs
-                    .iter()
-                    .fold(
-                        std::mem::size_of::<crate::Feature>().saturating_add(attrs.capacity().saturating_mul(std::mem::size_of::<Value>())),
-                        |sum, value| {
-                            sum.saturating_add(match value {
-                                Value::Text(s) => s.capacity(),
-                                _ => 0,
-                            })
-                        },
-                    )
-                    .saturating_mul(2);
-                left = left.checked_sub(cost).ok_or_else(|| {
-                    DataError::Format(format!(
-                        "{name}: dBASE retained table exceeds the {allowance}-byte remaining memory budget; import a smaller file"
-                    ))
-                })?;
-                ds.push_next(None, attrs);
+            Ok(mut record) => {
+                let decoded = dbf_record_bytes(&record);
+                let conversion_room = row_budget.saturating_sub(decoded);
+                if builder.held_bytes().saturating_add(dbf_attr_bytes(&record, &ds.fields)) > conversion_room {
+                    return Err(too_large());
+                }
+                let attrs = dbf_attrs(&mut record, &ds.fields, &mut counts, &[])?;
+                drop(record);
+                // The decoded map only overlaps the converted values during conversion.
+                builder.push_next(None, attrs, row_budget, too_large)?;
             }
             // An I/O failure can leave dbase's iterator at the same record forever.
             Err(e) if matches!(e.kind(), shapefile::dbase::ErrorKind::IoError(_)) => {
@@ -5253,6 +6540,8 @@ fn read_dbf(
             Err(_) => report.skipped += 1,
         }
     }
+    *budget = allowance.checked_sub(schema.saturating_add(builder.held_bytes())).ok_or_else(too_large)?;
+    ds.features = builder.finish();
     report.messages.extend(deleted_records_note(name, left_out, false));
     dbf_notices(&ds, &mut report, &counts);
     integral_numeric_to_integer(&mut ds, &decimals);
@@ -5267,7 +6556,6 @@ fn read_dbf(
             format!("{name}: {n} dBASE records were unreadable and left out"),
         )),
     }
-    *budget = left;
     Ok((ds, report))
 }
 
@@ -5296,15 +6584,44 @@ pub(crate) fn deleted_records_text(n: usize, with_shapes: bool) -> Option<String
     Some(if with_shapes { format!("{what}{shapes}") } else { what })
 }
 
+/// Capacity of the decoded map and its text while the output values are copied.
+fn dbf_record_bytes(record: &shapefile::dbase::Record) -> usize {
+    use shapefile::dbase::FieldValue;
+    let map = record.as_ref();
+    // Allow a control byte per bucket, trailing control bytes and slack in the bucket array.
+    let map_slots = map.capacity().saturating_mul(2).saturating_mul(size_of::<(String, FieldValue)>() + 1);
+    let table = if map_slots == 0 { 0 } else { allocation_block(map_slots.saturating_add(16)) };
+    map.iter().fold(table, |n, (key, value)| {
+        let text = match value {
+            FieldValue::Character(Some(s)) | FieldValue::Memo(s) => allocation_block(s.capacity()),
+            _ => 0,
+        };
+        n.saturating_add(allocation_block(key.capacity())).saturating_add(text)
+    })
+}
+
+/// The output vector and each text copy, including repeated fields in a dbf header.
+fn dbf_attr_bytes(record: &shapefile::dbase::Record, fields: &[Field]) -> usize {
+    use shapefile::dbase::FieldValue;
+    fields.iter().fold(allocation_block(fields.len().saturating_mul(size_of::<Value>())), |n, field| {
+        let text = match record.get(&field.name) {
+            Some(FieldValue::Character(Some(s))) if field.ty != FieldType::Date && !Value::is_null_marker(s) => allocation_block(s.len()),
+            Some(FieldValue::Memo(s)) => allocation_block(s.len()),
+            _ => 0,
+        };
+        n.saturating_add(text)
+    })
+}
+
 /// Converts one record to typed values, sharing loss counts with the containing dataset.
-fn dbf_attrs(record: &shapefile::dbase::Record, fields: &[Field], counts: &mut DbfCounts) -> Vec<Value> {
+fn dbf_attrs(record: &mut shapefile::dbase::Record, fields: &[Field], counts: &mut DbfCounts, take_text: &[bool]) -> Result<Vec<Value>> {
     use shapefile::dbase::FieldValue;
     let DbfCounts { unread_dates, nonfinite, null_text, .. } = counts;
-    fields
-        .iter()
-        .enumerate()
-        .zip(unread_dates.iter_mut().zip(nonfinite.iter_mut()))
-        .map(|((k, f), (unread, nonfinite))| match record.get(&f.name) {
+    let no_memory = |_| DataError::Format("not enough memory for the decoded dBASE row".into());
+    let mut attrs = Vec::new();
+    attrs.try_reserve_exact(fields.len()).map_err(no_memory)?;
+    for ((k, f), (unread, nonfinite)) in fields.iter().enumerate().zip(unread_dates.iter_mut().zip(nonfinite.iter_mut())) {
+        let value = match record.get_mut(&f.name) {
             // `<Null>` is a missing value's marker, in a date column too; other text keeps its
             // leading spaces (the reader drops only the padding after it).
             Some(FieldValue::Character(Some(s))) if Value::is_null_marker(s) => {
@@ -5318,7 +6635,6 @@ fn dbf_attrs(record: &shapefile::dbase::Record, fields: &[Field], counts: &mut D
                     Value::Null
                 }
             },
-            Some(FieldValue::Character(Some(s))) => Value::Text(s.clone()),
             Some(FieldValue::Numeric(Some(n))) if n.is_finite() => Value::Float(*n),
             Some(FieldValue::Numeric(Some(_))) => {
                 *nonfinite += 1;
@@ -5328,10 +6644,18 @@ fn dbf_attrs(record: &shapefile::dbase::Record, fields: &[Field], counts: &mut D
             Some(FieldValue::Double(d)) => Value::Float(*d),
             Some(FieldValue::Currency(d)) => Value::Float(*d),
             Some(FieldValue::Logical(Some(b))) => Value::Bool(*b),
-            Some(FieldValue::Memo(s)) => Value::Text(s.clone()),
+            Some(FieldValue::Character(Some(s)) | FieldValue::Memo(s)) => {
+                if take_text.get(k).copied().unwrap_or(false) {
+                    Value::Text(std::mem::take(s))
+                } else {
+                    Value::Text(copy_read_text(s).map_err(no_memory)?)
+                }
+            }
             _ => Value::Null,
-        })
-        .collect()
+        };
+        attrs.push(value);
+    }
+    Ok(attrs)
 }
 
 /// Values a `.dbf` read changed, counted for each field by its position: dates that weren't
@@ -5400,7 +6724,9 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     use std::io::Cursor;
     let fmt = |e: shapefile::Error| DataError::Format(format!("Shapefile: {e}"));
     let DbfRead { reader: mut dbf, fields, decimals, mut report, not_utf8, deleted, encoding } =
-        dbf_reader(parts.dbf, parts.cpg.as_deref(), name, override_name)?;
+        dbf_reader(parts.dbf, parts.cpg.as_deref(), name, override_name, usize::MAX, || {
+            DataError::Format(format!("{name}: the Shapefile's deleted records are too large"))
+        })?;
     let mut shapes = match parts.shx {
         Some(shx) => shapefile::ShapeReader::with_shx(Cursor::new(parts.shp), Cursor::new(shx)),
         None => shapefile::ShapeReader::new(Cursor::new(parts.shp)),
@@ -5426,8 +6752,16 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     // doesn't match the coordinates.
     let mut beyond = 0usize;
     let mut counts = DbfCounts::new(ds.fields.len(), not_utf8, encoding);
+    let mut builder = ReadBuilder::new(&ds.fields);
     let mut source_kind = GeometryType::None;
     let pt = |x: f64, y: f64| Coord::new(x, y);
+    // Repeated field names read the same decoded value, as they did before. Move the final
+    // use from the record into the columns so ordinary text does not need a second allocation.
+    let mut take_text: Vec<_> = {
+        let mut seen = std::collections::HashSet::new();
+        ds.fields.iter().rev().map(|f| seen.insert(f.name.as_str())).collect()
+    };
+    take_text.reverse();
     // Paired by position: a record marked deleted is read as any other, and left out with its shape.
     let (mut is_deleted, mut left_out) = (deleted_by_position(&deleted), 0);
     // Each shape is read with its record, a shape that can't be read too: `shapefile`'s own pairing
@@ -5472,7 +6806,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
             }
             continue;
         }
-        let (Ok(shape), Ok(record)) = (shape, record) else {
+        let (Ok(shape), Ok(mut record)) = (shape, record) else {
             report.skipped += 1;
             if lost_track {
                 break;
@@ -5533,9 +6867,13 @@ pub(crate) fn read_shapefile_parts_with_encoding(
             converted += usize::from(placed.is_some());
             unconverted += usize::from(placed.is_none());
         }
-        let attrs = dbf_attrs(&record, &ds.fields, &mut counts);
-        ds.push_next(geom, attrs);
+        let attrs = dbf_attrs(&mut record, &ds.fields, &mut counts, &take_text)?;
+        drop(record);
+        builder.push_next(geom, attrs, usize::MAX, || DataError::Format(format!("{name}: the Shapefile's rows are too large")))?;
     }
+    drop(shapes);
+    drop(dbf);
+    ds.features = builder.finish();
     ds.drop_zm(&mut report, zm_shapes);
     report.messages.extend(deleted_records_note(name, left_out, true));
     if extra_shapes > 0 {
@@ -5978,10 +7316,21 @@ pub fn text_in_dates_note(fields: &[Field], counts: &[usize], target: &str) -> O
 
 /// The fields with a count, quoted, the first five named: `'a', 'b' and 3 more`.
 pub(crate) fn named_fields(fields: &[Field], counts: &[usize]) -> String {
-    let named: Vec<String> =
-        fields.iter().zip(counts).filter(|(_, n)| **n > 0).map(|(f, _)| format!("'{}'", dbf_notice_name(&f.name))).collect();
-    let more = if named.len() > 5 { format!(" and {} more", named.len() - 5) } else { String::new() };
-    format!("{}{more}", named.iter().take(5).cloned().collect::<Vec<_>>().join(", "))
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let mut named = fields.iter().zip(counts).filter(|(_, n)| **n > 0).map(|(f, _)| &f.name);
+    for (i, name) in named.by_ref().take(5).enumerate() {
+        if i != 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "'{}'", dbf_notice_name(name));
+    }
+    let more = named.count();
+    if more > 0 {
+        let _ = write!(out, " and {more} more");
+    }
+    out
 }
 
 /// Keeps a diagnostic on one line and prevents field names from reordering its text.
@@ -7972,10 +9321,13 @@ mod tests {
     }
 
     /// A file past the limit is refused before it is parsed, by each reader that takes it whole,
-    /// saying its size and the limit; one within it is read.
+    /// saying its size and the limit. A file at the limit is read when its decoded data fit too.
     #[test]
     fn a_file_past_the_size_read_into_memory_is_refused_saying_the_limit() {
-        let geojson = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let feature = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        // Pad the input so this tiny size limit still gives the decoder room for the feature.
+        let geojson = format!("{feature:4096}");
+        let geojson = geojson.as_bytes();
         let max = geojson.len() as u64 - 1;
         let e = with_max_bytes(max, || read_bytes("a.geojson", geojson)).unwrap_err().to_string();
         assert_eq!(e, file_size_error("a.geojson", max));
@@ -8677,6 +10029,99 @@ mod tests {
         }
         assert_eq!(sniff_extension(b"a,b\n1,2,3\n"), None);
         assert_eq!(sniff_extension(b"a,b\n1,\x01\n"), None);
+    }
+
+    #[test]
+    fn geojson_workspace_covers_the_decoded_tree() {
+        let escape = char::from(92);
+        let escaped = format!(r#"{{"name":"{}u00e9","coords":[[[1,2],[3,4]],[[5,6],[7,8]]]}}"#, escape);
+        let array = format!("[{}null]", "null,".repeat(1024));
+        let object = format!("{{{}}}", (0..128).map(|i| format!(r#""key{i}":{i}"#)).collect::<Vec<_>>().join(","));
+        for raw in [escaped, array, object] {
+            let parsed: Json = serde_json::from_str(&raw).unwrap();
+            assert!(json_decode_workspace(raw.as_bytes()) >= geojson_decoded_bytes(&parsed), "{raw}");
+        }
+    }
+
+    #[test]
+    fn geojson_refuses_a_deep_foreign_member_before_borrowing_it() {
+        let nested = format!("{}0{}", "[".repeat(160), "]".repeat(160));
+        let text = format!("{{\"type\":\"FeatureCollection\",\"features\":[],\"foreign\":{nested}}}");
+        let typed = serde_json::from_str::<Json>(&text).unwrap_err();
+        let got = with_max_bytes(512, || read_geojson(&text, "deep")).unwrap_err();
+        assert_eq!(got.to_string(), format!("GeoJSON: {typed}"));
+
+        // A single bad feature is still skipped, also with an escaped collection key.
+        let features = format!(r#"{{"type":"FeatureCollection","\u0066eatures":[{nested}]}}"#);
+        let (layer, report) = read_geojson(&features, "deep feature").unwrap();
+        assert!(layer.features.is_empty());
+        assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn geojson_decode_budget_counts_long_significands() {
+        let long = format!("0.{}", "1234567890".repeat(32));
+        assert!(serde_json::from_str::<Json>(&long).unwrap().is_number());
+        let limit = 192;
+        assert!(check_geojson_limit(limit, json_decode_workspace(long.as_bytes()), None).is_err());
+        assert!(check_geojson_limit(limit, json_decode_workspace(b"0.123456789"), None).is_ok());
+    }
+
+    #[test]
+    fn geojson_direct_columns_match_the_two_pass_read_with_or_without_widening() {
+        for (second, geometry) in [
+            (r#"{"value":2}"#, "null"),
+            (r#"{"later":true,"value":2.5}"#, "null"),
+            (r#"{"later":true,"value":2.5}"#, r#"{"type":"Invalid"}"#),
+        ] {
+            let text = format!(
+                r#"{{"type":"FeatureCollection","features":[{{"properties":{{"value":1}},"geometry":null}},{{"properties":{second},"geometry":{geometry}}}]}}"#
+            );
+            let (direct, direct_report) = read_geojson(&text, "schema").unwrap();
+            let (two_pass, two_pass_report) = read_geojson_with_limit(&text, "schema", usize::MAX).unwrap();
+            assert_eq!(direct.fields, two_pass.fields);
+            assert_eq!(direct.features, two_pass.features);
+            assert_eq!(direct_report.skipped, two_pass_report.skipped);
+        }
+    }
+
+    #[test]
+    fn geojson_cancel_does_not_start_the_fallback_read() {
+        let text = r#"{"type":"FeatureCollection","features":[{"geometry":null},{"geometry":null}]}"#;
+        // Cancel before the first feature of the scan, then before the first row of the two-pass read.
+        for (budget, after) in [(None, 2), (Some(usize::MAX), 5)] {
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(after), ..Default::default() });
+            let _installed = crate::progress::install(Some(probe.clone()));
+            assert!(matches!(read_geojson_budget(text, "cancelled", budget), Err(DataError::Cancelled)));
+            assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), after + 1);
+        }
+    }
+
+    #[test]
+    fn geojson_review_boundary_charges_only_the_kept_features_array() {
+        let features = vec![r#"{"geometry":null}"#; 600].join(",");
+        let replaced = format!(r#"{{"type":"FeatureCollection","features":[{features}],"features":[]}}"#);
+        let (ds, _) = read_geojson_with_limit(&replaced, "last array", 16 << 10).unwrap();
+        assert!(ds.features.is_empty());
+        let kept = format!(r#"{{"type":"FeatureCollection","features":[{features}]}}"#);
+        assert!(read_geojson_with_limit(&kept, "last array", 16 << 10).unwrap_err().to_string().contains("memory budget"));
+    }
+
+    #[test]
+    fn geojson_keeps_the_syntax_error_when_the_malformed_tree_would_exceed_the_budget() {
+        let text = format!(r#"{{"features":[{{"properties":{{"name":"{}"}}, bad }}]}}"#, "x".repeat(4096));
+        let error = read_geojson_with_limit(&text, "malformed", 256).unwrap_err().to_string();
+        assert!(error.contains("key must be a string"), "{error}");
+    }
+
+    #[test]
+    fn geojson_nested_text_tries_an_exact_reservation_when_growth_does_not_fit() {
+        let nested = serde_json::json!(["x".repeat(96)]);
+        let expected = nested.to_string();
+        let budget = allocation_block(expected.len());
+        let check = |bytes| check_geojson_limit(budget, bytes, None);
+        assert_eq!(geojson_nested_text(&nested, check).unwrap(), expected);
+        assert!(geojson_nested_text(&nested, |bytes| check_geojson_limit(budget - 1, bytes, None)).is_err());
     }
 
     #[test]
@@ -11019,39 +12464,175 @@ mod tests {
     fn gzip_retained_cells_have_a_memory_budget() {
         let bytes = gzip_csv(format!("a,b,c,d\n{}", ",,,\n".repeat(1000)).as_bytes());
         assert!(bytes.len() < 100);
-        let mut reader = csv::ReaderBuilder::new().from_reader(GzipText::new(bytes.as_slice()));
-        let error = read_csv_records(&mut reader, "small", &CsvOptions::default(), &mut 4096, None).unwrap_err();
+        let reader = csv::ReaderBuilder::new().from_reader(GzipText::new(bytes.as_slice()));
+        let error = read_csv_records(reader, "small", &CsvOptions::default(), &mut (32 << 10), 0, None).unwrap_err();
         assert!(error.to_string().contains("memory budget"), "{error}");
-        let mut reader = csv::ReaderBuilder::new().from_reader(GzipText::new(bytes.as_slice()));
-        let (table, report) = read_csv_records(&mut reader, "small", &CsvOptions::default(), &mut (1 << 20), None).unwrap();
+        let reader = csv::ReaderBuilder::new().from_reader(GzipText::new(bytes.as_slice()));
+        let (table, report) = read_csv_records(reader, "small", &CsvOptions::default(), &mut (1 << 20), 0, None).unwrap();
         assert_eq!(table.features.len(), 1000);
         assert!(report.messages.is_empty());
         // Missing fields still become dataset attributes, so charge the complete header width.
         let header = (0..100).map(|i| format!("f{i}")).collect::<Vec<_>>().join(",");
         let bytes = gzip_csv(format!("{header}\n{}", "x\n".repeat(100)).as_bytes());
-        let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(GzipText::new(bytes.as_slice()));
-        let error = read_csv_records(&mut reader, "short", &CsvOptions::default(), &mut (64 << 10), None).unwrap_err();
+        let reader = csv::ReaderBuilder::new().flexible(true).from_reader(GzipText::new(bytes.as_slice()));
+        let error = read_csv_records(reader, "short", &CsvOptions::default(), &mut (64 << 10), 0, None).unwrap_err();
         assert!(error.to_string().contains("memory budget"), "{error}");
+    }
+
+    #[test]
+    fn gzip_sniffing_bounds_a_long_physical_line_before_growing_the_prefix() {
+        let input = b"a,b".repeat(32 << 10);
+        let mut source = std::io::Cursor::new(input.as_slice());
+        let mut prefix = Vec::new();
+        let allowance = GZIP_DECODE_BYTES + (64 << 10);
+        let error = extend_gzip_prefix(&mut source, &mut prefix, usize::MAX, true, allowance).unwrap_err();
+        assert!(error.to_string().contains("memory budget"));
+        assert_eq!(source.position(), 0);
+        assert!(prefix.is_empty());
+    }
+
+    #[test]
+    fn gzip_sniffing_retries_an_interrupted_refill() {
+        struct InterruptedOnce {
+            pending: bool,
+            input: &'static [u8],
+        }
+
+        impl std::io::Read for InterruptedOnce {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.pending, false) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                std::io::Read::read(&mut self.input, out)
+            }
+        }
+
+        let mut source = std::io::BufReader::new(InterruptedOnce { pending: true, input: b"id,n\nA,1\n" });
+        let mut prefix = Vec::new();
+        extend_gzip_prefix(&mut source, &mut prefix, 5, false, 1 << 20).unwrap();
+        assert_eq!(prefix, b"id,n\n");
+    }
+
+    #[test]
+    fn gzip_with_an_explicit_delimiter_uses_only_the_bom_lookahead() {
+        let mut text = b"\xEF\xBB\xBFid|n\nA|1\n".to_vec();
+        text.extend(std::iter::repeat_n(b'\n', 64 << 10));
+        let gzip = gzip_csv(&text);
+        let opts = CsvOptions { delimiter: Some(b'|'), ..CsvOptions::default() };
+        let (ds, report) = read_gzip_text_budget(gzip.as_slice(), "small.csv.gz", &opts, &mut (160 << 10)).unwrap();
+        assert_eq!(ds.fields.first().map(|f| f.name.as_str()), Some("id"));
+        assert_eq!(ds.features.len(), 1);
+        assert_eq!(ds.features.value(0, 1), &Value::Int(1));
+        assert!(report.messages.is_empty());
     }
 
     /// Two nested gzip tables can each fit while their combined retained cells do not.
     #[test]
     fn zip_delimited_members_share_retained_budget() {
-        let text = b"id,n\nA,1\n";
-        let gzip = gzip_csv(text);
+        let text = format!("id,n\n{}", "A,1\n".repeat(4096));
+        let gzip = gzip_csv(text.as_bytes());
         let mut left = 1 << 20;
         read_delimited_bytes_budget("a.csv.gz", &gzip, &CsvOptions::default(), &mut left).unwrap();
         let cost = (1 << 20) - left;
         for second in ["b.csv.gz", "b.csv"] {
-            let bytes = if second.ends_with(".gz") { gzip.clone() } else { text.to_vec() };
+            let bytes = if second.ends_with(".gz") { gzip.clone() } else { text.as_bytes().to_vec() };
             let zip = crate::zip::write(&[("a.csv.gz".into(), gzip.clone()), (second.into(), bytes)]).unwrap();
-            let limited = read_zip_budget("tables.zip", &zip, None, &mut { cost }).unwrap();
+            let limited = read_zip_budget("tables.zip", &zip, None, &mut (cost * 7 / 4)).unwrap();
             assert_eq!(limited.len(), 1);
             assert!(limited[0].1.messages.iter().any(|m| m.contains(second) && m.contains("memory budget")));
-            let clean = read_zip_budget("tables.zip", &zip, None, &mut (cost * 2)).unwrap();
+            let clean = read_zip_budget("tables.zip", &zip, None, &mut (cost * 3)).unwrap();
             assert_eq!(clean.len(), 2);
             assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
         }
+    }
+
+    #[test]
+    fn csv_checks_wide_schema_with_the_header_still_live() {
+        let width = 4096;
+        let text = format!("{}\n", ",".repeat(width - 1));
+        let opts = CsvOptions { delimiter: Some(b','), ..CsvOptions::default() };
+        // The header and fields each fit on their own, but the handoff between them does not.
+        let budget = width * (size_of::<Field>() + size_of::<usize>());
+        let read = |mut budget| read_csv_with_budget(Cow::Borrowed(&text), "wide", &opts, &mut budget);
+        assert!(matches!(read(budget), Err(DataError::Format(e)) if e.contains("memory budget")));
+        let (ds, report) = read(2 * budget).unwrap();
+        assert_eq!(ds.fields.len(), width);
+        assert!(ds.features.is_empty());
+        assert!(report.messages.is_empty());
+    }
+
+    #[test]
+    fn wide_delimited_tables_budget_all_column_counters() {
+        let width = 4096;
+        let row = format!("{}<Null>\n", "<Null>,".repeat(width - 1));
+        let text = format!("{}\n{row}{row}", ",".repeat(width - 1));
+        let gzip = gzip_csv(text.as_bytes());
+        let opts = CsvOptions { delimiter: Some(b','), ..CsvOptions::default() };
+        for (name, data) in [("wide.csv", text.as_bytes()), ("wide.csv.gz", gzip.as_slice())] {
+            // The header and two compact rows fit, as on a 930,000-column table with 256 MiB.
+            // Main refused it; the column builder must also leave room for its per-column counts.
+            let mut left = width * 288;
+            assert!(
+                matches!(read_delimited_bytes_budget(name, data, &opts, &mut left), Err(DataError::Format(e)) if e.contains("memory budget"))
+            );
+            let (ds, report) = read_delimited_bytes_budget(name, data, &opts, &mut (width * 384)).unwrap();
+            assert_eq!(ds.fields.len(), width);
+            assert_eq!(ds.features.len(), 2);
+            assert_eq!(
+                report.messages.texts().next().unwrap(),
+                format!("{} values written as Null were read as empty, in '', '', '', '', '' and {} more", 2 * width, width - 5)
+            );
+        }
+    }
+
+    #[test]
+    fn csv_conversion_budget_includes_the_record_and_its_decoded_text() {
+        let text = "x".repeat(4 << 10);
+        let read = |mut left| {
+            let rows = vec![CsvRow { text: text.clone(), ends: vec![text.len()] }];
+            let scratch = rows[0].heap_bytes().saturating_add(allocation_block(rows.capacity() * size_of::<CsvRow>()));
+            read_text_rows(
+                &["label".into()],
+                rows,
+                0,
+                "boundary",
+                &CsvOptions::default(),
+                None,
+                Some(CsvReadBudget { left: &mut left, scratch }),
+            )
+        };
+        // Either the current record or its typed text would fit, but both are live during decoding.
+        assert!(read(7 << 10).unwrap_err().to_string().contains("memory budget"));
+        // Once that conversion fits, the column growth can use the room the record released.
+        let (ds, report) = read(9 << 10).unwrap();
+        assert_eq!(ds.features.value(0, 0), &Value::Text(text));
+        assert!(report.messages.is_empty());
+    }
+
+    #[test]
+    fn csv_infers_past_a_chunk_without_charging_a_string_per_cell() {
+        let mut text = format!("code,n,missing,shape\n{}", "12,1,,\n".repeat(crate::columns::PART));
+        text.push_str("008,1.5,<Null>,POINT (2 3),extra\n");
+        let mut budget = 1536 << 10;
+        let (ds, report) = read_csv_with_budget(Cow::Borrowed(&text), "t", &CsvOptions::default(), &mut budget).unwrap();
+        assert_eq!(ds.features.len(), crate::columns::PART + 1);
+        assert_eq!(ds.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), [FieldType::Text, FieldType::Double, FieldType::Text]);
+        let first = ds.features.row(0).unwrap();
+        assert_eq!(first.get(0), Some(&Value::Text("12".into())));
+        assert_eq!(first.get(1), Some(&Value::Float(1.0)));
+        let last = ds.features.row(crate::columns::PART).unwrap();
+        assert_eq!(last.id(), (crate::columns::PART + 1) as u64);
+        assert_eq!(last.get(0), Some(&Value::Text("008".into())));
+        assert_eq!(last.get(2), Some(&Value::Null));
+        assert_eq!(last.geometry(), Some(&Geometry::Point(Coord::new(2.0, 3.0))));
+        assert!(report.messages.iter().any(|note| {
+            note.loss == Some(crate::loss::LossCode::DroppedExtraAttributes)
+                && note.text == "1 cell past the header's 4 columns was omitted in 1 row"
+        }));
+        assert!(report.messages.iter().any(|note| {
+            note.loss == Some(crate::loss::LossCode::AssumedNullMarker)
+                && note.text == "1 value written as Null was read as empty, in 'missing'"
+        }));
     }
 
     /// Workbook members draw on the same allowance: two that each fit don't both fit in it.
@@ -11574,12 +13155,35 @@ mod tests {
         let error = read_dbf(bytes.clone(), None, "small", &mut (cost - 1), None).unwrap_err();
         assert!(matches!(error, DataError::Format(_)) && error.to_string().contains("memory budget"), "{error}");
         let zip = crate::zip::write(&[("a.dbf".into(), bytes.clone()), ("b.dbf".into(), bytes.clone())]).unwrap();
-        let limited = read_zip_budget("tables.zip", &zip, None, &mut { cost }).unwrap();
+        let limited = read_zip_budget("tables.zip", &zip, None, &mut (cost * 3 / 2)).unwrap();
         assert_eq!(limited.len(), 1);
         assert!(limited[0].1.messages.iter().any(|m| m.contains("b.dbf") && m.contains("memory budget")));
-        let clean = read_zip_budget("tables.zip", &zip, None, &mut (cost * 2)).unwrap();
+        let clean = read_zip_budget("tables.zip", &zip, None, &mut (cost * 3)).unwrap();
         assert_eq!(clean.len(), 2);
         assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
+    }
+
+    #[test]
+    fn standalone_dbf_checks_the_decoded_record_while_copying_text() {
+        let text = Value::Text("a".repeat(200));
+        let mut ds = Dataset::new("one", GeometryType::Point, (0..4).map(|i| Field::new(format!("a{i}"), FieldType::Text)).collect());
+        ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![text.clone(); 4]);
+        let (parts, _) = shapefile_parts(&ds).unwrap();
+        let bytes = &parts.iter().find(|(ext, _)| *ext == "dbf").unwrap().1;
+        let read = |left: &mut usize| read_dbf(bytes.clone(), None, "one", left, None);
+        let mut left = 1 << 20;
+        let (table, report) = read(&mut left).unwrap();
+        assert_eq!(table.features.value(0, 3), &text);
+        assert!(report.messages.is_empty());
+        let retained = (1 << 20) - left;
+        // The stored table, row values, source file and raw record buffer fit, with room
+        // for the small loss counters. The decoded record still has to fit beside those.
+        let mut limit =
+            retained + allocation_block(bytes.len()) + allocation_block(4 * size_of::<Value>()) + allocation_block(4 * 200) + 384;
+        assert!(matches!(read(&mut limit), Err(DataError::Format(e)) if e.contains("memory budget")));
+        // With room for conversion, the decoded record is released before installing the part.
+        let (table, _) = read(&mut (limit + 1024)).unwrap();
+        assert_eq!(table.features.value(0, 3), &text);
     }
 
     /// An oversized Shapefile part names the failing file and advises keeping the parts together.
