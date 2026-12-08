@@ -353,7 +353,8 @@ impl HeatGrid {
                 // The pad's whole cells added after rounding, so a point falls in the map's cell
                 // it does without the pad.
                 let (i, j) = ((x / step + m).round() + self.map.0 as f32, (y / step + m).round() + self.map.1 as f32);
-                // Without the pad: whether the point's heat (the radius round it) reaches the pad,
+                // Without the pad: whether the point's heat (the radius round the centre of the
+                // cell it is rounded to, as the padded grid would, within a cell) reaches the pad,
                 // the padded picture past the map.
                 if let Some([x0, y0, x1, y1, w, h]) = self.lacks_pad
                     && !self.heat_past
@@ -361,6 +362,7 @@ impl HeatGrid {
                     && y.is_finite()
                 {
                     let r = self.radius * step;
+                    let (x, y) = ((i - m - self.map.0 as f32) * step, (j - m - self.map.1 as f32) * step);
                     // The pad's sides, each a rectangle (empty where it pads nothing).
                     let sides = [(x0, y0, 0.0, y1), (w, y0, x1, y1), (0.0, y0, w, 0.0), (0.0, h, w, y1)];
                     let near = |&(left, top, right, bottom): &(f32, f32, f32, f32)| {

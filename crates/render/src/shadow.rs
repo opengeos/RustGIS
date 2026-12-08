@@ -533,6 +533,33 @@ mod tests {
         assert!(!format!("{said:?}").contains("casts no drop shadow"), "{said:?}");
     }
 
+    /// A point whose heat reaches the pad only once it is rounded to its cell (95.1 pixels from
+    /// the pad, a 95-pixel radius), on a grid without room for the pad, is said to cast no
+    /// shadow from past the edge.
+    #[test]
+    fn heat_rounded_into_the_pad_without_room_for_its_grid_is_said_short() {
+        use rustgis_data::Coord;
+        use rustgis_map::effects::{Aggregation, HeatMap};
+        use rustgis_map::{Basemap, Camera, Map};
+        let mut map = Map::new("Map");
+        map.basemap = Basemap::Blank;
+        map.graticule = false;
+        // 197.6 points right of and 2.5 above the centre of a 123 × 100 map: pixel (259.1, 47.5).
+        let id = map.add_dataset(points_at_rows(&[(197.6, 2.5)]));
+        let layer = map.layer_mut(id).unwrap();
+        layer.aggregation =
+            Some(Aggregation { heat: Some(HeatMap { radius: 95.0, ..HeatMap::default() }), ..Aggregation::bins(true, 24.0) });
+        layer.shadow = Some(DropShadow { dx: -40.0, dy: 0.0, blur: 0.0, opacity: 1.0, ..DropShadow::default() });
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 20.0, bearing: 0.0, pitch: 0.0 };
+        let view = crate::View { width: 123.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        crate::approximations::take();
+        PAD_LIMIT.with(|l| l.set(Some(4_500)));
+        crate::render_pixmap(&mut map, &view).unwrap();
+        let said = crate::approximations::take();
+        PAD_LIMIT.with(|l| l.set(None));
+        assert!(format!("{said:?}").contains("its heat just past the map's edge casts no drop shadow"), "{said:?}");
+    }
+
     /// A cluster 30 points past the map's right edge casts its shadow onto it, on pixels and in a
     /// recording.
     #[test]
