@@ -17,8 +17,8 @@ Read the brief and inspect the available layers and fields, then pick one mode a
   map, a chart when it compares groups.
 - **Art print** when the brief asks for something beautiful, minimal, a print or a poster
   for a wall, or an atlas page. The map carries the page: a short plain or evocative title,
-  at most three lines of text and a credit, a legend only when the map can't be read
-  without one, no headline figures.
+  at most three lines of other text plus the source line, a legend only when the map can't
+  be read without one, no headline figures.
 
 Either way, look for the spatial pattern worth showing, such as a cluster, a change over
 time, or a difference between places, and bring in a second layer when it helps the reader
@@ -60,15 +60,16 @@ named source or a calculation from the data.
    rectangle in the ground colour, then one main map frame with `layout.addFrame`. Give the
    frame most of the page; an art print can run it to the page edge.
 3. Use the returned frame ID in `layout.update`. Set `center` on the subject and `scale` so the
-   subject nearly reaches the frame along its limiting dimension. Start from its ground span
-   divided by the usable frame span in the same units. Preview and refine. A smaller scale
+   subject nearly reaches the frame along its limiting dimension. Start from the denominator
+   N = ground span in metres ÷ usable frame span in metres (frame millimetres ÷ 1000), so a
+   50 km span on a 200 mm frame gives 250000. Preview and refine. A smaller scale
    denominator zooms in. Nudge the centre to keep important edges and outliers visible
    without leaving broad unused bands.
 4. Put what the page adds in the quiet corners the geography leaves inside the frame, not in
    a row under the map. In an infographic that is a compact legend and, where the finding
    calls for them, one or two verified figures with their unit or denominator and a callout
    beside a feature that shows the finding, with a short leader where it helps. In an art
-   print it is the title, a few lines at most, and a legend only if needed. On a dark ground
+   print it is the title, up to three lines of text, and a legend only if needed. On a dark ground
    give a legend no white box. Use a scale bar or north arrow where it aids reading.
 5. End with one small source line. Fold into it, in a few words, any choice that changes how
    the map reads, such as a filter, class breaks or an aggregation. Leave out a
