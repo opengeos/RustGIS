@@ -75,6 +75,9 @@ pub struct Recovery {
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
     state: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    unsaved_marks: u64,
     /// A small versioned entry can refer to a saved project instead of embedding its JSON.
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,6 +253,8 @@ fn about(app: &RustGisApp) -> Recovery {
         notices,
         #[cfg(not(target_arch = "wasm32"))]
         state: app.session.state(),
+        #[cfg(not(target_arch = "wasm32"))]
+        unsaved_marks: app.session.recovery_unsaved_marks(),
         ..Recovery::default()
     }
 }
@@ -966,7 +971,7 @@ mod folder {
         Checkpoint(Pending),
         Clear,
         EnableJournal,
-        JournalEntry(journal::Queued, bool, u64, Option<Seed>),
+        JournalEntry { record: journal::Queued, checkpoint: bool, before: u64, after: u64, unsaved_marks: u64, seed: Option<Seed> },
         JournalGap,
         Remove(PathBuf),
         Adopt { path: PathBuf, journal: bool },
@@ -1278,6 +1283,14 @@ mod folder {
                 request_copy();
             }
         };
+        let stop_journal = |journal: &mut journal::Writer, reason: &str| {
+            if let Err(e) = journal.stop() {
+                fail(fmt("RustGIS couldn't record which changes are missing. {error}", &[("error", &e.to_string())]));
+            } else {
+                fail(reason.to_string());
+            }
+            request_copy();
+        };
         let live = dir.join(LIVE);
         let journal_live = dir.join(JOURNAL_LIVE);
         let clear_live = |with_journal| {
@@ -1291,6 +1304,7 @@ mod folder {
         let sync_copy = status.sync_copy.unwrap_or(sync_copy);
         let write_base = |project, mut about: Recovery| {
             let mut next = journal::Writer::default();
+            let covered = (about.state, about.unsaved_marks);
             about.journal = Some(next.anchor(dir, about.state));
             let result = next.start(dir).map_err(|e| e.to_string()).and_then(|()| match project {
                 Some(project) => write(project, &about),
@@ -1313,7 +1327,7 @@ mod folder {
                         false
                     }
                 };
-                Ok((next, durable))
+                Ok((next, durable.then_some(covered)))
             }
         };
         let mut journal = journal::Writer::default();
@@ -1330,7 +1344,8 @@ mod folder {
             });
         };
         let mut journal_enabled = false;
-        let mut has_base = false;
+        // Undo state and changes outside Undo covered by the base and its synced entries.
+        let mut covered = None;
         let mut requested_base = false;
         let mut saved_base: Option<Recovery> = None;
         // Entries ahead of the next snapshot stay charged to the journal's queue budget.
@@ -1374,9 +1389,9 @@ mod folder {
                 Job::Write(_, about)
                     if about.scheduled
                         && skipped.is_none()
-                        && has_base
+                        && covered == Some((about.state, about.unsaved_marks))
                         && !status.force.load(Ordering::Acquire)
-                        && saved_base.as_ref().is_some_and(|base| base.state == about.state && has_saved_file(base)) => {}
+                        && saved_base.as_ref().is_some_and(has_saved_file) => {}
                 Job::Write(project, about) => {
                     status.first_copy.store(false, Ordering::Release);
                     let earlier = skipped.take();
@@ -1396,15 +1411,15 @@ mod folder {
                     };
                     if let Some(written) = landed {
                         let mut durable = true;
-                        if let Some((next, synced)) = written {
-                            durable = synced;
-                            if !synced && let Err(e) = journal.stop() {
+                        if let Some((next, next_covered)) = written {
+                            covered = next_covered;
+                            durable = covered.is_some();
+                            if !durable && let Err(e) = journal.stop() {
                                 log::warn!("autosave: could not record the gap: {e}");
                             }
                             retired.extend(journal.existing_anchor());
                             journal = next;
-                            has_base = synced;
-                            if synced {
+                            if durable {
                                 saved_base = None;
                                 status.file_base.store(false, Ordering::Release);
                                 before_base.clear();
@@ -1443,17 +1458,17 @@ mod folder {
                     status.first_copy.store(false, Ordering::Release);
                     status.file_base.store(false, Ordering::Release);
                     saved_base = None;
-                    has_base = false;
+                    covered = None;
                     requested_base = false;
                     before_base.clear();
                     leftover.drain(..).for_each(|p| remove_copy(dir, &p));
                 }
                 Job::EnableJournal => journal_enabled = true,
-                Job::JournalEntry(record, checkpoint, after, seed) => {
+                Job::JournalEntry { record, checkpoint, before, after, unsaved_marks, seed } => {
                     if checkpoint {
                         request_copy();
                     }
-                    let seed = seed.filter(|_| !has_base).and_then(|seed| match seed {
+                    let seed = seed.filter(|_| covered.is_none()).and_then(|seed| match seed {
                         Seed::Copy((project, about)) => Some((Some(*project), about)),
                         Seed::File(mut about, stamp) => {
                             about.file_stamp = stamp.wait();
@@ -1463,25 +1478,24 @@ mod folder {
                     if let Some((project, about)) = seed {
                         let stamp = project.is_none().then(|| about.clone());
                         match write_base(project, about) {
-                            Ok((next, synced)) => {
+                            Ok((next, next_covered)) => {
                                 journal = next;
-                                has_base = synced;
-                                saved_base = stamp.filter(|_| synced);
+                                covered = next_covered;
+                                saved_base = stamp.filter(|_| covered.is_some());
                                 status.file_base.store(saved_base.is_some(), Ordering::Release);
                             }
                             Err(e) => fail(fmt("The first recovery copy couldn't be saved. {error}", &[("error", &e)])),
                         }
                     }
-                    if !has_base {
+                    if covered.is_none() {
                         before_base.push(record);
                         request_first_copy(&mut requested_base);
+                    } else if covered != Some((before, unsaved_marks)) {
+                        stop_journal(&mut journal, tl!("RustGIS couldn't record some changes, so it's keeping a new recovery copy."));
                     } else {
                         match journal.append(dir, &record.bytes) {
-                            Ok(()) => {
-                                if let Some(base) = &mut saved_base {
-                                    base.state = after;
-                                }
-                            }
+                            Ok(true) => covered = Some((after, unsaved_marks)),
+                            Ok(false) => {}
                             Err(e) => {
                                 fail(fmt("The latest changes couldn't be recorded. {error}", &[("error", &e)]));
                                 request_copy();
@@ -1490,15 +1504,10 @@ mod folder {
                     }
                 }
                 Job::JournalGap => {
-                    if !has_base {
+                    if covered.is_none() {
                         request_first_copy(&mut requested_base);
                     }
-                    if let Err(e) = journal.stop() {
-                        fail(fmt("RustGIS couldn't record which changes are missing. {error}", &[("error", &e.to_string())]));
-                    } else {
-                        fail(tl!("RustGIS fell behind recording changes, so it's keeping a new recovery copy.").to_string());
-                    }
-                    request_copy();
+                    stop_journal(&mut journal, tl!("RustGIS fell behind recording changes, so it's keeping a new recovery copy."));
                 }
                 Job::Remove(path) => remove_copy(dir, &path),
                 Job::Adopt { path, journal: true } => {
@@ -1506,7 +1515,7 @@ mod folder {
                     // is durable, even if autosave is off when the project is restored.
                     clear_live(journal_enabled);
                     journal.reset(dir);
-                    has_base = false;
+                    covered = None;
                     requested_base = false;
                     status.first_copy.store(false, Ordering::Release);
                     status.file_base.store(false, Ordering::Release);
@@ -1678,6 +1687,7 @@ mod folder {
                     }
                     Recorded::Entry { bytes, checkpoint, before } => {
                         let untitled = std::mem::take(&mut seed_untitled);
+                        let unsaved_marks = session.recovery_unsaved_marks();
                         if let Some(record) = journal::Queued::new(bytes, &budget) {
                             let seed = if let Some((path, name, stamp)) = session.recovery_file(before) {
                                 Some(Seed::File(
@@ -1686,18 +1696,24 @@ mod folder {
                                         path: Some(path.into()),
                                         time: super::now_secs(),
                                         state: before,
+                                        unsaved_marks,
                                         ..Recovery::default()
                                     },
                                     stamp.clone(),
                                 ))
                             } else if let Some(project) = untitled.then(|| session.recovery_before(before)).flatten() {
-                                let about =
-                                    Recovery { name: project.name.clone(), time: super::now_secs(), state: before, ..Recovery::default() };
+                                let about = Recovery {
+                                    name: project.name.clone(),
+                                    time: super::now_secs(),
+                                    state: before,
+                                    unsaved_marks,
+                                    ..Recovery::default()
+                                };
                                 Some(Seed::Copy((Box::new(project.clone()), about)))
                             } else {
                                 None
                             };
-                            queue.send(Job::JournalEntry(record, checkpoint, session.state(), seed));
+                            queue.send(Job::JournalEntry { record, checkpoint, before, after: session.state(), unsaved_marks, seed });
                         } else if !queue.gap {
                             queue.send(Job::JournalGap);
                             queue.gap = true;
@@ -2343,6 +2359,81 @@ mod folder {
                 assert!(super::describe(&copy).file_stamp.is_none());
                 assert!(super::read_copy(&copy).unwrap().contains(app.session.project.name.as_str()));
             }
+        }
+
+        #[test]
+        fn an_unrecorded_state_stops_the_journal_before_the_next_edit() {
+            use crate::{RustGisApp, Services};
+            use serde_json::json;
+
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("recovery");
+            let path = temp.path().join("Survey.rgis");
+            let store = FolderStore::open_desktop(&dir).unwrap();
+            let mut app = RustGisApp::new(Session::new(Project::new("Survey")))
+                .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() });
+            app.run("project.saveAs", json!({"path":path})).unwrap();
+            app.start_recovery_journal();
+            app.run("project.rename", json!({"name":"Recorded"})).unwrap();
+            let store = app.services.recovery.as_ref().unwrap();
+            store.flush();
+            assert!(store.uses_saved_project());
+            let header = super::describe(&dir.join(JOURNAL_LIVE));
+
+            let observer = app.session.on_journal.take();
+            app.run("layer.template", json!({"template":"points","name":"Unrecorded"})).unwrap();
+            app.session.on_journal = observer;
+            app.run("project.rename", json!({"name":"After the gap"})).unwrap();
+            let store = app.services.recovery.as_ref().unwrap();
+            store.flush();
+            assert!(store.checkpoint_requested());
+            assert!(store.take_error().unwrap().contains("couldn't record some changes"));
+            let mut base = Session::new(Project::load(&path).unwrap());
+            let control = rustgis_engine::analysis::control::Control::stoppable();
+            let resumed = super::journal::replay(&dir, &header, &mut base, &control).unwrap();
+            assert_eq!(resumed.count, 1);
+            assert!(resumed.stopped.is_some());
+            assert_eq!(base.project.name, "Recorded");
+
+            store.write(app.session.project.clone(), Recovery { scheduled: true, ..super::super::about(&app) });
+            store.flush();
+            assert!(!store.uses_saved_project());
+            let text = super::read_copy(&dir.join(JOURNAL_LIVE)).unwrap();
+            let restored = Project::from_json(&text).unwrap();
+            assert_eq!(restored.name, "After the gap");
+            assert!(restored.map().layer_by_name("Unrecorded").is_some());
+        }
+
+        #[test]
+        fn scheduled_recovery_keeps_sync_changes_outside_undo() {
+            use crate::{RustGisApp, Services};
+            use rustgis_engine::data::sync::{FileSync, Synced};
+            use serde_json::json;
+
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("recovery");
+            let store = FolderStore::open_desktop(&dir).unwrap();
+            let mut app = RustGisApp::new(Session::new(Project::new("Survey")))
+                .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() });
+            app.run("project.saveAs", json!({"path":temp.path().join("Survey.rgis")})).unwrap();
+            app.start_recovery_journal();
+            app.run("layer.template", json!({"template":"points","name":"Sites"})).unwrap();
+            let store = app.services.recovery.as_ref().unwrap();
+            store.flush();
+            assert!(store.uses_saved_project());
+
+            let state = app.session.state();
+            let layer = app.session.project.map_mut().layers.first_mut().unwrap();
+            let sync = Synced::record(FileSync::default(), &layer.dataset).unwrap();
+            layer.synced = Some(sync.clone());
+            app.session.mark_unsaved();
+            assert_eq!(app.session.state(), state);
+            store.write(app.session.project.clone(), Recovery { scheduled: true, ..super::super::about(&app) });
+            store.flush();
+            assert!(!store.uses_saved_project());
+            let text = super::read_copy(&dir.join(JOURNAL_LIVE)).unwrap();
+            let restored = Project::from_json(&text).unwrap();
+            assert_eq!(restored.map().layer_by_name("Sites").unwrap().synced.as_ref(), Some(&sync));
         }
 
         #[test]

@@ -185,14 +185,15 @@ impl Writer {
     }
 
     /// A failed write leaves its synced prefix in place and never appends past a possible torn line.
-    pub(super) fn append(&mut self, dir: &Path, bytes: &[u8]) -> Result<(), String> {
+    /// Returns whether the entry reached disk.
+    pub(super) fn append(&mut self, dir: &Path, bytes: &[u8]) -> Result<bool, String> {
         if self.id == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if self.stopped {
-            return self.stop().map_err(|e| format!("the gap is not on disk: {e}"));
+            return self.stop().map(|()| false).map_err(|e| format!("the gap is not on disk: {e}"));
         }
-        self.append_inner(dir, bytes).map_err(|error| {
+        self.append_inner(dir, bytes).map(|()| true).map_err(|error| {
             if let Err(gap) = self.stop() {
                 log::warn!("autosave: could not record the gap: {gap}");
             }

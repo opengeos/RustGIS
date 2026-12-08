@@ -241,6 +241,7 @@ pub type Observe = Box<dyn FnMut(&Session, Recorded) + Send>;
 /// handle used by the original open or save.
 pub(crate) struct SavedBase {
     pub(crate) state: u64,
+    pub(crate) unsaved_marks: u64,
     pub(crate) path: std::path::PathBuf,
     pub(crate) name: String,
     pub(crate) stamp: PendingFileStamp,
@@ -318,14 +319,27 @@ impl Session {
     }
 
     pub(crate) fn remember_recovery_file(&mut self, path: &std::path::Path, stamp: Option<PendingFileStamp>) {
-        self.recovery_file =
-            stamp.map(|stamp| SavedBase { state: self.state, path: path.to_owned(), name: self.project.name.clone(), stamp });
+        self.recovery_file = stamp.map(|stamp| SavedBase {
+            state: self.state,
+            unsaved_marks: self.unsaved_marks,
+            path: path.to_owned(),
+            name: self.project.name.clone(),
+            stamp,
+        });
+    }
+
+    /// Changes made outside Undo, such as a published layer's new sync state.
+    pub fn recovery_unsaved_marks(&self) -> u64 {
+        self.unsaved_marks
     }
 
     /// File-backed recovery is only valid at the exact state supplied by a successful open
     /// or save, and only when its path can be kept without private details.
     pub fn recovery_file(&self, state: u64) -> Option<(&str, &str, &PendingFileStamp)> {
-        let base = self.recovery_file.as_ref().filter(|b| b.state == state && self.path.as_ref() == Some(&b.path))?;
+        let base = self
+            .recovery_file
+            .as_ref()
+            .filter(|b| b.state == state && b.unsaved_marks == self.unsaved_marks && self.path.as_ref() == Some(&b.path))?;
         let path = base.path.to_str()?;
         (path.len() <= 4096
             && matches!(
