@@ -1,0 +1,233 @@
+//! A graphic of any shape moved by `graphics.edit` with `"move"` (M2): every point goes by what
+//! the map shows between two places, as when it is dragged. Editing stays off, as for the style.
+
+use crate::{Project, Session};
+use rustgis_data::Geometry;
+use rustgis_geom::Coord;
+use serde_json::{Value, json};
+
+fn session() -> Session {
+    let mut s = Session::new(Project::default());
+    s.run("edit.enable", &json!({"on": false})).unwrap();
+    s
+}
+
+fn add(s: &mut Session, shape: &str, points: Value) -> (u32, usize) {
+    let r = s.run("graphics.add", &json!({"shape": shape, "points": points})).unwrap();
+    (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize)
+}
+
+/// Every coordinate of the graphic, in longitude/latitude.
+fn coords(s: &Session, (layer, row): (u32, usize)) -> Vec<Coord> {
+    let g = s.map().layer(layer).unwrap().dataset.features[row].geometry.clone();
+    let mut out = Vec::new();
+    match g {
+        Some(Geometry::Polygon(p)) => p.iter().flatten().flatten().for_each(|c| out.push(*c)),
+        Some(Geometry::Line(l)) => l.iter().flatten().for_each(|c| out.push(*c)),
+        Some(Geometry::Point(c)) => out.push(c),
+        other => panic!("{other:?}"),
+    }
+    out
+}
+
+#[test]
+fn a_rectangle_moves_by_the_distance_dragged_and_undoes_in_one_step() {
+    for bearing in [0.0, 30.0] {
+        let mut s = session();
+        s.run("map.setBearing", &json!({"bearing": bearing})).unwrap();
+        let g = add(&mut s, "rectangle", json!([[8.0, 46.0], [10.0, 47.0]]));
+        let before = coords(&s, g);
+        let depth = s.undo_depth();
+        let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [11.0, 46.5]}})).unwrap();
+        assert_eq!(r["moved"], 1);
+        assert_eq!(s.undo_depth(), depth + 1, "bearing {bearing}");
+        let after = coords(&s, g);
+        assert_eq!(before.len(), after.len());
+        for (a, b) in before.iter().zip(&after) {
+            assert!((b.x - a.x - 2.0).abs() < 1e-6 && (b.y - a.y).abs() < 1e-6, "bearing {bearing}: {a:?} -> {b:?}");
+        }
+        s.run("edit.undo", &Value::Null).unwrap();
+        assert_eq!(coords(&s, g), before);
+    }
+}
+
+#[test]
+fn a_line_and_a_point_move_too() {
+    let mut s = session();
+    let line = add(&mut s, "line", json!([[8.0, 46.0], [10.0, 47.0]]));
+    let point = add(&mut s, "point", json!([[9.0, 46.5]]));
+    for g in [line, point] {
+        let (before, depth) = (coords(&s, g), s.undo_depth());
+        s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [9.0, 47.5]}})).unwrap();
+        assert_eq!(s.undo_depth(), depth + 1);
+        let after = coords(&s, g);
+        assert!(
+            after.iter().zip(&before).all(|(b, a)| (b.x - a.x).abs() < 1e-9 && b.y - a.y > 0.9 && b.y - a.y < 1.1),
+            "{before:?} {after:?}"
+        );
+    }
+}
+
+#[test]
+fn a_move_that_is_not_two_places_is_refused_and_nothing_changes() {
+    let mut s = session();
+    let g = add(&mut s, "rectangle", json!([[8.0, 46.0], [10.0, 47.0]]));
+    let before = (coords(&s, g), s.undo_depth());
+    for bad in [
+        json!({"from": [9.0, 46.5]}),
+        json!({"to": [9.0, 46.5]}),
+        json!({"from": [9.0], "to": [9.0, 46.5]}),
+        json!({"from": [9.0, 46.5, 1.0], "to": [9.0, 46.5]}),
+        json!({"from": ["a", 46.5], "to": [9.0, 46.5]}),
+        json!({"from": [9.0, null], "to": [9.0, 46.5]}),
+        json!({"from": [9.0, 46.5], "to": [9.0, 1e300]}),
+        json!({"from": [9.0, 46.5], "to": [9.0, 91.0]}),
+        json!({"from": [541.0, 46.5], "to": [9.0, 46.5]}),
+        json!("sideways"),
+        json!([1, 2]),
+        json!({}),
+        json!({"from": [[9.0], [46.5]], "to": [9.0, 46.5]}),
+        json!({"from": {"x": 9.0, "y": 46.5}, "to": [9.0, 46.5]}),
+        json!({"from": [9.0, 46.5], "to": []}),
+        json!({"from": "9,46.5", "to": "9,46.5"}),
+        json!({"from": [9.0, 46.5], "to": vec![1.0; 10_000]}),
+    ] {
+        let err = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": bad})).unwrap_err();
+        assert!(!err.is_empty(), "{bad}");
+        assert_eq!((coords(&s, g), s.undo_depth()), before, "{bad}");
+    }
+    // A move and points are two ways to place it: not both.
+    let err = s
+        .run("graphics.edit", &json!({"layer": g.0, "row": g.1, "points": [[9.0, 46.5]], "move": {"from": [9.0, 46.5], "to": [9.5, 46.5]}}))
+        .unwrap_err();
+    assert!(err.contains("not both"), "{err}");
+    assert_eq!((coords(&s, g), s.undo_depth()), before);
+}
+
+#[test]
+fn a_move_keeps_the_style_it_is_given_with() {
+    let mut s = session();
+    let g = add(&mut s, "rectangle", json!([[8.0, 46.0], [10.0, 47.0]]));
+    let (before, depth) = (coords(&s, g), s.undo_depth());
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [9.5, 46.5]}, "fill": "#FF0000FF"}))
+        .unwrap();
+    assert!(coords(&s, g).iter().zip(&before).all(|(b, a)| (b.x - a.x - 0.5).abs() < 1e-6), "moved by half a degree");
+    assert_eq!(s.undo_depth(), depth + 1, "the move and the style are one step");
+    let fill = s.map().layer(g.0).unwrap().dataset.features[g.1].attrs.clone();
+    assert!(format!("{fill:?}").to_lowercase().contains("ff0000"), "{fill:?}");
+}
+
+/// A style it refuses, given with a move, leaves the shape where it was: a command that fails is
+/// undone whole.
+#[test]
+fn a_move_given_with_a_refused_style_changes_nothing() {
+    let mut s = session();
+    let g = add(&mut s, "rectangle", json!([[8.0, 46.0], [10.0, 47.0]]));
+    let before = (coords(&s, g), s.undo_depth());
+    for bad in [json!({"fill": "not a colour"}), json!({"align": "sideways"})] {
+        let mut p = json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [9.5, 46.5]}});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        s.run("graphics.edit", &p).unwrap_err();
+        assert_eq!((coords(&s, g), s.undo_depth()), before, "{bad}");
+    }
+}
+
+/// A move of no distance changes nothing: no write, no Undo step and the project stays as saved,
+/// as for `edit.move`.
+#[test]
+fn a_move_of_no_distance_leaves_no_step() {
+    let mut s = session();
+    let g = add(&mut s, "rectangle", json!([[8.0, 46.0], [10.0, 47.0]]));
+    s.mark_saved();
+    let before = (coords(&s, g), s.undo_depth());
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [9.0, 46.5]}})).unwrap();
+    assert_eq!((coords(&s, g), s.undo_depth()), before);
+    assert!(!s.dirty());
+}
+
+/// Web Mercator draws up to 85.05° and no further: a graphic is not squashed against it, or
+/// carried past it, without being told. It is refused, and stays.
+#[test]
+fn a_move_past_the_edge_mercator_draws_is_refused() {
+    let mut s = session();
+    let g = add(&mut s, "rectangle", json!([[8.0, 80.0], [10.0, 84.0]]));
+    let before = (coords(&s, g), s.undo_depth());
+    let err = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 82.0], "to": [9.0, 86.0]}})).unwrap_err();
+    assert!(err.contains("where the map doesn't show"), "{err}");
+    assert_eq!((coords(&s, g), s.undo_depth()), before);
+}
+
+/// A cursor over the seam reports 179° and then -179°: that is two degrees east, not a world away.
+#[test]
+fn a_move_across_the_antimeridian_goes_the_short_way() {
+    let mut s = session();
+    let g = add(&mut s, "point", json!([[179.0, 10.0]]));
+    let before = coords(&s, g);
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap();
+    let after = coords(&s, g);
+    assert!((after[0].x - before[0].x - 2.0).abs() < 1e-6 && (after[0].y - before[0].y).abs() < 1e-6, "{before:?} -> {after:?}");
+}
+
+/// The place grabbed lands exactly where it was dropped, on a map in another projection and on a
+/// turned one.
+#[test]
+fn the_place_grabbed_lands_where_it_is_dropped_on_any_map() {
+    for (projection, bearing) in [("EPSG:3857", 30.0), ("EPSG:2056", 0.0), ("EPSG:2056", 30.0)] {
+        let mut s = session();
+        s.run("map.projection", &json!({"type": projection})).unwrap();
+        s.run("map.goToXY", &json!({"lon": 9.0, "lat": 46.5, "scale": 2_000_000})).unwrap();
+        s.run("map.setBearing", &json!({"bearing": bearing})).unwrap();
+        let g = add(&mut s, "point", json!([[9.0, 46.5]]));
+        s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [9.3, 46.7]}})).unwrap();
+        let at = coords(&s, g)[0];
+        assert!((at.x - 9.3).abs() < 1e-6 && (at.y - 46.7).abs() < 1e-6, "{projection} {bearing}: {at:?}");
+    }
+}
+
+/// A shape that crosses the antimeridian, on a world projection other than Web Mercator, is refused
+/// whole: never torn into a band across the map.
+#[test]
+fn a_shape_across_the_antimeridian_is_refused_whole_on_another_projection() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "ESRI:54030"})).unwrap();
+    let g = add(&mut s, "rectangle", json!([[178.0, 10.0], [182.0, 14.0]]));
+    let before = coords(&s, g);
+    let err = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [180.0, 12.0], "to": [181.0, 12.0]}})).unwrap_err();
+    assert!(err.contains("where the map doesn't show"), "{err}");
+    assert_eq!(coords(&s, g), before);
+}
+
+/// On a world projection other than Web Mercator, which draws the world once, an ordinary move
+/// works and the place grabbed lands where it is dropped; a shape away from the seam is not
+/// refused for what happens at the seam.
+#[test]
+fn an_ordinary_move_works_on_another_world_projection() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "ESRI:54030"})).unwrap();
+    let g = add(&mut s, "point", json!([[9.0, 46.5]]));
+    s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [9.0, 46.5], "to": [12.0, 48.0]}})).unwrap();
+    let at = coords(&s, g)[0];
+    assert!((at.x - 12.0).abs() < 1e-6 && (at.y - 48.0).abs() < 1e-6, "{at:?}");
+    // The world is drawn once there, so a cursor can't cross its seam: such a move is refused, and
+    // the graphic stays where it was.
+    let before = (coords(&s, g), s.undo_depth());
+    let err =
+        s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [179.0, 10.0], "to": [-179.0, 10.0]}})).unwrap_err();
+    assert!(err.contains("where the map doesn't show"), "{err}");
+    assert_eq!((coords(&s, g), s.undo_depth()), before);
+}
+
+/// A graphic stored past 180° (longitudes to 540° are kept) reads back wrapped on a world projection
+/// that draws the world once: a short, ordinary move must not write the wrapped places over it and
+/// tear it into a band. It is refused, and stays.
+#[test]
+fn a_shape_stored_past_180_is_not_torn_by_a_short_move_on_another_projection() {
+    let mut s = session();
+    s.run("map.projection", &json!({"type": "ESRI:54030"})).unwrap();
+    let g = add(&mut s, "rectangle", json!([[178.0, 10.0], [182.0, 14.0]]));
+    let before = (coords(&s, g), s.undo_depth());
+    let r = s.run("graphics.edit", &json!({"layer": g.0, "row": g.1, "move": {"from": [0.0, 0.0], "to": [1.0, 0.0]}}));
+    let after = coords(&s, g);
+    let width = after.iter().map(|p| p.x).fold(f64::MIN, f64::max) - after.iter().map(|p| p.x).fold(f64::MAX, f64::min);
+    assert!(r.is_err() && (after.clone(), s.undo_depth()) == before, "{r:?} width {width}: {before:?} -> {after:?}");
+}

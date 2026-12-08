@@ -33,7 +33,7 @@ pub fn commands() -> Vec<C> {
             .when(super::need_selection)
             .params(r##"{"fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "text"?: string}"##),
         C::new("graphics.edit", "Edit Graphic", "Edit › Graphics", edit).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r##"{"layer": graphics layer, "row": number, "points"?: [[lon, lat]] (a point or a text: where it sits), "text"?: string, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number}"##,
+            r##"{"layer": graphics layer, "row": number, "points"?: [[lon, lat]] (a point or a text: where it sits), "move"?: {"from": [lon, lat], "to": [lon, lat]} (any graphic: every point goes by what the map shows between the two places, as when it is dragged; not with points), "text"?: string, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number}"##,
         ),
         C::new("graphics.keepTool", "Keep the last tool active", "Edit › Graphics", |s, p| {
             s.keep_tool = b(p, "on").unwrap_or(!s.keep_tool);
@@ -604,8 +604,34 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
             return Err("text is required".into());
         }
     }
+    // Moved (a shape dragged on the map): every point of any graphic goes by what the map shows
+    // between two places, with editing off as its style changes. Placing it at a point is the
+    // other way, so not both.
+    if let Some(m) = p.get("move").filter(|v| !v.is_null()) {
+        if p.get("points").is_some_and(|v| !v.is_null()) {
+            return Err("give points or move, not both".into());
+        }
+        let g = moved(s, id, row, m)?;
+        let wrote = g.is_some();
+        if let Some(g) = g {
+            let held = super::design::held_places(s, id, &[], &[&g]);
+            let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+            let g = l.dataset.edit_from_lonlat(g, &held)?;
+            l.dataset.features.set_geometry(row, Some(g));
+            l.touch_geometry();
+        }
+        let styled = ["text", "fill", "outline", "width", "size", "fontSize", "bold", "italic", "align", "letterSpacing"]
+            .iter()
+            .any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+        if !styled {
+            // A move of no distance changes nothing: no step to undo, the project as saved.
+            s.request_only = !wrote;
+            return Ok(json!({"moved": usize::from(wrote)}));
+        }
+        return restyle(s, p, Some((id, row)));
+    }
     // Placed again (a text dragged on the map, #516): only what sits at one point; other shapes
-    // move with `edit.move`.
+    // move with `move` or `edit.move`.
     let placed = match p.get("points") {
         Some(_) => {
             let kind = graphics::kind(&l.dataset, row).to_string();
@@ -636,6 +662,64 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     restyle(s, p, Some((id, row)))
+}
+
+/// The shape of the graphic at `row`, in longitude/latitude, moved by what the map shows between
+/// the two places of `"move"`, `{"from": [lon, lat], "to": [lon, lat]}`: a point's place in the
+/// map's view, as a dragged shape is previewed ([`Plane::view`]), so it follows the cursor on any
+/// map and turned. Refused, with nothing changed, where a part of it would fall where the map
+/// doesn't show.
+fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_data::Geometry>, String> {
+    let place = |key: &str| -> Result<Coord, String> {
+        let pair = m.get(key).and_then(Value::as_array).filter(|a| a.len() == 2);
+        match pair.map(|a| (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64))) {
+            Some((Some(x), Some(y))) if x.abs() <= 540.0 && y.abs() <= 90.0 => Ok(Coord::new(x, y)),
+            _ => Err(format!(
+                "move is {{\"from\": [lon, lat], \"to\": [lon, lat]}}; {key} is two numbers, longitude within 540° and latitude within 90°"
+            )),
+        }
+    };
+    let (from, to) = (place("from")?, place("to")?);
+    // Two longitudes more than half a turn apart are read the short way round: a cursor over the
+    // antimeridian reports 179° and then -179°, two degrees east and not a world away.
+    let to = Coord::new(from.x + (to.x - from.x) - 360.0 * ((to.x - from.x) / 360.0).round(), to.y);
+    let plane = Plane::view(s);
+    let here = "the map doesn't show where the graphic is moved from or to";
+    let (a, b) = plane.to(from).zip(plane.to(to)).ok_or(here)?;
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    if dx == 0.0 && dy == 0.0 {
+        return Ok(None);
+    }
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    let own = l.dataset.features.geometry(row).ok_or("that graphic has no shape")?;
+    let conversion = l.dataset.shown_conversion()?;
+    let lonlat =
+        rustgis_data::Dataset::converted_to_lonlat(&conversion, own).ok_or("that graphic's place can't be given in longitude/latitude")?;
+    // Past the latitude the map draws (85° on Web Mercator) a place is squashed against it, not
+    // kept: refused whether the graphic starts there or the move takes it there.
+    let limit = plane.lat_max() + 1e-6;
+    let off = std::cell::Cell::new(false);
+    let done = lonlat.map_coords(&|c: Coord| {
+        if !c.is_finite() {
+            return c;
+        }
+        // A place stored past 180° is read wrapped on a world projection that draws the world once:
+        // it must read back as itself (but at a pole, where longitude means nothing), or the move
+        // would write the wrapped places over it and tear the shape.
+        let there = (c.y.abs() <= limit)
+            .then(|| plane.to(c))
+            .flatten()
+            .filter(|v| c.y.abs() > 89.999 || plane.back(*v).is_some_and(|b| (b.x - c.x).abs() < 1e-6))
+            .and_then(|v| plane.back(Coord::new(v.x + dx, v.y + dy)));
+        there.filter(|n| n.y.abs() <= limit).unwrap_or_else(|| {
+            off.set(true);
+            c
+        })
+    });
+    if off.get() {
+        return Err("part of the graphic would fall where the map doesn't show it".into());
+    }
+    Ok(Some(done))
 }
 
 /// Sets the style (and a text graphic's text) of one graphic, or else of the selected ones.
