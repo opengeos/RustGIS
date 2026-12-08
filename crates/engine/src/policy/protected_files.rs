@@ -17,6 +17,8 @@ pub(super) enum Held<'a> {
     UnknownRoots,
     /// This file is in, or links into, the app's settings, data or plugin folders.
     Protected(&'a Path),
+    /// This file couldn't be resolved to tell whether it is in those folders.
+    Unresolved(&'a Path),
 }
 
 pub(super) fn held_place<'a>(node: &'a Node, roots: &std::cell::OnceCell<Option<Vec<PathBuf>>>) -> Held<'a> {
@@ -24,15 +26,22 @@ pub(super) fn held_place<'a>(node: &'a Node, roots: &std::cell::OnceCell<Option<
         return Held::Unlisted;
     };
     let Some(roots) = roots.get_or_init(protected_roots) else { return Held::UnknownRoots };
-    match paths.iter().find(|path| touches_root(path, roots)) {
-        Some(path) => Held::Protected(path),
-        None => Held::No,
+    let found = |answer| paths.iter().find(|path| in_root(path, roots) == answer);
+    match (found(Some(true)), found(None)) {
+        (Some(path), _) => Held::Protected(path),
+        (None, Some(path)) => Held::Unresolved(path),
+        (None, None) => Held::No,
     }
 }
 
-/// Whether `path` is in, or links into, RustGIS's own folders, or they couldn't be listed.
-pub(super) fn guarded(path: &Path, roots: &std::cell::OnceCell<Option<Vec<PathBuf>>>) -> bool {
-    roots.get_or_init(protected_roots).as_ref().is_none_or(|roots| touches_root(path, roots))
+/// What holds back an operation on the one file `path` ([`held_place`]'s answers).
+pub(super) fn place_held<'a>(path: &'a Path, roots: &std::cell::OnceCell<Option<Vec<PathBuf>>>) -> Held<'a> {
+    let Some(roots) = roots.get_or_init(protected_roots) else { return Held::UnknownRoots };
+    match in_root(path, roots) {
+        Some(true) => Held::Protected(path),
+        None => Held::Unresolved(path),
+        Some(false) => Held::No,
+    }
 }
 
 fn protected_roots() -> Option<Vec<PathBuf>> {
@@ -53,16 +62,19 @@ fn protected_roots() -> Option<Vec<PathBuf>> {
         })
 }
 
-/// A path can enter a protected folder and leave again through a link. Check its spelling
-/// as well as the resolved location and its existing ancestors.
-fn touches_root(path: &Path, roots: &[PathBuf]) -> bool {
-    let Ok(absolute) = std::path::absolute(path) else { return true };
+/// Whether `path` is in a protected root. A path can enter a protected folder and leave again
+/// through a link: its spelling is checked as well as the resolved location and its existing
+/// ancestors. `None` when it can't be resolved to tell (a dangling link, an unreadable path):
+/// such a path still needs a review, but isn't known to be in a root.
+fn in_root(path: &Path, roots: &[PathBuf]) -> Option<bool> {
+    let absolute = std::path::absolute(path).ok()?;
     let under_root = |place: &Path| roots.iter().any(|root| place.starts_with(root));
-    if under_root(&absolute) {
-        return true;
+    if under_root(&absolute)
+        || absolute.ancestors().skip(1).filter_map(|parent| parent.canonicalize().ok()).any(|parent| under_root(&parent))
+    {
+        return Some(true);
     }
-    let Some(place) = resolved(&absolute) else { return true };
-    under_root(&place) || absolute.ancestors().skip(1).filter_map(|parent| parent.canonicalize().ok()).any(|parent| under_root(&parent))
+    resolved(&absolute).map(|place| under_root(&place))
 }
 
 /// Resolves existing ancestors and links. A dangling link, an unreadable path, or a missing

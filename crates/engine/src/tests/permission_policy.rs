@@ -2832,6 +2832,16 @@ fn permission_policy_full_access_reviews_and_runs_local_rasters_and_saves_alike(
             let call = Call::command("project.saveAs", json!({"path": unclear}));
             assert!(matches!(s.review(&scope, &call), Outcome::NeedsApproval(_)));
         }
+        // A save whose file can't be resolved isn't said to be in RustGIS's own folders.
+        #[cfg(unix)]
+        let unresolved = dir.join("new.rgis").join("inner.rgis");
+        #[cfg(windows)]
+        let unresolved = dir.join("bad<name.rgis");
+        #[cfg(any(unix, windows))]
+        {
+            let error = s.run_scoped(scope.clone(), &Call::command("project.saveAs", json!({"path": unresolved}))).unwrap_err();
+            assert!(error.contains("RustGIS couldn't resolve ") && !error.contains("is in, or links into"), "{error}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2922,7 +2932,10 @@ fn permission_policy_full_access_save_over_another_file_asks() {
     );
     // A refusal for something other than files names the way out too.
     let error = s.run_scoped(assistant.clone(), &Call::command("plugin.install", json!({"path": dir.join("plugin.zip")}))).unwrap_err();
-    assert!(error.ends_with("run it yourself in RustGIS. This call can't ask for your approval"), "{error}");
+    assert!(
+        error.contains("it is reserved to you") && error.ends_with("run it yourself in RustGIS. This call can't ask for your approval"),
+        "{error}"
+    );
     // Below Full access, the way out is the caller's own setting.
     let mine = dir.join("mine.rgis");
     let new = Call::command("project.saveAs", json!({"path": mine}));
@@ -2976,6 +2989,21 @@ fn permission_policy_full_access_refusal_names_a_protected_file() {
     std::fs::write(&there, "{}").unwrap();
     let error = s.run_scoped(outside_agent(AssistantAccess::Full), &Call::command("project.saveAs", json!({"path": there}))).unwrap_err();
     assert!(error.contains("there.rgis is in, or links into, RustGIS's own settings") && !error.contains("exists"), "{error}");
+    // A raster there isn't offered "qgisStyle": false, which would still be refused.
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data");
+    let dem = protected.join("dem.tif");
+    std::fs::copy(data.join("dem.tif"), &dem).unwrap();
+    let error = s.run_scoped(outside_agent(AssistantAccess::Full), &Call::command("layer.addData", json!({"path": dem}))).unwrap_err();
+    assert!(error.contains("dem.tif is in, or links into, RustGIS's own settings") && !error.contains("qgisStyle"), "{error}");
+    // Adding a file there is refused alike whether or not it is there.
+    std::fs::write(protected.join("there.geojson"), r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+    let add = |s: &mut Session, name: &str| {
+        let call = Call::command("layer.addData", json!({"path": protected.join(name), "qgisStyle": false}));
+        s.run_scoped(outside_agent(AssistantAccess::Full), &call).unwrap_err()
+    };
+    let (found, missing) = (add(&mut s, "there.geojson"), add(&mut s, "absent.geojson"));
+    assert_eq!(found.replace("there", "absent"), missing);
+    assert!(found.contains("there.geojson is in, or links into, RustGIS's own settings"), "{found}");
     assert_eq!(std::fs::read_to_string(&there).unwrap(), "{}");
 }
 

@@ -20,15 +20,15 @@ pub(super) struct DecisionContext {
 }
 
 impl DecisionContext {
-    /// Whether `path` is in, or links into, RustGIS's own settings, data or plugin folders (or
-    /// they couldn't be listed): not even Full access reads there.
-    fn guarded(&self, _path: &std::path::Path) -> bool {
+    /// Why Full access doesn't write `path`: it is in, or links into, RustGIS's own settings,
+    /// data or plugin folders, or couldn't be checked against them. `None` when neither.
+    fn place_held(&self, _path: &std::path::Path, _yourself: &str) -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            super::protected_files::guarded(_path, &self.protected_roots)
+            held_text(super::protected_files::place_held(_path, &self.protected_roots), _yourself)
         }
         #[cfg(target_arch = "wasm32")]
-        false
+        None
     }
     fn file_access_needs_approval(&self, _node: &Node) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -268,12 +268,10 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
         format!(
             "it writes a project file, and this caller's access level asks you first for any save ({at_full} for a new file or the open project's own); {yourself}"
         )
-    } else if let Some(path) = path.map(|p| crate::cmd::project::saved_file(p.into())).filter(|p| save && context.guarded(p)) {
+    } else if let Some(held) = path.filter(|_| save).and_then(|p| context.place_held(&crate::cmd::project::saved_file(p.into()), yourself))
+    {
         // Checked before whether the file exists: Full access doesn't read these folders either.
-        format!(
-            "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {yourself}",
-            path.display()
-        )
+        held
     } else if let Some(path) =
         path.map(|p| crate::cmd::project::saved_file(p.into())).filter(|p| save && std::fs::symlink_metadata(p).is_ok())
     {
@@ -285,6 +283,12 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
         format!("it uses saved connections, sign-ins or keys, which only you manage; {yourself}")
     } else if full_access_asks(id) {
         format!("it writes the command log or saved sources, or runs SQL whose files can't be listed before it runs; {yourself}")
+    } else if [Effect::Reserved, Effect::Replaces, Effect::Automation, Effect::Plugin, Effect::Unreviewed]
+        .into_iter()
+        .any(|effect| node.effects.contains(effect))
+    {
+        // Full access still asks for these whatever the files: the files aren't the reason.
+        format!("{}; {yourself}", reason(node.effects))
     } else if node.effects.contains(Effect::Files) {
         context.held_files(node, yourself).unwrap_or_else(|| format!("{}; {yourself}", reason(node.effects)))
     } else {
@@ -301,28 +305,44 @@ impl DecisionContext {
         {
             use super::protected_files::{Held, held_place};
             let path = crate::cmd::ps(&node.params, "path");
+            // The path given is checked first, by its spelling and where it leads, whether or not a
+            // file is there; a file found with it is named by that path, not its own name. Full
+            // access learns nothing of what is in RustGIS's own folders.
+            if let Some(held) = path.and_then(|p| self.place_held(std::path::Path::new(p), yourself)) {
+                return Some(held);
+            }
+            let with = |given: &str| {
+                format!(
+                    "a file it reads or writes with {given} is in, or links into, RustGIS's own settings, data or plugin folders, or couldn't be checked against them; use files outside them, or {yourself}"
+                )
+            };
             Some(match held_place(node, &self.protected_roots) {
                 Held::No => return None,
                 Held::Unlisted => match path {
                     Some(path)
                         if node.id() == "layer.addData"
                             && crate::cmd::b(&node.params, "qgisStyle") != Some(false)
-                            && crate::cmd::qgis::takes_style_beside(std::path::Path::new(path))
-                            && crate::cmd::layer::lists_its_files_without_a_style(std::path::Path::new(path)) =>
+                            && crate::cmd::qgis::takes_style_beside(std::path::Path::new(path)) =>
                     {
-                        format!(
-                            "a QGIS style (.qml) beside {path} would be read too, and the pictures a style names may be anywhere on this computer; add it with \"qgisStyle\": false to leave the style unread"
-                        )
+                        // The files it would read without a style: the key is suggested only when
+                        // they are listed and none of them is held back too.
+                        match crate::cmd::layer::files_without_a_style(std::path::Path::new(path)) {
+                            Some(files) => match files.iter().any(|file| self.place_held(file, yourself).is_some()) {
+                                true => with(path),
+                                false => format!(
+                                    "a QGIS style (.qml) beside {path} would be read too, and the pictures a style names may be anywhere on this computer; add it with \"qgisStyle\": false to leave the style unread"
+                                ),
+                            },
+                            None => format!("RustGIS can't list every file it would read or write before it runs; {yourself}"),
+                        }
                     }
                     _ => format!("RustGIS can't list every file it would read or write before it runs; {yourself}"),
                 },
-                Held::UnknownRoots => {
-                    format!("RustGIS couldn't list its own settings and plugin folders to check the files against; {yourself}")
-                }
-                Held::Protected(path) => format!(
-                    "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {yourself}",
-                    path.display()
-                ),
+                held @ (Held::Protected(_) | Held::Unresolved(_)) => match path {
+                    Some(path) => with(path),
+                    None => return held_text(held, yourself),
+                },
+                held => return held_text(held, yourself),
             })
         }
         #[cfg(target_arch = "wasm32")]
@@ -331,6 +351,27 @@ impl DecisionContext {
             None
         }
     }
+}
+
+/// The refusal for a file held back at Full access, `None` when it isn't.
+#[cfg(not(target_arch = "wasm32"))]
+fn held_text(held: super::protected_files::Held<'_>, yourself: &str) -> Option<String> {
+    use super::protected_files::Held;
+    Some(match held {
+        Held::No => return None,
+        Held::Unlisted => format!("RustGIS can't list every file it would read or write before it runs; {yourself}"),
+        Held::UnknownRoots => {
+            format!("RustGIS couldn't list its own settings and plugin folders to check the files against; {yourself}")
+        }
+        Held::Protected(path) => format!(
+            "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {yourself}",
+            path.display()
+        ),
+        Held::Unresolved(path) => format!(
+            "RustGIS couldn't resolve {} to check it against its own settings, data and plugin folders; use another file, or {yourself}",
+            path.display()
+        ),
+    })
 }
 
 /// Explains denial without exposing private source or account equality data.
