@@ -529,3 +529,23 @@ fn past_the_groupings_memory_a_point_still_joins_its_cluster() {
     assert_eq!(rows, [true, false, false, false, true, false]);
     assert_eq!(c.room.left_out(), 1);
 }
+
+/// Displaced points are kept by group, as clusters are: past the grouping's memory a point
+/// joining a group still joins it, one that would start a group is drawn alone, and the rows
+/// moved are the grouped ones of this chunk, ascending, the first of a group among them.
+#[test]
+fn past_the_groupings_memory_a_point_still_joins_its_displaced_group() {
+    let at = |x: f64| Geometry::Point(Coord::new(x, 0.0));
+    let shapes = [at(0.0), at(0.5), at(100.0), at(1.0), at(100.5)];
+    let geoms: Vec<Option<&Geometry>> = shapes.iter().map(Some).collect();
+    let mut rows = vec![true; shapes.len()];
+    let mut d = effects::DisplacedGroups::default();
+    let style = std::mem::size_of::<(Symbol, Vec<LineStroke>, f32, f32)>();
+    let symbol = Symbol { fill: Rgba::rgb(0, 0, 0), stroke: Rgba::rgb(0, 0, 0), stroke_width: 0.0, size: 4.0, marker: Marker::Circle };
+    effects::GROUPING_LIMIT.with(|l| l.set(Some(effects::GROUP_BYTES + 3 * effects::DISPLACED_POINT_BYTES + style)));
+    let moved = d.add(&geoms, &mut rows, 5.0, None, |_| (symbol, Vec::new(), 0.0, 4.0), |_| false);
+    effects::GROUPING_LIMIT.with(|l| l.set(None));
+    assert_eq!(moved, [0, 1, 3]);
+    assert_eq!(rows, [false, false, true, false, true]);
+    assert_eq!(d.room.left_out(), 2);
+}

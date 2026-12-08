@@ -1,15 +1,15 @@
 //! QGIS renderers (`<renderer-v2>`) as RustGIS ones: single symbol, categorized (Unique Values, by
 //! a field or an expression), graduated (Graduated Colors), rule-based (Unique Values on one field
-//! or by an expression), the null renderer, 2.5D (an extrusion), the heat map, and the renderers
-//! that wrap another (point cluster and displacement, inverted polygons, merged features) by the
-//! one inside.
+//! or by an expression), the null renderer, 2.5D (an extrusion), the heat map, point clusters and
+//! displacement (each with the renderer inside it), and the renderers that wrap another (inverted
+//! polygons, merged features) by the one inside.
 
 use std::collections::BTreeMap;
 
 use roxmltree::Node;
 
 use super::symbol::{self, Converted};
-use super::{NoteKind, QGIS_SCALE, Report, Style, child, expr, has_effect};
+use super::{NoteKind, QGIS_SCALE, Report, Style, child, expr, has_effect, two_places};
 use crate::color::Ramp;
 use crate::symbol_by::SymbolBy;
 use crate::symbology::{ClassMethod, LineStroke, Renderer, Symbol};
@@ -100,7 +100,13 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
         "graduatedSymbol" => graduated(r, layer, style, report, &sym),
         "RuleRenderer" => rules(r, layer, style, report, &sym),
         "25dRenderer" => two_and_a_half_d(r, layer, style, report, read),
-        "pointCluster" | "pointDisplacement" | "invertedPolygonRenderer" | "mergedFeatureRenderer" => {
+        "pointCluster" | "pointDisplacement" => {
+            if let Some(inner) = child(r, "renderer-v2").filter(|_| depth < 8) {
+                read_depth(inner, layer, style, report, depth + 1);
+            }
+            grouping(r, kind, layer, style, report);
+        }
+        "invertedPolygonRenderer" | "mergedFeatureRenderer" => {
             report.approximated(layer, format!("its {} renderer, drawn by the renderer inside it", wrapper_name(kind)));
             if let Some(inner) = child(r, "renderer-v2").filter(|_| depth < 8) {
                 read_depth(inner, layer, style, report, depth + 1);
@@ -329,6 +335,254 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     }
     style.heat = Some(heat);
     style.heat_notes = notes;
+}
+
+/// QGIS's point cluster or displacement renderer (`kind`) as RustGIS's clusters
+/// ([`crate::effects::Cluster`]) or displacement ([`crate::effects::Displacement`]) on a point
+/// layer, the renderer inside it read as the layer's: its distance on the page; a cluster's
+/// symbol as its circle's size, fill and outline and the colour of the number written on it; a
+/// displacement's placement, ring colour and width, the room added to the ring, and its centre
+/// symbol's fill and size. What RustGIS draws otherwise is noted, and taken back where the layer
+/// draws neither ([`super::Style::not_grouped`]). Inside another of them, only the outer one is
+/// drawn, as RustGIS draws one; around a heat map, the heat map is.
+fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Report) {
+    use crate::effects::{Cluster, Displacement, Placement};
+    let cluster = kind == "pointCluster";
+    let what = if cluster { "point cluster" } else { "point displacement" };
+    if style.heat.is_some() {
+        report.skipped(layer, format!("its {what} renderer around a heat map, which is drawn alone"));
+        return;
+    }
+    let mut notes: Vec<(NoteKind, String)> = Vec::new();
+    let mut note = |kind: NoteKind, text: String| notes.push((kind, text));
+    // One inside it gives way, its notes with it.
+    if style.cluster.is_some() || style.displacement.is_some() {
+        for (k, t) in std::mem::take(&mut style.grouping_notes) {
+            report.forget(layer, k, &t);
+        }
+        let inner = if style.cluster.is_some() { "point cluster" } else { "point displacement" };
+        note(NoteKind::Skipped, format!("the {inner} renderer inside its {what} renderer (RustGIS draws one of them: the outer)"));
+        (style.cluster, style.displacement) = (None, None);
+    }
+    let distance = grouping_distance(r, what, &mut note);
+    let centre = child(r, "symbol");
+    if cluster {
+        let mut c = Cluster { distance, ..Cluster::default() };
+        match centre {
+            Some(sym) => cluster_symbol(sym, &mut c, &mut note),
+            // Its symbol left out: QGIS's own, a 4 mm circle in its red with the number in white.
+            None => c.fill = Some(crate::Rgba::rgb(245, 75, 80)),
+        }
+        style.cluster = Some(c);
+    } else {
+        let mut d = Displacement { distance, ..Displacement::default() };
+        let num = |k: &str, or: f64| r.attribute(k).map_or(Some(or), |v| v.trim().parse::<f64>().ok().filter(|v| v.is_finite()));
+        d.placement = match r.attribute("placement").map(str::trim).unwrap_or("0") {
+            "0" => Placement::Ring,
+            "1" => Placement::Rings,
+            "2" => Placement::Grid,
+            other => {
+                let shown: String = other.chars().take(40).collect();
+                note(NoteKind::Approximated, format!("its point displacement placement `{shown}`, which doesn't read: placed on a ring"));
+                Placement::Ring
+            }
+        };
+        // QGIS draws no ring where its colour doesn't read or is clear.
+        d.ring = r.attribute("circleColor").and_then(super::color).filter(|c| c.a() > 0);
+        // In millimetres, as QGIS draws them.
+        let mm = |v: f64| v * crate::layout::PT_PER_MM;
+        let held = |name: &str, v: Option<f64>, hi: f64, or: f64, note: &mut dyn FnMut(NoteKind, String)| match v {
+            Some(v) if (0.0..=hi).contains(&mm(v)) => mm(v),
+            Some(v) => {
+                note(
+                    NoteKind::Approximated,
+                    format!("its point displacement {name} of {} mm, held to RustGIS's 0 to {} points", two_places(v), two_places(hi)),
+                );
+                mm(v).clamp(0.0, hi)
+            }
+            None => {
+                note(NoteKind::Approximated, format!("its point displacement {name}, which doesn't read: taken as QGIS's default"));
+                or
+            }
+        };
+        d.ring_width = held("ring width", num("circleWidth", 0.4), crate::effects::DISPLACEMENT_RING_WIDTH_POINTS, d.ring_width, &mut note);
+        d.gap = held("ring's added radius", num("circleRadiusAddition", 0.0), crate::effects::DISPLACEMENT_GAP_POINTS, 0.0, &mut note);
+        if let Some(sym) = centre {
+            centre_symbol(sym, &mut d, &mut note);
+        }
+        if let Some(field) = r.attribute("labelAttributeName").map(str::trim).filter(|f| !f.is_empty()) {
+            let shown: String = field.chars().take(40).collect();
+            note(
+                NoteKind::Skipped,
+                format!("its point displacement labels of `{shown}` beside each displaced point (the layer's own labels stay at each point's place)"),
+            );
+        }
+        style.displacement = Some(d);
+    }
+    for (kind, text) in &notes {
+        report.note(layer, *kind, text.clone());
+    }
+    style.grouping_notes.extend(notes);
+}
+
+/// A point cluster or displacement renderer's distance (`tolerance` in its `toleranceUnit`) in
+/// RustGIS points on the page, held to RustGIS's range. One in map units (QGIS's unit where none
+/// is saved) or metres has no fixed size on the page: QGIS's default 3 mm, noted.
+fn grouping_distance(r: Node, what: &str, note: &mut impl FnMut(NoteKind, String)) -> f64 {
+    use crate::layout::PT_PER_MM;
+    let (lo, hi) = crate::effects::CLUSTER_DISTANCE_POINTS;
+    // QGIS reads a distance that isn't a number as 0.
+    let v = r.attribute("tolerance").map_or(0.00001, |v| v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0));
+    let pt = match r.attribute("toleranceUnit").map(str::trim).unwrap_or("MapUnit") {
+        "MM" => v * PT_PER_MM,
+        "Point" => v * 96.0 / 72.0,
+        "Pixel" => v,
+        "Inch" => v * 96.0,
+        unit => {
+            let unit = match unit {
+                "MapUnit" => "map units".to_string(),
+                "RenderMetersInMapUnits" => "metres".to_string(),
+                "Percentage" => "percent".to_string(),
+                o => format!("unit `{}`", o.chars().take(40).collect::<String>()),
+            };
+            note(
+                NoteKind::Approximated,
+                format!("its {what} distance in {unit}, taken as QGIS's default 3 mm on the page (RustGIS groups points by where they are drawn)"),
+            );
+            return 3.0 * PT_PER_MM;
+        }
+    };
+    if !(lo..=hi).contains(&pt) {
+        note(
+            NoteKind::Approximated,
+            format!("its {what} distance of {} points, held to RustGIS's {lo} to {hi}", two_places(pt)),
+        );
+    }
+    pt.clamp(lo, hi)
+}
+
+/// A marker symbol's enabled layers (as [`super::symbol::read`] takes them) and its opacity.
+fn marker_layers<'a, 'i>(sym: Node<'a, 'i>) -> (Vec<Node<'a, 'i>>, f32) {
+    let layers = sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).take(64).collect();
+    let alpha = sym.attribute("alpha").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
+    (layers, alpha)
+}
+
+/// The size in RustGIS points of a simple or font marker's settings `p` (QGIS's 2 mm where it
+/// has none); `None` in map units or metres, which have no fixed size on the page.
+fn marker_size(p: &[(String, String)]) -> Option<f64> {
+    let v = super::prop(p, "size").map_or(Some(2.0), |v| v.trim().parse::<f64>().ok().filter(|v| v.is_finite()))?;
+    match super::prop(p, "size_unit").map(str::trim).unwrap_or("MM") {
+        "MM" => Some(v * crate::layout::PT_PER_MM),
+        "Point" => Some(v * 96.0 / 72.0),
+        "Pixel" => Some(v),
+        "Inch" => Some(v * 96.0),
+        _ => None,
+    }
+}
+
+/// `c` faded by a symbol's opacity `alpha`.
+fn faded(c: crate::Rgba, alpha: f32) -> crate::Rgba {
+    c.with_alpha((f32::from(c.a()) * alpha).round() as u8)
+}
+
+/// A cluster's symbol (`sym`) into `c`: its first simple marker as the circle (its size, fill and
+/// outline colour) and a font marker writing `@cluster_size` as the number's colour; another
+/// layer, another shape, or a number not written so, noted.
+fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl FnMut(NoteKind, String)) {
+    let (layers, alpha) = marker_layers(sym);
+    let mut circle = None;
+    let mut count = None;
+    let mut others = 0;
+    for l in &layers {
+        let writes_count = || {
+            super::symbol::active_properties_in(*l, "data_defined_properties")
+                .into_iter()
+                .any(|(name, p)| name == "char" && super::symbol::property_text(p).is_some_and(|t| t.contains("@cluster_size")))
+        };
+        match l.attribute("class") {
+            Some("SimpleMarker") if circle.is_none() => circle = Some(super::props(*l)),
+            Some("FontMarker") if count.is_none() && writes_count() => count = Some(super::props(*l)),
+            _ => others += 1,
+        }
+    }
+    // A number of its own: none unless a layer writes it.
+    c.count = None;
+    let mut circle_size = 2.0 * crate::layout::PT_PER_MM;
+    match &circle {
+        Some(p) => {
+            let shape = super::prop(p, "name").map(str::trim).unwrap_or("circle");
+            if shape != "circle" {
+                let shown: String = shape.chars().take(40).collect();
+                note(NoteKind::Approximated, format!("its cluster symbol's {shown} shape, drawn as a circle"));
+            }
+            c.fill = Some(faded(super::prop(p, "color").and_then(super::color).unwrap_or(crate::Rgba::rgb(255, 0, 0)), alpha));
+            let none = super::prop(p, "outline_style").map(str::trim) == Some("no");
+            c.outline = if none {
+                crate::Rgba::new(0, 0, 0, 0)
+            } else {
+                faded(super::prop(p, "outline_color").and_then(super::color).unwrap_or(crate::Rgba::rgb(35, 35, 35)), alpha)
+            };
+            let (lo, hi) = crate::effects::CLUSTER_SIZE_POINTS;
+            match marker_size(p) {
+                Some(s) => {
+                    circle_size = s;
+                    if !(lo..=hi).contains(&s) {
+                        note(NoteKind::Approximated, format!("its cluster symbol's size of {} points, held to RustGIS's {lo} to {hi}", two_places(s)));
+                    }
+                    c.size = s.clamp(lo, hi);
+                }
+                None => note(NoteKind::Approximated, "its cluster symbol's size in map units, taken as QGIS's default 4 mm".into()),
+            }
+        }
+        None => note(NoteKind::Approximated, "its cluster symbol, which has no simple marker: drawn as a circle in RustGIS's colours".into()),
+    }
+    if let Some(p) = &count {
+        c.count = Some(faded(super::prop(p, "color").and_then(super::color).unwrap_or(crate::Rgba::rgb(0, 0, 0)), alpha));
+        // RustGIS writes it at four fifths of the circle, as QGIS's default symbol does.
+        if marker_size(p).is_none_or(|s| (s / circle_size - 0.8).abs() > 0.1) {
+            note(NoteKind::Approximated, "its cluster symbol's number, written at four fifths of the circle's size".into());
+        }
+    }
+    if others > 0 {
+        note(NoteKind::Skipped, format!("{others} of its cluster symbol's layers (RustGIS draws a circle and the number of its points)"));
+    }
+}
+
+/// A displacement's centre symbol (`sym`) into `d`: its first simple marker's fill and size, the
+/// circle RustGIS draws (outlined dark grey); none with no layer drawn. Another layer or shape, or
+/// an outline of another colour, noted.
+fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut impl FnMut(NoteKind, String)) {
+    let (layers, alpha) = marker_layers(sym);
+    let first = layers.iter().position(|l| l.attribute("class") == Some("SimpleMarker"));
+    let others = layers.len() - usize::from(first.is_some());
+    if others > 0 {
+        note(NoteKind::Skipped, format!("{others} of its point displacement centre symbol's layers (RustGIS draws a circle)"));
+    }
+    let Some(p) = first.and_then(|i| layers.get(i)).map(|l| super::props(*l)) else {
+        d.centre = None;
+        return;
+    };
+    let shape = super::prop(&p, "name").map(str::trim).unwrap_or("circle");
+    if shape != "circle" {
+        let shown: String = shape.chars().take(40).collect();
+        note(NoteKind::Approximated, format!("its point displacement centre symbol's {shown} shape, drawn as a circle"));
+    }
+    d.centre = Some(faded(super::prop(&p, "color").and_then(super::color).unwrap_or(crate::Rgba::rgb(255, 0, 0)), alpha));
+    let outline = super::prop(&p, "outline_color").and_then(super::color).filter(|_| super::prop(&p, "outline_style").map(str::trim) != Some("no"));
+    if outline.is_some_and(|o| o != crate::Rgba::rgb(35, 35, 35)) {
+        note(NoteKind::Approximated, "its point displacement centre symbol's outline, drawn dark grey".into());
+    }
+    let hi = crate::effects::DISPLACEMENT_CENTRE_POINTS;
+    match marker_size(&p) {
+        Some(s) => {
+            if !(0.0..=hi).contains(&s) {
+                note(NoteKind::Approximated, format!("its point displacement centre symbol's size of {} points, held to RustGIS's 0 to {hi}", two_places(s)));
+            }
+            d.centre_size = s.clamp(0.0, hi);
+        }
+        None => note(NoteKind::Approximated, "its point displacement centre symbol's size in map units, taken as QGIS's default 2 mm".into()),
+    }
 }
 
 /// A heat map's QGIS colour ramp (`<colorramp>`) as a RustGIS ramp, and its first colour: a

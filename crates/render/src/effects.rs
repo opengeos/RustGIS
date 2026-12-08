@@ -248,7 +248,7 @@ impl ClusterGroups {
                 continue;
             }
             // A point that would start a cluster past the limit is left out; one joining a
-            // cluster there is takes nothing more.
+            // cluster there takes nothing more.
             let may_start = self.room.fits(GROUP_BYTES);
             let Some(k) = grouping.join(c.x, c.y, may_start) else {
                 self.room.leave_out();
@@ -306,7 +306,7 @@ impl ClusterGroups {
             let _ = crate::draw_marker(pm, x, y, &s, 1.0, self.selected.get(k).is_some_and(|s| *s).then_some(crate::SELECTION), ctx.ppp);
             if let Some(colour) = c.count {
                 let text = gr.count.to_string();
-                crate::text::text_turned_at(pm, &text, x, y, (0.8 * size) as f32 * 1.33 * ctx.ppp, colour, turn);
+                crate::text::text_turned_at(pm, &text, x, y, (0.8 * size) as f32 * ctx.ppp, colour, turn);
             }
         }
     }
@@ -359,7 +359,11 @@ impl DisplacedGroups {
             self.plane = plane.cloned();
         }
         let grouping = self.grouping.get_or_insert_with(|| ClusterGrouping::new(distance));
-        let mut joined: Vec<(usize, usize)> = Vec::new();
+        // As in [`ClusterGroups::add`]: the row of each group this chunk started while it is
+        // alone, left out once another point joins it, kept by group started (which the
+        // grouping's limit bounds) rather than by point.
+        let mut alone: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut moved = Vec::new();
         for (row, g) in geoms.iter().enumerate() {
             let Some(c) = g.and_then(rustgis_map::effects::cluster_point) else { continue };
             let Some(c) = (match &self.plane {
@@ -385,7 +389,8 @@ impl DisplacedGroups {
                 self.room.leave_out();
                 continue;
             };
-            self.room.hold(point_bytes + if grouping.groups().len() > groups_before { GROUP_BYTES } else { 0 });
+            let started = grouping.groups().len() > groups_before;
+            self.room.hold(point_bytes + if started { GROUP_BYTES } else { 0 });
             let at = match found {
                 Some(i) => from + i,
                 None => {
@@ -397,15 +402,20 @@ impl DisplacedGroups {
             };
             let (Ok(k32), Ok(at)) = (u32::try_from(k), u32::try_from(at)) else { continue };
             self.points.push((k32, at, selected(row)));
-            joined.push((row, k));
-        }
-        let mut moved = Vec::new();
-        for (row, k) in joined {
-            if grouping.groups().get(k).is_some_and(|g| g.count > 1) {
-                rows[row] = false;
-                moved.push(row);
+            if started {
+                alone.insert(k, row);
+            } else {
+                // Joining: drawn displaced, as is the point it joined if this chunk drew it (one
+                // an earlier chunk drew alone stays drawn).
+                for r in std::iter::once(row).chain(alone.remove(&k)) {
+                    if let Some(drawn) = rows.get_mut(r) {
+                        *drawn = false;
+                        moved.push(r);
+                    }
+                }
             }
         }
+        moved.sort_unstable();
         moved
     }
 
