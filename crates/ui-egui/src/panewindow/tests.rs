@@ -317,6 +317,19 @@ fn a_pane_set_with_panes_in_their_windows_gives_them_no_tab() {
 }
 
 #[test]
+fn a_pane_set_s_pane_in_view_closed_before_the_next_frame_stays_closed() {
+    let mut h = harness(true);
+    // Bookmarks in view, History a tab.
+    run(&mut h, "ui.paneSet", json!({"save": "two"}));
+    run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
+    h.state_mut().run("ui.paneSet", json!({"load": "two"})).unwrap();
+    run(&mut h, "ui.pane.bookmarks", json!({"close": true}));
+    assert!(!h.state().ui.pane_out(RightPane::Bookmarks));
+    assert_eq!(h.state().ui.right_open, vec![RightPane::History]);
+    assert_eq!(h.state().ui.right, Some(RightPane::History));
+}
+
+#[test]
 fn a_pane_that_needs_a_layer_opens_its_window_without_one() {
     let mut h = harness(true);
     h.state_mut().ui.open_right(RightPane::Symbology);

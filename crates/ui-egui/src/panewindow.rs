@@ -177,6 +177,10 @@ pub(crate) fn close(app: &mut RustGisApp, pane: RightPane) -> bool {
     if let Some(w) = app.ui.pane_windows.get_mut(i) {
         w.closing |= out;
     }
+    // Put in view while out (a pane set): it isn't any more, or the next frame would open it again.
+    if out && app.ui.right == Some(pane) {
+        app.ui.right = app.ui.right_open.iter().copied().find(|p| !app.ui.pane_out(*p));
+    }
     for_pane!(i, detach::attach, app);
     out
 }
