@@ -51,7 +51,7 @@ pub(crate) fn holds_group(text: &str) -> bool {
 pub(crate) fn layers_for_styles(s: &mut Session, text: &str) -> Result<Vec<Layer>, String> {
     let file = read(text)?;
     for notice in crate::project::label_losses::group_file_notices(text, &file.layers, outermost(&file), false) {
-        s.notify(notice, false);
+        s.say_read(notice);
     }
     for notice in crate::project::picture_notices(&file.layers, []) {
         s.notify_text(notice, false);
@@ -78,7 +78,7 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
     let mi = s.project.active_map;
     let placed = super::layer_copy::place(s, mi, LayerClip { layers: file.layers, groups: file.groups }, p)?;
     for notice in label_notices {
-        s.notify(notice, false);
+        s.say_read(notice);
     }
     for notice in picture_notices {
         s.notify_text(notice, false);

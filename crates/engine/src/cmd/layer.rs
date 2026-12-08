@@ -5293,7 +5293,7 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
         return Err("a layer file cannot contain runtime GeoLibre download reservations".into());
     }
     for notice in crate::project::label_losses::layer_notices(text, &layer, true) {
-        s.notify(notice, false);
+        s.say_read(notice);
     }
     for notice in crate::project::picture_notices([&layer], []) {
         s.notify_text(notice, false);

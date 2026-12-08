@@ -1,10 +1,15 @@
 //! Count label-setting and diagram losses, and reference scales left out, while skipping feature
 //! data and retaining no moved-label arrays or diagrams.
 
+use std::fmt;
+
 use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::Project;
-use crate::project::ReadPart;
+use crate::notice_text::NoticeText;
+use crate::project::{ReadNotice, ReadPart};
+use rustgis_data::loss::LossCode;
 
 #[derive(Default)]
 struct MoveCount(usize);
@@ -61,6 +66,122 @@ impl<'de> Deserialize<'de> for MoveCount {
     }
 }
 
+/// Counts a label class's four `by` expressions past the reader's length bound without keeping
+/// their text: the project's own bytes already hold it once, and a second tree is not needed.
+#[derive(Default)]
+struct LongExpressions(usize);
+
+impl<'de> Deserialize<'de> for LongExpressions {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ExpressionMap)
+    }
+}
+
+struct ExpressionMap;
+
+impl<'de> Visitor<'de> for ExpressionMap {
+    type Value = LongExpressions;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("label expressions by feature")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut count = 0usize;
+        while let Some(key) = map.next_key::<String>()? {
+            if matches!(key.as_str(), "text" | "size" | "color" | "angle") {
+                if map.next_value::<LongExpression>()?.0 {
+                    count = count.saturating_add(1);
+                }
+            } else {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(LongExpressions(count))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(LongExpressions(0))
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(LongExpressions(0))
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(LongExpressions(0))
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(LongExpressions(0))
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(LongExpressions(0))
+    }
+    fn visit_borrowed_str<E: serde::de::Error>(self, _: &'de str) -> Result<Self::Value, E> {
+        Ok(LongExpressions(0))
+    }
+    fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+        Ok(LongExpressions(0))
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(LongExpressions(0))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(LongExpressions(0))
+    }
+}
+
+/// Whether one `by` value is a non-blank expression past the reader's length bound.
+struct LongExpression(bool);
+
+impl<'de> Deserialize<'de> for LongExpression {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ExpressionValue)
+    }
+}
+
+struct ExpressionValue;
+
+impl<'de> Visitor<'de> for ExpressionValue {
+    type Value = LongExpression;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a label expression")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(LongExpression(!s.trim().is_empty() && s.chars().count() > rustgis_data::query::MAX_LEN))
+    }
+    fn visit_borrowed_str<E: serde::de::Error>(self, s: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(s)
+    }
+    fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
+        self.visit_str(&s)
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(LongExpression(false))
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(LongExpression(false))
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(LongExpression(false))
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(LongExpression(false))
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(LongExpression(false))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(LongExpression(false))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(LongExpression(false))
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct Class {
     /// The class's name as written (a missing one is "Default", as the reader takes it).
@@ -68,7 +189,7 @@ struct Class {
     name: Option<serde_json::Value>,
     /// The class's expressions by feature, as written, to count those a reader drops for length.
     #[serde(default)]
-    by: Option<serde_json::Value>,
+    by: LongExpressions,
     #[serde(default)]
     moved: MoveCount,
     #[serde(default)]
@@ -102,7 +223,7 @@ struct Labels {
     name: Option<serde_json::Value>,
     /// The Default class's expressions by feature, as written.
     #[serde(default)]
-    by: Option<serde_json::Value>,
+    by: LongExpressions,
     #[serde(default)]
     moved: MoveCount,
     #[serde(default)]
@@ -250,6 +371,8 @@ struct ClassLosses {
     excess: usize,
     /// Classes with no name, or the name of an earlier class or of Default, dropped.
     unnamed_or_repeated: usize,
+    /// Expressions past the reader's length bound in the classes kept.
+    expressions: usize,
 }
 
 impl ClassLosses {
@@ -271,6 +394,7 @@ impl ClassLosses {
         if default.is_empty() {
             default = DEFAULT_LABEL_CLASS.into();
         }
+        self.expressions = self.expressions.saturating_add(labels.by.0);
         let mut kept: Vec<String> = Vec::new();
         for class in &labels.classes {
             if kept.len() >= MAX_LABEL_CLASSES {
@@ -284,24 +408,11 @@ impl ClassLosses {
             if name.is_empty() || same(&default) || kept.iter().any(|o| same(o)) {
                 self.unnamed_or_repeated = self.unnamed_or_repeated.saturating_add(1);
             } else {
+                self.expressions = self.expressions.saturating_add(class.by.0);
                 kept.push(name);
             }
         }
     }
-}
-
-/// Expressions in a label class's `by` object past the length a reader keeps, which it drops.
-fn dropped_expressions(by: Option<&serde_json::Value>) -> usize {
-    let Some(fields) = by.and_then(serde_json::Value::as_object) else { return 0 };
-    ["text", "size", "color", "angle"]
-        .into_iter()
-        .filter(|name| {
-            fields
-                .get(*name)
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() > rustgis_data::query::MAX_LEN)
-        })
-        .count()
 }
 
 /// Count what the raw layers hold against what the read labels kept; one notice per kind, each
@@ -310,19 +421,18 @@ fn count<'a>(
     raw: impl Iterator<Item = &'a Layer>,
     retained: impl Iterator<Item = &'a rustgis_map::symbology::Labeling>,
     name: &str,
-    what: &str,
-) -> Vec<(ReadPart, String)> {
+    what: &'static str,
+) -> Vec<(ReadPart, ReadNotice)> {
     let name = crate::project::short_name(name);
     let mut classes = ClassLosses::default();
     let (mut moves, mut callouts, mut offsets, mut flags, mut squares, mut stretches) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut guides, mut weights, mut clearances, mut duplicates) = (0usize, 0usize, 0usize, 0usize);
-    let (mut obstacles, mut stacks, mut least, mut expressions) = (0usize, 0usize, 0usize, 0usize);
+    let (mut obstacles, mut stacks, mut least) = (0usize, 0usize, 0usize);
     let mut diagrams = rustgis_map::diagram::DiagramAudit::default();
     for layer in raw {
         diagrams = diagrams.plus(layer.diagram);
         let labels = &layer.labels;
         classes.add(labels);
-        expressions = expressions.saturating_add(dropped_expressions(labels.by.as_ref()));
         moves = moves.saturating_add(labels.moved.0);
         callouts = callouts.saturating_add(usize::from(adjusted_callout(labels.callout.as_ref())));
         offsets = offsets.saturating_add(usize::from(adjusted_line_offset(labels.line_offset.as_ref())));
@@ -338,7 +448,6 @@ fn count<'a>(
         guides = guides.saturating_add(usize::from(dropped_guide(labels.guide.as_ref())));
         stretches = stretches.saturating_add(usize::from(adjusted_stretch(labels.stretch.as_ref())));
         for class in &labels.classes {
-            expressions = expressions.saturating_add(dropped_expressions(class.by.as_ref()));
             moves = moves.saturating_add(class.moved.0);
             callouts = callouts.saturating_add(usize::from(adjusted_callout(class.callout.as_ref())));
             offsets = offsets.saturating_add(usize::from(adjusted_line_offset(class.line_offset.as_ref())));
@@ -402,10 +511,22 @@ fn count<'a>(
     if stretches > 0 {
         messages.push(format!("{name}: {stretches} label stretch setting(s) out of range or not a number adjusted while opening {what}"));
     }
-    if expressions > 0 {
-        messages.push(format!(
-            "{name}: {expressions} label expression(s) longer than {} characters dropped while opening {what}",
-            rustgis_data::query::MAX_LEN
+    let mut coded = Vec::new();
+    if classes.expressions > 0 {
+        coded.push((
+            ReadPart::Labels,
+            ReadNotice::loss(
+                LossCode::DroppedOverLimit,
+                NoticeText::format(
+                    "{name}: {n} label expression(s) longer than {max} characters dropped while opening {what}",
+                    [
+                        ("name", name.clone().into()),
+                        ("n", classes.expressions.to_string().into()),
+                        ("max", rustgis_data::query::MAX_LEN.to_string().into()),
+                        ("what", NoticeText::term(what)),
+                    ],
+                ),
+            ),
         ));
     }
     if classes.cut > 0 {
@@ -428,11 +549,17 @@ fn count<'a>(
             classes.unnamed_or_repeated
         ));
     }
-    let mut messages: Vec<(ReadPart, String)> = messages.into_iter().map(|m| (ReadPart::Labels, m)).collect();
+    let mut messages: Vec<(ReadPart, ReadNotice)> = messages.into_iter().map(|m| (ReadPart::Labels, ReadNotice::from(m))).collect();
+    messages.extend(coded);
     let mut found = Vec::new();
     diagram_messages(diagrams, &name, what, &mut found);
-    messages.extend(found.into_iter().map(|m| (ReadPart::Diagrams, m)));
+    messages.extend(found.into_iter().map(|m| (ReadPart::Diagrams, ReadNotice::from(m))));
     messages
+}
+
+/// [`hidden`], [`refused_reference_scales`] and [`unfollowed_guides`] reports as read notices.
+fn as_notices(notices: Vec<(ReadPart, String)>) -> Vec<(ReadPart, ReadNotice)> {
+    notices.into_iter().map(|(part, text)| (part, text.into())).collect()
 }
 
 /// One notice per kind (aggregated points, extruded polygons) with a count and the first few layer
@@ -569,11 +696,11 @@ fn refused_reference_scales<'a>(raw: impl Iterator<Item = &'a Layer>) -> Vec<(Re
 }
 
 /// The notices of the parts asked for.
-fn only(notices: Vec<(ReadPart, String)>, diagrams: bool) -> Vec<String> {
+fn only(notices: Vec<(ReadPart, ReadNotice)>, diagrams: bool) -> Vec<ReadNotice> {
     notices
         .into_iter()
         .filter(|(part, _)| diagrams || !matches!(part, ReadPart::Diagrams | ReadPart::HiddenDiagrams))
-        .map(|(_, m)| m)
+        .map(|(_, notice)| notice)
         .collect()
 }
 
@@ -605,15 +732,15 @@ fn diagram_messages(d: rustgis_map::diagram::DiagramAudit, name: &str, what: &st
 }
 
 /// Compare raw record counts with retained state, including offline snapshots; one notice per kind.
-pub(super) fn notices_for_maps(text: &str, project: &Project, maps_only: bool) -> Result<Vec<(ReadPart, String)>, String> {
+pub(super) fn notices_for_maps(text: &str, project: &Project, maps_only: bool) -> Result<Vec<(ReadPart, ReadNotice)>, String> {
     let file: File = serde_json::from_str(text).map_err(|e| format!("could not read project label settings: {e}"))?;
     if maps_only {
         let raw = file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers);
         let retained = project.maps.iter().flat_map(|m| &m.layers).map(|l| &l.labels);
         let mut notices = count(raw, retained, &project.name, "the imported maps");
-        notices.extend(refused_reference_scales(file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers)));
-        notices.extend(hidden(project.maps.iter().flat_map(|m| &m.layers)));
-        notices.extend(unfollowed_guides(project.maps.iter()));
+        notices.extend(as_notices(refused_reference_scales(file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers))));
+        notices.extend(as_notices(hidden(project.maps.iter().flat_map(|m| &m.layers))));
+        notices.extend(as_notices(unfollowed_guides(project.maps.iter())));
         return Ok(notices);
     }
     let raw = file.maps.iter().chain(file.offline_areas.iter().map(|a| &a.data)).flat_map(|m| &m.layers).chain(file.styles.iter());
@@ -625,25 +752,27 @@ pub(super) fn notices_for_maps(text: &str, project: &Project, maps_only: bool) -
         .map(|l| &l.labels)
         .chain(project.styles.iter().map(|s| &s.labels));
     let mut notices = count(raw, retained, &project.name, "the project");
-    notices.extend(refused_reference_scales(file.maps.iter().chain(file.offline_areas.iter().map(|a| &a.data)).flat_map(|m| &m.layers)));
+    notices.extend(as_notices(refused_reference_scales(
+        file.maps.iter().chain(file.offline_areas.iter().map(|a| &a.data)).flat_map(|m| &m.layers),
+    )));
     // Offline snapshots say so when `offline.open` opens them as maps.
-    notices.extend(hidden(project.maps.iter().flat_map(|m| &m.layers)));
-    notices.extend(unfollowed_guides(project.maps.iter()));
+    notices.extend(as_notices(hidden(project.maps.iter().flat_map(|m| &m.layers))));
+    notices.extend(as_notices(unfollowed_guides(project.maps.iter())));
     Ok(notices)
 }
 
 /// The same audit for a map file read on its own; unreadable label settings give no notice
 /// (the map itself was read, so its labels were too). Diagram and reference scale notices only
 /// with `diagrams` (an import that takes the layers whole, not only their styles).
-pub(crate) fn map_notices(text: &str, map: &rustgis_map::Map, diagrams: bool) -> Vec<String> {
+pub(crate) fn map_notices(text: &str, map: &rustgis_map::Map, diagrams: bool) -> Vec<ReadNotice> {
     // The layers' own state still says whether a diagram is hidden when the audit can't read them.
-    let Ok(raw) = serde_json::from_str::<Map>(text) else { return only(hidden(map.layers.iter()), diagrams) };
+    let Ok(raw) = serde_json::from_str::<Map>(text) else { return only(as_notices(hidden(map.layers.iter())), diagrams) };
     let mut notices = count(raw.layers.iter(), map.layers.iter().map(|l| &l.labels), &map.name, "the map file");
     if diagrams {
-        notices.extend(refused_reference_scales(raw.layers.iter()));
+        notices.extend(as_notices(refused_reference_scales(raw.layers.iter())));
     }
-    notices.extend(hidden(map.layers.iter()));
-    notices.extend(unfollowed_guides(std::iter::once(map)));
+    notices.extend(as_notices(hidden(map.layers.iter())));
+    notices.extend(as_notices(unfollowed_guides(std::iter::once(map))));
     only(notices, diagrams)
 }
 
@@ -715,23 +844,23 @@ pub(crate) fn added_guide_notices(map: &rustgis_map::Map, ids: &[u32]) -> Vec<St
 
 /// The same audit for a layer file holding a group (#2870), whose `layers` are read as a map
 /// file's are; `name` is the group's.
-pub(crate) fn group_file_notices(text: &str, layers: &[rustgis_map::Layer], name: &str, diagrams: bool) -> Vec<String> {
-    let Ok(raw) = serde_json::from_str::<Map>(text) else { return only(hidden(layers.iter()), diagrams) };
+pub(crate) fn group_file_notices(text: &str, layers: &[rustgis_map::Layer], name: &str, diagrams: bool) -> Vec<ReadNotice> {
+    let Ok(raw) = serde_json::from_str::<Map>(text) else { return only(as_notices(hidden(layers.iter())), diagrams) };
     let mut notices = count(raw.layers.iter(), layers.iter().map(|l| &l.labels), name, "the layer file");
     if diagrams {
-        notices.extend(refused_reference_scales(raw.layers.iter()));
+        notices.extend(as_notices(refused_reference_scales(raw.layers.iter())));
     }
-    notices.extend(hidden(layers.iter()));
+    notices.extend(as_notices(hidden(layers.iter())));
     only(notices, diagrams)
 }
 
 /// The same audit for a layer file read on its own.
-pub(crate) fn layer_notices(text: &str, layer: &rustgis_map::Layer, diagrams: bool) -> Vec<String> {
-    let Ok(raw) = serde_json::from_str::<Layer>(text) else { return only(hidden(std::iter::once(layer)), diagrams) };
+pub(crate) fn layer_notices(text: &str, layer: &rustgis_map::Layer, diagrams: bool) -> Vec<ReadNotice> {
+    let Ok(raw) = serde_json::from_str::<Layer>(text) else { return only(as_notices(hidden(std::iter::once(layer))), diagrams) };
     let mut notices = count(std::iter::once(&raw), std::iter::once(&layer.labels), &layer.name, "the layer file");
     if diagrams {
-        notices.extend(refused_reference_scales(std::iter::once(&raw)));
+        notices.extend(as_notices(refused_reference_scales(std::iter::once(&raw))));
     }
-    notices.extend(hidden(std::iter::once(layer)));
+    notices.extend(as_notices(hidden(std::iter::once(layer))));
     only(notices, diagrams)
 }

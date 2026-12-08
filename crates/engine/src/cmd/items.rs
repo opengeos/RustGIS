@@ -606,7 +606,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             // project's do (a project imported had them opened as it was read).
             super::tiles::cog_tiles_to_rasters(&mut m);
             for notice in crate::project::label_losses::map_notices(&text, &m, true) {
-                s.notify(notice, false);
+                s.say_read(notice);
             }
             for notice in crate::project::picture_notices(&m.layers, []) {
                 s.notify_text(notice, false);
@@ -766,7 +766,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         super::group_file::layers_for_styles(s, &text)?
     } else if let Ok(l) = serde_json::from_str::<Layer>(&text) {
         for notice in crate::project::label_losses::layer_notices(&text, &l, false) {
-            s.notify(notice, false);
+            s.say_read(notice);
         }
         for notice in crate::project::picture_notices([&l], []) {
             s.notify_text(notice, false);
@@ -774,7 +774,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         vec![l]
     } else if let Ok(m) = serde_json::from_str::<Map>(&text) {
         for notice in crate::project::label_losses::map_notices(&text, &m, false) {
-            s.notify(notice, false);
+            s.say_read(notice);
         }
         for notice in crate::project::picture_notices(&m.layers, []) {
             s.notify_text(notice, false);

@@ -11987,27 +11987,38 @@ fn opening_says_which_label_classes_it_cut_or_dropped() {
 }
 
 /// Opening a project says how many label expressions it dropped for length: a reader keeps none
-/// past the query bound, and the rest of the class still reads.
+/// past the query bound, and the rest of the class still reads. The dropped expressions are a
+/// counted loss, with its code.
 #[test]
 fn opening_says_which_label_expressions_it_dropped() {
-    let mut s = world();
-    s.run("labels.class.add", &json!({"layer": "Cities", "name": "Big"})).unwrap();
-    let clean = serde_json::to_string(&s.project).unwrap();
-    let mut damaged: Value = serde_json::from_str(&clean).unwrap();
-    let long = format!("'{}'", "x".repeat(rustgis_data::query::MAX_LEN));
-    let cities = damaged["maps"][0]["layers"].as_array_mut().unwrap().iter_mut().find(|l| l["name"] == "Cities").unwrap();
-    cities["labels"]["by"] = json!({"text": long});
-    cities["labels"]["classes"][0]["by"] = json!({"size": long});
-    let said: Vec<String> = Session::new(Project::from_json(&damaged.to_string()).unwrap())
-        .notices
-        .iter()
-        .map(|n| n.text.clone())
-        .filter(|t| t.contains("label expression"))
-        .collect();
+    let project = Project::from_json(include_str!("../../../schema/fixtures/label_expression_length.rgis")).unwrap();
+    let layer = &project.maps[0].layers[0];
+    assert!(layer.labels.default.by.is_empty(), "{:?}", layer.labels.default.by);
+    assert_eq!(layer.labels.classes.len(), 2, "the named classes are kept");
+    assert!(layer.labels.classes[0].by.is_empty(), "{:?}", layer.labels.classes[0].by);
+    // 4,000 characters in 11,996 bytes: past the bound in bytes, not in characters, so kept.
+    let wide = layer.labels.classes[1].by.text.as_deref().unwrap_or_default();
+    assert_eq!((wide.chars().count(), wide.len()), (4000, 11996));
+    let saved = serde_json::to_string(&project).unwrap();
+    let s = Session::new(project);
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("2 label expression(s) longer than 10000 characters dropped"), "{said:?}");
-    // A clean project says nothing.
-    assert!(!Session::new(Project::from_json(&clean).unwrap()).notices.iter().any(|n| n.text.contains("label expression")));
+    assert!(said[0].text.contains("3 label expression(s) longer than 10000 characters dropped"), "{said:?}");
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
+    // A class the reader drops for another reason (here a repeated name) is said by that notice,
+    // not counted again as an expression dropped for length.
+    let mut repeated: Value = serde_json::from_str(include_str!("../../../schema/fixtures/label_expression_length.rgis")).unwrap();
+    let classes = repeated["maps"][0]["layers"][0]["labels"]["classes"].as_array_mut().unwrap();
+    let mut again = classes[0].clone();
+    again["by"] = json!({"angle": "x".repeat(rustgis_data::query::MAX_LEN + 1)});
+    classes.push(again);
+    let s = Session::new(Project::from_json(&repeated.to_string()).unwrap());
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert!(said.len() == 1 && said[0].text.contains("3 label expression(s)"), "{said:?}");
+    // What was kept saves and reopens saying nothing: the expression within the bound is no loss.
+    let s = Session::new(Project::from_json(&saved).unwrap());
+    assert!(!s.notices.iter().any(|n| n.text.contains("label expression")), "{:?}", s.notices);
+    assert!(s.losses_given().is_empty(), "{:?}", s.losses_given());
 }
 
 /// How much of its line a fitted label is spread over (#2265): `stretch` on the text symbol,
