@@ -171,6 +171,17 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("layout window", vec![layout.clone(), ("ui.layout.window", json!({"detached": true}))], |a, _| {
         a.layout.window.out && a.session.active_layout.is_some()
     }));
+    // The window's Format pane, beside the sheet, on a legend: its rows, as in the right pane below.
+    let out = ("ui.layout.window", json!({"detached": true}));
+    let legend_steps = vec![("layout.new", json!({"page": "a4", "template": "blank"})), ("layout.addFrame", json!({})), out];
+    all.push(Surface::new("layout window, legend format", legend_steps, |a, _| a.layout.window.out && a.layout.selected.is_some()).then(
+        |app, _| {
+            let legend = json!({"kind": "legend", "fit": "adjustColumnsAndSize", "sizes": "nested",
+                "wrapWidth": 22.5, "titleBold": false, "layerNameBold": false, "labelBold": false});
+            let added = app.run("layout.addElement", legend).expect("a legend is added");
+            app.layout.selected = added["element"].as_u64().map(|id| id as u32);
+        },
+    ));
     let open_assistant = || vec![("ui.pane.assistant", Value::Null)];
     all.push(Surface::new("assistant model and agents menu", open_assistant(), |a, _| {
         a.ui.right == Some(RightPane::Assistant) && !crate::agentthreads::in_pane(a)
