@@ -225,12 +225,16 @@ fn paint_marker(painter: &egui::Painter, at: Pos2, t: &Tokens) {
 /// The farthest an area is marked rather than drawn, in pixels across.
 const TINY: f32 = 8.0;
 
-/// Where to mark an area whose outline falls on `points` (all on the near side) when it is too small
-/// to see: its footprint on the picture, not its degrees, is what is measured, since a band around
-/// a pole spans every longitude and is a few pixels wide.
-fn tiny_center(points: &[Pos2]) -> Option<Pos2> {
-    let footprint = Rect::from_points(points);
-    (!points.is_empty() && footprint.width().max(footprint.height()) < TINY).then(|| footprint.center())
+/// Where to mark an area too small to see: at its `center` when that is on the near side and the
+/// points of its outline that are (`ring`, the others `None`) span less than [`TINY`]. The footprint
+/// on the picture is what is measured, not the degrees: a band around a pole spans every longitude
+/// and is a few pixels wide. An area partly over the horizon is measured by what is in view, so it
+/// is marked as it turns away; one whose center is out of view is not.
+fn tiny_mark(ring: &[Option<Pos2>], center: Option<Pos2>) -> Option<Pos2> {
+    let seen: Vec<Pos2> = ring.iter().flatten().copied().collect();
+    let footprint = Rect::from_points(&seen);
+    let small = !seen.is_empty() && footprint.width().max(footprint.height()) < TINY;
+    center.filter(|_| small)
 }
 
 /// Paints the globe in `rect`, looking where `globe` says, with `bounds` (an area of use) filled
@@ -274,13 +278,12 @@ pub(super) fn paint_globe(painter: &egui::Painter, rect: Rect, globe: &Globe, bo
         let mut ring: Vec<Option<Pos2>> = edge.iter().map(|&(l, p)| view.project(l, p)).collect();
         // The outline ends on its first point, which `closed_line` closes by itself.
         ring.pop();
+        if let Some(at) = tiny_mark(&ring, view.project(wrap((w + e) / 2.0), (s + n) / 2.0)) {
+            paint_marker(&painter, at, t);
+        }
         if ring.iter().all(Option::is_some) {
             // Whole on the near side: a closed shape, so its first corner is joined like the others.
-            let points: Vec<Pos2> = ring.into_iter().flatten().collect();
-            if let Some(at) = tiny_center(&points) {
-                paint_marker(&painter, at, t);
-            }
-            painter.add(Shape::closed_line(points, stroke));
+            painter.add(Shape::closed_line(ring.into_iter().flatten().collect(), stroke));
         } else {
             paint_path(&painter, &view, edge.into_iter(), stroke);
         }
@@ -458,16 +461,39 @@ mod tests {
             let globe = fitted(Some(bounds));
             let view = View { lon0: globe.lon, lat0: globe.lat, center: rect.center(), radius: radius_in(rect, globe.zoom) };
             let ring: Option<Vec<Pos2>> = outline(bounds, step_for(bounds)).into_iter().map(|(l, p)| view.project(l, p)).collect();
-            tiny_center(&ring.expect("on the near side"))
+            let ring: Vec<Option<Pos2>> = ring.expect("on the near side").into_iter().map(Some).collect();
+            tiny_mark(&ring, Some(rect.center()))
         };
         // EPSG:3293: every longitude, two degrees at the pole, some 6 px across on the globe.
         assert!(footprint([-180.0, -90.0, 180.0, -88.0]).is_some(), "a polar band a few pixels wide");
         // A point of an area, and Switzerland fitted close: the first is marked, the second is not.
         assert!(footprint([7.0, 46.0, 7.01, 46.01]).is_some());
         assert!(footprint([5.96, 45.82, 10.49, 47.81]).is_none());
-        assert_eq!(tiny_center(&[]), None);
-        // Its center is the middle of its footprint.
-        assert_eq!(tiny_center(&[pos2(10.0, 10.0), pos2(14.0, 16.0)]), Some(pos2(12.0, 13.0)));
+    }
+
+    #[test]
+    fn a_tiny_area_is_marked_while_its_center_is_in_view_even_across_the_horizon() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 180.0));
+        let mark = |bounds: [f64; 4], globe: Globe| {
+            let view = View { lon0: globe.lon, lat0: globe.lat, center: rect.center(), radius: radius_in(rect, globe.zoom) };
+            let (w, s, e, n) = run(bounds);
+            let ring: Vec<Option<Pos2>> = outline(bounds, step_for(bounds)).into_iter().map(|(l, p)| view.project(l, p)).collect();
+            (tiny_mark(&ring, view.project(wrap((w + e) / 2.0), (s + n) / 2.0)), ring.iter().filter(|p| p.is_none()).count())
+        };
+        let swiss = [5.96, 45.82, 10.49, 47.81];
+        // Switzerland seen from 90° away: its center is in view and its eastern edge is not.
+        let (at, hidden) = mark(swiss, Globe { lon: -81.675, lat: 0.0, zoom: 1.0 });
+        assert!(hidden > 0 && at.is_some(), "{hidden} points hidden, mark {at:?}");
+        // Seen from the other side of the world it is not there at all: no mark.
+        let (at, hidden) = mark(swiss, Globe { lon: 171.0, lat: 0.0, zoom: 1.0 });
+        assert!(hidden > 0 && at.is_none());
+        // Fitted close it is whole and big: no mark. A point of an area is marked.
+        assert!(mark(swiss, fitted(Some(swiss))).1 == 0 && mark(swiss, fitted(Some(swiss))).0.is_none());
+        let point = [7.0, 46.0, 7.01, 46.01];
+        assert!(mark(point, fitted(Some(point))).0.is_some());
+        // The mark sits at the area's center, and nothing is marked without a point in view.
+        assert!(tiny_mark(&[None, None], Some(pos2(1.0, 1.0))).is_none());
+        assert_eq!(tiny_mark(&[Some(pos2(10.0, 10.0)), None, Some(pos2(14.0, 16.0))], Some(pos2(12.0, 13.0))), Some(pos2(12.0, 13.0)));
     }
 
     /// The shapes `paint` put on a pass over a panel.
