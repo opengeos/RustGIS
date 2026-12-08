@@ -1323,6 +1323,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         rustgis_engine::map::source::set_waker(move || ctx.request_repaint());
     });
     let mut key = key;
+    let previewing_raster = app.session.map().layers.iter().any(|l| {
+        l.visible
+            && l.raster.as_ref().is_some_and(|r| r.reads_in_place() && r.data.is_none() && (r.is_reading() || r.source_grid().is_some()))
+    });
     // A scene whose tile layers are all live places them for every frame: tiles arriving need no
     // new scene (#635).
     if gpu_ok
@@ -1335,7 +1339,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         key.tiles = 0;
     } else if fetches_tiles(app.session.map()) {
         key.tiles = rustgis_engine::render::rustgis_tiles::cache::generation();
-        if let Some(held) = held_tiles(key, app.map.tilt_settle.key(), app.map.key, time - app.map.last_render) {
+        // The new layer has no frame to fall back on while its first tiles arrive.
+        if !previewing_raster && let Some(held) = held_tiles(key, app.map.tilt_settle.key(), app.map.key, time - app.map.last_render) {
             key.tiles = held;
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TILE_REDRAW_GAP));
         }
@@ -1395,14 +1400,19 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // moving again stops it. A change to the map itself (an edit, a layer shown or hidden, a
     // resize) is still drawn at once, so it shows without waiting. The browser has one thread: there
     // the worker draws it at once, as before.
+    // Opening a linked raster also uses the worker, so a wave of newly available tiles can be
+    // composed while the already drawn ones stay on the map.
     let flat_settle = cfg!(not(target_arch = "wasm32"))
         && !app.map.inline_frames
         && !globe_view
         && cam.bearing == 0.0
         && cam.pitch == 0.0
-        && app.session.map().tiles.is_empty()
-        && (app.map.texture.is_some() || app.map.gpu_frame.is_some())
-        && app.map.key.is_some_and(|k| k.rev == key.rev && k.size == key.size && k.sources == key.sources && (k.cam != key.cam || k.draft))
+        && (previewing_raster
+            || (app.session.map().tiles.is_empty()
+                && (app.map.texture.is_some() || app.map.gpu_frame.is_some())
+                && app.map.key.is_some_and(|k| {
+                    k.rev == key.rev && k.size == key.size && k.sources == key.sources && (k.cam != key.cam || k.draft)
+                })))
         // A frame the worker couldn't draw (it panicked, or the system refused its thread) is
         // drawn on the UI thread, as before: a refused thread costs smoothness, not the frame.
         && !app.map.tilt_settle.failed(key);

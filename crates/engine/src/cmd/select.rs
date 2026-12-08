@@ -385,7 +385,7 @@ fn identify_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
             .iter()
             .filter(|l| {
                 map.draws_at(l, s.scale())
-                    && (!l.is_raster() || l.raster.as_ref().and_then(|r| r.data.as_ref()).is_some_and(|r| r.pixel_at(point).is_some()))
+                    && (!l.is_raster() || l.raster.as_ref().and_then(|r| r.source_grid()).is_some_and(|r| r.pixel_at(point).is_some()))
             })
             .map(|l| (map, l)),
     ))

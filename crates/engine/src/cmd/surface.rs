@@ -114,9 +114,9 @@ fn plan(s: &Session, target: Option<u32>, crs: Crs, points: Vec<Option<Coord>>) 
             s.web_logins.is_anonymous() || layer.anonymous || raster.anonymous,
             raster.path.as_deref().ok_or("the elevation surface has no source file")?,
         ),
-        raster: raster.data.clone(),
+        raster: raster.source_grid().cloned(),
         paste: None,
-        units: crate::cmd::raster::InUnits::of(raster.data.as_deref()),
+        units: crate::cmd::raster::InUnits::of(raster.source_grid().map(Arc::as_ref)),
     })
 }
 fn prospective(s: &Session, command: &str, p: &Value) -> Result<Plan, String> {
@@ -222,7 +222,7 @@ pub(super) fn sample(s: &mut Session, id: u32, points: Vec<Option<Coord>>) -> Re
     if !points.iter().any(Option::is_some) {
         return Ok(Some(Samples { values: vec![None; points.len()], rounded: 0, name: layer.name.clone(), scaled: Default::default() }));
     }
-    if layer.raster.as_ref().and_then(|r| r.data.as_ref()).is_none() {
+    if layer.raster.as_ref().and_then(|r| r.source_grid()).is_none() {
         return Err("the elevation surface pixels are not loaded; reload it or choose another surface".into());
     }
     if !can_read_inline(s) {

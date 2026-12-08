@@ -72,7 +72,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
             raster.path.as_deref().ok_or("the in-place raster has no source file")?,
         ),
         name: layer.name.clone(),
-        raster: raster.data.clone().ok_or("raster pixels are not loaded")?,
+        raster: raster.source_grid().cloned().ok_or("raster pixels are not loaded")?,
         crs,
         rings,
     })

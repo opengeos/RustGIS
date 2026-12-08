@@ -52,9 +52,9 @@ pub(super) fn prepare(s: &mut Session, p: &Value) -> Result<Plan, String> {
                 raster.path.as_deref().ok_or("the in-place raster has no source file")?,
             ),
             #[cfg(not(target_arch = "wasm32"))]
-            raster: raster.data.clone(),
-            names: raster.data.as_ref().map(|r| r.bands.iter().map(|b| b.name.clone()).collect()).unwrap_or_default(),
-            units: crate::cmd::raster::InUnits::of(raster.data.as_deref()),
+            raster: raster.source_grid().cloned(),
+            names: raster.source_grid().map(|r| r.bands.iter().map(|b| b.name.clone()).collect()).unwrap_or_default(),
+            units: crate::cmd::raster::InUnits::of(raster.source_grid().map(std::sync::Arc::as_ref)),
         });
         sources.push(Source::capture(s, id)?);
     }

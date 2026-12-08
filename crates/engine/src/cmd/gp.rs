@@ -1663,8 +1663,7 @@ pub(crate) fn tiled_inputs(
                 }
                 continue;
             }
-            let displayed =
-                l.raster.as_ref().and_then(|r| r.data.as_deref()).ok_or("the raster pixels are unavailable. Use Reload Data")?;
+            let displayed = l.raster.as_ref().and_then(|r| r.source_grid()).ok_or("the raster pixels are unavailable. Use Reload Data")?;
             // In the units the layer holds.
             let (r, count, lost) = read_tiled(&l.name, path, displayed)?;
             held.push(count);

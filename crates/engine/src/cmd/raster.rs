@@ -32,6 +32,9 @@ pub(crate) const JPEG2000_WEB_LIMITATION: &str = "JPEG 2000 opens in the desktop
 pub(crate) fn need_raster(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.raster.as_ref().is_some_and(|r| r.data.is_some()) => None,
+        Some(l) if l.raster.as_ref().is_some_and(|r| r.is_reading() && r.source_grid().is_some()) => {
+            Some("the raster overview is still being read")
+        }
         Some(l) if l.is_raster() => Some("the raster's data couldn't be read"),
         _ => Some("select a raster layer in the Layers pane first"),
     }
@@ -228,6 +231,13 @@ pub(crate) fn curve_file(s: &Session, p: &Value) -> Result<(String, Vec<u8>), St
 /// (`tiles`) while another layer is active, or the one picked in the Layers pane. Which, and
 /// why none, is said by the export itself once tile layers are there.
 fn need_exportable(s: &Session) -> Option<&'static str> {
+    if s.active_layer
+        .and_then(|id| s.map().layer(id))
+        .and_then(|l| l.raster.as_ref())
+        .is_some_and(|r| r.is_reading() && r.source_grid().is_some())
+    {
+        return None;
+    }
     need_raster(s).filter(|_| s.map().tiles.is_empty())
 }
 
@@ -246,7 +256,13 @@ fn get(s: &Session, p: &Value) -> Result<(u32, Arc<Raster>), String> {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
     let rl = l.raster.as_ref().ok_or_else(|| format!("{} isn't a raster layer", l.name))?;
-    let data = rl.data.clone().ok_or_else(|| format!("{}: the raster's data couldn't be read", l.name))?;
+    let data = rl.data.clone().ok_or_else(|| {
+        if rl.is_reading() && rl.source_grid().is_some() {
+            format!("{}: its raster overview is still being read", l.name)
+        } else {
+            format!("{}: the raster's data couldn't be read", l.name)
+        }
+    })?;
     Ok((id, data))
 }
 
@@ -581,7 +597,20 @@ fn add_raster_with_reason(
 
 /// Discloses a newly read layer's losses once, whether added, reloaded or repaired.
 pub(super) fn read_notices(s: &mut Session, name: &str, layer: &mut RasterLayer, reason: Option<&crate::notice_text::NoticeText>) {
+    for notice in take_read_notices(name, layer, reason) {
+        s.say_read(notice);
+    }
+}
+
+pub(crate) fn take_read_notices(
+    name: &str,
+    layer: &mut RasterLayer,
+    reason: Option<&crate::notice_text::NoticeText>,
+) -> Vec<crate::project::ReadNotice> {
     use crate::notice_text::NoticeText;
+    use crate::project::ReadNotice;
+    use rustgis_data::loss::LossCode;
+    let mut notices = Vec::new();
     let lost = layer.lost_unsaid();
     let pixels = layer.pixels_unsaid();
     if let Some(r) = pixels.as_deref()
@@ -602,32 +631,30 @@ pub(super) fn read_notices(s: &mut Session, name: &str, layer: &mut RasterLayer,
         } else {
             overview
         };
-        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, overview);
+        notices.push(ReadNotice::loss(LossCode::ApproximatedOverview, overview));
     }
-    for loss in lost {
-        s.say(loss.prefixed(name));
-    }
+    notices.extend(lost.into_iter().map(|note| ReadNotice { loss: note.loss, text: note.prefixed(name).text.into() }));
     if let Some(r) = pixels.as_deref() {
         if let Some(held) = layer.reads_in_place().then(|| crate::in_place_overview(r, layer.tiled)).flatten() {
-            s.notify(format!("{name}: {held}"), false);
+            notices.push(format!("{name}: {held}").into());
         }
         if let Some(count) = rounded_count(r) {
             let held = "pixels are held as 32-bit floats, exact for whole numbers up to 16,777,216 and to about 7 significant digits";
             // Read in place, the count is of the overview held; the finer levels the map and an
             // export draw round their own values too, not counted.
             if layer.reads_in_place() {
-                s.notify(
+                notices.push(
                     format!(
                         "{name}: {count} rounded in its {} × {} overview as it was read: {held}, so the map and an export, which read finer levels too, show rounded values there and in more places",
                         r.width, r.height
-                    ),
-                    false,
+                    )
+                    .into(),
                 );
             } else {
                 // Read whole, the count is of every value rounded.
-                s.say(rustgis_data::loss::Note::loss(
-                    rustgis_data::loss::LossCode::ChangedRounded,
-                    format!("{name}: {count} rounded as the file was read: {held}, so an export writes the rounded values"),
+                notices.push(ReadNotice::loss(
+                    LossCode::ChangedRounded,
+                    format!("{name}: {count} rounded as the file was read: {held}, so an export writes the rounded values").into(),
                 ));
             }
         }
@@ -655,9 +682,10 @@ pub(super) fn read_notices(s: &mut Session, name: &str, layer: &mut RasterLayer,
                     some.join(", ")
                 )
             };
-            s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedRounded, text));
+            notices.push(ReadNotice::loss(LossCode::ChangedRounded, text.into()));
         }
     }
+    notices
 }
 
 /// How many of a raster's values changed when read as 32-bit floats, as notices say it: "3 values
@@ -844,7 +872,14 @@ fn add_path_read(
     scaled: bool,
 ) -> CmdResult {
     let ReadRaster { raster: mut r, admission } = read?;
-    r.lost.extend(ignored);
+    #[cfg(not(target_arch = "wasm32"))]
+    let preview = matches!(&admission, RasterAdmission::Preview(_));
+    #[cfg(target_arch = "wasm32")]
+    let preview = false;
+    let mut ignored = ignored;
+    if !preview {
+        r.lost.extend(ignored.take());
+    }
     if scan {
         r = r.into_scan().map_err(|e| format!("{path}: {e}"))?;
     }
@@ -856,10 +891,10 @@ fn add_path_read(
     let (mut rl, reason) = match admission {
         RasterAdmission::Held(reason) => (RasterLayer::from_path(r, full).with_scaled(scaled), reason),
         #[cfg(not(target_arch = "wasm32"))]
-        RasterAdmission::Tiled(header) => {
+        RasterAdmission::Tiled(header) | RasterAdmission::Preview(header) => {
             use crate::render::rustgis_tiles::cog;
-            // The worker already verified the decoded overview against the file revision.
-            // Landing must only consult the cache, in case a later read retired that header.
+            // The worker verified the header against the file revision. Landing only consults
+            // the cache, in case a later read retired the header.
             if !cog::info_landed(&full).is_some_and(|current| Arc::ptr_eq(&current, &header)) {
                 let message = crate::notice_text::NoticeText::format(
                     "{path}: the verified TIFF header is no longer current. Add the file again",
@@ -868,6 +903,33 @@ fn add_path_read(
                 let error = message.english();
                 s.notify_text(message, true);
                 return Err(error);
+            }
+            if preview {
+                let overview = r.overview;
+                let bands = r.band_count();
+                let file = full.clone();
+                let grid = r.clone();
+                let rl = RasterLayer::opening_tiled(full, r, scaled, move |done| {
+                    cog::raster::local_overview_for_header(
+                        file.clone(),
+                        header,
+                        move |result| {
+                            let (mut raster, fallback) =
+                                result.map(|raster| (raster, false)).or_else(|error| fallback_after_preview(&file, &grid, error))?;
+                            raster.name.clone_from(&grid.name);
+                            raster.lost.extend(ignored);
+                            Ok((raster, fallback))
+                        },
+                        done,
+                    );
+                });
+                let mut result = add_file_raster(s, &name, rl, None, None)?;
+                result["width"] = Value::Null;
+                result["height"] = Value::Null;
+                result["bands"] = json!(bands);
+                result["overviewOf"] = json!(overview);
+                result["pending"] = json!(true);
+                return Ok(result);
             }
             (RasterLayer::tiled_file(r, full).with_scaled(scaled), None)
         }
@@ -1126,25 +1188,38 @@ pub(crate) fn read_shared_pdf(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: 
 /// scales and offsets applied as it is read ([`rustgis_map::raster::physical_units`]), here, off
 /// the window where the read is.
 pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool, scaled: bool) -> RasterRead {
+    read_raster(path, page, scan, scaled, false)
+}
+
+pub(crate) fn read_raster(path: &str, page: Option<&str>, scan: bool, scaled: bool, preview: bool) -> RasterRead {
+    #[cfg(target_arch = "wasm32")]
+    let _ = preview;
     #[cfg(not(target_arch = "wasm32"))]
     let refusal = if !scan && page.is_none() {
         use crate::render::rustgis_tiles::cog;
         let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
         match tiled_admission(&full) {
-            Ok(info) => match cog::raster::local_overview_blocking(&full, info.clone()) {
-                Ok(mut raster) => {
-                    raster.name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
-                    rustgis_map::raster::physical_units(&mut raster, scaled);
-                    return Ok(ReadRaster { raster, admission: RasterAdmission::Tiled(info) });
+            Ok(info) => {
+                let name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+                if preview && let Ok(mut grid) = cog::raster::display_grid(&full, &info, scaled) {
+                    grid.name = name.to_string();
+                    return Ok(ReadRaster { raster: grid, admission: RasterAdmission::Preview(info) });
                 }
-                Err(error) => {
-                    rustgis_data::progress::check().map_err(|error| error.to_string())?;
-                    if cog::local_revision_changed(&error) {
-                        return Err(error);
+                match cog::raster::local_overview_blocking(&full, info.clone()) {
+                    Ok(mut raster) => {
+                        raster.name = name.to_string();
+                        rustgis_map::raster::physical_units(&mut raster, scaled);
+                        return Ok(ReadRaster { raster, admission: RasterAdmission::Tiled(info) });
                     }
-                    Some(AdmissionRefusal::OverviewRead(error))
+                    Err(error) => {
+                        rustgis_data::progress::check().map_err(|error| error.to_string())?;
+                        if cog::local_revision_changed(&error) {
+                            return Err(error);
+                        }
+                        Some(AdmissionRefusal::OverviewRead(error))
+                    }
                 }
-            },
+            }
             Err(AdmissionRefusal::NotLocalTiff) => None,
             Err(AdmissionRefusal::Header(error)) if cog::local_revision_changed(&error) => return Err(error),
             Err(refusal) => Some(refusal),
@@ -1174,6 +1249,24 @@ pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool, scaled:
             Err(format!("{path}: {error}"))
         }
     }
+}
+
+/// The same fallback that Add Data tries for an unusable overview, tied to the revision which
+/// supplied the preview. Cancel and a file replacement end this opening without reading again.
+#[cfg(not(target_arch = "wasm32"))]
+fn fallback_after_preview(path: &str, grid: &Raster, error: String) -> Result<(Raster, bool), String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    if crate::render::rustgis_tiles::cog::local_revision_changed(&error) {
+        return Err(error);
+    }
+    let file = Path::new(path);
+    if raster::world::beside(file).is_some() {
+        return Err(format!("{path}: a world file appeared while reading the raster. Use Reload Data"));
+    }
+    let reason = AdmissionRefusal::OverviewRead(error).message().english();
+    let mut raster = raster::read_displayed_tiff(file, grid).map_err(|error| format!("{path}: {error}\n{reason}"))?;
+    raster.lost.push(reason);
+    Ok((raster, true))
 }
 
 /// The most samples a raster file is held whole with: [`raster::max_samples`], or under test what
@@ -1206,6 +1299,9 @@ enum RasterAdmission {
     /// The same header the worker used to decode and verify the local overview.
     #[cfg(not(target_arch = "wasm32"))]
     Tiled(Arc<crate::render::rustgis_tiles::cog::Info>),
+    /// The admitted header, with no pixels held yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    Preview(Arc<crate::render::rustgis_tiles::cog::Info>),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2697,9 +2793,22 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     }
     // No layer named or active, nor a tile layer picked: what to pick.
     if matches!(p.get("layer"), None | Some(Value::Null))
-        && let Some(why) = need_raster(s)
+        && let Some(why) = need_exportable(s)
     {
         return Err(why.replace("a raster layer", "a raster or tile layer"));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(layer) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).and_then(|l| l.raster.as_ref())
+        && let Some(grid) = layer.source_grid().filter(|_| layer.data.is_none() && layer.is_reading())
+    {
+        let bi = band(p, "band", grid)?.unwrap_or(0);
+        let cog = b(p, "cog") == Some(true);
+        let download = s.download_room()?;
+        let mut layer = layer.clone();
+        return Ok(Box::new(move || {
+            let raster = layer.wait_for_overview()?;
+            export_pixels(&raster, bi, cog, &path, download)
+        }));
     }
     let (id, r) = get(s, p)?;
     let bi = band(p, "band", &r)?.unwrap_or(0);
@@ -2714,19 +2823,28 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             Ok(super::exports::Wrote { download: held, ..wrote })
         }));
     }
-    if let Some(room) = download {
-        return Ok(Box::new(move || {
-            let (bytes, cog) = if cog {
-                let (bytes, info) = room.encode(&path, |limit| raster::cogwrite::write_with_info_within(&r, bi, limit))?;
-                (bytes, Some(info))
-            } else {
-                (room.encode(&path, |limit| raster::geotiff::write_within(&r, bi, limit))?, None)
-            };
-            let wrote = wrote_geotiff(&r, bi, &path, cog, "give \"band\" for another")?;
-            Ok(super::exports::Wrote { download: Some(Arc::new(bytes)), ..wrote })
-        }));
+    Ok(Box::new(move || export_pixels(&r, bi, cog, &path, download)))
+}
+
+fn export_pixels(
+    r: &Raster,
+    bi: usize,
+    cog: bool,
+    path: &str,
+    room: Option<super::exports::Room>,
+) -> Result<super::exports::Wrote, String> {
+    if let Some(room) = room {
+        let (bytes, cog) = if cog {
+            let (bytes, info) = room.encode(path, |limit| raster::cogwrite::write_with_info_within(r, bi, limit))?;
+            (bytes, Some(info))
+        } else {
+            (room.encode(path, |limit| raster::geotiff::write_within(r, bi, limit))?, None)
+        };
+        let wrote = wrote_geotiff(r, bi, path, cog, "give \"band\" for another")?;
+        Ok(super::exports::Wrote { download: Some(Arc::new(bytes)), ..wrote })
+    } else {
+        write_geotiff(r, bi, cog, path)
     }
-    Ok(Box::new(move || write_geotiff(&r, bi, cog, &path)))
 }
 
 /// The file layer `id` embeds, when a plain export of `r`'s band `bi` (or its colour bands) would
@@ -2914,11 +3032,13 @@ pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::La
         rustgis_map::Drawn::Tile(_) => None,
     });
     let pixels = drawn.filter(|(_, l)| l.is_raster() && keep(l) && map.draws_at(l, scale)).filter_map(|(i, l)| {
-        let r = l.raster.as_ref()?.data.as_ref()?;
-        let (col, row) = r.pixel_at(c)?;
-        if l.raster.as_ref().is_some_and(|r| r.reads_in_place()) {
+        let layer = l.raster.as_ref()?;
+        if layer.reads_in_place() {
+            layer.source_grid()?.pixel_at(c)?;
             return Some((i, json!({"layer": l.name, "layerId": l.id, "raster": true, "pixelState": "pending"})));
         }
+        let r = layer.data.as_ref()?;
+        let (col, row) = r.pixel_at(c)?;
         let vals: Vec<Option<f32>> = r
             .bands
             .iter()
@@ -3117,6 +3237,87 @@ mod tests {
         let mut stored = InUnits::of(None);
         assert_eq!(stored.point(point(vec![Some(3.0)], 0.1, 0.0)).values, vec![Some(3.0)]);
         assert_eq!(stored.counts(), raster::ScaleCounts::default());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_add_data_publishes_the_grid_before_the_overview() {
+        use crate::cmd::reads;
+        use crate::render::rustgis_tiles::{cache, cog};
+
+        // Keep the whole-overview worker paused while the real map renderer fetches tiles.
+        struct Pause {
+            caller: std::thread::ThreadId,
+            ready: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl rustgis_data::progress::Probe for Pause {
+            fn cancelled(&self) -> bool {
+                if std::thread::current().id() == self.caller {
+                    return false;
+                }
+                let ready = self.ready.lock().unwrap().take();
+                // test-wait: release the hold after observing tiles on the map.
+                ready.is_some_and(|ready| ready.recv_timeout(std::time::Duration::from_secs(30)).is_err())
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let path = std::env::temp_dir().join(format!("rustgis-open-preview-{}.tif", std::process::id()));
+        let name = path.to_str().unwrap();
+        std::fs::write(&path, raster::cog::example(32, 16)).unwrap();
+        let mut s = Session::new(crate::Project::default());
+        s.in_place_wait = false;
+        let p = json!({"path": name, "qgisStyle": false});
+        let work = reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+        let control = rustgis_analysis::control::Control::stoppable();
+        let read = HELD_WHOLE.with(|limit| {
+            let before = limit.replace(Some(1));
+            let read = work.run(&control);
+            limit.set(before);
+            read.unwrap()
+        });
+        let (release, ready) = std::sync::mpsc::channel();
+        let probe = Arc::new(Pause { caller: std::thread::current().id(), ready: std::sync::Mutex::new(Some(ready)) });
+        let guard = rustgis_data::progress::install(Some(probe));
+        let answer = reads::read_land(&mut s, read).unwrap();
+        drop(guard);
+        assert_eq!(answer["pending"], true);
+        let id = answer["layer"].as_u64().unwrap() as u32;
+        let l = s.map().layer(id).unwrap();
+        let rl = l.raster.as_ref().unwrap();
+        assert!(rl.is_reading());
+        assert!(rl.data.is_none());
+        let bounds = l.extent();
+        assert!(!bounds.is_empty());
+        let (lon, lat) = ((bounds.min_x + bounds.max_x) / 2.0, (bounds.min_y + bounds.max_y) / 2.0);
+        let full = cog::point_from_file_blocking(name.to_string(), rustgis_geom::Coord::new(lon, lat)).unwrap().unwrap();
+        let result = s.run("identify", &json!({"lon": lon, "lat": lat, "mode": "topmost"})).unwrap();
+        assert_eq!(result["pixelState"], "value");
+        assert_eq!(result["attributes"]["Band 1"], json!(pixel_text(full.values[0].unwrap())));
+        let view = crate::render::View { width: 160.0, height: 160.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+        let mut empty = s.map().clone();
+        empty.layers.clear();
+        let blank = crate::render::render(&mut empty, &view).unwrap();
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let generation = cache::generation();
+            let frame = crate::render::render(s.map_mut(), &view).unwrap();
+            if frame.pixmap.data() != blank.pixmap.data() {
+                break;
+            }
+            assert!(frame.tile_errors.is_empty() && web_time::Instant::now() < deadline, "{:?}", frame.tile_errors);
+            cache::wait_for_news(generation, std::time::Duration::from_millis(100));
+        }
+        let rl = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+        assert!(rl.data.is_none());
+        release.send(()).unwrap();
+        let held = rl.wait_for_overview().unwrap();
+        assert_eq!((held.width, held.height), (32, 32));
+        assert_eq!(held.extent(), bounds);
+        s.run("edit.undo", &Value::Null).unwrap();
+        assert!(s.map().layer(id).is_none());
+        cog::forget_local_file(name);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

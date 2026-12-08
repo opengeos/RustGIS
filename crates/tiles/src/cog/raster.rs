@@ -111,6 +111,33 @@ pub fn overview(url: &str, done: Box<dyn FnOnce(Result<Raster, String>) + Send>)
 
 #[cfg(not(target_arch = "wasm32"))]
 fn local_overview(path: String, done: Box<dyn FnOnce(Result<Raster, String>) + Send>) {
+    spawn_local_overview(
+        path,
+        |path| {
+            super::area::info_blocking(path).and_then(|info| super::drawn(info, false)).and_then(|info| local_overview_blocking(path, info))
+        },
+        done,
+    );
+}
+
+/// Reads a complete local overview asynchronously from the header Add Data admitted.
+/// `settle` handles any fallback on that same worker, before reporting completion.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn local_overview_for_header<T: Send + 'static>(
+    path: String,
+    info: Arc<Info>,
+    settle: impl FnOnce(Result<Raster, String>) -> Result<T, String> + Send + 'static,
+    done: Box<dyn FnOnce(Result<T, String>) + Send>,
+) {
+    spawn_local_overview(path, |path| settle(local_overview_blocking(path, info)), done);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_local_overview<T: Send + 'static>(
+    path: String,
+    read: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+    done: Box<dyn FnOnce(Result<T, String>) + Send>,
+) {
     use rustgis_data::progress;
     let ceiling = crate::cache::ceiling_for(&path);
     if let Err(error) = super::local_read_allowed(&path, ceiling) {
@@ -125,9 +152,7 @@ fn local_overview(path: String, done: Box<dyn FnOnce(Result<Raster, String>) + S
         crate::cache::with_optional_still(still, || {
             let _probe = progress::install(probe);
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let answer = super::area::info_blocking(&path)
-                    .and_then(|info| super::drawn(info, false))
-                    .and_then(|info| local_overview_blocking(&path, info));
+                let answer = read(&path);
                 crate::cache::check_still(&crate::cache::current_still()).and(answer)
             }))
             .unwrap_or_else(|_| Err(format!("{path}: reading the TIFF overview panicked")));
@@ -149,6 +174,61 @@ pub fn overview_blocking(url: &str) -> Result<Raster, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     overview(url, Box::new(move |r| tx.send(r).unwrap_or_default()));
     rx.recv_timeout(rustgis_data::raster::IN_PLACE_WAIT).map_err(|_| format!("{}: no answer in two minutes", split(url).0))?
+}
+
+/// A header-only drawing grid: one transparent cell per band spanning the full image.
+/// Its bands carry the source's metadata and a provisional display range.
+pub fn display_grid(path: &str, info: &Info, scaled: bool) -> Result<Raster, String> {
+    let layout = &info.layout;
+    let full = layout.levels.first().ok_or("the GeoTIFF has no image")?;
+    let mut transform = layout.transform;
+    transform.pixel_width *= f64::from(full.width);
+    transform.pixel_height *= f64::from(full.height);
+    let mut raster = Raster::unmeasured(
+        file_name(path),
+        1,
+        1,
+        vec![vec![f32::NAN]; layout.bands],
+        transform,
+        layout.crs,
+        layout.nodata,
+        layout.color.clone(),
+        layout.data_type,
+    )
+    .map_err(|e| e.to_string())?;
+    raster.overview = Some((full.width, full.height));
+    rustgis_data::raster::cog::describe_overview(&mut raster, path, layout, 0, Vec::new());
+    if scaled {
+        raster.to_physical_counted();
+    }
+    let range = super::type_range(layout, false);
+    #[cfg(not(target_arch = "wasm32"))]
+    let sidecar = info.revision.get().and_then(|revision| revision.pam.parsed());
+    #[cfg(target_arch = "wasm32")]
+    let sidecar: Option<Arc<rustgis_data::raster::pam::Pam>> = None;
+    for (i, band) in raster.bands.iter_mut().enumerate() {
+        let stored = sidecar
+            .as_deref()
+            .and_then(|p| p.band(i + 1))
+            .and_then(|b| b.stats)
+            .or_else(|| layout.described.as_ref().and_then(|p| p.band(i + 1)).and_then(|b| b.stats));
+        let (mut min, mut max) = stored.map_or((f64::from(range.0), f64::from(range.1)), |s| (s.min, s.max));
+        if let Some(scale) = raster.applied_scales.get(i).copied().flatten() {
+            min = min * scale.scale + scale.offset;
+            max = max * scale.scale + scale.offset;
+        }
+        band.stats.min = min.min(max);
+        band.stats.max = min.max(max);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(revision) = info.revision.get() {
+        let file = std::path::Path::new(path);
+        rustgis_data::provenance::path(file);
+        revision.pam.record_inputs(file);
+        raster.set_source_revision(revision.file.clone());
+        raster.set_pam_snapshot(revision.pam.clone());
+    }
+    Ok(raster)
 }
 
 /// Reads the overview from the exact local header that passed admission. Looking it up a
@@ -511,6 +591,36 @@ pub fn window_with_info(
     bands: &[usize],
     color: ColorHint,
 ) -> Result<Window, String> {
+    window_for_display(info, url, level, cols, rows, bands, color, None)
+}
+
+/// A screen preview only needs a buffer when something is ready to draw. It can sample a
+/// tile at a smaller size when several of its pixels fit inside one screen pixel.
+#[expect(clippy::too_many_arguments, reason = "the drawing window plus its sampling stride")]
+pub fn preview_window(
+    info: &Arc<Info>,
+    url: &str,
+    level: usize,
+    cols: (u32, u32),
+    rows: (u32, u32),
+    bands: &[usize],
+    color: ColorHint,
+    stride: u32,
+) -> Result<Window, String> {
+    window_for_display(info, url, level, cols, rows, bands, color, Some(stride.max(1)))
+}
+
+#[expect(clippy::too_many_arguments, reason = "the drawing window plus its optional preview stride")]
+fn window_for_display(
+    info: &Arc<Info>,
+    url: &str,
+    level: usize,
+    cols: (u32, u32),
+    rows: (u32, u32),
+    bands: &[usize],
+    color: ColorHint,
+    preview_stride: Option<u32>,
+) -> Result<Window, String> {
     let file = split(url).0;
     let still = crate::cache::current_still();
     crate::cache::check_still(&still)?;
@@ -591,24 +701,36 @@ pub fn window_with_info(
         let failed_now = |c: &u32| f.contains_key(&(file.to_string(), level, *c, info.id));
         (missing.iter().any(|c| !failed_now(c)), waiting || missing.iter().any(failed_now))
     };
-    let (mut data, gaps) = assemble(info, level, (c0, c1), (r0, r1), bands, |c| kept.get(&c).cloned());
-    // Until they arrive, its missing tiles show the levels kept (the one zoomed from), not holes.
-    if !gaps.is_empty() {
-        // The tiles kept, looked up one at a time: the cache isn't held while the gaps fill.
-        let kept =
-            |o: usize, c: u32| tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), o, c), info.reach, info.id);
-        stand_in(info, level, (c0, c1), (r0, r1), bands, &mut data, &gaps, kept);
+    if preview_stride.is_some() && kept.is_empty() {
+        return Ok(Window { pending, failed: waiting, ..Window::default() });
     }
+    let size = [c1 - c0, r1 - r0];
+    let stride = preview_stride.unwrap_or(1);
+    let [width, height] = size.map(|n| n.div_ceil(stride));
+    let data = if stride > 1 {
+        sample_preview(info, l, [c0, r0], size, [width, height], bands, &kept)
+    } else {
+        let (mut data, gaps) = assemble(info, level, (c0, c1), (r0, r1), bands, |c| kept.get(&c).cloned());
+        // Until they arrive, its missing tiles show the levels kept (the one zoomed from), not holes.
+        if !gaps.is_empty() {
+            // The tiles kept, looked up one at a time: the cache isn't held while the gaps fill.
+            let kept =
+                |o: usize, c: u32| tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), o, c), info.reach, info.id);
+            stand_in(info, level, (c0, c1), (r0, r1), bands, &mut data, &gaps, kept);
+        }
+        data
+    };
     let t = info.layout.transform_of(l);
     let transform = rustgis_data::raster::GeoTransform {
         origin_x: t.origin_x + f64::from(c0) * t.pixel_width,
         origin_y: t.origin_y + f64::from(r0) * t.pixel_height,
-        ..t
+        pixel_width: t.pixel_width * (f64::from(c1 - c0) / f64::from(width)),
+        pixel_height: t.pixel_height * (f64::from(r1 - r0) / f64::from(height)),
     };
     let mut raster = Raster::unmeasured(
         file_name(file),
-        c1 - c0,
-        r1 - r0,
+        width,
+        height,
         data,
         transform,
         info.layout.crs,
@@ -624,6 +746,39 @@ pub fn window_with_info(
     let all = rustgis_data::raster::cog::layout_scalings(&info.layout);
     let scalings = bands.iter().map(|b| all.get(*b).copied().flatten()).collect();
     Ok(Window { raster: Some(raster), pending, failed: waiting, scalings })
+}
+
+/// Sample cell centres across the same ground footprint as the input window.
+fn sample_preview(
+    info: &Info,
+    level: &rustgis_data::raster::cog::Level,
+    [c0, r0]: [u32; 2],
+    [cols, rows]: [u32; 2],
+    [width, height]: [u32; 2],
+    bands: &[usize],
+    kept: &HashMap<u32, Bands>,
+) -> Vec<Vec<f32>> {
+    let sample = |i, src, dst| ((f64::from(i) + 0.5) * f64::from(src) / f64::from(dst)) as u32;
+    let (tw, th) = (level.tile_width.max(1), level.tile_height.max(1));
+    bands
+        .iter()
+        .map(|&band| {
+            (0..height)
+                .flat_map(|y| {
+                    let row = r0 + sample(y, rows, height);
+                    (0..width).map(move |x| {
+                        let col = c0 + sample(x, cols, width);
+                        let value = (row / th)
+                            .checked_mul(level.across())
+                            .and_then(|t| t.checked_add(col / tw))
+                            .and_then(|tile| info.layout.chunk(level, tile, band))
+                            .and_then(|(chunk, at)| kept.get(&chunk)?.value(at, ((row % th) * tw + col % tw) as usize));
+                        value.unwrap_or(f32::NAN)
+                    })
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// A part of a window a chunk not kept leaves empty: the band (its place among those read), and

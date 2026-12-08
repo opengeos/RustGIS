@@ -6263,7 +6263,34 @@ fn render_frame_attempt(
             continue;
         }
         if let Some(rl) = &layer.raster {
-            if let Some(data) = &rl.data {
+            let preview = rl.data.is_none();
+            if preview && full_res_rasters && rl.reads_in_place() {
+                if rl.is_reading() {
+                    tile_out.pending = true;
+                    tile_out.pending_in_place.push(layer.id);
+                } else if rl.source_grid().is_some()
+                    && let Some(error) = &rl.error
+                {
+                    tile_out.partial.push((layer.id, format!("{}: {error}", layer.name)));
+                }
+                continue;
+            }
+            let address = rl.path.as_deref().filter(|_| rl.reads_in_place()).map(|a| {
+                if layer.anonymous || rl.anonymous {
+                    std::borrow::Cow::Owned(rustgis_tiles::s3::anonymous_once(a))
+                } else {
+                    std::borrow::Cow::Borrowed(a)
+                }
+            });
+            let remote_grid = (preview && rl.in_place && rl.is_reading() && rl.source_grid().is_none())
+                .then(|| {
+                    let address = address.as_deref()?;
+                    let info = rustgis_tiles::cog::info(address).ok().flatten()?;
+                    rustgis_tiles::cog::raster::display_grid(address, &info, rl.scaled).ok()
+                })
+                .flatten();
+            if let Some(data) = rl.source_grid().map(std::sync::Arc::as_ref).or(remote_grid.as_ref()) {
+                let preview_style = preview.then(|| rl.preview_style(data));
                 let place = match &globe {
                     Some(g) => raster::Place::Globe(g),
                     None => raster::Place::Flat(&flat, &key),
@@ -6317,27 +6344,25 @@ fn render_frame_attempt(
                     water: lake_light.as_deref(),
                     turns: turns.as_deref().map(Vec::as_slice),
                 };
-                // Read in place: the part in view, at the level the view needs.
-                let address = rl.path.as_deref().filter(|_| rl.reads_in_place()).map(|a| {
-                    if layer.anonymous || rl.anonymous {
-                        std::borrow::Cow::Owned(rustgis_tiles::s3::anonymous_once(a))
-                    } else {
-                        std::borrow::Cow::Borrowed(a)
-                    }
-                });
                 let mut draw_it = |pm: &mut Pixmap, opacity: f32| match address.as_deref() {
                     // Drawn from less than the view needs (a coarser level, tiles that couldn't be
                     // read): shown, and said with the tile errors.
                     Some(a) => {
                         #[cfg(not(target_arch = "wasm32"))]
-                        let result =
-                            if full_res_rasters && !NO_TILE_WAIT.with(std::cell::Cell::get) && !NO_SHADOW_WAIT.with(std::cell::Cell::get) {
-                                raster::export_in_place(pm, a, data, &rl.style, stats, view, opacity, place, light)
-                            } else {
-                                raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light)
-                            };
+                        let result = if let Some(style) = &preview_style {
+                            raster::draw_preview(pm, a, data, style, view, opacity, place)
+                        } else if full_res_rasters && !NO_TILE_WAIT.with(std::cell::Cell::get) && !NO_SHADOW_WAIT.with(std::cell::Cell::get)
+                        {
+                            raster::export_in_place(pm, a, data, &rl.style, stats, view, opacity, place, light)
+                        } else {
+                            raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light)
+                        };
                         #[cfg(target_arch = "wasm32")]
-                        let result = raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light);
+                        let result = if let Some(style) = &preview_style {
+                            raster::draw_preview(pm, a, data, style, view, opacity, place)
+                        } else {
+                            raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light)
+                        };
                         match result {
                             Ok(pending) => {
                                 tile_out.pending |= pending;
@@ -11735,6 +11760,14 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     // Cast shadows still being worked out are waited for first, unless this draws on the
     // interface's thread (see `on_the_interface_thread`).
     if !NO_SHADOW_WAIT.with(std::cell::Cell::get) {
+        let mut pending: Vec<_> = map
+            .layers
+            .iter_mut()
+            .filter(|layer| layer.visible)
+            .filter_map(|layer| layer.raster.as_mut())
+            .filter(|r| r.is_reading() && r.source_grid().is_some())
+            .collect();
+        rustgis_map::raster::wait_for_reads(&mut pending);
         wait_for_cast_shadows(map, view);
     }
     // What it says of cast shadows (still to come, layers drawn without them) is the last pass's
