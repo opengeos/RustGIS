@@ -885,7 +885,8 @@ fn in_new_units(url: &str, dated: bool, p: &Value, old: &Look, mut new: Look) ->
         );
     }
     let Some((lo, hi)) = new.range.filter(|_| new.scaled != old.scaled && p.get("range").is_none()) else { return Ok(new) };
-    let refused = |why: &str| format!("its range {lo} to {hi} can't be put in the new units, as {why}: give a range with scaled");
+    let to = new.scaled;
+    let refused = |why: &str| format!("its range {lo} to {hi} can't be put in the new units, as {why}: give a range with scaled {to}");
     // Each date's file has its own header, only the one shown read: one range can't be put for all.
     if dated {
         return Err(refused("its dates are files of their own, whose scales may differ"));

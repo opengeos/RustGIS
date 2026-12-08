@@ -1727,8 +1727,9 @@ have no identify. The `map.setTiles` command switches one with `"scaled"`, putti
 fixed range in the new units. Without a `range` given, that is refused, saying why, when its bands
 shown are scaled differently, its scale is negative, its dates are files of their own (each may
 have its own scale) or its file's header isn't read yet; a `range` given with `"scaled"` is taken
-as is. A layer on the stretch read from its file switches always. A project saved with one drawn in physical units requires `raster-scaled`.
-Embeddings keep their stored values, since they are dequantised from them. A raster in a project saved before RustGIS
+as is. A layer on the stretch read from its file switches always. A project saved with one drawn
+in physical units requires `raster-scaled`. Embeddings keep their stored values, since they are
+dequantised from them. A raster in a project saved before RustGIS
 applied scales (to a raster read in place, before it applied them to those) opens as it was, with
 its stored values. A Zarr store's CF
 `scale_factor` and `add_offset` are applied as it is read, as before, whatever `"scaled"` says.

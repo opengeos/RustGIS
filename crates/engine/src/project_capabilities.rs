@@ -867,7 +867,9 @@ fn command_scales_tiles(id: &str, params: &Value) -> bool {
                 || url.is_some_and(|u| crate::render::rustgis_tiles::cog::split(u).1.cube)
                 || ["start", "end", "unit", "interval", "dates"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
                 || url.is_some_and(rustgis_data::time::is_template);
-            url.is_some_and(address_scaled) || (tiled && params.get("scaled").and_then(crate::cmd::bool_value) == Some(true))
+            // Embeddings are added stored whatever `scaled` says.
+            let aef = url.is_some_and(|u| crate::render::rustgis_tiles::cog::split(u).1.aef);
+            url.is_some_and(address_scaled) || (tiled && !aef && params.get("scaled").and_then(crate::cmd::bool_value) == Some(true))
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_scales_tiles)),
         _ => false,
@@ -3821,6 +3823,8 @@ mod tests {
             command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif#cube=1", "scaled": true})),
             "a cube by its address"
         );
+        let aef = json!({"url": "https://x.org/e.tif#dequantize=aef&cube=1", "scaled": true});
+        assert!(!command_scales_tiles("layer.addUrl", &aef), "embeddings stay stored");
         assert!(!command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif", "scaled": true})), "a raster");
         assert!(!command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif", "cube": true, "scaled": false})));
         assert!(command_scales_tiles("map.setTiles", &json!({"index": 0, "scaled": true})));

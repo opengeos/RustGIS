@@ -183,6 +183,8 @@ fn a_switch_that_cant_keep_the_range_is_refused() {
     assert_eq!(dates(&s), before);
     s.run("map.setTiles", &json!({"name": "dated", "scaled": true, "range": [0, 10]})).unwrap();
     assert!(dates(&s).unwrap().1.iter().all(|(_, u)| u.ends_with("#range=0,10&cube=1&scaled=1")));
+    let e = s.run("map.setTiles", &json!({"name": "dated", "scaled": false})).unwrap_err();
+    assert!(e.ends_with("give a range with scaled false"), "{e}");
     // What `"scaled"` is given as.
     s.run("layer.addUrl", &json!({"url": format!("{base}/b.tif"), "cube": true, "name": "plain"})).unwrap();
     landed(&mut s, "plain");
