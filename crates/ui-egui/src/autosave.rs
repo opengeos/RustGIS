@@ -259,13 +259,7 @@ fn now_secs() -> u64 {
 /// recovering the copy.
 fn about(app: &RustGisApp) -> Recovery {
     let path = app.session.path.as_ref().and_then(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()).to_str().map(str::to_string));
-    let opened_package = app.session.opened_package();
-    let package = opened_package.and_then(std::path::Path::to_str).map(str::to_string);
-    let notices = if opened_package.is_some() && package.is_none() {
-        vec![tl!("The recovery copy could not keep the opened package's path because it is not UTF-8.").to_string()]
-    } else {
-        Vec::new()
-    };
+    let (package, notices) = recovery_package(&app.session);
     Recovery {
         name: app.session.project.name.clone(),
         path,
@@ -278,6 +272,17 @@ fn about(app: &RustGisApp) -> Recovery {
         unsaved_marks: app.session.recovery_unsaved_marks(),
         ..Recovery::default()
     }
+}
+
+fn recovery_package(session: &rustgis_engine::Session) -> (Option<String>, Vec<String>) {
+    let opened_package = session.opened_package();
+    let package = opened_package.and_then(std::path::Path::to_str).map(str::to_string);
+    let notices = if opened_package.is_some() && package.is_none() {
+        vec![tl!("The recovery copy could not keep the opened package's path because it is not UTF-8.").to_string()]
+    } else {
+        Vec::new()
+    };
+    (package, notices)
 }
 
 /// Reads the interval preference and the copy an earlier run left (from [`RustGisApp::with_services`]).
@@ -1321,10 +1326,8 @@ mod folder {
         }
         if about.file_stamp.is_some()
             && (!journal_copy
-                || !about
-                    .path
-                    .as_deref()
-                    .is_some_and(|p| Path::new(p).is_absolute() && rustgis_engine::project::is_project_file(p) && about.package.is_none()))
+                || !about.path.as_deref().is_some_and(|p| Path::new(p).is_absolute() && rustgis_engine::project::is_project_file(p))
+                || about.package.as_deref().is_some_and(|p| !Path::new(p).is_absolute()))
         {
             return Err(CopyVersion::Damaged);
         }
@@ -1847,10 +1850,13 @@ mod folder {
                         let unsaved_marks = session.recovery_unsaved_marks();
                         if let Some(record) = journal::Queued::new(bytes, &budget) {
                             let seed = if let Some((path, name, stamp)) = session.recovery_file(before) {
+                                let (package, notices) = super::recovery_package(session);
                                 Some(Seed::File(Recovery {
                                     name: name.into(),
                                     path: Some(path.into()),
+                                    package,
                                     time: super::now_secs(),
+                                    notices,
                                     state: before,
                                     unsaved_marks,
                                     file_stamp: Some(stamp.clone()),
@@ -2695,6 +2701,56 @@ mod folder {
             assert!(app.session.map().layer_by_name("Second edit").is_none());
             app.run("edit.undo", Value::Null).unwrap();
             assert_eq!(app.session.project.name, "Terrain");
+            app.services.recovery.as_ref().unwrap().flush();
+        }
+
+        #[test]
+        fn a_saved_file_base_keeps_the_opened_package() {
+            use crate::{RustGisApp, Services};
+            use serde_json::{Value, json};
+
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("recovery");
+            let package = temp.path().join("Original.rgispkg");
+            let path = temp.path().join("Survey.rgis");
+            let app_with_store = || {
+                let store = FolderStore::open_desktop(&dir).unwrap();
+                let mut app = RustGisApp::new(Session::new(Project::new("Survey")))
+                    .with_services(Services { recovery: Some(Box::new(store)), ..Default::default() });
+                app.start_recovery_journal();
+                app
+            };
+            let mut maker = Session::new(Project::new("Package project"));
+            maker.run("project.package", &json!({"path":package})).unwrap();
+            let original = std::fs::read(&package).unwrap();
+            let package = package.canonicalize().unwrap();
+
+            let mut app = app_with_store();
+            app.run("project.open", json!({"path":package})).unwrap();
+            app.run("project.saveAs", json!({"path":path})).unwrap();
+            let path = path.canonicalize().unwrap();
+            assert_eq!(app.session.opened_package(), Some(package.as_path()));
+            let return_params = json!({"path":package});
+            let blocked = app.session.run("offline.package", &return_params).unwrap_err();
+            assert!(blocked.contains("open project's own file"));
+            app.run("project.rename", json!({"name":"Edited survey"})).unwrap();
+            let store = app.services.recovery.as_ref().unwrap();
+            store.flush();
+            assert!(store.uses_saved_project());
+            assert_eq!(super::describe(&dir.join(JOURNAL_LIVE)).package.as_deref(), package.to_str());
+            drop(app);
+
+            let mut app = app_with_store();
+            app.run("ui.recover", Value::Null).unwrap();
+            wait_for_restore(&mut app);
+            assert_eq!(app.session.project.name, "Edited survey");
+            assert_eq!(app.session.opened_package(), Some(package.as_path()));
+            assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
+            assert!(app.autosave.replay_summary.is_none());
+            assert_eq!(app.session.run("offline.package", &return_params).unwrap_err(), blocked);
+            app.run("project.save", Value::Null).unwrap();
+            assert_eq!(Project::load(&path).unwrap().name, "Edited survey");
+            assert_eq!(std::fs::read(package).unwrap(), original);
             app.services.recovery.as_ref().unwrap().flush();
         }
 
