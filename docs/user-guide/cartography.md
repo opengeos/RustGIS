@@ -1166,7 +1166,7 @@ colour. A layer read from its source in parts (a large file kept in place) group
 with the clusters before it, so a point alone in its part that a later part's point joins is drawn
 under its cluster's circle. A view holds only as many clusters as memory allows (at least about
 a million): past that, a point that would start another is drawn alone at its own place, while a
-later point near a cluster there is still joins it, and a notice (`approximated.grouping`) says how
+later point near an existing cluster still joins it, and a notice (`approximated.grouping`) says how
 many were left out; filtering or clipping the layer to fewer groups than that groups them all. A
 click still finds such a point where the clusters would take it, as a click groups the layer in
 memory without that limit. The **Clusters** menu beside **Aggregation** sets:

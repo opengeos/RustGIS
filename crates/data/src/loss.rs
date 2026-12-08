@@ -339,7 +339,7 @@ loss_codes! {
         "approximated.grouping",
         Approximated,
         "Some points of a clustered or displaced layer were drawn alone at their own place, because a view groups only as many points as memory allows.",
-        "Filter or clip the layer to fewer points, or zoom in, so that the view groups them all."
+        "Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped."
     ),
     ApproximatedResolution => (
         "approximated.resolution",

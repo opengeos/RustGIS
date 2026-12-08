@@ -410,7 +410,7 @@ The map drew a sample of the features in view.
 
 Some points of a clustered or displaced layer were drawn alone at their own place, because a view groups only as many points as memory allows.
 
-**What to do:** Filter or clip the layer to fewer points, or zoom in, so that the view groups them all.
+**What to do:** Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped.
 
 ### `approximated.resolution` { #approximated.resolution }
 
