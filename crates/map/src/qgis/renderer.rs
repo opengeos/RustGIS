@@ -455,7 +455,7 @@ fn grouping_distance(r: Node, what: &str, note: &mut impl FnMut(NoteKind, String
     if !(lo..=hi).contains(&pt) {
         note(
             NoteKind::Approximated,
-            format!("its {what} distance of {} points, held to RustGIS's {lo} to {hi}", two_places(pt)),
+            format!("its {what} distance of {} points, held to RustGIS's {lo} to {hi}", shown_points(pt)),
         );
     }
     pt.clamp(lo, hi)
@@ -463,7 +463,8 @@ fn grouping_distance(r: Node, what: &str, note: &mut impl FnMut(NoteKind, String
 
 /// A marker symbol's enabled layers (as [`super::symbol::read`] takes them) and its opacity.
 fn marker_layers<'a, 'i>(sym: Node<'a, 'i>) -> (Vec<Node<'a, 'i>>, f32) {
-    let layers = sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).take(64).collect();
+    // All of them, each only counted past the first few (those past are noted with the rest).
+    let layers = sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).collect();
     let alpha = sym.attribute("alpha").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
     (layers, alpha)
 }
@@ -479,6 +480,12 @@ fn marker_size(p: &[(String, String)]) -> Option<f64> {
         "Inch" => Some(v * 96.0),
         _ => None,
     }
+}
+
+/// A number of points for a note: to two places, or "more than RustGIS holds" where converting
+/// it overflowed.
+fn shown_points(v: f64) -> String {
+    if v.is_finite() { two_places(v) } else { "more than RustGIS holds".into() }
 }
 
 /// `c` faded by a symbol's opacity `alpha`.
@@ -508,7 +515,6 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
     }
     // A number of its own: none unless a layer writes it.
     c.count = None;
-    let mut circle_size = 2.0 * crate::layout::PT_PER_MM;
     match &circle {
         Some(p) => {
             let shape = super::prop(p, "name").map(str::trim).unwrap_or("circle");
@@ -526,9 +532,8 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
             let (lo, hi) = crate::effects::CLUSTER_SIZE_POINTS;
             match marker_size(p) {
                 Some(s) => {
-                    circle_size = s;
                     if !(lo..=hi).contains(&s) {
-                        note(NoteKind::Approximated, format!("its cluster symbol's size of {} points, held to RustGIS's {lo} to {hi}", two_places(s)));
+                        note(NoteKind::Approximated, format!("its cluster symbol's size of {} points, held to RustGIS's {lo} to {hi}", shown_points(s)));
                     }
                     c.size = s.clamp(lo, hi);
                 }
@@ -539,8 +544,8 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
     }
     if let Some(p) = &count {
         c.count = Some(faded(super::prop(p, "color").and_then(super::color).unwrap_or(crate::Rgba::rgb(0, 0, 0)), alpha));
-        // RustGIS writes it at four fifths of the circle, as QGIS's default symbol does.
-        if marker_size(p).is_none_or(|s| (s / circle_size - 0.8).abs() > 0.1) {
+        // RustGIS writes it at four fifths of the circle as drawn, as QGIS's default symbol does.
+        if marker_size(p).is_none_or(|s| (s / c.size - 0.8).abs() > 0.1) {
             note(NoteKind::Approximated, "its cluster symbol's number, written at four fifths of the circle's size".into());
         }
     }
@@ -577,7 +582,7 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
     match marker_size(&p) {
         Some(s) => {
             if !(0.0..=hi).contains(&s) {
-                note(NoteKind::Approximated, format!("its point displacement centre symbol's size of {} points, held to RustGIS's 0 to {hi}", two_places(s)));
+                note(NoteKind::Approximated, format!("its point displacement centre symbol's size of {} points, held to RustGIS's 0 to {hi}", shown_points(s)));
             }
             d.centre_size = s.clamp(0.0, hi);
         }

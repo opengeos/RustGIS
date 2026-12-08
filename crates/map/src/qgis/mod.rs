@@ -923,7 +923,7 @@ impl Style {
     /// a layer that isn't of points, which draws with the renderer inside them.
     pub fn check_grouping(&self, layer: &crate::Layer, name: &str, report: &mut Report) {
         if let Some(what) = self.grouping_renderer().filter(|_| layer.geometry_type() != rustgis_data::GeometryType::Point) {
-            report.skipped(name, format!("its {what} renderer, which groups only points: drawn by the renderer inside it"));
+            report.skipped(name, format!("its {what} renderer, which groups only points: its features drawn ungrouped"));
         }
     }
 

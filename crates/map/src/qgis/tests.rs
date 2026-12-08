@@ -4614,6 +4614,17 @@ fn point_cluster_and_displacement_renderers_are_read() {
     assert_eq!((c.fill, c.outline, c.count), (Some(Rgba::rgb(245, 75, 80)), Rgba::rgb(35, 35, 35), Some(Rgba::rgb(255, 255, 255))));
     assert!(s.grouping_notes.is_empty() && s.renderer.is_some() && s.displacement.is_none(), "{:?}", texts(&report));
     assert!(!texts(&report).iter().any(|t| t.contains("cluster")), "{:?}", texts(&report));
+    // A symbol with no simple marker: drawn as RustGIS's circle (noted), QGIS's 3.2 mm number
+    // being four fifths of the 4 mm circle drawn (not noted).
+    let text = std::fs::read_to_string(dir.join("renderer-pointCluster.qml")).unwrap();
+    let (head, centre) = text.split_once("name=\"centerSymbol\"").unwrap();
+    let text = format!("{head}name=\"centerSymbol\"{}", centre.replacen("class=\"SimpleMarker\"", "class=\"EllipseMarker\"", 1));
+    let mut report = Report::default();
+    let s = read_style(&text, "points", &mut report).unwrap();
+    assert!(near(s.cluster.unwrap().size, 4.0 * PT_PER_MM));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("has no simple marker")), "{t:?}");
+    assert!(!t.iter().any(|t| t.contains("four fifths")), "{t:?}");
     // Its settings: 5 mm apart, a 6 mm circle without an outline, the number in yellow.
     let (s, _) = read("renderer-pointCluster-symbol-mm.qml");
     let c = s.cluster.clone().unwrap();
@@ -4661,5 +4672,5 @@ fn point_cluster_and_displacement_renderers_are_read() {
     let mut report = Report::default();
     s.check_grouping(&polygons, "p", &mut report);
     assert!(polygons.aggregation.is_none());
-    assert_eq!(texts(&report), ["its point displacement renderer, which groups only points: drawn by the renderer inside it"]);
+    assert_eq!(texts(&report), ["its point displacement renderer, which groups only points: its features drawn ungrouped"]);
 }
