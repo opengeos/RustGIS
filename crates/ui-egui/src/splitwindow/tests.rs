@@ -234,6 +234,17 @@ fn with_the_split_view_off_or_the_file_menu_open_the_window_waits() {
     h.state_mut().ui.backstage = false;
     steps(&mut h);
     assert!(passes() > drawn);
+    // Turned on again without "map", it is the first map other than the active one that comes
+    // back in the window, not the one shown before (the user guide says so).
+    let first = h.state().session.map().name.clone();
+    h.state_mut().run("map.new", json!({"name": "Third"})).unwrap();
+    h.state_mut().run("map.activate", json!({"name": first})).unwrap();
+    run(&mut h, json!({"map": "Third"}));
+    assert_eq!(h.state().ws.split.as_deref(), Some("Third"));
+    run(&mut h, json!({}));
+    run(&mut h, json!({}));
+    assert!(out(&h) && h.state().ws.split.as_deref() == Some("Other"), "{:?}", h.state().ws.split);
+    assert!(drawn_in_window().iter().any(|t| t == "Other"), "{:?}", drawn_in_window());
 }
 
 #[test]

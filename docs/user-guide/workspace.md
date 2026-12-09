@@ -758,10 +758,13 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   window; a 3D view is not offered there. **Attach**, at the top right of the window, or closing
   the window, puts it back beside the active one. `ui.splitView {"window": true}` (with `"map"`
   to pick the map) shows the second map in its window, and `{"window": false}` beside the active
-  one; without `"window"`, `ui.splitView` turns the side-by-side view on or off and leaves the
-  second map where it was. With `"window"`, the active map is refused as the second one. Turned
-  off while in its window, the second map goes back to its window the next time it is shown, also
-  after a restart.
+  one. With neither `"window"` nor `"map"`, `ui.splitView` turns the side-by-side view on or off;
+  `{"map": …}` alone shows that map and leaves the view on. Neither moves the second map: it stays
+  beside the active one or in its window, as it was. That place is kept, but not which map: turned
+  on again with neither, the view shows the first map in the project's list other than the active
+  one, not necessarily the one shown before.
+  With `"window"`, the active map is refused as the second one. Turned off while in its window,
+  the second map goes back to its window the next time it is shown, also after a restart.
   While the File menu is open, the window is hidden. Whether the second map is in its window, and
   where that desktop window was and how large, are kept in your settings, not in the project; a
   window whose place is off every monitor opens over the main window. Showing the second map again,
