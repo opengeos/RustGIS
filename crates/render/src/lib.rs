@@ -12009,7 +12009,11 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
             return None;
         }
         terrain::walls_layer(map, &terrain.water.as_ref()?.layer)?;
-        let name = terrain.block.as_ref()?.water.as_ref()?.bed.as_deref()?;
+        let block = terrain.block.as_ref()?;
+        if let rustgis_map::view::BlockShape::Polygon { layer, filter } = &block.shape {
+            terrain::Outline::of(map, layer, filter.as_deref())?;
+        }
+        let name = block.water.as_ref()?.bed.as_deref()?;
         let mut named = map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name));
         named.next().filter(|l| l.raster.is_some() && named.next().is_none()).map(|l| l.id)
     });
@@ -18323,6 +18327,11 @@ mod tests {
         let mut without = map.clone();
         without.layers.retain(|l| l.id != lakes);
         assert!(!export_overviews(&mut without, &view, false).iter().any(|(id, _)| *id == bed));
+        // A polygon block whose outline layer was removed draws no block: no bed.
+        let mut missing_outline = map.clone();
+        missing_outline.view.terrain.as_mut().unwrap().block.as_mut().unwrap().shape =
+            rustgis_map::view::BlockShape::Polygon { layer: "missing_outline".into(), filter: None };
+        assert!(!export_overviews(&mut missing_outline, &view, false).iter().any(|(id, _)| *id == bed));
         let flat = View { camera: Camera { pitch: 0.0, ..view.camera }, ..view };
         assert!(export_overviews(&mut map, &flat, false).is_empty(), "a flat view draws no block walls");
         finish.take().unwrap()(Ok((raster, false)));

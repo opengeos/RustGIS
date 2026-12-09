@@ -3880,10 +3880,7 @@ impl RasterLayer {
     }
 }
 
-/// Maps three distinct channels, preferring explicit interpretations, literal descriptions
-/// and the TIFF RGB order before wavelengths. Each wavelength must be in its channel's visible
-/// interval, so infrared bands and additional bands of one colour cannot stand in for another.
-/// Three unlabelled bands keep the conventional RGB order and the existing silent default.
+/// Applies the default RGB band mapping to `style` when `raster` qualifies for one.
 fn default_rgb_style(style: &mut RasterStyle, raster: &Raster, stretch: Stretch, resampling: Resampling) -> Option<NewRgb> {
     // The existing default for a small set of integer classes keeps its categories.
     if matches!(style.renderer, RasterRenderer::UniqueValues { .. }) {
@@ -3897,6 +3894,10 @@ fn default_rgb_style(style: &mut RasterStyle, raster: &Raster, stretch: Stretch,
     Some(if assumed { NewRgb::Assumed(bands) } else { NewRgb::Inactive })
 }
 
+/// Maps three distinct channels, preferring explicit interpretations, literal descriptions
+/// and the TIFF RGB order before wavelengths. Each wavelength must be in its channel's visible
+/// interval, so infrared bands and additional bands of one colour cannot stand in for another.
+/// Three unlabelled bands keep the conventional RGB order and the existing silent default.
 fn default_rgb(raster: &Raster) -> Option<([usize; 3], bool)> {
     use rustgis_data::raster::RgbChannel::{self, Blue, Green, Red};
     let alpha = raster.color.alpha(raster.band_count()).map(|(band, _)| band);

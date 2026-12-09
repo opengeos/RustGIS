@@ -267,12 +267,13 @@ pub(crate) fn ahead(s: &Session, p: &Value) -> Option<crate::cmd::reads::ReadWor
 }
 /// Whether a prepared preview saw a pending image overview that has since landed, so the desktop
 /// read queue should re-run the fit on its worker thread instead of fitting during delivery.
-/// Also checks that `p["image"]` still resolves to the captured layer so a rename/swap cannot
-/// redirect the retry to a different image.
+/// Also checks that `p["layer"]` and `p["image"]` still resolve to the captured layers so a
+/// rename/swap cannot redirect the retry to a different target or image.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn needs_overview_retry(s: &Session, ready: Option<&crate::cmd::reads::Ready>, p: &Value) -> bool {
     ready.filter(|r| r.key == "shapeConversion").and_then(|r| r.value.downcast_ref::<Prepared>()).is_some_and(|a| {
         a.target.current(s)
+            && s.layer_id(p).ok() == Some(a.target.layer)
             && a.result.as_ref().is_err_and(|e| e.ends_with(crate::cmd::raster::OVERVIEW_PENDING))
             && a.image.as_ref().is_some_and(|img| {
                 img.overview_landed(s) && p.get("image").and_then(|image| s.layer_id(&json!({"layer": image})).ok()) == Some(img.layer_id())
@@ -669,6 +670,63 @@ mod tests {
         let err = reads::read_land(&mut s, *kept).unwrap_err();
         std::fs::remove_file(&path).unwrap();
         assert!(err.contains("source changed"), "{err}");
+    }
+
+    /// Renaming the captured target layer and giving its old name to a substitute layer must
+    /// prevent `retry_shape_conversion` from rebuilding a scoped fit against the substitute target.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_renamed_target_selector_does_not_retry_against_a_replacement_layer() {
+        use crate::cmd::reads;
+        use crate::policy::{Call, Effects, Outcome, Revocation, Scope};
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        use std::sync::Arc;
+        struct Live;
+        impl Revocation for Live {
+            fn allows(&self, _: Effects) -> bool {
+                true
+            }
+        }
+        let original = Raster::new(
+            "original",
+            8,
+            6,
+            vec![vec![1.; 48]],
+            GeoTransform { origin_x: 500000., origin_y: 5700000., pixel_width: 2., pixel_height: -3. },
+            Crs::from_epsg(32630).unwrap(),
+            None,
+            ColorHint::Gray,
+            "UInt8",
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-shape-target-rename-{}.tif", std::process::id()));
+        std::fs::write(&path, geotiff::write(&original, 0).unwrap()).unwrap();
+        let frame = Frame::from_grid(&geotiff::read_image_grid(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap()).unwrap();
+        let c = CircleSpec { frame, center: [4., 3.], radius: 1., tolerance: 0.01 };
+        let (mut s, target_a) = ordinary(c.geometry().unwrap());
+        let old_name = s.map().layer(target_a).unwrap().name.clone();
+        let mut finish = None;
+        let layer =
+            rustgis_map::RasterLayer::opening_tiled(path.display().to_string(), original.clone(), false, |done| finish = Some(done));
+        let image_id = s.map_mut().add_raster("Image".to_string(), layer);
+        let p = json!({"layer": old_name, "row": 0, "kind": "circle", "image": image_id});
+        let call = Call::command("edit.previewShapeConversion", p);
+        let scope = Scope::assistant(2275, Arc::new(Live));
+        let Outcome::NeedsApproval(pending) = s.review(&scope, &call) else { panic!("preview needs Files approval") };
+        let work = s.start_scoped_archive_read(scope, &call, Some(pending.allow())).unwrap();
+        let read = work.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+        let mut landed = original;
+        landed.set_embedded_source_revision(rustgis_data::raster::FileRevision::of(&path).unwrap());
+        finish.take().unwrap()(Ok((landed, false)));
+        s.notice_landed_rasters();
+        s.map_mut().layer_mut(target_a).unwrap().name = format!("{old_name} Old");
+        let mut sub = Dataset::new(&old_name, GeometryType::Polygon, vec![]);
+        sub.push(Some(c.geometry().unwrap()), vec![]);
+        s.map_mut().add_dataset(sub);
+        let kept = read.retry_shape_conversion(&mut s).err().expect("must not retry against substitute target");
+        let err = reads::read_land(&mut s, *kept).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.contains("changed") || err.contains("approved"), "{err}");
     }
 
     #[test]
