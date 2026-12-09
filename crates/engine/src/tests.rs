@@ -8561,6 +8561,54 @@ fn a_missing_grid_a_frame_found_is_not_the_next_commands_loss() {
     assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
 }
 
+/// A missing datum grid is a loss of each command whose data goes through it: the full notice
+/// once a session, then a short coded line for each later export, here and in the background, so
+/// each call's own notices hold it. None for an export to a clean system, nor for a view command
+/// on a map drawn through such a system.
+#[test]
+fn a_missing_datum_grid_is_a_loss_of_each_command_converting_through_it() {
+    use crate::cmd::exports::{export_land, export_start};
+    use rustgis_analysis::control::Control;
+    let approximated = |s: &Session, mark| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-grid-per-command-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = world();
+    let mut full = Vec::new();
+    for i in 0..3 {
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &json!({"layer": "Cities", "path": dir.join(format!("cities-{i}.gpkg")), "crs": "EPSG:4267"})).unwrap();
+        let said = approximated(&s, mark);
+        assert_eq!(said.len(), 1, "export {i}: {said:?}");
+        full.push(said[0].starts_with("EPSG:4267: "));
+    }
+    assert_eq!(full, [true, false, false]);
+    let run =
+        export_start(&mut s, "share.exportLayer", &json!({"layer": "Cities", "path": dir.join("later.gpkg"), "crs": "EPSG:4267"})).unwrap();
+    let (mark, started) = (s.notice_mark(), run.started());
+    let wrote = std::thread::spawn(move || run.run(&Control::new())).join().unwrap();
+    export_land(&mut s, started, wrote).unwrap();
+    let said = approximated(&s, mark);
+    assert!(said.len() == 1 && said[0].starts_with("1 coordinate system placed this data"), "{said:?}");
+    let mark = s.notice_mark();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": dir.join("utm.gpkg"), "crs": "EPSG:32617"})).unwrap();
+    assert_eq!(approximated(&s, mark), Vec::<String>::new());
+    // A map in NAD27's UTM: said as it is chosen, then not again by zooming, which draws through it.
+    s.run("map.projection", &json!({"type": "EPSG:26717"})).unwrap();
+    assert!(crate::cmd::share::map_png(&mut s, Some(200.0), Some(150.0), None).unwrap().len() > 100);
+    let mark = s.notice_mark();
+    s.run("map.zoomIn", &json!({})).unwrap();
+    assert!(crate::cmd::share::map_png(&mut s, Some(200.0), Some(150.0), None).unwrap().len() > 100);
+    s.run("map.zoomOut", &json!({})).unwrap();
+    assert_eq!(approximated(&s, mark), Vec::<String>::new());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn custom_projections_switch_keep_scale_query_and_render() {
     let mut s = with_raster();

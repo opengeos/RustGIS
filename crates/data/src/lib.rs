@@ -1394,8 +1394,9 @@ impl Dataset {
     /// not the converted box of their box (which a projection's grid, turned and curved against
     /// longitude/latitude, makes larger). Their box itself while they are longitude/latitude;
     /// a place that can't be converted is left out; empty when its system can't be converted.
+    /// A measure, not data placed: not a missing grid's loss ([`raster::Reprojection::unnoted`]).
     pub fn lonlat_extent_of<'a>(&self, geometries: impl Iterator<Item = &'a Geometry>) -> Extent {
-        let Ok(to) = self.lonlat_conversion() else { return Extent::EMPTY };
+        let Ok(to) = self.lonlat_conversion().map(raster::Reprojection::unnoted) else { return Extent::EMPTY };
         if to.is_identity() {
             return geometries.fold(Extent::EMPTY, |e, g| e.union(&g.extent()));
         }

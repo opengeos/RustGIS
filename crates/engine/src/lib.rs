@@ -2324,7 +2324,10 @@ impl Session {
             let files_before: Vec<String> = self.mbtiles_files().map(str::to_string).collect();
             let history_before = self.history_position();
             let kept_before = self.undo.len() + self.redo.len();
+            // What frames drew since the last command isn't this command's conversion.
+            let _ = rustgis_data::raster::crs::take_converted();
             let res = self.with_unread_bools(source, run);
+            let converted = rustgis_data::raster::crs::take_converted();
             self.beyond_said = None;
             // Whichever command took its last layer away (removed, undone, the project closed):
             // the file can now be moved or replaced, so what was read of it is forgotten too.
@@ -2349,7 +2352,11 @@ impl Session {
             }
             // What the session holds now, for the limits that plan for what is left (#2431).
             self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
-            // And the coordinate systems that needed a missing datum grid, after every command.
+            // And the coordinate systems that needed a missing datum grid, after every command:
+            // those said before again when its data went through them, not when it only drew.
+            if self.converts_data(id) {
+                self.say_grid_loss_again(&converted);
+            }
             self.say_grid_notes();
             self.say_unplaced();
             self.say_public_only_full();
@@ -3679,6 +3686,39 @@ impl Session {
         for notice in self.notices.iter_mut().skip(start) {
             notice.written = true;
         }
+    }
+
+    /// Whether command `id` makes or changes data, whose coordinates a conversion places: one
+    /// that changes the project or writes files, or a plugin's, and not the app's own (`ui.*`),
+    /// nor one that only shows the map (a zoom draws through the same conversions).
+    fn converts_data(&self, id: &str) -> bool {
+        if id.starts_with("ui.") {
+            return false;
+        }
+        id.starts_with(rustgis_plugins::PREFIX)
+            || self.registry.get(id).is_some_and(|spec| spec.changes_project() || spec.effects.contains(policy::Effect::Files))
+    }
+
+    /// Says the loss again for a command whose data went through systems (`converted`, by the
+    /// definitions [`rustgis_data::raster::crs::take_converted`] gives) that a missing datum grid
+    /// was said to place before ([`Self::say_grid_notes`] says each once a session): one short
+    /// coded notice with their count, so a command's own notices (Python's, MCP's, `--strict`)
+    /// hold its loss. A system said first by this command keeps the full notice alone.
+    pub(crate) fn say_grid_loss_again(&mut self, converted: &[String]) {
+        let again = converted
+            .iter()
+            .filter(|def| self.crs_notes_said.contains(def) && rustgis_data::raster::crs::needs_a_missing_grid(def))
+            .count();
+        let template = if again == 1 {
+            "{n} coordinate system placed this data by a less accurate datum transformation, for want of a grid, as said before"
+        } else {
+            "{n} coordinate systems placed this data by a less accurate datum transformation, for want of a grid, as said before"
+        };
+        self.notify_counted(
+            Some(rustgis_data::loss::LossCode::ApproximatedTransformation),
+            template,
+            u32::try_from(again).unwrap_or(u32::MAX),
+        );
     }
 
     /// Says, once per system, that a coordinate system this project uses (a map's projection, a

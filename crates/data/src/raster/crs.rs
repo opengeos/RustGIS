@@ -864,8 +864,8 @@ impl Crs {
     /// system and shared ([`Transformer`] is cheap to clone).
     pub fn transformer(self) -> Result<Transformer, String> {
         match self {
-            Crs::LonLat => Ok(Transformer { kind: Kind::LonLat }),
-            Crs::WebMercator => Ok(Transformer { kind: Kind::Merc }),
+            Crs::LonLat => Ok(Transformer { kind: Kind::LonLat, mark: None }),
+            Crs::WebMercator => Ok(Transformer { kind: Kind::Merc, mark: None }),
             // From terrio-crs's EPSG catalog, as a WKT naming the same system is read: both put a
             // place at the same point, where PROJ 9.8.1 does. A code it can't build goes by its
             // bundled PROJ definition.
@@ -878,15 +878,16 @@ impl Crs {
                         None => transformer_of(def).map_err(|e| format!("EPSG:{c}: {e}"))?,
                     };
                     probe_grid(def, || area_centre(c));
-                    Ok(t)
+                    Ok(t.marked(def))
                 }
                 None => Err(format!("unknown coordinate system EPSG:{c}")),
             },
             _ => {
                 let def = self.custom_def().ok_or("an unknown custom coordinate system")?;
                 wait_for_grids(GridsOf::System(self));
-                note_used(&def.grid_key(), || def.label.clone());
-                def.transformer().map_err(|e| format!("{}: {e}", def.label))
+                let key = def.grid_key();
+                note_used(&key, || def.label.clone());
+                def.transformer().map(|t| t.marked(&key)).map_err(|e| format!("{}: {e}", def.label))
             }
         }
     }
@@ -1183,6 +1184,11 @@ impl DirectPair {
         Some(DirectPair { source, target, from: from.clone(), to: to.clone(), first, built_for, again })
     }
 
+    /// What its notes are kept under ([`pair_key`]), and its conversions noted ([`take_converted`]).
+    pub(crate) fn key(&self) -> &str {
+        &self.first.key
+    }
+
     /// [`DirectOperation::point`], by the operation built for the grids there are now: as first
     /// built until grids arrive (one atomic load), then as built again (a read lock).
     pub(crate) fn point(&self, c: Coord, via: Coord) -> Option<Coord> {
@@ -1277,6 +1283,8 @@ fn build_direct(
         None if to.geographic => 0.05 / to.unit,
         None => 5_000.0,
     };
+    // Where to look, not a conversion of the caller's ([`take_converted`]).
+    let from = from.clone().unnoted();
     let at = [source, target].into_iter().find_map(|crs| area_of_use(crs).and_then(|c| from.from_lonlat(c)));
     let grids = at.and_then(|c| op.best_operation_grids_at(c.x, c.y, 0.0).ok()).unwrap_or_default();
     if grids.iter().any(|g| !g.available && !g.optional) {
@@ -2317,6 +2325,68 @@ pub fn take_used() -> Vec<(String, String)> {
     USED.try_with(|u| u.borrow_mut().drain().collect()).unwrap_or_default()
 }
 
+/// The systems (and direct operations between two) coordinates went through since a thread last
+/// looked ([`take_converted`]), by the key [`note_used`] notes them under: shared with the
+/// transformers that thread asked for, which note into it from whichever thread converts.
+#[derive(Default, Debug)]
+struct Converted {
+    /// How many times the thread has looked: a mark notes its system again after each.
+    looked: std::sync::atomic::AtomicU64,
+    keys: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+thread_local! {
+    static CONVERTED: std::sync::Arc<Converted> = std::sync::Arc::default();
+}
+
+/// A transformer's note of the conversions made through it, for the thread that asked for it
+/// ([`take_converted`]): once between two looks, so a place converted costs two atomic loads.
+#[derive(Debug)]
+pub(crate) struct ConvertMark {
+    key: String,
+    into: std::sync::Arc<Converted>,
+    /// The look it last noted for.
+    noted: std::sync::atomic::AtomicU64,
+}
+
+impl ConvertMark {
+    pub(crate) fn new(key: &str) -> Option<std::sync::Arc<ConvertMark>> {
+        CONVERTED
+            .try_with(|into| {
+                std::sync::Arc::new(ConvertMark {
+                    key: key.to_string(),
+                    into: into.clone(),
+                    noted: std::sync::atomic::AtomicU64::new(u64::MAX),
+                })
+            })
+            .ok()
+    }
+
+    pub(crate) fn hit(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let looked = self.into.looked.load(Relaxed);
+        if self.noted.load(Relaxed) != looked && self.noted.swap(looked, Relaxed) != looked {
+            // Without a limit: one key per system converted through between two looks.
+            self.into.keys.lock().unwrap_or_else(|e| e.into_inner()).insert(self.key.clone());
+        }
+    }
+}
+
+/// The systems, by [`note_used`]'s key, that coordinates went through since this thread last
+/// looked, by the transformers it asked for ([`Crs::transformer`], [`Crs::to`]), on whichever
+/// thread they converted: what a command converted, where [`take_used`] gives what it asked for
+/// (an export in its layer's own system asks for the system and converts nothing).
+pub fn take_converted() -> Vec<String> {
+    CONVERTED
+        .try_with(|c| {
+            let keys: Vec<String> = c.keys.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+            // After taking them: a conversion between the two is noted again after this look.
+            c.looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            keys
+        })
+        .unwrap_or_default()
+}
+
 /// [`grid_note`] for a PROJ definition (a map's projection), called `label`.
 pub fn grid_note_of(def: &str, label: &str) -> Option<String> {
     needs_a_missing_grid(def).then(|| grid_notes_text(1, label))
@@ -2330,7 +2400,7 @@ pub fn needs_a_missing_grid(def: &str) -> bool {
     let codes: Vec<String> = epsg_codes_of(def).into_iter().map(|c| format!("EPSG {c}")).collect();
     let map = built().lock().unwrap_or_else(|e| e.into_inner());
     for key in std::iter::once(def).chain(codes.iter().map(String::as_str)) {
-        if let Some(Ok(Transformer { kind: Kind::Terrio(live) })) = map.get(key) {
+        if let Some(Ok(Transformer { kind: Kind::Terrio(live), .. })) = map.get(key) {
             let t = live.peek();
             let _ = FLUSHING.try_with(|l| *l.borrow_mut() = Some(key.to_string()));
             t.to_lonlat.flush_warnings();
@@ -2362,6 +2432,9 @@ const EDGE_NUDGES: [f64; 4] = [1e-9, 1e-8, 1e-7, 1e-6];
 #[derive(Clone)]
 pub struct Transformer {
     kind: Kind,
+    /// What notes a conversion through it for the thread that asked for it ([`take_converted`]):
+    /// set on those [`Crs::transformer`] gives, not on those kept for the run.
+    mark: Option<std::sync::Arc<ConvertMark>>,
 }
 
 impl std::fmt::Debug for Transformer {
@@ -2432,17 +2505,41 @@ impl Transformer {
             wraps,
             eck4,
         };
-        Ok(Transformer { kind: Kind::Terrio(std::sync::Arc::new(Live::new(None, grid_generation(), std::sync::Arc::new(t)))) })
+        Ok(Transformer { kind: Kind::Terrio(std::sync::Arc::new(Live::new(None, grid_generation(), std::sync::Arc::new(t)))), mark: None })
     }
 
     /// This transformer, built again under `key` ([`built`]'s) when datum grids arrive after
     /// `generation`, the one it was built for.
     fn keyed(self, key: &str, generation: u64) -> Transformer {
         match self.kind {
-            Kind::Terrio(live) if live.key.is_none() => {
-                Transformer { kind: Kind::Terrio(std::sync::Arc::new(Live::new(Some(key.to_string()), generation, live.peek()))) }
-            }
-            kind => Transformer { kind },
+            Kind::Terrio(live) if live.key.is_none() => Transformer {
+                kind: Kind::Terrio(std::sync::Arc::new(Live::new(Some(key.to_string()), generation, live.peek()))),
+                mark: self.mark,
+            },
+            kind => Transformer { kind, mark: self.mark },
+        }
+    }
+
+    /// This transformer, noting each conversion through it under `key` (its system's, as
+    /// [`note_used`] notes it) for the thread asking for it now ([`take_converted`]).
+    fn marked(mut self, key: &str) -> Transformer {
+        if matches!(self.kind, Kind::Terrio(_)) {
+            self.mark = ConvertMark::new(key);
+        }
+        self
+    }
+
+    /// This transformer, its conversions not noted ([`take_converted`]): for one that measures
+    /// (an extent, a count) rather than placing the data a command makes or writes.
+    pub(crate) fn unnoted(mut self) -> Transformer {
+        self.mark = None;
+        self
+    }
+
+    /// Notes a conversion through it ([`take_converted`]).
+    fn converted(&self) {
+        if let Some(mark) = &self.mark {
+            mark.hit();
         }
     }
 
@@ -2460,6 +2557,7 @@ impl Transformer {
             Kind::LonLat => c,
             Kind::Merc => merc_to_lonlat(c),
             Kind::Terrio(live) => {
+                self.converted();
                 let t = live.now();
                 // A latitude past a pole is no place (terrio-crs would fold it back to one): past
                 // 90°, in the system's unit (100 grads).
@@ -2543,6 +2641,7 @@ impl Transformer {
                 if !c.is_finite() || c.y.abs() > 90.0 + 1e-9 {
                     return None;
                 }
+                self.converted();
                 let (x, y) = live.now().from_lonlat.transform(c.x, c.y).ok()?;
                 Coord::new(x, y)
             }
