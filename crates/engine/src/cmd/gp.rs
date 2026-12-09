@@ -1372,6 +1372,9 @@ struct MapInputs<'a> {
     /// Import warnings from local file inputs, kept in the tool result and history.
     messages: Vec<String>,
     losses: Vec<LossMessage>,
+    /// A suite tool's inputs ([`Tiled::ByPath`]): a preview's file is given by its path while its
+    /// overview is still being read (or never landed), never its empty stand-in.
+    by_path: bool,
     /// Raster layers read in place from a file on this computer, read again from it for the run
     /// ([`tiled_inputs`]), by lowercase name.
     rasters: std::collections::HashMap<String, std::sync::Arc<rustgis_data::raster::Raster>>,
@@ -1576,6 +1579,7 @@ fn inputs_of<'a>(
         (std::collections::HashMap::new(), Vec::new())
     };
     Ok(MapInputs {
+        by_path: tiled == Tiled::ByPath,
         snap,
         rows,
         loaded: full,
@@ -2795,8 +2799,11 @@ impl Inputs for MapInputs<'_> {
         // A layer that is part of its file (its subdataset: a PDF's layer or page, a NetCDF
         // variable) is given as its pixels: a tool given the file reads it whole (#3442).
         let whole = rl.subdataset.is_none();
+        // A suite tool stages a file read in place by its path: a preview without its overview
+        // gives its header's grid for what the tool checks of it (its coordinates), not pixels.
+        let staged = || rl.drawing_grid().map(std::sync::Arc::as_ref).filter(|_| self.by_path && rl.tiled && whole && rl.path.is_some());
         Some(RasterInput {
-            raster: read.or(rl.data.as_deref())?,
+            raster: read.or(rl.data.as_deref()).or_else(staged)?,
             path: rl.path.as_deref().filter(|_| whole),
             embedded: rl.embedded.as_deref().filter(|_| whole).map(|b| (rl.file_name.as_deref().unwrap_or("raster.tif"), b.as_slice())),
         })
@@ -8688,6 +8695,23 @@ mod raster_input_tests {
             assert_eq!(upload.embedded.is_some(), whole, "upload {id}");
             assert_eq!((file.raster.width, upload.raster.width), (2, 2));
         }
+    }
+
+    /// A suite tool stages a preview's file by its path while its overview is still being read,
+    /// never its empty stand-in; a run that reads pixels is given nothing in its place.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_suite_tool_is_given_a_previews_file_by_its_path() {
+        let gt = rustgis_data::raster::GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let gray = rustgis_data::raster::ColorHint::Gray;
+        let grid = rustgis_data::raster::Raster::new("grid", 1, 1, vec![vec![f32::NAN]], gt, Crs::LonLat, None, gray, "Float32").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        let layer = rustgis_map::raster::RasterLayer::opening_tiled("/data/preview.tif".into(), grid, false, |_| {});
+        s.map_mut().add_raster("preview".to_string(), layer);
+        let inputs = map_inputs(&s, None, &json!({}), Tiled::ByPath).unwrap();
+        assert_eq!(inputs.raster("preview").and_then(|r| r.path), Some("/data/preview.tif"));
+        let inputs = map_inputs(&s, None, &json!({}), Tiled::Overview).unwrap();
+        assert!(inputs.raster("preview").is_none());
     }
 }
 

@@ -241,7 +241,7 @@ pub(crate) fn curve_file(s: &Session, p: &Value) -> Result<(String, Vec<u8>), St
 /// (`tiles`) while another layer is active, or the one picked in the Layers pane. Which, and
 /// why none, is said by the export itself once tile layers are there.
 fn need_exportable(s: &Session) -> Option<&'static str> {
-    if s.active_layer.and_then(|id| s.map().layer(id)).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.has_pending_preview()) {
+    if s.active_layer.and_then(|id| s.map().layer(id)).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.overview_reading()) {
         return None;
     }
     need_raster(s).filter(|_| s.map().tiles.is_empty())
@@ -1224,6 +1224,9 @@ pub(crate) fn read_raster(path: &str, page: Option<&str>, scan: bool, scaled: bo
                 }
                 Err(error) => {
                     rustgis_data::progress::check().map_err(|error| error.to_string())?;
+                    if cog::local_revision_changed(&error) {
+                        return Err(error);
+                    }
                     Some(AdmissionRefusal::PreviewGrid(error))
                 }
             },
@@ -2834,17 +2837,24 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     {
         return Err(why.replace("a raster layer", "a raster or tile layer"));
     }
+    // An overview still being read, a preview's or a web address's, is waited for on the worker.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(layer) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).and_then(|l| l.raster.as_ref())
-        && let Some(grid) = layer.drawing_grid().filter(|_| layer.has_pending_preview())
+        && layer.overview_reading()
     {
-        let bi = band(p, "band", grid)?.unwrap_or(0);
+        // A preview's grid knows its bands now; a web address's are known once its overview lands.
+        let given = layer.drawing_grid().map(|grid| band(p, "band", grid)).transpose()?;
+        let params = p.clone();
         let cog = b(p, "cog") == Some(true);
         let download = s.download_room()?;
         let mut layer = layer.clone();
         return Ok(Box::new(move || {
             let raster = layer.wait_for_overview()?;
-            export_pixels(&raster, bi, cog, &path, download)
+            let bi = match given {
+                Some(bi) => bi,
+                None => band(&params, "band", &raster)?,
+            };
+            export_pixels(&raster, bi.unwrap_or(0), cog, &path, download)
         }));
     }
     let (id, r) = get(s, p)?;
@@ -3063,9 +3073,13 @@ pub(super) fn covers_point(s: &Session, layer: &rustgis_map::Layer, point: rustg
         return grid.pixel_at(point).is_some();
     }
     let Some(path) = raster.path.as_deref().filter(|_| raster.reads_in_place() && raster.is_reading()) else { return false };
-    let address = crate::service_logins::fetch_url(s.web_logins.is_anonymous() || layer.anonymous || raster.anonymous, path);
-    cog::info_landed(&address)
-        .and_then(|info| cog::raster::display_grid(&address, &info, raster.scaled).ok())
+    // The grid the map draws it with, kept on the layer once its header landed (made here if the
+    // map hasn't drawn it yet).
+    raster
+        .header_grid(|| {
+            let address = crate::service_logins::fetch_url(s.web_logins.is_anonymous() || layer.anonymous || raster.anonymous, path);
+            cog::info_landed(&address).and_then(|info| cog::raster::display_grid(&address, &info, raster.scaled).ok())
+        })
         .is_some_and(|grid| grid.pixel_at(point).is_some())
 }
 

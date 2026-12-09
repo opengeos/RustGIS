@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rustgis_data::raster::{ColorHint, Raster};
 use web_time::Instant;
 
-use super::{AT_ONCE, BUDGET, Bands, Info, RETRY, TileState, fetch_all, get_tile, split, tiles, with_info};
+use super::{AT_ONCE, BUDGET, Bands, Info, RETRY, TileState, get_tile, split, tiles, with_info};
 
 /// The most samples (every band) of the overview a layer holds.
 pub const OVERVIEW_SAMPLES: usize = if cfg!(target_arch = "wasm32") { 1 << 20 } else { 2 << 20 };
@@ -95,6 +95,12 @@ pub fn local_overview_choice(info: &Info) -> Result<usize, OverviewRefusal> {
 /// The raster says it is an overview of the full image when it is one.
 pub fn overview(url: &str, done: Box<dyn FnOnce(Result<Raster, String>) + Send>) {
     let file = split(url).0.to_string();
+    // The read's Cancel (a layer's overview read installs one as it starts it), looked at before
+    // each batch of tiles: the header may land later, on another thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    let probe = rustgis_data::progress::current();
+    #[cfg(target_arch = "wasm32")]
+    let probe: Option<Arc<dyn rustgis_data::progress::Probe>> = None;
     #[cfg(not(target_arch = "wasm32"))]
     if super::is_local_file(&file) {
         return local_overview(file, done);
@@ -103,7 +109,7 @@ pub fn overview(url: &str, done: Box<dyn FnOnce(Result<Raster, String>) + Send>)
     with_info(
         &file,
         Box::new(move |r| match r {
-            Ok(info) => read_overview(info, f, done),
+            Ok(info) => read_overview(info, f, probe, done),
             Err(e) => done(Err(e)),
         }),
     );
@@ -289,7 +295,12 @@ fn overview_error(info: &Info, reason: OverviewRefusal) -> String {
 
 /// Reads the level a layer holds ([`overview_level`]), every band, its tiles asked for together,
 /// as a raster with what the header says of it. The shared cache verifies remote ranges.
-fn read_overview(info: Arc<Info>, url: String, done: Box<dyn FnOnce(Result<Raster, String>) + Send>) {
+fn read_overview(
+    info: Arc<Info>,
+    url: String,
+    probe: Option<Arc<dyn rustgis_data::progress::Probe>>,
+    done: Box<dyn FnOnce(Result<Raster, String>) + Send>,
+) {
     let level = match overview_choice(&info) {
         Ok(level) => level,
         Err(reason) => {
@@ -309,12 +320,13 @@ fn read_overview(info: Arc<Info>, url: String, done: Box<dyn FnOnce(Result<Raste
     };
     let (w, h) = (l.width, l.height);
     let i = info.clone();
-    fetch_all(
+    let stop = probe.map(|probe| -> super::Stop { Arc::new(move || probe.cancelled()) });
+    super::fetch_all_until(
         info,
         url.clone(),
         level,
         (0..n).collect(),
-        None,
+        stop,
         Box::new(move |r| {
             done(r.and_then(|got| {
                 let (data, _) = assemble(&i, level, (0, w), (0, h), &bands, |c| got.get(c as usize).cloned());
@@ -1088,7 +1100,7 @@ mod tests {
         const STOPPED: &str = "the scan for overviews stopped at 32 levels: later images aren't read";
         info.layout.lost.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedOverLimit, STOPPED));
         let (tx, rx) = std::sync::mpsc::channel();
-        read_overview(Arc::new(info), "scan-limited.tif".to_string(), Box::new(move |r| tx.send(r).unwrap()));
+        read_overview(Arc::new(info), "scan-limited.tif".to_string(), None, Box::new(move |r| tx.send(r).unwrap()));
         let error = rx.try_recv().unwrap().unwrap_err();
         assert!(error.contains(STOPPED), "{error}");
     }

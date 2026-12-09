@@ -11905,6 +11905,10 @@ fn wait_for_cast_shadows(map: &Map, view: &View) {
 /// An export needs overview pixels for its value masks and terrain even if their layers
 /// are hidden. Preserve the reason for any missing pixels instead of drawing without them.
 fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)> {
+    // Most exports hold every raster's pixels: nothing to wait for or say, so no sets are built.
+    if !map.layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.data.is_none() && (r.reads_in_place() || r.error.is_some()))) {
+        return Vec::new();
+    }
     let mut camera = view.camera;
     camera.bearing = rustgis_map::camera::normalize_bearing(camera.bearing);
     camera.pitch = rustgis_map::camera::normalize_pitch(camera.pitch);

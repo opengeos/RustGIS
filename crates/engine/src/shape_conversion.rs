@@ -272,7 +272,12 @@ pub(crate) fn preview(s: &mut Session, p: &Value) -> CmdResult {
         if !a.target.current(s) || !a.dataset.features.shares(&l.dataset.features) || a.target.row != t.row {
             return Err("source changed during fitting; preview again".into());
         }
-        a.result?
+        match a.result {
+            // Read while the image's overview was still being read: fitted again now, in case it
+            // has landed since (still reading, it says so again).
+            Err(e) if e == crate::cmd::raster::OVERVIEW_PENDING => gather(&l.dataset, t, source(s, p)?.as_ref(), p)?,
+            result => result?,
+        }
     } else {
         gather(&s.map().layer(t.layer).ok_or("no layer")?.dataset, t, source(s, p)?.as_ref(), p)?
     };
@@ -548,6 +553,48 @@ mod tests {
                 assert!(s.circle_spec(id, 0).is_none());
             }
         }
+    }
+
+    /// A preview fitted ahead while its image's overview was still being read is fitted again when
+    /// it lands before the preview is taken, not refused with the stale "still being read".
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_shape_read_ahead_before_its_images_overview_landed_is_fitted_again() {
+        use crate::cmd::reads;
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let original = Raster::new(
+            "original",
+            8,
+            6,
+            vec![vec![1.; 48]],
+            GeoTransform { origin_x: 500000., origin_y: 5700000., pixel_width: 2., pixel_height: -3. },
+            Crs::from_epsg(32630).unwrap(),
+            None,
+            ColorHint::Gray,
+            "UInt8",
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-shape-preview-{}.tif", std::process::id()));
+        std::fs::write(&path, geotiff::write(&original, 0).unwrap()).unwrap();
+        let frame = Frame::from_grid(&geotiff::read_image_grid(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap()).unwrap();
+        let c = CircleSpec { frame, center: [4., 3.], radius: 1., tolerance: 0.01 };
+        let (mut s, id) = ordinary(c.geometry().unwrap());
+        let mut finish = None;
+        let layer =
+            rustgis_map::RasterLayer::opening_tiled(path.display().to_string(), original.clone(), false, |done| finish = Some(done));
+        let image = s.map_mut().add_raster("Image".to_string(), layer);
+        let p = json!({"layer": id, "row": 0, "kind": "circle", "image": image});
+        let work = reads::read_ahead(&mut s, "edit.previewShapeConversion", &p).unwrap();
+        let read = work.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+        // Landed as a read of the file does, with the file revision the original grid checks.
+        let mut landed = original;
+        landed.set_embedded_source_revision(rustgis_data::raster::FileRevision::of(&path).unwrap());
+        finish.take().unwrap()(Ok((landed, false)));
+        s.notice_landed_rasters();
+        assert!(s.map().layer(image).unwrap().raster.as_ref().unwrap().data.is_some());
+        let proposal = reads::read_land(&mut s, read);
+        std::fs::remove_file(&path).unwrap();
+        assert!(proposal.as_ref().is_ok_and(|p| p.get("shape").is_some()), "{proposal:?}");
     }
 
     #[test]

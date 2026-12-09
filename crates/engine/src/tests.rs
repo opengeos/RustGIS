@@ -39508,6 +39508,53 @@ fn value_readers_say_a_cogs_overview_is_still_being_read() {
     assert!(profile.contains(pending), "{profile}");
 }
 
+/// Export Raster waits for a web address's overview still being read, as for a preview's, rather
+/// than refusing it.
+#[test]
+fn export_raster_waits_for_a_cogs_overview() {
+    let (base, _) = serve_ranges(rustgis_data::raster::cog::example(512, 256));
+    let url = format!("{base}/scene.tif");
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    let added = crate::cmd::layer::add_cog(&mut s, &json!({"name": "Scene"}), &url, true).unwrap();
+    let id = added["layer"].as_u64().unwrap() as u32;
+    let raster = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    assert!(raster.overview_reading() && raster.drawing_grid().is_none());
+    let path = std::env::temp_dir().join(format!("rustgis-export-cog-{}.tif", std::process::id()));
+    let wrote = s.run("share.exportRaster", &json!({"layer": id, "path": path.display().to_string()}));
+    let written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    std::fs::remove_file(&path).ok();
+    wrote.unwrap();
+    assert!(written > 0);
+}
+
+/// Cancel stops a web address's overview read asking for its tiles: the batches after it aren't
+/// asked for (before, every tile was read and the result then thrown away).
+#[test]
+fn cancel_stops_a_cogs_overview_asking_for_tiles() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // 640 pixels a side in 16-pixel tiles: its 320-pixel overview is 400 tiles, two batches of
+    // them, 409,600 bytes in four bands.
+    let gate = std::sync::Arc::new(AtomicBool::new(false));
+    let file = example_with(&Example { size: 640, tile: 16, bands: 4, ..Example::default() });
+    let (base, sent) = serve_gated(file, true, Some(gate.clone()));
+    let url = format!("{base}/scene.tif");
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    let added = crate::cmd::layer::add_cog(&mut s, &json!({"name": "Scene"}), &url, false).unwrap();
+    let id = added["layer"].as_u64().unwrap() as u32;
+    let rl = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+    assert!(rl.overview_progress().is_some(), "a web address's overview read offers Cancel");
+    rl.cancel_overview();
+    gate.store(true, Ordering::Relaxed);
+    let error = rl.wait_for_overview().unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    // Its header only, not the overview's tiles.
+    let sent = sent.load(Ordering::Relaxed);
+    assert!(sent < 200_000, "{sent} bytes sent after Cancel");
+}
+
 /// A raster layer read in place whose read can't start (a project edited by hand keeps an address
 /// that can't be read) says so once, and a repair of the project (a layer file added, maps
 /// imported) leaves it as it is: not started over, not said again.
