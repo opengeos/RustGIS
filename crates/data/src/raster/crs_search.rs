@@ -113,15 +113,15 @@ fn words_of(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
 
-/// The parts of `text` between its `;`, not counting a `;` inside parentheses (`South America
-/// (Aruba; Bonaire) between …` is one).
-fn parts(text: &str) -> Vec<&str> {
+/// The parts of `text` between its `sep`, not counting one inside parentheses (`South America
+/// (Aruba; Bonaire) between …` is one part of `;`).
+fn parts(text: &str, sep: char) -> Vec<&str> {
     let (mut out, mut depth, mut start) = (Vec::new(), 0usize, 0);
     for (i, c) in text.char_indices() {
         match c {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
-            ';' if depth == 0 => {
+            c if c == sep && depth == 0 => {
                 out.push(&text[start..i]);
                 start = i + 1;
             }
@@ -162,7 +162,11 @@ fn read_places<'a>(parts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
 
 /// Whether `p` is one place's name: no list, degrees, colon or `;` in it, and its parentheses close.
 fn is_place(p: &str) -> bool {
-    !p.is_empty() && !p.contains([',', '°', ':', ';']) && !p.contains(". ") && p.matches('(').count() == p.matches(')').count()
+    !p.is_empty()
+        && parts(p, ',').len() == 1
+        && !p.contains(['°', ':', ';'])
+        && !p.contains(". ")
+        && p.matches('(').count() == p.matches(')').count()
 }
 
 /// The place `text` names once its description is cut: `Canada between 66°W and 60°W` is `Canada`.
@@ -193,14 +197,14 @@ pub fn area_places(area: &str) -> Vec<String> {
         return place_of(head).into_iter().collect();
     }
     let mut out = Vec::new();
-    for place in read_places(parts(area)) {
+    for place in read_places(parts(area, ';')) {
         if let Some(p) = place_of(&place) {
             out.push(p);
             continue;
         }
         // A list: each comma or sentence piece is a known place, or `X and Y` of two.
-        let chunks: Vec<&str> = place
-            .split(',')
+        let chunks: Vec<&str> = parts(&place, ',')
+            .into_iter()
             .flat_map(|c| c.split(". "))
             .map(|c| c.trim().trim_start_matches("and ").trim())
             .filter(|c| !c.is_empty())
@@ -240,9 +244,9 @@ fn description_start(text: &str) -> Option<usize> {
     const WORDS: [&str; 8] = ["between", "west of", "east of", "north of", "south of", "onshore", "offshore", "including"];
     // ASCII lower case keeps every byte where it was, so an index of one is an index of the other.
     let lower = text.to_ascii_lowercase();
-    let word_at = |i: usize| {
-        (i == 0 || lower.as_bytes()[i - 1] == b' ')
-            && WORDS.iter().any(|w| lower[i..].starts_with(w) && !lower[i + w.len()..].starts_with(|c: char| c.is_alphanumeric()))
+    let word_at = |text: &str, i: usize| {
+        (i == 0 || text.as_bytes()[i - 1] == b' ')
+            && WORDS.iter().any(|w| text[i..].starts_with(w) && !text[i + w.len()..].starts_with(|c: char| c.is_alphanumeric()))
     };
     let mut depth = 0usize;
     for (i, c) in lower.char_indices() {
@@ -254,14 +258,14 @@ fn description_start(text: &str) -> Option<usize> {
                 if depth == 0
                     && i > 0
                     && lower.as_bytes()[i - 1] == b' '
-                    && (inside.contains(['°', ';']) || description_start(inside).is_some())
+                    && (inside.contains(['°', ';']) || inside.char_indices().any(|(j, _)| word_at(inside, j)))
                 {
                     return Some(before);
                 }
                 depth += 1;
             }
             ')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && word_at(i) => return Some(before),
+            _ if depth == 0 && word_at(&lower, i) => return Some(before),
             _ => {}
         }
     }
@@ -450,6 +454,7 @@ mod tests {
             ["Ecuador"]
         );
         assert_eq!(area_places("Cocos (Keeling) Islands."), ["Cocos (Keeling) Islands"]);
+        assert_eq!(area_places("Cocos (Keeling, Christmas) Islands."), ["Cocos (Keeling, Christmas) Islands"]);
         // A list whose every piece names a place of its own somewhere else; «Taiwan, Republic of China» is not one.
         assert_eq!(area_places("Bahrain, Kuwait and Saudi Arabia."), ["Bahrain", "Kuwait", "Saudi Arabia"]);
         assert_eq!(area_places("Eritrea. Ethiopia."), ["Eritrea", "Ethiopia"]);
@@ -467,7 +472,12 @@ mod tests {
         assert_eq!(description_start("Côte d'Ivoire onshore"), Some("Côte d'Ivoire".len()));
         assert_eq!(description_start("Spain (including the Canary Islands)"), Some(5), "a parenthesis holding one");
         assert_eq!(description_start("Cocos (Keeling) Islands"), None);
-        assert_eq!(parts("A (b; c) d; e"), ["A (b; c) d", " e"]);
+        assert_eq!(parts("A (b; c) d; e", ';'), ["A (b; c) d", " e"]);
+        assert_eq!(parts("A (b, c) d, e", ','), ["A (b, c) d", " e"]);
+        // Nested parentheses cost one pass, not one level of recursion each.
+        let deep = "a (".repeat(50_000);
+        assert_eq!(description_start(&deep), None);
+        assert!(area_places(&deep).is_empty());
         // The search keeps reading every `;`, so a country typed still ranks: `bonaire` is a place of this area.
         assert_eq!(
             places("South America (Aruba; Bonaire; Venezuela) between 72°W and 66°W, onshore."),
