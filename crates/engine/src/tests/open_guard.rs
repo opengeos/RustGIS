@@ -831,69 +831,81 @@ fn open_guard_leaves_a_tiled_raster_swapped_after_admission_out_of_a_package() {
     assert!(rl.embedded.is_none() && rl.path.is_some(), "left linked by its path");
 }
 
-/// A suite tool, which opens the file in a process of its own: checked before it's staged.
+/// A suite tool (`geolibre`) with a raster input, an input of several files it takes as text, and
+/// a text option: what its staging (`gp::tiled_inputs`) makes of `p`.
+#[cfg(feature = "geolibre")]
+fn suite_staged(s: &Session, p: Value) -> Result<usize, String> {
+    crate::cmd::gp::external_load_manifests(
+        &json!([{"id": "staging", "display_name": "Staging", "params": [
+            {"name": "raster", "io_role": "input", "data_kind": "raster"},
+            {"name": "files", "io_role": "input", "data_kind": "file", "schema": {"cardinality": "many"}},
+            {"name": "expression", "data_kind": "string"},
+            {"name": "output", "io_role": "output", "data_kind": "raster"}
+        ]}])
+        .to_string(),
+    )
+    .unwrap();
+    let spec = rustgis_analysis::tool("geolibre:staging").unwrap();
+    let tiled = crate::cmd::gp::Tiled::ByPath;
+    crate::cmd::gp::tiled_inputs(s.map(), Some(spec), &p, tiled, &mut Vec::new(), &mut Vec::new(), &mut Vec::new()).map(|r| r.len())
+}
+
+/// A suite tool, which opens the file in a process of its own: checked before it's staged, in each
+/// way the suite reads a layer's name (`rustgis_analysis::layer_list`): one of several separated by
+/// `;`, padded, or in an array, for a raster input or one of several files it takes as text.
+#[cfg(feature = "geolibre")]
 #[test]
 fn open_guard_refuses_a_tiled_raster_staged_for_a_suite_tool_after_it_was_swapped() {
     if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_staged_for_a_suite_tool_after_it_was_swapped") {
         return;
     }
     let (s, swap, _held) = later("later-suite");
-    let spec = rustgis_analysis::tool("zonalStats").unwrap();
-    let p = json!({"raster": "checks", "polygons": "zone"});
-    let staged = crate::cmd::gp::tiled_inputs(
-        s.map(),
-        Some(spec),
-        &p,
-        crate::cmd::gp::Tiled::ByPath,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-    );
-    assert!(staged.as_ref().err().is_some_and(|e| e.contains(&swap.refusal(YOURSELF))), "{:?}", staged.map(|r| r.len()));
-    // A suite tool's input of several files, which it takes as text (`geolibre`), stages a layer it
-    // names by its path all the same.
-    static FILES: [rustgis_analysis::ParamSpec; 1] = [rustgis_analysis::ParamSpec {
-        name: "files",
-        label: "Files",
-        kind: rustgis_analysis::ParamKind::Text,
-        required: true,
-        default: "",
-        help: "",
-    }];
-    fn unrun(_: &dyn rustgis_analysis::Inputs, _: &Value) -> Result<rustgis_analysis::ToolResult, String> {
-        Err("not run".into())
+    let staged: Vec<_> = [
+        json!({"raster": "checks"}),
+        json!({"raster": "zone; checks"}),
+        json!({"raster": [" checks "]}),
+        json!({"files": "zone;checks"}),
+        json!({"files": [" checks "]}),
+    ]
+    .into_iter()
+    .map(|p| (suite_staged(&s, p.clone()), p))
+    .filter(|(staged, _)| !staged.as_ref().is_err_and(|e| e.contains(&swap.refusal(YOURSELF))))
+    .collect();
+    assert!(staged.is_empty(), "{staged:?}");
+}
+
+/// A suite tool whose tools were loaded again since it was found is refused: the names its staging
+/// checks are those of the load it came from, which the suite's metadata no longer is.
+#[cfg(feature = "geolibre")]
+#[test]
+fn open_guard_refuses_a_suite_tool_from_an_earlier_load() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_suite_tool_from_an_earlier_load") {
+        return;
     }
-    let suite = rustgis_analysis::ToolSpec { id: "suite", name: "Suite", toolbox: "Suite", summary: "", params: &FILES, run: unrun };
-    let staged = crate::cmd::gp::tiled_inputs(
-        s.map(),
-        Some(&suite),
-        &json!({"files": "zone;checks"}),
-        crate::cmd::gp::Tiled::ByPath,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-    );
-    assert!(staged.as_ref().err().is_some_and(|e| e.contains(&swap.refusal(YOURSELF))), "{:?}", staged.map(|r| r.len()));
-    // Its output's name, text too, names no layer it reads: one named after the layer is no refusal.
-    static OUTPUT: [rustgis_analysis::ParamSpec; 1] = [rustgis_analysis::ParamSpec {
-        name: "output",
-        label: "Output Name",
-        kind: rustgis_analysis::ParamKind::Text,
-        required: false,
-        default: "",
-        help: "",
-    }];
-    let named = rustgis_analysis::ToolSpec { params: &OUTPUT, ..suite };
-    let staged = crate::cmd::gp::tiled_inputs(
-        s.map(),
-        Some(&named),
-        &json!({"output": "checks"}),
-        crate::cmd::gp::Tiled::ByPath,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-    );
-    assert!(staged.is_ok(), "{:?}", staged.err());
+    let (s, _swap, _held) = later("later-suite-reload");
+    suite_staged(&s, json!({"expression": "checks"})).unwrap();
+    let earlier = rustgis_analysis::tool("geolibre:staging").unwrap();
+    suite_staged(&s, json!({"expression": "checks"})).unwrap();
+    let tiled = crate::cmd::gp::Tiled::ByPath;
+    let staged = crate::cmd::gp::tiled_inputs(s.map(), Some(earlier), &json!({}), tiled, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
+    assert!(staged.as_ref().is_err_and(|e| e.contains("different loads")), "{:?}", staged.map(|r| r.len()));
+}
+
+/// A suite tool's text option, and its output's name, name no layer it stages: one equal to the
+/// swapped layer's name is no refusal.
+#[cfg(feature = "geolibre")]
+#[test]
+fn open_guard_leaves_a_suite_tools_text_option_named_after_a_swapped_raster() {
+    if isolate_process_test("tests::open_guard::open_guard_leaves_a_suite_tools_text_option_named_after_a_swapped_raster") {
+        return;
+    }
+    let (s, _swap, _held) = later("later-suite-option");
+    let refused: Vec<_> = [json!({"expression": "checks"}), json!({"expression": "zone;checks"}), json!({"output": "checks"})]
+        .into_iter()
+        .map(|p| (suite_staged(&s, p.clone()), p))
+        .filter(|(staged, _)| staged.is_err())
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
 }
 
 /// The same file, added by `run` (the assistant at Full access, or the user) at the size held
@@ -914,16 +926,12 @@ fn whole_added_then_swapped(test: &str, run: impl FnOnce(&mut Session, &Swap) ->
 fn packaged_and_staged(s: &Session) -> (bool, Option<String>) {
     let layer = s.map().layer_by_name("checks").unwrap().clone();
     let embedded = crate::cmd::items::embed_layer(layer, &mut crate::cmd::items::MAX_EMBED.clone()).raster.unwrap().embedded.is_some();
-    let staged = crate::cmd::gp::tiled_inputs(
-        s.map(),
-        rustgis_analysis::tool("zonalStats"),
-        &json!({"raster": "checks", "polygons": "zone"}),
-        crate::cmd::gp::Tiled::ByPath,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-    );
-    (embedded, staged.err())
+    #[cfg(feature = "geolibre")]
+    let staged = suite_staged(s, json!({"raster": "checks"})).err();
+    // Without the suite, nothing is staged.
+    #[cfg(not(feature = "geolibre"))]
+    let staged = None;
+    (embedded, staged)
 }
 
 /// A raster the assistant added held whole, its file swapped after: a package leaves it linked by
@@ -936,7 +944,7 @@ fn open_guard_refuses_a_raster_held_whole_packaged_or_staged_after_it_was_swappe
     let (s, swap) = whole_added_then_swapped("whole-agent", |s, swap| s.run_scoped(assistant(AssistantAccess::Full), &swap.add()).unwrap());
     let (embedded, staged) = packaged_and_staged(&s);
     assert!(!embedded, "left linked by its path");
-    assert!(staged.as_deref().is_some_and(|e| e.contains(&swap.refusal(YOURSELF))), "{staged:?}");
+    assert!(cfg!(not(feature = "geolibre")) || staged.as_deref().is_some_and(|e| e.contains(&swap.refusal(YOURSELF))), "{staged:?}");
 }
 
 /// Unchanged: the user's own raster held whole, swapped the same way, is packaged and staged.
@@ -963,19 +971,21 @@ fn open_guard_leaves_the_users_own_tiled_raster_read_by_later_commands_through_a
     s.run("layer.addDataText", &json!({"fileName": "zone.geojson", "text": ZONE, "name": "zone"})).unwrap();
     s.run("layer.addData", &json!({"path": swap.file, "qgisStyle": false})).unwrap();
     swap.swap();
+    // On Unix the swap changes the file's inode, which the version check refuses, as on `main`;
+    // any other error fails the test there too.
     let ran = |s: &mut Session, command: &str, p: Value| -> Result<Value, String> {
-        let r = s.run(command, &p);
-        if cfg!(unix) { Ok(r.unwrap_or_else(|e| json!(e))) } else { r }
+        match s.run(command, &p) {
+            Err(e) if cfg!(unix) && e.contains("changed") => Ok(json!(e)),
+            r => r,
+        }
     };
     ran(&mut s, "raster.spectral", json!({"layer": "checks", "lon": 10.41, "lat": 45.41})).unwrap();
     ran(&mut s, "raster.spectral", json!({"layer": "checks", "zone": "zone"})).unwrap();
     ran(&mut s, "gp.run", json!({"tool": "zonalStats", "params": {"raster": "checks", "polygons": "zone", "output": "stats"}})).unwrap();
     ran(&mut s, "raster.process", json!({"layer": "checks", "operation": "clip", "extent": [10.4, 45.4, 10.42, 45.42], "name": "clip"}))
         .unwrap();
-    let spec = rustgis_analysis::tool("zonalStats").unwrap();
-    let p = json!({"raster": "checks", "polygons": "zone"});
-    crate::cmd::gp::tiled_inputs(s.map(), Some(spec), &p, crate::cmd::gp::Tiled::ByPath, &mut Vec::new(), &mut Vec::new(), &mut Vec::new())
-        .unwrap();
+    #[cfg(feature = "geolibre")]
+    suite_staged(&s, json!({"raster": "checks"})).unwrap();
     let layer = s.map().layer_by_name("checks").unwrap().clone();
     let embedded = crate::cmd::items::embed_layer(layer, &mut crate::cmd::items::MAX_EMBED.clone());
     assert!(embedded.raster.unwrap().embedded.is_some(), "embedded");
