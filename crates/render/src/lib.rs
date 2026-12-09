@@ -5868,6 +5868,9 @@ fn render_frame_attempt(
     }
     // Set when tiny-skia actually rasterizes into the accumulator.
     let mut cpu_dirty = false;
+    // The features symbol levels may hold waiting: memory read once a frame, when a layer first
+    // asks, so every layer and batch of the frame sees one figure.
+    let level_room = std::cell::OnceCell::new();
     // The GPU scene's mesh vertices so far, against its budget: a layer may take more than its
     // own limit only from what is left (`mesh::layer_room`).
     let scene_budget = if backend.is_gpu() { mesh::scene_vertices() } else { 0 };
@@ -6912,7 +6915,7 @@ fn render_frame_attempt(
                     let (sym, strokes) = styler.style(r);
                     let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
                     let marks = styler.marks(r, strokes).into_owned();
-                    if !marks.is_empty() {
+                    if layer.stroke_levels && !marks.is_empty() {
                         displaced_marked.borrow_mut().push(r);
                     }
                     (sym, marks, styler.marker_turn(r), size)
@@ -7169,7 +7172,7 @@ fn render_frame_attempt(
                     // down, so a feature waiting holds 24 bytes, not its symbol and marks.
                     let mut stacked: Vec<(&Geometry, f32, usize, bool)> = Vec::new();
                     // As many as the memory left holds wait; the rest draw a feature at a time, said.
-                    let level_room = if levels { levels_room() } else { 0 };
+                    let level_room = if levels { *level_room.get_or_init(levels_room) } else { 0 };
                     let mut levels_past = false;
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
