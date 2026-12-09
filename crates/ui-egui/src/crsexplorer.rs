@@ -1124,6 +1124,8 @@ fn is_a_code(query: &str) -> bool {
         && (query.bytes().all(|b| b.is_ascii_digit())
             // `EPSG:3035`, `vn2000:hanoi`: an authority and a number or name, no spaces; words with a colon only search.
             || (query.contains(':') && !query.contains(char::is_whitespace))
+            // `local:7.45, 46.95`: the local view's numbers may be spaced.
+            || query.starts_with("local:")
             || is_a_definition(query)
             // `EPSG 3035`: the catalog reads an authority and a number with a space too.
             || rustgis_engine::data::raster::crs_search::lookup(query).is_some())
@@ -2455,7 +2457,9 @@ mod tests {
             assert_eq!(load(&h.ctx).selected.as_deref(), Some("mercator"), "{words}: the card stays on the map's system");
             assert!(typed_check(words).is_none(), "{words}: words, not a code");
         }
-        // A code with its authority is still one.
+        // A code with its authority is still one, and a local view may have a space after its comma.
+        assert!(typed_check("local:7.45, 46.95").is_some());
+        assert!(typed_check("local:7.45,46.95").is_some());
         assert!(typed_check("EPSG:3035").is_some());
         assert!(typed_check("vn2000:hanoi").is_some());
         assert!(typed_check("esri:102033").is_some());
