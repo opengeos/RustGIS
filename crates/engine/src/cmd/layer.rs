@@ -3599,19 +3599,19 @@ fn add_reads(
     // A city model that gives two or more layers goes in a group of its own (#4135). One pass over
     // the reads: only the layers drawn count (a type with no geometry comes in as a table), and the
     // models that don't fit under the map's group limit are added loose, said below.
-    let mut models: Vec<(String, usize, Vec<u32>)> = Vec::new();
+    let mut counted: Vec<(String, usize)> = Vec::new();
     {
         let mut slot: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for r in &reads {
             let Some(g) = r.group.as_deref() else { continue };
             let at = *slot.entry(g).or_insert_with(|| {
-                models.push((g.to_string(), 0, Vec::new()));
-                models.len() - 1
+                counted.push((g.to_string(), 0));
+                counted.len() - 1
             });
-            models[at].1 += usize::from(r.dataset.geometry_type != GeometryType::None);
+            counted[at].1 += usize::from(r.dataset.geometry_type != GeometryType::None);
         }
     }
-    let mut models: Vec<(String, Vec<u32>)> = models.into_iter().filter(|(_, drawn, _)| *drawn > 1).map(|(m, _, ids)| (m, ids)).collect();
+    let mut models: Vec<(String, Vec<u32>)> = counted.into_iter().filter(|(_, drawn)| *drawn > 1).map(|(m, _)| (m, Vec::new())).collect();
     let room = rustgis_map::MAX_GROUPS.saturating_sub(s.map().groups.len());
     let ungrouped = models.len().saturating_sub(room);
     models.truncate(room);
@@ -3681,6 +3681,7 @@ fn add_reads(
             let (name, was_cut) = cut_name(name);
             let unique = unique_name(s, &name);
             if let Some(layer) = s.map_mut().layer_mut(*id) {
+                layer.dataset.name.clone_from(&unique);
                 layer.name = unique;
             }
             cut += usize::from(was_cut);
@@ -3688,7 +3689,7 @@ fn add_reads(
         if ids.len() < 2 {
             continue;
         }
-        let (title, was_cut) = cut_name(&group_name.clone().unwrap_or_else(|| rustgis_data::io::city_model_group_name(&model)));
+        let (title, was_cut) = cut_name(group_name.as_deref().unwrap_or(&rustgis_data::io::city_model_group_name(&model)));
         cut += usize::from(was_cut);
         // Top first, as the map draws them (the layers went in bottom first).
         ids.reverse();

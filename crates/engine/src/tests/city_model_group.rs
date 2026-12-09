@@ -239,6 +239,7 @@ fn a_model_with_one_drawn_layer_and_one_without_geometry_is_loose_and_keeps_the_
     let mut s = Session::new(Project::default());
     s.run("layer.addDataText", &json!({"fileName": "m.city.json", "text": model.to_string(), "name": "Centre"})).unwrap();
     assert!(s.map().groups.is_empty(), "one layer is drawn: {:?}", s.map().groups);
+    assert!(s.map().layer_by_name("Centre").is_some(), "the name goes to the drawn layer");
 }
 
 #[test]
