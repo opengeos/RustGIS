@@ -373,6 +373,32 @@ fn a_displaced_groups_diagrams_are_drawn_over_its_centre() {
     assert!(like(c, magenta), "the middle shows {c:?}, not the chart");
 }
 
+/// A clear centre with no outline (QGIS's clear centre symbol) draws nothing at the middle, and the
+/// points are laid out around its room as around a centre drawn.
+#[test]
+fn a_clear_centre_with_no_outline_draws_nothing_but_keeps_its_room() {
+    let shown =
+        Displacement { distance: 20.0, centre: Some(Rgba::rgb(20, 20, 220)), centre_size: 12.0, ring: None, ..Displacement::default() };
+    let clear = Displacement { centre: Some(Rgba::new(0, 0, 0, 0)), centre_outline: None, ..shown.clone() };
+    let v = view(10.0);
+    let mut drawn = Vec::new();
+    for d in [shown, clear] {
+        let mut m = points(&[0.0, 0.0], d);
+        m.camera = v.camera;
+        drawn.push(render(&mut m, &v).unwrap());
+    }
+    assert!(like(at(&drawn[0], (0.0, 0.0)), Rgba::rgb(20, 20, 220)), "{:?}", at(&drawn[0], (0.0, 0.0)));
+    // The middle shows the background, as a corner far from the points does.
+    assert_eq!(at(&drawn[1], (0.0, 0.0)), at(&drawn[1], (-95.0, -95.0)));
+    // The points where they were: every pixel off the middle alike.
+    let (a, b) = (drawn[0].pixmap.pixels(), drawn[1].pixmap.pixels());
+    let differ = (0..200 * 200)
+        .filter(|i| ((i % 200) as i32 - 100).abs() > 8 || ((i / 200) as i32 - 100).abs() > 8)
+        .filter(|&i| a[i] != b[i])
+        .count();
+    assert_eq!(differ, 0, "the displaced points moved");
+}
+
 #[test]
 fn a_tilted_view_with_a_reference_scale_draws_the_places_where_a_click_finds_them() {
     let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };

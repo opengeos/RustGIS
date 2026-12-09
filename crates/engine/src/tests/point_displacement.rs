@@ -262,3 +262,35 @@ fn a_qgis_cluster_or_displacement_style_is_imported() {
     assert!(!r["notes"].to_string().contains("beside each displaced point"), "{r}");
     assert!(s.map().layer_by_name("Roads").unwrap().aggregation.is_none(), "{r}");
 }
+
+/// A displacement's centre outline (#882 piece 8c): set, taken away or back to dark grey by
+/// `centerOutline`; one other than dark grey is saved and required by name, so an older reader
+/// refuses the project rather than drawing it dark grey and saving it so. The fixture (a clear
+/// centre with no outline, as QGIS's clear centre symbol) reads back as saved.
+#[test]
+fn a_displacements_centre_outline_is_set_and_required() {
+    let mut s = world();
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "displacement", "centerOutline": "#0000FF"})).unwrap();
+    assert_eq!(displacement(&s, "Cities").unwrap().centre_outline, Some(Rgba::rgb(0, 0, 255)));
+    assert_eq!(requires(&s), Some(json!(["point-displacement", "displacement-centre-outline"])));
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "displacement", "centerOutline": false})).unwrap();
+    assert_eq!(displacement(&s, "Cities").unwrap().centre_outline, None);
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "displacement", "centerOutline": true})).unwrap();
+    assert_eq!(displacement(&s, "Cities").unwrap().centre_outline, Displacement::default().centre_outline);
+    assert_eq!(requires(&s), Some(json!(["point-displacement"])));
+    let err = s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "displacement", "centerOutline": 3})).unwrap_err();
+    assert!(err.to_string().contains("centerOutline is a colour"), "{err}");
+    let err = s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "cluster", "centerOutline": "#000000"})).unwrap_err();
+    assert!(err.to_string().contains("centerOutline"), "{err}");
+
+    let mut fixture = Project::from_json(include_str!("../../../../schema/fixtures/displacement_centre_outline.rgis")).unwrap();
+    assert!(fixture.take_read_notices(&crate::project::ALL_PARTS).is_empty());
+    let d = fixture.maps[0].layers[0].aggregation.as_ref().and_then(|a| a.displacement.clone()).unwrap();
+    assert_eq!((d.centre.map(|c| c.a()), d.centre_outline), (Some(0), None));
+    let saved = serde_json::to_value(&fixture).unwrap();
+    assert_eq!(saved["requires"], json!(["point-displacement", "displacement-centre-outline"]));
+    assert!(saved["maps"][0]["layers"][0]["aggregation"]["displacement"]["centre_outline"].is_null());
+    // The default isn't written: a file saved by an older RustGIS reads the same.
+    let plain = serde_json::to_value(Displacement::default()).unwrap();
+    assert!(plain.get("centre_outline").is_none(), "{plain}");
+}
