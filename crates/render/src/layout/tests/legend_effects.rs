@@ -114,14 +114,14 @@ fn a_point_row_casts_as_the_map_does() {
     assert!(!near_corner(&got, &unshaded, 86, 60), "the shadow shows");
 }
 
-/// A shadow moved mostly past its row is said, with what falls within still drawn; one that falls
-/// within it, or a glow alone, says nothing.
+/// A shadow moved mostly past its row is said as a dropped effect (#4109), with what falls within
+/// still drawn; one that falls within it, or a glow alone, says nothing.
 #[test]
 fn a_shadow_past_its_row_is_said() {
     let said = |map: &Map| {
         let _ = crate::approximations::take();
         drawn(map, opts(true), false);
-        crate::approximations::take().into_iter().map(|n| n.text).collect::<Vec<_>>()
+        crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect::<Vec<_>>()
     };
     let named = |shadow: Option<DropShadow>, glow: Option<OuterGlow>| {
         red_polygon(|l| {
@@ -132,9 +132,11 @@ fn a_shadow_past_its_row_is_said() {
     // 9 points down: 3 of the 9-point patch's points are left within its 15-point row.
     assert_eq!(
         said(&named(Some(black_shadow(9.0)), None)),
-        [
+        [(
+            Some(rustgis_data::loss::LossCode::DroppedEffect),
             "Parks: its drop shadow's offset moves it mostly outside its legend rows, so a row shows only part of it or none; a taller legend patch or a smaller offset may show it"
-        ]
+                .to_string()
+        )]
     );
     // 4 points down: 8 of its 9 points still within.
     assert!(said(&named(Some(black_shadow(4.0)), None)).is_empty());
@@ -165,7 +167,8 @@ fn a_line_row_glows() {
     }
 }
 
-/// Without memory for the pictures they are cast with, the row draws its swatch alone and says so.
+/// Without memory for the pictures they are cast with, the row draws its swatch alone and says so,
+/// as a dropped effect (#4109).
 #[test]
 fn a_row_without_memory_for_its_effects_says_so() {
     let map = red_polygon(|l| {
@@ -176,12 +179,14 @@ fn a_row_without_memory_for_its_effects_says_so() {
     crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
     let pm = drawn(&map, opts(true), false);
     crate::shadow::GRID_LIMIT.with(|l| l.set(None));
-    let said: Vec<String> = crate::approximations::take().into_iter().map(|n| n.text).collect();
+    let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
     assert_eq!(
         said,
-        [
+        [(
+            Some(rustgis_data::loss::LossCode::DroppedEffect),
             "Parks: its drop shadow and outer glow aren't drawn in its legend rows, as there isn't memory for the pictures cast under their swatches"
-        ]
+                .to_string()
+        )]
     );
     assert!(near(&pm, (32, 30), RED) && near(&pm, (32, 10), WHITE) && near(&pm, (32, 55), WHITE));
 }

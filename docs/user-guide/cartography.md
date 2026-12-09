@@ -1315,7 +1315,9 @@ A row cuts them where it cuts its symbol: at its top and bottom, at its column's
 legend's edge, in the first column) and before its text; a block of nested sizes is cut at its
 bottom: its base, or its lowest label. A drop shadow whose offset moves its symbol mostly outside
 its row is drawn as far as the row reaches, and the export says so; a taller legend patch or a
-smaller offset may show it. The Layers pane, and a line layer's widths "In the legend" in the Style
+smaller offset may show it. When there isn't memory for the pictures a row casts them with, the
+row draws its swatch without them, and the export says so. Both notices carry the
+[`dropped.effect`](loss-codes.md#dropped.effect) code, as the map's do. The Layers pane, and a line layer's widths "In the legend" in the Style
 pane, draw both as a soft shape round each row's patch (a circle for a point, a band along a line, the
 patch's box for an area, whatever marks or fills it stacks), with its offset, spread and blur each
 drawn at most 3 points, so that it stays beside the patch; a layer that is itself wholly
