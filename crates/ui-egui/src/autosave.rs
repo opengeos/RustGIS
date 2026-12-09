@@ -1858,7 +1858,7 @@ mod folder {
         fn read_pending(&self) -> Result<String, String> {
             let path = {
                 let waiting = self.list();
-                let (path, about) = waiting.first().ok_or("there is no unsaved work to recover")?;
+                let (path, about) = waiting.first().ok_or_else(|| tl!("there are no unsaved changes to restore").to_string())?;
                 if about.file_stamp.is_some() {
                     return Err(tl!("Use Restore to recover these changes from the project file.").to_string());
                 }
