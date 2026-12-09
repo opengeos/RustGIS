@@ -828,6 +828,8 @@ fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, height: 
                     st.open_groups.insert(id.clone());
                 }
                 st.open_stamp += 1;
+                // The rows of this pass were made before the click: draw them again.
+                ui.ctx().request_repaint();
             }
         });
     });
