@@ -364,17 +364,18 @@ const DISPLACED_STYLE_LOOKBACK: usize = 16;
 impl DisplacedGroups {
     /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates, as
     /// [`ClusterGroups::add`] does: each point that joins another is left out of `rows`, to be
-    /// drawn displaced. `style` gives a row's symbol, marks, turn and the size it is laid out by
-    /// (its symbol's in the view shown), none for a row not grouped (its class switched off:
-    /// [`rustgis_map::Renderer::switched_off`]), `selected` whether it is selected. Returns the rows
-    /// left out, ascending.
+    /// drawn displaced. `grouped` says whether a row is grouped (not one whose class is switched
+    /// off: [`rustgis_map::Renderer::switched_off`]), `style` its symbol, marks, turn and the size
+    /// it is laid out by (its symbol's in the view shown), read only for a row the grouping has
+    /// room for, `selected` whether it is selected. Returns the rows left out, ascending.
     pub fn add(
         &mut self,
         geoms: &[Option<&Geometry>],
         rows: &mut [bool],
         distance: f64,
         plane: Option<&rustgis_map::projection::Flat>,
-        style: impl Fn(usize) -> Option<(Symbol, Vec<LineStroke>, f32, f32)>,
+        grouped: impl Fn(usize) -> bool,
+        style: impl Fn(usize) -> (Symbol, Vec<LineStroke>, f32, f32),
         selected: impl Fn(usize) -> bool,
     ) -> Vec<usize> {
         if self.grouping.is_none() {
@@ -397,8 +398,15 @@ impl DisplacedGroups {
             if rows.get(row) != Some(&true) || !c.is_finite() {
                 continue;
             }
-            // None: one not grouped (one that draws nothing, as clusters leave it out).
-            let Some(st) = style(row) else { continue };
+            // One not grouped is not left out for the limit; one past it is, its style unread.
+            if !grouped(row) {
+                continue;
+            }
+            if !self.room.fits(DISPLACED_POINT_BYTES) {
+                self.room.leave_out();
+                continue;
+            }
+            let st = style(row);
             let from = self.styles.len().saturating_sub(DISPLACED_STYLE_LOOKBACK);
             let found = self.styles.iter().skip(from).position(|s| *s == st);
             let style_bytes = if found.is_some() { 0 } else { std::mem::size_of_val(&st) + std::mem::size_of::<LineStroke>() * st.1.len() };

@@ -6885,17 +6885,19 @@ fn render_frame_attempt(
                 let (points, ..) = d.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let style = |r: usize| {
-                    if !grouped(r) {
-                        return None;
-                    }
                     let (sym, strokes) = styler.style(r);
                     let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
-                    Some((sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size))
+                    (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size)
                 };
-                displaced_rows =
-                    displaced.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), style, |r| {
-                        picked.contains(&r)
-                    });
+                displaced_rows = displaced.add(
+                    &geoms,
+                    &mut rows,
+                    points * page_res(&labels_to, view),
+                    globe.is_some().then_some(&flat),
+                    grouped,
+                    style,
+                    |r| picked.contains(&r),
+                );
             }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
             // aggregation, extrusion or per-row graphics (an inert aggregation/extrusion on the
