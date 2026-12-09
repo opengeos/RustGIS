@@ -2596,6 +2596,43 @@ fn flatgeobuf_area_temporal_filter_agrees_with_and_without_ranges() {
 }
 
 #[test]
+fn vector_area_query_refuses_an_ambiguous_area_as_a_definition_query_does() {
+    let c = Coord::new;
+    let polar = vec![c(-180.0, 90.0), c(180.0, 90.0), c(-90.0, -90.0), c(90.0, -80.0)];
+    let square = vec![c(1.0, 1.0), c(2.0, 1.0), c(2.0, 2.0), c(1.0, 2.0), c(1.0, 1.0)];
+    let mut ds = Dataset::new("polar", GeometryType::Polygon, vec![Field::new("kind", FieldType::Integer)]);
+    ds.crs = Some(Crs::LonLat);
+    ds.push(Some(Geometry::Polygon(vec![vec![polar]])), vec![Value::Int(1)]);
+    ds.push(Some(Geometry::Polygon(vec![vec![square]])), vec![Value::Int(2)]);
+    let extent = Extent::new(-180.0, -90.0, 180.0, 90.0);
+    for (ext, bytes) in [("fgb", fgb::write(&ds).unwrap()), ("parquet", parquet::write(&ds).unwrap())] {
+        let url = format!("https://test.example/polar-area.{ext}");
+        remote::testing::serve(&url, bytes.clone());
+        let ranged = |filter: &str| {
+            let (send, receive) = std::sync::mpsc::channel();
+            read_url_extent(&url, extent, Some(filter.into()), Box::new(move |result| send.send(result).unwrap()));
+            // test-wait: a range reader that fails to deliver its result should fail the test.
+            receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+        };
+        let fallback = |filter: &str| read_downloaded_extent(&url, bytes.clone(), extent, Some(filter));
+        let (loaded, _) = fallback("kind > 0").unwrap();
+        assert_eq!(loaded.features.len(), 2, "{ext}");
+        // A measure the expression never reaches for a row still counts it, as on the layer.
+        for filter in ["$area > 0", "kind = 2 AND area('km2') > 0"] {
+            let refused = crate::query::parse(filter, &loaded).unwrap_err();
+            assert!(refused.contains("area is ambiguous"), "{ext}: {refused}");
+            for result in [ranged(filter), fallback(filter)] {
+                assert_eq!(result.unwrap_err().to_string(), refused, "{ext}: {filter}");
+            }
+        }
+        // Without an area measure, the same rows are read.
+        for result in [ranged("kind = 2"), fallback("kind = 2")] {
+            assert_eq!(result.unwrap().0.features.len(), 1, "{ext}");
+        }
+    }
+}
+
+#[test]
 fn vector_area_query_counts_only_matching_rows() {
     let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("kind", FieldType::Integer)]);
     for (x, kind) in [(1.0, 1), (2.0, 2), (3.0, 1)] {

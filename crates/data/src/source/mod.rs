@@ -968,6 +968,10 @@ pub fn open_url_blocking(url: &str) -> Result<Box<dyn FeatureSource>> {
 pub struct AreaQuery {
     schema: Dataset,
     expression: crate::query::Expr,
+    /// With an area measure, the area's geometries whose area is ambiguous, which a Definition
+    /// Query on the same rows refuses ([`AreaQuery::refusal`]). The schema has no rows to check
+    /// when the filter is parsed, so each candidate is checked as it is decoded.
+    ambiguous: Option<std::sync::Mutex<Vec<Geometry>>>,
 }
 
 impl AreaQuery {
@@ -977,12 +981,26 @@ impl AreaQuery {
         schema.crs = info.coordinate_system();
         schema.held_in = src.coord_crs();
         let expression = crate::query::parse(text, &schema).map_err(DataError::Format)?;
-        Ok(Self { schema, expression })
+        let ambiguous = crate::query::uses_area(&expression).then(Default::default);
+        Ok(Self { schema, expression, ambiguous })
     }
 
     fn matches(&self, feature: &Feature) -> bool {
+        // Every candidate in the box counts, whether or not the expression reaches its measure.
+        if let (Some(kept), Some(g)) = (&self.ambiguous, &feature.geometry)
+            && self.schema.ambiguous_area_message(std::iter::once(g)).is_some()
+        {
+            kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(g.clone());
+        }
         let row = usize::try_from(feature.id.saturating_sub(1)).unwrap_or(usize::MAX);
         crate::query::matches_feature(&self.expression, &self.schema, feature, row)
+    }
+
+    /// Why a Definition Query measuring area would refuse the rows read, as it says it.
+    fn refusal(&self) -> Option<String> {
+        let kept = self.ambiguous.as_ref()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let message = self.schema.ambiguous_area_message(kept.iter())?;
+        Some(format!("{}: {message}", self.schema.name))
     }
 }
 
@@ -1051,6 +1069,9 @@ fn read_area(src: &dyn FeatureSource, extent: Extent, filter: Option<&str>, rang
     let req = Request { extent: Some(extent), own: Some((src.coord_crs(), extent)), limit: MAX_LIMIT };
     let filter = filter.filter(|s| !s.trim().is_empty()).map(|text| AreaQuery::compile(src, text)).transpose()?;
     let batch = src.read_url_area(&req, filter.as_ref())?;
+    if let Some(why) = filter.as_ref().and_then(AreaQuery::refusal) {
+        return Err(DataError::Format(why));
+    }
     let (ds, mut report) = finish_extent(src, batch, read_budget::bytes())?;
     if report.skipped > 0 {
         let text = if report.skipped == 1 {

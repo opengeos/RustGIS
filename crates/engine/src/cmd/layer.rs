@@ -6138,6 +6138,16 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         // A plugin's host call is also a step, but its explicit download handoff resumes the
         // plugin with the result. Script lines have no such continuation.
         let ordered = s.task_running || s.notebook_running || s.steps_running > 0 && !s.policy_plugin();
+        // The app runs a task's, a notebook's and a script's steps on its window's thread, where
+        // waiting would hold the window with Cancel out of reach, and the steps after it can't
+        // run until the read lands: refused there, before anything is fetched.
+        #[cfg(not(target_arch = "wasm32"))]
+        if ordered && s.on_window_thread {
+            return Err(crate::sources::message_with_address(
+                url,
+                "a vector area is read off the window, which a task, notebook or script step can't wait for: add it on its own, then run the steps",
+            ));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if ordered || !s.leave_downloads && !s.vector_area_off_frame {
             dbf_encoding_ignored(s, encoding.as_deref());

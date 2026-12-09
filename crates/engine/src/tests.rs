@@ -43278,6 +43278,31 @@ fn area_import_finishes_before_the_next_automation_step() {
     }
 }
 
+/// On the app's window thread a step can't wait for an area read: refused before anything is
+/// fetched (the address answers nothing), so the window is never held.
+#[test]
+fn area_import_step_is_refused_on_the_window_thread() {
+    let import = json!({"url": "http://127.0.0.1:1/points.fgb", "bbox": [0, 0, 2, 2], "name": "Area"});
+    let mut s = Session::new(Project::default());
+    s.vector_area_off_frame = true;
+    s.on_window_thread = true;
+    s.run("task.new", &json!({"name": "Import", "steps": [{"title": "Import", "command": "layer.addUrl", "params": import}]})).unwrap();
+    s.run("notebook.new", &json!({"name": "Import"})).unwrap();
+    let cell = s.run("notebook.addCell", &json!({"source": format!("layer.addUrl {import}")})).unwrap()["cell"].clone();
+    for (command, p) in [("task.run", json!({"task": "Import"})), ("script.run", json!({"script": format!("layer.addUrl {import}")}))] {
+        let error = s.run(command, &p).unwrap_err();
+        assert!(error.contains("can't wait for"), "{command}: {error}");
+    }
+    // A notebook keeps its cell's error as the cell's output.
+    assert_eq!(s.run("notebook.run", &json!({"cell": cell})).unwrap()["error"], cell);
+    let at = usize::try_from(cell.as_u64().unwrap()).unwrap();
+    assert!(s.project.notebooks[0].cells[at].output.as_deref().is_some_and(|text| text.contains("can't wait for")));
+    assert!(s.map().layer_by_name("Area").is_none());
+    assert!(s.take_url_requests().is_empty());
+    // Run on its own, the app reads it off the window.
+    assert_eq!(s.run("layer.addUrl", &import).unwrap()["pending"], true);
+}
+
 #[test]
 fn add_url_bbox_materializes_whole_features_from_both_range_readers() {
     use rustgis_data::{Coord, Dataset, Feature, Geometry, GeometryType};

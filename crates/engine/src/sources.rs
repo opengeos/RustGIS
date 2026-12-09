@@ -986,7 +986,23 @@ pub fn clean(mut s: Source) -> Result<Source, String> {
 }
 
 fn private_source_filter(source: &Source) -> bool {
-    source.extra.get("where").is_some_and(holds_secret)
+    source.extra.get("where").is_some_and(|filter| holds_secret(filter) || filter.as_str().is_some_and(names_secret_field))
+}
+
+/// Whether a filter names a field called like a password, secret or token (`password = '…'`):
+/// what it compares that field with may be one. A plain `key` is as often a lookup key.
+fn names_secret_field(filter: &str) -> bool {
+    let mut words = String::with_capacity(filter.len());
+    let mut quoted = false;
+    for c in filter.chars() {
+        if c == '\'' {
+            quoted = !quoted;
+            words.push(' ');
+        } else if !quoted {
+            words.push(if c.is_alphanumeric() || c == '_' { c } else { ' ' });
+        }
+    }
+    words.split_whitespace().any(|w| !w.eq_ignore_ascii_case("key") && secret_key(w))
 }
 
 /// A name from an address: its last part, without the extension.
@@ -2380,6 +2396,17 @@ MIIE
         assert_eq!(session.sources.secrets_left_out(), 1);
         assert!(session.notices_since(mark).iter().any(|n| n.text.contains("password, key or token")));
         assert!(!session.sources.to_json().contains("token=fixture"));
+        let mut compared = source("\"Password\" = 'hunter2-fixture'");
+        compared.address = "https://example.com/compared.fgb".into();
+        session.note_source(compared);
+        assert_eq!(session.sources.recent.len(), 1);
+        assert_eq!(session.sources.secrets_left_out(), 2);
+        assert!(!session.sources.to_json().contains("hunter2-fixture"));
+        // A lookup key or a word inside a literal isn't a secret's field.
+        let mut plain = source("key = 'token' AND kind = 2");
+        plain.address = "https://example.com/plain.fgb".into();
+        session.note_source(plain);
+        assert_eq!(session.sources.recent.len(), 2);
     }
 
     #[test]
