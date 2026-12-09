@@ -4842,3 +4842,38 @@ fn grouping_symbols_set_by_expressions_are_noted() {
     );
     assert!(t.iter().any(|t| t.contains("its cluster symbol's size in metres")), "{t:?}");
 }
+
+/// Symbol levels on a point layer: each marker layer's pass is its mark's level; a lone marker
+/// at a pass above 0 stays a mark, so its level is kept; a polygon layer's stacked fills, which
+/// RustGIS draws feature by feature still, are noted.
+#[test]
+fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
+    let marker = |pass: u8, colour: &str, size: f32| {
+        format!(
+            r#"<layer class="SimpleMarker" enabled="1" pass="{pass}"><Option type="Map"><Option name="name" value="circle"/><Option name="color" value="{colour}"/><Option name="size" value="{size}"/><Option name="outline_style" value="no"/></Option></layer>"#
+        )
+    };
+    let qml = |kind: &str, layers: &str| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol" symbollevels="1"><symbols><symbol type="{kind}" name="0" alpha="1">{layers}</symbol></symbols></renderer-v2></qgis>"#
+        )
+    };
+    let mut report = Report::default();
+    let layers = format!("{}{}", marker(0, "0,0,0,255", 6.0), marker(1, "255,0,0,255", 2.0));
+    let s = read_style(&qml("marker", &layers), "Towns", &mut report).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!((s.stroke_levels, levels), (Some(true), vec![Some(0), Some(1)]));
+    assert!(!report.notes.iter().any(|n| n.text.contains("levels")), "{:?}", report.notes);
+    // A lone marker at pass 2: a mark at level 2, not the plain symbol (at level 0).
+    let s = read_style(&qml("marker", &marker(2, "0,0,255,255", 3.0)), "Towns", &mut Report::default()).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!(levels, vec![Some(2)]);
+    // At pass 0, the plain symbol as before.
+    let s = read_style(&qml("marker", &marker(0, "0,0,255,255", 3.0)), "Towns", &mut Report::default()).unwrap();
+    assert!(s.line_strokes.unwrap_or_default().is_empty());
+    // A polygon's stacked fills in levels: noted.
+    let hatch = r#"<layer class="SimpleFill" enabled="1" pass="1"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="style" value="horizontal"/><Option name="outline_style" value="no"/></Option></layer>"#;
+    let mut report = Report::default();
+    read_style(&qml("fill", hatch), "Fields", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("symbol levels of polygon fills")), "{:?}", report.notes);
+}

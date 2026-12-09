@@ -7379,10 +7379,20 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                     .labelled_by(input_label.id);
             });
         }
-        if l.has_strokes() && !points {
+        if l.has_strokes() {
             let mut on = l.stroke_levels;
-            let tip = tl!("Draw every feature's strokes of one level before the next, so casings join under the cores where lines meet");
-            if ui.checkbox(&mut on, tl!("Draw strokes in levels")).on_hover_text(tip).changed() {
+            let (label, tip) = if points {
+                (
+                    tl!("Draw marks in levels"),
+                    tl!("Draw every point's marks of one level before the next, so one level's marks stay over another's where points overlap"),
+                )
+            } else {
+                (
+                    tl!("Draw strokes in levels"),
+                    tl!("Draw every feature's strokes of one level before the next, so casings join under the cores where lines meet"),
+                )
+            };
+            if ui.checkbox(&mut on, label).on_hover_text(tip).changed() {
                 let _ = app.run("layer.strokeLevels", json!({"on": on}));
             }
         }

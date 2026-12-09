@@ -905,10 +905,13 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: 
         let angle = prop(p, "angle").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(0.0);
         let (x, y) = point_offset(p, (sz, sz * aspect), reference, layer, report);
         let drawn_outline = outline.filter(|_| prop(p, "outline_style") != Some("no") && width > 0.0);
+        // Its symbol level, for a layer drawn in levels (QGIS's pass).
+        let pass = l.attribute("pass").and_then(|v| v.trim().parse::<u8>().ok());
         marks.push(LineStroke {
             color: Some(fill),
             width: Some(width),
             offset: y,
+            level: pass,
             markers: Some(LineMarkers {
                 mark: LineMark::Marker(shape),
                 size: sz,
@@ -932,10 +935,13 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: 
         };
     }
     // One layer, centred and upright, is the symbol itself (drawn the quickest); more, or one shifted
-    // or turned, are marks, as is one that keeps still where the layer's markers turn.
+    // or turned, are marks, as is one that keeps still where the layer's markers turn, and one at a
+    // symbol level above 0 (a lone marker draws at level 0).
     let alone = !still
         && marks.len() <= 1
-        && marks.iter().all(|m| m.offset == 0.0 && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0));
+        && marks
+            .iter()
+            .all(|m| m.offset == 0.0 && m.level.unwrap_or(0) == 0 && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0));
     let strokes = if alone { Vec::new() } else { marks.into_iter().map(LineStroke::clamped).collect() };
     Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new() }
 }

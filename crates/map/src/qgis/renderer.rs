@@ -26,6 +26,12 @@ pub(super) fn reference_scale(r: Node) -> Option<f64> {
 /// scale and symbol levels.
 pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     read_depth(r, layer, style, report, 0);
+    // Symbol levels reach lines' strokes and points' marks; a polygon's stacked fills are drawn
+    // feature by feature still.
+    let fills = style.fill_layers.as_ref().is_some_and(|f| !f.is_empty()) || style.renderer.as_ref().is_some_and(|r| r.has_class_fills());
+    if style.stroke_levels == Some(true) && fills {
+        report.approximated(layer, "symbol levels of polygon fills: each feature's fills drawn together, one feature after another");
+    }
     // Classes switched off are kept only where they matter: in a point cluster or displacement
     // renderer, which leaves them out of its groups. Elsewhere a switched-off class draws
     // nothing either way, and the project needn't require what an older RustGIS can't read.

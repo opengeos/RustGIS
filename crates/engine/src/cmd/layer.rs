@@ -415,14 +415,14 @@ pub fn commands() -> Vec<C> {
             let on = b(p, "on").ok_or("on is true or false")?;
             let id = s.layer_id(p)?;
             let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-            if l.geometry_type() != GeometryType::Polyline || l.graphics {
-                return Err("this works on line layers".into());
+            if !matches!(l.geometry_type(), GeometryType::Polyline | GeometryType::Point) || l.graphics {
+                return Err("this works on line and point layers".into());
             }
             l.stroke_levels = on;
             Ok(json!({"on": on}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
-        .when(need_lines)
-        .params(r#"{"layer"?, "on": bool (draw every feature's stacked strokes of one level before the next, so casings join under the cores)}"#),
+        .when(need_lines_or_points)
+        .params(r#"{"layer"?, "on": bool (draw every feature's stacked strokes (a point layer's marks) of one level before the next, so casings join under the cores; a point with no marks draws its marker at level 0)}"#),
         C::new("layer.marker", "Marker", "Style › Drawing", |s, p| {
             let shape = ps(p, "shape").map(|n| Marker::ALL.into_iter().find(|m| m.label().eq_ignore_ascii_case(n)).ok_or("unknown marker shape")).transpose()?;
             let size = f(p, "size").map(|v| v.clamp(1.0, 80.0) as f32);

@@ -7125,8 +7125,10 @@ fn render_frame_attempt(
                     let mut drew_any = false;
                     dest.begin_bands();
                     let mut stroke_paths = stroke_paths::Paths::default();
-                    // Symbol levels: lines with stacked strokes wait, and go down a level at a time
-                    // after the rest (each batch of a streamed layer on its own).
+                    // Symbol levels: lines with stacked strokes and points wait, and go down a level
+                    // at a time after the rest (each batch of a streamed layer on its own); a point
+                    // with no marks of its own draws its marker at level 0, as QGIS's symbol of one
+                    // layer at pass 0.
                     let has_strokes = layer.has_strokes();
                     let levels = layer.stroke_levels && has_strokes;
                     // Whether row's marks show, for those it left out to be said: not in a layer wholly
@@ -7134,8 +7136,9 @@ fn render_frame_attempt(
                     let marks_show = |row: usize| opacity > 0.0 || selection.contains(&row);
                     // Polygons with stacked fills (patterns) draw them in place of their single fill.
                     let has_fills = layer.has_fills();
-                    // Each with its row, and whether it left marks out at any of its levels.
-                    let mut stacked: Vec<(&[Vec<Coord>], Symbol, &[LineStroke], usize, bool)> = Vec::new();
+                    // Each with its row, its marker's turn (a point's), and whether it left marks out
+                    // at any of its levels.
+                    let mut stacked: Vec<(&Geometry, Symbol, std::borrow::Cow<[LineStroke]>, f32, usize, bool)> = Vec::new();
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     for (row, g) in drawn.iter().enumerate() {
@@ -7232,11 +7235,14 @@ fn render_frame_attempt(
                             _ => std::borrow::Cow::Borrowed(strokes),
                         };
                         match g {
+                            Geometry::Point(_) | Geometry::MultiPoint(_) if levels => stacked.push((g, sym, marks, turn, row, false)),
                             Geometry::Point(c) if !point_marks::plain(&marks, turn) => ctx.marks(dest, *c, &sym, &marks, turn, None),
                             Geometry::MultiPoint(v) if !point_marks::plain(&marks, turn) => {
                                 v.iter().for_each(|c| ctx.marks(dest, *c, &sym, &marks, turn, None))
                             }
-                            Geometry::Line(parts) if !strokes.is_empty() && levels => stacked.push((parts, sym, strokes, row, false)),
+                            Geometry::Line(_) if !strokes.is_empty() && levels => {
+                                stacked.push((g, sym, std::borrow::Cow::Borrowed(strokes), 0.0, row, false))
+                            }
                             Geometry::Line(parts) if !strokes.is_empty() => {
                                 if stroke_paths.draw(ctx, dest, parts, &sym, strokes) && marks_show(row) {
                                     approximations::marks_capped();
@@ -7248,19 +7254,37 @@ fn render_frame_attempt(
                     }
                     // A turn per feature and level it has strokes at, by level and then the features'
                     // order: a feature is visited only for its own levels, however many the layer has.
+                    // (A point with no marks has its marker at level 0.)
                     let mut turns: Vec<(u8, usize)> = stacked
                         .iter()
                         .enumerate()
-                        .flat_map(|(f, (_, _, st, ..))| st.iter().enumerate().map(move |(i, s)| (s.level_at(i), f)))
+                        .flat_map(|(f, (_, _, st, ..))| {
+                            let plain = st.is_empty().then_some((0, f));
+                            st.iter().enumerate().map(move |(i, s)| (s.level_at(i), f)).chain(plain)
+                        })
                         .collect();
                     turns.sort_unstable();
                     turns.dedup();
                     let mut one: Vec<LineStroke> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
                     for (level, f) in turns {
-                        let Some((parts, sym, strokes, _, capped)) = stacked.get_mut(f) else { continue };
+                        let Some((g, sym, strokes, turn, _, capped)) = stacked.get_mut(f) else { continue };
                         one.clear();
                         one.extend(strokes.iter().enumerate().filter(|(i, s)| s.level_at(*i) == level).map(|(_, s)| *s));
-                        *capped |= stroke_paths.draw(ctx, dest, parts, sym, &one);
+                        let points: &[Coord] = match g {
+                            Geometry::Line(parts) => {
+                                *capped |= stroke_paths.draw(ctx, dest, parts, sym, &one);
+                                continue;
+                            }
+                            Geometry::Point(c) => std::slice::from_ref(c),
+                            Geometry::MultiPoint(v) => v,
+                            Geometry::Polygon(_) => continue,
+                        };
+                        if point_marks::plain(strokes, *turn) {
+                            ctx.feature(dest, g, sym);
+                        } else {
+                            // `one` is empty only for a turned marker with no marks: the marker.
+                            points.iter().for_each(|c| ctx.marks(dest, *c, sym, &one, *turn, None));
+                        }
                     }
                     // A feature that left marks out at any of its levels: counted once.
                     for (.., row, capped) in &stacked {
@@ -20056,6 +20080,51 @@ mod tests {
         l.line_strokes[1].level = Some(0);
         let r = render(&mut m, &view).unwrap();
         assert_eq!(colour(&r, 60), (0, 0, 0));
+    }
+
+    #[test]
+    fn mark_levels_keep_every_core_over_every_halo() {
+        // Two points 12 px apart, each a black halo 24 px across under a red core 8 px across.
+        // Drawn a point at a time, the second one's halo covers the first one's core; in levels,
+        // every halo goes down first and both cores show.
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("towns", GeometryType::Point, vec![]);
+        // 6 px at 1500 m a pixel on the equator, in degrees.
+        let six = 6.0 * 1500.0 / 111_319.49;
+        d.push(Some(Geometry::Point(Coord::new(-six, 0.0))), vec![]);
+        d.push(Some(Geometry::Point(Coord::new(six, 0.0))), vec![]);
+        let id = m.add_dataset(d);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
+        let colour = |r: &Rendered, x: u32| {
+            let p = r.pixmap.pixel(x, 100).unwrap();
+            (p.red(), p.green(), p.blue())
+        };
+        let mark = |c: Rgba, size: f32| rustgis_map::LineStroke {
+            color: Some(c),
+            width: Some(0.0),
+            markers: Some(rustgis_map::LineMarkers {
+                mark: rustgis_map::LineMark::Marker(rustgis_map::Marker::Circle),
+                size,
+                at: rustgis_map::Placements::FIRST,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        m.layer_mut(id).unwrap().line_strokes = vec![mark(Rgba::rgb(0, 0, 0), 24.0), mark(Rgba::rgb(255, 0, 0), 8.0)];
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!(colour(&r, 95), (0, 0, 0), "the second halo covers the first core");
+        assert_eq!(colour(&r, 106), (255, 0, 0));
+        m.layer_mut(id).unwrap().stroke_levels = true;
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!((colour(&r, 94), colour(&r, 106)), ((255, 0, 0), (255, 0, 0)), "both cores over both halos");
+        // Levels set by hand: the core at level 0 and the halo at 1 bury both cores.
+        let l = m.layer_mut(id).unwrap();
+        l.line_strokes[0].level = Some(1);
+        l.line_strokes[1].level = Some(0);
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!((colour(&r, 94), colour(&r, 106)), ((0, 0, 0), (0, 0, 0)));
     }
 
     #[test]
