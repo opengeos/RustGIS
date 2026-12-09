@@ -30,7 +30,12 @@ pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report)
     // feature by feature still.
     let fills = style.fill_layers.as_ref().is_some_and(|f| !f.is_empty()) || style.renderer.as_ref().is_some_and(|r| r.has_class_fills());
     if style.stroke_levels == Some(true) && fills {
-        report.approximated(layer, "symbol levels of polygon fills: each feature's fills drawn together, one feature after another");
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            rustgis_data::loss::LossCode::ApproximatedLevels,
+            "symbol levels of polygon fills: each feature's fills drawn together, one feature after another",
+        );
     }
     // Classes switched off are kept only where they matter: in a point cluster or displacement
     // renderer, which leaves them out of its groups. Elsewhere a switched-off class draws
@@ -82,7 +87,7 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     // Every symbol's data-defined expressions: the first that has any are the layer's.
     let by: std::cell::RefCell<Vec<SymbolBy>> = std::cell::RefCell::new(Vec::new());
     let read = |n: Node, report: &mut Report| {
-        let c = symbol::read(n, reference, turned, layer, report);
+        let c = symbol::read(n, reference, turned, r.attribute("symbollevels") == Some("1"), layer, report);
         if let (Some(r), Ok(mut had)) = (&c.rotation, rotation.try_borrow_mut())
             && *had.get_or_insert_with(|| r.clone()) != *r
         {

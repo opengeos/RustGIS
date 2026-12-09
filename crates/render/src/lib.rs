@@ -7136,9 +7136,10 @@ fn render_frame_attempt(
                     let marks_show = |row: usize| opacity > 0.0 || selection.contains(&row);
                     // Polygons with stacked fills (patterns) draw them in place of their single fill.
                     let has_fills = layer.has_fills();
-                    // Each with its row, its marker's turn (a point's), and whether it left marks out
-                    // at any of its levels.
-                    let mut stacked: Vec<(&Geometry, Symbol, std::borrow::Cow<[LineStroke]>, f32, usize, bool)> = Vec::new();
+                    // Each with its marker's turn (a point's), its row, and whether it left marks out
+                    // at any of its levels: its style is looked up again as each of its levels goes
+                    // down, so a feature waiting holds 24 bytes, not its symbol and marks.
+                    let mut stacked: Vec<(&Geometry, f32, usize, bool)> = Vec::new();
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     for (row, g) in drawn.iter().enumerate() {
@@ -7235,14 +7236,12 @@ fn render_frame_attempt(
                             _ => std::borrow::Cow::Borrowed(strokes),
                         };
                         match g {
-                            Geometry::Point(_) | Geometry::MultiPoint(_) if levels => stacked.push((g, sym, marks, turn, row, false)),
+                            Geometry::Point(_) | Geometry::MultiPoint(_) if levels => stacked.push((g, turn, row, false)),
                             Geometry::Point(c) if !point_marks::plain(&marks, turn) => ctx.marks(dest, *c, &sym, &marks, turn, None),
                             Geometry::MultiPoint(v) if !point_marks::plain(&marks, turn) => {
                                 v.iter().for_each(|c| ctx.marks(dest, *c, &sym, &marks, turn, None))
                             }
-                            Geometry::Line(_) if !strokes.is_empty() && levels => {
-                                stacked.push((g, sym, std::borrow::Cow::Borrowed(strokes), 0.0, row, false))
-                            }
+                            Geometry::Line(_) if !strokes.is_empty() && levels => stacked.push((g, 0.0, row, false)),
                             Geometry::Line(parts) if !strokes.is_empty() => {
                                 if stroke_paths.draw(ctx, dest, parts, &sym, strokes) && marks_show(row) {
                                     approximations::marks_capped();
@@ -7254,15 +7253,24 @@ fn render_frame_attempt(
                     }
                     // A turn per feature and level it has strokes at, by level and then the features'
                     // order: a feature is visited only for its own levels, however many the layer has.
-                    // (A point with no marks has its marker at level 0.)
-                    let mut turns: Vec<(u8, usize)> = stacked
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(f, (_, _, st, ..))| {
-                            let plain = st.is_empty().then_some((0, f));
-                            st.iter().enumerate().map(move |(i, s)| (s.level_at(i), f)).chain(plain)
-                        })
-                        .collect();
+                    // (A point with no marks has its marker at level 0.) A feature's strokes, or a
+                    // point's marks, as drawn.
+                    let marks_of = |g: &Geometry, row: usize| {
+                        let (sym, strokes) = styler.style(row);
+                        let marks = match g {
+                            Geometry::Point(_) | Geometry::MultiPoint(_) => styler.marks(row, strokes),
+                            _ => std::borrow::Cow::Borrowed(strokes),
+                        };
+                        (sym, marks)
+                    };
+                    let mut turns: Vec<(u8, usize)> = Vec::new();
+                    for (f, (g, _, row, _)) in stacked.iter().enumerate() {
+                        let (_, st) = marks_of(g, *row);
+                        turns.extend(st.iter().enumerate().map(|(i, s)| (s.level_at(i), f)));
+                        if st.is_empty() {
+                            turns.push((0, f));
+                        }
+                    }
                     turns.sort_unstable();
                     turns.dedup();
                     let mut one: Vec<LineStroke> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
@@ -7271,7 +7279,9 @@ fn render_frame_attempt(
                         if n % cancel::EVERY == 0 && n > 0 && cancel::requested() {
                             break;
                         }
-                        let Some((g, sym, strokes, turn, _, capped)) = stacked.get_mut(f) else { continue };
+                        let Some((g, turn, row, capped)) = stacked.get_mut(f) else { continue };
+                        let (sym, strokes) = marks_of(g, *row);
+                        let sym = &sym;
                         one.clear();
                         one.extend(strokes.iter().enumerate().filter(|(i, s)| s.level_at(*i) == level).map(|(_, s)| *s));
                         let points: &[Coord] = match g {
@@ -7283,7 +7293,7 @@ fn render_frame_attempt(
                             Geometry::MultiPoint(v) => v,
                             Geometry::Polygon(_) => continue,
                         };
-                        if point_marks::plain(strokes, *turn) {
+                        if point_marks::plain(&strokes, *turn) {
                             ctx.feature(dest, g, sym);
                         } else {
                             // `one` is empty only for a turned marker with no marks: the marker.

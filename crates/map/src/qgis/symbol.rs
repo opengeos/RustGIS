@@ -60,8 +60,9 @@ pub(super) fn turns_by_field(sym: Node) -> bool {
 
 /// The symbol `sym` (a `<symbol>` element), its sizes at the reference scale `reference` where
 /// they are in map units. `turned`: the layer's markers turn by a field, so a marker symbol that
-/// doesn't is drawn as a mark that keeps still.
-pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, layer: &str, report: &mut Report) -> Converted {
+/// doesn't is drawn as a mark that keeps still. `levels`: the renderer draws in symbol levels, so
+/// a marker layer's pass is its mark's level (QGIS ignores passes otherwise).
+pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool, layer: &str, report: &mut Report) -> Converted {
     // Noted once for the symbol, whichever of its opacities (its own, an image layer's, a marker
     // line's) is see-through.
     let seen = report.noted(layer, NoteKind::Approximated, SEE_THROUGH_IMAGES);
@@ -125,7 +126,7 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, layer: &str,
     let mut out = match sym.attribute("type") {
         Some("fill") => fill(&layers, reference, layer, report),
         Some("line") => line(&layers, reference, layer, report),
-        _ => marker(&layers, reference, turned && rotation.is_none(), layer, report),
+        _ => marker(&layers, reference, turned && rotation.is_none(), levels, layer, report),
     };
     out.rotation = rotation;
     let drawn_as_marks = is_marker && !out.strokes.is_empty();
@@ -372,7 +373,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
             }
             // Hatch lines: its line's colour and width, its angle and spacing.
             "LinePatternFill" => {
-                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, layer, report));
+                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, false, layer, report));
                 // QGIS 3 saves it as `angle`, QGIS 2 as `lineangle`.
                 let angle = num(p, "angle").or(num(p, "lineangle")).unwrap_or(45.0);
                 // QGIS's default: 5 mm apart.
@@ -400,7 +401,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
             }
             // Markers on a grid: its marker, its spacing and shifted rows and columns.
             "PointPatternFill" => {
-                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, layer, report));
+                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, false, layer, report));
                 let m = sub.as_ref().map_or_else(
                     || Symbol {
                         fill: Rgba::rgb(0, 0, 0),
@@ -437,7 +438,10 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
             }
             class @ ("SVGFill" | "RasterFill" | "RandomMarkerFill") => {
                 // The pattern's own symbol's colour, as a tint over what's below.
-                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, layer, &mut Report::default()));
+                let sub = l
+                    .children()
+                    .find(|c| c.has_tag_name("symbol"))
+                    .map(|s| read(s, reference, false, false, layer, &mut Report::default()));
                 let c = sub.map(|s| if s.symbol.stroke.a() > 0 && s.symbol.fill.a() == 0 { s.symbol.stroke } else { s.symbol.fill });
                 if let Some(c) = c.or_else(|| prop(p, "color").and_then(color)) {
                     fill = Some(tint(c));
@@ -861,7 +865,7 @@ fn marker_offset(p: &[(String, String)], rotate: bool, reference: Option<f64>, l
 }
 
 /// `still`: the layer's markers turn by a field, but this symbol's don't.
-fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: &str, report: &mut Report) -> Converted {
+fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels: bool, layer: &str, report: &mut Report) -> Converted {
     let mut symbol = hidden();
     // Each layer as a mark, bottom first: drawn as marks when one alone (the symbol) can't say it.
     let mut marks: Vec<LineStroke> = Vec::new();
@@ -906,7 +910,7 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: 
         let (x, y) = point_offset(p, (sz, sz * aspect), reference, layer, report);
         let drawn_outline = outline.filter(|_| prop(p, "outline_style") != Some("no") && width > 0.0);
         // Its symbol level, for a layer drawn in levels (QGIS's pass).
-        let pass = l.attribute("pass").and_then(|v| v.trim().parse::<u8>().ok());
+        let pass = l.attribute("pass").filter(|_| levels).and_then(|v| v.trim().parse::<u8>().ok());
         marks.push(LineStroke {
             color: Some(fill),
             width: Some(width),
