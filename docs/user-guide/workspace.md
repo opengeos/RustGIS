@@ -426,7 +426,8 @@ Each layer keeps its look:
   (anchored where QGIS anchors them) and along lines; a marker symbol of several layers, or one
   shifted, turned or anchored off its centre, as a point's marks (their rendering passes as their
   levels in symbol levels; a lone marker at a pass above 0 kept as a mark, so it keeps its
-  level); a marker angle taken from a
+  level, unless an expression sets its colours and it turns as the layer's markers do: then it
+  is the plain marker, at level 0, and the import says so); a marker angle taken from a
   field (`"field"` or `- "field"`) as the layer's rotation field; a fill symbol of several layers
   as stacked fills, its brush patterns (horizontal, vertical, diagonal, cross) and line pattern
   fills as hatch lines, point pattern fills as markers on their grid, gradient and shapeburst
