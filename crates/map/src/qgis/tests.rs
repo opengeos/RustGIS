@@ -4793,6 +4793,12 @@ fn unticked_classes_are_read_as_switched_off() {
     );
     s.apply(&mut polygons);
     assert!(matches!(polygons.renderer, Renderer::Unique { .. }) && !polygons.renderer.has_off(), "{:?}", polygons.renderer);
+    // A heat map style after it, with no renderer of its own, takes the grouping's place: none kept.
+    let heat = r#"<qgis version="3.40.0"><renderer-v2 type="heatmapRenderer" radius="10" radius_unit="0"/></qgis>"#;
+    let h = read_style(heat, "points", &mut Report::default()).unwrap();
+    assert!(h.renderer.is_none() && h.heat.is_some(), "{:?}", (h.renderer.is_some(), h.heat.is_some()));
+    h.apply(&mut points);
+    assert!(!points.renderer.has_off(), "{:?}", points.renderer);
 }
 
 /// A cluster circle or displacement centre with settings set by expressions is drawn as set,

@@ -649,8 +649,10 @@ impl Style {
         }
         // Classes switched off are kept only on a layer they leave out of its groups: elsewhere
         // they change nothing drawn, and needn't be required of an older reader.
+        // (A heat map takes grouping's place, so the layer's own classes too.)
         let groups = points && self.heat.is_none() && (self.cluster.is_some() || self.displacement.is_some());
-        if self.renderer.is_some() && !groups {
+        let heat = points && self.heat.is_some();
+        if (self.renderer.is_some() || heat) && !groups {
             layer.renderer.clear_off();
         }
     }
