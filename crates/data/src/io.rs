@@ -216,7 +216,8 @@ pub struct LayerRead {
     pub dataset: Dataset,
     pub report: ReadReport,
     pub styles: Vec<(String, crate::kml::Style)>,
-    /// A city model's layers carry the model's name: Add Data puts them in one group (#4135).
+    /// A city model's layers carry the model's path (in a zip, the member's), which tells two models
+    /// of one file name apart: Add Data puts each model's layers in a group (#4135).
     pub group: Option<String>,
 }
 
@@ -225,11 +226,12 @@ pub struct LayerRead {
 pub fn city_model_group_name(file_name: &str) -> String {
     let leaf = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let stem = if crate::cityjson::is_cityjson_name(leaf) {
-        &leaf[..leaf.len() - ".city.json".len()]
+        leaf.get(..leaf.len() - ".city.json".len())
     } else {
-        leaf.rsplit_once('.').map_or(leaf, |(s, _)| s)
+        leaf.rsplit_once('.').map(|(s, _)| s)
     };
-    stem.to_string()
+    // A file named only by its extension keeps it as the name.
+    stem.filter(|s| !s.is_empty()).unwrap_or(leaf).to_string()
 }
 
 /// Whether a file holds several layers ([`read_layers`] reads them all): a zip, KML, KMZ, GPX or
@@ -6717,7 +6719,7 @@ fn read_zip_layers_budget(
                 plain(vec![(ds, report)])
             })
         } else if is_city_model(leaf, &b) {
-            let group = city_model_group_name(leaf);
+            let group = n.clone();
             read_city_member(leaf, &b, crs).map(|reads| {
                 let mut reads = plain(reads);
                 reads.iter_mut().for_each(|r| r.group = Some(group.clone()));

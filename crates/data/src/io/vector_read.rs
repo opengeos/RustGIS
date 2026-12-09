@@ -316,10 +316,10 @@ pub(super) fn first(input: ReadInput<'_>) -> Result<(Dataset, ReadReport)> {
     Ok((first.dataset, first.report))
 }
 
-/// A city model's layers, each carrying the model's name for Add Data's group (#4135).
+/// A city model's layers, each carrying the model's path for Add Data's group (#4135).
 fn city(file_name: &str, data: Vec<(Dataset, ReadReport)>) -> Vec<LayerRead> {
-    let group = super::city_model_group_name(file_name);
-    plain(data).into_iter().map(|r| LayerRead { group: Some(group.clone()), ..r }).collect()
+    let group = file_name;
+    plain(data).into_iter().map(|r| LayerRead { group: Some(group.to_string()), ..r }).collect()
 }
 
 fn plain(data: impl IntoIterator<Item = (Dataset, ReadReport)>) -> Vec<LayerRead> {

@@ -59,6 +59,8 @@ fn a_cityjson_model_of_several_layers_is_one_group() {
     assert_eq!(s.map().groups[0].id, r["group"].as_u64().unwrap() as u32);
     assert_eq!(s.map().layers.len(), 2);
     assert!(s.map().layers.iter().all(|l| s.map().group_of(l.id).is_some_and(|g| g.name == "town")));
+    // Top first, as the map draws them: the layer added last is on top.
+    assert_eq!(members(&s, 0), ["town Road", "town Bridge"]);
 }
 
 #[test]
@@ -95,7 +97,8 @@ fn a_long_file_name_is_cut_for_the_group_and_said() {
     let mark = s.notice_mark();
     add_text(&mut s, &format!("{long}.city.json"), &cityjson(&["Bridge", "Road"]));
     assert_eq!(s.map().groups[0].name.chars().count(), crate::cmd::layer::MAX_LAYER_NAME);
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("cut to")), "{:?}", s.notices_since(mark));
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.contains("cut to") && n.loss() == Some(rustgis_data::loss::LossCode::ChangedCut)), "{said:?}");
 }
 
 #[test]
@@ -121,8 +124,9 @@ fn undo_takes_the_group_and_its_layers_in_one_step_and_a_saved_project_keeps_the
     assert!(s.map().groups.is_empty() && s.map().layers.is_empty());
 }
 
-fn zip(members: &[(&str, String)]) -> String {
-    let dir = std::env::temp_dir().join(format!("rustgis-citygroup-{}-{}", std::process::id(), members.len()));
+/// A zip of `members` in a folder of its own, named by the test (`tag`), removed by [`drop_zip`].
+fn zip(tag: &str, members: &[(&str, String)]) -> String {
+    let dir = std::env::temp_dir().join(format!("rustgis-citygroup-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("models.zip");
     let files: Vec<(String, Vec<u8>)> = members.iter().map(|(n, t)| (n.to_string(), t.clone().into_bytes())).collect();
@@ -130,15 +134,22 @@ fn zip(members: &[(&str, String)]) -> String {
     path.display().to_string()
 }
 
+fn drop_zip(path: &str) {
+    let _ = std::fs::remove_dir_all(std::path::Path::new(path).parent().unwrap());
+}
+
 #[test]
 fn each_model_of_a_zip_is_its_own_group_and_the_other_members_stay_loose() {
     let csv = "id,name\n1,a\n".to_string();
-    let path = zip(&[
-        ("north/a.city.json", cityjson(&["Bridge", "Road"])),
-        ("south/b.city.json", cityjson(&["Bridge", "Road"])),
-        ("one/c.city.json", cityjson(&["Road"])),
-        ("t.csv", csv),
-    ]);
+    let path = zip(
+        "each",
+        &[
+            ("north/a.city.json", cityjson(&["Bridge", "Road"])),
+            ("south/b.city.json", cityjson(&["Bridge", "Road"])),
+            ("one/c.city.json", cityjson(&["Road"])),
+            ("t.csv", csv),
+        ],
+    );
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": path})).unwrap();
     let names: Vec<&str> = s.map().groups.iter().map(|g| g.name.as_str()).collect();
@@ -148,14 +159,34 @@ fn each_model_of_a_zip_is_its_own_group_and_the_other_members_stay_loose() {
     }
     let loose = s.map().layers.iter().filter(|l| s.map().group_of(l.id).is_none()).count();
     assert_eq!(loose, 1, "the one-layer model; the csv is a table");
+    drop_zip(&path);
+}
+
+#[test]
+fn two_models_of_one_file_name_in_different_folders_are_two_groups() {
+    let path =
+        zip("same", &[("north/tile.city.json", cityjson(&["Bridge", "Road"])), ("south/tile.city.json", cityjson(&["Bridge", "Road"]))]);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!(s.map().groups.len(), 2);
+    assert!(s.map().groups.iter().all(|g| g.name == "tile" && g.children.len() == 2));
+    drop_zip(&path);
+}
+
+#[test]
+fn a_file_named_only_by_its_extension_still_names_its_group() {
+    let mut s = Session::new(Project::default());
+    add_text(&mut s, ".city.json", &cityjson(&["Bridge", "Road"]));
+    assert!(!s.map().groups[0].name.is_empty());
 }
 
 #[test]
 fn a_layer_picked_from_a_zip_is_loose() {
-    let path = zip(&[("d/m.city.json", cityjson(&["Bridge", "Road"]))]);
+    let path = zip("picked", &[("d/m.city.json", cityjson(&["Bridge", "Road"]))]);
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": path, "layer": "Road"})).unwrap();
     assert!(s.map().groups.is_empty() && s.map().layers.len() == 1);
+    drop_zip(&path);
 }
 
 #[test]

@@ -2740,12 +2740,7 @@ fn city_reads(file_name: &str, bytes: &[u8], crs: Option<rustgis_data::raster::C
         .into_iter()
         .map(|(mut dataset, report)| {
             dataset.source.get_or_insert_with(|| file_name.to_string());
-            rustgis_data::io::LayerRead {
-                dataset,
-                report,
-                styles: Vec::new(),
-                group: Some(rustgis_data::io::city_model_group_name(file_name)),
-            }
+            rustgis_data::io::LayerRead { dataset, report, styles: Vec::new(), group: Some(file_name.to_string()) }
         })
         .collect())
 }
@@ -3667,11 +3662,12 @@ fn add_reads(
         .into_iter()
         .filter(|(_, ids)| !ids.is_empty())
         .map(|(model, mut ids)| {
-            let mut title = group_name.clone().unwrap_or(model);
+            let mut title = group_name.clone().unwrap_or_else(|| rustgis_data::io::city_model_group_name(&model));
             let most = MAX_LAYER_NAME;
             if title.chars().count() > most {
                 title = format!("{}\u{2026}", title.chars().take(most - 1).collect::<String>());
-                s.notify(format!("{file_name}: the group's name is cut to {most} characters"), false);
+                let note = format!("{file_name}: the group's name is cut to {most} characters");
+                s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
             }
             // Top first, as the map draws them (the layers went in bottom first).
             ids.reverse();
