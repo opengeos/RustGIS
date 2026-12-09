@@ -41,9 +41,10 @@ pub struct RasterLayer {
     /// [`set_tiled_probe`]). Never saved: a project keeps it as the file it is.
     #[serde(skip)]
     pub tiled: bool,
-    /// For a file read in place ([`RasterLayer::tiled`]), the open guard of the run that added it,
-    /// which each later read of the file runs under: an agent's admitted run's, none for the
-    /// user's own (#4005). Never saved: a project opened is the user's.
+    /// For a raster read from a file, read in place ([`RasterLayer::tiled`]) or held whole, the
+    /// open guard of the run that added it, which each later read of the file runs under: an
+    /// agent's admitted run's, none for the user's own (#4005). Never saved: a project opened is
+    /// the user's.
     #[serde(skip)]
     pub open_guard: rustgis_data::open_guard::Kept,
     /// The file's own name (for its format) when it is embedded.
@@ -618,7 +619,8 @@ impl RasterLayer {
         Ok(())
     }
 
-    /// A raster read from a file on disk.
+    /// A raster read from a file on disk. Made on the thread of the run that read it, whose open
+    /// guard it keeps for the reads of its file later, as a package's or a suite tool's (#4005).
     pub fn from_path(raster: Raster, path: impl Into<String>) -> RasterLayer {
         let style = RasterStyle::default_for(&raster);
         RasterLayer {
@@ -626,7 +628,7 @@ impl RasterLayer {
             in_place: false,
             scaled: false,
             tiled: false,
-            open_guard: Default::default(),
+            open_guard: rustgis_data::open_guard::Kept::now(),
             file_name: None,
             embedded: None,
             embedded_same: None,
@@ -733,7 +735,7 @@ impl RasterLayer {
 
     /// A cloud-optimised GeoTIFF read in place by its address, its overview `raster` read.
     pub fn in_place(raster: Raster, address: impl Into<String>) -> RasterLayer {
-        RasterLayer { in_place: true, ..RasterLayer::from_path(raster, address) }
+        RasterLayer { in_place: true, open_guard: Default::default(), ..RasterLayer::from_path(raster, address) }
     }
 
     /// The layer, marked as one whose bands' scales and offsets are applied when it is read again
@@ -743,10 +745,9 @@ impl RasterLayer {
     }
 
     /// A large tiled GeoTIFF on this computer read in place ([`RasterLayer::tiled`]), its overview
-    /// `raster` read.
-    /// Made on the thread of the run that added it, whose open guard it keeps.
+    /// `raster` read. It keeps the open guard of the run that added it ([`RasterLayer::from_path`]).
     pub fn tiled_file(raster: Raster, path: impl Into<String>) -> RasterLayer {
-        RasterLayer { tiled: true, open_guard: rustgis_data::open_guard::Kept::now(), ..RasterLayer::from_path(raster, path) }
+        RasterLayer { tiled: true, ..RasterLayer::from_path(raster, path) }
     }
 
     /// A linked raster with a verified grid available for immediate tile drawing. Start its
