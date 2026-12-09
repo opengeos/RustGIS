@@ -4605,7 +4605,7 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker], held: us
         }
         let Some((x, y, k, _)) = m.place(&view.camera, view.width, view.height) else { continue };
         // (A marker standing up has no marks: `stands_up` leaves out a layer with strokes.)
-        let Some(reach) = marker_obstacle_reach(&m.symbol, &[], k as f32 * view.pixels_per_point as f32) else { continue };
+        let Some(reach) = marker_obstacle_reach(&m.symbol, &[], 0.0, k as f32 * view.pixels_per_point as f32) else { continue };
         let o = Obstacle { owner: m.owner, x: x as f32, y: y as f32, r: reach * k as f32, weight };
         if !merges.entry(m.owner.0).or_default().add(&mut out, o, limit) {
             *left_out.entry(m.owner.0).or_insert(0) += 1;
@@ -7254,9 +7254,11 @@ fn render_frame_attempt(
                         // stacked strokes: a splat would draw them unshifted, in one colour. Stacked
                         // fills show as the colour they make together at that size.
                         let splat_sym = if fills.is_empty() { sym } else { Symbol { fill: pattern_fill::tint(fills, sym.fill), ..sym } };
+                        // Nor a point drawn in levels: it waits for its level-0 turn.
                         if globe.is_none()
                             && !layer.graphics
                             && strokes.is_empty()
+                            && !(levels && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)))
                             && let Some(e) = extents.get(row)
                             && (ctx.splat(dest, e, g, &splat_sym)
                                 || (!gpu && direct && fills.is_empty() && ctx.small_polygon(dest, e, g, &sym)))
@@ -7870,7 +7872,7 @@ fn render_frame_attempt(
                     }
                     let (sym, strokes) = styler.style(row);
                     let marks = styler.marks(row, strokes);
-                    let Some(reach) = marker_obstacle_reach(&sym, &marks, ctx.ppp) else { continue };
+                    let Some(reach) = marker_obstacle_reach(&sym, &marks, styler.marker_turn(row), ctx.ppp) else { continue };
                     // A plain marker is drawn only where its point is in the cull, as the drawing has
                     // it (images and marks reach in from further out, which the margin above holds).
                     let plain = globe.is_none()
@@ -11397,10 +11399,10 @@ fn draw_displaced(
 /// How far a marker reaches from its point, in points at its own size, as it is drawn: to its
 /// outline for a plain marker (an image that draws has none, and one that doesn't falls back to
 /// the circle, which does), by its marks when it has some. None where it shows nothing, so is in
-/// no label's way.
-pub(crate) fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) -> Option<f32> {
+/// no label's way. Turned by `turn` (degrees), as far as the corners a turn brings out.
+pub(crate) fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], turn: f32, px_per_point: f32) -> Option<f32> {
     if !marks.is_empty() {
-        return Some(point_marks::reach(sym, marks));
+        return Some(point_marks::reach_turned(sym, marks, turn));
     }
     if blank_marker(sym.marker) {
         return None;
@@ -11409,7 +11411,10 @@ pub(crate) fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_p
     let image = matches!(sym.marker, Marker::Picture(p) if picture::marker_aspect(p).is_some())
         && sym.size.max(1.0) * px_per_point < PICTURE_MARKER_MAX_PX;
     let outline = if !image && sym.stroke.a() > 0 { sym.stroke_width.max(0.0) } else { 0.0 };
-    (image || sym.fill.a() > 0 || outline > 0.0).then(|| sym.size.max(1.0) * marker_reach(sym.marker) + outline / 2.0)
+    // Turned off the square, a shape reaches its corners.
+    let extent =
+        if turn % 90.0 != 0.0 { marker_reach(sym.marker).max(point_marks::turned_reach(sym.marker)) } else { marker_reach(sym.marker) };
+    (image || sym.fill.a() > 0 || outline > 0.0).then(|| sym.size.max(1.0) * extent + outline / 2.0)
 }
 
 /// How far each mark of a stroke of markers reaches from where it is drawn, in points, as far as

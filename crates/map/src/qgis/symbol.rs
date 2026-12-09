@@ -911,8 +911,18 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
         let drawn_outline = outline.filter(|_| prop(p, "outline_style") != Some("no") && width > 0.0);
         // Its symbol level, for a layer drawn in levels (QGIS's pass: 0 where it has none, or none
         // QGIS reads as a number; past the last level, the last).
-        let pass =
-            levels.then(|| l.attribute("pass").and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |p| p.min(u32::from(u8::MAX)) as u8));
+        let pass = levels.then(|| {
+            let read = l.attribute("pass").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+            if read > u32::from(u8::MAX) {
+                report.lost(
+                    layer,
+                    NoteKind::Approximated,
+                    rustgis_data::loss::LossCode::ApproximatedLevels,
+                    "symbol levels past 255: drawn at level 255, together, so their order among themselves is lost",
+                );
+            }
+            read.min(u32::from(u8::MAX)) as u8
+        });
         marks.push(LineStroke {
             color: Some(fill),
             width: Some(width),

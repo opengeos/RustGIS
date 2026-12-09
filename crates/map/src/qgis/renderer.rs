@@ -26,16 +26,18 @@ pub(super) fn reference_scale(r: Node) -> Option<f64> {
 /// scale and symbol levels.
 pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     read_depth(r, layer, style, report, 0);
-    // Symbol levels reach lines' strokes and points' marks; a polygon's stacked fills are drawn
-    // feature by feature still, which matters only where a stack has more than one fill.
-    let several = |f: &Vec<crate::fills::FillLayer>| f.len() > 1;
-    let fills = style.fill_layers.as_ref().is_some_and(several)
-        || style.renderer.as_ref().is_some_and(|r| match r {
-            Renderer::Unique { class_fills, other_fills, .. } => class_fills.values().any(several) || several(other_fills),
-            Renderer::Graduated { class_fills, .. } => class_fills.values().any(several),
-            Renderer::Single(_) | Renderer::Proportional { .. } => false,
-        });
-    if style.stroke_levels == Some(true) && fills {
+    // Symbol levels reach lines' strokes and points' marks; a polygon's fill symbols are drawn
+    // feature by feature still, which differs only where their layers (in one symbol or across
+    // classes) are at more than one pass (0 where they have none, as QGIS reads it).
+    let passes: std::collections::BTreeSet<u32> = r
+        .descendants()
+        // The renderer's own symbols (not one nested in a layer, as a geometry generator's).
+        .filter(|n| n.has_tag_name("symbol") && n.attribute("type") == Some("fill"))
+        .filter(|n| n.parent().is_some_and(|p| p.has_tag_name("symbols")))
+        .flat_map(|s| s.children().filter(|l| l.has_tag_name("layer") && l.attribute("enabled") != Some("0")))
+        .map(|l| l.attribute("pass").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0))
+        .collect();
+    if style.stroke_levels == Some(true) && passes.len() > 1 {
         report.lost(
             layer,
             NoteKind::Approximated,

@@ -565,7 +565,7 @@ impl DisplacedGroups {
                 // from those that do.
                 let near = crate::LabelGrid::MARGIN * ctx.view.pixels_per_point as f32;
                 if let Some(list) = obstacles.as_deref_mut()
-                    && let Some(reach) = crate::marker_obstacle_reach(sym, marks, ppp)
+                    && let Some(reach) = crate::marker_obstacle_reach(sym, marks, *turn, ppp)
                     && px >= -near
                     && py >= -near
                     && px <= w + near
