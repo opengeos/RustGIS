@@ -3665,10 +3665,11 @@ fn add_reads(
     let mut cut = 0usize;
     for (model, mut ids) in models {
         // Only one layer got in (the others failed, said above): loose, with the name given.
-        if let ([id], Some(name)) = (ids.as_slice(), &group_name)
-            && let Some(layer) = s.map_mut().layer_mut(*id)
-        {
-            layer.name = name.chars().take(most).collect();
+        if let ([id], Some(name)) = (ids.as_slice(), &group_name) {
+            let unique = unique_name(s, &name.chars().take(most).collect::<String>());
+            if let Some(layer) = s.map_mut().layer_mut(*id) {
+                layer.name = unique;
+            }
             cut += usize::from(name.chars().count() > most);
         }
         if ids.len() < 2 {
