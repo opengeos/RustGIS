@@ -6773,6 +6773,9 @@ fn render_frame_attempt(
         let mut layer_drew = false;
         // The batches of the layer that drew in symbol levels: past one, each drew its own levels.
         let level_batches = std::cell::Cell::new(0usize);
+        // The features of the layer, over all its batches, drawn a feature at a time past what
+        // memory lets wait for their levels: said with their count once the layer is drawn.
+        let levels_past = std::cell::Cell::new(0usize);
         let mut draw_chunk = |layer: &mut rustgis_map::Layer, row_offset: usize| -> rustgis_data::Result<()> {
             // A stopped frame draws no more of a layer or a streamed chunk (see `cancel`).
             if cancel::requested() {
@@ -6877,8 +6880,6 @@ fn render_frame_attempt(
             // The rows left out of `rows` to be drawn displaced, ascending: their labels and
             // diagrams are drawn still, at the point's own place.
             let mut displaced_rows: Vec<usize> = Vec::new();
-            // The grouped points with marks (for symbol levels' notice, where one is drawn displaced).
-            let displaced_marked = std::cell::RefCell::new(Vec::<usize>::new());
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             // Laid out by the symbols in the view shown, as a click finds them: a tilted view's band
@@ -6916,9 +6917,6 @@ fn render_frame_attempt(
                     let (sym, strokes) = styler.style(r);
                     let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
                     let marks = styler.marks(r, strokes).into_owned();
-                    if layer.stroke_levels && !marks.is_empty() {
-                        displaced_marked.borrow_mut().push(r);
-                    }
                     (sym, marks, styler.marker_turn(r), size)
                 };
                 displaced_rows = displaced.add(
@@ -7179,7 +7177,6 @@ fn render_frame_attempt(
                     let mut its: Vec<u8> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
                     // As many as the memory left holds wait; the rest draw a feature at a time, said.
                     let level_room = if levels { *level_room.get_or_init(levels_room) } else { 0 };
-                    let mut levels_past = false;
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     for (row, g) in drawn.iter().enumerate() {
@@ -7282,7 +7279,9 @@ fn render_frame_attempt(
                                 Geometry::Polygon(_) => false,
                             };
                         let room = stacked.len() < level_room;
-                        levels_past |= waits && !room;
+                        if waits && !room {
+                            levels_past.set(levels_past.get() + 1);
+                        }
                         if waits && room {
                             its.clear();
                             its.extend(marks.iter().enumerate().map(|(i, s)| s.level_at(i)));
@@ -7351,11 +7350,6 @@ fn render_frame_attempt(
                             points.iter().for_each(|c| ctx.marks(dest, *c, sym, &one, *turn, None));
                         }
                     }
-                    if levels_past {
-                        approximations::levels_past_memory(&layer.name);
-                        // Nor kept so: a frame drawn from it wouldn't say it (as #4079).
-                        shadow_left_out = true;
-                    }
                     // A second batch of a layer read in place that draws in levels: its levels went
                     // down after the first batch's, all of them.
                     if !stacked.is_empty() {
@@ -7418,7 +7412,7 @@ fn render_frame_attempt(
                     let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
                     draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room, mask);
                     // With levels on, their marks draw a point at a time: said where one of them has marks.
-                    if layer.stroke_levels && displaced_marked.borrow().iter().any(|r| displaced_rows.binary_search(r).is_ok()) {
+                    if layer.stroke_levels && displaced.moves_marks() {
                         approximations::displaced_marks_unlevelled(&layer.name);
                         shadow_left_out = true;
                     }
@@ -9196,6 +9190,11 @@ fn render_frame_attempt(
             }
             return None;
         }
+        if levels_past.get() > 0 {
+            approximations::levels_past_memory(&layer.name, levels_past.get());
+            // Nor kept so: a frame drawn from it wouldn't say it (as #4079).
+            shadow_left_out = true;
+        }
         if let Some(c) = gave_labels {
             layer_label_bytes += Gathered::bytes(&c.candidates, &c.obstacles);
             layer_labels.push(((lid, li), c));
@@ -9232,6 +9231,11 @@ fn render_frame_attempt(
                 };
                 let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
                 draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room, mask);
+                // With levels on, their marks draw a point at a time: said where one of them has marks.
+                if layer.stroke_levels && displaced.moves_marks() {
+                    approximations::displaced_marks_unlevelled(&layer.name);
+                    shadow_left_out = true;
+                }
                 // The layer's diagrams over them.
                 if let Some(sheet) = extruded_charts.take() {
                     let dest = if direct { &mut pm } else { &mut target };
@@ -20215,7 +20219,7 @@ mod tests {
         let notes = approximations::take();
         assert!(
             notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)
-                && n.contains("some of its features are drawn a feature at a time")),
+                && n.contains("1 of its features are drawn a feature at a time")),
             "{notes:?}"
         );
         // Levels set by hand: the core at level 0 and the halo at 1 bury both cores.

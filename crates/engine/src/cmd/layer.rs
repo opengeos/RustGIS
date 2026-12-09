@@ -797,7 +797,7 @@ fn need_no_fill(s: &Session) -> Option<&'static str> {
     })
 }
 
-/// A line layer is active.
+/// A line or point layer is active.
 fn need_lines_or_points(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if matches!(l.geometry_type(), GeometryType::Polyline | GeometryType::Point) && !l.graphics => None,

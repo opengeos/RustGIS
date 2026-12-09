@@ -452,6 +452,20 @@ impl DisplacedGroups {
         moved
     }
 
+    /// Whether a point drawn displaced (one of a group of more than one) has marks: drawn a point
+    /// at a time, out of the layer's symbol levels.
+    pub fn moves_marks(&self) -> bool {
+        let mut count = vec![0u32; self.grouping.as_ref().map_or(0, |g| g.groups().len())];
+        for (k, ..) in &self.points {
+            if let Some(c) = count.get_mut(*k as usize) {
+                *c += 1;
+            }
+        }
+        self.points.iter().any(|(k, at, _)| {
+            count.get(*k as usize).is_some_and(|c| *c > 1) && self.styles.get(*at as usize).is_some_and(|s| !s.1.is_empty())
+        })
+    }
+
     /// Draws the groups of more than one point as `d` sets them, on the page as QGIS draws them
     /// (not turned with a turned view: the layout is turned by `turn`, radians clockwise, to stand
     /// upright in it, where the map's hit tests find it): the ring or the grid's lines, the centre

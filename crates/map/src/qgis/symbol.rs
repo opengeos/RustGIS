@@ -129,6 +129,24 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
         _ => marker(&layers, reference, turned && rotation.is_none(), levels, layer, report),
     };
     out.rotation = rotation;
+    let data_colours = by.fill.is_some() || by.stroke.is_some() || by.stroke_width.is_some();
+    // A lone marker a mark only to keep its symbol level, whose colours an expression sets: the
+    // symbol itself at level 0 (said), which takes them as a plain marker does.
+    if is_marker
+        && data_colours
+        && let [only] = out.strokes.as_slice()
+        && only.level.unwrap_or(0) > 0
+        && only.offset == 0.0
+        && only.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0 && k.rotate)
+    {
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            rustgis_data::loss::LossCode::ApproximatedLevels,
+            "a marker's symbol level above 0, where an expression sets its colours: drawn as the plain marker, at level 0",
+        );
+        out.strokes.clear();
+    }
     let drawn_as_marks = is_marker && !out.strokes.is_empty();
     // Marks keep their own colours and outlines.
     if drawn_as_marks && (by.fill.is_some() || by.stroke.is_some() || by.stroke_width.is_some()) {

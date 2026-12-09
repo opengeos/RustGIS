@@ -4870,6 +4870,20 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     let s = read_style(&qml("marker", &unpassed), "Towns", &mut Report::default()).unwrap();
     let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
     assert_eq!(levels, vec![Some(0), Some(0)]);
+    // A lone marker at pass 2 whose colour an expression sets: the symbol, with its colour, at
+    // level 0, said.
+    let by_colour = marker(2, "0,0,255,255", 3.0).replace(
+        "</Option></layer>",
+        r#"</Option><data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties"><Option type="Map" name="fillColor"><Option value="true" type="bool" name="active"/><Option value="'red'" type="QString" name="expression"/><Option value="3" type="int" name="type"/></Option></Option><Option value="collection" type="QString" name="type"/></Option></data_defined_properties></layer>"#,
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml("marker", &by_colour), "Towns", &mut report).unwrap();
+    assert!(s.line_strokes.unwrap_or_default().is_empty());
+    assert!(
+        report.notes.iter().any(|n| n.text.contains("drawn as the plain marker, at level 0") && n.loss.is_some()),
+        "{:?}",
+        report.notes
+    );
     // A pass past the last level: the last.
     let high = layers.replace(" pass=\"1\"", " pass=\"300\"");
     let s = read_style(&qml("marker", &high), "Towns", &mut Report::default()).unwrap();
