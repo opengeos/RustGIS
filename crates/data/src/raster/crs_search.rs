@@ -199,11 +199,21 @@ pub fn area_places(area: &str) -> Vec<String> {
             continue;
         }
         // A list: each comma or sentence piece is a known place, or `X and Y` of two.
+        let chunks: Vec<&str> = place
+            .split(',')
+            .flat_map(|c| c.split(". "))
+            .map(|c| c.trim().trim_start_matches("and ").trim())
+            .filter(|c| !c.is_empty())
+            .collect();
+        // A list that begins with a description (`Between 6°E and 12°E, northern hemisphere`) is a band, not places.
+        if chunks.first().is_some_and(|c| description_start(c) == Some(0)) {
+            continue;
+        }
         let mut pieces = Vec::new();
         let mut all = true;
-        for chunk in place.split(',').flat_map(|c| c.split(". ")) {
-            let chunk = chunk.trim().trim_start_matches("and ").trim();
-            if chunk.is_empty() {
+        for chunk in chunks {
+            // After a place, a chunk that begins with a description (`onshore`) is skipped, not unknown.
+            if description_start(chunk) == Some(0) {
                 continue;
             }
             match place_of(chunk).filter(|p| is_known(p)) {
@@ -215,7 +225,7 @@ pub fn area_places(area: &str) -> Vec<String> {
                 }
             }
         }
-        if all && pieces.len() > 1 {
+        if all && !pieces.is_empty() {
             out.extend(pieces);
         }
     }
@@ -444,6 +454,9 @@ mod tests {
         assert_eq!(area_places("Bahrain, Kuwait and Saudi Arabia."), ["Bahrain", "Kuwait", "Saudi Arabia"]);
         assert_eq!(area_places("Eritrea. Ethiopia."), ["Eritrea", "Ethiopia"]);
         assert!(area_places("Taiwan, Republic of China - onshore - Taiwan Island.").is_empty());
+        // A description among the pieces of a list is skipped; the places around it stay.
+        assert_eq!(area_places("Canada, onshore, north of 60°N."), ["Canada"]);
+        assert_eq!(area_places("Bahrain, Kuwait, onshore and offshore."), ["Bahrain", "Kuwait"]);
     }
 
     #[test]
