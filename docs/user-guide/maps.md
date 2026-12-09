@@ -997,10 +997,12 @@ Coordinate Systems window forgets them all.
 
 The **Coordinate Systems** window that **Coordinate System** opens (it replaces the old dialog) sets
 the map's own system. It opens on the system the map is drawn in, marked **In use** on its card, and
-lists projected systems only. Above the list, **Map projections** has Web Mercator, the globe and
+lists projected systems only; a few of them (the ESRI two-point oblique Mercators, for one) are
+ones a map can't be drawn in, and stay listed so they can be found, with **Apply** off and the
+reason on hover. Above the list, **Map projections** has Web Mercator, the globe and
 the presets (Robinson, Equal Earth, VN-2000…) whose name has the words typed; they are hidden
 while the registry or **Favourites only** is narrowed, or the center filter is on, since none is an
-EPSG or ESRI system. A preset shows its parameters (central meridian, a conic's standard parallels,
+EPSG or ESRI system (a definition typed is still offered). A preset shows its parameters (central meridian, a conic's standard parallels,
 VN-2000's provinces) in place of a card. A definition typed (`albers +lat_1=30 +lat_2=40`, or a
 province such as `vn2000:hanoi`) that a map can be drawn in is offered as **Use as typed**, and one
 it can't be drawn in says why under the search box. **Use the project's** and **Use the first
