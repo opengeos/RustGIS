@@ -85,7 +85,7 @@ fn entries() -> &'static [Entry] {
                     tokens,
                     search: lower,
                     area: e.area_name.as_deref().unwrap_or_default().to_lowercase(),
-                    places: places(e.area_name.as_deref().unwrap_or_default()),
+                    places: places(e.area_name.as_deref().unwrap_or_default()).iter().map(|p| p.to_lowercase()).collect(),
                     method: e.projection_method.as_deref().unwrap_or_default().to_lowercase(),
                     found: Found { code, name: e.name, kind, area: e.area_name, method: e.projection_method, bounds: e.bounds },
                 });
@@ -115,15 +115,16 @@ fn words_of(text: &str) -> Vec<String> {
 
 /// The places an area of use's name lists first: each `;`-separated part up to its first ` - `,
 /// until a part goes on with ` - `, whose own `;` list names places within it (`United States
-/// (USA) - Indiana - counties of Adams; …; Switzerland; …` is the United States only).
-fn places(area: &str) -> Vec<String> {
+/// (USA) - Indiana - counties of Adams; …; Switzerland; …` is the United States only), as the
+/// registry spells them.
+pub fn places(area: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in area.split(';') {
         let (place, within) = match part.split_once(" - ") {
             Some((place, _)) => (place, true),
             None => (part, false),
         };
-        let place = place.trim().trim_end_matches('.').trim().to_lowercase();
+        let place = place.trim().trim_end_matches('.').trim().to_string();
         if !place.is_empty() {
             out.push(place);
         }
@@ -359,8 +360,8 @@ mod tests {
         // Every system for Switzerland before those of Indiana's Switzerland County (EPSG:26773).
         let (bern, indiana) = (at("EPSG:21780"), at("EPSG:26773"));
         assert!(bern.is_some() && indiana.is_some() && bern < indiana, "{swiss:?}");
-        assert_eq!(places("Liechtenstein; Switzerland."), ["liechtenstein", "switzerland"]);
-        assert_eq!(places("United States (USA) - Indiana - counties of Adams; Switzerland; Union."), ["united states (usa)"]);
+        assert_eq!(places("Liechtenstein; Switzerland."), ["Liechtenstein", "Switzerland"]);
+        assert_eq!(places("United States (USA) - Indiana - counties of Adams; Switzerland; Union."), ["United States (USA)"]);
         // So does a projection's method, with the area: Swiss Oblique Mercator.
         let oblique = search("oblique mercator switzerland", true, 50);
         assert!(oblique.iter().any(|f| f.code == "EPSG:2056"), "{oblique:?}");

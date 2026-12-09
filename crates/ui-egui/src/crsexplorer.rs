@@ -14,6 +14,7 @@ use crate::crspicker::{Offer, map_usable};
 use crate::theme::Tokens;
 use egui::{Color32, Id, Pos2, Sense, Shape, Stroke, Ui, pos2, vec2};
 use rustgis_engine::data::raster::crs_search::{self, Found, Kind};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// The preference that keeps the starred systems: one code per line, in the order they were starred.
@@ -33,6 +34,86 @@ enum Authority {
     All,
     Epsg,
     Esri,
+}
+
+/// How the systems are laid out: one list, or grouped to browse.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum View {
+    #[default]
+    List,
+    ByType,
+    ByPlace,
+}
+
+/// A row of a grouped view: a group's header, or a system inside the groups above it.
+#[derive(Clone, PartialEq, Debug)]
+enum Row {
+    Group { id: String, label: String, count: usize, depth: u8, open: bool },
+    System(&'static Found, u8),
+}
+
+/// `list` as the rows of `view` (not [`View::List`]): each group followed by its systems when it is
+/// in `open`, or always with `all_open`. A system whose area names several places is under each of
+/// them, so a group's count is what it holds, and the counts of the places add up to more than the list.
+fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_open: bool) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let group = |rows: &mut Vec<Row>, id: String, label: String, depth: u8, members: &[&'static Found]| -> bool {
+        let open = all_open || open.contains(&id);
+        rows.push(Row::Group { id, label, count: members.len(), depth, open });
+        open
+    };
+    match view {
+        View::List => {}
+        View::ByType => {
+            for (kind, label, id) in
+                [(Kind::Geographic, tl!("Geographic"), "type:geographic"), (Kind::Projected, tl!("Projected"), "type:projected")]
+            {
+                let members: Vec<_> = list.iter().copied().filter(|f| f.kind == kind).collect();
+                if members.is_empty() || !group(&mut rows, id.into(), label.into(), 0, &members) {
+                    continue;
+                }
+                if kind == Kind::Geographic {
+                    rows.extend(members.iter().map(|f| Row::System(f, 1)));
+                    continue;
+                }
+                let mut methods: BTreeMap<&str, Vec<&'static Found>> = BTreeMap::new();
+                for f in &members {
+                    methods.entry(f.method.as_deref().unwrap_or_default()).or_default().push(f);
+                }
+                // The ones with no method last, under «Other».
+                let none = methods.remove("");
+                for (method, held) in methods.into_iter().map(|(m, h)| (Some(m), h)).chain(none.map(|h| (None, h))) {
+                    let label = method.map_or_else(|| tl!("Other").to_string(), str::to_string);
+                    if group(&mut rows, format!("{id}/{}", method.unwrap_or_default()), label, 1, &held) {
+                        rows.extend(held.iter().map(|f| Row::System(f, 2)));
+                    }
+                }
+            }
+        }
+        View::ByPlace => {
+            // By the place in lower case, so `USA` and `Usa` are one; its first spelling is shown.
+            let mut places: BTreeMap<String, (String, Vec<&'static Found>)> = BTreeMap::new();
+            let mut none = Vec::new();
+            for f in list {
+                let named = crs_search::places(f.area.as_deref().unwrap_or_default());
+                if named.is_empty() {
+                    none.push(*f);
+                }
+                for place in named {
+                    places.entry(place.to_lowercase()).or_insert_with(|| (place, Vec::new())).1.push(f);
+                }
+            }
+            for (key, (label, held)) in places {
+                if group(&mut rows, format!("place:{key}"), label, 0, &held) {
+                    rows.extend(held.iter().map(|f| Row::System(f, 1)));
+                }
+            }
+            if !none.is_empty() && group(&mut rows, "place:".into(), tl!("No place").into(), 0, &none) {
+                rows.extend(none.iter().map(|f| Row::System(f, 1)));
+            }
+        }
+    }
+    rows
 }
 
 /// What the list was last made for, so it is made again only when that changes.
@@ -76,6 +157,12 @@ struct Explorer {
     covers_center: bool,
     /// Only the starred systems.
     favorites_only: bool,
+    view: View,
+    /// The groups of a grouped view that are open, by id, and a count of changes to them.
+    open_groups: HashSet<String>,
+    open_stamp: u64,
+    /// The rows of the grouped view: made for this list, view, searching or not, and these groups.
+    tree: Option<(Arc<Vec<&'static Found>>, View, bool, u64, Arc<Vec<Row>>)>,
     /// The starred and the recently used systems, copied from the app each pass.
     favorites: Vec<String>,
     recent: Vec<String>,
@@ -448,6 +535,20 @@ fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, fa
         st.found = Some((key, Arc::new(rows)));
     }
     let list = st.found.as_ref().map(|f| f.1.clone()).unwrap_or_default();
+    // While searching, every group is open: what matched is in view, not behind a header.
+    let all_open = !st.query.trim().is_empty();
+    let rows = if st.view == View::List {
+        None
+    } else {
+        let fresh = |t: &(Arc<Vec<&'static Found>>, View, bool, u64, Arc<Vec<Row>>)| {
+            Arc::ptr_eq(&t.0, &list) && t.1 == st.view && t.2 == all_open && t.3 == st.open_stamp
+        };
+        if !st.tree.as_ref().is_some_and(fresh) {
+            let built = Arc::new(tree_rows(&list, st.view, &st.open_groups, all_open));
+            st.tree = Some((list.clone(), st.view, all_open, st.open_stamp, built));
+        }
+        st.tree.as_ref().map(|t| t.4.clone())
+    };
     let mut open = true;
     let mut taken: Option<String> = None;
     let title = window_title(st.target.as_ref());
@@ -470,7 +571,7 @@ fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, fa
                 let down = egui::Layout::top_down(egui::Align::Min);
                 ui.allocate_ui_with_layout(vec2(left_width, height), down, |ui| {
                     ui.set_width(left_width);
-                    left(ui, &mut st, &list, no_degrees, center.is_some(), &t);
+                    left(ui, &mut st, &list, rows.as_ref().map(|r| (r, all_open)), no_degrees, center.is_some(), &t);
                 });
                 ui.separator();
                 ui.allocate_ui_with_layout(vec2(right_width, height), down, |ui| {
@@ -517,7 +618,15 @@ const ROW_HEIGHT: f32 = 24.0;
 /// list moves under it.
 const ROWS_AROUND: usize = 12;
 
-fn left(ui: &mut Ui, st: &mut Explorer, list: &Arc<Vec<&'static Found>>, no_degrees: bool, has_center: bool, t: &Tokens) {
+fn left(
+    ui: &mut Ui,
+    st: &mut Explorer,
+    list: &Arc<Vec<&'static Found>>,
+    tree: Option<(&Arc<Vec<Row>>, bool)>,
+    no_degrees: bool,
+    has_center: bool,
+    t: &Tokens,
+) {
     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
     let name = ui.label(egui::RichText::new(tl!("Search")).size(11.0).color(t.text_dim));
     let search = ui
@@ -530,6 +639,12 @@ fn left(ui: &mut Ui, st: &mut Explorer, list: &Arc<Vec<&'static Found>>, no_degr
     if search.changed() {
         ui.ctx().request_repaint();
     }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(tl!("View")).size(11.0).color(t.text_dim));
+        ui.selectable_value(&mut st.view, View::List, tl!("List"));
+        ui.selectable_value(&mut st.view, View::ByType, tl!("By type"));
+        ui.selectable_value(&mut st.view, View::ByPlace, tl!("By place"));
+    });
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(tl!("Type")).size(11.0).color(t.text_dim));
         ui.selectable_value(&mut st.kind, KindFilter::All, tl!("All"));
@@ -591,14 +706,18 @@ fn left(ui: &mut Ui, st: &mut Explorer, list: &Arc<Vec<&'static Found>>, no_degr
     // What the list holds changed: it starts again from its top, not from where the old one was.
     let area = if std::mem::take(&mut st.scroll_top) { area.vertical_scroll_offset(0.0) } else { area };
     let row = row_height(ui);
-    if list.len() <= WHOLE_LIST {
+    let total = tree.map_or(list.len(), |(r, _)| r.len());
+    let draw = |ui: &mut Ui, st: &mut Explorer, i: usize| match tree {
+        Some((rows, all_open)) => draw_tree_row(ui, st, t, &rows[i], row, all_open),
+        None => draw_row(ui, st, t, list[i], row),
+    };
+    if total <= WHOLE_LIST {
         area.show(ui, |ui| {
-            for found in list.iter() {
-                draw_row(ui, st, t, found, row);
+            for i in 0..total {
+                draw(ui, st, i);
             }
         });
     } else {
-        let total = list.len();
         let gap = ui.spacing().item_spacing.y;
         area.show_viewport(ui, |ui, viewport| {
             ui.set_height(((row + gap) * total as f32 - gap).max(0.0));
@@ -607,8 +726,8 @@ fn left(ui: &mut Ui, st: &mut Explorer, list: &Arc<Vec<&'static Found>>, no_degr
             let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + (last - first) as f32 * (row + gap));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 ui.skip_ahead_auto_ids(first);
-                for found in &list[first..last] {
-                    draw_row(ui, st, t, found, row);
+                for i in first..last {
+                    draw(ui, st, i);
                 }
             });
         });
@@ -631,6 +750,34 @@ fn rows_in_view(min_y: f32, max_y: f32, stride: f32, total: usize) -> (usize, us
     // `as usize` saturates for an infinite bound: the sum must not overflow past it.
     let last = ((max_y / stride).ceil().max(0.0) as usize).saturating_add(1 + ROWS_AROUND).min(total);
     (first, last.max(first))
+}
+
+/// A row of a grouped view: a header that opens and closes its group (or just names it while a
+/// search keeps every group open), or a system indented under the headers above it.
+fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, height: f32, all_open: bool) {
+    ui.horizontal_top(|ui| {
+        let depth = match row {
+            Row::System(_, depth) | Row::Group { depth, .. } => *depth,
+        };
+        ui.add_space(14.0 * f32::from(depth));
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(vec2(width, height), egui::Layout::top_down_justified(egui::Align::LEFT), |ui| match row {
+            Row::System(found, depth) => {
+                ui.push_id((&found.code, *depth), |ui| draw_system(ui, st, t, found, height));
+            }
+            Row::Group { id, label, count, open, .. } => {
+                let mark = if *open { "▾" } else { "▸" };
+                let text = egui::RichText::new(format!("{mark} {label}  ({count})")).strong();
+                let header = egui::Button::new(text).frame(false).truncate().min_size(vec2(ui.available_width(), height));
+                if ui.push_id(id, |ui| ui.add_enabled(!all_open, header)).inner.clicked() {
+                    if !st.open_groups.remove(id) {
+                        st.open_groups.insert(id.clone());
+                    }
+                    st.open_stamp += 1;
+                }
+            }
+        });
+    });
 }
 
 /// One system of the list: its code and its name.
@@ -838,6 +985,84 @@ mod tests {
         // Where only projected systems fit, degrees are left out whatever the filter says.
         assert!(all("", KindFilter::All, Authority::All, true, None).iter().all(|f| f.kind == Kind::Projected));
         assert!(all("", KindFilter::Geographic, Authority::All, true, None).is_empty());
+    }
+
+    fn open_all(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn groups(rows: &[Row]) -> Vec<(&str, usize, u8, bool)> {
+        rows.iter()
+            .filter_map(|r| match r {
+                Row::Group { label, count, depth, open, .. } => Some((label.as_str(), *count, *depth, *open)),
+                Row::System(..) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_closed_group_holds_no_system_rows_and_an_open_one_holds_its_own() {
+        let list = all("", KindFilter::All, Authority::All, false, None);
+        let closed = tree_rows(&list, View::ByType, &HashSet::new(), false);
+        assert!(closed.iter().all(|r| matches!(r, Row::Group { open: false, .. })));
+        let g = groups(&closed);
+        assert_eq!((g[0].0, g[1].0), ("Geographic", "Projected"));
+        assert_eq!(g[0].1 + g[1].1, list.len());
+        let open = tree_rows(&list, View::ByType, &open_all(&["type:geographic"]), false);
+        let held = open.iter().filter(|r| matches!(r, Row::System(f, 1) if f.kind == Kind::Geographic)).count();
+        assert_eq!(held, g[0].1);
+        assert_eq!(open.len(), 2 + held);
+    }
+
+    #[test]
+    fn projected_systems_group_by_method_with_the_ones_without_last() {
+        let list = all("", KindFilter::Projected, Authority::All, false, None);
+        let rows = tree_rows(&list, View::ByType, &open_all(&["type:projected"]), false);
+        let g = groups(&rows);
+        assert_eq!(g[0], ("Projected", list.len(), 0, true));
+        let methods: Vec<_> = g[1..].iter().map(|g| g.0).collect();
+        assert!(g[1..].iter().all(|g| g.2 == 1));
+        assert!(methods.contains(&"Transverse Mercator"), "{methods:?}");
+        assert!(g[1..].iter().map(|g| g.1).sum::<usize>() == list.len());
+        let plain: Vec<_> = methods.iter().filter(|m| **m != "Other").collect();
+        assert!(plain.is_sorted(), "{methods:?}");
+        if let Some(at) = methods.iter().position(|m| *m == "Other") {
+            assert_eq!(at, methods.len() - 1, "the ones with no method come last");
+        }
+    }
+
+    #[test]
+    fn an_area_with_several_places_is_under_each_of_them() {
+        let list = all("", KindFilter::All, Authority::All, false, None);
+        let open = open_all(&["place:liechtenstein", "place:switzerland"]);
+        let rows = tree_rows(&list, View::ByPlace, &open, false);
+        let under = |place: &str| -> Vec<&str> {
+            let mut inside = false;
+            let mut codes = Vec::new();
+            for r in &rows {
+                match r {
+                    Row::Group { label, .. } => inside = label == place,
+                    Row::System(f, _) if inside => codes.push(f.code.as_str()),
+                    Row::System(..) => {}
+                }
+            }
+            codes
+        };
+        assert!(under("Switzerland").contains(&"EPSG:2056"));
+        assert!(under("Liechtenstein").contains(&"EPSG:2056"));
+        let g = groups(&rows);
+        assert!(g.windows(2).all(|w| w[0].0.to_lowercase() <= w[1].0.to_lowercase()), "the places in order");
+    }
+
+    #[test]
+    fn a_search_opens_every_group_and_a_filter_leaves_only_what_it_keeps() {
+        let list = all("lambert 93", KindFilter::All, Authority::All, false, None);
+        let rows = tree_rows(&list, View::ByType, &HashSet::new(), true);
+        assert!(groups(&rows).iter().all(|g| g.3), "every group open");
+        let shown = rows.iter().filter(|r| matches!(r, Row::System(..))).count();
+        assert_eq!(shown, list.len());
+        let none = tree_rows(&[], View::ByPlace, &HashSet::new(), true);
+        assert!(none.is_empty(), "no group for nothing");
     }
 
     #[test]
