@@ -56,6 +56,10 @@ impl Source {
                     })
             })
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn layer_id(&self) -> u32 {
+        self.layer
+    }
     /// Whether this source was captured while its overview was still loading and the same layer
     /// opening now holds the landed overview.
     #[cfg(not(target_arch = "wasm32"))]

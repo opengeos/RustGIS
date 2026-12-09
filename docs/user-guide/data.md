@@ -1806,7 +1806,8 @@ Add Data dialog, the Assistant, MCP clients attached to the app and plugins. The
 Python and standalone MCP wait and return the completed size. Identify reports a pending
 overview when it can locate the point in the raster. Run Identify again once the overview is
 ready to get the full-resolution values. After Cancel or an overview read failure, use
-**Reload Data** before running Identify or a spectral query on that layer.
+**Reload Data** on a linked local raster—or add the remote address again for a remote COG—before
+running Identify or a spectral query on that layer.
 
 Commands that make a raster from a GeoTIFF read in place read the file again as they run.
 **Clip** by an extent reads only the part under the extent, at the file's full resolution

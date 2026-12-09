@@ -3315,15 +3315,15 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
 }
 
 /// Add Data's read of the file `p` names, made before it runs ([`super::reads`]): a raster read
-/// whole or converted by GDAL, a GeoJSON read whole, delimited text, a spreadsheet or a city model
-/// (CityJSON or CityGML) or DXF drawing read into its layers, a Shapefile read whole, a large
-/// Shapefile or GeoJSON file opened in place ([`in_place_ahead`]), or a standalone dBASE table.
-/// `None` for any other file, which [`add_data`] reads as it adds it. Each is picked only where
-/// `add_data` takes that read, so a read made is never wasted; a few it makes whole are left to it
-/// (a possible CityJSON `.json` with a coordinate system or layer given, or a large GeoJSON
-/// that isn't a FeatureCollection).
+/// whole, opened as a desktop preview (`pending`, when `preview` is true) or converted by GDAL, a
+/// GeoJSON read whole, delimited text, a spreadsheet or a city model (CityJSON or CityGML) or DXF
+/// drawing read into its layers, a Shapefile read whole, a large Shapefile or GeoJSON file opened
+/// in place ([`in_place_ahead`]), or a standalone dBASE table. `None` for any other file, which
+/// [`add_data`] reads as it adds it. Each is picked only where `add_data` takes that read, so a
+/// read made is never wasted; a few it makes whole are left to it (a possible CityJSON `.json`
+/// with a coordinate system or layer given, or a large GeoJSON that isn't a FeatureCollection).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn add_data_ahead(p: &Value, progressive: bool) -> Option<super::reads::ReadWork> {
+pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::ReadWork> {
     use super::reads::ahead;
     const NAME: &str = "Add Data";
     let encoding = dbf_encoding(p).ok()?;
@@ -3335,7 +3335,7 @@ pub(crate) fn add_data_ahead(p: &Value, progressive: bool) -> Option<super::read
         if let Some(work) = in_place_ahead(&q, &shp.display().to_string()) {
             return Some(work);
         }
-        return add_data_ahead(&q, progressive).map(|work| work.with_key(dbf_shapefile_key(&path)));
+        return add_data_ahead(&q, preview).map(|work| work.with_key(dbf_shapefile_key(&path)));
     }
     if let Some(work) = in_place_ahead(p, &path) {
         return Some(work);
@@ -3352,8 +3352,8 @@ pub(crate) fn add_data_ahead(p: &Value, progressive: bool) -> Option<super::read
             return Some(ahead(NAME, key, move || super::raster::read_pdf(&path, page.as_deref())));
         }
         let physical = scaled(p);
-        let key = super::raster::read_key(&path, page.as_deref(), scan, physical, progressive);
-        return Some(ahead(NAME, key, move || super::raster::read_raster(&path, page.as_deref(), scan, physical, progressive)));
+        let key = super::raster::read_key(&path, page.as_deref(), scan, physical, preview);
+        return Some(ahead(NAME, key, move || super::raster::read_raster(&path, page.as_deref(), scan, physical, preview)));
     }
     if rustgis_data::raster::zarr::is_store(Path::new(&path)) {
         return None;

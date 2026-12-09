@@ -95,7 +95,7 @@ impl Read {
     pub fn retry_shape_conversion(self, s: &mut Session) -> Result<ReadAhead, Box<Self>> {
         let CommandOp::Registered { spec, params } = self.op.op() else { return Err(Box::new(self)) };
         if spec.id != "edit.previewShapeConversion"
-            || !crate::shape_conversion::needs_overview_retry(s, self.ready.as_ref())
+            || !crate::shape_conversion::needs_overview_retry(s, self.ready.as_ref(), params)
             || s.check_delivery(&self.owner).is_err()
         {
             return Err(Box::new(self));
