@@ -156,6 +156,9 @@ fn saved_displacement_is_required_by_name() {
     let both = Some(json!(["point-displacement", "displacement-centre-outline"]));
     let script = json!({"script": "layer.aggregation {\"layer\": \"Cities\", \"shape\": \"displacement\", \"centerOutline\": false}"});
     assert_eq!(required("script.run", script), both);
+    let shown = json!({"script": "layer.aggregation {\"layer\": \"Cities\", \"shape\": \"displacement\", \"centerOutline\": true}"});
+    // True too: on a layer with no outline it gives one, which an older reader wouldn't.
+    assert_eq!(required("script.run", shown), both);
     displaced.run("layer.aggregation", &json!({"layer": "Cities", "shape": "displacement", "centerOutline": false})).unwrap();
     let text = serde_json::to_string(&displaced.project).unwrap();
     assert_eq!(required("map.import", json!({"text": text})), both);

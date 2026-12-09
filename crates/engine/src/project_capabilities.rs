@@ -2688,7 +2688,8 @@ fn command_displaces(id: &str, params: &Value) -> bool {
 /// reader ignores the key, drawing it dark grey.
 fn command_outlines_centre(id: &str, params: &Value) -> bool {
     match id {
-        // Null too: it takes the outline away.
+        // Null too, which takes the outline away; and true, which puts it back where it was taken
+        // away, while an older reader, not knowing the key, would leave it away.
         "layer.aggregation" => params.get("centerOutline").is_some(),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_outlines_centre)),
         _ => false,

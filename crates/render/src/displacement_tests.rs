@@ -377,26 +377,46 @@ fn a_displaced_groups_diagrams_are_drawn_over_its_centre() {
 /// points are laid out around its room as around a centre drawn.
 #[test]
 fn a_clear_centre_with_no_outline_draws_nothing_but_keeps_its_room() {
-    let shown =
-        Displacement { distance: 20.0, centre: Some(Rgba::rgb(20, 20, 220)), centre_size: 12.0, ring: None, ..Displacement::default() };
-    let clear = Displacement { centre: Some(Rgba::new(0, 0, 0, 0)), centre_outline: None, ..shown.clone() };
-    let v = view(10.0);
-    let mut drawn = Vec::new();
-    for d in [shown, clear] {
-        let mut m = points(&[0.0, 0.0], d);
-        m.camera = v.camera;
-        drawn.push(render(&mut m, &v).unwrap());
+    // On concentric rings, where the first ring starts from the centre's room, too.
+    for placement in [Placement::Ring, Placement::Rings] {
+        let clear = clear_of(placement);
+        let shown =
+            Displacement { centre: Some(Rgba::rgb(20, 20, 220)), centre_outline: Displacement::default().centre_outline, ..clear.clone() };
+        let v = view(10.0);
+        let draw = |d: Displacement| {
+            let mut m = points(&[0.0, 0.0], d);
+            m.camera = v.camera;
+            render(&mut m, &v).unwrap()
+        };
+        let (shown_r, clear_r) = (draw(shown), draw(clear.clone()));
+        assert!(like(at(&shown_r, (0.0, 0.0)), Rgba::rgb(20, 20, 220)), "{placement:?}: {:?}", at(&shown_r, (0.0, 0.0)));
+        // The middle shows the background, as a corner far from the points does.
+        assert_eq!(at(&clear_r, (0.0, 0.0)), at(&clear_r, (-95.0, -95.0)), "{placement:?}");
+        // The points where they were: every pixel off the middle alike.
+        let off_middle = |i: &usize| ((i % 200) as i32 - 100).abs() > 8 || ((i / 200) as i32 - 100).abs() > 8;
+        let (a, b) = (shown_r.pixmap.pixels(), clear_r.pixmap.pixels());
+        let differ = (0..200 * 200).filter(off_middle).filter(|&i| a[i] != b[i]).count();
+        assert_eq!(differ, 0, "{placement:?}: the displaced points moved");
+        // On concentric rings, with no centre and so no room, they would: the test tells them apart.
+        if placement == Placement::Rings {
+            let none = draw(Displacement { centre: None, ..clear });
+            let c = none.pixmap.pixels();
+            assert!((0..200 * 200).filter(off_middle).any(|i| b[i] != c[i]), "the test tells room from none");
+        }
     }
-    assert!(like(at(&drawn[0], (0.0, 0.0)), Rgba::rgb(20, 20, 220)), "{:?}", at(&drawn[0], (0.0, 0.0)));
-    // The middle shows the background, as a corner far from the points does.
-    assert_eq!(at(&drawn[1], (0.0, 0.0)), at(&drawn[1], (-95.0, -95.0)));
-    // The points where they were: every pixel off the middle alike.
-    let (a, b) = (drawn[0].pixmap.pixels(), drawn[1].pixmap.pixels());
-    let differ = (0..200 * 200)
-        .filter(|i| ((i % 200) as i32 - 100).abs() > 8 || ((i / 200) as i32 - 100).abs() > 8)
-        .filter(|&i| a[i] != b[i])
-        .count();
-    assert_eq!(differ, 0, "the displaced points moved");
+}
+
+/// `a_clear_centre_with_no_outline_draws_nothing_but_keeps_its_room`'s settings with `placement`.
+fn clear_of(placement: Placement) -> Displacement {
+    Displacement {
+        distance: 20.0,
+        centre: Some(Rgba::new(0, 0, 0, 0)),
+        centre_outline: None,
+        centre_size: 12.0,
+        ring: None,
+        placement,
+        ..Displacement::default()
+    }
 }
 
 /// A clear centre with an outline draws the outline alone: a ring of its colour at its edge, the
