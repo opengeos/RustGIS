@@ -634,7 +634,7 @@ pub(crate) fn grouping_left_out(name: &str, n: usize) {
 pub(crate) fn displaced_marks_unlevelled(name: &str) {
     note_loss(
         format!("{name}\0displaced levels"),
-        LossCode::ApproximatedGrouping,
+        LossCode::ApproximatedLevels,
         format!("{name}: its displaced points draw their marks a point at a time, not in symbol levels as its other points do"),
     );
 }

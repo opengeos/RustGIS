@@ -359,6 +359,12 @@ loss_codes! {
         "Some points of a clustered or displaced layer were drawn alone at their own place, because a view groups only as many points as memory allows.",
         "Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped."
     ),
+    ApproximatedLevels => (
+        "approximated.levels",
+        Approximated,
+        "Part of a layer drawn in symbol levels was drawn a feature at a time instead, so where its features overlap, one feature's lower marks may cover another's upper ones.",
+        "Where the overlap matters, draw those features without displacement, or as a layer of their own above the rest."
+    ),
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,

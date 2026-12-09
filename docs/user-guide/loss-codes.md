@@ -451,6 +451,12 @@ Some points of a clustered or displaced layer were drawn alone at their own plac
 
 **What to do:** Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped.
 
+### `approximated.levels` { #approximated.levels }
+
+Part of a layer drawn in symbol levels was drawn a feature at a time instead, so where its features overlap, one feature's lower marks may cover another's upper ones.
+
+**What to do:** Where the overlap matters, draw those features without displacement, or as a layer of their own above the rest.
+
 ### `approximated.resolution` { #approximated.resolution }
 
 A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).

@@ -655,7 +655,10 @@ fn displaced_points_in_levels_are_said_to_draw_their_marks_a_point_at_a_time() {
     let said = |m: &mut Map| {
         approximations::take();
         render(m, &v).unwrap();
-        approximations::take().iter().any(|n| n.contains("displaced points draw their marks a point at a time"))
+        approximations::take().iter().any(|n| {
+            n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)
+                && n.contains("displaced points draw their marks a point at a time")
+        })
     };
     m.layers[0].stroke_levels = true;
     assert!(!said(&mut m), "no marks");
