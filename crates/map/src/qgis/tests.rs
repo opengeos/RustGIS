@@ -4813,6 +4813,9 @@ fn grouping_symbols_set_by_expressions_are_noted() {
     let mut report = Report::default();
     read_style(&qml, "points", &mut report).unwrap();
     let t: Vec<String> = report.notes.iter().map(|n| n.text.clone()).collect();
-    assert!(t.iter().any(|t| t.contains("its cluster symbol's settings set by expressions (size), drawn as set")), "{t:?}");
+    assert!(
+        t.iter().any(|t| t.contains("its cluster symbol's settings set by expressions (size), drawn with their fixed values")),
+        "{t:?}"
+    );
     assert!(t.iter().any(|t| t.contains("its cluster symbol's size in metres")), "{t:?}");
 }

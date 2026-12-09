@@ -368,7 +368,7 @@ Each layer keeps its look:
   circle as QGIS's default symbol does); a displacement's placement (ring, concentric rings or
   grid), its ring's colour (none where it is clear) and width, the room added to the ring, and its
   centre symbol's fill and size, a circle outlined dark grey. Other symbol layers, settings set
-  by expressions (drawn as set), shapes other than a circle, a centre symbol's outline of
+  by expressions (drawn with their fixed values), shapes other than a circle, a centre symbol's outline of
   another colour and a displacement's labels beside each displaced point (the layer's own
   labels stay at each point's place) are noted. Points of
   a category or range switched off in QGIS, and the rest where no category or rule draws it, are

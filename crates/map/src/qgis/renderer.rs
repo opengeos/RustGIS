@@ -524,7 +524,10 @@ fn data_defined_notes(l: Node, what: &str, but: Option<&str>, note: &mut impl Fn
         .map(super::quoted_expression)
         .collect();
     if !names.is_empty() {
-        note(NoteKind::Approximated, format!("its {what}'s settings set by expressions ({}), drawn as set", names.join(", ")));
+        note(
+            NoteKind::Approximated,
+            format!("its {what}'s settings set by expressions ({}), drawn with their fixed values", names.join(", ")),
+        );
     }
 }
 
