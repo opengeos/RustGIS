@@ -19,7 +19,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
 
 - **Publication layouts**: Home › New Layout › **Publication Layout** builds a finished sheet or
   figure of the map view in one step, with `layout.publication` behind it:
-  - **Sheets** (on every page size New Layout lists: Letter, Legal, Tabloid and A5 to A0,
+  - **Paper sheets** (Letter, Legal, Tabloid and A5 to A0,
     portrait or landscape; the menu lists the sizes, each with its styles under Portrait and
     under Landscape): a frame and margin, the title and subtitle,
     the map, and a footer of two boxed columns (sources, and the cartographic reference; one
@@ -35,6 +35,25 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     against north to south, on the map's projection, with the room the style leaves the map. The
     result names the profile chosen (`"profile": "a4-landscape"`); give it with its orientation
     (`"a4-portrait"`) to have the other.
+  - **Slides**: `slide-16x9` (about 338.67 × 190.5 mm) and `slide-4x3`
+    (254 × 190.5 mm) create landscape canvases. They default to **Panel**, with the map
+    beside the title, locator, legend and reference; every sheet style can also be chosen
+    explicitly. Titles are 30 pt, subtitles 16 pt, and footer captions at least 12 pt. Margins
+    keep their own scale, so larger text does not enlarge the decorative spacing. Unlike paper
+    Panel and Editorial layouts, slides do not shorten their canvas to fit a wide map: the generated
+    aspect ratio stays 16:9 or 4:3 for export. At 96 dpi these sizes export to 1280 × 720 or
+    960 × 720 pixels. Choose them in the wizard's **Size** step (Landscape is fixed), or in
+    **New Layout** and **Page Size** for a blank or existing layout. A portrait canvas can use
+    custom width and height instead of a slide preset. Layouts save dimensions, not a permanent
+    slide identity: after creation, **Page Size → Portrait** (or `layout.page` with only
+    `"orientation": "portrait"`) rotates the page into a custom portrait canvas. Resizing is also
+    allowed. These edits change the original slide ratio; Undo restores it. Passing a named slide
+    preset together with Portrait is refused.
+
+    ```text
+    layout.publication={"profile": "slide-16x9", "title": "Europe at a glance", "extent": [-10, 35, 30, 60]}
+    ```
+
   - **Figures** for a journal (90, 140 or 190 mm wide, as tall as the map's shape asks) or a
     thesis (160 × 225 or 160 × 110 mm): the map edge to edge with a line of its projection and
     datum under it, at 7 pt. A figure's title and sources belong in its caption, so they are
@@ -414,7 +433,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
   (given again, it changes only the options it names; `"stepY"` spaces the lines across, latitudes
   or northings, apart from `"step"`, which then spaces the ones up; 0 or null makes it the same as
-  `"step"` again, and a negative one is refused. A change of grid type clears both steps, as degrees and metres don't carry
+  `"step"` again, and a negative one is refused. A graticule draws at most 200 lines up and 400 across with a `"stepY"` (without one, the two share a budget of 400, and one step serves both); a step that would take more is widened to about 50 lines, each way over its own side of the frame with a `"stepY"` and over the longer side without, and a notice (`changed.grid-step`) says so, rather than the lines covering only the first part of the frame. A step that fits is left as it is. A change of grid type clears both steps, as degrees and metres don't carry
   over. An MGRS grid has one step: a stored step across is kept for when MGRS is off and not drawn
   while it is on, and giving `"stepY"` with MGRS is refused), or `layout.update` with
   `"grid": {…}` (`false` removes the grid). On a map on the globe the lines are drawn on the
@@ -603,7 +622,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     short fills each column in turn and leaves out the last rows (a **Fit**, below, can change
     that).
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
-    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"wrapWidth"`, `"font"`, `"fallback"`, `"titleBold"`, `"layerNameBold"`,
+    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"hiddenClasses"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"wrapWidth"`, `"font"`, `"fallback"`, `"titleBold"`, `"layerNameBold"`,
     `"labelBold"`, `"titleSizeFactor"`, `"layerNameSizeFactor"` or `"labelSizeFactor"` (each of these six
     also when it is `null`), and,
     in columns, at a text size of its own or with a fit, when its box, the order of its layers or
@@ -736,9 +755,24 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     on. Each entry replaces that class's text; `null` or `""` shows the layer's label again, a
     layer's `null` all of its own, and `{}` every layer's. A layer or class that isn't there is
     refused, and a layer drawn in one symbol has no classes to rename (use `"labels"`). The text
-    follows a renamed layer. If the layer's label for a class changes later, the legend shows the
+    follows a renamed layer, unless another layer has the new name: then it is dropped, said with
+    [`dropped.legend-setting`](loss-codes.md#dropped.legend-setting), and the layer takes the text
+    the legend gives that name's classes. If the layer's label for a class changes later, the legend shows the
     new one. A project or layout file with such a legend lists it in its `requires`, so a RustGIS
     that checks that list and doesn't know the capability refuses to open it.
+  - **Hidden classes** (`"hiddenClasses"`): the classes a legend leaves out though the map draws
+    them, a white class on white paper say:
+    `layout.update {"element": 3, "hiddenClasses": {"Streets": ["Local street"]}}`. A class is named
+    as in `"classLabels"`, by the label the layer shows for it, `<all other values>` included; a
+    layer with every class left out goes from the legend, its name too. Each layer's list replaces
+    the one it had; a layer's `null` or `[]` lists all of its classes again, and `{}` every
+    layer's. A layer the map hasn't is refused, and so is a class the layer doesn't list unless the
+    legend already leaves that class out; a layer with no class rows has none to leave out (use
+    `"exclude"`). The list follows a renamed layer, unless another layer has the new name: then it
+    is dropped, said with [`dropped.legend-setting`](loss-codes.md#dropped.legend-setting), and the
+    layer leaves out what the legend leaves out for that name. If the layer's label for a class
+    changes later, the legend lists that class again. A project or layout file with such a legend lists it in its
+    `requires`.
   - **Text size** (`"textSize"`, 4 to 100 points, 9 by default; a size outside that range is
     refused): the size of its layers' names and classes' labels. Its title, rows, indents and the
     gap between columns follow in proportion, and so do a web layer's legend pictures and the length
@@ -1450,6 +1484,10 @@ previews it and sets it up.
   Template** and **Existing Template** (a page layout drawn as a report page), a **Related
   Report** appended after this one, and **Subreports** (each record's related records through a
   relationship, listed beneath it).
+- The `page` options of `report.new`, `report.update` and `report.newTemplate` accept the
+  layout page presets, including `slide-16x9` and `slide-4x3`. Without an explicit orientation,
+  slide presets use Landscape and paper presets use Portrait. A named slide preset combined
+  with an explicit Portrait request is refused.
 - A where clause or the layer's selection limits the records; a sort field orders them within
   their groups.
 - **Publish › Report**: **Export Report** writes a PDF, kept as vectors as a layout's is (or

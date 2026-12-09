@@ -216,6 +216,24 @@ pub struct LayerRead {
     pub dataset: Dataset,
     pub report: ReadReport,
     pub styles: Vec<(String, crate::kml::Style)>,
+    /// A city model's layers carry the model's path (in a zip, the member's), which tells two models
+    /// of one file name apart: Add Data puts each model's layers in a group (#4135).
+    pub group: Option<String>,
+}
+
+/// The name of the group a city model's layers go in: its file's, without `.city.json` or its
+/// extension, and without the folders of a zip member.
+pub fn city_model_group_name(file_name: &str) -> String {
+    // The host's own path grammar: a backslash is a separator on Windows only; a zip member's separator is `/`.
+    let leaf = Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or(file_name);
+    let stem = if crate::cityjson::is_cityjson_name(leaf) {
+        leaf.get(..leaf.len() - ".city.json".len())
+    } else {
+        // `Delft.city.gml` is Delft's model, as `Delft.city.json` is.
+        leaf.rsplit_once('.').map(|(s, _)| s.strip_suffix(".city").filter(|c| !c.is_empty()).unwrap_or(s))
+    };
+    // A file named only by its extension keeps it as the name.
+    stem.filter(|s| !s.is_empty()).unwrap_or(leaf).to_string()
 }
 
 /// Whether a file holds several layers ([`read_layers`] reads them all): a zip, KML, KMZ, GPX or
@@ -2544,7 +2562,8 @@ pub(crate) fn is_epsg_or_crs84_name(name: &str) -> bool {
 pub(crate) fn places_lonlat_extent(g: &Geometry, t: &crate::raster::Transformer) -> Option<rustgis_geom::Extent> {
     let mut ok = true;
     let mut e = rustgis_geom::Extent::EMPTY;
-    g.for_each_coord(|c: Coord| match t.to_lonlat(c).filter(|l| l.is_finite()) {
+    // A check, none kept: not a missing grid's loss ([`crate::raster::Transformer::to_lonlat_unnoted`]).
+    g.for_each_coord(|c: Coord| match t.to_lonlat_unnoted(c).filter(|l| l.is_finite()) {
         Some(l) => e.expand(l),
         None => ok = false,
     });
@@ -6609,7 +6628,7 @@ fn read_zip_layers_budget(
                 report.messages.extend(advisory.prefixed(&name));
                 dataset.source = Some(format!("{file_name}/{n}"));
                 read_shp_stems.insert(base);
-                out.push(LayerRead { dataset, report, styles: Vec::new() });
+                out.push(LayerRead { dataset, report, styles: Vec::new(), group: None });
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => skipped.push(format!("{n} ({e})")),
@@ -6631,7 +6650,7 @@ fn read_zip_layers_budget(
         match crate::mapinfo::read_bytes(&mif, mid.as_deref(), &name) {
             Ok((mut dataset, report)) => {
                 dataset.source = Some(format!("{file_name}/{n}"));
-                out.push(LayerRead { dataset, report, styles: Vec::new() });
+                out.push(LayerRead { dataset, report, styles: Vec::new(), group: None });
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => skipped.push(format!("{n} ({e})")),
@@ -6682,7 +6701,7 @@ fn read_zip_layers_budget(
         }
         let leaf = n.rsplit('/').next().unwrap_or(&n);
         let plain = |reads: Vec<(Dataset, ReadReport)>| {
-            reads.into_iter().map(|(dataset, report)| LayerRead { dataset, report, styles: Vec::new() }).collect::<Vec<_>>()
+            reads.into_iter().map(|(dataset, report)| LayerRead { dataset, report, styles: Vec::new(), group: None }).collect::<Vec<_>>()
         };
         let mut table = false;
         // The ground overlays of a KML member, said once the member is read.
@@ -6705,7 +6724,12 @@ fn read_zip_layers_budget(
                 plain(vec![(ds, report)])
             })
         } else if is_city_model(leaf, &b) {
-            read_city_member(leaf, &b, crs).map(plain)
+            let group = n.clone();
+            read_city_member(leaf, &b, crs).map(|reads| {
+                let mut reads = plain(reads);
+                reads.iter_mut().for_each(|r| r.group = Some(group.clone()));
+                reads
+            })
         } else if is_delimited_name(leaf) {
             table = true;
             read_delimited_bytes_budget(leaf, &b, &member, budget).map(|r| plain(vec![r]))
@@ -8705,7 +8729,8 @@ pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>
             // they are held; for a projected one the degree count isn't read
             // (`coordinates_note_in`).
             let losses = if crs == Crs::LonLat {
-                let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+                // Counts of what is written, not the writing: not a missing grid's loss.
+                let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
                 match csv_losses_in_lonlat(ds, &to)? {
                     (losses, 0) => losses,
                     // A place that can't be given there (written without its geometry, and said
@@ -8767,7 +8792,8 @@ pub fn export_losses_notes_in_lonlat(ds: &Dataset, ext: &str, name_field: Option
     if export_loss_kind(ext) != Losses::Csv {
         return export_losses_notes(ds, ext, name_field, target);
     }
-    let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    // Counts of what is written, not the writing: not a missing grid's loss.
+    let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
     let (losses, _) = csv_losses_in_lonlat(ds, &to)?;
     let mut notes = csv_notes(&losses, &ds.fields, target, Crs::LonLat);
     notes.extend(text_losses_written(ds, ext, name_field)?.notes(&ds.fields, target));
@@ -8779,8 +8805,9 @@ pub fn export_losses_notes_in_lonlat(ds: &Dataset, ext: &str, name_field: Option
 /// puts them: a run of features' geometry converted at a time (no copy of the layer), one with a place
 /// that can't be given there without its geometry, as it is written.
 fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Result<TextLosses> {
+    // Counts of what is written, not the writing: not a missing grid's loss.
     let to = if matches!(export_loss_kind(ext), Losses::Kml | Losses::Gpx) {
-        Some(ds.lonlat_conversion().map_err(DataError::of_conversion)?)
+        Some(ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?)
     } else {
         None
     };
@@ -8946,7 +8973,8 @@ impl XmlLosses {
 /// system whose place can't be given there.
 /// One pass over the features, looking at Cancel between them.
 fn written_with_geometry(ds: &Dataset) -> Result<Vec<bool>> {
-    let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    // A check of each, none kept: not a missing grid's loss.
+    let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
     let to = (!to.is_identity()).then_some(to);
     ds.features
         .rows()
