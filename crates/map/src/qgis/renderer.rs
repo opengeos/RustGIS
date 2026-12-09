@@ -488,19 +488,43 @@ fn marker_layers<'a, 'i>(sym: Node<'a, 'i>) -> (Vec<Node<'a, 'i>>, f32) {
 }
 
 /// The size in RustGIS points of a simple or font marker's settings `p` (QGIS's 2 mm where it
-/// has none); else why it has none, for a note: a size in map units or metres, which have no
-/// fixed size on the page, or one that isn't a number.
-fn marker_size(p: &[(String, String)]) -> Result<f64, &'static str> {
+/// has none); else why it has none, for a note: a size in map units, metres, percent or another
+/// unit, which have no fixed size on the page, or one that isn't a number.
+fn marker_size(p: &[(String, String)]) -> Result<f64, String> {
     let v = match super::prop(p, "size") {
         None => 2.0,
-        Some(v) => v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or("that isn't a number")?,
+        Some(v) => v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| "that isn't a number".to_string())?,
     };
     match super::prop(p, "size_unit").map(str::trim).unwrap_or("MM") {
         "MM" => Ok(v * crate::layout::PT_PER_MM),
         "Point" => Ok(v * 96.0 / 72.0),
         "Pixel" => Ok(v),
         "Inch" => Ok(v * 96.0),
-        _ => Err("in map units"),
+        o => Err(format!("in {}", unit_name(o))),
+    }
+}
+
+/// A QGIS unit RustGIS has no fixed page size for, named for a note.
+fn unit_name(unit: &str) -> String {
+    match unit {
+        "MapUnit" => "map units".to_string(),
+        "RenderMetersInMapUnits" => "metres".to_string(),
+        "Percentage" => "percent".to_string(),
+        o => format!("unit `{}`", super::quoted_expression(o)),
+    }
+}
+
+/// Notes the settings of a grouping symbol's layer `l` (its `what`) set by expressions, which
+/// RustGIS draws as set; `but` names one read elsewhere.
+fn data_defined_notes(l: Node, what: &str, but: Option<&str>, note: &mut impl FnMut(NoteKind, String)) {
+    let names: Vec<String> = super::symbol::active_properties_in(l, "data_defined_properties")
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| Some(*name) != but)
+        .map(super::quoted_expression)
+        .collect();
+    if !names.is_empty() {
+        note(NoteKind::Approximated, format!("its {what}'s settings set by expressions ({}), drawn as set", names.join(", ")));
     }
 }
 
@@ -551,13 +575,7 @@ fn outline_notes(p: &[(String, String)], what: &str, note: &mut impl FnMut(NoteK
         Some(pt) => note(NoteKind::Approximated, format!("its {what}'s outline {} points wide, drawn half a point wide", shown_points(pt))),
         None if w == 0.0 => {}
         None => {
-            let unit = match unit {
-                "MapUnit" => "map units".to_string(),
-                "RenderMetersInMapUnits" => "metres".to_string(),
-                "Percentage" => "percent".to_string(),
-                o => format!("unit `{}`", super::quoted_expression(o)),
-            };
-            note(NoteKind::Approximated, format!("its {what}'s outline width in {unit}, drawn half a point wide"));
+            note(NoteKind::Approximated, format!("its {what}'s outline width in {}, drawn half a point wide", unit_name(unit)));
         }
     }
 }
@@ -585,9 +603,15 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
                 .find_map(|(_, p)| super::symbol::property_text(p).filter(|t| t.contains("@cluster_size")))
         };
         match l.attribute("class") {
-            Some("SimpleMarker") if circle.is_none() => circle = Some(super::props(*l)),
+            Some("SimpleMarker") if circle.is_none() => {
+                data_defined_notes(*l, "cluster symbol", None, note);
+                circle = Some(super::props(*l));
+            }
             Some("FontMarker") if count.is_none() => match writes_count() {
-                Some(e) => count = Some((super::props(*l), e)),
+                Some(e) => {
+                    data_defined_notes(*l, "cluster symbol's number", Some("char"), note);
+                    count = Some((super::props(*l), e));
+                }
                 None => others += 1,
             },
             _ => others += 1,
@@ -666,10 +690,12 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
         let drawn = if first.is_some() { "RustGIS draws a circle" } else { "no simple marker among them: the centre is left out" };
         note(NoteKind::Skipped, format!("{others} of its point displacement centre symbol's layers ({drawn})"));
     }
-    let Some(p) = first.and_then(|i| layers.get(i)).map(|l| super::props(*l)) else {
+    let Some(&centre) = first.and_then(|i| layers.get(i)) else {
         d.centre = None;
         return;
     };
+    data_defined_notes(centre, "point displacement centre symbol", None, note);
+    let p = super::props(centre);
     let shape = super::prop(&p, "name").map(str::trim).unwrap_or("circle");
     if shape != "circle" {
         let shown = super::quoted_expression(shape);

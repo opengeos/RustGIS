@@ -647,6 +647,12 @@ impl Style {
             // Clusters and displacement too: in QGIS each is the layer's renderer.
             layer.aggregation = None;
         }
+        // Classes switched off are kept only on a layer they leave out of its groups: elsewhere
+        // they change nothing drawn, and needn't be required of an older reader.
+        let groups = points && self.heat.is_none() && (self.cluster.is_some() || self.displacement.is_some());
+        if self.renderer.is_some() && !groups {
+            layer.renderer.clear_off();
+        }
     }
 
     /// Checks an applied heat map against the layer it went on: a layer other than points draws

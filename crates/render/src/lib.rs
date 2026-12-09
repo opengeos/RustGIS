@@ -6855,8 +6855,10 @@ fn render_frame_attempt(
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             // Laid out by the symbols in the view shown, as a click finds them: a tilted view's band
             // styles them at its own scale (`@map_scale`) to draw them.
-            let shown_styler = ((layer.clusters().is_some() || layer.displacement().is_some()) && matches!(labels_to, Labels::Tilted(..)))
-                .then(|| layer.styler_with(chunk_label_env.clone()));
+            // Clusters need it only to leave out switched-off classes; displacement for its sizes too.
+            let shown_styler = (((layer.clusters().is_some() && layer.renderer.has_off()) || layer.displacement().is_some())
+                && matches!(labels_to, Labels::Tilted(..)))
+            .then(|| layer.styler_with(chunk_label_env.clone()));
             // Whether a point is grouped: not one whose class is switched off, in the view shown,
             // as the map's hit tests judge it.
             let grouped = |r: usize| !shown_styler.as_ref().unwrap_or(&styler).switched_off(r);

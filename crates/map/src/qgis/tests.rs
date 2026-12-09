@@ -4778,4 +4778,41 @@ fn unticked_classes_are_read_as_switched_off() {
     let s = read_style(&grouped(&ranges, "pointCluster"), "points", &mut Report::default()).unwrap();
     let Some(Renderer::Graduated { off, .. }) = &s.renderer else { panic!("{:?}", s.renderer) };
     assert_eq!(off.iter().copied().collect::<Vec<_>>(), [1]);
+    // Applied: kept on a point layer the style groups, not on another.
+    let s = read_style(&grouped(&categories, "pointCluster"), "points", &mut Report::default()).unwrap();
+    let mut points = points_in(rustgis_data::raster::Crs::LonLat);
+    s.apply(&mut points);
+    assert!(points.renderer.has_off());
+    let mut polygons = crate::Layer::new(
+        2,
+        rustgis_data::Dataset::new(
+            "p",
+            rustgis_data::GeometryType::Polygon,
+            vec![rustgis_data::Field::new("kind", rustgis_data::FieldType::Text)],
+        ),
+    );
+    s.apply(&mut polygons);
+    assert!(matches!(polygons.renderer, Renderer::Unique { .. }) && !polygons.renderer.has_off(), "{:?}", polygons.renderer);
+}
+
+/// A cluster circle or displacement centre with settings set by expressions is drawn as set,
+/// noted by name (the number's characters, read as `@cluster_size`, aside); a size in metres is
+/// named so.
+#[test]
+fn grouping_symbols_set_by_expressions_are_noted() {
+    let dd = |name: &str| {
+        format!(
+            r#"<data_defined_properties><Option type="Map"><Option name="properties" type="Map"><Option name="{name}" type="Map"><Option name="active" value="true" type="bool"/><Option name="expression" value="@cluster_size * 2" type="QString"/><Option name="type" value="3" type="int"/></Option></Option></Option></data_defined_properties>"#
+        )
+    };
+    let qml = format!(
+        r#"<qgis version="3.40.0"><renderer-v2 type="pointCluster" tolerance="3" toleranceUnit="MM"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"/></symbol></symbols></renderer-v2>
+        <symbol type="marker" name="centerSymbol"><layer class="SimpleMarker" enabled="1"><prop k="size" v="3"/><prop k="size_unit" v="RenderMetersInMapUnits"/>{}</layer></symbol></renderer-v2></qgis>"#,
+        dd("size")
+    );
+    let mut report = Report::default();
+    read_style(&qml, "points", &mut report).unwrap();
+    let t: Vec<String> = report.notes.iter().map(|n| n.text.clone()).collect();
+    assert!(t.iter().any(|t| t.contains("its cluster symbol's settings set by expressions (size), drawn as set")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("its cluster symbol's size in metres")), "{t:?}");
 }
