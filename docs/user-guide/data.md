@@ -1827,7 +1827,9 @@ ready to get the full-resolution values. After Cancel or an overview read failur
 running Identify or a spectral query on that layer. Reloading a linked local raster waits for its
 overview to finish before drawing the layer again.
 
-Commands that make a raster from a GeoTIFF read in place read the file again as they run.
+Commands that make a raster from a GeoTIFF read in place require the layer's overview to be ready
+before they reread the file as they run: wait for a pending overview to finish, or after Cancel or
+an overview read failure reload a linked local raster (or add a remote COG address again) first.
 **Clip** by an extent reads only the part under the extent, at the file's full resolution
 when that part fits. **Indices**, **Raster Functions** (band math,
 NDVI, remap, threshold, slope, aspect and hillshade, those over a cell's neighbours reading each

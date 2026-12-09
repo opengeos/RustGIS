@@ -629,7 +629,7 @@ fn pending_edit(s: &Session, id: &str, result: &Value) -> bool {
     result.get("pending").and_then(Value::as_bool) == Some(true)
         // A raster added now whose overview is still being read (`overviewOf`): the edit and its
         // Undo step are made, and its pixels landing makes none, so the reply can still be undone.
-        && result.get("overviewOf").is_none()
+        && !result.get("overviewOf").is_some_and(|overview| !overview.is_null())
         && s.registry.get(id).map_or_else(|| id.starts_with(rustgis_engine::plugins::PREFIX), |spec| spec.changes_project())
 }
 

@@ -657,19 +657,22 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
                 return Ok(Value::Null);
             }
             // (Topmost and Visible found no pixel either: no raster has one there.)
-            None => match if matches!(mode, PopupMode::Topmost | PopupMode::Visible) { None } else { super::raster::identify(s, lon, lat) }
-            {
-                Some(pixel) => pixel,
-                None => {
-                    if !matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
-                        raster_notices = super::raster::extent_unknown_notices(s, |_| true, |_| true);
-                    }
-                    if asks.is_empty() {
-                        return Ok(Value::Null);
-                    }
-                    json!({})
+            None => {
+                let hit = if matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
+                    None
+                } else {
+                    let found = super::raster::pixels_at(s, lon, lat, |_| true, true).into_iter().next();
+                    let top_raster = found.as_ref().map_or(usize::MAX, |(i, _)| place(rustgis_map::Drawn::Layer(*i)));
+                    raster_notices =
+                        super::raster::extent_unknown_notices(s, |_| true, |i| place(rustgis_map::Drawn::Layer(i)) < top_raster);
+                    found.map(|(_, pixel)| pixel)
+                };
+                match hit {
+                    Some(pixel) => pixel,
+                    None if asks.is_empty() => return Ok(Value::Null),
+                    None => json!({}),
                 }
-            },
+            }
         };
         if let Value::Object(o) = &mut out {
             // A raster's pixel found alone answers as before, without a list.

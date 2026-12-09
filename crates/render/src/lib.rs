@@ -6315,7 +6315,11 @@ fn render_frame_attempt(
                     tile_out.pending = true;
                     tile_out.pending_in_place.push(layer.id);
                 } else if let Some(error) = &rl.error {
-                    tile_out.partial.push((layer.id, format!("{}: {error}", layer.name)));
+                    let msg = format!("{}: {error}", layer.name);
+                    if !tile_out.errors.contains(&msg) {
+                        tile_out.errors.push(msg.clone());
+                    }
+                    tile_out.partial.push((layer.id, msg));
                 }
                 continue;
             }
