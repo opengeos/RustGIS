@@ -882,6 +882,19 @@ index, where a tiny sliver can make an apparently empty page. A genuine small pi
 large input can also trigger this notice. Pieces at or above the ratio give no sliver notice,
 and empty intersections are still left out.
 
+Clip writes polygon features with their own vertices where it can, so that a border a clipped
+feature shares with a neighbour the clip leaves whole is usually still the neighbour's, vertex for
+vertex. A feature a clip edge crosses is cut by the boolean overlay, which rounds coordinates to a
+fine grid (about a billionth of the size of the feature and its masks together) and leaves out
+vertices in the middle of straight edges; Clip puts back each of the feature's vertices the overlay
+moved by no more than a step of that grid and, next to those, the ones it left out along the edges
+it kept. The new vertices, where a clip edge crosses the feature, are where the overlay put them, and
+a straight stretch between two of them doesn't get back the vertices left out of it. Where the clip
+crosses both neighbours, the vertex where it crosses their border is worked out for each one and
+can differ between them by up to a step of the grid. A ring that putting the vertices back would
+leave touching itself, or with its area gone or turned over (possible only for rings a few grid
+steps across), is written as the overlay gave it.
+
 **Erase** (`erase`) removes from `input` features (points, lines or polygons) their parts inside
 the `erase` polygons. An erase polygon's edge counts as inside it, as for Clip, so a point on the
 edge or a stretch of line along it is erased; features left with nothing are left out, and one
