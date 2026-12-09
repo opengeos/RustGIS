@@ -326,3 +326,17 @@ fn a_city_gml_named_dot_city_dot_gml_is_named_without_the_city() {
     add_text(&mut s, "Delft.city.gml", &citygml());
     assert_eq!(s.map().groups[0].name, "Delft");
 }
+
+#[test]
+fn a_model_added_as_bytes_with_or_without_a_crs_is_one_group() {
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(cityjson(&["Bridge", "Road"]));
+    for params in
+        [json!({"fileName": "town.city.json", "data": data}), json!({"fileName": "town.city.json", "data": data, "crs": "EPSG:4326"})]
+    {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addDataBytes", &params).unwrap();
+        assert_eq!(s.map().groups.len(), 1, "{params}");
+        assert_eq!(s.map().groups[0].name, "town");
+    }
+}
