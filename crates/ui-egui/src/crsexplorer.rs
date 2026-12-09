@@ -2421,7 +2421,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_draws_what_the_card_shows_not_a_code_typed_before_a_pick() {
+    fn enter_does_nothing_when_a_system_picked_since_is_not_the_code_typed() {
         use egui_kittest::kittest::Queryable;
         let mut h = map_window("mercator", vec2(1400.0, 900.0));
         h.state_mut().run("project.coordinateSystem", serde_json::json!({"crs": "EPSG:2056"})).unwrap();
@@ -2431,12 +2431,18 @@ mod tests {
         h.get_by_label("Use the project's").click();
         h.run_steps(3);
         assert_eq!(load(&h.ctx).selected.as_deref(), Some("EPSG:2056"));
-        // Back in the search box, Enter takes the card's system, not the text left in the box.
+        // Back in the search box, Enter draws nothing: the text left there is not what the card shows (Apply is).
         h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").click();
         h.run_steps(2);
         h.key_press(egui::Key::Enter);
         h.run_steps(3);
-        assert_ne!(h.state().session.map().projection.code(), "EPSG:3035", "Enter must not draw the typed code over the card");
+        assert_eq!(h.state().session.map().projection.code(), "mercator", "Enter must not draw the typed code over the card");
+        assert!(load(&h.ctx).open, "the window stays, with the card on the project's system");
+        assert_eq!(load(&h.ctx).selected.as_deref(), Some("EPSG:2056"));
+        // Apply is what draws the card's system.
+        h.get_by_label("Apply").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "EPSG:2056");
     }
 
     #[test]
