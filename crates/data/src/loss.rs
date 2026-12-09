@@ -363,7 +363,7 @@ loss_codes! {
         "approximated.levels",
         Approximated,
         "Part of a layer drawn in symbol levels was drawn a feature at a time instead, so where its features overlap, one feature's lower marks may cover another's upper ones.",
-        "Where the overlap matters, draw those features without displacement, or as a layer of their own above the rest."
+        "Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest."
     ),
     ApproximatedResolution => (
         "approximated.resolution",

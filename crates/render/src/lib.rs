@@ -4619,6 +4619,26 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker], held: us
     out
 }
 
+/// What a feature waiting to be drawn in symbol levels holds at most: its entry, and a turn for
+/// each of up to [`rustgis_map::symbology::MAX_STROKES`] levels, twice over for the lists' growth.
+const LEVEL_FEATURE_BYTES: u64 = 2 * (24 + 16 * rustgis_map::symbology::MAX_STROKES as u64);
+
+/// How many features a layer's symbol levels may hold waiting, as the memory left allows: at
+/// least as many as 112 MiB holds.
+fn levels_room() -> usize {
+    #[cfg(test)]
+    if let Some(n) = LEVEL_LIMIT.with(std::cell::Cell::get) {
+        return n;
+    }
+    rustgis_data::memory::planned((112 << 20) / LEVEL_FEATURE_BYTES as usize, usize::MAX, LEVEL_FEATURE_BYTES)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The features symbol levels may hold waiting, set for a test.
+    pub(crate) static LEVEL_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// The point markers a tilted `view` of `map` stands upright ([`stands_up`]), bottom layer
 /// first and each layer's far to near, so nearer markers draw over farther ones. Those with
 /// their point on the ground it shows, grown by `margin` of its size on every side (for a view
@@ -7148,6 +7168,9 @@ fn render_frame_attempt(
                     // at any of its levels: its style is looked up again as each of its levels goes
                     // down, so a feature waiting holds 24 bytes, not its symbol and marks.
                     let mut stacked: Vec<(&Geometry, f32, usize, bool)> = Vec::new();
+                    // As many as the memory left holds wait; the rest draw a feature at a time, said.
+                    let level_room = if levels { levels_room() } else { 0 };
+                    let mut levels_past = false;
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     for (row, g) in drawn.iter().enumerate() {
@@ -7243,13 +7266,21 @@ fn render_frame_attempt(
                             Geometry::Point(_) | Geometry::MultiPoint(_) => styler.marks(row, strokes),
                             _ => std::borrow::Cow::Borrowed(strokes),
                         };
+                        let waits = levels
+                            && match g {
+                                Geometry::Point(_) | Geometry::MultiPoint(_) => true,
+                                Geometry::Line(_) => !strokes.is_empty(),
+                                Geometry::Polygon(_) => false,
+                            };
+                        let room = stacked.len() < level_room;
+                        levels_past |= waits && !room;
                         match g {
-                            Geometry::Point(_) | Geometry::MultiPoint(_) if levels => stacked.push((g, turn, row, false)),
+                            Geometry::Point(_) | Geometry::MultiPoint(_) if waits && room => stacked.push((g, turn, row, false)),
                             Geometry::Point(c) if !point_marks::plain(&marks, turn) => ctx.marks(dest, *c, &sym, &marks, turn, None),
                             Geometry::MultiPoint(v) if !point_marks::plain(&marks, turn) => {
                                 v.iter().for_each(|c| ctx.marks(dest, *c, &sym, &marks, turn, None))
                             }
-                            Geometry::Line(_) if !strokes.is_empty() && levels => stacked.push((g, 0.0, row, false)),
+                            Geometry::Line(_) if waits && room => stacked.push((g, 0.0, row, false)),
                             Geometry::Line(parts) if !strokes.is_empty() => {
                                 if stroke_paths.draw(ctx, dest, parts, &sym, strokes) && marks_show(row) {
                                     approximations::marks_capped();
@@ -7271,13 +7302,24 @@ fn render_frame_attempt(
                         };
                         (sym, marks)
                     };
+                    // One turn per level a feature has, however many of its strokes share it; the
+                    // features are styled again here, a stop looked for every few thousand (the
+                    // sort after is the one step that isn't).
                     let mut turns: Vec<(u8, usize)> = Vec::new();
+                    let mut its: Vec<u8> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
                     for (f, (g, _, row, _)) in stacked.iter().enumerate() {
-                        let (_, st) = marks_of(g, *row);
-                        turns.extend(st.iter().enumerate().map(|(i, s)| (s.level_at(i), f)));
-                        if st.is_empty() {
-                            turns.push((0, f));
+                        if f % cancel::EVERY == 0 && f > 0 && cancel::requested() {
+                            break;
                         }
+                        let (_, st) = marks_of(g, *row);
+                        its.clear();
+                        its.extend(st.iter().enumerate().map(|(i, s)| s.level_at(i)));
+                        its.sort_unstable();
+                        its.dedup();
+                        if its.is_empty() {
+                            its.push(0);
+                        }
+                        turns.extend(its.iter().map(|l| (*l, f)));
                     }
                     turns.sort_unstable();
                     turns.dedup();
@@ -7307,6 +7349,9 @@ fn render_frame_attempt(
                             // `one` is empty only for a turned marker with no marks: the marker.
                             points.iter().for_each(|c| ctx.marks(dest, *c, sym, &one, *turn, None));
                         }
+                    }
+                    if levels_past {
+                        approximations::levels_past_memory(&layer.name);
                     }
                     // A second batch of a layer read in place that draws in levels: its levels went
                     // down after the first batch's, all of them.
@@ -20153,6 +20198,18 @@ mod tests {
         m.layer_mut(id).unwrap().stroke_levels = true;
         let r = render(&mut m, &view).unwrap();
         assert_eq!((colour(&r, 94), colour(&r, 106)), ((255, 0, 0), (255, 0, 0)), "both cores over both halos");
+        // Room for one waiting: the second point draws whole at once, said.
+        approximations::take();
+        LEVEL_LIMIT.with(|c| c.set(Some(1)));
+        let r = render(&mut m, &view);
+        LEVEL_LIMIT.with(|c| c.set(None));
+        r.unwrap();
+        let notes = approximations::take();
+        assert!(
+            notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)
+                && n.contains("some of its features are drawn a feature at a time")),
+            "{notes:?}"
+        );
         // Levels set by hand: the core at level 0 and the halo at 1 bury both cores.
         let l = m.layer_mut(id).unwrap();
         l.line_strokes[0].level = Some(1);

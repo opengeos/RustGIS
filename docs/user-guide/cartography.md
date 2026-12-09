@@ -461,7 +461,8 @@ marks of one level before any of the next, so a halo at level 0 stays under ever
 where points overlap, as QGIS's symbol levels draw them. A point with no marks of its own draws
 its marker at level 0. As for lines, a layer read in place from its file draws its levels a batch
 of features at a time, and points drawn apart by **Displacement** draw their marks a point at a
-time (both noted, as `approximated.levels`).
+time (both noted, as `approximated.levels`). A frame holds as many features waiting for their
+levels as the memory left allows; past that, the rest draw a feature at a time, noted the same.
 
 A stroke can draw markers or hash marks along the line instead of a line, as railways, boundaries
 and directions of flow are drawn: its **Draw** menu picks **Line**, **Markers** or **Hash marks**.

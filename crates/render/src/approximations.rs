@@ -629,6 +629,19 @@ pub(crate) fn grouping_left_out(name: &str, n: usize) {
     }
 }
 
+/// Layer `name`, drawn in symbol levels, drew some of its features a feature at a time, past what
+/// the memory left lets its levels hold waiting. (Not counted: a layer read in place says it for
+/// each batch, and a notice keeps the first.)
+pub(crate) fn levels_past_memory(name: &str) {
+    note_loss(
+        format!("{name}\0levels memory"),
+        LossCode::ApproximatedLevels,
+        format!(
+            "{name}: some of its features are drawn a feature at a time, not in symbol levels, as a frame holds only as many waiting as memory allows; filter or clip the layer to fewer features to draw them all in levels"
+        ),
+    );
+}
+
 /// Layer `name`, read in place from its source and drawn in symbol levels, drew its levels a batch
 /// of features at a time: a later batch's lower marks or strokes may cover an earlier one's upper.
 pub(crate) fn levels_by_batch(name: &str) {
