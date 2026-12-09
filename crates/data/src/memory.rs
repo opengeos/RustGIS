@@ -268,12 +268,15 @@ fn within(share: Option<u64>, floor: usize, ceiling: usize, bytes: u64) -> usize
 /// session for its layers, tables, rasters and Undo history, and for copies still being made.
 // Keep the sum wider than any one contribution, so clamping what readers see still
 // lets a holder take back its full contribution without losing anyone else's.
-static HELD: Mutex<Accounting> = Mutex::new(Accounting { held: 0, reserved: 0 });
+static HELD: Mutex<Accounting> = Mutex::new(Accounting { held: 0, reserved: 0, rooms: 0 });
 
 struct Accounting {
     held: u128,
     /// Output reserved by active jobs, which may not yet appear in the system's free-memory reading.
     reserved: u128,
+    /// Room reserved by jobs the user sized ([`Holding::reserve_room`]): seen only by the next
+    /// such job, so the reserving job's own planning (its decoders' share) isn't lowered by it.
+    rooms: u128,
 }
 
 /// The memory the process holds now: what every live [`Holding`] says.
@@ -288,6 +291,8 @@ pub fn held() -> u64 {
 pub struct Holding {
     bytes: u64,
     reserved: bool,
+    /// Counted in [`Accounting::rooms`] instead of [`held`].
+    room: bool,
 }
 
 impl Holding {
@@ -324,23 +329,24 @@ impl Holding {
         let bytes = (units as u64).checked_mul(bytes_per_unit)?;
         replace_held(&mut total.held, 0, bytes);
         replace_held(&mut total.reserved, 0, bytes);
-        Some((Self { bytes, reserved: true }, value))
+        Some((Self { bytes, reserved: true, room: false }, value))
     }
 
     /// Reserves what `choose` takes of [`room`] for one job the user sized, deciding and reserving
-    /// under one lock as [`Holding::plan`] does, so two jobs starting together share the room
-    /// instead of each taking all of it. `None` when the memory isn't known.
+    /// under one lock as [`Holding::plan`] does, so two such jobs starting together share the room
+    /// instead of each taking all of it. The reservation lowers only the room of the next such job,
+    /// not [`held`], so what the job itself plans meanwhile isn't lowered by it. `None` when the
+    /// memory isn't known.
     pub fn reserve_room(choose: impl FnOnce(u64) -> u64) -> Option<(Self, u64)> {
         let memory = physical()?;
         let free = available();
         let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let held = u64::try_from(total.held).unwrap_or(u64::MAX);
-        let reserved = u64::try_from(total.reserved).unwrap_or(u64::MAX);
+        let held = u64::try_from(total.held.saturating_add(total.rooms)).unwrap_or(u64::MAX);
+        let reserved = u64::try_from(total.reserved.saturating_add(total.rooms)).unwrap_or(u64::MAX);
         let free = free.map(|free| free.saturating_sub(reserved));
         let bytes = choose(room(Some(memory), held, free)?);
-        replace_held(&mut total.held, 0, bytes);
-        replace_held(&mut total.reserved, 0, bytes);
-        Some((Self { bytes, reserved: true }, bytes))
+        replace_held(&mut total.rooms, 0, bytes);
+        Some((Self { bytes, reserved: false, room: true }, bytes))
     }
 
     /// Counts `bytes` in place of what this holding counted before.
@@ -348,6 +354,10 @@ impl Holding {
         if bytes != self.bytes {
             let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let was = std::mem::replace(&mut self.bytes, bytes);
+            if self.room {
+                replace_held(&mut total.rooms, was, bytes);
+                return;
+            }
             replace_held(&mut total.held, was, bytes);
             if self.reserved {
                 replace_held(&mut total.reserved, was, bytes);
@@ -429,6 +439,7 @@ mod tests {
         let base = held();
         let (first, got) = Holding::reserve_room(|room| room.min(8 * GIB)).unwrap();
         assert_eq!(got, 8 * GIB);
+        assert_eq!(held(), base, "the job's own planning doesn't see it");
         let (_second, left) = Holding::reserve_room(|room| room).unwrap();
         assert_eq!(left, 12 * GIB - base - 8 * GIB, "three quarters, less the first's reservation");
         drop(first);

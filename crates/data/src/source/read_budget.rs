@@ -64,10 +64,6 @@ const FLOOR: u64 = 256 << 20;
 /// unknown, the cap holds up to [`super::MAX_READ_BYTES`], the most Automatic gives there. Either
 /// way a cap of 256 MiB or less is never lowered.
 pub fn bytes() -> u64 {
-    RESERVED.with(std::cell::Cell::get).unwrap_or_else(planned_now)
-}
-
-fn planned_now() -> u64 {
     match setting() {
         None if memory::physical().is_none() => super::MAX_READ_BYTES,
         None => {
@@ -78,17 +74,11 @@ fn planned_now() -> u64 {
     }
 }
 
-thread_local! {
-    /// The budget of the whole read this thread runs ([`reserve`]), so what it asks for meanwhile
-    /// isn't lowered by its own reservation.
-    static RESERVED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
 /// A whole read's budget, held while it runs ([`reserve`]).
 pub struct Reserved {
     bytes: u64,
+    cap: Option<u64>,
     _holding: Option<memory::Holding>,
-    outer: Option<u64>,
 }
 
 impl Reserved {
@@ -96,34 +86,23 @@ impl Reserved {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
-}
 
-impl Drop for Reserved {
-    fn drop(&mut self) {
-        RESERVED.with(|r| r.set(self.outer));
+    /// The cap set when the read started, in bytes; `None` for Automatic.
+    pub fn cap(&self) -> Option<u64> {
+        self.cap
     }
 }
 
 /// [`bytes`] for a whole read starting now, kept until the read ends. A set cap reserves its room
-/// meanwhile, so a second read starting before this one ends plans for what is left, not for the
-/// same three-quarters (Automatic's quarter already leaves room for a second). A read inside one
-/// on the same thread takes the same budget.
+/// meanwhile, so a second read with a set cap starting before this one ends plans for what is
+/// left, not for the same three-quarters (Automatic's quarter already leaves room for a second).
 pub fn reserve() -> Reserved {
-    if let Some(bytes) = RESERVED.with(std::cell::Cell::get) {
-        return Reserved { bytes, _holding: None, outer: Some(bytes) };
+    let Some(mib) = setting() else { return Reserved { bytes: bytes(), cap: None, _holding: None } };
+    let cap = u64::from(mib) << 20;
+    match memory::Holding::reserve_room(|room| explicit(cap, Some(room))) {
+        Some((holding, bytes)) => Reserved { bytes, cap: Some(cap), _holding: Some(holding) },
+        None => Reserved { bytes: explicit(cap, None), cap: Some(cap), _holding: None },
     }
-    let (bytes, holding) = match setting() {
-        Some(mib) => {
-            let cap = u64::from(mib) << 20;
-            match memory::Holding::reserve_room(|room| explicit(cap, Some(room))) {
-                Some((holding, bytes)) => (bytes, Some(holding)),
-                None => (explicit(cap, None), None),
-            }
-        }
-        None => (planned_now(), None),
-    };
-    RESERVED.with(|r| r.set(Some(bytes)));
-    Reserved { bytes, _holding: holding, outer: None }
 }
 
 /// A set cap of `cap` bytes with `room` bytes to plan for (`None`: memory not known).
