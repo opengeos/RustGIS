@@ -235,8 +235,9 @@ impl ParquetSource {
         let said = rounded_decimals_note(md, &self.info.fields, &self.field_cols);
         let left_said = super::columns_note(&self.left_out, LEFT_OUT);
         let (mut missing, mut refused) = (Vec::new(), Vec::new());
-        for p in paths.iter().take(MAX_COLUMNS) {
-            if self.info.fields.iter().any(|f| f.name == *p) {
+        for (k, p) in paths.iter().enumerate().take(MAX_COLUMNS) {
+            // A path asked for twice is read, or said, once.
+            if paths.get(..k).is_some_and(|before| before.contains(p)) || self.info.fields.iter().any(|f| f.name == *p) {
                 continue;
             }
             if let Some(i) =

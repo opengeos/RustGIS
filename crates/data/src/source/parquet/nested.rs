@@ -135,7 +135,10 @@ impl Nested {
                 })
         });
         if let Some(i) = delta {
-            return Some(Err(format!("{} holds text in DELTA pages, read only in a top-level column", schema.column(i).path().string())));
+            return Some(Err(format!(
+                "{} holds text in DELTA pages, which a list or struct read as JSON doesn't take",
+                schema.column(i).path().string()
+            )));
         }
         Some(Ok(Nested { leaves: start..end, name: path.to_string(), root }))
     }
@@ -215,17 +218,21 @@ impl Plan<'_> {
                     let (d, r) = (def + 1, rep + 1);
                     let map = matches!(t.get_basic_info().logical_type_ref(), Some(LogicalType::Map))
                         || matches!(t.get_basic_info().converted_type(), ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE);
-                    let pair = inner.is_group() && inner.get_fields().len() == 2;
-                    // A list's repeated group of one field holds the element, unless it is the
-                    // element itself (the older `array` and `_tuple` names).
                     let inner_fields = if inner.is_group() { inner.get_fields() } else { &[] };
+                    // A map's entry is its key and, when it has one, its value.
+                    let pair = matches!(inner_fields.len(), 1 | 2);
+                    // A list's repeated group of one field holds the element, unless it is the
+                    // element itself: the older `array` and `<list>_tuple` names, or a group whose
+                    // one field repeats.
+                    let tuple = format!("{}_tuple", t.name());
                     let element = match inner_fields {
-                        [one] if !map && inner.is_group() && inner.name() != "array" && !inner.name().ends_with("_tuple") => {
+                        [one] if !map && repetition(one) != Repetition::REPEATED && inner.name() != "array" && inner.name() != tuple => {
                             self.build(one, d, r, leaf, depth + 1)?
                         }
                         _ => self.content(inner, d, r, leaf, depth + 1)?,
                     };
-                    Shape::List { def: d, rep: r, element: Box::new(element), map: map && pair }
+                    let map = map && pair && matches!(element.shape, Shape::Struct(_));
+                    Shape::List { def: d, rep: r, element: Box::new(element), map }
                 }
                 fields => {
                     let mut out = Vec::with_capacity(fields.len());
@@ -424,18 +431,32 @@ impl Rows<'_> {
         }
     }
 
-    /// A map's key and value, the key as text.
+    /// A map's key and value, the key as text; a map without values has null ones.
     fn entry(&mut self, pair: &[(String, Node)], out: &mut String) -> Result<()> {
-        let [(_, key), (_, value)] = pair else { return Err(self.broken()) };
+        let (key, value) = match pair {
+            [(_, key), (_, value)] => (key, Some(value)),
+            [(_, key)] => (key, None),
+            _ => return Err(self.broken()),
+        };
         let mut k = String::new();
         self.write(key, &mut k)?;
+        // A key is never null in a map; one that is would read as the text "null".
+        if k == "null" {
+            return Err(DataError::Format(format!("GeoParquet: column '{}' has a map key that is null", self.name)));
+        }
         if k.starts_with('"') {
             out.push_str(&k);
         } else {
             push_text(out, &k);
         }
         out.push(':');
-        self.write(value, out)
+        match value {
+            Some(value) => self.write(value, out),
+            None => {
+                out.push_str("null");
+                Ok(())
+            }
+        }
     }
 
     fn scalar(&mut self, i: usize, out: &mut String) -> Result<()> {
@@ -457,13 +478,16 @@ impl Rows<'_> {
                 Some(Some(b)) => {
                     // Escaped, a value can take six times its bytes: refused before it is written
                     // past what the budget has left.
-                    let text = String::from_utf8_lossy(b.data());
-                    let len = out.len().saturating_add(escaped_len(&text));
+                    // Text that isn't UTF-8 is refused, not changed without a word.
+                    let Ok(text) = std::str::from_utf8(b.data()) else {
+                        return Err(DataError::Format(format!("GeoParquet: column '{name}' holds text that isn't UTF-8")));
+                    };
+                    let len = out.len().saturating_add(escaped_len(text));
                     if len as u64 > budget.left.get() {
                         return Err(budget.refusal(name, len as u64));
                     }
                     out.reserve(len.saturating_sub(out.len()));
-                    push_text(out, &text);
+                    push_text(out, text);
                     Some(Some(()))
                 }
                 Some(None) => Some(None),
@@ -498,14 +522,14 @@ fn push_float(out: &mut String, f: f64, finite: String) {
 
 /// The bytes [`push_text`] writes for `s`.
 fn escaped_len(s: &str) -> usize {
-    let inner: usize = s
+    let inner = s
         .chars()
         .map(|c| match c {
             '"' | '\\' | '\n' | '\r' | '\t' => 2,
             c if u32::from(c) < 0x20 => 6,
             c => c.len_utf8(),
         })
-        .sum();
+        .fold(0usize, usize::saturating_add);
     inner.saturating_add(2)
 }
 
@@ -735,7 +759,7 @@ mod tests {
             .find(|p| p.starts_with("levels."))
             .unwrap();
         // The geometry is read as the geometry already.
-        let src = src.with_columns(&["nope", "blob", &inner, "geometry", "levels"]);
+        let src = src.with_columns(&["nope", "blob", &inner, "geometry", "levels", "blob", "nope"]);
         let names: Vec<&str> = src.info().fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["id", "levels"]);
         let notes: Vec<&str> = src.info().notes.iter().map(|n| n.text.as_str()).collect();
@@ -794,10 +818,14 @@ mod tests {
 
     /// A point a row of `bare` (x = 0, 1, …) with older lists: a LIST group whose repeated field
     /// is the element (`["a","b"]`, then nulls) and a repeated column without a group (`bare`),
-    /// in data pages of about 16 kB.
+    /// in data pages of about 16 kB. In the first row only: a list whose group is named `_tuple`
+    /// but not after it (`[7]`), a list whose group holds one repeated field
+    /// (`[{"values":[1,2]}]`), a map without values (`{"en":null}`, then `{}`), text that isn't
+    /// UTF-8 (`bad`), a MAP whose entry group is a list (`m`, read as the list `[[1,2]]`) and a
+    /// map with a null key (`nk`).
     fn legacy_file(bare: &[Vec<i32>]) -> Vec<u8> {
         use ::parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
-        let message = "message schema { required binary geometry; optional group tags (LIST) { repeated binary array (UTF8); } repeated int32 bare; }";
+        let message = "message schema { required binary geometry; optional group tags (LIST) { repeated binary array (UTF8); } repeated int32 bare;             optional group other (LIST) { repeated group x_tuple { required int32 v; } }             optional group nest (LIST) { repeated group element { repeated int32 values; } }             optional group keys (MAP) { repeated group key_value { required binary key (UTF8); } }             optional group bad (LIST) { repeated binary array (UTF8); }             optional group m (MAP) { repeated group key_value (LIST) { repeated int32 element; } }             optional group nk (MAP) { repeated group key_value { optional binary key (UTF8); } } }";
         let schema = Arc::new(::parquet::schema::parser::parse_message_type(message).unwrap());
         let geo = r#"{"version":"1.0.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#;
         let props = ::parquet::file::properties::WriterProperties::builder()
@@ -814,15 +842,17 @@ mod tests {
         let mut col = rg.next_column().unwrap().unwrap();
         col.typed::<ByteArrayType>().write_batch(&wkbs, None, None).unwrap();
         col.close().unwrap();
-        let mut col = rg.next_column().unwrap().unwrap();
-        col.typed::<ByteArrayType>()
-            .write_batch(
-                &[ByteArray::from("a"), ByteArray::from("b")],
-                Some(&[[2, 2].as_slice(), &vec![0; bare.len() - 1]].concat()),
-                Some(&[[0, 1].as_slice(), &vec![0; bare.len() - 1]].concat()),
-            )
-            .unwrap();
-        col.close().unwrap();
+        // The first row's values and levels, and the definition level `rest` in the other rows.
+        macro_rules! first_row {
+            ($t:ty, $values:expr, $defs:expr, $reps:expr, $rest:expr) => {{
+                let defs: Vec<i16> = [$defs.as_slice(), &vec![$rest; bare.len() - 1]].concat();
+                let reps: Vec<i16> = [$reps.as_slice(), &vec![0; bare.len() - 1]].concat();
+                let mut col = rg.next_column().unwrap().unwrap();
+                col.typed::<$t>().write_batch(&$values, Some(&defs), Some(&reps)).unwrap();
+                col.close().unwrap();
+            }};
+        }
+        first_row!(ByteArrayType, [ByteArray::from("a"), ByteArray::from("b")], [2, 2], [0, 1], 0);
         let (mut values, mut defs, mut reps) = (Vec::new(), Vec::new(), Vec::new());
         for row in bare {
             if row.is_empty() {
@@ -838,6 +868,12 @@ mod tests {
         let mut col = rg.next_column().unwrap().unwrap();
         col.typed::<Int32Type>().write_batch(&values, Some(&defs), Some(&reps)).unwrap();
         col.close().unwrap();
+        first_row!(Int32Type, [7], [2], [0], 0);
+        first_row!(Int32Type, [1, 2], [3, 3], [0, 2], 0);
+        first_row!(ByteArrayType, [ByteArray::from("en")], [2], [0], 1);
+        first_row!(ByteArrayType, [ByteArray::from(vec![0xff_u8])], [2], [0], 0);
+        first_row!(Int32Type, [1, 2], [3, 3], [0, 2], 0);
+        first_row!(ByteArrayType, Vec::<ByteArray>::new(), [2], [0], 0);
         rg.close().unwrap();
         w.close().unwrap();
         out
@@ -845,16 +881,31 @@ mod tests {
 
     #[test]
     fn older_lists_are_read() {
-        let src = ParquetSource::open_bytes(legacy_file(&[vec![1, 2], vec![]]), "t").unwrap().with_columns(&["tags", "bare"]);
+        let src = ParquetSource::open_bytes(legacy_file(&[vec![1, 2], vec![]]), "t")
+            .unwrap()
+            .with_columns(&["tags", "bare", "other", "nest", "keys", "m"]);
         let fields = src.info().fields.clone();
         let batch = src.read(&ALL).unwrap();
         assert_eq!(column(&fields, &batch.features, "tags"), [text(r#"["a","b"]"#), Value::Null]);
         assert_eq!(column(&fields, &batch.features, "bare"), [text("[1,2]"), text("[]")]);
+        assert_eq!(column(&fields, &batch.features, "other"), [text("[7]"), Value::Null]);
+        assert_eq!(column(&fields, &batch.features, "nest"), [text(r#"[{"values":[1,2]}]"#), Value::Null]);
+        assert_eq!(column(&fields, &batch.features, "keys"), [text(r#"{"en":null}"#), text("{}")]);
+        assert_eq!(column(&fields, &batch.features, "m"), [text("[[1,2]]"), Value::Null]);
+    }
+
+    #[test]
+    fn text_that_isnt_utf8_and_null_map_keys_are_refused() {
+        let read = |p| ParquetSource::open_bytes(legacy_file(&[vec![1], vec![]]), "t").unwrap().with_columns(&[p]).read(&ALL);
+        let err = read("bad").unwrap_err().to_string();
+        assert!(err.contains("column 'bad' holds text that isn't UTF-8"), "{err}");
+        let err = read("nk").unwrap_err().to_string();
+        assert!(err.contains("column 'nk' has a map key that is null"), "{err}");
     }
 
     #[test]
     fn a_long_lists_levels_are_refused_as_its_page_is_read() {
-        // 50,000 levels in one row (2 MB held as they are read), in a page of 200 kB: refused at the page, before the crate decodes them all.
+        // 50,000 levels in one row (about 2.4 MB held as they are read), in a page of 200 kB: refused at the page, before the crate decodes them all.
         let src = ParquetSource::open_bytes(legacy_file(&[(0..50_000).collect(), vec![]]), "t")
             .unwrap()
             .with_columns(&["bare"])
@@ -865,7 +916,7 @@ mod tests {
 
     #[test]
     fn long_lists_in_rows_passed_over_hold_nothing() {
-        // 200 rows of 1,000 levels (8 MB were they held) over many pages, then the row the extent
+        // 200 rows of 1,000 levels (about 10 MB were they held) over many pages, then the row the extent
         // takes: the pages only skipped aren't held, so it is read within a 1 MB budget.
         let mut bare: Vec<Vec<i32>> = vec![(0..1000).collect(); 200];
         bare.push(vec![7]);
