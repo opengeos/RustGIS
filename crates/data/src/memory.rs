@@ -213,9 +213,14 @@ pub fn room(memory: Option<u64>, held: u64, free: Option<u64>) -> Option<u64> {
     Some(left.min(free))
 }
 
-/// [`room`] for this computer now.
+/// [`room`] for this computer now, for the next job the user sized: less the room other such jobs
+/// have reserved ([`Holding::reserve_room`]), as that job would get.
 pub fn room_now() -> Option<u64> {
-    room(physical(), held(), available())
+    let memory = physical();
+    let free = available();
+    let total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (held, free) = total.for_next_room(free);
+    room(memory, held, free)
 }
 
 /// What is kept free beside a job or an edit's copy on a computer with `memory` bytes, for what
@@ -269,6 +274,16 @@ fn within(share: Option<u64>, floor: usize, ceiling: usize, bytes: u64) -> usize
 // Keep the sum wider than any one contribution, so clamping what readers see still
 // lets a holder take back its full contribution without losing anyone else's.
 static HELD: Mutex<Accounting> = Mutex::new(Accounting { held: 0, reserved: 0, rooms: 0 });
+
+impl Accounting {
+    /// What the next [`Holding::reserve_room`] counts as held, and what it counts as free of
+    /// `free`: other jobs' reservations come off both.
+    fn for_next_room(&self, free: Option<u64>) -> (u64, Option<u64>) {
+        let held = u64::try_from(self.held.saturating_add(self.rooms)).unwrap_or(u64::MAX);
+        let reserved = u64::try_from(self.reserved.saturating_add(self.rooms)).unwrap_or(u64::MAX);
+        (held, free.map(|free| free.saturating_sub(reserved)))
+    }
+}
 
 struct Accounting {
     held: u128,
@@ -341,9 +356,7 @@ impl Holding {
         let memory = physical()?;
         let free = available();
         let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let held = u64::try_from(total.held.saturating_add(total.rooms)).unwrap_or(u64::MAX);
-        let reserved = u64::try_from(total.reserved.saturating_add(total.rooms)).unwrap_or(u64::MAX);
-        let free = free.map(|free| free.saturating_sub(reserved));
+        let (held, free) = total.for_next_room(free);
         let bytes = choose(room(Some(memory), held, free)?);
         replace_held(&mut total.rooms, 0, bytes);
         Some((Self { bytes, reserved: false, room: true }, bytes))
@@ -440,6 +453,7 @@ mod tests {
         let (first, got) = Holding::reserve_room(|room| room.min(8 * GIB)).unwrap();
         assert_eq!(got, 8 * GIB);
         assert_eq!(held(), base, "the job's own planning doesn't see it");
+        assert_eq!(room_now(), Some(12 * GIB - base - 8 * GIB), "the next job's does");
         let (_second, left) = Holding::reserve_room(|room| room).unwrap();
         assert_eq!(left, 12 * GIB - base - 8 * GIB, "three quarters, less the first's reservation");
         drop(first);
