@@ -608,7 +608,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let new_hidden_classes = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         match l.element(id).map(|e| &e.kind) {
-            Some(ElementKind::Legend { frame, hidden_classes, .. }) => match legend_hidden_classes(s, l, *frame, p)? {
+            Some(ElementKind::Legend { frame, hidden_classes, .. }) => match legend_hidden_classes(s, (l, *frame), hidden_classes, p)? {
                 Some(given) => Some(with_hidden_classes(hidden_classes, given)?),
                 None => None,
             },

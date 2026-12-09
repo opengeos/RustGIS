@@ -133,7 +133,7 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
     let refitted = ["w", "h", "title", "allClasses", "hideOther", "exclude", "layerOrder", "labels", "classLabels", "hiddenClasses"]
         .iter()
         .any(|k| given(k));
-    ["columns", "showNoData", "labels", "classLabels", "fit", "showLayerNames", "showCounts", "title", "subtitle", "sizes", "oneRow"]
+    ["columns", "showNoData", "labels", "classLabels", "hiddenClasses", "fit", "showLayerNames", "showCounts", "title", "subtitle", "sizes", "oneRow"]
         .iter()
         .any(|k| given(k))
         || given("patchWidth")
@@ -845,13 +845,13 @@ const HIDDEN_CLASSES_SHAPE: &str =
 pub(in crate::cmd::layout) type GivenHiddenClasses = Vec<(String, Vec<String>)>;
 
 /// A legend's `hiddenClasses` from `p` (#3735): `None` when not given; an empty list for `{}`, which
-/// lists every class again. A class the layer doesn't list, a layer with no classes, a layer the map
-/// hasn't or a layer named twice is an error; listing a layer's classes again isn't, whatever the
-/// layer lists now.
+/// lists every class again. A class the layer doesn't list (unless the legend, whose hidden classes
+/// are `kept`, hides it already), a layer with no classes, a layer the map hasn't or a layer named
+/// twice is an error; listing a layer's classes again isn't, whatever the layer lists now.
 pub(in crate::cmd::layout) fn legend_hidden_classes(
     input: &impl crate::cmd::InputSource,
-    l: &Layout,
-    frame: u32,
+    (l, frame): (&Layout, u32),
+    kept: &HiddenClasses,
     p: &Value,
 ) -> Result<Option<GivenHiddenClasses>, String> {
     let Some(v) = p.get("hiddenClasses").filter(|v| !v.is_null()) else { return Ok(None) };
@@ -875,13 +875,17 @@ pub(in crate::cmd::layout) fn legend_hidden_classes(
         }
         room = room.checked_sub(classes.len()).ok_or_else(too_many)?;
         let listed = if classes.is_empty() { Vec::new() } else { class_rows(map, name) };
-        if !classes.is_empty() && listed.is_empty() {
-            return Err(format!("'{name}' has no classes to leave out; give its name in exclude"));
-        }
+        // A class hidden before the layer's classes changed may stay: the Format pane sends it back
+        // with the others.
+        let before = kept.of(name);
         let mut hidden = Vec::new();
         for class in classes {
             let class = class.as_str().ok_or(HIDDEN_CLASSES_SHAPE)?;
-            if !listed.iter().any(|c| c == class) {
+            let hid = before.is_some_and(|b| b.contains(class));
+            if !hid && listed.is_empty() {
+                return Err(format!("'{name}' has no classes to leave out; give its name in exclude"));
+            }
+            if !hid && !listed.iter().any(|c| c == class) {
                 return Err(not_listed(name, class, &listed));
             }
             hidden.push(class.to_string());

@@ -36,6 +36,13 @@ fn a_legend_leaves_out_the_classes_it_hides() {
     // Another layer's classes, or a label the layer doesn't give, leave every row.
     assert_eq!(rows_of(&map, &hiding("other", &["c1"])), all);
     assert_eq!(rows_of(&map, &hiding("pts", &["C1"])), all);
+    // Matched by the layer's label, before the legend's own text for it.
+    let mut own = rustgis_map::layout::ClassLabels::default();
+    own.by_layer.insert("pts".into(), [("c1".into(), "X".into())].into());
+    let c1 = hiding("pts", &["c1"]);
+    let rows = legend_rows(&map, None, &LegendOptions { hidden_classes: &c1, class_labels: &own, ..opts(true) });
+    assert_eq!(rows.len(), 4);
+    assert!(!rows.iter().any(|r| matches!(r, LegendRow::Class(_, e) if e.label == "X")));
     // With every class hidden, the layer goes, its name too.
     assert!(rows_of(&map, &hiding("pts", &["c0", "c1", "c2", "c99"])).is_empty());
     // The layer still has its three classes.

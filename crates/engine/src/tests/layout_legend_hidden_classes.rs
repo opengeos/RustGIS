@@ -41,8 +41,12 @@ fn a_class_is_left_out_of_one_legend_alone_and_listed_again() {
     hide(&mut s, legend, json!({"Countries": ["Africa", "Asia"]}));
     hide(&mut s, legend, json!({"Countries": ["Europe"]}));
     assert_eq!(hidden(&s, legend), json!({"Countries": ["Europe"]}));
-    // A class the layer no longer lists can still be listed again.
+    // A class the layer no longer lists stays hidden while it is sent back, and can be listed again.
     s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "name"})).unwrap();
+    hide(&mut s, legend, json!({"Countries": ["Europe", "France"]}));
+    assert_eq!(hidden(&s, legend), json!({"Countries": ["Europe", "France"]}));
+    let err = s.run("layout.update", &json!({"element": legend, "hiddenClasses": {"Countries": ["Asia"]}})).unwrap_err();
+    assert!(err.to_string().contains("'Countries' lists no class 'Asia'"), "{err}");
     for all in [json!({"Countries": null}), json!({"Countries": []}), json!({})] {
         hide(&mut s, legend, all.clone());
         assert_eq!(hidden(&s, legend), Value::Null, "{all}");

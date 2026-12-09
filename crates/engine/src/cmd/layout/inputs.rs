@@ -144,7 +144,7 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
         && legend_column_breaks(input, layout, frame, p)?.is_none()
         && legend_labels(input, layout, frame, p)?.is_none()
         && legend_class_labels(input, layout, frame, p)?.is_none()
-        && legend_hidden_classes(input, layout, frame, p)?.is_none()
+        && legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?.is_none()
     {
         let mut inputs = object_inputs(input, p)?;
         inputs.state["frame"] = json!(frame);
@@ -162,7 +162,8 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
     } else {
         let (names, labels) = (legend_exclude(input, layout, frame, p)?, legend_labels(input, layout, frame, p)?);
         let (order, breaks) = (legend_layer_order(input, layout, frame, p)?, legend_column_breaks(input, layout, frame, p)?);
-        let classes = (legend_class_labels(input, layout, frame, p)?, legend_hidden_classes(input, layout, frame, p)?);
+        let classes =
+            (legend_class_labels(input, layout, frame, p)?, legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?);
         legend_inputs(&mut inputs, map, names, [order, breaks], labels, classes);
     }
     inputs.maps.push(map.instance_id());
@@ -322,9 +323,9 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
             let name = added_profile_layer(map, p)?;
             inputs.extend(crate::cmd::Inputs::named(map, [name.as_str()])?);
         }
-        Some(ElementKind::Legend { frame, .. }) => {
+        Some(ElementKind::Legend { frame, hidden_classes, .. }) => {
             let (names, labels) = (legend_exclude(input, l, *frame, p)?, legend_labels(input, l, *frame, p)?);
-            let classes = (legend_class_labels(input, l, *frame, p)?, legend_hidden_classes(input, l, *frame, p)?);
+            let classes = (legend_class_labels(input, l, *frame, p)?, legend_hidden_classes(input, (l, *frame), hidden_classes, p)?);
             let lists = [legend_layer_order(input, l, *frame, p)?, legend_column_breaks(input, l, *frame, p)?];
             if names.is_some() || lists.iter().any(Option::is_some) || labels.is_some() || classes.0.is_some() || classes.1.is_some() {
                 legend_inputs(&mut inputs, frame_map(input, l, *frame)?, names, lists, labels, classes);
