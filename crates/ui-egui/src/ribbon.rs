@@ -5316,6 +5316,10 @@ fn displacement_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, d: &rustgis
     .into_iter()
     .filter_map(|(label, key, c, n)| c.map(|c| (label, key, c, n)))
     .collect();
+    // The one chosen if shown, else the first: the one the picker below edits, highlighted.
+    if !shown.iter().any(|(.., n)| *n == chosen) {
+        chosen = shown.first().map_or(0, |s| s.3);
+    }
     if shown.len() > 1 {
         ui.horizontal(|ui| {
             for (label, _, _, n) in &shown {
@@ -5326,7 +5330,7 @@ fn displacement_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, d: &rustgis
         });
         ui.data_mut(|m| m.insert_temp(which, chosen));
     }
-    let picked = shown.iter().find(|(.., n)| *n == chosen).or(shown.first());
+    let picked = shown.iter().find(|(.., n)| *n == chosen);
     if let Some((_, key, colour, _)) = picked {
         if shown.len() == 1 {
             ui.label(tl!(shown[0].0));

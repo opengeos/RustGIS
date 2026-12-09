@@ -399,6 +399,31 @@ fn a_clear_centre_with_no_outline_draws_nothing_but_keeps_its_room() {
     assert_eq!(differ, 0, "the displaced points moved");
 }
 
+/// A clear centre with an outline draws the outline alone: a ring of its colour at its edge, the
+/// background inside.
+#[test]
+fn a_clear_centre_with_an_outline_draws_a_ring() {
+    let d = Displacement {
+        distance: 20.0,
+        centre: Some(Rgba::new(0, 0, 0, 0)),
+        centre_outline: Some(Rgba::rgb(0, 0, 255)),
+        centre_size: 40.0,
+        ring: None,
+        gap: 40.0,
+        ..Displacement::default()
+    };
+    let mut m = points(&[0.0, 0.0], d);
+    let v = view(10.0);
+    m.camera = v.camera;
+    let r = render(&mut m, &v).unwrap();
+    assert_eq!(at(&r, (0.0, 0.0)), at(&r, (-95.0, -95.0)), "the middle shows the background");
+    // On its edge, 20 points out (one pixel a point), its half-point line shows blue, smoothed.
+    let bluish = |c: tiny_skia::PremultipliedColorU8| c.blue() > 200 && c.blue() > c.red().saturating_add(40);
+    let edge = (-2..=2).any(|dy| (18..=21).any(|dx| bluish(at(&r, (f64::from(dx), f64::from(dy))))));
+    assert!(edge, "no ring at the edge: {:?}", at(&r, (20.0, 0.0)));
+    assert!(!bluish(at(&r, (10.0, 0.0))), "inside it is clear");
+}
+
 #[test]
 fn a_tilted_view_with_a_reference_scale_draws_the_places_where_a_click_finds_them() {
     let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
