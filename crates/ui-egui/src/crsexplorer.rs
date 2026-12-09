@@ -651,6 +651,8 @@ fn left(
     // A new layout starts from its top, as a new list does.
     if st.view != view {
         st.scroll_top = true;
+        // The list of this pass was made for the old view.
+        ui.ctx().request_repaint();
     }
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(tl!("Type")).size(11.0).color(t.text_dim));
@@ -715,8 +717,8 @@ fn left(
     let row = row_height(ui);
     let total = tree.map_or(list.len(), |(r, _)| r.len());
     let draw = |ui: &mut Ui, st: &mut Explorer, i: usize| match tree {
-        Some((rows, all_open)) => draw_tree_row(ui, st, t, &rows[i], row, all_open),
-        None => draw_row(ui, st, t, list[i], row),
+        Some((rows, all_open)) => draw_tree_row(ui, st, t, &rows[i], i, row, all_open),
+        None => draw_row(ui, st, t, list[i], row, &list[i].code),
     };
     if total <= WHOLE_LIST {
         area.show(ui, |ui| {
@@ -761,41 +763,44 @@ fn rows_in_view(min_y: f32, max_y: f32, stride: f32, total: usize) -> (usize, us
 
 /// A row of a grouped view: a header that opens and closes its group (or just names it while a
 /// search keeps every group open), or a system indented under the headers above it.
-fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, height: f32, all_open: bool) {
+fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, index: usize, height: f32, all_open: bool) {
     ui.horizontal_top(|ui| {
         let depth = match row {
             Row::System(_, depth) | Row::Group { depth, .. } => *depth,
         };
         ui.add_space(14.0 * f32::from(depth));
-        let width = ui.available_width();
-        ui.allocate_ui_with_layout(vec2(width, height), egui::Layout::top_down_justified(egui::Align::LEFT), |ui| match row {
-            Row::System(found, depth) => {
-                ui.push_id((&found.code, *depth), |ui| draw_system(ui, st, t, found, height));
+        let Row::Group { id, label, count, open, .. } = row else {
+            // A system may be under several groups: its row's place in the tree names it.
+            if let Row::System(found, _) = row {
+                draw_row(ui, st, t, found, height, index);
             }
-            Row::Group { id, label, count, open, .. } => {
-                let mark = if *open { "▾" } else { "▸" };
-                let count = count.to_string();
-                let text = egui::RichText::new(crate::i18n::fmt(
-                    "{mark} {label}  ({count})",
-                    &[("mark", mark), ("label", label), ("count", &count)],
-                ))
-                .strong();
-                let header = egui::Button::new(text).frame(false).truncate().min_size(vec2(ui.available_width(), height));
-                if ui.push_id(id, |ui| ui.add_enabled(!all_open, header)).inner.clicked() {
-                    if !st.open_groups.remove(id) {
-                        st.open_groups.insert(id.clone());
-                    }
-                    st.open_stamp += 1;
+            return;
+        };
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(vec2(width, height), egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+            let mark = if *open { "▾" } else { "▸" };
+            let count = count.to_string();
+            let text =
+                egui::RichText::new(crate::i18n::fmt("{mark} {label}  ({count})", &[("mark", mark), ("label", label), ("count", &count)]))
+                    .strong();
+            let header = egui::Button::new(text).frame(false).truncate().min_size(vec2(ui.available_width(), height));
+            let header = ui.push_id(id, |ui| ui.add(header)).inner;
+            // While searching every group is open: a click changes nothing.
+            if all_open {
+                header.on_hover_text(tl!("Every group stays open while you search"));
+            } else if header.clicked() {
+                if !st.open_groups.remove(id) {
+                    st.open_groups.insert(id.clone());
                 }
+                st.open_stamp += 1;
             }
         });
     });
 }
 
-/// One system of the list: its code and its name.
-fn draw_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, found: &'static Found, height: f32) {
-    // Named by what the row is, so it is the same control wherever the list is scrolled.
-    ui.push_id(&found.code, |ui| {
+/// One system of the list, with its star: its code and its name. `id` names the row: what it is, so it is the same control wherever the list is scrolled.
+fn draw_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, found: &'static Found, height: f32, id: impl std::hash::Hash + std::fmt::Debug) {
+    ui.push_id(id, |ui| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let starred = is_listed(&st.favorites, &found.code);
@@ -1088,6 +1093,19 @@ mod tests {
         let g: Vec<_> = groups(&rows).iter().map(|g| (g.0.to_string(), g.1)).collect();
         // One header for `USA` and `usa`, with the first spelling; a place named twice counts once.
         assert_eq!(g, [("Spain".to_string(), 2), ("USA".to_string(), 2), ("Other areas".to_string(), 1)]);
+    }
+
+    #[test]
+    fn a_system_under_two_places_has_a_star_in_each_row() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = window_over("projectProperties", Offer::All, "", vec2(1400.0, 900.0), std::rc::Rc::new(std::cell::Cell::new(None)));
+        h.run_steps(4);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").type_text("lv95");
+        h.run_steps(3);
+        h.get_by_label("By place").click();
+        h.run_steps(4);
+        // Liechtenstein and Switzerland, with CH1903+ / LV95 under each, its star in each row.
+        assert_eq!(h.query_all_by_label("Favourite: EPSG:2056").count(), 2);
     }
 
     #[test]
