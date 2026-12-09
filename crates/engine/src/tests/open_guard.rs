@@ -235,11 +235,13 @@ fn open_guard_refuses_a_file_swapped_after_the_users_approval() {
     refused(&swap, approve_then_swap(&mut s, assistant(AssistantAccess::ProjectFolder), &swap, &swap.add()), YOURSELF);
 }
 
-/// The assistant at Full access, for Add Data with a QGIS style left to be read beside the file
-/// (whose pictures can't all be listed, so it asks): approved, then swapped.
+/// The assistant at Full access, for Add Data with its QGIS style left on, which asks (a style's
+/// pictures can't all be listed): approved, then the data file's folder swapped. The guard binds
+/// the files it reads without the style; a GeoJSON file's style isn't one of them, and a native
+/// raster's is ([`crate::cmd::reads`]'s `a_read_beside_runs_under_the_open_guard_of_its_run`).
 #[test]
-fn open_guard_refuses_a_file_with_its_style_swapped_after_the_users_approval() {
-    if isolate_process_test("tests::open_guard::open_guard_refuses_a_file_with_its_style_swapped_after_the_users_approval") {
+fn open_guard_refuses_a_file_swapped_after_the_users_approval_with_its_style_left_on() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_file_swapped_after_the_users_approval_with_its_style_left_on") {
         return;
     }
     let mut s = world();

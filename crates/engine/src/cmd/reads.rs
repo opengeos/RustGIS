@@ -127,10 +127,15 @@ impl ReadWork {
     /// for the command to take with [`take_beside`]; its own read is taken as before. A Cancel
     /// reaches `beside` as it reaches the first read, through the read's progress checks (Add
     /// Data's style read checks before and after its pictures), and fails the whole read: neither
-    /// lands.
+    /// lands. `beside` opens its files under the open guard of the run that made it, as the read
+    /// does ([`ahead`]): a native raster's style is one of the files its admission checked.
     pub(crate) fn with_beside<B: Send + 'static>(self, beside: impl FnOnce() -> B + Send + 'static) -> Self {
         let ReadWork { name, key, work: Work::Blocking(work) } = self;
-        let work = Box::new(move || Box::new(Beside { inner: work(), beside: Box::new(beside()) }) as Answer);
+        let guard = rustgis_data::open_guard::current();
+        let work = Box::new(move || {
+            let inner = work();
+            Box::new(Beside { inner, beside: Box::new(rustgis_data::open_guard::with_guard(guard, beside)) }) as Answer
+        });
         ReadWork { name, key, work: Work::Blocking(work) }
     }
 }
@@ -571,4 +576,22 @@ pub(crate) fn prepared<T: 'static>(read: &Read) -> Option<&T> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn placed_for(s: &Session, key: &str) -> bool {
     s.read_ahead.as_ref().is_some_and(|r| r.key == key)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A read made beside a command's own (a native raster's style, one of the files its
+    /// admission checked) runs under the open guard of the run that made it, as the read does
+    /// (#4005).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_read_beside_runs_under_the_open_guard_of_its_run() {
+        use rustgis_data::open_guard::{Guard, current, with_guard};
+        let guard = Guard::new(Vec::new(), &[], "run it yourself in RustGIS");
+        let made = with_guard(Some(guard), || super::ahead("Add Data", "key".into(), || ()).with_beside(|| current().is_some()));
+        let super::Work::Blocking(work) = made.work;
+        let read = work().downcast::<super::Beside>().unwrap();
+        assert_eq!(read.beside.downcast_ref::<bool>(), Some(&true));
+        assert!(current().is_none());
+    }
 }

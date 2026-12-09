@@ -35,8 +35,10 @@ pub(super) fn held_place<'a>(node: &'a Node, roots: &std::cell::OnceCell<Option<
     }
 }
 
-/// The files [`held_place`] checks: the one the call names, those it lists, and a style's beside
-/// it. Its run checks them again as it opens them ([`rustgis_data::open_guard`]).
+/// The files [`held_place`] checks: the one the call names, those it lists, and, when Add Data
+/// may read a style beside the file, those it reads without one ([`Unlisted::Style`]: a native
+/// raster's companions, its `.qml` among them; not a vector file's style, which isn't listed).
+/// Its run checks them again as it opens them ([`rustgis_data::open_guard`]).
 pub(super) fn bound(node: &Node) -> Vec<PathBuf> {
     let style = match &node.unlisted {
         Unlisted::Style { files: Some(files), .. } => files.as_slice(),
