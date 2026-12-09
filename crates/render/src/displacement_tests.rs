@@ -586,11 +586,18 @@ fn a_point_that_draws_nothing_is_not_grouped() {
     assert_eq!(rows, [true, true, false, false]);
 }
 
-/// A picture sized 0 and clear is still drawn (at least a point wide): it is grouped.
+/// A kept picture sized 0 and clear is still drawn (at least a point wide): it is grouped. One not
+/// kept is drawn as a circle, clear: not grouped.
 #[test]
 fn a_picture_of_no_size_is_grouped() {
+    use base64::Engine;
+    let mut png = tiny_skia::Pixmap::new(2, 2).unwrap();
+    png.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+    let kept = rustgis_map::Picture::new(&base64::engine::general_purpose::STANDARD.encode(png.encode_png().unwrap()));
+    assert!(!kept.is_default());
     let clear = Rgba::new(0, 0, 0, 0);
-    let picture = Symbol { fill: clear, stroke: clear, stroke_width: 0.0, size: 0.0, marker: Marker::Picture(Default::default()) };
+    let picture = Symbol { fill: clear, stroke: clear, stroke_width: 0.0, size: 0.0, marker: Marker::Picture(kept) };
     assert!(!rustgis_map::effects::draws_nothing(&picture, || false));
+    assert!(rustgis_map::effects::draws_nothing(&Symbol { marker: Marker::Picture(Default::default()), ..picture }, || false));
     assert!(rustgis_map::effects::draws_nothing(&Symbol { marker: Marker::Circle, ..picture }, || false));
 }

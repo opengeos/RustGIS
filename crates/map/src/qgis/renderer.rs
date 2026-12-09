@@ -281,7 +281,7 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
             let unit = match other {
                 "3" => "percent".to_string(),
                 "6" => "an unknown unit".to_string(),
-                o => format!("unit `{}`", o.chars().take(40).collect::<String>()),
+                o => format!("unit `{}`", super::quoted_expression(o)),
             };
             note(NoteKind::Approximated, format!("its heat map radius in {unit}, taken as millimetres"));
             (mm, false)
