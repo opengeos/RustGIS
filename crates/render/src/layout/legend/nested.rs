@@ -118,7 +118,7 @@ pub(super) fn places(sides: &[f32], line: f32) -> (f32, Vec<f32>, f32) {
 
 /// Draws a block ([`block`]) of the layer `l` from `y` down: its markers in the column of swatches
 /// `column` pixels wide from `x`, over one another from the largest, composited as one when the
-/// layer is see-through (`opacity`); then each one's leader, from its top to its label at
+/// layer is see-through (`opacity`) or casts a drop shadow or outer glow ([`beneath`]); then each one's leader, from its top to its label at
 /// `text_x`, in `label_ink` and `face`. A marker with no edge of its own gets one in the legend's
 /// `ink`, so that nested markers of one fill can be told apart. `size` times the default, `ppp`
 /// pixels a point; in the legend's halo pass, its labels' halos alone.
@@ -153,7 +153,17 @@ pub(super) fn draw(
     };
     // Its markers and leaders take no halo.
     if pass == super::Pass::Ink {
-        if opacity >= 0.999 {
+        if let Some(b) = beneath(l) {
+            // The block casts its drop shadow and outer glow (#3734) as one, as the map's layer
+            // does, cut to its rows from its column's left to its labels.
+            let cut = (x, y, text_x - x, height * ppp);
+            let ink = Rect::from_xywh(cx - widest / 2.0 + room, y, widest - 2.0 * room, height * ppp);
+            say_past_row(l, b, ink, cut, ppp * k);
+            composited(pm, cut, opacity, |c, at| {
+                markers(c, at);
+                cast_beneath(c, l, b, ppp * k);
+            });
+        } else if opacity >= 0.999 {
             markers(pm, (0.0, 0.0));
         } else {
             composited(pm, (cx - widest / 2.0, y, widest, height * ppp), opacity, markers);

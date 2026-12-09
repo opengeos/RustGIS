@@ -1306,6 +1306,15 @@ as round that part. When there isn't memory for one of them, the layer is drawn 
 the frame says so. `layer.glow` sets it (`spread`, `blur`, `color`, `opacity`; `"off": true`
 removes it, and clears one saved with a raster layer, which casts none).
 
+A layout's legend draws both under the layer's rows, cast from each row's symbol as the map casts
+them, at the symbol's own size, in a PNG, PDF or SVG alike. A row cuts them where it cuts its
+symbol: at its top and bottom, at the legend's left edge and before its text. A drop shadow whose
+offset moves its symbol mostly outside its row is drawn as far as the row reaches, and the export
+says so; a taller legend patch or a smaller offset may show it. The Layers pane draws both as a
+soft shape round each row's patch (a circle for a point, a band along a line, the patch's box for
+an area), with its offset, spread and blur each drawn at most 3 points, so that it stays beside
+the patch.
+
 ## Graphics
 
 **Edit › Graphics** draws shapes in a graphics layer (**Home › Add › Add Data › Graphics Layer**, or

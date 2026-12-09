@@ -1,0 +1,187 @@
+//! A layer's drop shadow and outer glow in its legend rows (#3734).
+
+use super::*;
+use rustgis_map::effects::{DropShadow, OuterGlow};
+
+/// The pixels a point the legends below are drawn at.
+const PPP: f32 = 4.0;
+
+/// The legend of `map` in a 300-point box at [`PPP`], drawn on white; recorded for a vector export
+/// and drawn back on white when `record`.
+fn drawn(map: &Map, opts: LegendOptions, record: bool) -> Pixmap {
+    let side = 1200;
+    let r = Rect::from_xywh(0.0, 0.0, side as f32, side as f32).unwrap();
+    let mut pm = Pixmap::new(side, side).unwrap();
+    pm.fill(tiny_skia::Color::WHITE);
+    if record {
+        let mut c = Canvas::recording(side, side).unwrap();
+        legend(&mut c, r, map, ("", 1), None, opts, f64::from(PPP));
+        let (_, _, items) = c.into_drawing().unwrap().finish();
+        crate::vector::replay(&items, &mut pm, Transform::identity());
+    } else {
+        crate::canvas::with_canvas(&mut pm, |c| legend(c, r, map, ("", 1), None, opts, f64::from(PPP)));
+    }
+    pm
+}
+
+fn near(pm: &Pixmap, (x, y): (u32, u32), [r, g, b]: [u8; 3]) -> bool {
+    pm.pixel(x, y).is_some_and(|p| p.red().abs_diff(r) < 40 && p.green().abs_diff(g) < 40 && p.blue().abs_diff(b) < 40)
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+const BLACK: [u8; 3] = [0, 0, 0];
+const WHITE: [u8; 3] = [255, 255, 255];
+
+/// A blue glow 1 point wide, unblurred.
+fn blue_glow() -> OuterGlow {
+    OuterGlow { spread: 1.0, blur: 0.0, color: Rgba::rgb(0, 0, 255), opacity: 1.0 }
+}
+
+/// A black shadow `dy` points down, unblurred.
+fn black_shadow(dy: f64) -> DropShadow {
+    DropShadow { dx: 0.0, dy, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 1.0 }
+}
+
+/// A red polygon layer with no outline, and `effects` set on it.
+fn red_polygon(effects: impl FnOnce(&mut rustgis_map::Layer)) -> Map {
+    let fill =
+        rustgis_map::Symbol { fill: Rgba::rgb(255, 0, 0), stroke_width: 0.0, ..rustgis_map::Symbol::default_for(GeometryType::Polygon, 0) };
+    shape_legend_map(GeometryType::Polygon, |l| {
+        l.renderer = rustgis_map::Renderer::Single(fill);
+        effects(l);
+    })
+}
+
+/// A polygon's row, on pixels and recorded alike: its 16 × 9 point patch (64 × 36 px, 12 px down
+/// its 60 px row) is lit blue a point round, over a black shadow 2.5 points down that shows below
+/// the glow; its middle stays red. Without them, white there.
+#[test]
+fn a_polygon_row_casts_its_glow_and_shadow() {
+    let lit = red_polygon(|l| {
+        l.glow = Some(blue_glow());
+        l.shadow = Some(black_shadow(2.5));
+    });
+    let plain = red_polygon(|_| {});
+    for record in [false, true] {
+        let pm = drawn(&lit, opts(true), record);
+        assert!(near(&pm, (32, 30), RED), "the patch, recorded {record}");
+        // 2 px above the patch, 2 px right of it (in the gap before its name) and 2 px below.
+        for at in [(32, 10), (66, 30), (32, 50)] {
+            assert!(near(&pm, at, BLUE), "the glow at {at:?}, recorded {record}");
+        }
+        // The shadow, 10 px down, past the glow's 4 px.
+        assert!(near(&pm, (32, 55), BLACK), "the shadow, recorded {record}");
+        // Nothing above the glow, nor left of the legend's edge.
+        assert!(near(&pm, (32, 5), WHITE), "above the glow, recorded {record}");
+        let pm = drawn(&plain, opts(true), record);
+        for at in [(32, 10), (66, 30), (32, 50), (32, 55)] {
+            assert!(near(&pm, at, WHITE), "no effect at {at:?}, recorded {record}");
+        }
+    }
+}
+
+/// A point's row is the map's own marker with the shadow and glow cast from it by the map's own
+/// pass, at the row's scale: in a 64 px swatch column, 60 px tall, with the 24 px gap before its
+/// name.
+#[test]
+fn a_point_row_casts_as_the_map_does() {
+    let s = rustgis_map::Symbol {
+        fill: Rgba::rgb(255, 0, 0),
+        size: 6.0,
+        stroke_width: 0.0,
+        ..rustgis_map::Symbol::default_for(GeometryType::Point, 0)
+    };
+    let (shadow, glow) = (DropShadow { dx: 1.0, dy: 1.5, blur: 2.0, ..black_shadow(0.0) }, OuterGlow { blur: 0.5, ..blue_glow() });
+    let map = point_legend_map(|l| {
+        l.renderer = rustgis_map::Renderer::Single(s);
+        (l.shadow, l.glow) = (Some(shadow), Some(glow));
+    });
+    let mut own = Pixmap::new(88, 60).unwrap();
+    crate::canvas::with_canvas(&mut own, |c| {
+        draw_point(c, (32.0, 30.0), &s, &[], PPP);
+        assert!(crate::shadow::under(c, crate::shadow::Beneath { shadow: Some(shadow), glow: Some(glow) }, PPP));
+    });
+    let mut want = Pixmap::new(1200, 1200).unwrap();
+    want.fill(tiny_skia::Color::WHITE);
+    want.draw_pixmap(0, 0, own.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    let got = drawn(&map, opts(true), false);
+    // (Its name starts at 88 px.)
+    assert!(near_corner(&got, &want, 86, 60));
+    // Both show: the glow 2 px left of the marker, and the shadow, which the row without it lacks.
+    assert!(near(&got, (32 - 14, 30), BLUE));
+    let unshaded = drawn(&point_legend_map(|l| (l.renderer, l.glow) = (rustgis_map::Renderer::Single(s), Some(glow))), opts(true), false);
+    assert!(!near_corner(&got, &unshaded, 86, 60), "the shadow shows");
+}
+
+/// A shadow moved mostly past its row is said, with what falls within still drawn; one that falls
+/// within it, or a glow alone, says nothing.
+#[test]
+fn a_shadow_past_its_row_is_said() {
+    let said = |map: &Map| {
+        let _ = crate::approximations::take();
+        drawn(map, opts(true), false);
+        crate::approximations::take().into_iter().map(|n| n.text).collect::<Vec<_>>()
+    };
+    let named = |shadow: Option<DropShadow>, glow: Option<OuterGlow>| {
+        red_polygon(|l| {
+            l.name = "Parks".into();
+            (l.shadow, l.glow) = (shadow, glow);
+        })
+    };
+    // 9 points down: 3 of the 9-point patch's points are left within its 15-point row.
+    assert_eq!(
+        said(&named(Some(black_shadow(9.0)), None)),
+        [
+            "Parks: its drop shadow's offset moves it mostly outside its legend row, so the row shows only part of it or none; a taller legend patch or a smaller offset may show it"
+        ]
+    );
+    // 4 points down: 8 of its 9 points still within.
+    assert!(said(&named(Some(black_shadow(4.0)), None)).is_empty());
+    assert!(said(&named(None, Some(OuterGlow { spread: 50.0, ..blue_glow() }))).is_empty());
+}
+
+/// Without memory for the pictures they are cast with, the row draws its swatch alone and says so.
+#[test]
+fn a_row_without_memory_for_its_effects_says_so() {
+    let map = red_polygon(|l| {
+        l.name = "Parks".into();
+        (l.shadow, l.glow) = (Some(black_shadow(2.5)), Some(blue_glow()));
+    });
+    let _ = crate::approximations::take();
+    crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
+    let pm = drawn(&map, opts(true), false);
+    crate::shadow::GRID_LIMIT.with(|l| l.set(None));
+    let said: Vec<String> = crate::approximations::take().into_iter().map(|n| n.text).collect();
+    assert_eq!(
+        said,
+        [
+            "Parks: its drop shadow and outer glow aren't drawn in its legend row, as there isn't memory for the pictures cast under its swatch"
+        ]
+    );
+    assert!(near(&pm, (32, 30), RED) && near(&pm, (32, 10), WHITE) && near(&pm, (32, 55), WHITE));
+}
+
+/// A block of nested sizes glows round its markers as one; without a glow it doesn't.
+#[test]
+fn a_block_of_nested_sizes_glows() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    let sized = |glow: Option<OuterGlow>| {
+        let mut map = Map::new("m");
+        let mut d = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+        for n in [1.0, 9.0] {
+            d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Float(n)]);
+        }
+        let id = map.add_dataset(d);
+        let base =
+            rustgis_map::Symbol { size: 6.0, fill: Rgba::rgb(255, 0, 0), ..rustgis_map::Symbol::default_for(GeometryType::Point, 0) };
+        let l = map.layer_mut(id).unwrap();
+        l.renderer = rustgis_map::Renderer::Proportional { field: "n".into(), base, min_size: 10.0, max_size: 30.0, min: 1.0, max: 9.0 };
+        l.glow = glow;
+        map
+    };
+    let nested = || LegendOptions { sizes: rustgis_map::layout::LegendSizes::Nested, ..opts(false) };
+    let blue = |pm: &Pixmap| (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&at| near(pm, at, BLUE)).count();
+    assert!(blue(&drawn(&sized(Some(OuterGlow { spread: 2.0, ..blue_glow() })), nested(), false)) > 100);
+    assert_eq!(blue(&drawn(&sized(None), nested(), false)), 0);
+}

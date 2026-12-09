@@ -533,6 +533,27 @@ pub(crate) fn shadow_not_stood_up(name: &str, what: &str) {
     note(format!("{name} shadow tilted"), format!("{name}: its extrusions cast no {what} in a tilted view; the flat map draws it"));
 }
 
+/// Layer `name`'s legend row leaves out its drop shadow or outer glow (#3734), `what`: the
+/// pictures they are cast with under its swatch couldn't be allocated.
+pub(crate) fn legend_shadow_left_out(name: &str, what: &str) {
+    let isnt = if what.contains(" and ") { "aren't" } else { "isn't" };
+    note(
+        format!("{name} legend shadow"),
+        format!("{name}: its {what} {isnt} drawn in its legend row, as there isn't memory for the pictures cast under its swatch"),
+    );
+}
+
+/// Layer `name`'s drop shadow (#3734) falls mostly outside its legend row: its offset moves more
+/// than half of the swatch's shape out of the room the row gives it.
+pub(crate) fn legend_shadow_past_row(name: &str) {
+    note(
+        format!("{name} legend shadow past"),
+        format!(
+            "{name}: its drop shadow's offset moves it mostly outside its legend row, so the row shows only part of it or none; a taller legend patch or a smaller offset may show it"
+        ),
+    );
+}
+
 /// Layer `name`'s clusters or displaced groups (#882 piece 8c) left `n` of its points ungrouped,
 /// drawn alone at their own place, as a frame's grouping holds only as many as memory allows.
 pub(crate) fn grouping_left_out(name: &str, n: usize) {

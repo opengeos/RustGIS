@@ -11,7 +11,8 @@ use rustgis_map::layout::LegendPatchShape;
 /// right, in pixels) its row leaves empty: left, its indent and what lies left of its column, none
 /// at the legend's edge; right, the gap before its text. Stacked, see-through (`opacity`), grown
 /// with the layer's reference scale at 1:`scale` or reaching past that, it is composited as one and
-/// cut there.
+/// cut there. A layer's drop shadow and outer glow ([`beneath`]) are cast under any swatch, a
+/// point's too, and it is then cut to its row and that room alike.
 pub(super) fn swatch(
     pm: &mut Canvas,
     (x, y, w, h): (f32, f32, f32, f32),
@@ -23,6 +24,30 @@ pub(super) fn swatch(
 ) {
     let gt = l.geometry_type();
     let k = l.size_factor(scale);
+    let plain = if gt == GeometryType::Polyline { strokes.is_empty() } else { fills.is_empty() };
+    if let Some(b) = beneath(l) {
+        // Cast as the map casts them, at the swatch's own scale, and cut with it.
+        let (lo, hi) = (x - lead, x + w + gap);
+        let ink = if gt == GeometryType::Point {
+            let (r, (cx, cy)) = (point_marks::reach(s, strokes) * ppp * k, (x + w / 2.0, y + h / 2.0));
+            Rect::from_ltrb(cx - r, cy - r, cx + r, cy + r)
+        } else {
+            swatch_ink((x, y, w, h), gt, (s, strokes, fills), (across, ppp * k))
+        };
+        say_past_row(l, b, ink, (lo, y, hi - lo, h), ppp * k);
+        composited(pm, (lo, y, hi - lo, h), opacity, |c, (cl, ct)| {
+            let cell = (x - cl, y - ct, w, h);
+            if gt == GeometryType::Point {
+                draw_point(c, (x + w / 2.0 - cl, y + h / 2.0 - ct), s, strokes, ppp * k);
+            } else if plain {
+                flat_swatch(c, cell, gt, s, (across, ppp * k));
+            } else {
+                stacked_swatch(c, cell, l, (s, strokes, fills), (ppp, across), k);
+            }
+            cast_beneath(c, l, b, ppp * k);
+        });
+        return;
+    }
     if gt == GeometryType::Point {
         point_swatch(pm, (x, y, w, h), (s, strokes), opacity, ppp * k);
         return;
@@ -31,7 +56,6 @@ pub(super) fn swatch(
     // or shifted off it, doesn't paint over the rows beside it (#2518), and at its sides to the room
     // its row leaves empty, so it doesn't paint over its label, the column before or past the
     // legend's edge; within those it keeps its ink, as wide as the map draws it (#2581).
-    let plain = if gt == GeometryType::Polyline { strokes.is_empty() } else { fills.is_empty() };
     let ink = swatch_ink((x, y, w, h), gt, (s, strokes, fills), (across, ppp * k));
     let (lo, hi) = (x - lead, x + w + gap);
     let within = ink.is_none_or(|b| b.top() >= y - 0.01 && b.bottom() <= y + h + 0.01 && b.left() >= lo - 0.01 && b.right() <= hi + 0.01);
@@ -49,6 +73,45 @@ pub(super) fn swatch(
             stacked_swatch(c, cell, l, (s, strokes, fills), (ppp, across), k);
         }
     });
+}
+
+/// The drop shadow and outer glow (#3734) layer `l`'s legend swatches cast, as the map casts them
+/// under the layer: those that show, none for a raster (which the map draws without them).
+pub(super) fn beneath(l: &rustgis_map::Layer) -> Option<crate::shadow::Beneath> {
+    if l.raster.is_some() {
+        return None;
+    }
+    crate::shadow::Beneath::of(l.shadow, l.glow)
+}
+
+/// Casts `b` under what a swatch's picture `c` holds, `ppp` pixels a point (the swatch's own, its
+/// layer's reference scale included), from its own drawing as the map casts it
+/// ([`crate::shadow::under`]); said when the pictures it needs can't be allocated.
+pub(super) fn cast_beneath(c: &mut Canvas, l: &rustgis_map::Layer, b: crate::shadow::Beneath, ppp: f32) {
+    if !crate::shadow::under(c, b, ppp) {
+        crate::approximations::legend_shadow_left_out(&l.name, b.what());
+    }
+}
+
+/// Says when `b`'s drop shadow falls mostly outside the box (`x`, `y`, `w`, `h`) its swatch is cut
+/// to: its offset, `ppp` pixels a point, moves less than half of the swatch's `ink` within it. What
+/// falls within is still drawn. A glow, cast round the ink, always shows round it.
+pub(super) fn say_past_row(
+    l: &rustgis_map::Layer,
+    b: crate::shadow::Beneath,
+    ink: Option<Rect>,
+    (x, y, w, h): (f32, f32, f32, f32),
+    ppp: f32,
+) {
+    let (Some(s), Some(ink)) = (b.shadow, ink) else { return };
+    let s = s.drawn();
+    let (dx, dy) = (s.dx as f32 * ppp, s.dy as f32 * ppp);
+    // Half a pixel round it, so that a line's ink, as thin as a pixel, still has an area.
+    let (l0, t0, r0, b0) = (ink.left() + dx - 0.5, ink.top() + dy - 0.5, ink.right() + dx + 0.5, ink.bottom() + dy + 0.5);
+    let within = (r0.min(x + w) - l0.max(x)).max(0.0) * (b0.min(y + h) - t0.max(y)).max(0.0);
+    if within < (r0 - l0) * (b0 - t0) / 2.0 {
+        crate::approximations::legend_shadow_past_row(&l.name);
+    }
 }
 
 /// Where a line or polygon swatch drawn in `cell`, `across` pixels, its widths at `wppp`,
