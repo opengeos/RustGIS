@@ -212,8 +212,7 @@ impl Writer {
             return Ok(());
         }
         self.stopped = true;
-        let file =
-            self.gap.as_mut().ok_or_else(|| io::Error::other(tl!("couldn't open the record of which changes are missing").to_string()))?;
+        let file = self.gap.as_mut().ok_or_else(|| io::Error::other(tl!("Its file isn't open.").to_string()))?;
         file.rewind()?;
         file.write_all(&self.position.to_le_bytes())?;
         file.sync_all()?;
@@ -228,10 +227,9 @@ impl Writer {
             return Ok(false);
         }
         if self.stopped {
-            return self
-                .stop()
-                .map(|()| false)
-                .map_err(|e| crate::i18n::fmt("couldn't record which changes are missing. {error}", &[("error", &e.to_string())]));
+            return self.stop().map(|()| false).map_err(|e| {
+                crate::i18n::fmt("The record of which changes are missing couldn't be saved. {error}", &[("error", &e.to_string())])
+            });
         }
         self.append_inner(dir, bytes).map(|()| true).map_err(|error| {
             if let Err(gap) = self.stop() {
@@ -247,7 +245,7 @@ impl Writer {
         if size > FILE_BYTES.saturating_sub(self.bytes) {
             return Err(io::Error::other(tl!("the record of your changes is full").to_string()));
         }
-        let file = self.file.as_mut().ok_or_else(|| io::Error::other(tl!("couldn't open the record of your changes").to_string()))?;
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other(tl!("The record of your changes couldn't be opened.").to_string()))?;
         file.write_all(bytes)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
