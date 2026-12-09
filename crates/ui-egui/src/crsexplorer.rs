@@ -179,7 +179,8 @@ impl Key {
 }
 
 /// What the map has, for the window that chooses its system: the one in use, and the project's and the
-/// first layer's, each as the code and name the map would be drawn in, or why it can't be.
+/// first layer's, each as the code the map would be drawn in and the name of the system it comes from
+/// (a hover text), or why it can't be.
 #[derive(Clone, Default)]
 struct MapInput {
     current: String,
