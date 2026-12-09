@@ -976,6 +976,10 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
         && marks
             .iter()
             .all(|m| m.offset == 0.0 && m.level.unwrap_or(0) == 0 && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0));
+    if marks.len() > MAX_STROKES {
+        report.skipped(layer, format!("marker symbol layers past the first {MAX_STROKES}"));
+        marks.truncate(MAX_STROKES);
+    }
     let strokes = if alone { Vec::new() } else { marks.into_iter().map(LineStroke::clamped).collect() };
     Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new() }
 }

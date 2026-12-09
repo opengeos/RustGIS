@@ -4865,6 +4865,14 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
     assert_eq!((s.stroke_levels, levels), (Some(true), vec![Some(0), Some(1)]));
     assert!(!report.notes.iter().any(|n| n.text.contains("levels")), "{:?}", report.notes);
+    // More marker layers than a layer holds strokes: the first MAX_STROKES kept, the rest said.
+    let many: String = (0..=crate::symbology::MAX_STROKES).map(|i| marker(i as u8, "0,0,0,255", 2.0)).collect();
+    let mut report = Report::default();
+    let s = read_style(&qml("marker", &many), "Towns", &mut report).unwrap();
+    let kept: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    // The bottom ones, as QGIS draws them first.
+    assert_eq!(kept, (0..crate::symbology::MAX_STROKES as u8).map(Some).collect::<Vec<_>>());
+    assert!(report.notes.iter().any(|n| n.text.contains("marker symbol layers past the first")), "{:?}", report.notes);
     // Markers with no pass: all at pass 0, as QGIS reads them, so they draw a feature at a time.
     let unpassed = layers.replace(" pass=\"0\"", "").replace(" pass=\"1\"", "");
     let s = read_style(&qml("marker", &unpassed), "Towns", &mut Report::default()).unwrap();
