@@ -2418,12 +2418,15 @@ impl ConvertMark {
 
     pub(crate) fn hit(&self) {
         use std::sync::atomic::Ordering::Relaxed;
-        let looked = self.into.looked.load(Relaxed);
-        if self.noted.load(Relaxed) != looked && self.noted.swap(looked, Relaxed) != looked {
-            self.into.note(&self.key, &self.label);
+        let own_only = WORKER_OWN.try_with(std::cell::Cell::get).unwrap_or(false);
+        if !own_only {
+            let looked = self.into.looked.load(Relaxed);
+            if self.noted.load(Relaxed) != looked && self.noted.swap(looked, Relaxed) != looked {
+                self.into.note(&self.key, &self.label);
+            }
         }
         let _ = CONVERTED.try_with(|here| {
-            if std::sync::Arc::ptr_eq(here, &self.into) {
+            if !own_only && std::sync::Arc::ptr_eq(here, &self.into) {
                 return;
             }
             let looked = here.looked.load(Relaxed);
@@ -2443,6 +2446,27 @@ impl ConvertMark {
             }
         });
     }
+}
+
+thread_local! {
+    /// True while this thread is a background worker that hands back its own `take_approximated()`
+    /// (such as `ExportRun::run`), so a transformer created on the UI thread does not also note
+    /// into the UI thread's set.
+    static WORKER_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` on a background worker thread whose conversions belong to this thread's own
+/// [`take_approximated`] rather than the creating thread's set.
+pub fn on_worker<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = WORKER_OWN.try_with(|w| w.set(self.0));
+        }
+    }
+    let prev = WORKER_OWN.try_with(|w| w.replace(true)).unwrap_or(false);
+    let _reset = Reset(prev);
+    f()
 }
 
 /// The systems, by [`note_used`]'s key, that coordinates went through since this thread last
@@ -2643,8 +2667,9 @@ impl Transformer {
 
     /// Native coordinates to longitude/latitude.
     pub fn to_lonlat(&self, c: Coord) -> Option<Coord> {
+        let out = self.to_lonlat_unnoted(c);
         self.converted();
-        self.to_lonlat_unnoted(c)
+        out
     }
 
     /// [`Transformer::to_lonlat`], not noted ([`take_converted`]): for a check that keeps none of
@@ -2737,8 +2762,8 @@ impl Transformer {
                 if !c.is_finite() || c.y.abs() > 90.0 + 1e-9 {
                     return None;
                 }
-                self.converted();
                 let (x, y) = live.now().from_lonlat.transform(c.x, c.y).ok()?;
+                self.converted();
                 Coord::new(x, y)
             }
         };

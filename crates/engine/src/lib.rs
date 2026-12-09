@@ -4864,12 +4864,14 @@ impl Session {
 
     /// Moves every other map to the active map's centre and scale (View › Link Views).
     pub fn sync_linked_views(&mut self) {
-        let (c, scale, active) = (self.map().center_lonlat(), self.scale(), self.project.active_map);
+        let active_map = self.map();
+        let c = active_map.flat().unnoted().inverse(active_map.camera.center).unwrap_or(rustgis_geom::Coord::new(0.0, 0.0));
+        let (scale, active) = (self.scale(), self.project.active_map);
         for (i, m) in self.project.maps.iter_mut().enumerate() {
             if i == active || m.projection.is_globe() {
                 continue;
             }
-            if let Some(mc) = m.to_map(c) {
+            if let Some(mc) = m.flat().unnoted().forward_checked(c) {
                 m.camera.center = mc;
                 m.set_scale(scale);
             }
