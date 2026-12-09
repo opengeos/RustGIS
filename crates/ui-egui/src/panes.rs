@@ -3800,32 +3800,7 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 None => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if crate::widgets::primary_button(ui, tl!("Install Whitebox and GeoLibre tools"), true, vec2(0.0, 28.0)).clicked() {
-                        let st = std::sync::Arc::new(std::sync::Mutex::new(Install::default()));
-                        app.gp.install = Some(st.clone());
-                        app.gp.install_error = None;
-                        let ctx = ui.ctx().clone();
-                        let cancel = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel.clone();
-                        let spawned = std::thread::Builder::new().name("geolibre-install".into()).spawn(move || {
-                            let result = rustgis_engine::cmd::gp::install_geolibre_cancellable(
-                                &|done, total| {
-                                    if let Ok(mut s) = st.lock() {
-                                        s.done = done;
-                                        s.total = total;
-                                    }
-                                },
-                                &cancel,
-                            );
-                            if let Ok(mut s) = st.lock() {
-                                s.result = Some(result);
-                            }
-                            ctx.request_repaint();
-                        });
-                        if let Err(e) = spawned {
-                            app.gp.install = None;
-                            let error = Session::redacted(&e.to_string());
-                            app.gp.install_error = Some(error.as_str().to_string());
-                            app.session.notify_redacted(error, true);
-                        }
+                        start_geolibre_install(app, ui.ctx());
                     }
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
@@ -3863,6 +3838,64 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         },
     );
+}
+
+/// Starts installing the pinned GeoLibre runner on its own thread, which
+/// [`poll_geolibre_install`] collects: the card's Install button, and Update for a runner older
+/// than the pinned release ([`geolibre_outdated`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn start_geolibre_install(app: &mut RustGisApp, ctx: &egui::Context) {
+    let st = std::sync::Arc::new(std::sync::Mutex::new(Install::default()));
+    app.gp.install = Some(st.clone());
+    app.gp.install_error = None;
+    let ctx = ctx.clone();
+    let cancel = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel.clone();
+    let spawned = std::thread::Builder::new().name("geolibre-install".into()).spawn(move || {
+        let result = rustgis_engine::cmd::gp::install_geolibre_cancellable(
+            &|done, total| {
+                if let Ok(mut s) = st.lock() {
+                    s.done = done;
+                    s.total = total;
+                }
+            },
+            &cancel,
+        );
+        if let Ok(mut s) = st.lock() {
+            s.result = Some(result);
+        }
+        ctx.request_repaint();
+    });
+    if let Err(e) = spawned {
+        app.gp.install = None;
+        let error = Session::redacted(&e.to_string());
+        app.gp.install_error = Some(error.as_str().to_string());
+        app.session.notify_redacted(error, true);
+    }
+}
+
+/// That the GeoLibre runner in use is older than the release this RustGIS was built for (#4076),
+/// under the tools' heading, with Update, which installs the pinned release (the install's
+/// progress while it runs; a failure is said in a notice, by `poll_geolibre_install`). Update waits while a
+/// tool or model runs, which a runner switched under it would stop.
+#[cfg(not(target_arch = "wasm32"))]
+fn geolibre_outdated(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    // None under the layout tests, as `geolibre_status` says: what a machine has installed differs.
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+    if crate::i18n::pseudo::on() {
+        return;
+    }
+    let Some(note) = rustgis_engine::cmd::gp::geolibre_outdated() else { return };
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(note).size(11.0).color(t.red));
+    match &app.gp.install {
+        Some(install) => geolibre_install_progress(ui, install),
+        None => {
+            let running = app.gp.tool_run.is_some() || app.workflow.job.is_some();
+            if ui.add_enabled(!running, egui::Button::new(tl!("Update")).small()).clicked() {
+                start_geolibre_install(app, ui.ctx());
+            }
+        }
+    }
 }
 
 /// Why a GeoLibre runner that was found (or remembered from Locate…) isn't used, its version
@@ -4253,6 +4286,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     ui.label(egui::RichText::new(e).size(11.0).color(t.red));
                 }
                 geolibre_passed_over(app, ui, t, false);
+                #[cfg(not(target_arch = "wasm32"))]
+                geolibre_outdated(app, ui, t);
                 // As in GeoLibre's Processing menu: category › subcategory › tools
                 // (`GeoLibre › Terrain › Derivatives`; a tool without a subcategory sits
                 // directly in its category).
