@@ -2050,7 +2050,10 @@ fn atomic_write_at<T, E: From<std::io::Error>>(
     path: std::path::PathBuf,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
-    let (staged, value) = stage_at(path, 8 << 10, write)?;
+    // Owner-only while written: [`StagedWrite::commit`] gives it the destination's mode.
+    let (staged, mut out) = open_staged_with(path, 8 << 10, true)?;
+    let value = write(&mut out)?;
+    sync_staged(out)?;
     staged.commit()?;
     Ok(value)
 }
@@ -2069,11 +2072,33 @@ fn stage_at<T, E: From<std::io::Error>>(
 }
 
 fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
+    open_staged_with(path, buffer, false)
+}
+
+/// [`open_staged`]; `private` (for a write installed only by [`StagedWrite::commit`]) makes a
+/// file replacing another owner-only (0600) while it is written, as a long write leaves time for
+/// the destination's mode to be narrowed meanwhile, and `commit` gives it the mode it has then.
+fn open_staged_with(
+    path: std::path::PathBuf,
+    buffer: usize,
+    private: bool,
+) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
     #[cfg(unix)]
     let destination_permissions = destination_permissions(&path)?;
     let tmp = temp_beside(&path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(not(unix))]
+    let _ = private;
+    #[cfg(unix)]
+    let private = private && destination_permissions.is_some();
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     // Opened before the guard, so a name already taken is never removed.
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let file = options.open(&tmp)?;
     let staged = StagedWrite {
         path,
         tmp: Some(tmp),
@@ -2086,7 +2111,8 @@ fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(Stag
     // (0600) never becomes readable by others. On Windows a new file inherits its folder's access
     // rules, and copying a read-only flag would only make the rename fail.
     #[cfg(unix)]
-    if let Some(permissions) = &staged.destination_permissions
+    if !private
+        && let Some(permissions) = &staged.destination_permissions
         && file.metadata()?.permissions() != *permissions
     {
         // Mounts that cannot chmod need no syscall when the mode already matches.
@@ -2140,12 +2166,13 @@ impl StagedWrite {
         }
         if let Some(tmp) = &self.tmp {
             // A file written as it goes takes a while: a mode the destination was given meanwhile
-            // is the one installed, not the one copied at staging.
+            // is the one installed, not the one copied at staging. Mounts that can't chmod need no
+            // call when the staged file already has it.
             #[cfg(unix)]
-            if let Some(now) = destination_permissions(&self.path)?
-                && self.destination_permissions.as_ref() != Some(&now)
+            if let Some(mode) = destination_permissions(&self.path)?.or_else(|| self.destination_permissions.clone())
+                && std::fs::metadata(tmp)?.permissions() != mode
             {
-                std::fs::set_permissions(tmp, now)?;
+                std::fs::set_permissions(tmp, mode)?;
             }
             std::fs::rename(tmp, &self.path)?;
             self.tmp = None;
@@ -9535,6 +9562,9 @@ mod tests {
         std::fs::write(&path, b"old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         write_atomic_with(&path, |out| {
+            let staged = std::fs::read_dir(dir.path())?.flatten().find(|e| e.file_name() != "out.csv").map(|e| e.path());
+            let staged = staged.ok_or_else(|| std::io::Error::other("no staged file"))?;
+            assert_eq!(std::fs::metadata(staged)?.permissions().mode() & 0o777, 0o600, "owner-only while written");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
             out.write_all(b"new")
         })

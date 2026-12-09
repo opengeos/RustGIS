@@ -65,6 +65,7 @@ fn geojson(input: TextInput<'_>, out: &mut dyn std::io::Write) -> Result<usize> 
     Ok(0)
 }
 
+// `mut out` so `&mut out` can go to writers that take a sized `impl Write`.
 fn csv(input: TextInput<'_>, mut out: &mut dyn std::io::Write) -> Result<usize> {
     write_csv_of(input.ds, input.walk.rows(Some(input.tally)), input.crs, &mut out)?;
     Ok(0)
