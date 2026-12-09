@@ -553,7 +553,8 @@ fn show(
     }
     // Another dialog opened since the window did: its box is not the one that asked, though it may
     // share the name and keep drawing without a pass between.
-    let in_a_dialog = st.target.as_ref().is_some_and(|(salt, _)| box_is_in_a_dialog(salt));
+    // The map's own window stood where the Coordinate System dialog did: another dialog replaces it.
+    let in_a_dialog = st.map_mode || st.target.as_ref().is_some_and(|(salt, _)| box_is_in_a_dialog(salt));
     if st.open && in_a_dialog && *st.dialog.get_or_insert(dialogs_opened) != dialogs_opened {
         st.open = false;
     }
@@ -561,6 +562,9 @@ fn show(
         st.open = false;
     }
     if !st.open {
+        // Closed without Apply or Cancel (another dialog opened): it no longer reads the map each frame either.
+        st.map_mode = false;
+        st.map = None;
         store(ctx, st);
         return Actions::default();
     }
@@ -2387,6 +2391,16 @@ mod tests {
         h.get_by_label("Apply").click();
         h.run_steps(3);
         assert_eq!(h.state().session.map().projection.code(), "EPSG:3035");
+    }
+
+    #[test]
+    fn another_dialog_opening_closes_the_maps_window_as_it_replaced_the_old_dialog() {
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        assert!(load(&h.ctx).open);
+        h.state_mut().run("ui.dialog", serde_json::json!({"name": "projectProperties"})).unwrap();
+        h.run_steps(3);
+        assert!(!load(&h.ctx).open, "the window must not outlive its place");
+        assert!(!load(&h.ctx).map_mode);
     }
 
     #[test]
