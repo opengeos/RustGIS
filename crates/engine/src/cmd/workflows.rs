@@ -811,7 +811,8 @@ fn out_name(p: &Value, default: String) -> Result<String, String> {
 /// system rasters are made in, the cell size in that system's units or in degrees), and answers
 /// the whole environment with this computer's memory limits. A system and cell size given together
 /// are both checked before either is set. The extent is in longitude/latitude: four numbers that
-/// degrees can't hold are refused ([`rustgis_analysis::beyond_degrees`]).
+/// degrees can't hold are refused ([`rustgis_analysis::beyond_degrees`]); a view wider than a
+/// turn of longitude is the whole world's, and one panned past ±360 is moved by whole turns.
 fn environments(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(v) = p.get("extent") {
         let e = match v {
@@ -828,6 +829,19 @@ fn environments(s: &mut Session, p: &Value) -> CmdResult {
                     if let Some(x) = flat.inverse(c) {
                         ll.expand(x);
                     }
+                }
+                // The view can show the world repeated (#4071): wider than a turn of longitude it
+                // is the whole world's longitudes; panned past ±360 it is moved by whole turns,
+                // its centre to within ±180. Latitude stays within ±90, which an inverse may pass
+                // only by its rounding tolerance.
+                let (min_y, max_y) = (ll.min_y.max(-90.0), ll.max_y.min(90.0));
+                if ll.width() > 360.0 {
+                    ll = Extent::new(-180.0, min_y, 180.0, max_y);
+                } else if rustgis_analysis::beyond_degrees(&ll) {
+                    let turns = ((ll.min_x + ll.max_x) / 720.0).round() * 360.0;
+                    ll = Extent::new(ll.min_x - turns, min_y, ll.max_x - turns, max_y);
+                } else if !ll.is_empty() {
+                    ll = Extent::new(ll.min_x, min_y, ll.max_x, max_y);
                 }
                 Some(ll)
             }

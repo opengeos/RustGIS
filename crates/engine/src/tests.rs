@@ -65082,6 +65082,28 @@ fn interpolation_in_a_projected_coordinate_system() {
         assert!(!rustgis_analysis::beyond_degrees(&e) && e.contains(Coord::new(-90.0, 35.15)), "{extent}: {e:?}");
         surface(&mut s, json!({"layer": "wells_utm", "field": "depth", "crs": "EPSG:4326"}));
     }
+    // The view zoomed all the way out on a wide window spans more than a turn of longitude, the
+    // world repeated: it is set as the whole world's longitudes, which the Wizard takes.
+    let (size, res) = (s.view_size, s.map().camera.res);
+    s.view_size = (1600.0, 900.0);
+    s.map_mut().camera.res = rustgis_map::camera::MAX_RES;
+    let answer = s.run("gp.env", &json!({"extent": "view"})).unwrap();
+    let e = s.project.gp_env.extent.unwrap_or_else(|| panic!("view"));
+    assert!(!rustgis_analysis::beyond_degrees(&e) && (e.min_x, e.max_x) == (-180.0, 180.0), "{e:?}");
+    assert!(e.min_y >= -90.0 && e.max_y <= 90.0 && e.height() > 100.0, "{e:?}");
+    assert_eq!(answer["extent"], json!([-180.0, e.min_y, 180.0, e.max_y]), "the answer says what was set");
+    surface(&mut s, json!({"layer": "wells_utm", "field": "depth", "crs": "EPSG:4326", "cellSize": 2}));
+    // A view 200° wide panned into the world repeated, centred on 270° (-90°), is moved by a turn,
+    // not widened to the whole world.
+    let centre = s.map().camera.center;
+    s.map_mut().camera.center = Coord::new(1.5 * std::f64::consts::PI * rustgis_geom::MERCATOR_R, 0.0);
+    s.map_mut().camera.res = 200.0 / 360.0 * 2.0 * std::f64::consts::PI * rustgis_geom::MERCATOR_R / 1600.0;
+    s.run("gp.env", &json!({"extent": "view"})).unwrap();
+    let e = s.project.gp_env.extent.unwrap_or_else(|| panic!("panned view"));
+    assert!(!rustgis_analysis::beyond_degrees(&e), "{e:?}");
+    assert!((e.min_x + 190.0).abs() < 1e-6 && (e.max_x - 10.0).abs() < 1e-6, "{e:?}");
+    s.map_mut().camera.center = centre;
+    (s.view_size, s.map_mut().camera.res) = (size, res);
     s.run("gp.env", &json!({"extent": null})).unwrap();
 
     // A point Web Mercator can't hold is left out and counted; the others make the surface.
