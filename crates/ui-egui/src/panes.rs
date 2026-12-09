@@ -633,8 +633,8 @@ const BENEATH_ROOM: f32 = 3.0;
 /// the symbol's own pixels as the map and the layout's legends cast it. Its offset, spread and blur
 /// are each drawn at most [`BENEATH_ROOM`] points, so that it stays by the patch and shows however
 /// large it is. The shape is about the size [`patch_sized`] draws the symbol at: a size or width
-/// row's at its scale `k`. None for a raster or a wholly transparent layer, which the map draws
-/// without them.
+/// row's at its scale `k`. None for a raster or a layer itself wholly transparent, which the map
+/// draws without them (a group's transparency isn't looked at here).
 pub(crate) fn beneath_patch(p: &egui::Painter, r: Rect, s: &Symbol, l: &Layer, k: Option<f32>) {
     if l.is_raster() || l.opacity() <= 0.0 {
         return;

@@ -34,9 +34,10 @@ pub(super) fn swatch(
         } else {
             swatch_ink((x, y, w, h), gt, (s, strokes, fills), (across, ppp * k))
         };
-        say_past_row(l, b, ink, (lo, y, hi - lo, h), ppp * k);
         let mut capped = false;
         let cast = composited(pm, (lo, y, hi - lo, h), opacity, |c, (cl, ct)| {
+            // Said only of a row that shows, as its marks are.
+            say_past_row(l, b, ink, (lo, y, hi - lo, h), ppp * k);
             let cell = (x - cl, y - ct, w, h);
             if gt == GeometryType::Point {
                 draw_point(c, (x + w / 2.0 - cl, y + h / 2.0 - ct), s, strokes, ppp * k);
@@ -387,10 +388,11 @@ pub(super) fn point_swatch(
     composited(pm, (x, y, w, h), opacity, |c, (left, top)| draw_point(c, (cx - left, cy - top), s, strokes, ppp));
 }
 
-/// Draws by `draw` into a picture of the box (`x`, `y`, `w`, `h`), no larger than the page, and
-/// composites it as one at `opacity`, cut to the box. `draw` gets the picture and where its corner
-/// sits on the canvas, in pixels. A box wholly off the canvas isn't drawn. False when the picture
-/// couldn't be allocated, and nothing is drawn.
+/// Draws by `draw` into a picture of the box (`x`, `y`, `w`, `h`), no larger than the room the
+/// canvas leaves past its corner, and composites it as one at `opacity`, cut to the box. `draw`
+/// gets the picture and where its corner sits on the canvas, in pixels. A box wholly off the canvas,
+/// of no size or not finite isn't drawn, and needs no picture: true, as when it is drawn. False when
+/// the picture couldn't be allocated, and nothing is drawn.
 pub(super) fn composited(
     pm: &mut Canvas,
     (x, y, w, h): (f32, f32, f32, f32),
@@ -412,9 +414,9 @@ pub(super) fn composited(
     if cw == 0 || ch == 0 {
         return true;
     }
+    let Some(r) = Rect::from_xywh(x, y, w, h) else { return true };
     let Some(mut picture) = pm.sub(cw, ch) else { return false };
     draw(&mut picture, (left, top));
-    let Some(r) = Rect::from_xywh(x, y, w, h) else { return true };
     let clip = if picture.is_recording() {
         // A recording keeps what lies past its picture's edge, so it is cut here, at the box.
         Some(crate::vector::Clip { path: PathBuilder::from_rect(r), rule: FillRule::Winding, transform: Transform::identity() })

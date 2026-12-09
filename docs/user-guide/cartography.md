@@ -1314,8 +1314,8 @@ its row is drawn as far as the row reaches, and the export says so; a taller leg
 smaller offset may show it. The Layers pane, and a line layer's widths "In the legend" in the Style
 pane, draw both as a soft shape round each row's patch (a circle for a point, a band along a line, the
 patch's box for an area, whatever marks or fills it stacks), with its offset, spread and blur each
-drawn at most 3 points, so that it stays beside the patch; a layer that is wholly transparent
-shows neither.
+drawn at most 3 points, so that it stays beside the patch; a layer that is itself wholly
+transparent shows neither.
 
 ## Graphics
 

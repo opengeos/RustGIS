@@ -161,8 +161,9 @@ pub(super) fn draw(
             // Its markers' ink, which stands on the base.
             let tallest = block.iter().map(|(_, ink)| ink.height()).fold(0.0, f32::max) * ppp;
             let ink = Rect::from_ltrb(cx - widest / 2.0 + room, base - tallest, cx + widest / 2.0 - room, base);
-            say_past_row(l, b, ink, cut, ppp * k);
             let drawn = composited(pm, cut, opacity, |c, at| {
+                // Said only of a block that shows.
+                say_past_row(l, b, ink, cut, ppp * k);
                 markers(c, at);
                 cast_beneath(c, l, b, ppp * k);
             });
