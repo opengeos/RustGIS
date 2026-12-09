@@ -2602,11 +2602,17 @@ impl Transformer {
 
     /// Native coordinates to longitude/latitude.
     pub fn to_lonlat(&self, c: Coord) -> Option<Coord> {
+        self.converted();
+        self.to_lonlat_unnoted(c)
+    }
+
+    /// [`Transformer::to_lonlat`], not noted ([`take_converted`]): for a check that keeps none of
+    /// the places (a reader's count of those it can't give in longitude/latitude).
+    pub(crate) fn to_lonlat_unnoted(&self, c: Coord) -> Option<Coord> {
         let out = match &self.kind {
             Kind::LonLat => c,
             Kind::Merc => merc_to_lonlat(c),
             Kind::Terrio(live) => {
-                self.converted();
                 let t = live.now();
                 // A latitude past a pole is no place (terrio-crs would fold it back to one): past
                 // 90°, in the system's unit (100 grads).

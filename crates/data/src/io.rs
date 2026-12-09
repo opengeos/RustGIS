@@ -2488,7 +2488,8 @@ pub(crate) fn is_epsg_or_crs84_name(name: &str) -> bool {
 pub(crate) fn places_lonlat_extent(g: &Geometry, t: &crate::raster::Transformer) -> Option<rustgis_geom::Extent> {
     let mut ok = true;
     let mut e = rustgis_geom::Extent::EMPTY;
-    g.for_each_coord(|c: Coord| match t.to_lonlat(c).filter(|l| l.is_finite()) {
+    // A check, none kept: not a missing grid's loss ([`crate::raster::Transformer::to_lonlat_unnoted`]).
+    g.for_each_coord(|c: Coord| match t.to_lonlat_unnoted(c).filter(|l| l.is_finite()) {
         Some(l) => e.expand(l),
         None => ok = false,
     });

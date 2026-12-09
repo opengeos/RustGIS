@@ -8614,9 +8614,10 @@ fn a_missing_datum_grid_is_a_loss_of_each_command_converting_through_it() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The same for data added (a file read in a system without its grid) and for a tool run in the
-/// background, whose conversions run on its own thread and are said by `gp.finish` applying it:
-/// the second through the same system gets the short line; a clean system gets none.
+/// Data added in a system without its grid is said in full once and, read in its own system, not
+/// again; a tool run in the background, whose conversions run on its own thread, is said by
+/// `gp.finish` applying it: the second through the same system gets the short line. A clean
+/// system gets none.
 #[test]
 fn a_missing_datum_grid_is_a_loss_of_each_add_and_background_tool_converting_through_it() {
     use crate::cmd::gp::{tool_complete, tool_start};
@@ -8641,8 +8642,8 @@ fn a_missing_datum_grid_is_a_loss_of_each_add_and_background_tool_converting_thr
     };
     let first = add(&mut s, "sites.csv", "nad27", "longitude", "latitude", "EPSG:4267");
     assert!(first.len() == 1 && first[0].starts_with("EPSG:4267: "), "{first:?}");
-    let second = add(&mut s, "sites.csv", "again", "longitude", "latitude", "EPSG:4267");
-    assert!(second.len() == 1 && second[0].starts_with("1 coordinate system placed this data"), "{second:?}");
+    // Read again: its places are only checked in longitude/latitude, not converted, so not again.
+    assert_eq!(add(&mut s, "sites.csv", "again", "longitude", "latitude", "EPSG:4267"), Vec::<String>::new());
     assert_eq!(add(&mut s, "utm.csv", "utm", "x", "y", "EPSG:32617"), Vec::<String>::new());
     let tool = |s: &mut Session, crs: &str| {
         let run = tool_start(s, "idwInterpolation", &json!({"input": "nad27", "field": "v", "pixelSize": 2000.0, "crs": crs})).unwrap();
