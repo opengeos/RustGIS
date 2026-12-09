@@ -209,6 +209,13 @@ fn classes_switched_off_read_back_and_are_required() {
     let styler = layer.styler(None);
     assert_eq!((0..3).map(|r| styler.switched_off(r)).collect::<Vec<_>>(), [false, true, false]);
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["point-clusters", "classes-switched-off"]));
+    // A saved style keeping them requires it too: an older reader would apply it with them grouped.
+    let renderer = fixture.maps[0].layers[0].renderer.clone();
     fixture.maps[0].layers[0].renderer.clear_off();
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["point-clusters"]));
+    let labels = fixture.maps[0].layers[0].labels.clone();
+    let style =
+        crate::project::StyleItem { name: "Off".into(), geometry: rustgis_data::GeometryType::Point, renderer, labels, transparency: 0.0 };
+    fixture.styles.push(style);
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["point-clusters", "classes-switched-off"]));
 }
