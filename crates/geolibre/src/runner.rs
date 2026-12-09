@@ -32,7 +32,8 @@ pub fn download_url() -> String {
     format!("https://github.com/opengeos/geolibre-rust/releases/tag/v{RELEASE}")
 }
 
-/// The environment variable that names the runner, ahead of every other place.
+/// The environment variable that names the runner, ahead of every place but a runner chosen
+/// (Locate…, or the one Update or Install picks, which the desktop remembers).
 pub const ENV: &str = "RUSTGIS_GEOLIBRE";
 
 pub(crate) fn exe_name() -> &'static str {
@@ -129,13 +130,14 @@ pub fn older_than_release(version: &str) -> Option<String> {
 }
 
 /// [`older_than_release`] for the runner `exe`, saying too when it is the one [`ENV`] (`named`)
-/// names: that comes ahead of the installed runner, so installing again doesn't replace it on the
-/// next start.
+/// names: that comes ahead of the installed runner wherever no choice is remembered (the
+/// desktop remembers the one Update, Install or Locate… picks, and restores it ahead of [`ENV`]),
+/// so installing again from the command line doesn't replace it on the next start.
 fn older_note(exe: &Path, version: &str, named: Option<&Path>) -> Option<String> {
     let note = older_than_release(version)?;
     Some(if named == Some(exe) {
         format!(
-            "{note} It is the runner {ENV} names, which is used ahead of the installed one: point {ENV} at a newer runner, or unset it."
+            "{note} It is the runner {ENV} names, which comes ahead of the installed one where no runner is remembered (the command line, Python, MCP, or the desktop once the runner it remembers is gone): there, point {ENV} at a newer runner, or unset it."
         )
     } else {
         note
@@ -666,7 +668,7 @@ mod portable_tests {
         assert_eq!(
             named,
             format!(
-                "{note} It is the runner {ENV} names, which is used ahead of the installed one: point {ENV} at a newer runner, or unset it."
+                "{note} It is the runner {ENV} names, which comes ahead of the installed one where no runner is remembered (the command line, Python, MCP, or the desktop once the runner it remembers is gone): there, point {ENV} at a newer runner, or unset it."
             )
         );
         assert_eq!(older_once_in(&Mutex::new(None), a, older, Some(b)).as_ref(), Some(&note), "another runner named there");
