@@ -185,7 +185,11 @@ pub(super) fn swatch_ink(
         .filter_map(|st| {
             let (c, w) = st.resolve(s);
             let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
-            if st.markers.is_some() {
+            if let Some(m) = &st.markers {
+                // Marks the map skips (no colour, no outline) put no ink.
+                if !crate::line_markers::shows(m, c, w) {
+                    return None;
+                }
                 let r = crate::line_markers::reach(std::slice::from_ref(st), w) * wppp;
                 return Rect::from_ltrb(b.left() - r, b.top() - r, b.right() + r, b.bottom() + r);
             }

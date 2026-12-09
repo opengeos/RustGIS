@@ -314,6 +314,26 @@ fn a_block_of_nested_sizes_says_its_shadow_past_it_only_when_it_shows() {
     assert!(said(Rgba::rgb(255, 0, 0).with_alpha(0)).is_empty());
 }
 
+/// A line's stack of marks with ink casts its shadow past its row and says so; one whose marks
+/// draw nothing (a clear colour, no outline) casts none and says nothing.
+#[test]
+fn a_line_of_marks_says_its_shadow_past_its_row_only_when_they_show() {
+    use rustgis_map::{LineMarkers, LineStroke};
+    let said = |color: Rgba| {
+        let marks = LineMarkers { size: 4.0, interval: 4.0, outline: None, ..LineMarkers::default() };
+        let map = shape_legend_map(GeometryType::Polyline, |l| {
+            l.line_strokes = vec![LineStroke { color: Some(color), width: Some(1.0), markers: Some(marks), ..LineStroke::default() }];
+            (l.name, l.shadow) = ("Trails".into(), Some(black_shadow(100.0)));
+        });
+        let _ = crate::approximations::take();
+        drawn(&map, opts(true), false);
+        crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect::<Vec<_>>()
+    };
+    let past = "Trails: its drop shadow's offset moves it mostly outside its legend rows, so a row shows only part of it or none; a taller legend patch or a smaller offset may show it";
+    assert_eq!(said(Rgba::rgb(200, 0, 0)), [(Some(rustgis_data::loss::LossCode::DroppedEffect), past.to_string())]);
+    assert!(said(Rgba::rgb(200, 0, 0).with_alpha(0)).is_empty());
+}
+
 /// A line swatch with more marks than a stroke draws (#4079) says so with a glow on, as without
 /// one; with as many as it draws, it says nothing.
 #[test]
