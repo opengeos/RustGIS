@@ -850,7 +850,8 @@ metres given without `crs`; the error says to set `crs` to the extent's projecte
 environment's extent is in longitude and latitude (a layer's or the full extent is converted to
 them) and is held to the same limits: Environments refuses four numbers past them; a view
 showing the world repeated is taken as the whole world's longitudes when it is wider than a turn,
-or moved by whole turns when it is panned past ±360; and the
+or cut at ±360 when it is panned past them (the tools compare longitudes without wrapping at
+±180, so a view from 170 to 370 holds the features at 170 to 180, not those at -180 to -170); and the
 Geostatistical Wizard refuses an extent past them however it was set (one saved in an older
 project, for example), asking to set it again. A layer whose coordinates don't match its system,
 such as metres read as degrees, can give one too, and its points land in the wrong place wherever
