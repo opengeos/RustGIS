@@ -366,8 +366,9 @@ impl DisplacedGroups {
     /// [`ClusterGroups::add`] does: each point that joins another is left out of `rows`, to be
     /// drawn displaced. `grouped` says whether a row is grouped (not one whose class is switched
     /// off: [`rustgis_map::Renderer::switched_off`]), `style` its symbol, marks, turn and the size
-    /// it is laid out by (its symbol's in the view shown), read only for a row the grouping has
-    /// room for, `selected` whether it is selected. Returns the rows left out, ascending.
+    /// it is laid out by (its symbol's in the view shown), read only for a row the grouping still
+    /// has room for a point for, `selected` whether it is selected. Returns the rows left out,
+    /// ascending.
     pub fn add(
         &mut self,
         geoms: &[Option<&Geometry>],
