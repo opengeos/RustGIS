@@ -667,7 +667,13 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
     }
     // A partly or wholly clear one fades its fill, not the outline RustGIS draws; it keeps its
     // place among the displaced points, as QGIS's does whatever its opacity.
-    if alpha < 1.0 {
+    if alpha <= 0.0 {
+        note(
+            NoteKind::Approximated,
+            "its point displacement centre symbol, wholly clear: its place kept and its outline drawn opaque (QGIS draws nothing there)"
+                .into(),
+        );
+    } else if alpha < 1.0 {
         note(
             NoteKind::Approximated,
             format!(

@@ -4705,7 +4705,11 @@ fn point_cluster_and_displacement_renderers_are_read() {
     let st = read_style(&format!("{clear}name=\"centerSymbol\"{centre}"), "points", &mut report).unwrap();
     // Its place kept, its fill clear, its outline (drawn opaque) noted.
     assert_eq!(st.displacement.unwrap().centre.map(|c| c.a()), Some(0), "{:?}", texts(&report));
-    assert!(texts(&report).iter().any(|t| t.contains("centre symbol's opacity of 0, given to its fill only")), "{:?}", texts(&report));
+    assert!(
+        texts(&report).iter().any(|t| t.contains("centre symbol, wholly clear: its place kept and its outline drawn opaque")),
+        "{:?}",
+        texts(&report)
+    );
     // A centre with no outline: drawn outlined dark grey, noted.
     let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();
     let (head, centre) = text.split_once("name=\"centerSymbol\"").unwrap();
