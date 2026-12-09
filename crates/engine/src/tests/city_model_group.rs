@@ -59,8 +59,7 @@ fn a_cityjson_model_of_several_layers_is_one_group() {
     assert_eq!(s.map().groups[0].id, r["group"].as_u64().unwrap() as u32);
     assert_eq!(s.map().layers.len(), 2);
     assert!(s.map().layers.iter().all(|l| s.map().group_of(l.id).is_some_and(|g| g.name == "town")));
-    // Top first, as the map draws them: the order the layers had loose, the last added on top (so
-    // that a polygon never covers the model's points).
+    // Top first, as the map draws them: the order the layers had loose, the last added on top.
     assert_eq!(members(&s, 0), ["town Road", "town Bridge"]);
 }
 
@@ -103,14 +102,40 @@ fn a_long_file_name_is_cut_for_the_group_and_said() {
 }
 
 #[test]
-fn a_full_map_refuses_the_model_before_adding_any_layer() {
+fn a_full_map_adds_the_model_loose_and_says_so() {
     let mut s = Session::new(Project::default());
     for i in 0..rustgis_map::MAX_GROUPS {
         s.map_mut().add_group(rustgis_map::LayerGroup::new(format!("g{i}")));
     }
-    let e = s.run("layer.addDataText", &json!({"fileName": "m.city.json", "text": cityjson(&["Bridge", "Road"])})).unwrap_err();
-    assert!(e.contains("groups"), "{e}");
-    assert!(s.map().layers.is_empty(), "no layer is left loose");
+    let mark = s.notice_mark();
+    s.run("layer.addDataText", &json!({"fileName": "m.city.json", "text": cityjson(&["Bridge", "Road"])})).unwrap();
+    assert_eq!(s.map().groups.len(), rustgis_map::MAX_GROUPS, "no group past the limit");
+    assert_eq!(s.map().layers.len(), 2, "the layers are added loose");
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.contains("without a group") && n.text.contains('1')), "{said:?}");
+}
+
+#[test]
+fn a_zip_past_the_group_limit_groups_what_fits_and_adds_the_rest_loose() {
+    let path = zip(
+        "limit",
+        &[
+            ("a.city.json", cityjson(&["Bridge", "Road"])),
+            ("b.city.json", cityjson(&["Bridge", "Road"])),
+            ("c.city.json", cityjson(&["Bridge", "Road"])),
+        ],
+    );
+    let mut s = Session::new(Project::default());
+    for i in 0..rustgis_map::MAX_GROUPS - 1 {
+        s.map_mut().add_group(rustgis_map::LayerGroup::new(format!("g{i}")));
+    }
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!(s.map().groups.len(), rustgis_map::MAX_GROUPS);
+    assert_eq!(s.map().layers.len(), 6);
+    assert_eq!(s.map().layers.iter().filter(|l| s.map().group_of(l.id).is_none()).count(), 4);
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("2 city models")), "{:?}", s.notices_since(mark));
+    remove_test_dir(&path);
 }
 
 #[test]
@@ -292,4 +317,11 @@ fn long_group_names_in_a_zip_are_said_once_with_their_count() {
     assert_eq!(cuts.len(), 1, "{cuts:?}");
     assert!(cuts[0].text.contains(" 2 "), "{cuts:?}");
     remove_test_dir(&path);
+}
+
+#[test]
+fn a_city_gml_named_dot_city_dot_gml_is_named_without_the_city() {
+    let mut s = Session::new(Project::default());
+    add_text(&mut s, "Delft.city.gml", &citygml());
+    assert_eq!(s.map().groups[0].name, "Delft");
 }

@@ -228,7 +228,8 @@ pub fn city_model_group_name(file_name: &str) -> String {
     let stem = if crate::cityjson::is_cityjson_name(leaf) {
         leaf.get(..leaf.len() - ".city.json".len())
     } else {
-        leaf.rsplit_once('.').map(|(s, _)| s)
+        // `Delft.city.gml` is Delft's model, as `Delft.city.json` is.
+        leaf.rsplit_once('.').map(|(s, _)| s.strip_suffix(".city").filter(|c| !c.is_empty()).unwrap_or(s))
     };
     // A file named only by its extension keeps it as the name.
     stem.filter(|s| !s.is_empty()).unwrap_or(leaf).to_string()

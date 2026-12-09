@@ -3596,20 +3596,36 @@ fn add_reads(
         }
     }
     reads.sort_by_key(|r| stack_rank(r.dataset.geometry_type));
-    // A city model that gives two or more layers goes in a group of its own (#4135), the map's
-    // limit checked before any layer is added so none is left loose.
+    // A city model that gives two or more layers goes in a group of its own (#4135). One pass over
+    // the reads: only the layers drawn count (a type with no geometry comes in as a table), and the
+    // models that don't fit under the map's group limit are added loose, said below.
     let mut models: Vec<(String, Vec<u32>)> = Vec::new();
-    for g in reads.iter().filter_map(|r| r.group.as_deref()) {
-        if !models.iter().any(|(m, _)| m == g) {
-            models.push((g.to_string(), Vec::new()));
+    {
+        let mut slot: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut drawn: Vec<usize> = Vec::new();
+        for r in &reads {
+            let Some(g) = r.group.as_deref() else { continue };
+            let at = *slot.entry(g).or_insert_with(|| {
+                models.push((g.to_string(), Vec::new()));
+                drawn.push(0);
+                models.len() - 1
+            });
+            drawn[at] += usize::from(r.dataset.geometry_type != GeometryType::None);
         }
+        let mut kept = drawn.into_iter();
+        models.retain(|_| kept.next().is_some_and(|n| n > 1));
     }
-    // Only the layers drawn count: a type with no geometry comes in as a table, not a layer.
-    let drawn = |g: &str| reads.iter().filter(|r| r.group.as_deref() == Some(g) && r.dataset.geometry_type != GeometryType::None).count();
-    models.retain(|(g, _)| drawn(g) > 1);
-    if s.map().groups.len() + models.len() > rustgis_map::MAX_GROUPS {
-        return Err(format!("a map holds at most {} groups", rustgis_map::MAX_GROUPS));
+    let room = rustgis_map::MAX_GROUPS.saturating_sub(s.map().groups.len());
+    let ungrouped = models.len().saturating_sub(room);
+    models.truncate(room);
+    if ungrouped > 0 {
+        let what = if ungrouped == 1 { "city model" } else { "city models" };
+        s.notify(
+            format!("{file_name}: {ungrouped} {what} added without a group: a map holds at most {} groups", rustgis_map::MAX_GROUPS),
+            false,
+        );
     }
+    let slot: std::collections::HashMap<String, usize> = models.iter().enumerate().map(|(i, (m, _))| (m.clone(), i)).collect();
     let mut q = p.clone();
     // A name given names the group of a model added by itself; a zip's goes to its first layer.
     let group_name = ps(p, "name")
@@ -3631,8 +3647,8 @@ fn add_reads(
             Ok(r) => {
                 if let Some(id) = r.get("layer").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok()) {
                     apply_styles(s, id, &styles);
-                    if let Some((_, ids)) = models.iter_mut().find(|(m, _)| group.as_deref() == Some(m)) {
-                        ids.push(id);
+                    if let Some(at) = group.as_deref().and_then(|g| slot.get(g)) {
+                        models[*at].1.push(id);
                     }
                 }
                 // A standalone table isn't drawn, so it frames nothing.
@@ -3661,25 +3677,22 @@ fn add_reads(
         s.notify(format!("{file_name}: {f}"), true);
     }
     let mut groups: Vec<u32> = Vec::new();
-    let most = MAX_LAYER_NAME;
     let mut cut = 0usize;
     for (model, mut ids) in models {
         // Only one layer got in (the others failed, said above): loose, with the name given.
         if let ([id], Some(name)) = (ids.as_slice(), &group_name) {
-            let unique = unique_name(s, &name.chars().take(most).collect::<String>());
+            let (name, was_cut) = cut_name(name);
+            let unique = unique_name(s, &name);
             if let Some(layer) = s.map_mut().layer_mut(*id) {
                 layer.name = unique;
             }
-            cut += usize::from(name.chars().count() > most);
+            cut += usize::from(was_cut);
         }
         if ids.len() < 2 {
             continue;
         }
-        let mut title = group_name.clone().unwrap_or_else(|| rustgis_data::io::city_model_group_name(&model));
-        if title.chars().count() > most {
-            title = format!("{}\u{2026}", title.chars().take(most - 1).collect::<String>());
-            cut += 1;
-        }
+        let (title, was_cut) = cut_name(&group_name.clone().unwrap_or_else(|| rustgis_data::io::city_model_group_name(&model)));
+        cut += usize::from(was_cut);
         // Top first, as the map draws them (the layers went in bottom first).
         ids.reverse();
         let mut group = rustgis_map::LayerGroup::new(title);
@@ -3687,7 +3700,7 @@ fn add_reads(
         groups.push(s.map_mut().add_group(group));
     }
     if cut > 0 {
-        let note = format!("{file_name}: {cut} group or layer name(s) cut to {most} characters");
+        let note = format!("{file_name}: {cut} group or layer name(s) cut to {MAX_LAYER_NAME} characters");
         s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
     }
     let layers: Vec<Value> = added.iter().filter_map(|r| r.get("layer").cloned()).collect();
@@ -5389,6 +5402,15 @@ pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &
         );
     }
     Ok(json!({"layer": ids.first(), "layers": ids, "features": features, "streamed": streamed}))
+}
+
+/// A name cut to [`MAX_LAYER_NAME`] characters, its last one an ellipsis, and whether it was cut
+/// (as a PDF's group name is; `layer.rename` refuses a longer one instead, #1817).
+fn cut_name(name: &str) -> (String, bool) {
+    if name.chars().count() <= MAX_LAYER_NAME {
+        return (name.to_string(), false);
+    }
+    (format!("{}\u{2026}", name.chars().take(MAX_LAYER_NAME - 1).collect::<String>()), true)
 }
 
 fn unique_name(s: &Session, base: &str) -> String {
