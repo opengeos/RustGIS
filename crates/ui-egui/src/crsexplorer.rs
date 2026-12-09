@@ -1115,8 +1115,10 @@ fn is_in_use(current: &str, code: &str) -> bool {
 /// Whether `query` is written as a definition rather than words to search: PROJ parameters
 /// (`albers +lat_1=30 +lat_2=40`) or a Vietnamese province alias (`vn2000:hanoi`, `VN2000/Đà Nẵng`).
 fn is_a_definition(query: &str) -> bool {
-    // A `=` alone is a word in a name; a PROJ definition carries `+` (`+proj=merc`, `albers +lat_1=30`).
-    query.contains('+') || rustgis_engine::map::projection::resolve_vn2000_alias(query).is_some()
+    // A `+` or an `=` alone is a word in a name (`C++`, `A + B`); a PROJ definition has a `+key=value` word
+    // (`+proj=merc`, `albers +lat_1=30`).
+    query.split_whitespace().any(|w| w.starts_with('+') && w.contains('='))
+        || rustgis_engine::map::projection::resolve_vn2000_alias(query).is_some()
 }
 
 /// Whether `query` is written as a code or a definition, to be taken as typed, not words to search.
@@ -2453,7 +2455,7 @@ mod tests {
     #[test]
     fn words_with_a_colon_or_an_equals_sign_only_search() {
         let mut h = map_window("mercator", vec2(1400.0, 900.0));
-        for words in ["utm zone: 33", "name = lambert", "NAD83: Texas"] {
+        for words in ["utm zone: 33", "name = lambert", "NAD83: Texas", "C++", "A + B", "lambert + conic"] {
             search_map(&mut h, words);
             assert_eq!(load(&h.ctx).selected.as_deref(), Some("mercator"), "{words}: the card stays on the map's system");
             assert!(typed_check(words).is_none(), "{words}: words, not a code");
@@ -2465,6 +2467,8 @@ mod tests {
         assert!(typed_check("vn2000:hanoi").is_some());
         assert!(typed_check("esri:102033").is_some());
         assert!(typed_check("albers +lat_1=30 +lat_2=40").is_some());
+        assert!(typed_check("+proj=merc +lon_0=10").is_some());
+        assert!(typed_check("robinson +lon_0=150").is_some());
     }
 
     #[test]
