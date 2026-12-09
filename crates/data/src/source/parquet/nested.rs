@@ -249,9 +249,11 @@ fn kind(c: &ColumnDescPtr) -> std::result::Result<Kind, String> {
     if clock_kind(c).is_some() {
         return refused("times of day");
     }
+    if decimal_scale(c).is_some() {
+        return refused("decimals");
+    }
     match c.physical_type() {
         Physical::BOOLEAN => Ok(Kind::Bool),
-        Physical::INT32 | Physical::INT64 if decimal_scale(c).is_some() => refused("decimals"),
         Physical::INT32 | Physical::INT64 => {
             use ConvertedType as C;
             let unsigned = matches!(c.logical_type_ref(), Some(LogicalType::Integer(t)) if !t.is_signed)
@@ -301,25 +303,28 @@ impl Leaf {
         let max_def = desc.max_def_level();
         let mut levels = Levels::default();
         let pace = Pace { watch: None };
+        let place = format!("row group {}, column '{name}'", budget.group);
         macro_rules! read {
             ($r:ident, $slots:ident) => {
-                Slots::$slots(read_column_levels(&mut $r, take, max_def, &pace, None, &mut |_| Ok(()), Some(&mut levels))?)
+                Slots::$slots(read_column_levels(&mut $r, take, max_def, &pace, Some(&place), &mut |_| Ok(()), Some(&mut levels))?)
             };
         }
         let slots = match read_binary(rg, col, take, budget, |b| crate::memory::allocation_block(text_len(b)), Some(&mut levels))? {
             Some(text) => Slots::Text(text),
-            None => match column_reader_within(rg, col, budget.limit).map(|(reader, note)| {
+            None => {
+                let (reader, note) = column_reader_within(rg, col, budget.limit)?;
                 // The levels of its pages are held against what the budget has left.
                 note.left.store(budget.left.get(), std::sync::atomic::Ordering::Relaxed);
-                reader
-            })? {
-                ColumnReader::BoolColumnReader(mut r) => read!(r, Bool),
-                ColumnReader::Int32ColumnReader(mut r) => read!(r, I32),
-                ColumnReader::Int64ColumnReader(mut r) => read!(r, I64),
-                ColumnReader::FloatColumnReader(mut r) => read!(r, F32),
-                ColumnReader::DoubleColumnReader(mut r) => read!(r, F64),
-                _ => return Err(DataError::Format(format!("GeoParquet: column '{name}' can't be read as JSON text"))),
-            },
+                levels.note = Some(note);
+                match reader {
+                    ColumnReader::BoolColumnReader(mut r) => read!(r, Bool),
+                    ColumnReader::Int32ColumnReader(mut r) => read!(r, I32),
+                    ColumnReader::Int64ColumnReader(mut r) => read!(r, I64),
+                    ColumnReader::FloatColumnReader(mut r) => read!(r, F32),
+                    ColumnReader::DoubleColumnReader(mut r) => read!(r, F64),
+                    _ => return Err(DataError::Format(format!("GeoParquet: column '{name}' can't be read as JSON text"))),
+                }
+            }
         };
         // The levels and the value slots, held until the rows are written.
         budget.charge(levels.defs.len().saturating_mul(NESTED_LEVEL_BYTES), &name)?;
@@ -434,7 +439,7 @@ impl Rows<'_> {
     }
 
     fn scalar(&mut self, i: usize, out: &mut String) -> Result<()> {
-        let name = self.name;
+        let (name, budget) = (self.name, self.budget);
         let Some(leaf) = self.leaves.get_mut(i) else { return Err(broken(name)) };
         let at = leaf.at;
         leaf.at += 1;
@@ -448,7 +453,22 @@ impl Rows<'_> {
             Slots::F64(v) => {
                 v.get(at).map(|f| f.map(|f| push_float(out, f, serde_json::Number::from_f64(f).map(|n| n.to_string()).unwrap_or_default())))
             }
-            Slots::Text(v) => v.get(at).map(|b| b.as_ref().map(|b| push_text(out, &String::from_utf8_lossy(b.data())))),
+            Slots::Text(v) => match v.get(at) {
+                Some(Some(b)) => {
+                    // Escaped, a value can take six times its bytes: refused before it is written
+                    // past what the budget has left.
+                    let text = String::from_utf8_lossy(b.data());
+                    let len = out.len().saturating_add(escaped_len(&text));
+                    if len as u64 > budget.left.get() {
+                        return Err(budget.refusal(name, len as u64));
+                    }
+                    out.reserve(len.saturating_sub(out.len()));
+                    push_text(out, &text);
+                    Some(Some(()))
+                }
+                Some(None) => Some(None),
+                None => None,
+            },
         };
         match written {
             Some(Some(())) => Ok(()),
@@ -474,6 +494,19 @@ fn push_float(out: &mut String, f: f64, finite: String) {
         f if f > 0.0 => out.push_str("\"Infinity\""),
         _ => out.push_str("\"-Infinity\""),
     }
+}
+
+/// The bytes [`push_text`] writes for `s`.
+fn escaped_len(s: &str) -> usize {
+    let inner: usize = s
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' | '\n' | '\r' | '\t' => 2,
+            c if u32::from(c) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum();
+    inner.saturating_add(2)
 }
 
 /// `s` as a JSON string.
@@ -657,7 +690,8 @@ mod tests {
         assert_eq!(col("vals"), [text(r#"[0.1,"NaN"]"#), text(r#"["Infinity"]"#), text("[]")]);
         assert_eq!(col("counts"), [text("[4000000000]"), Value::Null, text("[]")]);
         // The text is JSON.
-        for v in col("names").iter().chain(&col("nums")).chain(&col("tags")) {
+        let all = ["names", "names.common", "levels", "tags", "nums", "vals", "counts"].map(col);
+        for v in all.iter().flatten() {
             if let Value::Text(t) = v {
                 serde_json::from_str::<serde_json::Value>(t).unwrap();
             }
@@ -718,8 +752,9 @@ mod tests {
         let refused = format!(
             "2 columns asked for were left out: blob ({blob} holds binary values), {inner} (inside the list levels: ask for the list)"
         );
-        assert!(notes.contains(&refused.as_str()), "{notes:?}");
-        assert!(notes.contains(&"1 column asked for isn't in the file: nope"), "{notes:?}");
+        let left = "5 columns of types RustGIS has no field for were left out: names (struct), tags (list), nums (list), vals (list), counts (list)";
+        // Nothing for the geometry, and `blob` said once, with why.
+        assert_eq!(notes, [refused.as_str(), "1 column asked for isn't in the file: nope", left]);
         // Past the first 64.
         let many: Vec<String> = (0..65).map(|i| format!("c{i}")).collect();
         let paths: Vec<&str> = many.iter().map(String::as_str).collect();
@@ -757,27 +792,35 @@ mod tests {
         assert_eq!(column(&fields, &batch.features, "names"), [text(&names), text(r#"{"primary":null,"common":null}"#), Value::Null]);
     }
 
-    /// Two points with older lists: a LIST group whose repeated field is the element
-    /// (`["a","b"]`, null) and a repeated column without a group (`bare`, one list a row).
-    fn legacy_file(bare: &[Vec<i32>; 2]) -> Vec<u8> {
+    /// A point a row of `bare` (x = 0, 1, …) with older lists: a LIST group whose repeated field
+    /// is the element (`["a","b"]`, then nulls) and a repeated column without a group (`bare`),
+    /// in data pages of about 16 kB.
+    fn legacy_file(bare: &[Vec<i32>]) -> Vec<u8> {
         use ::parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
         let message = "message schema { required binary geometry; optional group tags (LIST) { repeated binary array (UTF8); } repeated int32 bare; }";
         let schema = Arc::new(::parquet::schema::parser::parse_message_type(message).unwrap());
         let geo = r#"{"version":"1.0.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#;
         let props = ::parquet::file::properties::WriterProperties::builder()
             .set_key_value_metadata(Some(vec![::parquet::file::metadata::KeyValue::new("geo".to_string(), geo.to_string())]))
+            .set_data_page_size_limit(16 << 10)
+            .set_write_batch_size(256)
+            .set_dictionary_enabled(false)
             .build();
         let mut out = Vec::new();
         let mut w = ::parquet::file::writer::SerializedFileWriter::new(&mut out, schema, Arc::new(props)).unwrap();
         let mut rg = w.next_row_group().unwrap();
         let wkbs: Vec<ByteArray> =
-            (0..2).map(|i| ByteArray::from(wkb::encode(&Geometry::Point(Coord { x: f64::from(i), y: 0.0 })))).collect();
+            (0..bare.len()).map(|i| ByteArray::from(wkb::encode(&Geometry::Point(Coord { x: i as f64, y: 0.0 })))).collect();
         let mut col = rg.next_column().unwrap().unwrap();
         col.typed::<ByteArrayType>().write_batch(&wkbs, None, None).unwrap();
         col.close().unwrap();
         let mut col = rg.next_column().unwrap().unwrap();
         col.typed::<ByteArrayType>()
-            .write_batch(&[ByteArray::from("a"), ByteArray::from("b")], Some(&[2, 2, 0]), Some(&[0, 1, 0]))
+            .write_batch(
+                &[ByteArray::from("a"), ByteArray::from("b")],
+                Some(&[[2, 2].as_slice(), &vec![0; bare.len() - 1]].concat()),
+                Some(&[[0, 1].as_slice(), &vec![0; bare.len() - 1]].concat()),
+            )
             .unwrap();
         col.close().unwrap();
         let (mut values, mut defs, mut reps) = (Vec::new(), Vec::new(), Vec::new());
@@ -817,6 +860,48 @@ mod tests {
             .with_columns(&["bare"])
             .with_decoded_bytes(1 << 20);
         let err = src.read(&ALL).unwrap_err().to_string();
-        assert!(err.contains("levels take") && err.contains("budget has left"), "{err}");
+        assert!(err.contains("the levels of its pages take") && err.contains("budget has left"), "{err}");
+    }
+
+    #[test]
+    fn long_lists_in_rows_passed_over_hold_nothing() {
+        // 200 rows of 1,000 levels (8 MB were they held) over many pages, then the row the extent
+        // takes: the pages only skipped aren't held, so it is read within a 1 MB budget.
+        let mut bare: Vec<Vec<i32>> = vec![(0..1000).collect(); 200];
+        bare.push(vec![7]);
+        let src = ParquetSource::open_bytes(legacy_file(&bare), "t").unwrap().with_columns(&["bare"]).with_decoded_bytes(1 << 20);
+        let fields = src.info().fields.clone();
+        let batch = src.read(&Request { extent: Some(Extent::new(199.5, -1.0, 200.5, 1.0)), limit: 100, own: None }).unwrap();
+        assert_eq!(column(&fields, &batch.features, "bare"), [text("[7]")]);
+    }
+
+    #[test]
+    fn escaped_text_past_the_budget_is_refused() {
+        // 100 kB of control characters, read as 100 kB, would be 600 kB of JSON text.
+        let field = Field::new("t", DataType::Utf8, true);
+        let inner = Arc::new(arrow_array::StringArray::from(vec![Some("\u{1}".repeat(100 << 10))])) as ArrayRef;
+        let point = wkb::encode(&Geometry::Point(Coord { x: 0.0, y: 0.0 }));
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(BinaryArray::from(vec![point.as_slice()])),
+            Arc::new(StructArray::new(vec![Arc::new(field)].into(), vec![inner], None)),
+        ];
+        let s_type = cols.get(1).map(|c| c.data_type().clone()).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("geometry", DataType::Binary, false), Field::new("s", s_type, true)]));
+        let geo = r#"{"version":"1.0.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#;
+        let props = ::parquet::file::properties::WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![::parquet::file::metadata::KeyValue::new("geo".to_string(), geo.to_string())]))
+            .build();
+        let mut bytes = Vec::new();
+        let mut w = ::parquet::arrow::ArrowWriter::try_new(&mut bytes, schema.clone(), Some(props)).unwrap();
+        w.write(&RecordBatch::try_new(schema, cols).unwrap()).unwrap();
+        w.close().unwrap();
+        let read =
+            |budget| ParquetSource::open_bytes(bytes.clone(), "t").unwrap().with_columns(&["s"]).with_decoded_bytes(budget).read(&ALL);
+        let err = read(400 << 10).unwrap_err().to_string();
+        assert!(err.contains("decoded-column budget") && err.contains("'s'"), "{err}");
+        let fields = vec![crate::Field::new("s".to_string(), crate::FieldType::Text)];
+        let whole = read(2 << 20).unwrap();
+        let expected = format!(r#"{{"t":"{}"}}"#, r"\u0001".repeat(100 << 10));
+        assert_eq!(column(&fields, &whole.features, "s"), [text(&expected)]);
     }
 }

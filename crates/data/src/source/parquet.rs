@@ -270,6 +270,7 @@ impl ParquetSource {
         }
         let past: Vec<(String, String)> =
             paths.iter().skip(MAX_COLUMNS).map(|p| (p.to_string(), format!("past the first {MAX_COLUMNS}"))).collect();
+        self.left_out.retain(|(name, _)| !past.iter().any(|(p, _)| p == name));
         refused.extend(past);
         if let Some(note) = super::columns_note(&refused, ["asked for was left out", "asked for were left out"]) {
             self.info.notes.push(note);
@@ -1666,6 +1667,23 @@ struct PageNote {
     /// The bytes the levels of a column inside a list take as its pages are read
     /// ([`NESTED_LEVEL_BYTES`] each), held against `left`.
     levels: std::sync::atomic::AtomicU64,
+    /// A `skip_records` call is passing over rows: the levels of a page it fetches aren't kept.
+    skipping: std::sync::atomic::AtomicBool,
+    /// The levels of the page such a call fetched last, held once a read takes from it.
+    pending: std::sync::atomic::AtomicU64,
+}
+
+impl PageNote {
+    /// Holds `bytes` more of levels against what the budget has left, or says why not.
+    fn hold(&self, bytes: u64) -> std::result::Result<(), String> {
+        let total = self.levels.load(Ordering::Relaxed).saturating_add(bytes);
+        let left = self.left.load(Ordering::Relaxed);
+        if total > left {
+            return Err(format!("the levels of its pages take {total} bytes, more than the {left} the decoded-column budget has left"));
+        }
+        self.levels.store(total, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 /// [`PageNote::skip_left`] when no skip is passing over whole pages.
@@ -1682,6 +1700,8 @@ impl Default for PageNote {
             stopped: Default::default(),
             left: std::sync::atomic::AtomicU64::new(u64::MAX),
             levels: Default::default(),
+            skipping: Default::default(),
+            pending: Default::default(),
         }
     }
 }
@@ -1859,7 +1879,8 @@ impl CheckedPages {
     /// Refuses a data page of a column inside a list whose levels, with those of the pages before it,
     /// take more than the read has left: the crate decodes a whole list's levels in one call, and a
     /// few bytes of run-length levels can hold billions. A column not repeated has one level a row,
-    /// which its reads bound already.
+    /// which its reads bound already. A page a skip fetches keeps no levels: it is held only if a
+    /// read then takes from it ([`PageNote::pending`]).
     fn check_level_count(&self, page: &parquet::column::page::Page) -> parquet::errors::Result<()> {
         use parquet::column::page::Page;
         let (Page::DataPage { num_values, .. } | Page::DataPageV2 { num_values, .. }) = page else { return Ok(()) };
@@ -1867,15 +1888,12 @@ impl CheckedPages {
             return Ok(());
         }
         let bytes = u64::from(*num_values).saturating_mul(NESTED_LEVEL_BYTES as u64);
-        let total = self.note.levels.load(Ordering::Relaxed).saturating_add(bytes);
-        let left = self.note.left.load(Ordering::Relaxed);
-        if total > left {
-            return Err(parquet::errors::ParquetError::General(format!(
-                "a page's {num_values} levels take {bytes} bytes, more than the {left} the decoded-column budget has left"
-            )));
+        if self.note.skipping.load(Ordering::Relaxed) {
+            self.note.pending.store(bytes, Ordering::Relaxed);
+            return Ok(());
         }
-        self.note.levels.store(total, Ordering::Relaxed);
-        Ok(())
+        self.note.pending.store(0, Ordering::Relaxed);
+        self.note.hold(bytes).map_err(parquet::errors::ParquetError::General)
     }
 
     fn check_levels(&self, page: &parquet::column::page::Page) -> parquet::errors::Result<()> {
@@ -2577,6 +2595,8 @@ const NESTED_LEVEL_BYTES: usize = 4 * size_of::<i16>() + size_of::<Option<ByteAr
 struct Levels {
     defs: Vec<i16>,
     reps: Vec<i16>,
+    /// The column's pages' note, whose levels are held as a read takes them.
+    note: Option<Arc<PageNote>>,
 }
 
 /// [`read_column_with`], with `levels` given: one slot per level read (`None` where the value is
@@ -2614,7 +2634,15 @@ fn read_column_levels<T: PqType>(
                 let asked = pace.skip(left);
                 #[cfg(test)]
                 LARGEST_SKIP.with(|largest| largest.set(largest.get().max(asked)));
-                let (skipped, stopped) = pace.skipped(place, r.skip_records(asked))?;
+                let note = levels.as_deref().and_then(|l| l.note.clone());
+                if let Some(note) = &note {
+                    note.skipping.store(true, Ordering::Relaxed);
+                }
+                let result = r.skip_records(asked);
+                if let Some(note) = &note {
+                    note.skipping.store(false, Ordering::Relaxed);
+                }
+                let (skipped, stopped) = pace.skipped(place, result)?;
                 pace.used(skipped);
                 left = left.saturating_sub(skipped);
                 if skipped < asked && !stopped {
@@ -2628,6 +2656,10 @@ fn read_column_levels<T: PqType>(
             defs.clear();
             reps.clear();
             values.clear();
+            // A page a skip fetched and this read takes from is held now.
+            if let Some(note) = levels.as_deref().and_then(|l| l.note.as_deref()) {
+                note.hold(note.pending.swap(0, Ordering::Relaxed)).map_err(|e| err_in(place, parquet::errors::ParquetError::General(e)))?;
+            }
             let rep_out = if levels.is_some() { Some(&mut reps) } else { None };
             let (records, _, read) =
                 r.read_records(pace.take(left), Some(&mut defs), rep_out, &mut values).map_err(|e| err_in(place, e))?;
@@ -2911,6 +2943,10 @@ fn read_binary(
     let name = chunk.column_path().string();
     let (reader, note) = column_reader_within(rg, col, budget.limit)?;
     let ColumnReader::ByteArrayColumnReader(mut r) = reader else { return Ok(None) };
+    let mut levels = levels;
+    if let Some(l) = levels.as_deref_mut() {
+        l.note = Some(note.clone());
+    }
     // DELTA_LENGTH_BYTE_ARRAY pages are paced too: the decoder makes an array of a page's count
     // when it is fetched, which must see what the values before it were charged.
     let delta = chunk.encodings().any(|e| matches!(e, Encoding::DELTA_BYTE_ARRAY | Encoding::DELTA_LENGTH_BYTE_ARRAY));
