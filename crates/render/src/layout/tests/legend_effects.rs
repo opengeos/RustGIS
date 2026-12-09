@@ -249,25 +249,34 @@ fn a_glowing_swatch_with_marks_left_out_is_said() {
         "Lines outside any layer: 1 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all",
     ];
     assert_eq!(said(100_000.0, (10.0, 10.0)), capped);
-    // Partly past the left edge: said. Past the right edge, or wholly off the canvas: nothing.
+    // Partly past the left edge, more marks than the cap still showing: said. Mostly past the right
+    // edge, fewer than the cap showing, or wholly off the canvas: nothing.
     assert_eq!(said(100_000.0, (-20.0, 10.0)), capped);
     for at in [(150.0, 10.0), (-200.0, 10.0), (10.0, 50.0)] {
         assert!(said(100_000.0, at).is_empty(), "{at:?}");
     }
 }
 
-/// A row wholly off the canvas says nothing of its shadow, however far it moves it.
+/// A row wholly off the canvas says nothing of its shadow moved mostly past it; one on the canvas,
+/// or partly on it, says it.
 #[test]
 fn a_row_off_the_canvas_says_nothing_of_its_shadow() {
-    let map = red_polygon(|l| l.shadow = Some(black_shadow(9.0)));
+    let map = red_polygon(|l| (l.name, l.shadow) = ("Parks".into(), Some(black_shadow(9.0))));
     let l = map.layers.first().unwrap();
     let s = l.symbol(0);
     let said = |at: (f32, f32)| {
         let mut pm = Canvas::new(200, 40).unwrap();
         let across = PatchSize { width: 16.0, height: 9.0, shape: rustgis_map::layout::LegendPatchShape::Rectangle };
         let _ = crate::approximations::take();
-        swatch(&mut pm, (at.0, at.1, 16.0, 15.0), l, (&s, &[], &[]), 1.0, 1e6, (1.0, across, (0.0, 6.0)));
-        crate::approximations::take().len()
+        swatch(&mut pm, (at.0, at.1, 16.0, 15.0), l, (&s, &[], &[]), 1.0, 1.0, (1.0, across, (0.0, 6.0)));
+        crate::approximations::take().into_iter().map(|n| n.text).collect::<Vec<_>>()
     };
-    assert_eq!((said((10.0, 10.0)), said((10.0, 50.0)), said((-40.0, 10.0))), (1, 0, 0));
+    let past = [
+        "Parks: its drop shadow's offset moves it mostly outside its legend rows, so a row shows only part of it or none; a taller legend patch or a smaller offset may show it",
+    ];
+    assert_eq!(said((10.0, 10.0)), past);
+    assert_eq!(said((-10.0, 10.0)), past, "partly on the canvas");
+    for at in [(10.0, 50.0), (-40.0, 10.0)] {
+        assert!(said(at).is_empty(), "{at:?}");
+    }
 }
