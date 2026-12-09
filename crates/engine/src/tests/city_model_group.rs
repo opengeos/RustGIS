@@ -343,3 +343,26 @@ fn a_model_added_as_bytes_with_or_without_a_crs_is_one_group() {
         assert_eq!(s.map().groups[0].name, "town");
     }
 }
+
+#[test]
+fn points_are_listed_before_polygons_in_a_mixed_model() {
+    let mut model: Value = serde_json::from_str(&cityjson(&["Bridge", "Road"])).unwrap();
+    model["CityObjects"]["o1"]["geometry"] = json!([{"type": "MultiPoint", "lod": "1", "boundaries": [0]}]);
+    let mut s = Session::new(Project::default());
+    add_text(&mut s, "town.city.json", &model.to_string());
+    assert_eq!(s.map().groups.len(), 1);
+    let kinds: Vec<_> = s.map().groups[0].children.iter().map(|id| s.map().layer(*id).unwrap().dataset.geometry_type).collect();
+    assert_eq!(kinds, [rustgis_data::GeometryType::Point, rustgis_data::GeometryType::Polygon], "points over polygons");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backslash_in_a_unix_file_name_stays_in_the_group_name() {
+    // A file of that name on disk (the text and bytes routes take a backslash for a separator, as
+    // a browser's or Windows's name has it).
+    let file = model_file("backslash", "north\\district.city.json", &cityjson(&["Bridge", "Road"]));
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": file})).unwrap();
+    assert_eq!(s.map().groups[0].name, "north\\district");
+    remove_test_dir(&file);
+}

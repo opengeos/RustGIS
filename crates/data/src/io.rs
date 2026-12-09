@@ -224,7 +224,8 @@ pub struct LayerRead {
 /// The name of the group a city model's layers go in: its file's, without `.city.json` or its
 /// extension, and without the folders of a zip member.
 pub fn city_model_group_name(file_name: &str) -> String {
-    let leaf = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    // The host's own path grammar: a backslash is a separator on Windows only; a zip member's separator is `/`.
+    let leaf = Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or(file_name);
     let stem = if crate::cityjson::is_cityjson_name(leaf) {
         leaf.get(..leaf.len() - ".city.json".len())
     } else {

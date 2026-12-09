@@ -3667,11 +3667,18 @@ fn add_reads(
         s.notify(format!("{file_name}: {f}"), true);
     }
     if ungrouped > 0 {
-        let what = if ungrouped == 1 { "city model" } else { "city models" };
-        s.notify(
-            format!("{file_name}: {ungrouped} {what} added without a group: a map holds at most {} groups", rustgis_map::MAX_GROUPS),
-            false,
-        );
+        use crate::notice_text::NoticeText;
+        let template = if ungrouped == 1 {
+            "{file_name}: {count} city model added without a group: a map holds at most {max} groups"
+        } else {
+            "{file_name}: {count} city models added without a group: a map holds at most {max} groups"
+        };
+        let args = [
+            ("file_name", file_name.to_string().into()),
+            ("count", ungrouped.to_string().into()),
+            ("max", rustgis_map::MAX_GROUPS.to_string().into()),
+        ];
+        s.notify_text(NoticeText::format(template, args), false);
     }
     let mut groups: Vec<u32> = Vec::new();
     let mut cut = 0usize;
@@ -3699,8 +3706,15 @@ fn add_reads(
         groups.push(s.map_mut().add_group(group));
     }
     if cut > 0 {
-        let note = format!("{file_name}: {cut} group or layer name(s) cut to {MAX_LAYER_NAME} characters");
-        s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
+        use crate::notice_text::NoticeText;
+        let template = if cut == 1 {
+            "{file_name}: {count} group or layer name cut to {max} characters"
+        } else {
+            "{file_name}: {count} group or layer names cut to {max} characters"
+        };
+        let args =
+            [("file_name", file_name.to_string().into()), ("count", cut.to_string().into()), ("max", MAX_LAYER_NAME.to_string().into())];
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedCut, NoticeText::format(template, args));
     }
     let layers: Vec<Value> = added.iter().filter_map(|r| r.get("layer").cloned()).collect();
     let tables: Vec<Value> = added.iter().filter_map(|r| r.get("table").cloned()).collect();
