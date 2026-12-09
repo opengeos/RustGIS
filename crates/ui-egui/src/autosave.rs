@@ -725,6 +725,8 @@ fn finish_replay(app: &mut RustGisApp) {
         Ok((mut replay, offset, save_as)) => {
             use crate::i18n::fmt;
             let used_saved_file = job.offered.file_stamp.is_some();
+            // Restored from an earlier autosave: the newer changes recorded on the saved file are left out.
+            let fell_back = app.autosave.offer_fallback_from.is_some();
             if let Some(store) = &app.services.recovery {
                 if let Some(source) = &app.autosave.offer_fallback_from {
                     store.retire_restored_source(source);
@@ -761,6 +763,10 @@ fn finish_replay(app: &mut RustGisApp) {
                 };
                 app.session.notify_recovery_stopped(notice);
                 app.autosave.replay_summary = Some(shown);
+            } else if fell_back {
+                app.session
+                    .notify_recovery_stopped(tl!("Changes made after the last autosave weren't restored. Do them again.").to_string());
+                app.autosave.replay_summary = Some(tl!("Changes made after the last autosave are missing. Do them again.").to_string());
             }
             // A saved file that changed during replay needs a full copy of the restored work.
             if (!used_saved_file || save_as)
@@ -793,15 +799,21 @@ fn project_file_message(about: &Recovery, issue: FileRestoreIssue) -> String {
     let file = about.path.as_deref().map(recovery_filename).unwrap_or_default();
     let args = &[("file", file.as_str())];
     match (issue.error, issue.can_restore) {
-        (StampedReadError::Unavailable, true) => fmt("RustGIS couldn't open {file}, so your changes will open as a separate copy.", args),
+        (StampedReadError::Unavailable, true) => {
+            fmt("RustGIS couldn't open {file}, so your changes up to the last autosave will open as a separate copy.", args)
+        }
         (StampedReadError::Unavailable, false) => fmt("These changes can't be restored because {file} can't be opened.", args),
-        (StampedReadError::Changed, true) => fmt("{file} was changed since, so your changes will open as a separate copy.", args),
+        (StampedReadError::Changed, true) => {
+            fmt("{file} was changed since, so your changes up to the last autosave will open as a separate copy.", args)
+        }
         (StampedReadError::Changed, false) => fmt("These changes can't be restored because {file} was changed since.", args),
         (StampedReadError::Unverifiable, true) => {
-            fmt("This version of RustGIS can't check {file}, so your changes will open as a separate copy.", args)
+            fmt("This version of RustGIS can't check {file}, so your changes up to the last autosave will open as a separate copy.", args)
         }
         (StampedReadError::Unverifiable, false) => fmt("This version of RustGIS can't check {file} to restore these changes.", args),
-        (StampedReadError::TooLarge, true) => fmt("{file} is too large to open here, so your changes will open as a separate copy.", args),
+        (StampedReadError::TooLarge, true) => {
+            fmt("{file} is too large to open here, so your changes up to the last autosave will open as a separate copy.", args)
+        }
         (StampedReadError::TooLarge, false) => fmt("{file} is too large to open on this computer.", args),
         (StampedReadError::Cancelled, _) => tl!("Restoring was cancelled.").to_string(),
     }
@@ -2640,11 +2652,11 @@ mod folder {
                 let expected_message = match problem {
                     "changed" => {
                         std::fs::write(&path, "changed").unwrap();
-                        Some("Survey.rgis was changed since, so your changes will open as a separate copy.")
+                        Some("Survey.rgis was changed since, so your changes up to the last autosave will open as a separate copy.")
                     }
                     "unreadable" => {
                         std::fs::remove_file(&path).unwrap();
-                        Some("RustGIS couldn't open Survey.rgis, so your changes will open as a separate copy.")
+                        Some("RustGIS couldn't open Survey.rgis, so your changes up to the last autosave will open as a separate copy.")
                     }
                     _ => {
                         let modified = path.metadata().unwrap().modified().unwrap();
@@ -2675,8 +2687,15 @@ mod folder {
                 if unrelated_copy {
                     expected_notices.push("More unsaved changes will be offered next time RustGIS starts.");
                 }
+                expected_notices.push("Changes made after the last autosave weren't restored. Do them again.");
                 let notices = app.session.notices_since(notices_before).iter().map(|notice| notice.text.as_str()).collect::<Vec<_>>();
                 assert_eq!(notices, expected_notices);
+                let lost = app.session.notices_since(notices_before).iter().filter(|n| n.loss().is_some()).count();
+                assert_eq!(lost, 1, "the newer changes left out are a counted loss");
+                assert_eq!(
+                    app.autosave.replay_summary.as_deref(),
+                    Some("Changes made after the last autosave are missing. Do them again.")
+                );
                 let store = app.services.recovery.as_ref().unwrap();
                 store.flush();
                 assert_eq!(store.waiting(), usize::from(unrelated_copy));

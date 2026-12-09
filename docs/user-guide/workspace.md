@@ -102,8 +102,9 @@ Saving, opening or starting another project, and choosing **Don't Save** when yo
 The first edit after opening or saving a project starts recovery right away. For a saved
 desktop project, RustGIS can use the project file itself and keep just the changes. This lets
 it restore edits even when it cannot make a full recovery copy. If the file has changed or
-can't be opened, **Restore** uses an autosave if one is available. The project opens with
-**(recovered)** in its name. **Save** asks where to write it. If no autosave is available,
+can't be opened, **Restore** uses the last autosave if one is available. Changes made after
+that autosave are missing, and RustGIS says so. The project opens with **(recovered)** in its
+name. **Save** asks where to write it. If no autosave is available,
 the dialog offers **Discard** and **Later**. While you're still editing, RustGIS can switch
 to a full recovery copy if it sees that the original file is no longer available.
 
