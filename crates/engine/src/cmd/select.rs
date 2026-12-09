@@ -640,6 +640,11 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     };
     // Said whichever layer is reported: a WMS layer whose request reaches past it is never asked.
     let refused = if web { info::refused(s, lon, lat, picked) } else { None };
+    let mut raster_notices = if matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
+        super::raster::extent_unknown_notices(s, keep, |i| !first_layer || place(rustgis_map::Drawn::Layer(i)) < top.unwrap_or(usize::MAX))
+    } else {
+        Vec::new()
+    };
     let out = (|| -> CmdResult {
         let mut out = match results.first().cloned() {
             Some(first) => first,
@@ -655,8 +660,15 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
             None => match if matches!(mode, PopupMode::Topmost | PopupMode::Visible) { None } else { super::raster::identify(s, lon, lat) }
             {
                 Some(pixel) => pixel,
-                None if asks.is_empty() => return Ok(Value::Null),
-                None => json!({}),
+                None => {
+                    if !matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
+                        raster_notices = super::raster::extent_unknown_notices(s, |_| true, |_| true);
+                    }
+                    if asks.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    json!({})
+                }
             },
         };
         if let Value::Object(o) = &mut out {
@@ -672,6 +684,9 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     })();
     // A WMS layer whose request reaches past it isn't asked, and says so.
     if let Some(notice) = refused {
+        s.notify(notice, false);
+    }
+    for notice in raster_notices {
         s.notify(notice, false);
     }
     out

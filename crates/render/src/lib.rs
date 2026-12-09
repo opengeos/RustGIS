@@ -11978,7 +11978,12 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
             return None;
         }
         let water_drawn = terrain.water.as_ref().is_some_and(|water| {
-            let shore = map.layer_by_name(&water.layer).filter(|_| water.shore > 0.0).map(|layer| layer.id);
+            let Some(water_layer) =
+                map.layer_by_name(&water.layer).filter(|l| l.geometry_type() == rustgis_data::GeometryType::Polygon && !l.is_streamed())
+            else {
+                return false;
+            };
+            let shore = (water.shore > 0.0).then_some(water_layer.id);
             drawn.clone().any(|layer| {
                 shore == Some(layer.id)
                     || layer.raster.as_ref().is_some_and(|r| matches!(r.style.renderer, rustgis_map::RasterRenderer::ShadedRelief { .. }))
@@ -12081,6 +12086,11 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     let mut r = complete_passes(map, view, record, failed_source, env);
     if let Some(r) = &mut r {
         for (id, error) in overview_errors {
+            // `complete_passes` polls every raster before drawing each pass, so a callback that
+            // was already ready (or landed before the last pass) was installed and used by `r`.
+            if map.layer(id).and_then(|l| l.raster.as_ref()).is_some_and(|raster| raster.data.is_some()) {
+                continue;
+            }
             if !r.tile_errors.contains(&error) {
                 r.tile_errors.push(error.clone());
             }
@@ -18314,6 +18324,86 @@ mod tests {
         finish.take().unwrap()(Ok((raster, false)));
         assert!(export_overviews(&mut map, &view, true).is_empty());
         assert!(map.layer(bed).unwrap().raster.as_ref().unwrap().data.is_some());
+    }
+
+    /// A flat export requires a hidden terrain DEM for water shore heights only when `terrain.water`
+    /// resolves to a usable polygon layer: removing the water layer drops that dependency even while
+    /// a `ShadedRelief` raster is drawn, while a hidden water layer still keeps it.
+    #[test]
+    fn flat_export_ignores_hidden_dem_when_water_layer_was_removed() {
+        let mut map = hill_map();
+        let raster = map.layer_by_name("dem").unwrap().raster.as_ref().unwrap().data.as_deref().unwrap().clone();
+        let relief = map.add_raster("relief", rustgis_map::RasterLayer::from_path(raster, "relief.tif"));
+        map.layer_mut(relief).unwrap().raster.as_mut().unwrap().style.renderer = rustgis_map::RasterRenderer::ShadedRelief {
+            band: 0,
+            ramp: None,
+            azimuth: 315.0,
+            altitude: 45.0,
+            z_factor: 1.0,
+            shadow: 0.0,
+            sky: 0.0,
+            texture: 0.0,
+            fill: 0.0,
+            rock: None,
+            ambient: None,
+            balanced: false,
+            shadow_softness: None,
+            aerial: 0.0,
+            terrain_type: 0.0,
+            flats: None,
+            generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
+        };
+        let dem = map.layer_by_name("dem").unwrap().id;
+        map.layer_mut(dem).unwrap().visible = false;
+        let dem_rl = map.layer_mut(dem).unwrap().raster.as_mut().unwrap();
+        dem_rl.data = None;
+        dem_rl.error = Some("cancelled".into());
+        map.view.terrain = Some(rustgis_map::view::Terrain {
+            source: rustgis_map::view::TerrainSource::Layer("dem".into()),
+            exaggeration: 1.0,
+            block: None,
+            water: Some(rustgis_map::view::TerrainWater { layer: "lakes".into(), level: None, glint: 0.0, shore: 0.0 }),
+        });
+        let flat = View {
+            width: 160.0,
+            height: 120.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 600.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        assert!(export_overviews(&mut map, &flat, false).is_empty(), "removed water layer must not require hidden DEM");
+        let mut lakes = Dataset::new("lakes", GeometryType::Polygon, vec![]);
+        let ring = vec![Coord::new(-1.0, -1.0), Coord::new(1.0, -1.0), Coord::new(1.0, 1.0), Coord::new(-1.0, 1.0), Coord::new(-1.0, -1.0)];
+        lakes.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        let lakes = map.add_dataset(lakes);
+        map.layer_mut(lakes).unwrap().visible = false;
+        let said = export_overviews(&mut map, &flat, false);
+        assert!(said.iter().any(|(id, why)| *id == dem && why.contains("cancelled")), "{said:?}");
+    }
+
+    /// With waiting disabled (`without_shadow_wait`), a hidden mask whose overview callback already
+    /// completed before `render_drawing` is polled and installed before the frame draws; the export
+    /// must not treat that frame as partial.
+    #[test]
+    fn render_drawing_without_wait_clears_overview_error_when_callback_lands_before_draw() {
+        let (mut map, target, view) = masked_blocks(true);
+        let mask = map.layer_by_name("r").unwrap().id;
+        let raster = map.layer(mask).unwrap().raster.as_ref().unwrap().data.as_deref().unwrap().clone();
+        map.layer_mut(target).unwrap().raster_mask =
+            Some(rustgis_map::effects::ValueMask { raster: "r".into(), min: None, max: None, inside: true, feather: 0.0 });
+        let mut finish = None;
+        map.layer_mut(mask).unwrap().raster =
+            Some(rustgis_map::RasterLayer::opening_tiled("mask.tif".into(), raster.clone(), false, |done| finish = Some(done)));
+        map.layer_mut(mask).unwrap().visible = false;
+        // Callback finishes before `render_drawing`, leaving `data` uninstalled until `prepare_sources` polls it.
+        finish.take().unwrap()(Ok((raster, false)));
+        assert!(map.layer(mask).unwrap().raster.as_ref().unwrap().data.is_none());
+        let drawn = without_shadow_wait(|| render_drawing(&mut map, &view));
+        assert!(drawn.is_ok(), "{:?}", drawn.err());
+        assert!(map.layer(mask).unwrap().raster.as_ref().unwrap().data.is_some());
     }
 
     /// A masked-out block whose middle is just below the view's edge, its walls rising into view,

@@ -3145,6 +3145,35 @@ pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::La
     if first { pixels.take(1).collect() } else { pixels.collect() }
 }
 
+/// Notices for visible in-place rasters whose overview failed or is unavailable before any header
+/// landed (so their extent is unknown and Identify cannot tell whether the point falls inside
+/// them). `above` lets topmost mode skip layers drawn below an already-found hit.
+pub(super) fn extent_unknown_notices(
+    s: &Session,
+    keep: impl Fn(&rustgis_map::Layer) -> bool,
+    above: impl Fn(usize) -> bool,
+) -> Vec<String> {
+    let scale = s.scale();
+    let map = s.map();
+    map.draw_order()
+        .into_iter()
+        .filter_map(|d| match d {
+            rustgis_map::Drawn::Layer(i) => Some((i, map.layers.get(i)?)),
+            rustgis_map::Drawn::Tile(_) => None,
+        })
+        .filter(|(i, l)| l.is_raster() && keep(l) && map.draws_at(l, scale) && above(*i))
+        .filter_map(|(_, l)| {
+            let layer = l.raster.as_ref()?;
+            if layer.reads_in_place() && layer.data.is_none() && !layer.is_reading() && layer.drawing_grid().is_none() {
+                let reason = layer.error.as_deref().unwrap_or("its overview is unavailable");
+                Some(format!("{}: {reason}; its extent is unknown, so Identify skipped it", l.name))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Binds the primary raster and optional actual like raster without copying pixel data.
 fn stretch_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let s = input;
@@ -3503,6 +3532,26 @@ mod tests {
             cog::forget_local_file(name);
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    /// A remote COG whose overview failed before any header landed has no extent for Identify to
+    /// test, so Identify emits a notice explaining why it skipped the layer instead of staying silent.
+    #[test]
+    fn identify_notifies_when_remote_cog_failed_without_extent() {
+        let mut s = Session::new(crate::Project::default());
+        let mut layer = RasterLayer::unread_in_place("https://failed-cog.invalid/dem.tif");
+        layer.error = Some("remote overview failed".into());
+        assert!(layer.data.is_none() && !layer.is_reading() && layer.drawing_grid().is_none());
+        s.map_mut().add_raster("remote", layer);
+        let result = s.run("identify", &json!({"lon": 0.0, "lat": 0.0, "mode": "topmost", "defer": true})).unwrap();
+        assert!(result.is_null(), "{result}");
+        assert!(
+            s.notices
+                .iter()
+                .any(|n| n.text.contains("remote") && n.text.contains("remote overview failed") && n.text.contains("extent is unknown")),
+            "{:?}",
+            s.notices
+        );
     }
 
     /// A preview whose overview is cancelled says what reading its header lost (here a sidecar's
