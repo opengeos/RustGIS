@@ -29,10 +29,10 @@ pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report)
     // Classes switched off are kept only where they matter: in a point cluster or displacement
     // renderer, which leaves them out of its groups. Elsewhere a switched-off class draws
     // nothing either way, and the project needn't require what an older RustGIS can't read.
-    if !matches!(r.attribute("type"), Some("pointCluster" | "pointDisplacement")) {
-        if let Some(renderer) = style.renderer.as_mut() {
-            renderer.clear_off();
-        }
+    if !matches!(r.attribute("type"), Some("pointCluster" | "pointDisplacement"))
+        && let Some(renderer) = style.renderer.as_mut()
+    {
+        renderer.clear_off();
     }
 }
 
