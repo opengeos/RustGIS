@@ -126,8 +126,8 @@ named source or a calculation from the data.
   least as large as the largest value. Set bar length to available length × value ÷ scale
   maximum. For columns, set `h` to that length and `y` to baseline minus `h`. Label values
   and units, placing a zero label at the baseline. Draw no rectangle for a zero value: a
-  rectangle needs a height above zero. Reuse the map's accent on the bar that supports the
-  title.
+  rectangle needs a width and height above zero. Reuse the map's accent on the bar that
+  supports the title.
 
 ## 6. Look, fix, look again
 
