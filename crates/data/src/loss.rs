@@ -263,6 +263,12 @@ loss_codes! {
         "Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.",
         "Correct the file so it holds the item referred to, or add what was left out again.",
     ),
+    DroppedSymbolLayers => (
+        "dropped.symbol-layers",
+        Dropped,
+        "Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes or a marker symbol's layers past the first 16, or a fill symbol's fills past the first 8, so the layer draws its bottom ones.",
+        "Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it.",
+    ),
     DroppedPresetSetting => (
         "dropped.preset-setting",
         Dropped,

@@ -476,7 +476,12 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
         stack.clear();
     }
     if stack.len() > crate::fills::MAX_FILLS {
-        report.skipped(layer, format!("fills past the first {}", crate::fills::MAX_FILLS));
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            format!("fills past the first {}", crate::fills::MAX_FILLS),
+        );
         stack.truncate(crate::fills::MAX_FILLS);
     }
     let symbol =
@@ -673,7 +678,12 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
         }
     }
     if strokes.len() > MAX_STROKES {
-        report.skipped(layer, format!("line strokes past the first {MAX_STROKES}"));
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            format!("line strokes past the first {MAX_STROKES}"),
+        );
         strokes.truncate(MAX_STROKES);
     }
     // The symbol's line: the top stroke.
@@ -977,7 +987,12 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
             .iter()
             .all(|m| m.offset == 0.0 && m.level.unwrap_or(0) == 0 && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0));
     if marks.len() > MAX_STROKES {
-        report.skipped(layer, format!("marker symbol layers past the first {MAX_STROKES}"));
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            format!("marker symbol layers past the first {MAX_STROKES}"),
+        );
         marks.truncate(MAX_STROKES);
     }
     let strokes = if alone { Vec::new() } else { marks.into_iter().map(LineStroke::clamped).collect() };
