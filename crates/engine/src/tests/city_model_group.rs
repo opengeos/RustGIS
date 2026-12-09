@@ -203,7 +203,7 @@ fn two_models_of_one_file_name_in_different_folders_are_two_groups() {
 fn a_file_named_only_by_its_extension_still_names_its_group() {
     let mut s = Session::new(Project::default());
     add_text(&mut s, ".city.json", &cityjson(&["Bridge", "Road"]));
-    assert!(!s.map().groups[0].name.is_empty());
+    assert_eq!(s.map().groups[0].name, ".city.json");
 }
 
 #[test]

@@ -3599,22 +3599,19 @@ fn add_reads(
     // A city model that gives two or more layers goes in a group of its own (#4135). One pass over
     // the reads: only the layers drawn count (a type with no geometry comes in as a table), and the
     // models that don't fit under the map's group limit are added loose, said below.
-    let mut models: Vec<(String, Vec<u32>)> = Vec::new();
+    let mut models: Vec<(String, usize, Vec<u32>)> = Vec::new();
     {
         let mut slot: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        let mut drawn: Vec<usize> = Vec::new();
         for r in &reads {
             let Some(g) = r.group.as_deref() else { continue };
             let at = *slot.entry(g).or_insert_with(|| {
-                models.push((g.to_string(), Vec::new()));
-                drawn.push(0);
+                models.push((g.to_string(), 0, Vec::new()));
                 models.len() - 1
             });
-            drawn[at] += usize::from(r.dataset.geometry_type != GeometryType::None);
+            models[at].1 += usize::from(r.dataset.geometry_type != GeometryType::None);
         }
-        let mut kept = drawn.into_iter();
-        models.retain(|_| kept.next().is_some_and(|n| n > 1));
     }
+    let mut models: Vec<(String, Vec<u32>)> = models.into_iter().filter(|(_, drawn, _)| *drawn > 1).map(|(m, _, ids)| (m, ids)).collect();
     let room = rustgis_map::MAX_GROUPS.saturating_sub(s.map().groups.len());
     let ungrouped = models.len().saturating_sub(room);
     models.truncate(room);
