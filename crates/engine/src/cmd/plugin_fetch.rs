@@ -78,10 +78,9 @@ pub const MAX_RETRIES: u32 = 64;
 /// taken as lost (a request that never answers), so the commands waiting for it run again and it
 /// can be fetched again.
 const IN_FLIGHT_FOR: Duration = Duration::from_secs(2 * 60);
-/// How long a POST a command may run again for is remembered ([`Cache::posted`]): longer than its
-/// command waits for it.
-const POSTED_FOR: Duration = Duration::from_secs(60 * 60);
-/// The most POSTs remembered: 2 MiB of digests.
+/// The most POSTs a command may run again for that are remembered ([`Cache::posted`]): 2 MiB of
+/// digests. They aren't forgotten with time (a command waits for its answers however long frames
+/// are held up, as in a tab in the background), only once this many newer ones are remembered.
 const MAX_POSTED: usize = 1 << 16;
 /// Plugin commands waiting for their fetches.
 const MAX_WAITING: usize = 8;
@@ -102,10 +101,10 @@ struct Cache {
     entries: VecDeque<Entry>,
     /// Addresses being fetched off the frame (the browser), and since when.
     in_flight: Vec<(String, Instant)>,
-    /// The POSTs sent by commands that may run again, by the SHA-256 of their key, and when: one is
-    /// never sent twice, even when its answer is gone (it never came, or was dropped) by the time
-    /// its command runs again.
-    posted: VecDeque<([u8; 32], Instant)>,
+    /// The POSTs sent by commands that may run again, by the SHA-256 of their key: one is never
+    /// sent twice, even when its answer is gone (it never came, or was dropped) by the time its
+    /// command runs again.
+    posted: VecDeque<[u8; 32]>,
 }
 
 impl Cache {
@@ -147,14 +146,13 @@ impl Cache {
     fn posted(&mut self, key: &str) -> bool {
         use sha2::Digest as _;
         let digest: [u8; 32] = sha2::Sha256::digest(key.as_bytes()).into();
-        self.posted.retain(|(_, at)| at.elapsed() < POSTED_FOR);
-        if self.posted.iter().any(|(d, _)| *d == digest) {
+        if self.posted.contains(&digest) {
             return true;
         }
         if self.posted.len() >= MAX_POSTED {
             self.posted.pop_front();
         }
-        self.posted.push_back((digest, Instant::now()));
+        self.posted.push_back(digest);
         false
     }
 

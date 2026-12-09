@@ -894,7 +894,8 @@ RustGIS 0.11.0, as the keys above: earlier versions ignore them and send a GET.
   POSTs, in the same order, with the same bodies (no time or random number in them): one that
   differs is sent too, and the command runs again for it. If a POST's answer hasn't come in
   2 minutes, or was dropped before the command ran again, the next run gets an error saying so
-  instead of sending it again (RustGIS remembers the POSTs sent for an hour).
+  instead of sending it again, however long it waited (RustGIS remembers the last 65,536 POSTs
+  sent while it runs).
 
 ```rust
 let answer = host::call("host.fetch", json!({
