@@ -990,8 +990,8 @@ from under the pointer (with **Favourites only** on, taking a star off drops the
 recent** forgets the recently used systems in every box (favourites stay).
 
 Enter in an empty box leaves it empty (no system, or the map's own for the measured grid) unless ↑
-or ↓ chose a row. A box for the map, the measured grid or the analysis environment lists projected
-systems only. Text the list doesn't hold, such as WKT or a PROJ string, is used as typed. A system
+or ↓ chose a row. The start-up projection's box, the measured grid's and the analysis environment's
+list projected systems only. Text the list doesn't hold, such as WKT or a PROJ string, is used as typed. A system
 is remembered once it is applied or its import starts; **Clear recent** in the
 Coordinate Systems window forgets them all.
 
