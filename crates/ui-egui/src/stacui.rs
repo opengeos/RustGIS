@@ -2341,12 +2341,14 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                                             Ok(saved) => crate::stacformula::offered(saved, &all),
                                             // Said where they are looked for, not only in the dialog.
                                             Err(why) => {
-                                                ui.separator();
+                                                if !indices.is_empty() {
+                                                    ui.separator();
+                                                }
                                                 ui.weak(tl!("Saved formulas can't be read")).on_hover_text(why);
                                                 Vec::new()
                                             }
                                         };
-                                        if !own.is_empty() {
+                                        if !indices.is_empty() && !own.is_empty() {
                                             ui.separator();
                                         }
                                         for (name, f) in &own {
@@ -2355,7 +2357,9 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                                                 ui.close();
                                             }
                                         }
-                                        ui.separator();
+                                        if !indices.is_empty() || !own.is_empty() || saved_formulas.is_err() {
+                                            ui.separator();
+                                        }
                                         if ui.button(tl!("Custom formula…")).clicked() {
                                             custom = Some(i);
                                             ui.close();

@@ -531,8 +531,9 @@ mod desktop {
     }
 
     /// What the windows of one stack may hold, asked as each file's header places its window and
-    /// before its values are read: every band of every window (all held at once), the stack's copy of
-    /// each band picked and the result, the last two on the widest window's grid.
+    /// before its values are read: every band of every window (all held at once) and the stack's copy of
+    /// each band picked, on the widest window's grid. An index's result comes after the windows are
+    /// dropped, and is never larger than they were, so it is not added to them.
     pub(super) struct Budget {
         picked: usize,
         limit: usize,
@@ -550,7 +551,7 @@ mod desktop {
             let mut admitted = self.admitted.lock().map_err(|_| "the memory count was lost".to_string())?;
             let held = admitted.0.saturating_add(cells.saturating_mul(bands as u64));
             let widest = admitted.1.max(cells);
-            let values = held.saturating_add(widest.saturating_mul(self.picked as u64 + 1));
+            let values = held.saturating_add(widest.saturating_mul(self.picked as u64));
             if values > self.limit as u64 {
                 return Err(format!(
                     "{} band(s) over windows of up to {widest} cells need more memory than is free: zoom in or use a larger cell size",
@@ -799,11 +800,13 @@ mod tests {
 
     #[test]
     fn windows_too_large_for_memory_are_refused_before_their_values_are_read() {
-        // Two one-band windows of 100 cells, 3 copies and the result: 600 values.
-        let budget = Budget::new(3, 600);
+        // Three one-band windows of 100 cells and 3 copies are 600 values: one fewer is refused.
+        let budget = Budget::new(3, 599);
         assert!(budget.admit(100, 1).is_ok());
         assert!(budget.admit(100, 1).is_ok());
         assert!(budget.admit(100, 1).is_err_and(|e| e.contains("larger cell size")));
+        let exact = Budget::new(3, 600);
+        assert!((0..3).all(|_| exact.admit(100, 1).is_ok()));
         // What is read is what counts, however fine the cell size asked.
         assert!(Budget::new(3, 600).admit(1, 3).is_ok());
         assert!(Budget::new(16, usize::MAX - 1).admit(u64::MAX, 16).is_err());

@@ -67,6 +67,13 @@ fn text_of(formulas: &[(String, String)]) -> String {
     serde_json::Value::Object(object).to_string()
 }
 
+/// Whether a change is refused for the cap: only one that grows the list past it, so a list already
+/// longer (edited by hand, or a newer RustGIS's) can still be brought down.
+#[cfg(not(target_arch = "wasm32"))]
+fn over(before: usize, after: usize) -> bool {
+    after > MAX_SAVED && after > before
+}
+
 /// Changes the saved formulas and keeps them, in the app and in the preference. Where the app has
 /// `Services::update_pref` the change is made on what is stored at that moment, under its lock, so
 /// another copy's formulas aren't written over; what is stored but can't be read (damaged, or a
@@ -77,9 +84,10 @@ fn change(app: &mut RustGisApp, apply: &dyn Fn(&mut Vec<(String, String)>)) -> R
     let too_many = || i18n::fmt("At most {n} formulas are kept", &[("n", &MAX_SAVED.to_string())]);
     let Some(update) = &app.services.update_pref else {
         let mut list = saved(app)?;
+        let before = list.len();
         apply(&mut list);
         list.sort();
-        if list.len() > MAX_SAVED {
+        if over(before, list.len()) {
             return Err(too_many());
         }
         app.save_pref(PREF, &text_of(&list));
@@ -95,9 +103,10 @@ fn change(app: &mut RustGisApp, apply: &dyn Fn(&mut Vec<(String, String)>)) -> R
                 return None;
             }
         };
+        let before = list.len();
         apply(&mut list);
         list.sort();
-        if list.len() > MAX_SAVED {
+        if over(before, list.len()) {
             refused = Some(too_many());
             return None;
         }
@@ -360,6 +369,16 @@ mod tests {
         let prefs = saved_prefs.lock().unwrap().clone();
         assert_eq!(prefs, [(PREF.to_string(), r#"{"Green ratio":"green / red"}"#.to_string())]);
         assert_eq!(read(Some(&prefs[0].1)).unwrap(), list, "what is kept reads back");
+    }
+
+    /// A list longer than the cap (edited by hand) takes no more, but can be brought down.
+    #[test]
+    fn a_list_past_the_cap_can_be_shortened_and_not_grown() {
+        let mut app = RustGisApp::with_sample();
+        app.ui.stac.formulas = Some(Ok((0..MAX_SAVED + 2).map(|i| (format!("f{i:03}"), "nir".to_string())).collect()));
+        assert!(change(&mut app, &|l| l.push(("more".to_string(), "red".to_string()))).is_err());
+        change(&mut app, &|l| l.retain(|(n, _)| n != "f000")).unwrap();
+        assert_eq!(saved(&mut app).unwrap().len(), MAX_SAVED + 1);
     }
 
     /// Where `update_pref` is there the change is made on what is stored now (another copy's

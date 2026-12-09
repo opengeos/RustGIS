@@ -326,7 +326,7 @@ pub fn formula(text: &str) -> Result<Formula, String> {
     }
     // The band math takes 2,000 characters; a number written out in full (`1e-300`) can pass that.
     // It counts them without the spaces, as here.
-    if expression.chars().filter(|c| !c.is_whitespace()).count() > 1900 {
+    if expression.chars().filter(|c| !c.is_whitespace()).count() > 2000 {
         return Err("the formula is too long once its numbers are written out in full".into());
     }
     Ok(Formula { names, expression: expression.trim_end().to_string() })
@@ -345,6 +345,10 @@ pub fn is_name(text: &str) -> bool {
 /// Why a formula can't be taken for these bands: it writes an asset's key that has a `-`, which is
 /// minus here (`nir-08` would be read as `nir - 8`, a wrong result without a word).
 pub fn hyphenated(text: &str, bands: &[Band]) -> Option<String> {
+    // [`formula`] refuses a longer one: it isn't searched for every key first.
+    if text.trim().chars().count() > MAX_FORMULA {
+        return None;
+    }
     let text = text.to_ascii_lowercase();
     let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
     let key = bands
@@ -954,6 +958,7 @@ mod tests {
         assert_eq!(bands.len(), 2);
         assert!(hyphenated("NIR-08 * 2", &bands).is_some_and(|w| w.contains("'nir-08'")));
         assert!(hyphenated("nir - 8", &bands).is_none());
+        assert!(hyphenated(&"nir-08 + ".repeat(200), &bands).is_none());
         assert!(hyphenated("nir-081", &bands).is_none());
         assert!(hyphenated("nir-08.5", &bands).is_none());
         let under = self::bands(&item(&[("_nir", json!({"eo:bands": [{}]})), ("_nir-08", json!({"eo:bands": [{}]}))]));
@@ -984,6 +989,8 @@ mod tests {
         assert!(said(&many.join(" + ")).contains("more than 16 bands"));
         assert!(said(&"1e-300 * nir + ".repeat(7)).contains("ends too soon"));
         assert!(said(&format!("{}nir", "1e-300 * nir + ".repeat(7))).contains("written out in full"));
+        // Past 1,900 characters written out, and within the band math's 2,000.
+        assert!(formula(&format!("{}1e-100 * nir", "1e-300 * nir + ".repeat(6))).is_ok_and(|f| f.expression.len() > 1900));
     }
 
     #[test]
