@@ -66,7 +66,7 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
         View::List => {}
         View::ByType => {
             for (kind, label, id) in
-                [(Kind::Geographic, tl!("Geographic"), "type:geographic"), (Kind::Projected, tl!("Projected"), "type:projected")]
+                [(Kind::Geographic, tl_raw!("Geographic"), "type:geographic"), (Kind::Projected, tl_raw!("Projected"), "type:projected")]
             {
                 let members: Vec<_> = list.iter().copied().filter(|f| f.kind == kind).collect();
                 if members.is_empty() || !group(&mut rows, id.into(), label.into(), 0, &members) {
@@ -83,7 +83,7 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
                 // The ones with no method last, under «Other».
                 let none = methods.remove("");
                 for (method, held) in methods.into_iter().map(|(m, h)| (Some(m), h)).chain(none.map(|h| (None, h))) {
-                    let label = method.map_or_else(|| tl!("Other").to_string(), str::to_string);
+                    let label = method.map_or_else(|| tl_raw!("Other").to_string(), str::to_string);
                     if group(&mut rows, format!("{id}/{}", method.unwrap_or_default()), label, 1, &held) {
                         rows.extend(held.iter().map(|f| Row::System(f, 2)));
                     }
@@ -99,7 +99,9 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
                 if named.is_empty() {
                     none.push(*f);
                 }
-                for place in named {
+                // An area naming a place twice lists the system once under it.
+                let mut seen = HashSet::new();
+                for place in named.into_iter().filter(|p| seen.insert(p.to_lowercase())) {
                     places.entry(place.to_lowercase()).or_insert_with(|| (place, Vec::new())).1.push(f);
                 }
             }
@@ -108,7 +110,7 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
                     rows.extend(held.iter().map(|f| Row::System(f, 1)));
                 }
             }
-            if !none.is_empty() && group(&mut rows, "place:".into(), tl!("No place").into(), 0, &none) {
+            if !none.is_empty() && group(&mut rows, "place:".into(), tl_raw!("No place").into(), 0, &none) {
                 rows.extend(none.iter().map(|f| Row::System(f, 1)));
             }
         }
@@ -639,12 +641,17 @@ fn left(
     if search.changed() {
         ui.ctx().request_repaint();
     }
+    let view = st.view;
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(tl!("View")).size(11.0).color(t.text_dim));
         ui.selectable_value(&mut st.view, View::List, tl!("List"));
         ui.selectable_value(&mut st.view, View::ByType, tl!("By type"));
         ui.selectable_value(&mut st.view, View::ByPlace, tl!("By place"));
     });
+    // A new layout starts from its top, as a new list does.
+    if st.view != view {
+        st.scroll_top = true;
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(tl!("Type")).size(11.0).color(t.text_dim));
         ui.selectable_value(&mut st.kind, KindFilter::All, tl!("All"));
@@ -767,7 +774,12 @@ fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, height: 
             }
             Row::Group { id, label, count, open, .. } => {
                 let mark = if *open { "▾" } else { "▸" };
-                let text = egui::RichText::new(format!("{mark} {label}  ({count})")).strong();
+                let count = count.to_string();
+                let text = egui::RichText::new(crate::i18n::fmt(
+                    "{mark} {label}  ({count})",
+                    &[("mark", mark), ("label", label), ("count", &count)],
+                ))
+                .strong();
                 let header = egui::Button::new(text).frame(false).truncate().min_size(vec2(ui.available_width(), height));
                 if ui.push_id(id, |ui| ui.add_enabled(!all_open, header)).inner.clicked() {
                     if !st.open_groups.remove(id) {
@@ -1052,6 +1064,27 @@ mod tests {
         assert!(under("Liechtenstein").contains(&"EPSG:2056"));
         let g = groups(&rows);
         assert!(g.windows(2).all(|w| w[0].0.to_lowercase() <= w[1].0.to_lowercase()), "the places in order");
+    }
+
+    fn made(code: &str, area: Option<&str>) -> &'static Found {
+        Box::leak(Box::new(Found {
+            code: code.into(),
+            name: code.into(),
+            kind: Kind::Projected,
+            area: area.map(str::to_string),
+            method: None,
+            bounds: None,
+        }))
+    }
+
+    #[test]
+    fn places_merge_by_case_list_a_system_once_and_the_ones_with_none_go_last() {
+        let list =
+            [made("T:1", Some("Spain; Spain.")), made("T:2", Some("USA; Spain.")), made("T:3", Some("usa - Texas")), made("T:4", None)];
+        let rows = tree_rows(&list, View::ByPlace, &HashSet::new(), true);
+        let g: Vec<_> = groups(&rows).iter().map(|g| (g.0.to_string(), g.1)).collect();
+        // One header for `USA` and `usa`, with the first spelling; a place named twice counts once.
+        assert_eq!(g, [("Spain".to_string(), 2), ("USA".to_string(), 2), ("No place".to_string(), 1)]);
     }
 
     #[test]
