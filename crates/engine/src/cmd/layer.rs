@@ -8629,7 +8629,7 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
         s.notify_loss(
             rustgis_data::loss::LossCode::DroppedLegendSetting,
             crate::notice_text::NoticeText::format(
-                "'{old}', renamed '{new}', lists every class again in {count} legend(s): another layer is called '{new}', and a legend leaves classes out by layer name",
+                "'{old}', renamed '{new}', lost its hidden classes in {count} legend(s): another layer is called '{new}', and a legend leaves classes out by layer name",
                 [("old", old.to_string().into()), ("new", n.to_string().into()), ("count", unhidden.to_string().into())],
             ),
         );

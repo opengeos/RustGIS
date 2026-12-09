@@ -88,6 +88,13 @@ fn a_class_the_legend_cannot_find_is_refused_and_changes_nothing() {
         let err = s.run(command, &p).expect_err(&p.to_string()).to_string();
         assert!(err.contains("only legends take hiddenClasses"), "{p}: {err}");
     }
+    // An element that isn't there is said as such, with either list (`update_element` looks it up
+    // before any of its keys).
+    for key in ["hiddenClasses", "classLabels"] {
+        let p = json!({"element": 999, key: if key == "hiddenClasses" { json!({"Countries": ["Africa"]}) } else { json!({"Countries": {"Africa": "a"}}) }});
+        let err = s.run("layout.update", &p).expect_err(&p.to_string()).to_string();
+        assert!(err.contains("no element 999"), "{p}: {err}");
+    }
 }
 
 #[test]
@@ -113,7 +120,7 @@ fn hidden_classes_follow_a_renamed_or_removed_layer_and_a_shared_name_is_said() 
     s.notices.clear();
     s.run("layer.rename", &json!({"layer": "Countries", "name": "Rivers"})).unwrap();
     assert_eq!(hidden(&s, legend), Value::Null);
-    let said = "'Countries', renamed 'Rivers', lists every class again in 1 legend(s)";
+    let said = "'Countries', renamed 'Rivers', lost its hidden classes in 1 legend(s)";
     assert!(
         s.notices.iter().any(|n| n.text.contains(said) && n.loss == Some(rustgis_data::loss::LossCode::DroppedLegendSetting)
             // A template the interface translates, the names kept as they are.
