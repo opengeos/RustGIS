@@ -219,6 +219,9 @@ mod tile_json_zoom;
 #[path = "tests/layout_legend_class_labels.rs"]
 mod layout_legend_class_labels;
 
+#[path = "tests/layout_legend_hidden_classes.rs"]
+mod layout_legend_hidden_classes;
+
 #[path = "tests/layout_legend_counts.rs"]
 mod layout_legend_counts;
 
@@ -378,6 +381,7 @@ fn plugin_store_turn() -> std::sync::MutexGuard<'static, ()> {
 }
 
 static NO_CLASS_LABELS: rustgis_map::layout::ClassLabels = rustgis_map::layout::ClassLabels::NONE;
+static NO_HIDDEN_CLASSES: rustgis_map::layout::HiddenClasses = rustgis_map::layout::HiddenClasses::NONE;
 
 fn world() -> Session {
     isolate_plugins();
@@ -16414,6 +16418,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         column_breaks: &[],
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts: false,
         one_row: false,
         patch: (16.0, 9.0),
@@ -16488,6 +16493,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -16548,6 +16554,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -16635,6 +16642,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -16708,6 +16716,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
