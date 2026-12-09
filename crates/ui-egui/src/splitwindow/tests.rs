@@ -159,9 +159,14 @@ fn the_second_map_goes_to_its_window_and_comes_back_beside_the_active_one() {
     assert_eq!(crate::mapview::split_map(h.state()), Some(1));
     run(&mut h, json!({"window": null}));
     assert_eq!(crate::mapview::split_map(h.state()), None);
-    // With "window" it is shown again, in its window, and a map asked for by name goes there.
-    run(&mut h, json!({"window": true, "map": "other"}));
-    assert!(out(&h) && h.state().ws.split.as_deref() == Some("Other"));
+    // With "window" it is shown again, in its window, and a map asked for by name goes there:
+    // a third map, so that it isn't the one the view would pick by itself.
+    let first = h.state().session.map().name.clone();
+    h.state_mut().run("map.new", json!({"name": "Third"})).unwrap();
+    h.state_mut().run("map.activate", json!({"name": first})).unwrap();
+    run(&mut h, json!({"window": true, "map": "third"}));
+    assert!(out(&h) && h.state().ws.split.as_deref() == Some("Third"));
+    assert!(drawn_in_window().iter().any(|t| t == "Third"), "{:?}", drawn_in_window());
 }
 
 #[test]
@@ -248,7 +253,7 @@ fn the_window_shows_the_linked_cursor() {
     let mut h = harness(true);
     run(&mut h, json!({"window": true}));
     let cursor = || WINDOWS.with_borrow(|w| w.cursor.get(&crate::detach::viewport::<Window>()).copied());
-    assert_eq!(cursor(), Some(0), "no cursor until cursors are linked");
+    assert_eq!(cursor(), Some(0), "nothing drawn over the window's map yet");
     // The pointer over the main map, now that it has the whole view.
     h.state_mut().run("ui.linkCursors", json!({"on": true})).unwrap();
     let over = egui::pos2(700.0, 430.0);
