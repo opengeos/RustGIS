@@ -814,14 +814,6 @@ fn need_points(s: &Session) -> Option<&'static str> {
     }
 }
 
-fn need_lines(s: &Session) -> Option<&'static str> {
-    match s.active_layer.and_then(|id| s.map().layer(id)) {
-        Some(l) if l.geometry_type() == GeometryType::Polyline && !l.graphics => None,
-        Some(_) => Some("this works on line layers"),
-        None => Some("select a layer in the Layers pane first"),
-    }
-}
-
 /// `layer.sizeBy`: sets (or removes) a classified point layer's marker size, or a line layer's
 /// widths, from a numeric field ([`rustgis_map::Layer::size_by`]). What isn't given keeps the
 /// mapping's, else the field's range, 4 to 24 points and area scaling for points, 0.5 to 6 points

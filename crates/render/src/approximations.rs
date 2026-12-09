@@ -629,6 +629,16 @@ pub(crate) fn grouping_left_out(name: &str, n: usize) {
     }
 }
 
+/// Displaced points of layer `name`, drawn in symbol levels, whose marks went down a point at a
+/// time: a displacement group's points are drawn after the layer's other features, each whole.
+pub(crate) fn displaced_marks_unlevelled(name: &str) {
+    note_loss(
+        format!("{name}\0displaced levels"),
+        LossCode::ApproximatedGrouping,
+        format!("{name}: its displaced points draw their marks a point at a time, not in symbol levels as its other points do"),
+    );
+}
+
 /// What a block diagram's walls drew of walls layer `name`: `n` of the polygons along them fill
 /// with a gradient or shapeburst, which walls don't draw.
 pub(crate) fn walls_left_plain(name: &str, n: usize) {

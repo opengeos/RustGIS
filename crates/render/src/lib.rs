@@ -7266,7 +7266,11 @@ fn render_frame_attempt(
                     turns.sort_unstable();
                     turns.dedup();
                     let mut one: Vec<LineStroke> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
-                    for (level, f) in turns {
+                    for (n, (level, f)) in turns.into_iter().enumerate() {
+                        // A stopped frame goes no further here either (see `cancel`).
+                        if n % cancel::EVERY == 0 && n > 0 && cancel::requested() {
+                            break;
+                        }
                         let Some((g, sym, strokes, turn, _, capped)) = stacked.get_mut(f) else { continue };
                         one.clear();
                         one.extend(strokes.iter().enumerate().filter(|(i, s)| s.level_at(*i) == level).map(|(_, s)| *s));
@@ -7338,6 +7342,10 @@ fn render_frame_attempt(
                     };
                     let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
                     draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room, mask);
+                    // Their marks a point at a time, levels or not.
+                    if layer.stroke_levels && layer.has_strokes() && !displaced_rows.is_empty() {
+                        approximations::displaced_marks_unlevelled(&layer.name);
+                    }
                     // The layer's diagrams over them.
                     if let Some(sheet) = extruded_charts.take() {
                         let dest = if direct { &mut pm } else { &mut target };

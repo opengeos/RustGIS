@@ -6841,7 +6841,7 @@ fn strokes_draw_in_levels() {
         ("layer.lineStrokes", json!({"layer": "Rivers", "strokes": [{"level": 1.5}]})),
         ("layer.lineStrokes", json!({"layer": "Rivers", "strokes": [{"level": "top"}]})),
         ("layer.strokeLevels", json!({"layer": "Rivers"})),
-        ("layer.strokeLevels", json!({"layer": "Cities", "on": true})),
+        ("layer.strokeLevels", json!({"layer": "Countries", "on": true})),
     ] {
         assert!(s.run(id, &bad).is_err(), "{id} {bad}");
     }
