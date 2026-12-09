@@ -228,8 +228,9 @@ impl ClusterGroups {
     /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates (those of
     /// `geoms`, or on the globe, where `geoms` are in longitude/latitude, those `plane` projects
     /// them to): each point that joins another is left out of `rows`, so the layer draws only
-    /// those alone. `fill` gives a row's colour, none for a row whose class is switched off (not grouped:
-    /// [`rustgis_map::Renderer::switched_off`]), `selected` whether it is selected.
+    /// those alone. `grouped` says whether a row is grouped (not one whose class is switched off:
+    /// [`rustgis_map::Renderer::switched_off`]), `fill` its colour, read only for a row that joins
+    /// a cluster, `selected` whether it is selected.
     ///
     /// A layer read in parts groups each part's points with the clusters before it: a point
     /// alone in its part, drawn with it, that a later part's point joins stays drawn, under its
@@ -240,7 +241,8 @@ impl ClusterGroups {
         rows: &mut [bool],
         distance: f64,
         plane: Option<&rustgis_map::projection::Flat>,
-        fill: impl Fn(usize) -> Option<Rgba>,
+        grouped: impl Fn(usize) -> bool,
+        fill: impl Fn(usize) -> Rgba,
         selected: impl Fn(usize) -> bool,
     ) {
         if self.grouping.is_none() {
@@ -262,7 +264,9 @@ impl ClusterGroups {
             if rows.get(row) != Some(&true) || !c.is_finite() {
                 continue;
             }
-            let Some(colour) = fill(row) else { continue };
+            if !grouped(row) {
+                continue;
+            }
             // A point that would start a cluster past the limit is left out; one joining a
             // cluster there takes nothing more.
             let may_start = self.room.fits(GROUP_BYTES);
@@ -270,6 +274,8 @@ impl ClusterGroups {
                 self.room.leave_out();
                 continue;
             };
+            // Its colour read only once it is in a cluster, as one left out past the limit needs none.
+            let colour = fill(row);
             if k == self.fills.len() {
                 self.room.hold(GROUP_BYTES);
                 self.fills.push(Some(colour));

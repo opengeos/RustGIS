@@ -458,16 +458,11 @@ fn grouping_distance(r: Node, what: &str, note: &mut impl FnMut(NoteKind, String
         "Pixel" => v,
         "Inch" => v * 96.0,
         unit => {
-            let unit = match unit {
-                "MapUnit" => "map units".to_string(),
-                "RenderMetersInMapUnits" => "metres".to_string(),
-                "Percentage" => "percent".to_string(),
-                o => format!("unit `{}`", super::quoted_expression(o)),
-            };
             note(
                 NoteKind::Approximated,
                 format!(
-                    "its {what} distance in {unit}, taken as QGIS's default 3 mm on the page (RustGIS groups points by where they are drawn)"
+                    "its {what} distance in {}, taken as QGIS's default 3 mm on the page (RustGIS groups points by where they are drawn)",
+                    unit_name(unit)
                 ),
             );
             return 3.0 * PT_PER_MM;

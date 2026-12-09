@@ -6868,10 +6868,16 @@ fn render_frame_attempt(
                 // click reaches the points of the circle drawn).
                 let (points, _) = c.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
-                let fill = |r: usize| grouped(r).then(|| styler.symbol(r).fill);
-                clusters.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), fill, |r| {
-                    picked.contains(&r)
-                });
+                let fill = |r: usize| styler.symbol(r).fill;
+                clusters.add(
+                    &geoms,
+                    &mut rows,
+                    points * page_res(&labels_to, view),
+                    globe.is_some().then_some(&flat),
+                    grouped,
+                    fill,
+                    |r| picked.contains(&r),
+                );
                 cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
             } else if let Some(d) = layer.displacement() {
                 // Grouped as clusters are; each point keeps its own symbol, marks and turn. Only its

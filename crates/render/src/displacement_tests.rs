@@ -523,7 +523,7 @@ fn past_the_groupings_memory_a_point_still_joins_its_cluster() {
     let mut rows = vec![true; shapes.len()];
     let mut c = effects::ClusterGroups::default();
     effects::GROUPING_LIMIT.with(|l| l.set(Some(effects::GROUP_BYTES)));
-    c.add(&geoms, &mut rows, 5.0, None, |_| Some(Rgba::rgb(0, 0, 0)), |_| false);
+    c.add(&geoms, &mut rows, 5.0, None, |_| true, |_| Rgba::rgb(0, 0, 0), |_| false);
     effects::GROUPING_LIMIT.with(|l| l.set(None));
     // The cluster at 0 takes the four points near it; the one at 100 would start another.
     assert_eq!(rows, [true, false, false, false, true, false]);
@@ -564,7 +564,7 @@ fn a_point_whose_class_is_switched_off_is_not_grouped() {
     let off = |r: usize| r == 1;
     let mut rows = vec![true; shapes.len()];
     let mut c = effects::ClusterGroups::default();
-    c.add(&geoms, &mut rows, 5.0, None, |r| (!off(r)).then_some(unseen.fill), |_| false);
+    c.add(&geoms, &mut rows, 5.0, None, |r| !off(r), |_| unseen.fill, |_| false);
     assert_eq!(rows, [true, true, false, false]);
     let mut rows = vec![true; shapes.len()];
     let mut d = effects::DisplacedGroups::default();
