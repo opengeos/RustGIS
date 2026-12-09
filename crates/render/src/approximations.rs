@@ -533,23 +533,23 @@ pub(crate) fn shadow_not_stood_up(name: &str, what: &str) {
     note(format!("{name} shadow tilted"), format!("{name}: its extrusions cast no {what} in a tilted view; the flat map draws it"));
 }
 
-/// Layer `name`'s legend row leaves out its drop shadow or outer glow (#3734), `what`: the
-/// pictures they are cast with under its swatch couldn't be allocated.
+/// Layer `name`'s legend rows leave out its drop shadow or outer glow (#3734), `what`: the
+/// pictures they are cast with under a swatch couldn't be allocated.
 pub(crate) fn legend_shadow_left_out(name: &str, what: &str) {
     let isnt = if what.contains(" and ") { "aren't" } else { "isn't" };
     note(
-        format!("{name} legend shadow"),
-        format!("{name}: its {what} {isnt} drawn in its legend row, as there isn't memory for the pictures cast under its swatch"),
+        format!(" legend shadow {name}"),
+        format!("{name}: its {what} {isnt} drawn in its legend rows, as there isn't memory for the pictures cast under their swatches"),
     );
 }
 
-/// Layer `name`'s drop shadow (#3734) falls mostly outside its legend row: its offset moves more
-/// than half of the swatch's shape out of the room the row gives it.
+/// Layer `name`'s drop shadow (#3734) falls mostly outside a legend row of it: its offset moves
+/// more than half of the swatch's shape out of the room the row gives it.
 pub(crate) fn legend_shadow_past_row(name: &str) {
     note(
-        format!("{name} legend shadow past"),
+        format!(" legend shadow past {name}"),
         format!(
-            "{name}: its drop shadow's offset moves it mostly outside its legend row, so the row shows only part of it or none; a taller legend patch or a smaller offset may show it"
+            "{name}: its drop shadow's offset moves it mostly outside its legend rows, so a row shows only part of it or none; a taller legend patch or a smaller offset may show it"
         ),
     );
 }

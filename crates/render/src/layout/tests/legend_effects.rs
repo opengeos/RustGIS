@@ -72,7 +72,7 @@ fn a_polygon_row_casts_its_glow_and_shadow() {
         }
         // The shadow, 10 px down, past the glow's 4 px.
         assert!(near(&pm, (32, 55), BLACK), "the shadow, recorded {record}");
-        // Nothing above the glow, nor left of the legend's edge.
+        // Nothing above the glow.
         assert!(near(&pm, (32, 5), WHITE), "above the glow, recorded {record}");
         let pm = drawn(&plain, opts(true), record);
         for at in [(32, 10), (66, 30), (32, 50), (32, 55)] {
@@ -133,12 +133,36 @@ fn a_shadow_past_its_row_is_said() {
     assert_eq!(
         said(&named(Some(black_shadow(9.0)), None)),
         [
-            "Parks: its drop shadow's offset moves it mostly outside its legend row, so the row shows only part of it or none; a taller legend patch or a smaller offset may show it"
+            "Parks: its drop shadow's offset moves it mostly outside its legend rows, so a row shows only part of it or none; a taller legend patch or a smaller offset may show it"
         ]
     );
     // 4 points down: 8 of its 9 points still within.
     assert!(said(&named(Some(black_shadow(4.0)), None)).is_empty());
     assert!(said(&named(None, Some(OuterGlow { spread: 50.0, ..blue_glow() }))).is_empty());
+    // A layer of no opacity casts nothing on the map, and in its row neither: nothing to say.
+    let unseen = red_polygon(|l| {
+        (l.shadow, l.transparency) = (Some(black_shadow(9.0)), 100.0);
+    });
+    assert!(said(&unseen).is_empty());
+}
+
+/// A line's row glows round its zigzag, on pixels and recorded alike; without a glow it doesn't.
+#[test]
+fn a_line_row_glows() {
+    let line = |glow: Option<OuterGlow>| {
+        let s = rustgis_map::Symbol {
+            stroke: Rgba::rgb(255, 0, 0),
+            stroke_width: 1.0,
+            ..rustgis_map::Symbol::default_for(GeometryType::Polyline, 0)
+        };
+        shape_legend_map(GeometryType::Polyline, |l| (l.renderer, l.glow) = (rustgis_map::Renderer::Single(s), glow))
+    };
+    // Within its row, left of its name.
+    let blue = |pm: &Pixmap| (0..60).flat_map(|y| (0..86).map(move |x| (x, y))).filter(|&at| near(pm, at, BLUE)).count();
+    for record in [false, true] {
+        assert!(blue(&drawn(&line(Some(blue_glow())), opts(true), record)) > 100, "recorded {record}");
+        assert_eq!(blue(&drawn(&line(None), opts(true), record)), 0, "recorded {record}");
+    }
 }
 
 /// Without memory for the pictures they are cast with, the row draws its swatch alone and says so.
@@ -156,13 +180,14 @@ fn a_row_without_memory_for_its_effects_says_so() {
     assert_eq!(
         said,
         [
-            "Parks: its drop shadow and outer glow aren't drawn in its legend row, as there isn't memory for the pictures cast under its swatch"
+            "Parks: its drop shadow and outer glow aren't drawn in its legend rows, as there isn't memory for the pictures cast under their swatches"
         ]
     );
     assert!(near(&pm, (32, 30), RED) && near(&pm, (32, 10), WHITE) && near(&pm, (32, 55), WHITE));
 }
 
-/// A block of nested sizes glows round its markers as one; without a glow it doesn't.
+/// A block of nested sizes glows round its markers as one, above its largest, on pixels and
+/// recorded alike; without a glow it doesn't.
 #[test]
 fn a_block_of_nested_sizes_glows() {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
@@ -182,6 +207,17 @@ fn a_block_of_nested_sizes_glows() {
     };
     let nested = || LegendOptions { sizes: rustgis_map::layout::LegendSizes::Nested, ..opts(false) };
     let blue = |pm: &Pixmap| (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&at| near(pm, at, BLUE)).count();
-    assert!(blue(&drawn(&sized(Some(OuterGlow { spread: 2.0, ..blue_glow() })), nested(), false)) > 100);
-    assert_eq!(blue(&drawn(&sized(None), nested(), false)), 0);
+    // The largest marker's top, in the middle of its red.
+    let plain = drawn(&sized(None), nested(), false);
+    let red: Vec<(u32, u32)> = (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&at| near(&plain, at, RED)).collect();
+    let (left, right) = red.iter().fold((u32::MAX, 0), |(l, r), &(x, _)| (l.min(x), r.max(x)));
+    let cx = (left + right) / 2;
+    let top = red.iter().filter(|&&(x, _)| x == cx).map(|&(_, y)| y).min().unwrap();
+    assert_eq!(blue(&plain), 0);
+    for record in [false, true] {
+        let pm = drawn(&sized(Some(OuterGlow { spread: 2.0, ..blue_glow() })), nested(), record);
+        assert!(blue(&pm) > 100, "recorded {record}");
+        // 6 px above its red: past its edge, within the glow's 8.
+        assert!(near(&pm, (cx, top - 6), BLUE), "above the largest, recorded {record}");
+    }
 }

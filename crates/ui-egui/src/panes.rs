@@ -632,19 +632,20 @@ const BENEATH_ROOM: f32 = 3.0;
 /// circle for a point, the patch's box for a polygon, a band along a line's zigzag), not cast from
 /// the symbol's own pixels as the map and the layout's legends cast it. Its offset, spread and blur
 /// are each drawn at most [`BENEATH_ROOM`] points, so that it stays by the patch and shows however
-/// large it is. None for a raster, which the map draws without them.
-pub(crate) fn beneath_patch(p: &egui::Painter, r: Rect, s: &Symbol, l: &Layer) {
+/// large it is. The shape is the size [`patch_sized`] draws the symbol at: a size or width row's at
+/// its scale `k`. None for a raster, which the map draws without them.
+pub(crate) fn beneath_patch(p: &egui::Painter, r: Rect, s: &Symbol, l: &Layer, k: Option<f32>) {
     if l.is_raster() {
         return;
     }
     let held = |v: f64| (v as f32).clamp(-BENEATH_ROOM, BENEATH_ROOM);
     let (shape, round) = match l.geometry_type() {
         GeometryType::Point => {
-            let d = s.size.clamp(4.0, 14.0).min(r.height());
+            let d = k.map_or(s.size.clamp(4.0, 14.0), |k| s.size * k).clamp(0.0, r.height());
             (Rect::from_center_size(r.center(), vec2(d, d)), d / 2.0)
         }
         GeometryType::Polyline => {
-            let w = s.stroke_width.clamp(1.0, 4.0);
+            let w = k.map_or(s.stroke_width.clamp(1.0, 4.0), |k| (s.stroke_width * k).clamp(0.0, r.height()));
             (
                 Rect::from_min_max(pos2(r.min.x + 2.0, r.center().y - 3.0 - w / 2.0), pos2(r.max.x - 2.0, r.center().y + 3.0 + w / 2.0)),
                 3.0 + w / 2.0,
@@ -2314,7 +2315,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
         icons::paint(ui.painter(), pr, icon, t.icon, t.accent);
     } else {
         let base = l.renderer.base_symbol();
-        beneath_patch(ui.painter(), pr, &base, l);
+        beneath_patch(ui.painter(), pr, &base, l, None);
         patch(ui.painter(), pr, &base, l.geometry_type(), Stack::of(l, &[], &[]));
     }
     x += 24.0;
@@ -2452,7 +2453,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
             let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &e.label));
             let pr = Rect::from_center_size(pos2(r.min.x + 84.0, r.center().y), vec2(18.0, 14.0));
-            beneath_patch(ui.painter(), pr, &e.symbol, l);
+            beneath_patch(ui.painter(), pr, &e.symbol, l, scale);
             patch_sized(ui.painter(), pr, &e.symbol, l.geometry_type(), scale, Stack::of(l, &e.strokes, &e.fills));
             ui.painter().text(pos2(r.min.x + 100.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
         }
@@ -6969,6 +6970,7 @@ fn width_samples(ui: &mut Ui, l: &rustgis_engine::map::Layer, t: &Tokens) {
         let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &e.label));
         let pr = Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(18.0, 14.0));
+        beneath_patch(ui.painter(), pr, &e.symbol, l, Some(k));
         patch_sized(ui.painter(), pr, &e.symbol, l.geometry_type(), Some(k), Stack::of(l, &e.strokes, &e.fills));
         ui.painter().text(pos2(r.min.x + 28.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
     }
@@ -9320,18 +9322,18 @@ pub(crate) mod tests {
 
     /// A layer's drop shadow and outer glow (#3734) paint as soft shapes round its marker under its
     /// Layers patch: the shadow first, moved by its offset held to 3 points, then the glow widened
-    /// by its spread, each in its colour at its opacity, cut 3 points round the patch. Without them,
-    /// or for a raster, nothing.
+    /// by its spread, each in its colour at its opacity, cut 3 points round the patch; a size row's
+    /// round its marker at the row's scale. Without them, or for a raster, nothing.
     #[test]
     fn a_patch_paints_its_layers_shadow_and_glow_under_it() {
         let mut app = RustGisApp::with_sample();
         let ctx = egui::Context::default();
         // Away from the screen's corner, which the clip is also cut to.
         let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(18.0, 14.0));
-        let painted = |app: &RustGisApp, name: &str| {
+        let painted = |app: &RustGisApp, name: &str, k: Option<f32>| {
             let l = app.session.map().layer_by_name(name).unwrap();
             let s = l.renderer.base_symbol();
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| beneath_patch(ui.painter(), r, &s, l));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| beneath_patch(ui.painter(), r, &s, l, k));
             // (The font atlas's upload isn't handed to a renderer here.)
             out.textures_delta.clear();
             out.shapes
@@ -9342,7 +9344,7 @@ pub(crate) mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert!(painted(&app, "Cities").is_empty());
+        assert!(painted(&app, "Cities", None).is_empty());
         // 10 points across (held to 3), the default 1.5 down, a blur of 2, black at half; a glow of 1
         // point unblurred, white at 90%.
         app.run("layer.shadow", json!({"layer": "Cities", "dx": 10})).unwrap();
@@ -9350,7 +9352,7 @@ pub(crate) mod tests {
         let s = app.session.map().layer_by_name("Cities").unwrap().renderer.base_symbol();
         let d = s.size.clamp(4.0, 14.0).min(14.0);
         let marker = Rect::from_center_size(r.center(), vec2(d, d));
-        let shapes = painted(&app, "Cities");
+        let shapes = painted(&app, "Cities", None);
         let [(clip, shadow), (_, glow)] = shapes.as_slice() else { panic!("{shapes:?}") };
         assert_eq!(*clip, r.expand(3.0));
         assert_eq!(
@@ -9358,6 +9360,11 @@ pub(crate) mod tests {
             (marker.translate(vec2(3.0, 1.5)), 4.0, egui::Color32::from_black_alpha(128))
         );
         assert_eq!((glow.rect, glow.blur_width, glow.fill), (marker.expand(1.0), 0.0, egui::Color32::from_white_alpha(230)));
+        // A size row's marker drawn at a third of its size: the glow is round that.
+        let small = Rect::from_center_size(r.center(), vec2(s.size / 3.0, s.size / 3.0));
+        let shapes = painted(&app, "Cities", Some(1.0 / 3.0));
+        let [_, (_, glow)] = shapes.as_slice() else { panic!("{shapes:?}") };
+        assert_eq!(glow.rect, small.expand(1.0));
         // A raster's saved ones paint nothing, as the map draws none.
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
@@ -9365,7 +9372,7 @@ pub(crate) mod tests {
         let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(grid, "dem.tif"));
         let dem = app.session.map_mut().layer_mut(id).unwrap();
         (dem.shadow, dem.glow) = (Some(Default::default()), Some(Default::default()));
-        assert!(painted(&app, "dem").is_empty());
+        assert!(painted(&app, "dem", None).is_empty());
     }
 
     /// A point layer given an image by `layer.marker` shows it in its patch (the Layers row and the
