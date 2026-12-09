@@ -11933,11 +11933,12 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
     });
     dependencies.extend(dem);
     // A pitched block's water section reads its bed's heights, a raster named as
-    // `block::water_runs` finds it (#2434).
-    let bed = map.view.terrain.as_ref().filter(|t| t.water.is_some() && camera.pitch != 0.0).and_then(|terrain| {
+    // `block::water_runs` finds it (#2434), while its water layer (hidden or not) is there.
+    let bed = map.view.terrain.as_ref().filter(|_| camera.pitch != 0.0).and_then(|terrain| {
         if map.projection != rustgis_map::Projection::WebMercator {
             return None;
         }
+        terrain::walls_layer(map, &terrain.water.as_ref()?.layer)?;
         let name = terrain.block.as_ref()?.water.as_ref()?.bed.as_deref()?;
         let mut named = map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name));
         named.next().filter(|l| l.raster.is_some() && named.next().is_none()).map(|l| l.id)
@@ -11964,8 +11965,9 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
         }
     }
     for layer in map.layers.iter().filter(|l| dependencies.contains(&l.id)) {
+        // Read in place, or a read that failed before it could be: either way its pixels are missing.
         if let Some(raster) = &layer.raster
-            && raster.reads_in_place()
+            && (raster.reads_in_place() || raster.error.is_some())
             && raster.data.is_none()
             && !errors.iter().any(|(id, _)| *id == layer.id)
         {
@@ -18067,6 +18069,22 @@ mod tests {
         assert!(map.layer(excluded).unwrap().raster.as_ref().unwrap().is_reading());
     }
 
+    /// A hidden mask whose file couldn't be read at all (not read in place) is said by name, as
+    /// one read in place is, rather than its layer being hidden without a word.
+    #[test]
+    fn an_export_says_a_mask_whose_read_failed() {
+        let (mut map, target, view) = masked_blocks(true);
+        let mask_id = map.layer_by_name("r").unwrap().id;
+        map.layer_mut(target).unwrap().raster_mask =
+            Some(rustgis_map::effects::ValueMask { raster: "r".into(), min: None, max: None, inside: true, feather: 0.0 });
+        let mask = map.layer_mut(mask_id).unwrap().raster.as_mut().unwrap();
+        assert!(!mask.reads_in_place());
+        mask.data = None;
+        mask.fail("mask.tif: no such file");
+        let said = export_overviews(&mut map, &view, false);
+        assert!(said.iter().any(|(id, why)| *id == mask_id && why == "r: mask.tif: no such file"), "{said:?}");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn desktop_preview_export_waits_for_a_hidden_terrain_dem() {
@@ -18170,8 +18188,17 @@ mod tests {
             rustgis_map::RasterLayer::opening_tiled("bed.tif".into(), raster.clone(), false, |done| finish = Some(done)),
         );
         map.layer_mut(bed).unwrap().visible = false;
+        let mut lakes = Dataset::new("lakes", GeometryType::Polygon, vec![]);
+        let ring = vec![Coord::new(-1.0, -1.0), Coord::new(1.0, -1.0), Coord::new(1.0, 1.0), Coord::new(-1.0, 1.0), Coord::new(-1.0, -1.0)];
+        lakes.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        let lakes = map.add_dataset(lakes);
+        map.layer_mut(lakes).unwrap().visible = false;
         let said = export_overviews(&mut map, &view, false);
         assert!(said.iter().any(|(id, why)| *id == bed && why.contains("bed: the block's water bed overview")), "{said:?}");
+        // Its water layer removed (the terrain keeps its name), the section isn't drawn: no bed.
+        let mut without = map.clone();
+        without.layers.retain(|l| l.id != lakes);
+        assert!(!export_overviews(&mut without, &view, false).iter().any(|(id, _)| *id == bed));
         let flat = View { camera: Camera { pitch: 0.0, ..view.camera }, ..view };
         assert!(export_overviews(&mut map, &flat, false).is_empty(), "a flat view draws no block walls");
         finish.take().unwrap()(Ok((raster, false)));

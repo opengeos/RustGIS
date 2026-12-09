@@ -376,6 +376,12 @@ impl RasterLayer {
         })
     }
 
+    /// Whether the overview of a layer read in place, a local preview's or a web address's, is
+    /// still being read: value readers wait for it or say so, rather than finding no pixels.
+    pub fn overview_reading(&self) -> bool {
+        self.is_reading() && self.reads_in_place()
+    }
+
     /// Whether a verified local grid is on the map while its complete overview loads.
     pub fn has_pending_preview(&self) -> bool {
         self.is_reading() && matches!(self.overview_display, Some(OverviewDisplay::Opening(_)))
@@ -865,13 +871,15 @@ impl RasterLayer {
         self.read_still = still.clone();
         self.overview_display = grid.map(|grid| OverviewDisplay::Opening(Arc::new(grid)));
         self.header_grid = HeaderGrid::default();
+        // Every overview read here offers Cancel, a preview's and one Reload Data or a project
+        // opened started (a web address's, or a file's read in place without a preview).
         #[cfg(not(target_arch = "wasm32"))]
-        let _probe = self.overview_display.is_some().then(|| {
+        let _probe = {
             let progress =
                 Arc::new(OverviewProgress { owner: land.clone(), parent: rustgis_data::progress::current(), ..Default::default() });
             self.overview_progress = Some(progress.clone());
             rustgis_data::progress::install(Some(progress))
-        });
+        };
         let scaled = self.scaled;
         let progress = self.overview_progress.clone();
         // In physical units when the layer is ([`physical_units`]): here, where the overview
@@ -3996,12 +4004,37 @@ impl RasterLayer {
 
 #[cfg(test)]
 mod tests {
+    /// The tests that install their own in-place reader, which is global, one at a time.
+    static READER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// An overview read started without a preview (Reload Data, a project opened, a web address)
+    /// offers Cancel; a cancelled one isn't read again by itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_overview_read_without_a_preview_offers_cancel() {
+        let _reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = in_place_reader().lock().unwrap().take();
+        let held: Arc<Mutex<Option<InPlaceRead>>> = Arc::default();
+        let keep = held.clone();
+        set_in_place_reader(move |_, done| *keep.lock().unwrap() = Some(done));
+        let mut layer = RasterLayer::opening_in_place("https://cancel-reload.invalid/scene.tif");
+        *in_place_reader().lock().unwrap() = previous;
+        assert!(layer.is_reading() && layer.overview_progress().is_some());
+        layer.cancel_overview();
+        let done = held.lock().unwrap().take().unwrap();
+        done(Ok(dem()));
+        assert!(!layer.poll_reload());
+        assert!(layer.data.is_none() && layer.error.as_deref().is_some_and(|e| e.contains("cancelled")), "{:?}", layer.error);
+        assert!(layer.read_failure().is_none(), "a cancelled read isn't read again by itself");
+    }
+
     /// A completed read can wait for a render copy or the blocking consumer. Revocation
     /// between callback and application must refuse both consumers of the shared slot.
     #[test]
     fn permission_policy_completed_raster_checks_lifetime_at_application() {
         use rustgis_data::source::remote;
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let _reader = READER.lock().unwrap_or_else(|e| e.into_inner());
         let previous = in_place_reader().lock().unwrap().take();
         set_in_place_reader(|_, done| done(Ok(dem())));
         let mut failures = Vec::new();

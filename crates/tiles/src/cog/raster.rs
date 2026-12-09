@@ -198,8 +198,11 @@ pub fn display_grid(path: &str, info: &Info, scaled: bool) -> Result<Raster, Str
     .map_err(|e| e.to_string())?;
     raster.overview = Some((full.width, full.height));
     rustgis_data::raster::cog::describe_overview(&mut raster, path, layout, 0, Vec::new());
+    // What scaling applied, said as `physical_units` says it of the overview: a preview whose
+    // overview never lands says it from here.
     if scaled {
-        raster.to_physical_counted();
+        let (applied, _) = raster.to_physical_counted();
+        raster.lost.extend(applied.into_iter().map(rustgis_data::loss::Note::plain));
     }
     let range = match layout.sample_bits {
         Some(bits @ (1 | 2 | 4)) => (0.0, f32::from((1u16 << bits) - 1)),

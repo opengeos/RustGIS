@@ -8480,6 +8480,7 @@ fn a_missing_datum_grid_is_said_once() {
 
 /// A preview's coordinate system counts as in use while its overview is still being read: its
 /// missing datum grid is said, and asked for, before the overview lands.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_preview_in_a_system_without_its_grid_is_said_before_its_overview() {
     let nad27 = rustgis_data::raster::Crs::from_epsg(4267).unwrap();
@@ -26105,7 +26106,7 @@ fn plugin_mosaics_of_project_layers_need_no_files() {
     let east = s.map().layer_by_name("east").unwrap().id;
     s.map_mut().layer_mut(east).unwrap().raster.as_mut().unwrap().data = None;
     let e = forward(&mut s, "eng-mosaic", "raster.mosaic", json!({"inputs": ["west", "east"]})).unwrap_err();
-    assert!(e.contains("no raster layer 'east'") && !e.contains("permission"), "{e}");
+    assert!(e.contains("east: the raster's pixels are not loaded") && !e.contains("permission"), "{e}");
     rustgis_plugins::unload("eng-mosaic");
 }
 
@@ -39480,6 +39481,31 @@ fn identify_reports_a_cog_with_an_unfinished_overview_as_pending() {
     }
     s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().wait_for_overview().unwrap();
     assert_eq!(s.run("identify", &point).unwrap()["pixelState"], "value");
+}
+
+/// Value readers say a web address's overview is still being read, as they say a local
+/// preview's, rather than that its pixels couldn't be read.
+#[test]
+fn value_readers_say_a_cogs_overview_is_still_being_read() {
+    use crate::render::rustgis_tiles::cog;
+    let (base, _) = serve_ranges(rustgis_data::raster::cog::example(512, 256));
+    let url = format!("{base}/scene.tif");
+    let [west, south, east, north] = cog::info_blocking(&url).unwrap().bounds;
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    let added = crate::cmd::layer::add_cog(&mut s, &json!({"name": "Scene"}), &url, true).unwrap();
+    let id = added["layer"].as_u64().unwrap() as u32;
+    let raster = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    assert!(raster.is_reading() && !raster.has_pending_preview());
+    let (lon, lat) = ((west + east) / 2., (south + north) / 2.);
+    let pending = crate::cmd::raster::OVERVIEW_PENDING;
+    let spectral = s.run("raster.spectral", &json!({"layer": id, "lon": lon, "lat": lat})).unwrap_err();
+    assert!(spectral.contains(pending), "{spectral}");
+    s.map_mut().editing.settings.elevation = rustgis_map::design::Elevation::Surface("Scene".into());
+    let edit = s.run("edit.addPoint", &json!({"x": lon, "y": lat, "newLayer": true})).unwrap_err();
+    assert!(edit.contains(pending), "{edit}");
+    let profile = s.run("profile.create", &json!({"layer": "Scene", "points": [[west, lat], [east, lat]]})).unwrap_err();
+    assert!(profile.contains(pending), "{profile}");
 }
 
 /// A raster layer read in place whose read can't start (a project edited by hand keeps an address

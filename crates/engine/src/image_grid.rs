@@ -87,7 +87,7 @@ pub(crate) fn read(r: &RasterLayer) -> Result<Frame, String> {
                 return Err("Original image grids require a GeoTIFF source. Export this image as a GeoTIFF and add that file.".into());
             }
             placed()?;
-            if r.has_pending_preview() {
+            if r.overview_reading() {
                 return Err(crate::cmd::raster::OVERVIEW_PENDING.into());
             }
             let displayed = r.data.as_ref().ok_or("The image pixels are not loaded. Use Reload Data, then retry the operation.")?;

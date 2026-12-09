@@ -1414,12 +1414,12 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         && !globe_view
         && cam.bearing == 0.0
         && cam.pitch == 0.0
-        && (drawing_raster_tiles
-            || (app.session.map().tiles.is_empty()
-                && (app.map.texture.is_some() || app.map.gpu_frame.is_some())
-                && app.map.key.is_some_and(|k| {
-                    k.rev == key.rev && k.size == key.size && k.sources == key.sources && (k.cam != key.cam || k.draft)
-                })))
+        && settles_off_frame(
+            drawing_raster_tiles,
+            app.session.map().tiles.is_empty() && (app.map.texture.is_some() || app.map.gpu_frame.is_some()),
+            app.map.key,
+            key,
+        )
         // A frame the worker couldn't draw (it panicked, or the system refused its thread) is
         // drawn on the UI thread, as before: a refused thread costs smoothness, not the frame.
         && !app.map.tilt_settle.failed(key);
@@ -5680,6 +5680,18 @@ fn later(a: u64, b: u64) -> bool {
     a.wrapping_sub(b).cast_signed() > 0
 }
 
+/// Whether a flat map's next exact frame is drawn off the UI thread ([`paint_map`]): a move of the
+/// view over a frame it can stand in for, or tiles of a raster read in place arriving. A change to
+/// the map itself (`rev`, size, streamed reads) is drawn at once either way.
+fn settles_off_frame(drawing_raster_tiles: bool, frame_to_move: bool, shown: Option<Key>, key: Key) -> bool {
+    shown.is_some_and(|k| {
+        k.rev == key.rev
+            && k.size == key.size
+            && k.sources == key.sources
+            && (drawing_raster_tiles || (frame_to_move && (k.cam != key.cam || k.draft)))
+    })
+}
+
 /// Whether a change to the map's contents keeps the frame on screen (`shown`) until the exact
 /// frame for `key` arrives, instead of a coarse preview of the whole map: the view and the layers
 /// shown are the same (a layer's colour, transparency, symbology or labels changed, or its
@@ -5720,7 +5732,7 @@ fn held_tiles(key: Key, drawing: Option<Key>, shown: Option<Key>, since_render: 
 
 #[cfg(test)]
 mod tile_redraw_tests {
-    use super::{KEEP_FRAME_MS, Key, held_tiles, keeps_frame, shows_finished};
+    use super::{KEEP_FRAME_MS, Key, held_tiles, keeps_frame, settles_off_frame, shows_finished};
 
     fn key(tiles: u64) -> Key {
         Key { rev: 4, cam: (1, 2, 3, 0, 0), size: [800, 600], draft: false, tiles, sources: 0, shown: 0 }
@@ -5882,6 +5894,23 @@ mod tile_redraw_tests {
         }
         assert_eq!(started, 0);
         assert_eq!(shown, Some(key(28)));
+    }
+
+    #[test]
+    fn a_change_to_the_map_is_drawn_at_once_while_raster_tiles_are_drawn() {
+        // Tiles of a raster read in place arriving, or the view moved: off the UI thread.
+        let moved = Key { cam: (9, 9, 9, 0, 0), ..key(3) };
+        assert!(settles_off_frame(true, false, Some(key(3)), key(4)));
+        assert!(settles_off_frame(true, false, Some(key(3)), moved));
+        // An edit, a layer shown or hidden, a resize: drawn at once (a dropped preview's tiles
+        // are still drawn from the file, so this holds for the rest of the session).
+        assert!(!settles_off_frame(true, true, Some(key(3)), Key { rev: 5, ..key(3) }));
+        assert!(!settles_off_frame(true, true, Some(key(3)), Key { size: [400, 300], ..key(3) }));
+        assert!(!settles_off_frame(true, true, None, key(3)));
+        // Without raster tiles, a move with a frame to move settles; the same view doesn't.
+        assert!(settles_off_frame(false, true, Some(key(3)), moved));
+        assert!(!settles_off_frame(false, true, Some(key(3)), key(3)));
+        assert!(!settles_off_frame(false, false, Some(key(3)), moved));
     }
 
     #[test]

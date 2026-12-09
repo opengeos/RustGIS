@@ -144,10 +144,15 @@ fn raster_named(input: &impl super::InputSource, n: &str) -> Result<Arc<Raster>,
     let context = input.input_context();
     let s = &context;
     let layer = s.map().layer_by_name(n).and_then(|l| l.raster.as_ref());
-    if layer.is_some_and(|r| r.has_pending_preview()) {
+    if layer.is_some_and(|r| r.overview_reading()) {
         return Err(super::raster::OVERVIEW_PENDING.into());
     }
-    layer.and_then(|r| r.data.clone()).ok_or_else(|| format!("no raster layer '{n}'"))
+    let layer = layer.ok_or_else(|| format!("no raster layer '{n}'"))?;
+    // A raster whose pixels couldn't be read (its overview cancelled or failed) says why.
+    layer.data.clone().ok_or_else(|| match &layer.error {
+        Some(error) => format!("{n}: {error}"),
+        None => format!("{n}: the raster's pixels are not loaded"),
+    })
 }
 
 pub(crate) fn raster(s: &Session, p: &Value) -> Result<Arc<Raster>, String> {

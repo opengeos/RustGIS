@@ -31,10 +31,20 @@ pub(crate) const JPEG2000_WEB_LIMITATION: &str = "JPEG 2000 opens in the desktop
 
 pub(crate) const OVERVIEW_PENDING: &str = "the raster overview is still being read";
 
+/// A raster layer's pixels, or why it has none: its overview still being read (a preview's or a
+/// web address's), else what `missing` says.
+pub(crate) fn pixels_of(layer: Option<&RasterLayer>, name: &str, missing: impl FnOnce() -> String) -> Result<Arc<Raster>, String> {
+    match layer {
+        Some(rl) if rl.data.is_some() => rl.data.clone().ok_or_else(missing),
+        Some(rl) if rl.overview_reading() => Err(format!("{name}: {OVERVIEW_PENDING}")),
+        _ => Err(missing()),
+    }
+}
+
 pub(crate) fn need_raster(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.raster.as_ref().is_some_and(|r| r.data.is_some()) => None,
-        Some(l) if l.raster.as_ref().is_some_and(|r| r.has_pending_preview()) => Some(OVERVIEW_PENDING),
+        Some(l) if l.raster.as_ref().is_some_and(|r| r.overview_reading()) => Some(OVERVIEW_PENDING),
         Some(l) if l.is_raster() => Some("the raster's data couldn't be read"),
         _ => Some("select a raster layer in the Layers pane first"),
     }
@@ -253,7 +263,7 @@ fn get(s: &Session, p: &Value) -> Result<(u32, Arc<Raster>), String> {
     let l = s.map().layer(id).ok_or("no such layer")?;
     let rl = l.raster.as_ref().ok_or_else(|| format!("{} isn't a raster layer", l.name))?;
     let data = rl.data.clone().ok_or_else(|| {
-        if rl.has_pending_preview() {
+        if rl.overview_reading() {
             format!("{}: {OVERVIEW_PENDING}", l.name)
         } else {
             format!("{}: the raster's data couldn't be read", l.name)
@@ -3291,29 +3301,41 @@ mod tests {
         assert_eq!(stored.counts(), raster::ScaleCounts::default());
     }
 
+    /// Holds a preview's whole-overview worker at its first look at Cancel until the test sends
+    /// on the channel ([`Pause::new`]), so the test acts while the overview is still being read.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Pause {
+        caller: std::thread::ThreadId,
+        ready: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Pause {
+        /// The probe to install around the read, and the sender that releases the worker.
+        fn new() -> (Arc<Pause>, std::sync::mpsc::Sender<()>) {
+            let (release, ready) = std::sync::mpsc::channel();
+            (Arc::new(Pause { caller: std::thread::current().id(), ready: std::sync::Mutex::new(Some(ready)) }), release)
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    impl rustgis_data::progress::Probe for Pause {
+        fn cancelled(&self) -> bool {
+            if std::thread::current().id() == self.caller {
+                return false;
+            }
+            let ready = self.ready.lock().unwrap().take();
+            // test-wait: the test releases the hold once it has acted.
+            ready.is_some_and(|ready| ready.recv_timeout(std::time::Duration::from_secs(30)).is_err())
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn desktop_preview_draws_before_the_overview_and_refuses_value_reads() {
         use crate::cmd::reads;
         use crate::render::rustgis_tiles::cog;
 
-        // Keep the whole-overview worker paused while the real map renderer fetches tiles.
-        struct Pause {
-            caller: std::thread::ThreadId,
-            ready: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-        }
-        impl rustgis_data::progress::Probe for Pause {
-            fn cancelled(&self) -> bool {
-                if std::thread::current().id() == self.caller {
-                    return false;
-                }
-                let ready = self.ready.lock().unwrap().take();
-                // test-wait: release the hold after observing tiles on the map.
-                ready.is_some_and(|ready| ready.recv_timeout(std::time::Duration::from_secs(30)).is_err())
-            }
-            fn begin(&self, _: u64) {}
-            fn advance(&self, _: u64) {}
-        }
         let path = std::env::temp_dir().join(format!("rustgis-open-preview-{}.tif", std::process::id()));
         let name = path.to_str().unwrap();
         std::fs::write(&path, raster::cog::example(32, 16)).unwrap();
@@ -3328,8 +3350,8 @@ mod tests {
             limit.set(before);
             read.unwrap()
         });
-        let (release, ready) = std::sync::mpsc::channel();
-        let probe = Arc::new(Pause { caller: std::thread::current().id(), ready: std::sync::Mutex::new(Some(ready)) });
+        // Keep the whole-overview worker paused while the real map renderer fetches tiles.
+        let (probe, release) = Pause::new();
         let guard = rustgis_data::progress::install(Some(probe));
         let answer = reads::read_land(&mut s, read).unwrap();
         drop(guard);
@@ -3463,7 +3485,8 @@ mod tests {
     }
 
     /// A preview whose overview is cancelled says what reading its header lost (here a sidecar's
-    /// transform over the file's own), coded and once; one whose overview lands says it once too.
+    /// transform over the file's own, coded) and the scale it applied, once; one whose overview
+    /// lands says them once too.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_cancelled_preview_says_its_header_losses_once() {
@@ -3475,10 +3498,11 @@ mod tests {
         let name = path.to_str().unwrap();
         let sidecar = raster::pam::sidecar_paths(&path).remove(0);
         std::fs::write(&path, raster::cog::example(32, 16)).unwrap();
-        std::fs::write(&sidecar, "<PAMDataset><GeoTransform>10, 0.01, 0, 46, 0, -0.01</GeoTransform></PAMDataset>").unwrap();
+        let pam = r#"<PAMDataset><GeoTransform>10, 0.01, 0, 46, 0, -0.01</GeoTransform><PAMRasterBand band="1"><Scale>2</Scale></PAMRasterBand></PAMDataset>"#;
+        std::fs::write(&sidecar, pam).unwrap();
         let mut s = Session::new(crate::Project::default());
         s.in_place_wait = false;
-        let p = json!({"path": name, "qgisStyle": false});
+        let p = json!({"path": name, "qgisStyle": false, "scaled": true});
         for cancel in [true, false] {
             let work = reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
             let read = HELD_WHOLE.with(|limit| {
@@ -3488,12 +3512,20 @@ mod tests {
                 read.unwrap()
             });
             let mark = s.notice_mark();
+            // The worker waits until Cancel is pressed, so the overview can't land first.
+            let (probe, release) = Pause::new();
+            let guard = rustgis_data::progress::install(Some(probe));
             let answer = reads::read_land(&mut s, read).unwrap();
+            drop(guard);
             assert_eq!(answer["pending"], true);
             let id = answer["layer"].as_u64().unwrap() as u32;
             let rl = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+            assert!(rl.is_reading());
             if cancel {
                 rl.cancel_overview();
+            }
+            release.send(()).unwrap();
+            if cancel {
                 let error = rl.wait_for_overview().unwrap_err();
                 assert!(error.contains("cancelled"), "{error}");
             } else {
@@ -3503,6 +3535,8 @@ mod tests {
             s.notice_landed_rasters();
             let replaced = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedGeoreference)).count();
             assert_eq!(replaced, 1, "cancelled {cancel}: {:?}", s.notices_since(mark));
+            let scaled = s.notices_since(mark).iter().filter(|n| n.text.contains("band 1 scaled by 2")).count();
+            assert_eq!(scaled, 1, "cancelled {cancel}: {:?}", s.notices_since(mark));
             s.run("edit.undo", &Value::Null).unwrap();
         }
         cog::forget_local_file(name);

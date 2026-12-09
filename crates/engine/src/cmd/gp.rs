@@ -1653,16 +1653,17 @@ pub(crate) fn tiled_inputs(
             if !seen.insert(key.clone()) {
                 continue;
             }
-            if rl.has_pending_preview() {
-                return Err(format!("{}: {}", l.name, super::raster::OVERVIEW_PENDING));
-            }
             // A suite tool stages the file by its path: one no longer there would have it stage
-            // the overview the layer holds instead, so it is refused.
+            // the overview the layer holds instead, so it is refused. It doesn't read the
+            // overview, so one still being read doesn't hold it.
             if tiled == Tiled::ByPath {
                 if !std::path::Path::new(path).is_file() {
                     return Err(format!("{}: its file {path} is no longer there: Reload Data or Repair Data Source first", l.name));
                 }
                 continue;
+            }
+            if rl.overview_reading() {
+                return Err(format!("{}: {}", l.name, super::raster::OVERVIEW_PENDING));
             }
             if tiled == Tiled::Overview {
                 if let Some(overview) = l.raster.as_ref().and_then(|rl| rl.data.as_ref())

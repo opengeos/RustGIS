@@ -97,7 +97,7 @@ fn plan(s: &Session, target: Option<u32>, crs: Crs, points: Vec<Option<Coord>>) 
     check_size(points.len())?;
     let layer = source_layer(s).ok_or("the elevation surface is unavailable; choose a surface again")?;
     let raster = layer.raster.as_ref().ok_or("no elevation raster")?;
-    if raster.has_pending_preview() {
+    if raster.overview_reading() {
         return Err(super::raster::OVERVIEW_PENDING.into());
     }
     Ok(Plan {
@@ -225,7 +225,7 @@ pub(super) fn sample(s: &mut Session, id: u32, points: Vec<Option<Coord>>) -> Re
     if !points.iter().any(Option::is_some) {
         return Ok(Some(Samples { values: vec![None; points.len()], rounded: 0, name: layer.name.clone(), scaled: Default::default() }));
     }
-    if layer.raster.as_ref().is_some_and(|r| r.has_pending_preview()) {
+    if layer.raster.as_ref().is_some_and(|r| r.overview_reading()) {
         return Err(super::raster::OVERVIEW_PENDING.into());
     }
     if layer.raster.as_ref().and_then(|r| r.data.as_ref()).is_none() {

@@ -1800,10 +1800,10 @@ On the desktop, a large tiled GeoTIFF with usable overviews opens in place. The 
 from the part in view while the overview loads in the background. Cancel in the status bar stops
 the overview read. The map can still draw source tiles within its cache budget.
 
-When the desktop session returns before the overview is ready, `layer.addData` returns
-`"pending": true` and null `width` and `height`. This can also occur for the Assistant and MCP
-clients attached to the desktop session. The command line, Python and standalone MCP wait and
-return the completed size. Identify reports a pending overview when it can locate the point
+In the desktop and phone apps, `layer.addData` can return before the overview is ready, with
+`"pending": true` and null `width` and `height`. This applies to every caller in those apps: the
+Add Data dialog, the Assistant, MCP clients attached to the app and plugins. The command line,
+Python and standalone MCP wait and return the completed size. Identify reports a pending overview when it can locate the point
 in the raster. Run Identify again once the overview is ready to get the full-resolution values.
 After Cancel or an overview read failure, use **Reload Data** before running Identify or a
 spectral query on that layer.

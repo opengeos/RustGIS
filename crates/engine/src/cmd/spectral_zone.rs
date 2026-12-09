@@ -64,7 +64,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     let (crs, rings) = zone_rings(s, name)?;
     let layer = s.map().layer_by_name(raster_name(s.map(), p)?).ok_or("no raster layer")?;
     let raster = layer.raster.as_ref().ok_or("no raster")?;
-    if raster.has_pending_preview() {
+    if raster.overview_reading() {
         return Err(crate::cmd::raster::OVERVIEW_PENDING.into());
     }
     Ok(Plan {

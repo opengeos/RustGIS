@@ -399,9 +399,14 @@ pub(crate) fn draw_preview(
     tiles_only: bool,
 ) -> Result<bool, String> {
     use rustgis_tiles::cog;
-    // The full raster's rotation and a view-wide DRA stretch need the whole image's look.
+    // The full raster's rotation and a view-wide DRA stretch need the whole image's look: a turned
+    // layer is left out until its overview lands, and says so rather than drawing nothing.
     if turned(style.rotation) {
-        return Ok(false);
+        return Err(if tiles_only {
+            "its rotation can't be drawn from the file's tiles; use Reload Data to read its overview".into()
+        } else {
+            "its rotation is drawn once its overview has been read".into()
+        });
     }
     let Some(want) = in_view(grid, view, place, pm.width(), pm.height(), false) else { return Ok(false) };
     let Some(info) = cog::info_for_display(address, grid)? else { return Ok(true) };
@@ -2295,6 +2300,14 @@ mod tests {
         }
         let high_dpi = View { pixels_per_point: 2.0, ..view };
         let scaled = preview_pixels(&path, &grid, &style, &high_dpi, 0.5);
+        // Turned, it isn't drawn from tiles, and says why.
+        let turned = RasterStyle { rotation: 30.0, ..style.clone() };
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        for tiles_only in [false, true] {
+            let mut pm = Pixmap::new(16, 16).unwrap();
+            let why = draw_preview(&mut pm, address, &grid, &turned, &view, 1.0, place, tiles_only).unwrap_err();
+            assert!(why.contains("rotation"), "{why}");
+        }
         let alpha = whole.pixel(7, 8).unwrap().alpha();
         for x in 14..18 {
             assert_eq!(scaled.pixel(x, 16).unwrap().alpha(), alpha, "opacity at the 2× tile boundary");
