@@ -497,7 +497,7 @@ pub fn answer(url: &str, bytes: &[u8], max: usize, base64: bool, parse: bool) ->
     }
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).map_err(|_| crate::sources::message_with_address(url, "the answer isn't UTF-8 text"))?;
-    Ok(match parsed(text).filter(|_| parse) {
+    Ok(match parse.then(|| parsed(text)).flatten() {
         Some(v) => json!({"url": url, "text": text, "json": v}),
         None => json!({"url": url, "text": text}),
     })
@@ -2044,12 +2044,13 @@ mod tests {
         assert_eq!(a["text"], "plain");
         assert!(a.get("json").is_none());
         assert!(answer("https://x.org/t", b"{broken", MAX_BYTES, false, true).unwrap().get("json").is_none());
+        // Not parsed when not asked to be (a large answer): `text` only.
+        let a = answer("https://x.org/t", br#"{"a": 1}"#, MAX_BYTES, false, false).unwrap();
+        assert_eq!(a, json!({"url": "https://x.org/t", "text": r#"{"a": 1}"#}));
         assert!(answer("https://x.org/t", b"\xff\xfe", MAX_BYTES, false, true).unwrap_err().contains("UTF-8"));
         assert!(answer("https://x.org/t", &vec![b' '; MAX_BYTES + 1], MAX_BYTES, false, true).unwrap_err().contains("larger"));
     }
 
-    /// Answers fetched with a larger limit have their own budget: they never push the small ones
-    /// out, and the newest always stays.
     #[test]
     fn a_refusal_for_size_says_the_limit_and_what_raises_it() {
         let hint = format!("maxBytes raises it, up to {MAX_ASKED}");
@@ -2074,6 +2075,8 @@ mod tests {
         assert!(!said.contains("rustgis-") && said.matches("h.example.org/api").count() == 1 && !said.contains("2024"), "{said}");
     }
 
+    /// Answers fetched with a larger limit have their own budget: they never push the small ones
+    /// out, and the newest always stays.
     #[test]
     fn large_answers_are_kept_apart() {
         let mut c = Cache::default();
