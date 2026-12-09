@@ -2139,6 +2139,14 @@ impl StagedWrite {
             return Err(std::io::Error::other(DataError::Cancelled));
         }
         if let Some(tmp) = &self.tmp {
+            // A file written as it goes takes a while: a mode the destination was given meanwhile
+            // is the one installed, not the one copied at staging.
+            #[cfg(unix)]
+            if let Some(now) = destination_permissions(&self.path)?
+                && self.destination_permissions.as_ref() != Some(&now)
+            {
+                std::fs::set_permissions(tmp, now)?;
+            }
             std::fs::rename(tmp, &self.path)?;
             self.tmp = None;
             (self.reserved, self.folder) = (None, None);
@@ -9515,6 +9523,24 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         assert!(open_lock_file(&path, false, 0o600).is_ok());
         assert!(open_lock_file(&path, true, 0o600).is_ok());
+    }
+
+    /// A mode the destination is given while a file is written to replace it is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_changed_during_a_write_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_with(&path, |out| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            out.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     /// A text file written to a path is made as it goes, byte for byte the file the buffered
