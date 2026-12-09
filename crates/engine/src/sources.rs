@@ -235,7 +235,7 @@ impl Sources {
             for mut row in rows {
                 // An outer source address supplies context for the keys directly inside extra,
                 // including in raw rows retained past the list limit.
-                let has_secret = holds_secret(&row);
+                let has_secret = holds_secret(&row) || row.pointer("/extra/where").is_some_and(private_filter);
                 let web = row.get("address").is_some_and(|address| web_address(address, 0));
                 if web
                     && !has_secret
@@ -986,23 +986,52 @@ pub fn clean(mut s: Source) -> Result<Source, String> {
 }
 
 fn private_source_filter(source: &Source) -> bool {
-    source.extra.get("where").is_some_and(|filter| holds_secret(filter) || filter.as_str().is_some_and(names_secret_field))
+    source.extra.get("where").is_some_and(private_filter)
+}
+
+/// Whether a source's filter (`extra.where`) holds a secret or names a secret's field.
+fn private_filter(filter: &Value) -> bool {
+    holds_secret(filter) || filter.as_str().is_some_and(names_secret_field)
 }
 
 /// Whether a filter names a field called like a password, secret or token (`password = '…'`):
-/// what it compares that field with may be one. A plain `key` is as often a lookup key.
+/// what it compares that field with may be one. A plain `key` is as often a lookup key. Quoted as
+/// the expression language quotes: `'…'` is text, which is passed over, and `"…"` and `!…!` are
+/// field names, which an apostrophe inside doesn't end.
 fn names_secret_field(filter: &str) -> bool {
-    let mut words = String::with_capacity(filter.len());
-    let mut quoted = false;
-    for c in filter.chars() {
-        if c == '\'' {
-            quoted = !quoted;
-            words.push(' ');
-        } else if !quoted {
-            words.push(if c.is_alphanumeric() || c == '_' { c } else { ' ' });
+    let secret = |name: &str| !name.trim().eq_ignore_ascii_case("key") && secret_key(name.trim());
+    let mut names = Vec::new();
+    let mut bare = String::new();
+    let mut chars = filter.chars().peekable();
+    while let Some(c) = chars.next() {
+        let close = match c {
+            '\'' | '"' => Some(c),
+            '!' if chars.peek().is_some_and(|n| *n != '=') => Some('!'),
+            _ => None,
+        };
+        let Some(close) = close else {
+            bare.push(if c.is_alphanumeric() || c == '_' { c } else { ' ' });
+            continue;
+        };
+        bare.push(' ');
+        let mut quoted = String::new();
+        while let Some(ch) = chars.next() {
+            if ch != close {
+                quoted.push(ch);
+            } else if close != '!' && chars.peek() == Some(&close) {
+                // Doubled, the quote is part of what it quotes.
+                quoted.push(ch);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if close != '\'' {
+            names.push(quoted);
         }
     }
-    words.split_whitespace().any(|w| !w.eq_ignore_ascii_case("key") && secret_key(w))
+    names.iter().any(|n| secret(n) || n.split(|c: char| !c.is_alphanumeric() && c != '_').any(secret))
+        || bare.split_whitespace().any(secret)
 }
 
 /// A name from an address: its last part, without the extension.
@@ -2402,8 +2431,25 @@ MIIE
         assert_eq!(session.sources.recent.len(), 1);
         assert_eq!(session.sources.secrets_left_out(), 2);
         assert!(!session.sources.to_json().contains("hunter2-fixture"));
+        // Nor is one read from stored preferences kept as it was written.
+        let stored = json!({"recent": [{"kind": "url", "name": "Area", "address": "https://example.com/stored.fgb",
+            "extra": {"bbox": "[0,0,2,2]", "where": "\"Password\" = 'hunter4-fixture'"}}]});
+        let stored = Sources::from_json(&stored.to_string());
+        assert!(stored.recent.is_empty());
+        assert_eq!(stored.secrets_left_out(), 1);
+        assert!(!stored.to_json().contains("hunter4-fixture"));
+        // An apostrophe inside a quoted field name doesn't hide the field after it.
+        let mut hidden = source("\"owner's name\" = 'x' AND password = 'hunter3-fixture'");
+        hidden.address = "https://example.com/hidden.fgb".into();
+        session.note_source(hidden);
+        assert_eq!(session.sources.recent.len(), 1);
+        assert!(!session.sources.to_json().contains("hunter3-fixture"));
+        let mut bang = source("!api_token! = 'x'");
+        bang.address = "https://example.com/bang.fgb".into();
+        session.note_source(bang);
+        assert_eq!(session.sources.recent.len(), 1);
         // A lookup key or a word inside a literal isn't a secret's field.
-        let mut plain = source("key = 'token' AND kind = 2");
+        let mut plain = source("key = 'token' AND kind = 2 AND kind != 3 AND \"owner's name\" = 'password'");
         plain.address = "https://example.com/plain.fgb".into();
         session.note_source(plain);
         assert_eq!(session.sources.recent.len(), 2);

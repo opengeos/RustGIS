@@ -968,10 +968,10 @@ pub fn open_url_blocking(url: &str) -> Result<Box<dyn FeatureSource>> {
 pub struct AreaQuery {
     schema: Dataset,
     expression: crate::query::Expr,
-    /// With an area measure, the area's geometries whose area is ambiguous, which a Definition
-    /// Query on the same rows refuses ([`AreaQuery::refusal`]). The schema has no rows to check
-    /// when the filter is parsed, so each candidate is checked as it is decoded.
-    ambiguous: Option<std::sync::Mutex<Vec<Geometry>>>,
+    /// With an area measure, what a Definition Query on the same rows would refuse
+    /// ([`AreaQuery::refusal`]): the schema has no rows to check when the filter is parsed, so
+    /// each candidate is counted as it is decoded. Counts only, never the geometries.
+    ambiguous: Option<std::sync::Mutex<crate::AreaAmbiguity>>,
 }
 
 impl AreaQuery {
@@ -981,16 +981,14 @@ impl AreaQuery {
         schema.crs = info.coordinate_system();
         schema.held_in = src.coord_crs();
         let expression = crate::query::parse(text, &schema).map_err(DataError::Format)?;
-        let ambiguous = crate::query::uses_area(&expression).then(Default::default);
+        let ambiguous = crate::query::uses_area(&expression).then(|| std::sync::Mutex::new(crate::AreaAmbiguity::for_dataset(&schema)));
         Ok(Self { schema, expression, ambiguous })
     }
 
     fn matches(&self, feature: &Feature) -> bool {
         // Every candidate in the box counts, whether or not the expression reaches its measure.
-        if let (Some(kept), Some(g)) = (&self.ambiguous, &feature.geometry)
-            && self.schema.ambiguous_area_message(std::iter::once(g)).is_some()
-        {
-            kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(g.clone());
+        if let (Some(tally), Some(g)) = (&self.ambiguous, &feature.geometry) {
+            tally.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(g);
         }
         let row = usize::try_from(feature.id.saturating_sub(1)).unwrap_or(usize::MAX);
         crate::query::matches_feature(&self.expression, &self.schema, feature, row)
@@ -998,8 +996,7 @@ impl AreaQuery {
 
     /// Why a Definition Query measuring area would refuse the rows read, as it says it.
     fn refusal(&self) -> Option<String> {
-        let kept = self.ambiguous.as_ref()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let message = self.schema.ambiguous_area_message(kept.iter())?;
+        let message = self.ambiguous.as_ref()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).message()?;
         Some(format!("{}: {message}", self.schema.name))
     }
 }
@@ -1072,7 +1069,7 @@ fn read_area(src: &dyn FeatureSource, extent: Extent, filter: Option<&str>, rang
     if let Some(why) = filter.as_ref().and_then(AreaQuery::refusal) {
         return Err(DataError::Format(why));
     }
-    let (ds, mut report) = finish_extent(src, batch, read_budget::bytes())?;
+    let (ds, mut report) = finish_extent(src, batch, read_budget::bytes(), "box")?;
     if report.skipped > 0 {
         let text = if report.skipped == 1 {
             format!("{}: 1 unreadable row was left out of the area read", ds.name)
@@ -1351,16 +1348,18 @@ fn materialize_bounded_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Req
     };
     #[cfg(target_arch = "wasm32")]
     let batch = src.read_complete_extent(req)?;
-    finish_extent(src.as_ref(), batch, budget)
+    finish_extent(src.as_ref(), batch, budget, "clip area")
 }
 
-fn finish_extent(src: &dyn FeatureSource, batch: Batch, budget: u64) -> Result<(Dataset, ReadReport)> {
+/// The rows of a complete area read, held within `budget`; `smaller` names what to make smaller
+/// when they aren't (the box drawn, or the area clipped to).
+fn finish_extent(src: &dyn FeatureSource, batch: Batch, budget: u64, smaller: &str) -> Result<(Dataset, ReadReport)> {
     if !batch.complete || batch.features.len() > MAX_LIMIT {
         return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)));
     }
     if chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64 > budget {
         return Err(DataError::Format(format!(
-            "{}: the requested area exceeds the feature memory budget; use a smaller box",
+            "{}: the requested area exceeds the feature memory budget; use a smaller {smaller}",
             src.info().name
         )));
     }

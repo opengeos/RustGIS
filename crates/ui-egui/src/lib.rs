@@ -7747,7 +7747,7 @@ impl RustGisApp {
         let watch = std::sync::Arc::downgrade(&slot);
         let claim = remote::current_still();
         let wanted: remote::Still = std::sync::Arc::new(move || watch.strong_count() > 1 && claim.as_ref().is_none_or(|still| still()));
-        let anonymous = params.get("anonymous").and_then(Value::as_bool) == Some(true);
+        let anonymous = params.get("anonymous").and_then(rustgis_engine::cmd::bool_value) == Some(true);
         let address = rustgis_engine::service_logins::fetch_url(area.is_some() && anonymous, &url);
         let rows = area.map(|_| rustgis_engine::analysis::control::Control::new());
         let probe_rows = rows.clone();

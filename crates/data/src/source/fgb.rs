@@ -920,6 +920,18 @@ impl FgbSource {
     }
 }
 
+/// Says what an area read through the spatial index can't count. A writer gives a row without a
+/// location whatever box it likes in the index: an empty one, which no search meets, or the box of
+/// the row before it. A search finds only those whose box meets the area, which it counts
+/// ([`super::unlocated_area_note`]); the rest go unseen. A file read without its index counts all.
+fn unindexed_rows_note(mut batch: Batch) -> Batch {
+    batch.notes.push(crate::loss::Note::plain(
+        "rows without a location are found only where the file's spatial index places them, so any it places outside the area were left out uncounted"
+            .to_string(),
+    ));
+    batch
+}
+
 fn area_budget() -> DataError {
     DataError::Format("FlatGeobuf: the requested area exceeds the read budget; use a smaller box".into())
 }
@@ -934,7 +946,7 @@ impl FeatureSource for FgbSource {
 
     fn read_url_area(&self, req: &Request, filter: Option<&super::AreaQuery>) -> Result<Batch> {
         let input = match &self.input {
-            Input::Remote(file) => return self.read_remote(file, req, true, true, filter),
+            Input::Remote(file) => return self.read_remote(file, req, true, true, filter).map(unindexed_rows_note),
             Input::Bytes(input) => input,
             Input::Path(..) => return Err(DataError::Unsupported("a URL area read from a local path".into())),
         };
@@ -966,7 +978,7 @@ impl FeatureSource for FgbSource {
         let mut chunks = super::chunk_memory::Chunker::new(64 << 10, &mut collect)?;
         let mut batch = self.visit_with(&|| Ok(Cursor::new(input.clone())), req, true, filter, &mut chunks)?;
         batch.features = features;
-        Ok(batch)
+        Ok(if self.info.indexed { unindexed_rows_note(batch) } else { batch })
     }
 
     fn info(&self) -> &SourceInfo {
@@ -1614,6 +1626,54 @@ mod geometry_fits_tests {
         }
     }
 
+    /// This writer gives a row without a location the box of the row before it in the index, or
+    /// an empty box, which no search meets, when it comes first: read through the index, by range
+    /// or after a download, the area counts those found and says others may be uncounted.
+    #[test]
+    fn indexed_flatgeobuf_area_says_unlocated_rows_go_uncounted() {
+        use crate::Extent;
+        use crate::loss::LossCode;
+        struct NoGeometry;
+        impl flatgeobuf::geozero::GeozeroDatasource for NoGeometry {
+            fn process<P: flatgeobuf::geozero::FeatureProcessor>(&mut self, _: &mut P) -> flatgeobuf::geozero::error::Result<()> {
+                Ok(())
+            }
+        }
+        for unlocated_first in [false, true] {
+            let mut writer = flatgeobuf::FgbWriter::create("points", GeometryKind::Point).unwrap();
+            let mut point = vec![1u8, 1, 0, 0, 0];
+            point.extend(1f64.to_le_bytes());
+            point.extend(1f64.to_le_bytes());
+            if unlocated_first {
+                writer.add_feature(NoGeometry).unwrap();
+            }
+            writer.add_feature_geom(flatgeobuf::geozero::wkb::Wkb(point), |_| {}).unwrap();
+            if !unlocated_first {
+                writer.add_feature(NoGeometry).unwrap();
+            }
+            let mut bytes = Vec::new();
+            writer.write(&mut bytes).unwrap();
+            let url = format!("https://test.example/indexed-unlocated-{unlocated_first}.fgb");
+            super::super::remote::testing::serve(&url, bytes.clone());
+            let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
+            let (send, receive) = std::sync::mpsc::channel();
+            super::super::read_url_extent(&url, extent, None, Box::new(move |result| send.send(result).unwrap()));
+            // test-wait: a range reader that fails to deliver its result should fail the test.
+            let ranged = receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+            let fallback = super::super::read_downloaded_extent(&url, bytes, extent, None).unwrap();
+            // After the point, the row shares its box and is found and counted; first, its box is
+            // empty and nothing finds it. Both reads go through the index and agree.
+            let counted = (!unlocated_first).then_some("points: 1 feature without a location was left out of the area");
+            for (ds, report) in [ranged, fallback] {
+                assert_eq!(ds.features.len(), 1);
+                let losses: Vec<_> =
+                    report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).map(|n| n.as_str()).collect();
+                assert_eq!(losses, counted.into_iter().collect::<Vec<_>>(), "{unlocated_first}");
+                assert!(report.messages.iter().any(|n| n.as_str().contains("left out uncounted")), "{report:?}");
+            }
+        }
+    }
+
     #[test]
     fn flatgeobuf_area_distinguishes_unlocated_and_unreadable_rows() {
         use crate::Extent;
@@ -1649,6 +1709,7 @@ mod geometry_fits_tests {
             let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
             let (ds, report) = super::super::read_downloaded_extent("https://example.com/points.fgb", bytes, extent, None).unwrap();
             assert_eq!(ds.features.len(), 1);
+            assert!(report.messages.iter().all(|n| !n.as_str().contains("uncounted")), "read without an index, they are counted");
             let losses: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).map(|n| n.as_str()).collect();
             if records.len() == 1 {
                 assert!(losses.is_empty(), "{losses:?}");
