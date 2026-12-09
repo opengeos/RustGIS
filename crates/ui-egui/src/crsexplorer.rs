@@ -66,10 +66,10 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
     let mut rows = Vec::new();
     // The id of the group when it is open, to name the systems in it.
     let group = |rows: &mut Vec<Row>, id: String, label: String, depth: u8, members: &[&'static Found]| -> Option<Arc<str>> {
-        let open = all_open || open.contains(&id);
+        let shown = all_open || open.contains(&id);
         let shared: Arc<str> = Arc::from(id.as_str());
-        rows.push(Row::Group { id, label, count: members.len(), depth, open });
-        open.then_some(shared)
+        rows.push(Row::Group { id, label, count: members.len(), depth, open: shown });
+        shown.then_some(shared)
     };
     match view {
         View::List => {}
@@ -103,7 +103,7 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
             }
         }
         View::ByPlace => {
-            // By the place in lower case, so `USA` and `Usa` are one; its first spelling is shown.
+            // By the place in lower case, so `USA` and `Usa` are one; its smallest spelling is shown.
             let mut places: BTreeMap<String, (String, Vec<&'static Found>)> = BTreeMap::new();
             let mut none = Vec::new();
             for f in list {
@@ -114,7 +114,12 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
                 // An area naming a place twice lists the system once under it.
                 let mut seen = HashSet::new();
                 for place in named.into_iter().filter(|p| seen.insert(p.to_lowercase())) {
-                    places.entry(place.to_lowercase()).or_insert_with(|| (place, Vec::new())).1.push(f);
+                    let held = places.entry(place.to_lowercase()).or_insert_with(|| (place.clone(), Vec::new()));
+                    // The same spelling whatever the order of the list: `USA` before `Usa`.
+                    if place < held.0 {
+                        held.0 = place;
+                    }
+                    held.1.push(f);
                 }
             }
             for (key, (label, held)) in places {
@@ -819,7 +824,8 @@ fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, height: 
     });
 }
 
-/// One system of the list, with its star: its code and its name. `id` names the row: what it is, so it is the same control wherever the list is scrolled.
+/// One system of the list, with its star: its code and its name. `id` names the row: what it is,
+/// so it is the same control wherever the list is scrolled.
 fn draw_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, found: &'static Found, height: f32, id: impl std::hash::Hash + std::fmt::Debug) {
     ui.push_id(id, |ui| {
         ui.horizontal_top(|ui| {
@@ -1114,6 +1120,11 @@ mod tests {
         let g: Vec<_> = groups(&rows).iter().map(|g| (g.0.to_string(), g.1)).collect();
         // One header for `USA` and `usa`, with the first spelling; a place named twice counts once.
         assert_eq!(g, [("Spain".to_string(), 2), ("USA".to_string(), 2), ("Other areas".to_string(), 1)]);
+        // The spelling shown doesn't depend on the order of the list.
+        let reversed: Vec<_> = list.iter().rev().copied().collect();
+        let again: Vec<_> =
+            groups(&tree_rows(&reversed, View::ByPlace, &HashSet::new(), false)).iter().map(|g| (g.0.to_string(), g.1)).collect();
+        assert_eq!(g, again);
     }
 
     #[test]

@@ -423,7 +423,7 @@ mod tests {
             ["Guam and Northern Mariana Islands"]
         );
         // What follows a colon lists parts of the place before it.
-        assert!(area_places("World: Afghanistan; Albania; BES Islands - Bonaire.") == ["World"]);
+        assert_eq!(area_places("World: Afghanistan; Albania; BES Islands - Bonaire."), ["World"]);
         assert_eq!(area_places("North and central America: Antigua and Barbuda - onshore."), ["North and central America"]);
         // A `;` inside parentheses doesn't end the place, and the parenthesis is cut with the description.
         assert_eq!(area_places("South America (Aruba; Bonaire; Curacao; Venezuela) between 72°W and 66°W, onshore."), ["South America"]);
