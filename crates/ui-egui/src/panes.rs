@@ -310,10 +310,22 @@ fn web_data(app: &mut RustGisApp, ui: &mut Ui) {
     }
 }
 
+/// What Detach runs for right pane `pane`, in its tab's menu and on the header (#4113): the Script
+/// editor's window, or the pane's, where it has one. None for the Script pane while the editor is
+/// in its window already: the pane says so, with the way back.
+fn detach_command(app: &RustGisApp, pane: RightPane) -> Option<(&'static str, Value)> {
+    if pane == RightPane::Script {
+        return (!app.workflow.script_window.out).then(|| ("ui.script.window", json!({"detached": true})));
+    }
+    crate::panewindow::name(pane).map(|key| ("ui.pane.window", json!({"pane": key, "detached": true})))
+}
+
 /// The right side's header (#303): a tab for each pane open, in the order opened, the one in view
 /// underlined. A tab's ✕ closes its pane, a click on another tab shows it, and a right-click
 /// closes it, the others or all. Tabs that don't fit are listed in a » menu, and the pane in view
-/// always keeps its tab on the strip. The ✕ at the end closes every pane.
+/// always keeps its tab on the strip. The ✕ at the end closes every pane, and Detach beside it
+/// sends the pane in view to a window of its own, where the pane has one, outside the touch
+/// interface.
 fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens) {
     let r = header_strip(ui, t);
     let (pad, cross, gap, more_w) = (9.0, 16.0, 2.0, 28.0);
@@ -323,9 +335,12 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
     let widths: Vec<f32> =
         open.iter().zip(&names).map(|(p, n)| pad + crate::widgets::text_w(ui, n, font(*p == right)) + 4.0 + cross + 5.0).collect();
     // Which tabs fit (by index): all, or the first that leave room for the » and the one in view.
-    // Room left of the ✕ that closes them all.
+    // Room left of the ✕ that closes them all, and of Detach for the pane in view where it has a
+    // window (not in the touch interface).
     let all_w = 30.0;
-    let room = r.width() - 6.0 - 4.0 - all_w;
+    let detach = detach_command(app, right).filter(|_| app.chrome.is_none());
+    let detach_w = if detach.is_some() { crate::detach::BUTTON.x + 4.0 } else { 0.0 };
+    let room = r.width() - 6.0 - 4.0 - all_w - detach_w;
     let mut shown: Vec<usize> = (0..open.len()).collect();
     if widths.iter().map(|w| w + gap).sum::<f32>() > room {
         let room = room - more_w;
@@ -344,11 +359,15 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
             shown.push(on);
         }
     }
+    // A tab ends before the », Detach and the ✕ that closes all: the one in view, alone and wider
+    // than the room, is cut there, with its own ✕ kept clear of theirs.
+    let end = r.min.x + 6.0 + room - if shown.len() < open.len() { more_w } else { 0.0 };
     let mut x = r.min.x + 6.0;
     for &i in &shown {
         let (Some(pane), Some(name), Some(w)) = (open.get(i).copied(), names.get(i).map(String::as_str), widths.get(i).copied()) else {
             continue;
         };
+        let w = w.min(end - x).max(pad + cross + 5.0);
         let (_, cmd) = right_title(pane);
         let on = pane == right;
         let tr = Rect::from_min_size(pos2(x, r.min.y), vec2(w, r.height()));
@@ -359,7 +378,8 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
             p.rect_filled(tr.shrink2(vec2(1.0, 5.0)), CornerRadius::same(4), t.hover);
         }
         let ink = if on { t.text } else { t.text_dim };
-        p.with_clip_rect(tr).text(pos2(tr.min.x + pad, tr.center().y), Align2::LEFT_CENTER, name, font(on), ink);
+        let label = tr.with_max_x(tr.max.x - 5.0 - cross - 2.0);
+        p.with_clip_rect(label).text(pos2(tr.min.x + pad, tr.center().y), Align2::LEFT_CENTER, name, font(on), ink);
         if on {
             p.line_segment([pos2(tr.min.x + 4.0, r.max.y - 1.5), pos2(tr.max.x - 4.0, r.max.y - 1.5)], Stroke::new(2.0, t.accent));
         }
@@ -393,10 +413,10 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
             }
             // To a window of its own, for a second monitor (#3930). Not in the touch interface.
             if app.chrome.is_none()
-                && let Some(key) = crate::panewindow::name(pane)
+                && let Some((cmd, params)) = detach_command(app, pane)
                 && ui.button(tl!("Detach")).on_hover_text(tl!("Show this pane in a window of its own")).clicked()
             {
-                let _ = app.run("ui.pane.window", json!({"pane": key, "detached": true}));
+                let _ = app.run(cmd, params);
                 ui.close();
             }
         });
@@ -413,10 +433,17 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
     if all_resp.on_hover_text(tl!("Close all panes")).clicked() {
         close_right_panes(app, &open);
     }
+    // Detach, left of it: the pane in view to a window of its own, as its tab's menu does.
+    if let Some((cmd, params)) = detach {
+        let at = Rect::from_center_size(pos2(r.max.x - all_w - detach_w / 2.0, r.center().y), crate::detach::BUTTON);
+        if crate::detach::button(ui, Some(at), tl!("Show this pane in a window of its own"), false) {
+            let _ = app.run(cmd, params);
+        }
+    }
     // The rest, in a » menu.
     let hidden: Vec<RightPane> = (0..open.len()).filter(|i| !shown.contains(i)).filter_map(|i| open.get(i).copied()).collect();
     if !hidden.is_empty() {
-        let mr = Rect::from_center_size(pos2(r.max.x - all_w - more_w / 2.0, r.center().y), vec2(more_w - 4.0, 22.0));
+        let mr = Rect::from_center_size(pos2(r.max.x - all_w - detach_w - more_w / 2.0, r.center().y), vec2(more_w - 4.0, 22.0));
         let more = ui.interact(mr, egui::Id::unique("right_pane_more"), Sense::click());
         let tip = crate::i18n::fmt("{n} more panes", &[("n", &hidden.len().to_string())]);
         more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
@@ -621,6 +648,57 @@ impl<'a> Stack<'a> {
             levels: l.stroke_levels,
         }
     }
+}
+
+/// How far, in points, the Layers pane draws a drop shadow's offset, and a shadow's or glow's
+/// spread and blur, past its patch: the room an 18 × 14 patch leaves in a 20-point row.
+const BENEATH_ROOM: f32 = 3.0;
+
+/// Paints layer `l`'s drop shadow and outer glow (#3734) under its patch `r` of the symbol `s`, the
+/// shadow first and the glow over it, before the patch: each a soft shape round the patch's (a
+/// circle for a point, the patch's box for a polygon, a band along a line's zigzag), not cast from
+/// the symbol's own pixels as the map and the layout's legends cast it. Its offset, spread and blur
+/// are each drawn at most [`BENEATH_ROOM`] points, so that it stays by the patch and shows however
+/// large it is. The shape is about the size [`patch_sized`] draws the symbol at: a size or width
+/// row's at its scale `k`. Nothing for a raster or a layer itself wholly transparent, which the map
+/// draws without them (a group's transparency isn't looked at here).
+pub(crate) fn beneath_patch(p: &egui::Painter, r: Rect, s: &Symbol, l: &Layer, k: Option<f32>) {
+    if l.is_raster() || l.opacity() <= 0.0 {
+        return;
+    }
+    let held = |v: f64| (v as f32).clamp(-BENEATH_ROOM, BENEATH_ROOM);
+    let (shape, round) = match l.geometry_type() {
+        GeometryType::Point => {
+            let d = k.map_or(s.size.clamp(4.0, 14.0), |k| s.size * k).clamp(0.0, r.height());
+            (Rect::from_center_size(r.center(), vec2(d, d)), d / 2.0)
+        }
+        GeometryType::Polyline => {
+            let w = k.map_or(s.stroke_width.clamp(1.0, 4.0), |k| (s.stroke_width * k).clamp(0.0, r.height()));
+            (
+                Rect::from_min_max(pos2(r.min.x + 2.0, r.center().y - 3.0 - w / 2.0), pos2(r.max.x - 2.0, r.center().y + 3.0 + w / 2.0)),
+                3.0 + w / 2.0,
+            )
+        }
+        _ => (r.shrink(2.0), 2.0),
+    };
+    let soft = |at: Rect, spread: f32, blur: f32, color: rustgis_engine::map::Rgba, opacity: f64| {
+        let [cr, cg, cb, ca] = color.0;
+        let alpha = (f64::from(ca) * opacity).round().clamp(0.0, 255.0) as u8;
+        let rect = at.expand(spread);
+        let corner = CornerRadius::same((round + spread).round().clamp(0.0, 255.0) as u8);
+        // The blur spreads either side of the edge, as far as its radius each way.
+        let fill = egui::Color32::from_rgba_unmultiplied(cr, cg, cb, alpha);
+        egui::epaint::RectShape::filled(rect, corner, fill).with_blur_width(2.0 * blur)
+    };
+    let p = p.with_clip_rect(r.expand(BENEATH_ROOM));
+    let mut shapes = Vec::new();
+    if let Some(d) = l.shadow.map(|d| d.drawn()).filter(|d| d.shows()) {
+        shapes.push(soft(shape.translate(vec2(held(d.dx), held(d.dy))), 0.0, held(d.blur), d.color, d.opacity));
+    }
+    if let Some(g) = l.glow.map(|g| g.drawn()).filter(|g| g.shows()) {
+        shapes.push(soft(shape, held(g.spread), held(g.blur), g.color, g.opacity));
+    }
+    p.extend(shapes.into_iter().map(egui::Shape::Rect));
 }
 
 /// Paints a symbol patch for a layer of geometry type `g`, with its stack.
@@ -2264,7 +2342,9 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
         };
         icons::paint(ui.painter(), pr, icon, t.icon, t.accent);
     } else {
-        patch(ui.painter(), pr, &l.renderer.base_symbol(), l.geometry_type(), Stack::of(l, &[], &[]));
+        let base = l.renderer.base_symbol();
+        beneath_patch(ui.painter(), pr, &base, l, None);
+        patch(ui.painter(), pr, &base, l.geometry_type(), Stack::of(l, &[], &[]));
     }
     x += 24.0;
     let out_of_range = !app.session.map().in_scale_range(l, scale);
@@ -2401,6 +2481,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
             let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &e.label));
             let pr = Rect::from_center_size(pos2(r.min.x + 84.0, r.center().y), vec2(18.0, 14.0));
+            beneath_patch(ui.painter(), pr, &e.symbol, l, scale);
             patch_sized(ui.painter(), pr, &e.symbol, l.geometry_type(), scale, Stack::of(l, &e.strokes, &e.fills));
             ui.painter().text(pos2(r.min.x + 100.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
         }
@@ -6917,6 +6998,7 @@ fn width_samples(ui: &mut Ui, l: &rustgis_engine::map::Layer, t: &Tokens) {
         let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &e.label));
         let pr = Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(18.0, 14.0));
+        beneath_patch(ui.painter(), pr, &e.symbol, l, Some(k));
         patch_sized(ui.painter(), pr, &e.symbol, l.geometry_type(), Some(k), Stack::of(l, &e.strokes, &e.fills));
         ui.painter().text(pos2(r.min.x + 28.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
     }
@@ -9266,6 +9348,65 @@ pub(crate) mod tests {
         assert_eq!(drawn_marker(broken), (Marker::Circle, true));
     }
 
+    /// A layer's drop shadow and outer glow (#3734) paint as soft shapes round its marker under its
+    /// Layers patch: the shadow first, moved by its offset held to 3 points, then the glow widened
+    /// by its spread, each in its colour at its opacity, cut 3 points round the patch; a size row's
+    /// round its marker at the row's scale. Without them, or for a raster, nothing.
+    #[test]
+    fn a_patch_paints_its_layers_shadow_and_glow_under_it() {
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        // Away from the screen's corner, which the clip is also cut to.
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(18.0, 14.0));
+        let painted = |app: &RustGisApp, name: &str, k: Option<f32>| {
+            let l = app.session.map().layer_by_name(name).unwrap();
+            let s = l.renderer.base_symbol();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| beneath_patch(ui.painter(), r, &s, l, k));
+            // (The font atlas's upload isn't handed to a renderer here.)
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .map(|c| match c.shape {
+                    egui::Shape::Rect(rect) => (c.clip_rect, rect),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(painted(&app, "Cities", None).is_empty());
+        // 10 points across (held to 3), the default 1.5 down, a blur of 2, black at half; a glow of 1
+        // point unblurred, white at 90%.
+        app.run("layer.shadow", json!({"layer": "Cities", "dx": 10})).unwrap();
+        app.run("layer.glow", json!({"layer": "Cities", "spread": 1, "blur": 0})).unwrap();
+        let s = app.session.map().layer_by_name("Cities").unwrap().renderer.base_symbol();
+        // The sample's city marker, at its own size, which the patch holds.
+        assert!((4.0..=14.0).contains(&s.size), "{}", s.size);
+        let d = s.size;
+        let marker = Rect::from_center_size(r.center(), vec2(d, d));
+        let shapes = painted(&app, "Cities", None);
+        let [(clip, shadow), (_, glow)] = shapes.as_slice() else { panic!("{shapes:?}") };
+        assert_eq!(*clip, r.expand(3.0));
+        assert_eq!(
+            (shadow.rect, shadow.blur_width, shadow.fill),
+            (marker.translate(vec2(3.0, 1.5)), 4.0, egui::Color32::from_black_alpha(128))
+        );
+        assert_eq!((glow.rect, glow.blur_width, glow.fill), (marker.expand(1.0), 0.0, egui::Color32::from_white_alpha(230)));
+        // A size row's marker drawn at a third of its size: the glow is round that.
+        let small = Rect::from_center_size(r.center(), vec2(s.size / 3.0, s.size / 3.0));
+        let shapes = painted(&app, "Cities", Some(1.0 / 3.0));
+        let [_, (_, glow)] = shapes.as_slice() else { panic!("{shapes:?}") };
+        assert_eq!(glow.rect, small.expand(1.0));
+        // A wholly transparent layer's paint nothing, nor a raster's saved ones, as the map draws none.
+        app.session.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().transparency = 100.0;
+        assert!(painted(&app, "Cities", None).is_empty());
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let grid = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(grid, "dem.tif"));
+        let dem = app.session.map_mut().layer_mut(id).unwrap();
+        (dem.shadow, dem.glow) = (Some(Default::default()), Some(Default::default()));
+        assert!(painted(&app, "dem", None).is_empty());
+    }
+
     /// A point layer given an image by `layer.marker` shows it in its patch (the Layers row and the
     /// symbol editor's swatch), and a stroke's image marker shows on the stroke editor's line, not
     /// circles (#2266).
@@ -10037,6 +10178,8 @@ pub(crate) mod tests {
             other_fills: Vec::new(),
             expression: None,
             keep_order: false,
+            off: Default::default(),
+            other_off: false,
         };
         let listed = stroke_classes(&r);
         let refs: Vec<&ClassRef> = listed.iter().map(|(c, ..)| c).collect();

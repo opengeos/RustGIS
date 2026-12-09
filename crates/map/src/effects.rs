@@ -282,6 +282,9 @@ impl Aggregation {
     }
 }
 
+/// RustGIS points (1/96 inch) per millimetre, in which QGIS's defaults are given.
+const MM: f64 = crate::layout::PT_PER_MM;
+
 /// The nearest and farthest a cluster's points lie apart, and its symbol's smallest and largest
 /// size, in points on the page.
 pub const CLUSTER_DISTANCE_POINTS: (f64, f64) = (1.0, 200.0);
@@ -325,7 +328,7 @@ impl Default for Cluster {
     /// QGIS 4.4.0's: 3 millimetres apart; a circle of 4 millimetres, outlined dark grey, its
     /// number in white.
     fn default() -> Self {
-        Cluster { distance: 3.0 * 72.0 / 25.4, size: 4.0 * 72.0 / 25.4, fill: None, outline: cluster_outline(), count: cluster_count() }
+        Cluster { distance: 3.0 * MM, size: 4.0 * MM, fill: None, outline: cluster_outline(), count: cluster_count() }
     }
 }
 
@@ -380,12 +383,18 @@ pub struct Displacement {
     /// Points more between the middle and the ring, or between a grid's places, in points.
     #[serde(default)]
     pub gap: f64,
-    /// The centre symbol's fill, a circle outlined dark grey; None: no centre symbol.
+    /// The centre symbol's fill, a circle outlined in `centre_outline`; None: no centre symbol (nor
+    /// room kept for one).
     #[serde(default = "centre_fill")]
     pub centre: Option<crate::Rgba>,
     /// The centre symbol's diameter in points.
     #[serde(default = "centre_size")]
     pub centre_size: f64,
+    /// The centre symbol's outline colour (dark grey by default); None: no outline. A centre clear
+    /// and with no outline draws nothing but keeps its room, as QGIS's clear centre symbol does.
+    /// Written only when not the default.
+    #[serde(default = "centre_outline", skip_serializing_if = "is_centre_outline")]
+    pub centre_outline: Option<crate::Rgba>,
 }
 
 /// How a displaced group's points are placed around its middle ([`displaced_layout`]).
@@ -417,7 +426,7 @@ fn ring_colour() -> Option<crate::Rgba> {
 }
 
 fn ring_width() -> f64 {
-    0.4 * 72.0 / 25.4
+    0.4 * MM
 }
 
 fn centre_fill() -> Option<crate::Rgba> {
@@ -425,7 +434,18 @@ fn centre_fill() -> Option<crate::Rgba> {
 }
 
 fn centre_size() -> f64 {
-    2.0 * 72.0 / 25.4
+    2.0 * MM
+}
+
+/// QGIS's default centre symbol's outline, dark grey.
+pub const CENTRE_OUTLINE: crate::Rgba = crate::Rgba::rgb(35, 35, 35);
+
+fn centre_outline() -> Option<crate::Rgba> {
+    Some(CENTRE_OUTLINE)
+}
+
+fn is_centre_outline(o: &Option<crate::Rgba>) -> bool {
+    *o == centre_outline()
 }
 
 impl Default for Displacement {
@@ -440,6 +460,7 @@ impl Default for Displacement {
             gap: 0.0,
             centre: centre_fill(),
             centre_size: centre_size(),
+            centre_outline: centre_outline(),
         }
     }
 }
@@ -986,9 +1007,8 @@ mod extrusion_tests {
 mod displaced_layout_tests {
     use super::*;
 
-    const MM: f64 = 72.0 / 25.4;
-    /// Pixels at 96 dpi to points.
-    const PX: f64 = 0.75;
+    /// Pixels at 96 dpi to points (1/96 inch).
+    const PX: f64 = 1.0;
 
     fn check(placement: Placement, gap_mm: f64, measured: &[(f64, f64)]) {
         let l = displaced_layout(measured.len(), 4.0 * MM, 2.0 * MM, gap_mm * MM, placement);

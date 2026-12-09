@@ -90,31 +90,39 @@ A cloud-optimised GeoTIFF's look in its address (`#bands=…`, `#range=…`, `#d
 
 ### Autosave and recovery
 
-The desktop app keeps a recovery copy of unsaved work. While the project has changes that aren't
-saved, it writes a copy every few minutes (5 by default), and only when something changed since
-the last one. Choose how often, or turn it off, in **Settings › Autosave**
+Desktop autosave keeps unsaved work. When it needs a full recovery copy, it writes one in the
+background and updates it every few minutes while edits continue (5 by default). Choose how
+often, or turn it off, in **Settings › Autosave**
 (`ui.autosave={"minutes": 10}`; `0` is off). The copy is written in the background, so a large
 project doesn't hold up the app. It removes recognized layer credentials, as a saved project
 does. It is kept in the `recovery` folder of the app's
 [data folder](../installation.md#settings-data-and-cache-folders), not beside your project.
 Saving, opening or starting another project, and choosing **Don't Save** when you quit remove it.
 
-The first edit after opening or saving a project starts a recovery copy right away. Between
-copies, the desktop keeps a record of each change as you make it, in the same folder. After a
-crash, RustGIS uses it to bring back the changes made since the last copy, up to the last one
-written to disk. The record holds no passwords. Saving clears it.
+The first edit after opening or saving a project starts recovery right away. For a saved
+desktop project, RustGIS can use the project file itself and keep just the changes. This lets
+it restore edits even when it cannot make a full recovery copy. If the file has changed or
+can't be opened, **Restore** uses the last autosave if one is available. Changes made after
+that autosave are missing, and RustGIS says so. The project opens with **(recovered)** in its
+name. **Save** asks where to write it. If no autosave is available,
+the dialog offers **Discard** and **Later**. While you're still editing, RustGIS can switch
+to a full recovery copy if it sees that the original file is no longer available.
+
+When RustGIS needs a recovery copy, it keeps a record of the changes since that copy. After a
+crash it can restore changes up to the last one written to disk. The record holds no passwords.
+Saving clears it.
 
 If RustGIS crashes, is closed by the system or loses power, the next launch asks **Restore unsaved
 changes?**
 
-- **Restore** opens the work unsaved, under its file's name, so **Save** writes it back to that
-  file. RustGIS warns you if the file was changed since. A project that was never saved stays
-  untitled. **Cancel** while it restores keeps what is back so far, and **Undo** steps back
-  through the restored changes. If some changes can't be restored, do the step RustGIS names, and
-  any after it, again. If it names no step, do your last changes again. **Messages** says why,
-  such as a step that used a password or other private detail, or read or wrote outside the project.
+- **Restore** opens the work unsaved. **Save** writes it back to its project file when Restore
+  keeps that file. A separate recovered copy or a project that was never saved has no file,
+  so **Save** asks where to write it. **Cancel** while it restores keeps what is back so far,
+  and **Undo** steps back through the restored changes. If some changes can't be restored,
+  do the step RustGIS names, and any after it, again. If it names no step, do your last
+  changes again. **Messages** says why, such as a step that used a password or other private
+  detail, or read or wrote outside the project.
   Copies skipped because they are damaged or need a newer version stay on disk.
-  If the original file changes while restoring, **Save** asks for a new destination.
 - **Discard** deletes the copy.
 - **Later** keeps the copy for the next launch.
 
@@ -357,8 +365,28 @@ Each layer keeps its look:
   their symbols, RustGIS with the first's: the notes say how many such features the layer has. A
   rule whose filter can't be read on the layer is left out, noted by its label; when none can be,
   or there are more than 200 rules, or they are too long for one expression, every feature is
-  drawn with the first rule's symbol, noted. Point cluster, displacement and
-  other renderers that wrap one are drawn by the one inside. The 2.5D renderer becomes an
+  drawn with the first rule's symbol, noted. The inverted polygon and merged feature renderers
+  are drawn by the renderer inside them, noted. The point cluster renderer becomes
+  [clusters](cartography.md#layer-effects) on a point layer and the point displacement renderer
+  [displacement](cartography.md#layer-effects), each drawing its points with the renderer inside
+  it: its distance in millimetres, points, pixels or inches as points, held to 1 to 200 (one in
+  map units or metres, which RustGIS can't group by, as QGIS's default 3 mm, noted); a cluster's
+  symbol as the circle (its first simple marker's size, fill and outline colour) and the number
+  written on it (a font marker writing `@cluster_size`, in its colour, at four fifths of the
+  circle as QGIS's default symbol does); a displacement's placement (ring, concentric rings or
+  grid), its ring's colour (none where it is clear) and width, the room added to the ring, and its
+  centre symbol's fill, outline and size, a circle (a clear one draws nothing and keeps its
+  room, as in QGIS; one with no simple marker is drawn empty, its room kept). Other symbol
+  layers, settings set by expressions (drawn with their fixed values), shapes other than a
+  circle and a displacement's labels beside each displaced point (the layer's own labels stay
+  at each point's place) are noted. Points of
+  a category or range switched off in QGIS, and the rest where no category or rule draws it, are
+  left out of the clusters and the displacement, as QGIS groups only what it draws (a project
+  keeping them requires `classes-switched-off`, which an older RustGIS refuses). A layer
+  that isn't of points, or a raster, draws neither, noted, and either style takes the place of a
+  layer's heat map, clusters or displacement of another kind, noted, as does one replacing a
+  layer's own settings of its kind with different ones. Inside another of them, only the outer
+  one is drawn, noted. The 2.5D renderer becomes an
   [extrusion](cartography.md#layer-effects): the roofs' colour as the fill, raised by its height
   (a number above 0, a field, or a field times a number above 0, in the layer's units and
   converted to metres; features whose field holds no number above 0 lie flat, counted, or for a

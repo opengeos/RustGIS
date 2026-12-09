@@ -60,7 +60,8 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   while those stay under 40% of the values they were taken from: for a few very large values among
   many small ones (city sizes, incomes). It sets its own number of classes, at most the number
   asked. Manual keeps the bounds you type: each class's upper bound is a number to edit or take out, **Split the widest
-  class** adds one, and the field's largest value closes the last class. On a layer read in
+  class** adds one, and the field's largest value closes the last class. A first bound below the field's
+  smallest value leaves the first class empty, and its legend row reads "up to" that bound. On a layer read in
   place, whose values aren't all at hand, a GeoParquet file's column statistics give the field's
   smallest and largest values, which close the classes (the whole file's, even when a definition
   query keeps fewer rows); without them the range is unknown: the
@@ -1171,8 +1172,8 @@ many were left out; filtering or clipping the layer to fewer groups than that gr
 click still finds such a point where the clusters would take it, as a click groups the layer in
 memory without that limit. The **Clusters** menu beside **Aggregation** sets:
 
-- **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
-- **Symbol size**, the circle's diameter in points (11.3 by default, QGIS's 4 mm; 4 to 100);
+- **Distance**, how near on the page, in points (11.3 by default, QGIS's 3 mm; 1 to 200);
+- **Symbol size**, the circle's diameter in points (15.1 by default, QGIS's 4 mm; 4 to 100);
 - **Show count**, the number written in white;
 - **Points' colour**: on, each circle takes its points' colour where they share one, else the
   layer's first symbol's; off, the colour you pick.
@@ -1188,7 +1189,8 @@ colour, or `false` for none. A cluster key left out keeps the layer's setting, a
 size saved out of range (a file edited by hand) draws, and is saved at its next change, held to its
 range. Bins or a heat map in the clusters' place keep none of their settings. A project, map or
 layer file with clusters lists the `point-clusters` capability, so a RustGIS from before it refuses
-the file instead of drawing bins.
+the file instead of drawing bins. A QGIS layer drawn with QGIS's point cluster renderer comes in
+as clusters ([QGIS projects and styles](workspace.md#qgis-projects-and-styles)).
 
 **Aggregation › Displacement** draws points that lie near one another on the page apart, each with
 its own symbol, around the middle of their group, as QGIS's point displacement renderer does. The
@@ -1210,23 +1212,32 @@ and in its group, and a click reaches it in its group. Past the points memory al
 grouped point is kept until all are in), a point that doesn't fit is drawn alone at its own place,
 as for clusters, while a later one may still fit; filtering or clipping the layer to fewer points
 than that groups them all. A QGIS style with a renderer of its own, or a
-heat map, imported onto the layer takes the displacement's place (said). The **Displacement** menu
+heat map, imported onto the layer takes the displacement's place (said); one drawn with QGIS's
+point displacement renderer comes in as displacement
+([QGIS projects and styles](workspace.md#qgis-projects-and-styles)). The **Displacement** menu
 beside **Aggregation** sets:
 
 - the placement (**Ring**, **Concentric rings** or **Grid**);
-- **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
+- **Distance**, how near on the page, in points (11.3 by default, QGIS's 3 mm; 1 to 200);
 - **Gap**, more room between the middle and the ring, or between a grid's places, in points (0 by
   default; up to 100);
-- **Ring width** (1.1 points by default, QGIS's 0.4 mm; up to 20) and **Show ring**, which on a
+- **Ring width** (1.5 points by default, QGIS's 0.4 mm; up to 20) and **Show ring**, which on a
   grid are its lines;
-- **Center size** (5.7 points by default, QGIS's 2 mm; up to 100) and **Show center**, a circle at
+- **Center size** (7.6 points by default, QGIS's 2 mm; up to 100) and **Show center**, a circle at
   the group's middle;
-- **Ring color** (grey by default) or **Center color** (red by default), picked one at a time.
+- **Center outline**, the circle's outline (dark grey by default). A clear center with no outline
+  draws nothing but keeps its room, as QGIS's clear center symbol does;
+- **Ring color** (grey by default), **Center color** (red by default) or **Outline color**, picked
+  one at a time.
+
+A center outline other than dark grey, or none, is saved with the `displacement-centre-outline`
+capability, so a RustGIS from before it refuses the project instead of drawing it dark grey.
 
 ```text
 layer.aggregation={"layer":"Museums","shape":"displacement"}
 layer.aggregation={"layer":"Museums","shape":"displacement","placement":"grid","gap":4,"ring":"#2850C8"}
 layer.aggregation={"layer":"Museums","shape":"displacement","center":false,"ringWidth":0.5}
+layer.aggregation={"layer":"Museums","shape":"displacement","center":"#00000000","centerOutline":false}
 ```
 
 A displacement key left out keeps the layer's setting; switching from clusters, or back to
@@ -1308,6 +1319,20 @@ spread of a stronger part (a faint fill inside an opaque outline) the glow under
 as round that part. When there isn't memory for one of them, the layer is drawn without both, and
 the frame says so, with the same [`dropped.effect`](loss-codes.md#dropped.effect) code. `layer.glow` sets it (`spread`, `blur`, `color`, `opacity`; `"off": true`
 removes it, and clears one saved with a raster layer, which casts none).
+
+A layout's legend draws both under the layer's rows, cast from each row's symbol as the map casts
+them (from a block of nested sizes as one), at the symbol's own size, in a PNG, PDF or SVG.
+A row cuts them where it cuts its symbol: at its top and bottom, at its column's indent (the
+legend's edge, in the first column) and before its text; a block of nested sizes is cut at its
+bottom: its base, or its lowest label. A drop shadow whose offset moves its symbol mostly outside
+its row is drawn as far as the row reaches, and the export says so; a taller legend patch or a
+smaller offset may show it. When there isn't memory for the pictures a row casts them with, the
+row draws its swatch without them, and the export says so. Both notices carry the
+[`dropped.effect`](loss-codes.md#dropped.effect) code, as the map's do. The Layers pane, and a line layer's widths "In the legend" in the Style
+pane, draw both as a soft shape round each row's patch (a circle for a point, a band along a line, the
+patch's box for an area, whatever marks or fills it stacks), with its offset, spread and blur each
+drawn at most 3 points, so that it stays beside the patch; a layer that is itself wholly
+transparent shows neither.
 
 ## Graphics
 

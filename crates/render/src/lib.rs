@@ -6375,13 +6375,15 @@ fn render_frame_attempt(
                     // Drawn from less than the view needs (a coarser level, tiles that couldn't be
                     // read): shown, and said with the tile errors.
                     Some(a) => {
+                        // Its file read under the open guard the layer kept (#4005).
                         #[cfg(not(target_arch = "wasm32"))]
-                        let result =
+                        let result = rl.open_guard.with(|| {
                             if full_res_rasters && !NO_TILE_WAIT.with(std::cell::Cell::get) && !NO_SHADOW_WAIT.with(std::cell::Cell::get) {
                                 raster::export_in_place(pm, a, data, &rl.style, stats, view, opacity, place, light)
                             } else {
                                 raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light)
-                            };
+                            }
+                        });
                         #[cfg(target_arch = "wasm32")]
                         let result = raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light);
                         match result {
@@ -6853,6 +6855,15 @@ fn render_frame_attempt(
             let mut displaced_rows: Vec<usize> = Vec::new();
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
+            // Laid out by the symbols in the view shown, as a click finds them: a tilted view's band
+            // styles them at its own scale (`@map_scale`) to draw them.
+            // Clusters need it only to leave out switched-off classes; displacement for its sizes too.
+            let shown_styler = (((layer.clusters().is_some() && layer.renderer.has_off()) || layer.displacement().is_some())
+                && matches!(labels_to, Labels::Tilted(..)))
+            .then(|| layer.styler_with(chunk_label_env.clone()));
+            // Whether a point is grouped: not one whose class is switched off, in the view shown,
+            // as the map's hit tests judge it.
+            let grouped = |r: usize| !shown_styler.as_ref().unwrap_or(&styler).switched_off(r);
             if let Some(c) = layer.clusters() {
                 // In the map's coordinates at the view's map units a pixel, as the map's hit tests
                 // group them (on the globe too, its lon/lat points projected as the flat map's, so a
@@ -6860,27 +6871,35 @@ fn render_frame_attempt(
                 let (points, _) = c.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let fill = |r: usize| styler.symbol(r).fill;
-                clusters.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), fill, |r| {
-                    picked.contains(&r)
-                });
+                clusters.add(
+                    &geoms,
+                    &mut rows,
+                    points * page_res(&labels_to, view),
+                    globe.is_some().then_some(&flat),
+                    grouped,
+                    fill,
+                    |r| picked.contains(&r),
+                );
                 cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
             } else if let Some(d) = layer.displacement() {
                 // Grouped as clusters are; each point keeps its own symbol, marks and turn. Only its
                 // symbol moves: its label and diagram stay at its own place, as QGIS keeps them.
                 let (points, ..) = d.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
-                // Laid out by the symbols' sizes in the view shown, as a click finds them: a tilted
-                // view's band styles them at its own scale (`@map_scale`) to draw them.
-                let shown_styler = matches!(labels_to, Labels::Tilted(..)).then(|| layer.styler_with(chunk_label_env.clone()));
                 let style = |r: usize| {
                     let (sym, strokes) = styler.style(r);
                     let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
                     (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size)
                 };
-                displaced_rows =
-                    displaced.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), style, |r| {
-                        picked.contains(&r)
-                    });
+                displaced_rows = displaced.add(
+                    &geoms,
+                    &mut rows,
+                    points * page_res(&labels_to, view),
+                    globe.is_some().then_some(&flat),
+                    grouped,
+                    style,
+                    |r| picked.contains(&r),
+                );
             }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
             // aggregation, extrusion or per-row graphics (an inert aggregation/extrusion on the
@@ -11212,7 +11231,7 @@ const SAME_PLACE: f32 = 1.0;
 const PICTURE_MARKER_MAX_PX: f32 = 1e5;
 
 /// Whether a marker has no shape to draw: a space no font here shapes (`marker_path`).
-fn blank_marker(marker: Marker) -> bool {
+pub(crate) fn blank_marker(marker: Marker) -> bool {
     matches!(marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none())
 }
 
@@ -19985,6 +20004,8 @@ mod tests {
             other_fills: Vec::new(),
             expression: None,
             keep_order: false,
+            off: Default::default(),
+            other_off: false,
         };
         l.line_strokes = vec![stroke(green, 3.0)];
         // 0.3° is about 22 px from the centre at this resolution.

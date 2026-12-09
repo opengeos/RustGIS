@@ -166,6 +166,8 @@ fn classes_stay_rows_over_a_size_block() {
         other_fills: Vec::new(),
         expression: None,
         keep_order: false,
+        off: Default::default(),
+        other_off: false,
     };
     l.size_by = Some(rustgis_map::symbol_by::SizeBy {
         field: "n".into(),
@@ -214,6 +216,8 @@ fn a_size_of_zero_takes_no_ink_and_gets_no_edge() {
         other_fills: Vec::new(),
         expression: None,
         keep_order: false,
+        off: Default::default(),
+        other_off: false,
     };
     l.size_by = Some(rustgis_map::symbol_by::SizeBy {
         field: "n".into(),
@@ -295,7 +299,7 @@ fn every_mark_stands_on_the_base_and_its_leader_meets_its_top() {
                 crate::canvas::with_canvas(&mut pm, |c| {
                     draw(
                         c,
-                        (0.0, 0.0, 400.0),
+                        (0.0, 0.0, 400.0, 0.0),
                         (l, &block),
                         (opacity, 1e6),
                         (1.0, (super::super::Pass::Ink, Default::default(), 4.0)),
