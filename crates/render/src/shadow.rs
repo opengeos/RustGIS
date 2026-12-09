@@ -717,18 +717,69 @@ mod tests {
         assert!(shades_left_of(&shaded, &plain, 120, Some(20)), "the bin past the edge shades the map; the one on it keeps its shade");
     }
 
-    /// A hexagon whose points are all over a bin past the map's bottom edge, but which reaches
-    /// onto the map, is left out with a shadow as without: the map's bins are the same.
+    /// A hexagon that reaches onto the map from past its bottom edge, its only point more than a
+    /// bin past the edge, is drawn, and with a drop shadow casts it (#4080).
     #[test]
-    fn a_hexagon_reaching_the_map_from_past_its_edge_is_drawn_as_without_a_shadow() {
+    fn a_hexagon_reaching_the_map_from_past_its_edge_is_drawn_and_casts_its_shadow() {
         use rustgis_map::effects::Aggregation;
-        // 24-point hexagons: the one centred 62.35 points from the left and 108 down spans 84 to
-        // 132 down, and its point 128 down is past the bin's reach (124).
+        // 28-point hexagons: the one centred 72.75 points from the left and 126 down spans 98 to
+        // 154 down, 2 points onto the map 100 tall, and its point is 152 down: 52 points past
+        // the edge, past a bin (28) and the hexagon's width (48.5), within its height (56).
         let (shaded, plain, _) =
-            with_and_without_a_shadow(points_at_rows(&[(2.35, -78.0)]), |l| l.aggregation = Some(Aggregation::bins(true, 24.0)));
-        let (blank, inside) = (plain.pixel(5, 5), (62, 95));
-        assert_eq!(plain.pixel(inside.0, inside.1), blank, "not drawn without a shadow");
-        assert_eq!(shaded.pixel(inside.0, inside.1), blank, "nor with one");
+            with_and_without_a_shadow(points_at_rows(&[(12.75, -102.0)]), |l| l.aggregation = Some(Aggregation::bins(true, 28.0)));
+        let (blank, inside) = (plain.pixel(5, 5), (72, 99));
+        assert_ne!(plain.pixel(inside.0, inside.1), blank, "drawn without a shadow");
+        assert_ne!(shaded.pixel(inside.0, inside.1), blank, "and with one");
+        // Its shadow, 40 points to the left, where the map is blank without it.
+        let red = |pm: &Pixmap| pm.pixel(32, 99).map_or(0, |p| i32::from(p.red()));
+        assert_eq!(plain.pixel(32, 99), blank, "nothing there without a shadow");
+        assert!(red(&shaded) + 8 < red(&plain), "its shadow falls there: {:?}", shaded.pixel(32, 99));
+    }
+
+    /// That hexagon counts its point more than a bin past the edge with the one within a bin: it
+    /// is shaded as the hexagon on the map holding two points is (#4080).
+    #[test]
+    fn a_hexagon_reaching_the_map_from_past_its_edge_counts_all_its_points() {
+        use rustgis_map::effects::Aggregation;
+        // The edge hexagon's points 128 and 120 down (28 and 20 points past the edge); the
+        // hexagon centred 62.35 from the left and 36 down holds two, 36 and 40 down.
+        let at = [(2.35, -78.0), (2.35, -70.0), (2.35, 14.0), (2.35, 10.0)];
+        let (_, plain, _) = with_and_without_a_shadow(points_at_rows(&at), |l| l.aggregation = Some(Aggregation::bins(true, 24.0)));
+        assert_ne!(plain.pixel(62, 30), plain.pixel(5, 5), "the hexagon on the map is drawn");
+        assert_eq!(plain.pixel(62, 95), plain.pixel(62, 30), "both hold two points");
+    }
+
+    /// Points in a hexagon wholly past the map's edge, though within the reach kept for the
+    /// hexagons that reach onto it, don't change the shades of the map's hexagons, with a shadow
+    /// or without.
+    #[test]
+    fn a_hexagon_wholly_past_the_edge_leaves_the_maps_shades() {
+        use rustgis_map::effects::Aggregation;
+        let bins = |l: &mut rustgis_map::Layer| l.aggregation = Some(Aggregation::bins(true, 24.0));
+        // One point in the hexagon centred 62.35 from the left and 36 down; ten 140 down, in the
+        // hexagon centred 144 down, which spans 120 to 168: wholly past the edge, 40 points.
+        let (alone_shaded, alone, _) = with_and_without_a_shadow(points_at_rows(&[(2.35, 14.0)]), bins);
+        let mut at = vec![(2.35, 14.0)];
+        at.extend([(2.35, -90.0); 10]);
+        let (shaded, plain, _) = with_and_without_a_shadow(points_at_rows(&at), bins);
+        assert_eq!(plain.pixel(62, 30), alone.pixel(62, 30), "without a shadow");
+        assert_eq!(shaded.pixel(62, 30), alone_shaded.pixel(62, 30), "with one");
+    }
+
+    /// So do points in a square wholly past the map's edge, though within a bin of it.
+    #[test]
+    fn a_square_wholly_past_the_edge_leaves_the_maps_shades() {
+        use rustgis_map::effects::Aggregation;
+        let bins = |l: &mut rustgis_map::Layer| l.aggregation = Some(Aggregation::bins(false, 25.0));
+        // One point in the square 0 to 25 from the left, 50 to 75 down; ten 130 from the left,
+        // in the square 125 to 150: wholly past the right edge (120), 10 points.
+        let (alone_shaded, alone, _) = with_and_without_a_shadow(points_at_rows(&[(-50.0, -10.0)]), bins);
+        let mut at = vec![(-50.0, -10.0)];
+        at.extend([(70.0, -10.0); 10]);
+        let (shaded, plain, _) = with_and_without_a_shadow(points_at_rows(&at), bins);
+        assert_ne!(alone.pixel(10, 60), alone.pixel(5, 5), "the square on the map is drawn");
+        assert_eq!(plain.pixel(10, 60), alone.pixel(10, 60), "without a shadow");
+        assert_eq!(shaded.pixel(10, 60), alone_shaded.pixel(10, 60), "with one");
     }
 
     /// A heat map's heat 30 points past the map's right edge casts its shadow onto it, on pixels;
@@ -755,7 +806,7 @@ mod tests {
     }
 
     /// A heat map whose grid over the pad doesn't fit the pad's budget is worked out over the map
-    /// alone: its heat past the edge casts no shadow, and that is said.
+    /// alone: its heat past the edge casts no shadow, and that is said as a dropped effect (#4109).
     #[test]
     fn heat_past_the_edge_without_room_for_its_grid_casts_no_shadow_and_says_so() {
         use rustgis_map::effects::{Aggregation, HeatMap};
@@ -768,14 +819,16 @@ mod tests {
         PAD_LIMIT.with(|l| l.set(None));
         let at = |pm: &Pixmap, x: u32| pm.pixel(x, 50).map_or(0, |p| i32::from(p.red()));
         assert!((60..120).all(|x| (at(&shaded, x) - at(&plain, x)).abs() <= 2), "no shadow from past the edge");
-        assert!(format!("{said:?}").contains("its heat just past the map's edge casts no drop shadow"), "{said:?}");
+        let short = "points: its heat just past the map's edge casts no drop shadow, as there isn't memory for it; a smaller export or view may draw it";
+        let said: Vec<_> = said.into_iter().map(|n| (n.loss, n.text)).collect();
+        assert_eq!(said, [(Some(rustgis_data::loss::LossCode::DroppedEffect), short.to_string())]);
         // Heat that doesn't reach the pad (20 points in from the left edge, the pad on the right)
         // loses nothing: nothing is said.
         PAD_LIMIT.with(|l| l.set(Some(5_000)));
         with_and_without_a_shadow(points_at(&[-40.0]), |l| l.aggregation = Some(heat.clone()));
         let said = crate::approximations::take();
         PAD_LIMIT.with(|l| l.set(None));
-        assert!(!format!("{said:?}").contains("casts no drop shadow"), "{said:?}");
+        assert!(said.is_empty(), "{said:?}");
     }
 
     /// A layer with a glow and no shadow, whose heat past the edge has no room for its grid, says
@@ -878,6 +931,41 @@ mod tests {
         let ((red, green), (shaded_red, shaded_green)) = (rgb(&plain), rgb(&shaded));
         assert!(red > 150 && green < 60, "a mark on the map without a shadow: {:?}", (red, green));
         assert!(shaded_green < 60 && (shaded_red - red).abs() <= 2, "and with one: {:?}", (shaded_red, shaded_green));
+    }
+
+    /// A line whose marks on the map all draw, but with those past its edge that cast its drop
+    /// shadow, or its outer glow, are more than a stroke draws, says so with either, and nothing
+    /// without (#4079).
+    #[test]
+    fn marks_past_the_edge_left_out_for_the_shadow_are_said() {
+        use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+        use rustgis_map::{Basemap, Camera, LineMark, LineMarkers, LineStroke, Map, Marker, Rgba};
+        // 70 sweeps of 100 points across the map, a mark every half point (14,000 marks), then 56
+        // of 90 points between 70 and 81 points right of its centre (over 10,000), past its right
+        // edge (60) and within the shadow's 40 points.
+        let mut pts: Vec<_> = (0..=70).map(|i| from_centre(if i % 2 == 0 { -50.0 } else { 50.0 }, f64::from(i) - 35.0)).collect();
+        pts.extend((0..57).map(|i| from_centre(70.0 + f64::from(i) * 0.2, if i % 2 == 0 { -45.0 } else { 45.0 })));
+        let mut line = Dataset::new("line", GeometryType::Polyline, Vec::new());
+        line.push(Some(Geometry::Line(vec![pts])), Vec::new());
+        let mut map = Map::new("Map");
+        map.basemap = Basemap::Blank;
+        map.graticule = false;
+        let id = map.add_dataset(line);
+        let marks = LineMarkers { mark: LineMark::Marker(Marker::Circle), size: 1.0, interval: 0.5, ..LineMarkers::default() };
+        let markers = LineStroke { color: Some(Rgba([200, 0, 0, 255])), width: Some(0.0), markers: Some(marks), ..LineStroke::default() };
+        map.layer_mut(id).unwrap().line_strokes = vec![markers];
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 20.0, bearing: 0.0, pitch: 0.0 };
+        let view = crate::View { width: 120.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        let said = |map: &mut Map| crate::shadows_said(|| crate::render_pixmap(map, &view).unwrap()).1.notices;
+        assert!(said(&mut map).is_empty(), "without a shadow, the marks on the map all draw");
+        map.layer_mut(id).unwrap().shadow = Some(DropShadow { dx: -40.0, dy: 0.0, blur: 0.0, opacity: 1.0, ..DropShadow::default() });
+        let capped = "line: 1 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
+        assert_eq!(said(&mut map).into_iter().map(|n| n.text).collect::<Vec<_>>(), vec![capped.to_string()]);
+        // An outer glow alone, reaching 40 points past every edge, places them the same way.
+        let layer = map.layer_mut(id).unwrap();
+        layer.shadow = None;
+        layer.glow = Some(OuterGlow { spread: 40.0, blur: 0.0, opacity: 1.0, ..OuterGlow::default() });
+        assert_eq!(said(&mut map).into_iter().map(|n| n.text).collect::<Vec<_>>(), vec![capped.to_string()]);
     }
 
     /// A graphic's picture 20 to 40 points past the map's right edge casts its shadow onto it, on
@@ -1366,5 +1454,57 @@ mod tests {
         assert!((61..80).any(lit), "lit round the marker");
         assert!(lit(119), "lit at the edge by the point past it");
         assert!(holds_a_picture(&crate::render_drawing(&mut map, &view).unwrap().finish().2), "kept as a picture in a recording");
+    }
+
+    /// What frames drawn on this thread said since the last take, each with its loss code.
+    fn said_with_codes() -> Vec<(Option<rustgis_data::loss::LossCode>, String)> {
+        crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect()
+    }
+
+    /// A see-through layer whose shadow has no memory for its pictures is said as a dropped
+    /// effect (#4109), so a strict run, Python and the MCP tools see it; drawn whole, it says
+    /// nothing.
+    #[test]
+    fn a_shadow_without_memory_for_its_pictures_is_a_dropped_effect() {
+        let inward = DropShadow { dx: -20.0, dy: 0.0, blur: 2.0, opacity: 1.0, ..DropShadow::default() };
+        let (mut map, view) = square_past_the_edge(-30.0, Some(inward));
+        map.layers[0].transparency = 50.0;
+        crate::approximations::take();
+        crate::render_pixmap(&mut map, &view).unwrap();
+        let whole = said_with_codes();
+        assert!(whole.is_empty(), "drawn whole: {whole:?}");
+        // Room for a picture of the map, not for one with the pad round it.
+        PIXMAP_LIMIT.with(|l| l.set(Some(120 * 100)));
+        crate::render_pixmap(&mut map, &view).unwrap();
+        PIXMAP_LIMIT.with(|l| l.set(None));
+        let left_out = "squares: its drop shadow isn't drawn, as there isn't memory for the pictures it is cast with; a smaller export or view may draw it";
+        assert_eq!(said_with_codes(), [(Some(rustgis_data::loss::LossCode::DroppedEffect), left_out.to_string())]);
+    }
+
+    /// A tilted view's extrusions of a shadowed or glowing layer cast none of the effect, said as
+    /// a dropped effect (#4109); flat, or without either effect, nothing is said.
+    #[test]
+    fn tilted_extrusions_casting_no_shadow_are_a_dropped_effect() {
+        let inward = DropShadow { dx: -20.0, dy: 0.0, blur: 2.0, opacity: 1.0, ..DropShadow::default() };
+        let (mut map, mut view) = square_at(35.0, Some(inward));
+        map.layers[0].extrusion = Some(rustgis_map::effects::Extrusion { height: 500.0, ..Default::default() });
+        crate::approximations::take();
+        crate::render_pixmap(&mut map, &view).unwrap();
+        let flat = said_with_codes();
+        assert!(flat.is_empty(), "flat: {flat:?}");
+        view.camera.pitch = 30.0;
+        crate::render_pixmap(&mut map, &view).unwrap();
+        let tilted = "squares: its extrusions cast no drop shadow in a tilted view; the flat map draws it";
+        assert_eq!(said_with_codes(), [(Some(rustgis_data::loss::LossCode::DroppedEffect), tilted.to_string())]);
+        // A glow alone is named as such.
+        map.layers[0].shadow = None;
+        map.layers[0].glow = Some(OuterGlow::default());
+        crate::render_pixmap(&mut map, &view).unwrap();
+        let glowing = "squares: its extrusions cast no outer glow in a tilted view; the flat map draws it";
+        assert_eq!(said_with_codes(), [(Some(rustgis_data::loss::LossCode::DroppedEffect), glowing.to_string())]);
+        map.layers[0].glow = None;
+        crate::render_pixmap(&mut map, &view).unwrap();
+        let unshadowed = said_with_codes();
+        assert!(unshadowed.is_empty(), "tilted without a shadow or glow: {unshadowed:?}");
     }
 }
