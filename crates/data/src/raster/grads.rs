@@ -13,8 +13,9 @@
 //!   unsigned, `-1,40,2` 2-byte unsigned, `-1,40,2,-1` 2-byte signed, `-1,40,4` 4-byte signed.
 //! - The byte order is the writing machine's unless `big_endian`, `little_endian` or
 //!   `byteswapped` says otherwise. RustGIS runs on little-endian machines (x86, ARM,
-//!   WebAssembly), so a file that says nothing is read little-endian, and `byteswapped`
-//!   big-endian.
+//!   WebAssembly), so a file that says nothing is read little-endian, and one whose options
+//!   include `big_endian` or `byteswapped` big-endian, as GrADS reads it there (`little_endian`
+//!   doesn't undo them).
 //! - `sequential` files are Fortran unformatted records: each horizontal grid between two 4-byte
 //!   markers that give its length. `FILEHEADER`, `THEADER` (`HEADERBYTES`), `TRAILERBYTES`,
 //!   `XYHEADER` and `XYTRAILER` give bytes to skip before the file, around each time and around
@@ -296,7 +297,8 @@ impl Descriptor {
             };
             match keyword.as_str() {
                 "DSET" => {
-                    let name = rest();
+                    // The name ends at its first whitespace, as GrADS ends it at a space.
+                    let name = t.get(1).copied().unwrap_or_default();
                     let Some(file) = name.strip_prefix('^') else {
                         return Err(bad(format!("DSET {name}: only a data file named beside the descriptor (DSET ^name) is read")));
                     };
@@ -326,7 +328,8 @@ impl Descriptor {
                             "zrev" => d.zrev = true,
                             "sequential" => d.sequential = true,
                             "big_endian" | "byteswapped" => d.big_endian = true,
-                            "little_endian" => d.big_endian = false,
+                            // The machine's own order: as in GrADS, it doesn't undo a swap.
+                            "little_endian" => {}
                             "365_day_calendar" => {}
                             other => return Err(bad(format!("OPTIONS {other} isn't read"))),
                         }
@@ -527,7 +530,7 @@ fn read(d: &Descriptor, name: &str, mut source: impl Read + Seek, len: u64, max:
             };
             if is_undef {
                 undefs += 1;
-            } else if f64::from(v32) != v || v32 == undef32 {
+            } else if !v.is_nan() && (f64::from(v32) != v || v32 == undef32) {
                 rounded += 1;
             }
             *cell = v32;
@@ -554,9 +557,11 @@ fn read(d: &Descriptor, name: &str, mut source: impl Read + Seek, len: u64, max:
     let times = |n: u64| if n == 1 { "1 time".to_string() } else { format!("{n} times") };
     if held != d.times {
         let past = if rest > 0 { format!(", and {rest} bytes past them, which aren't read") } else { String::new() };
-        r.lost.push(format!("TDEF gives {}, but the data file holds {}{past}", times(d.times), times(held)));
+        let text = format!("TDEF gives {}, but the data file holds {}{past}", times(d.times), times(held));
+        r.lost.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text));
     } else if rest > 0 {
-        r.lost.push(format!("the data file has {rest} bytes past its last whole time, which aren't read"));
+        let text = format!("the data file has {rest} bytes past its last whole time, which aren't read");
+        r.lost.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text));
     }
     // What else the file holds, which this read leaves out.
     let mut held_too = Vec::new();
@@ -625,6 +630,7 @@ mod tests {
         assert!((t.pixel_width - 0.5).abs() < 1e-12 && (t.pixel_height + 0.25).abs() < 1e-12);
         assert!(r.crs_assumed);
         assert_eq!(r.lost.first().and_then(|n| n.loss), Some(crate::loss::LossCode::AssumedCrs));
+        assert_eq!(r.lost.get(1).and_then(|n| n.loss), Some(crate::loss::LossCode::DroppedFeature), "the TDEF note");
         assert_eq!(
             texts(&r)[1..],
             ["TDEF gives 31 times, but the data file holds 1 time", "7 of its 12 cells are UNDEF (0), read as no data"]
@@ -706,7 +712,18 @@ mod tests {
         let r = read_bytes(&ctl4, &data).unwrap();
         assert_eq!((r.rounded.clone(), r.data_type.as_str()), (vec![1], "Int32"));
         assert_eq!(texts(&r)[1..], ["the data file has 2 bytes past its last whole time, which aren't read"]);
-        // An integer that rounds onto UNDEF in `f32` is rounded, not UNDEF; UNDEF itself is.
+        assert_eq!(r.lost.get(1).and_then(|n| n.loss), Some(crate::loss::LossCode::DroppedFeature));
+        // A Float32 NaN is no data already, not a value changed by rounding.
+        let r = read_bytes(&ctl4.replace("-1,40,4", "99"), &grid(&f32::NAN.to_le_bytes())).unwrap();
+        assert_eq!((r.rounded.clone(), r.value(0, 0, 0), r.lost.len()), (vec![], None, 1), "{:?}", r.lost);
+        // `little_endian` doesn't undo `byteswapped`, in either order, as in GrADS on these machines.
+        let data = grid(&[(-300i16).to_be_bytes(), 4i16.to_be_bytes()].concat());
+        for options in ["byteswapped little_endian", "little_endian byteswapped"] {
+            let r = read_bytes(&ctl.replace("byteswapped", options), &data).unwrap();
+            assert_eq!(r.value(0, 0, 0), Some(-300.0), "{options}");
+        }
+        // An integer that rounds onto UNDEF in `f32` is counted as rounded, as the other readers count it, and
+        // reads as no data, as it does there; UNDEF itself is counted as UNDEF.
         let undef = ctl4.replace("UNDEF -1", "UNDEF 16777216");
         let r = read_bytes(&undef, &grid(&16_777_217i32.to_le_bytes())).unwrap();
         assert_eq!((r.rounded.clone(), r.value(0, 0, 0), texts(&r).len()), (vec![1], None, 1), "{:?}", r.lost);
@@ -750,6 +767,9 @@ mod tests {
             let e = Descriptor::parse(&ctl).unwrap_err().to_string();
             assert!(e.contains(want), "{want}: {e}");
         }
+        // DSET's name ends at its first whitespace, as GrADS ends it at a space: what follows is no part of it.
+        let noted = base.replace("^S11166352_202612060120.bin", "^x.dat   from  INPE");
+        assert_eq!(Descriptor::parse(&noted).unwrap().data_file, "x.dat");
         // Levels may run over the next lines; a list cut short is refused.
         let more = base.replace("LINEAR  278.00  0.5", "LEVELS 1 2\n 3\n4");
         assert_eq!(Descriptor::parse(&more).unwrap().x, Axis { start: 1.0, step: 1.0, count: 4 });
