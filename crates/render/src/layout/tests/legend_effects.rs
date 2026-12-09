@@ -141,6 +141,61 @@ fn a_shadow_past_its_row_is_said() {
     // 4 points down: 8 of its 9 points still within.
     assert!(said(&named(Some(black_shadow(4.0)), None)).is_empty());
     assert!(said(&named(None, Some(OuterGlow { spread: 50.0, ..blue_glow() }))).is_empty());
+    // A swatch of no ink, its fill and outline wholly transparent, casts no shadow to cut off.
+    let clear = red_polygon(|l| {
+        let s = rustgis_map::Symbol { fill: Rgba::rgb(255, 0, 0).with_alpha(0), stroke: Rgba::rgb(0, 0, 0).with_alpha(0), ..l.symbol(0) };
+        (l.renderer, l.shadow) = (rustgis_map::Renderer::Single(s), Some(black_shadow(9.0)));
+    });
+    assert!(said(&clear).is_empty());
+    // Nor does one whose only outline has no width, where its fill is clear or its stacked fills
+    // draw nothing: a point's and a stacked fill's outline of no width isn't drawn.
+    let unedged =
+        |s: &mut rustgis_map::Symbol| (s.fill, s.stroke, s.stroke_width) = (Rgba::rgb(255, 0, 0).with_alpha(0), Rgba::rgb(0, 0, 0), 0.0);
+    let point = point_legend_map(|l| {
+        let mut s = l.symbol(0);
+        unedged(&mut s);
+        (l.renderer, l.shadow) = (rustgis_map::Renderer::Single(s), Some(black_shadow(9.0)));
+    });
+    assert!(said(&point).is_empty());
+    let stacked = red_polygon(|l| {
+        let mut s = l.symbol(0);
+        unedged(&mut s);
+        l.renderer = rustgis_map::Renderer::Single(s);
+        l.fill_layers = vec![rustgis_map::fills::FillLayer::default()];
+        l.shadow = Some(black_shadow(9.0));
+    });
+    assert!(said(&stacked).is_empty());
+    // A stacked fill that draws, or a plain area's opaque outline of no width (stroked at least
+    // half a point), shows: said.
+    let past = said(&named(Some(black_shadow(9.0)), None));
+    let filled = red_polygon(|l| {
+        let mut s = l.symbol(0);
+        unedged(&mut s);
+        l.renderer = rustgis_map::Renderer::Single(s);
+        l.fill_layers = vec![rustgis_map::fills::FillLayer { color: Some(Rgba::rgb(255, 0, 0)), ..Default::default() }];
+        (l.name, l.shadow) = ("Parks".into(), Some(black_shadow(9.0)));
+    });
+    assert_eq!(said(&filled), past);
+    let outlined = red_polygon(|l| {
+        let mut s = l.symbol(0);
+        unedged(&mut s);
+        l.renderer = rustgis_map::Renderer::Single(s);
+        (l.name, l.shadow) = ("Parks".into(), Some(black_shadow(9.0)));
+    });
+    assert_eq!(said(&outlined), past);
+    // A point sized 0 is still drawn a point wide, and its shadow past its row is said.
+    let dot = point_legend_map(|l| {
+        let s = rustgis_map::Symbol { size: 0.0, fill: Rgba::rgb(255, 0, 0), stroke: Rgba::rgb(0, 0, 0).with_alpha(0), ..l.symbol(0) };
+        (l.name, l.renderer, l.shadow) = ("Dots".into(), rustgis_map::Renderer::Single(s), Some(black_shadow(9.0)));
+    });
+    assert_eq!(
+        said(&dot),
+        [(
+            Some(rustgis_data::loss::LossCode::DroppedEffect),
+            "Dots: its drop shadow's offset moves it mostly outside its legend rows, so a row shows only part of it or none; a taller legend patch or a smaller offset may show it"
+                .to_string()
+        )]
+    );
     // A layer of no opacity casts nothing on the map, and in its row neither: nothing to say.
     let unseen = red_polygon(|l| {
         (l.shadow, l.transparency) = (Some(black_shadow(9.0)), 100.0);
@@ -225,6 +280,38 @@ fn a_block_of_nested_sizes_glows() {
         // 6 px above its red: past its edge, within the glow's 8.
         assert!(near(&pm, (cx, top - 6), BLUE), "above the largest, recorded {record}");
     }
+}
+
+/// A block of nested sizes whose shadow falls past it says so, as a row does; one whose markers
+/// show no ink casts none, and says nothing.
+#[test]
+fn a_block_of_nested_sizes_says_its_shadow_past_it_only_when_it_shows() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    let said = |fill: Rgba| {
+        let mut map = Map::new("m");
+        let mut d = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+        for n in [1.0, 9.0] {
+            d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Float(n)]);
+        }
+        let id = map.add_dataset(d);
+        let base = rustgis_map::Symbol {
+            size: 6.0,
+            fill,
+            stroke: Rgba::rgb(0, 0, 0).with_alpha(0),
+            ..rustgis_map::Symbol::default_for(GeometryType::Point, 0)
+        };
+        let l = map.layer_mut(id).unwrap();
+        l.renderer = rustgis_map::Renderer::Proportional { field: "n".into(), base, min_size: 10.0, max_size: 30.0, min: 1.0, max: 9.0 };
+        (l.name, l.shadow) = ("Towns".into(), Some(black_shadow(100.0)));
+        let _ = crate::approximations::take();
+        drawn(&map, LegendOptions { sizes: rustgis_map::layout::LegendSizes::Nested, ..opts(false) }, false);
+        crate::approximations::take().into_iter().map(|n| n.text).collect::<Vec<_>>()
+    };
+    let past = [
+        "Towns: its drop shadow's offset moves it mostly outside its legend rows, so a row shows only part of it or none; a taller legend patch or a smaller offset may show it",
+    ];
+    assert_eq!(said(Rgba::rgb(255, 0, 0)), past);
+    assert!(said(Rgba::rgb(255, 0, 0).with_alpha(0)).is_empty());
 }
 
 /// A line swatch with more marks than a stroke draws (#4079) says so with a glow on, as without

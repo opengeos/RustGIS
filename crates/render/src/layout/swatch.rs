@@ -36,8 +36,9 @@ pub(super) fn swatch(
         };
         let mut capped = false;
         let cast = composited(pm, (lo, y, hi - lo, h), opacity, |c, (cl, ct)| {
-            // Said only of a row that shows, as its marks are.
-            say_past_row(l, b, ink, (lo, y, hi - lo, h), ppp * k);
+            // Said only of a row that shows, as its marks are. A swatch that shows no ink casts no
+            // shadow: none of it is cut off.
+            say_past_row(l, b, ink.filter(|_| shows_ink(gt, s, strokes, fills)), (lo, y, hi - lo, h), ppp * k);
             let cell = (x - cl, y - ct, w, h);
             if gt == GeometryType::Point {
                 draw_point(c, (x + w / 2.0 - cl, y + h / 2.0 - ct), s, strokes, ppp * k);
@@ -129,6 +130,28 @@ pub(super) fn say_past_row(
     let within = (r0.min(x + w) - l0.max(x)).max(0.0) * (b0.min(y + h) - t0.max(y)).max(0.0);
     if within < (r0 - l0) * (b0 - t0) / 2.0 {
         crate::approximations::legend_shadow_past_row(&l.name);
+    }
+}
+
+/// Whether a swatch of `s`, with its stacked `strokes` and `fills`, shows any ink, as it is drawn:
+/// a point's marks that have ink ([`point_marks::ink_reach`]); a line's or a plain area's outline
+/// with some alpha, whatever its width (a line is stroked at least a hairline, an area's outline
+/// at least half a point); a plain area's fill; a stacked area's fills that draw
+/// ([`rustgis_map::fills::FillLayer::draws`]), or its outline with some alpha and some width. A
+/// line's stack of strokes counts as showing, and an area's too, though its swatch doesn't draw
+/// them. One that shows none casts no shadow, so [`say_past_row`] has nothing to say of it.
+pub(super) fn shows_ink(
+    gt: GeometryType,
+    s: &rustgis_map::Symbol,
+    strokes: &[rustgis_map::LineStroke],
+    fills: &[rustgis_map::fills::FillLayer],
+) -> bool {
+    let outline = s.stroke.a() > 0;
+    match gt {
+        GeometryType::Point => point_marks::ink_reach(s, strokes).is_some(),
+        GeometryType::Polyline => !strokes.is_empty() || outline,
+        _ if fills.is_empty() => !strokes.is_empty() || outline || s.fill.a() > 0,
+        _ => !strokes.is_empty() || (outline && s.stroke_width > 0.0) || fills.iter().any(|f| f.draws(s.fill)),
     }
 }
 
