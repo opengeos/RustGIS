@@ -685,7 +685,11 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
     let first = layers.iter().position(|l| l.attribute("class") == Some("SimpleMarker"));
     let others = layers.len() - usize::from(first.is_some());
     if others > 0 {
-        let drawn = if first.is_some() { "RustGIS draws a circle" } else { "no simple marker among them: the centre is left out" };
+        let drawn = if first.is_some() {
+            "RustGIS draws a circle"
+        } else {
+            "no simple marker among them: the centre is left out, the points laid out without its room"
+        };
         note(NoteKind::Skipped, format!("{others} of its point displacement centre symbol's layers ({drawn})"));
     }
     let Some(&centre) = first.and_then(|i| layers.get(i)) else {
