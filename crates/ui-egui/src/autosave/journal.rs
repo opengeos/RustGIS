@@ -135,7 +135,7 @@ impl Writer {
     }
 
     pub(super) fn resume(&mut self, dir: &Path, offset: u64) -> Result<(), String> {
-        let changed = || tl!("the saved changes were modified while RustGIS was restoring them").to_string();
+        let changed = || tl!("The saved changes were modified while RustGIS was restoring them.").to_string();
         let file = self.file.as_mut().ok_or_else(changed)?;
         if file.seek(io::SeekFrom::End(0)).map_err(|e| e.to_string())? != self.bytes {
             return Err(changed());
@@ -148,7 +148,7 @@ impl Writer {
         }
         let marker = serde_json::to_vec(&Resume { resume_offset: offset }).map_err(|e| e.to_string())?;
         if marker.len() as u64 + 1 > FILE_BYTES.saturating_sub(self.bytes) {
-            return Err(tl!("the record of your changes is full").to_string());
+            return Err(tl!("The record of your changes is full.").to_string());
         }
         if !self.append(dir, &marker)? {
             return Err(changed());
@@ -243,7 +243,7 @@ impl Writer {
         self.start(dir)?;
         let size = bytes.len() as u64 + 1;
         if size > FILE_BYTES.saturating_sub(self.bytes) {
-            return Err(io::Error::other(tl!("the record of your changes is full").to_string()));
+            return Err(io::Error::other(tl!("The record of your changes is full.").to_string()));
         }
         let file = self.file.as_mut().ok_or_else(|| io::Error::other(tl!("The record of your changes couldn't be opened.").to_string()))?;
         file.write_all(bytes)?;
@@ -480,7 +480,7 @@ mod tests {
         writer.append(dir, b"{}").unwrap();
         writer.bytes = FILE_BYTES;
         let error = writer.append(dir, b"{\"edit\":2}").unwrap_err();
-        assert_eq!(error, "the record of your changes is full");
+        assert_eq!(error, "The record of your changes is full.");
         writer.append(dir, b"{\"edit\":3}").unwrap();
         assert_eq!(writer.anchor(dir, 0).position, 1);
         let text = std::fs::read_to_string(path(dir, anchor.id)).unwrap();
