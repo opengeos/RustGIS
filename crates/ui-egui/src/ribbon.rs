@@ -5300,7 +5300,9 @@ fn displacement_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, d: &rustgis
         ),
     ] {
         let mut on = current.is_some();
-        if ui.checkbox(&mut on, tl!(label)).on_hover_text(tl!(tip)).changed() {
+        // The outline only with a centre to draw it round.
+        let enabled = key != "centerOutline" || d.centre.is_some();
+        if ui.add_enabled(enabled, egui::Checkbox::new(&mut on, tl!(label))).on_hover_text(tl!(tip)).changed() {
             set(app, json!({key: on}));
         }
     }

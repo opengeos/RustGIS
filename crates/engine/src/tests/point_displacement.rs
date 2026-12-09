@@ -152,6 +152,13 @@ fn saved_displacement_is_required_by_name() {
     displaced.run("layer.aggregation", &json!({"layer": "Cities", "shape": "displacement"})).unwrap();
     let text = serde_json::to_string(&displaced.project).unwrap();
     assert_eq!(required("map.import", json!({"text": text})), Some(json!(["point-displacement"])));
+    // Its centre outline too, by script and by an imported map.
+    let both = Some(json!(["point-displacement", "displacement-centre-outline"]));
+    let script = json!({"script": "layer.aggregation {\"layer\": \"Cities\", \"shape\": \"displacement\", \"centerOutline\": false}"});
+    assert_eq!(required("script.run", script), both);
+    displaced.run("layer.aggregation", &json!({"layer": "Cities", "shape": "displacement", "centerOutline": false})).unwrap();
+    let text = serde_json::to_string(&displaced.project).unwrap();
+    assert_eq!(required("map.import", json!({"text": text})), both);
 }
 
 /// A QGIS style with a renderer of its own, or a heat map, takes a displaced layer's
