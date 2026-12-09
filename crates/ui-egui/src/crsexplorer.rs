@@ -178,6 +178,15 @@ impl Key {
     }
 }
 
+/// What the map has, for the window that chooses its system: the one in use, and the project's and the
+/// first layer's, each as the code and name the map would be drawn in, or why it can't be.
+#[derive(Clone, Default)]
+pub(crate) struct MapInput {
+    current: String,
+    project: Option<Result<(String, String), String>>,
+    first: Option<Result<(String, String), String>>,
+}
+
 #[derive(Clone, Default)]
 struct Explorer {
     open: bool,
@@ -199,6 +208,15 @@ struct Explorer {
     /// The starred and the recently used systems, copied from the app each pass.
     favorites: Vec<String>,
     recent: Vec<String>,
+    /// The window chooses the map's own coordinate system (Home › Coordinate System): its button is
+    /// **Apply**, not **Use**, and the map's own projections are listed.
+    map_mode: bool,
+    /// What the map has, copied from the app each pass while the window is open.
+    map: Option<MapInput>,
+    /// **Apply** was pressed, or Enter on a code typed in full: the code, which [`show`] hands back.
+    apply: Option<String>,
+    /// **Cancel** was pressed.
+    cancel: bool,
     /// A star was clicked: the code to star or unstar, which [`show`] hands back.
     toggled: Option<String>,
     /// «Clear recent» was pressed: [`show`] hands it back.
@@ -247,10 +265,28 @@ fn store(ctx: &egui::Context, state: Explorer) {
 /// Opens the explorer for the coordinate system box `salt`, which holds `current` and accepts
 /// what `offer` says.
 pub(crate) fn open_for(ctx: &egui::Context, salt: &str, offer: Offer, current: &str) {
+    begin(ctx, Some((salt.to_string(), offer)), current);
+}
+
+/// Opens the window to choose the map's own coordinate system, with `current` selected.
+fn start_map(ctx: &egui::Context, current: &str) {
+    begin(ctx, None, current);
+    let mut state = load(ctx);
+    state.map_mode = true;
+    // One of the map's own projections, or a definition, is no catalog system but is still the one in use.
+    state.selected.get_or_insert_with(|| current.trim().to_string());
+    store(ctx, state);
+}
+
+/// A new window for `target` (none for the map's own system), listing every system again.
+fn begin(ctx: &egui::Context, target: Option<(String, Offer)>, current: &str) {
     let mut state = load(ctx);
     state.open = true;
+    state.map_mode = false;
+    state.apply = None;
+    state.cancel = false;
     state.focus_search = true;
-    state.target = Some((salt.to_string(), offer));
+    state.target = target;
     state.query.clear();
     // A new window starts with every system listed, not narrowed by what an earlier box chose.
     state.kind = KindFilter::default();
@@ -272,7 +308,9 @@ pub(crate) fn open_for(ctx: &egui::Context, salt: &str, offer: Offer, current: &
     state.dialog = None;
     let pass = ctx.cumulative_pass_nr();
     state.picked_at = pass;
-    ctx.data_mut(|d| d.insert_temp(seen_id(salt), pass));
+    if let Some((salt, _)) = &state.target {
+        ctx.data_mut(|d| d.insert_temp(seen_id(salt), pass));
+    }
     state.selected = crs_search::lookup(current.trim()).map(|f| f.code.clone());
     store(ctx, state);
 }
@@ -320,6 +358,8 @@ pub(crate) struct Actions {
     pub(crate) toggle: Option<String>,
     /// Forget the recently used systems.
     pub(crate) clear_recent: bool,
+    /// The system to draw the map in, from the window's **Apply**.
+    pub(crate) apply: Option<String>,
 }
 
 /// Where a box says it is drawn this pass, so the window knows when the box it serves is gone.
@@ -476,8 +516,9 @@ fn projected_only(target: Option<&(String, Offer)>) -> bool {
 
 /// What the window chooses the system of, for its title: a name that tells the user which setting
 /// a pick will change.
-fn window_title(target: Option<&(String, Offer)>) -> String {
+fn window_title(target: Option<&(String, Offer)>, map_mode: bool) -> String {
     let what = match target.map(|(salt, _)| salt.as_str()) {
+        _ if map_mode => tl_raw!("the map").to_string(),
         Some("addShapefile") => tl_raw!("the Shapefile being added").to_string(),
         Some("defineProjection") => tl_raw!("the layer being defined").to_string(),
         Some("projectProperties") => tl_raw!("the project").to_string(),
@@ -486,7 +527,6 @@ fn window_title(target: Option<&(String, Offer)>) -> String {
         Some("environment") => tl_raw!("the geoprocessing environment").to_string(),
         Some("graticule") => tl_raw!("the measured grid").to_string(),
         Some("startProjection") => tl_raw!("the start-up projection").to_string(),
-        Some("map") => tl_raw!("the map").to_string(),
         _ => return tl!("Coordinate Systems").to_string(),
     };
     crate::i18n::fmt("Coordinate system of {what}", &[("what", &what)])
@@ -498,7 +538,14 @@ fn window_title(target: Option<&(String, Offer)>) -> String {
 ///
 /// `favorites` and `recent` are the app's lists; what the window asks to change in them comes back
 /// as [`Actions`].
-fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, favorites: &[String], recent: &[String]) -> Actions {
+fn show(
+    ctx: &egui::Context,
+    dialogs_opened: u64,
+    center: Option<(f64, f64)>,
+    favorites: &[String],
+    recent: &[String],
+    map: Option<MapInput>,
+) -> Actions {
     let center = center.filter(|(lon, lat)| lon.is_finite() && lat.is_finite());
     let mut st = load(ctx);
     if st.picked.is_some() && pick_is_stale(st.picked_at, ctx.cumulative_pass_nr()) {
@@ -520,10 +567,11 @@ fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, fa
     // Only while the window is open: the catalog isn't read before it is wanted.
     st.favorites = canonical(favorites);
     st.recent = canonical(recent);
+    st.map = map;
     // Nothing else draws a frame when the dialog behind closes, so look again shortly.
     ctx.request_repaint_after(std::time::Duration::from_millis(200));
     let t = Tokens::get(ctx);
-    let only_projected = projected_only(st.target.as_ref());
+    let only_projected = st.map_mode || projected_only(st.target.as_ref());
     // A projected-only box has no geographic filter: one left from another box would list nothing.
     // ESRI's systems are all projected, so degrees are no choice under that registry either.
     let no_degrees = only_projected || st.authority == Authority::Esri;
@@ -585,7 +633,7 @@ fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, fa
     };
     let mut open = true;
     let mut taken: Option<String> = None;
-    let title = window_title(st.target.as_ref());
+    let title = window_title(st.target.as_ref(), st.map_mode);
     // Within the screen, so its buttons are never past the edge of a short one.
     let room = ctx.content_rect().size() - vec2(24.0, 64.0);
     egui::Window::new(title)
@@ -624,20 +672,68 @@ fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, fa
         }
         open = false;
     }
+    // Apply leaves the window open: the app closes it once the map is drawn in the system, so a refusal
+    // leaves the choice to change, as the dialog did.
+    let apply = st.apply.take();
+    if std::mem::take(&mut st.cancel) {
+        open = false;
+    }
+    // Closed (Apply, Cancel or the window's own X), it no longer reads the map each frame.
+    if !open {
+        st.map_mode = false;
+        st.map = None;
+    }
     st.open = open;
-    let actions = Actions { toggle: st.toggled.take(), clear_recent: std::mem::take(&mut st.clear_recent) };
+    let actions = Actions { toggle: st.toggled.take(), clear_recent: std::mem::take(&mut st.clear_recent), apply };
     store(ctx, st);
     actions
 }
 
 /// [`show`] for the app: its lists in, what the window asked for done.
 pub(crate) fn show_for(app: &mut crate::RustGisApp, ctx: &egui::Context, center: Option<(f64, f64)>) {
-    let actions = show(ctx, app.dialogs.opened, center, &app.ui.favorite_crs, &app.ui.recent_crs);
+    // Home › Coordinate System: the window takes the dialog's place, on the map's own system.
+    if app.dialogs.open == Some("coordinateSystem") {
+        app.dialogs.open = None;
+        start_map(ctx, &app.session.map().projection.code());
+    }
+    let map = load(ctx).map_mode.then(|| map_input(app));
+    let actions = show(ctx, app.dialogs.opened, center, &app.ui.favorite_crs, &app.ui.recent_crs, map);
+    if let Some(code) = actions.apply {
+        match app.run("map.projection", serde_json::json!({"type": code})) {
+            Ok(_) => {
+                app.remember_crs_if_listed(&code);
+                let _ = app.run("map.zoomFull", serde_json::Value::Null);
+                close(ctx);
+            }
+            Err(e) => app.session.notify(e, true),
+        }
+    }
     if let Some(code) = actions.toggle {
         app.toggle_favorite_crs(&code);
     }
     if actions.clear_recent {
         app.clear_recent_crs();
+    }
+}
+
+/// Closes the window, which stops reading the map each frame.
+fn close(ctx: &egui::Context) {
+    let mut state = load(ctx);
+    state.open = false;
+    state.map_mode = false;
+    state.map = None;
+    store(ctx, state);
+}
+
+/// What the map has: its system, and the project's and the first layer's where they have one.
+fn map_input(app: &crate::RustGisApp) -> MapInput {
+    use rustgis_engine::cmd::navigate::map_projection_for;
+    let drawn = |crs: rustgis_engine::data::raster::Crs| map_projection_for(crs).map(|p| (p.code(), crs.label()));
+    let map = app.session.map();
+    MapInput {
+        current: map.projection.code(),
+        project: app.session.project.coordinate_system.map(drawn),
+        first: map.layers.iter().find_map(rustgis_engine::cmd::project::layer_system).map(drawn),
     }
 }
 
@@ -672,6 +768,10 @@ fn left(
     // The list was made before this edit: draw again at once so it follows the text.
     if search.changed() {
         ui.ctx().request_repaint();
+    }
+    // Enter on a code typed in full applies it to the map.
+    if st.map_mode && search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        st.apply = enter_code(&st.query, st.map.as_ref());
     }
     let view = st.view;
     ui.horizontal_wrapped(|ui| {
@@ -717,6 +817,10 @@ fn left(
         covers.on_disabled_hover_text(tl!("The map has no center in longitude and latitude."));
     }
     ui.checkbox(&mut st.favorites_only, tl!("Favourites only"));
+    // The map's own projections are no EPSG or ESRI system, nor a favourite, nor cover a place.
+    if st.map_mode && st.authority == Authority::All && !st.favorites_only && !(st.covers_center && has_center) {
+        map_projections(ui, st, t);
+    }
     let count = list.len().to_string();
     let counted = if list.len() == 1 { tl!("1 system").to_string() } else { crate::i18n::fmt("{count} systems", &[("count", &count)]) };
     ui.horizontal(|ui| {
@@ -920,11 +1024,28 @@ fn star_button(ui: &mut Ui, on: bool, t: &Tokens, hover: &str, name: &str, heigh
 fn right(ui: &mut Ui, st: &mut Explorer, t: &Tokens, taken: &mut Option<String>) {
     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
     let Some(found) = st.selected.as_deref().and_then(crs_search::lookup) else {
+        // One of the map's own projections, or a definition typed: its parameters, then what it is.
+        if let (true, Some(chosen)) = (st.map_mode, st.selected.clone()) {
+            let mut text = chosen.clone();
+            crate::dialogs::preset_fields(ui, &mut text);
+            if text != chosen {
+                st.selected = Some(text.clone());
+            }
+            crate::dialogs::crs_details(ui, &text, st.map.as_ref().map_or("", |m| &m.current), t);
+            map_buttons(ui, st, &text);
+            return;
+        }
         ui.add_space(40.0);
         ui.label(egui::RichText::new(tl!("Pick a system to see its card.")).color(t.text_dim));
+        if st.map_mode {
+            map_buttons(ui, st, "");
+        }
         return;
     };
     card(ui, found, t);
+    if st.map_mode && st.map.as_ref().is_some_and(|m| is_in_use(&m.current, &found.code)) {
+        ui.label(egui::RichText::new(tl!("In use")).size(11.0).color(t.accent_text));
+    }
     let starred = is_listed(&st.favorites, &found.code);
     if ui.button(if starred { tl!("Remove from Favourites") } else { tl!("Add to Favourites") }).clicked() {
         st.toggled = Some(found.code.clone());
@@ -938,7 +1059,155 @@ fn right(ui: &mut Ui, st: &mut Explorer, t: &Tokens, taken: &mut Option<String>)
             *taken = Some(found.code.clone());
         }
     }
+    if st.map_mode {
+        map_buttons(ui, st, &found.code);
+    }
     picture(ui, st, found.bounds, t);
+}
+
+/// The map's own projections whose id or name has every word of `query`: Web Mercator, the globe, and
+/// the presets (Robinson, VN-2000…), as the id the map takes and the name shown.
+fn presets(query: &str) -> Vec<(&'static str, &'static str)> {
+    let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    [("mercator", "Web Mercator"), ("globe", "Globe")]
+        .into_iter()
+        .chain(rustgis_engine::map::projection::PRESETS.iter().map(|(id, label, _)| (*id, *label)))
+        .filter(|(id, label)| {
+            let hay = format!("{} {} {}", id.to_lowercase(), label.to_lowercase(), crate::i18n::t(label).to_lowercase());
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .collect()
+}
+
+/// Whether the map, drawn in `current` (its own code: `mercator`, `EPSG:2056`), is drawn in the catalog's
+/// `code`: the same spelling, or the same projection under another (Web Mercator is `mercator` and EPSG:3857).
+fn is_in_use(current: &str, code: &str) -> bool {
+    current.eq_ignore_ascii_case(code) || rustgis_engine::map::Projection::from_code(code).is_ok_and(|p| p.code() == current)
+}
+
+/// Whether `query` is written as a definition rather than words to search: PROJ parameters
+/// (`albers +lat_1=30 +lat_2=40`) or a Vietnamese province alias (`vn2000:hanoi`, `VN2000/Đà Nẵng`).
+fn is_a_definition(query: &str) -> bool {
+    query.contains(['+', '=']) || rustgis_engine::map::projection::resolve_vn2000_alias(query).is_some()
+}
+
+/// Whether `query` is written as a code or a definition, to be taken as typed, not words to search.
+fn is_a_code(query: &str) -> bool {
+    !query.is_empty() && (query.bytes().all(|b| b.is_ascii_digit()) || query.contains([':', '=']) || is_a_definition(query))
+}
+
+/// What was typed, as the code the map takes, if it is a definition (see [`is_a_definition`]) a map can
+/// be drawn in; words alone are searched, not taken for one. `Err` is why a definition can't be.
+fn typed_definition(query: &str) -> Option<Result<String, String>> {
+    let query = query.trim();
+    is_a_definition(query).then(|| {
+        let code = crate::dialogs::typed_crs(query);
+        rustgis_engine::map::Projection::from_code(&code).map(|_| code)
+    })
+}
+
+/// The code Enter in the search box applies to the map: one typed in full (a number, `EPSG:3035`, a
+/// definition) that the map can be drawn in and isn't drawn in already; not words, which only search.
+fn enter_code(query: &str, map: Option<&MapInput>) -> Option<String> {
+    let query = query.trim();
+    if !is_a_code(query) {
+        return None;
+    }
+    let code = crate::dialogs::typed_crs(query);
+    let drawn = rustgis_engine::map::Projection::from_code(&code).ok()?.code();
+    map.is_none_or(|m| m.current != drawn).then_some(code)
+}
+
+/// The map's own projections, and a definition typed, above the list: one is chosen as a row is.
+fn map_projections(ui: &mut Ui, st: &mut Explorer, t: &Tokens) {
+    let typed = typed_definition(&st.query);
+    let own = presets(&st.query);
+    // A code or a definition a map can't be drawn in says why, as the dialog did, instead of listing nothing.
+    let query = st.query.trim();
+    if is_a_code(query)
+        && let Err(why) = rustgis_engine::map::Projection::from_code(&crate::dialogs::typed_crs(query))
+    {
+        ui.label(egui::RichText::new(why).size(11.0).color(t.red));
+    }
+    let typed = typed.and_then(Result::ok);
+    if typed.is_none() && own.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(tl!("Map projections")).id_salt("crs_map_projections").default_open(true).show(ui, |ui| {
+        // A third of what is left at most, so a short window keeps room for the list under it.
+        let room = (ui.available_height() * 0.35).clamp(48.0, 120.0);
+        egui::ScrollArea::vertical().id_salt("crs_presets").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                if let Some(code) = typed {
+                    let chosen = st.selected.as_deref() == Some(code.as_str());
+                    if ui.selectable_label(chosen, crate::i18n::fmt("Use as typed: {code}", &[("code", &code)])).clicked() {
+                        st.selected = Some(code);
+                    }
+                }
+                for (id, label) in own {
+                    // Still the one chosen once its parameters are changed (`robinson +lon_0=150`).
+                    let chosen = st.selected.as_deref().is_some_and(|c| {
+                        c.eq_ignore_ascii_case(id)
+                            || rustgis_engine::map::projection::parse_preset(c).ok().flatten().is_some_and(|(p, _)| p == id)
+                    });
+                    if ui.selectable_label(chosen, tl!(label)).clicked() {
+                        st.selected = Some(id.to_string());
+                    }
+                }
+            });
+        });
+    });
+}
+
+/// Under the card, when the window chooses the map's system: the project's and the first layer's
+/// systems as the dialog offered them, **Apply** (off, with why, where the map can't be drawn in
+/// `chosen`) and **Cancel**.
+fn map_buttons(ui: &mut Ui, st: &mut Explorer, chosen: &str) {
+    ui.horizontal_wrapped(|ui| {
+        for (label, offer, none) in [
+            (
+                tl!("Use the project's"),
+                st.map.as_ref().and_then(|m| m.project.clone()),
+                tl!("The project has no coordinate system (Project Properties)"),
+            ),
+            (
+                tl!("Use the first layer's"),
+                st.map.as_ref().and_then(|m| m.first.clone()),
+                tl!("No layer of the map has a coordinate system of its own"),
+            ),
+        ] {
+            let offer = offer.unwrap_or_else(|| Err(none.to_string()));
+            let button = ui.add_enabled(offer.is_ok(), egui::Button::new(label));
+            match offer {
+                Ok((code, name)) => {
+                    if button.on_hover_text(name).clicked() {
+                        st.selected = Some(code);
+                    }
+                }
+                Err(why) => {
+                    button.on_disabled_hover_text(why);
+                }
+            }
+        }
+    });
+    let check = rustgis_engine::map::Projection::from_code(chosen);
+    let same = st.map.as_ref().is_some_and(|m| check.as_ref().is_ok_and(|p| p.code() == m.current));
+    ui.horizontal(|ui| {
+        let apply = ui.add_enabled(check.is_ok() && !same, egui::Button::new(tl!("Apply")));
+        match &check {
+            Err(why) if !chosen.is_empty() => {
+                apply.on_disabled_hover_text(why.as_str());
+            }
+            Ok(_) if same => {
+                apply.on_disabled_hover_text(tl!("The map is drawn in this system already"));
+            }
+            _ if apply.clicked() => st.apply = Some(chosen.to_string()),
+            _ => {}
+        }
+        if ui.button(tl!("Cancel")).clicked() {
+            st.cancel = true;
+        }
+    });
 }
 
 /// The area of use on a globe or a flat map, under the card.
@@ -1532,7 +1801,7 @@ mod tests {
                     open_for(&ctx, "environment", Offer::Projected, "");
                     return;
                 }
-                show(&ctx, 0, None, &[], &[]);
+                show(&ctx, 0, None, &[], &[], None);
             },
             crate::RustGisApp::with_sample(),
         );
@@ -1710,9 +1979,10 @@ mod tests {
         let any = Some(("projectProperties".to_string(), Offer::All));
         assert!(projected_only(projected.as_ref()) && !projected_only(any.as_ref()));
         assert!(!projected_only(None));
-        assert_eq!(window_title(any.as_ref()), "Coordinate system of the project");
-        assert_eq!(window_title(projected.as_ref()), "Coordinate system of the geoprocessing environment");
-        assert_eq!(window_title(None), "Coordinate Systems");
+        assert_eq!(window_title(any.as_ref(), false), "Coordinate system of the project");
+        assert_eq!(window_title(projected.as_ref(), false), "Coordinate system of the geoprocessing environment");
+        assert_eq!(window_title(None, false), "Coordinate Systems");
+        assert_eq!(window_title(None, true), "Coordinate system of the map");
     }
 
     #[test]
@@ -1863,5 +2133,320 @@ mod tests {
         store(&ctx, state);
         open_for(&ctx, "dxf", Offer::All, "");
         assert!(!load(&ctx).favorites_only);
+    }
+
+    /// A harness that draws what the app draws for dialogs, with the map's system set to `current`
+    /// and Home › Coordinate System run: the window opens in the map's mode.
+    fn map_window(current: &str, size: egui::Vec2) -> egui_kittest::Harness<'static, crate::RustGisApp> {
+        let mut app = crate::RustGisApp::with_sample();
+        app.run("map.projection", serde_json::json!({"type": current})).unwrap();
+        app.run("ui.dialog", serde_json::json!({"name": "coordinateSystem"})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(size).with_max_steps(64).build_ui_state(
+            move |ui, app: &mut crate::RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let ctx = ui.ctx().clone();
+                crate::dialogs::show(app, &ctx);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h
+    }
+
+    fn search_map(h: &mut egui_kittest::Harness<'static, crate::RustGisApp>, text: &str) {
+        use egui_kittest::kittest::Queryable;
+        let role = egui::accesskit::Role::TextInput;
+        h.get_by_role_and_label(role, "Search").click();
+        h.run_steps(2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_role_and_label(role, "Search").type_text(text);
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn home_coordinate_system_opens_the_window_on_the_system_the_map_has() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let h = map_window("EPSG:2056", vec2(1400.0, 900.0));
+        assert!(load(&h.ctx).open, "the window is open");
+        assert_eq!(h.state().dialogs.open, None, "and the old dialog is not");
+        assert_eq!(load(&h.ctx).selected.as_deref(), Some("EPSG:2056"));
+        assert!(h.query_by_label("In use").is_some(), "the card says it is the one in use");
+        assert!(h.query_by_label("Coordinate system of the map").is_some(), "the title says what it sets");
+        // The system in use cannot be applied again.
+        assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn a_projection_of_the_maps_own_is_listed_and_applied() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        search_map(&mut h, "robinson");
+        h.get_by_label("Robinson").click();
+        h.run_steps(3);
+        h.get_by_label("Apply").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "robinson");
+        assert!(!load(&h.ctx).open, "applied and closed");
+    }
+
+    #[test]
+    fn the_maps_projections_are_not_offered_under_a_registry_or_favourites_filter() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        search_map(&mut h, "robinson");
+        assert!(h.query_by_label("Robinson").is_some());
+        h.get_by_label("EPSG").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Robinson").is_none(), "a preset is no EPSG system");
+        h.get_by_label("Any").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Robinson").is_some(), "back to any registry");
+        h.get_by_label("Favourites only").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Robinson").is_none(), "a preset is no favourite");
+        h.get_by_label("Favourites only").click();
+        h.get_by_label("Cover the center of the map").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Robinson").is_none(), "a preset has no area to cover a place");
+    }
+
+    #[test]
+    fn a_preset_takes_its_central_meridian_into_the_code_apply_uses() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = map_window("robinson", vec2(1400.0, 900.0));
+        // A world preset takes only its meridian.
+        assert!(h.query_by_role_and_label(Role::SpinButton, "First standard parallel").is_none());
+        let set = |h: &mut egui_kittest::Harness<'static, crate::RustGisApp>, label: &str, value: f64| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: tree,
+                target_node: node,
+                data: Some(ActionData::NumericValue(value)),
+            }));
+            h.run_steps(3);
+        };
+        set(&mut h, "Central meridian", 150.000_000_000_03);
+        assert_eq!(load(&h.ctx).selected.as_deref(), Some("robinson +lon_0=150"));
+        h.get_by_label("Apply").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "robinson +lon_0=150");
+        // Set back to the preset's own value, the code is the preset alone.
+        h.state_mut().run("ui.dialog", serde_json::json!({"name": "coordinateSystem"})).unwrap();
+        h.run_steps(4);
+        set(&mut h, "Central meridian", 0.0);
+        assert_eq!(load(&h.ctx).selected.as_deref(), Some("robinson"));
+    }
+
+    #[test]
+    fn a_definition_typed_is_offered_when_a_map_can_be_drawn_in_it_and_not_otherwise() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        search_map(&mut h, "albers +lat_1=30 +lat_2=40");
+        h.get_by_label_contains("Use as typed").click();
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::SpinButton, "First standard parallel").is_some());
+        h.get_by_label("Apply").click();
+        h.run_steps(3);
+        assert!(h.state().session.map().projection.code().starts_with("albers"), "{}", h.state().session.map().projection.code());
+        // Parallels that make no cone: not offered, so nothing to apply.
+        h.state_mut().run("ui.dialog", serde_json::json!({"name": "coordinateSystem"})).unwrap();
+        h.run_steps(4);
+        search_map(&mut h, "albers +lat_1=-30 +lat_2=30");
+        assert!(h.query_by_label_contains("Use as typed").is_none());
+        assert!(h.query_by_label_contains("cone").is_some(), "the reason is shown, not nothing");
+    }
+
+    #[test]
+    fn a_province_typed_is_offered_and_applied_and_enter_applies_it() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        search_map(&mut h, "VN2000/Đà Nẵng");
+        h.get_by_label_contains("Use as typed").click();
+        h.run_steps(3);
+        h.get_by_label("Apply").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "vn2000tm3 +lon_0=107.75");
+        h.state_mut().run("ui.dialog", serde_json::json!({"name": "coordinateSystem"})).unwrap();
+        h.run_steps(4);
+        search_map(&mut h, "vn2000:hanoi");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "vn2000tm3");
+    }
+
+    #[test]
+    fn parallels_that_make_no_cone_show_why_and_turn_apply_off() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        search_map(&mut h, "albers +lat_1=30 +lat_2=40");
+        h.get_by_label_contains("Use as typed").click();
+        h.run_steps(3);
+        for (label, value) in [("First standard parallel", -30.0), ("Second standard parallel", 30.0)] {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: tree,
+                target_node: node,
+                data: Some(ActionData::NumericValue(value)),
+            }));
+            h.run_steps(3);
+        }
+        assert!(h.query_by_label_contains("makes no cone").is_some());
+        assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn a_preset_keeps_its_highlight_when_its_parameters_change() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = map_window("robinson", vec2(1400.0, 900.0));
+        let (node, tree) = h.get_by_role_and_label(Role::SpinButton, "Central meridian").accesskit_node().locate();
+        h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target_tree: tree,
+            target_node: node,
+            data: Some(ActionData::NumericValue(150.0)),
+        }));
+        h.run_steps(3);
+        assert_eq!(load(&h.ctx).selected.as_deref(), Some("robinson +lon_0=150"));
+        search_map(&mut h, "robinson");
+        assert_eq!(h.get_by_label("Robinson").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "still the row chosen");
+    }
+
+    #[test]
+    fn a_code_a_map_cannot_be_drawn_in_says_why_instead_of_listing_nothing() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        let why = rustgis_engine::map::Projection::from_code("EPSG:4326").expect_err("a map isn't drawn in degrees");
+        search_map(&mut h, "4326");
+        assert!(h.query_by_label(&why).is_some(), "the reason is shown: {why}");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "mercator");
+        assert!(load(&h.ctx).open, "the window stays");
+    }
+
+    #[test]
+    fn apply_says_on_hover_that_the_map_is_drawn_in_the_system_already() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("EPSG:2056", vec2(1400.0, 900.0));
+        h.get_by_label("Apply").hover();
+        h.run_steps(6);
+        assert!(h.query_by_label("The map is drawn in this system already").is_some());
+    }
+
+    #[test]
+    fn a_catalog_system_the_map_is_drawn_in_says_so_under_another_spelling() {
+        use egui_kittest::kittest::Queryable;
+        // The map's own code for Web Mercator is `mercator`; the catalog's is EPSG:3857.
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        let mut state = load(&h.ctx);
+        state.selected = Some("EPSG:3857".to_string());
+        store(&h.ctx, state);
+        h.run_steps(3);
+        assert!(h.query_by_label("In use").is_some());
+    }
+
+    #[test]
+    fn apply_hands_the_code_back_and_the_window_stays_open_for_the_app_to_close_it() {
+        use egui_kittest::kittest::Queryable;
+        let got = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+        let sink = got.clone();
+        let mut started = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(
+            move |ui, _: &mut crate::RustGisApp| {
+                let ctx = ui.ctx().clone();
+                if !started {
+                    crate::theme::install_fonts(&ctx, &[], None);
+                    start_map(&ctx, "mercator");
+                    let mut state = load(&ctx);
+                    state.selected = Some("robinson".to_string());
+                    store(&ctx, state);
+                    started = true;
+                    return;
+                }
+                let map = MapInput { current: "mercator".into(), project: None, first: None };
+                if let Some(code) = show(&ctx, 0, None, &[], &[], Some(map)).apply {
+                    *sink.borrow_mut() = Some(code);
+                }
+            },
+            crate::RustGisApp::with_sample(),
+        );
+        h.run_steps(4);
+        h.get_by_label("Apply").click();
+        h.run_steps(3);
+        assert_eq!(got.borrow().as_deref(), Some("robinson"));
+        assert!(load(&h.ctx).open, "the window stays open until the app has drawn the map in it");
+    }
+
+    #[test]
+    fn enter_applies_a_code_typed_in_full_and_a_definition_that_cannot_be_drawn_applies_nothing() {
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        let before = h.state().session.map().projection.code();
+        search_map(&mut h, "albers +lat_1=-30 +lat_2=30");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), before);
+        assert!(load(&h.ctx).open, "the window stays");
+        search_map(&mut h, "3035");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "EPSG:3035");
+        assert!(!load(&h.ctx).open, "applied and closed");
+    }
+
+    #[test]
+    fn cancel_closes_the_window_and_leaves_the_map_as_it_was() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        search_map(&mut h, "robinson");
+        h.get_by_label("Robinson").click();
+        h.run_steps(3);
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "mercator");
+        assert!(!load(&h.ctx).open);
+        // Closed, it asks the app for nothing about the map each frame.
+        assert!(!load(&h.ctx).map_mode && load(&h.ctx).map.is_none());
+    }
+
+    #[test]
+    fn the_projects_and_the_first_layers_systems_are_chosen_as_a_row_is_and_off_with_a_reason_without_one() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        assert!(h.get_by_label("Use the project's").accesskit_node().is_disabled(), "the project has none");
+        // The sample's layers are in degrees (or hold no system of their own): a map can't be drawn in them.
+        assert!(h.get_by_label("Use the first layer's").accesskit_node().is_disabled());
+        h.state_mut().run("project.coordinateSystem", serde_json::json!({"crs": "EPSG:2056"})).unwrap();
+        h.run_steps(3);
+        h.get_by_label("Use the project's").click();
+        h.run_steps(3);
+        assert_eq!(load(&h.ctx).selected.as_deref(), Some("EPSG:2056"));
+        h.get_by_label("Apply").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "EPSG:2056");
+    }
+
+    #[test]
+    fn apply_and_cancel_stay_reachable_in_a_short_window() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1000.0, 360.0));
+        search_map(&mut h, "robinson");
+        h.get_by_label("Robinson").click();
+        h.run_steps(3);
+        let apply = h.get_by_label("Apply");
+        assert!(h.ctx.content_rect().contains_rect(apply.rect()), "Apply is outside the screen");
+        apply.click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "robinson");
     }
 }
