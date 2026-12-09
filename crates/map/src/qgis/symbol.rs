@@ -909,8 +909,10 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
         let angle = prop(p, "angle").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(0.0);
         let (x, y) = point_offset(p, (sz, sz * aspect), reference, layer, report);
         let drawn_outline = outline.filter(|_| prop(p, "outline_style") != Some("no") && width > 0.0);
-        // Its symbol level, for a layer drawn in levels (QGIS's pass).
-        let pass = l.attribute("pass").filter(|_| levels).and_then(|v| v.trim().parse::<u8>().ok());
+        // Its symbol level, for a layer drawn in levels (QGIS's pass: 0 where it has none, or none
+        // QGIS reads as a number; past the last level, the last).
+        let pass =
+            levels.then(|| l.attribute("pass").and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |p| p.min(u32::from(u8::MAX)) as u8));
         marks.push(LineStroke {
             color: Some(fill),
             width: Some(width),

@@ -4865,6 +4865,16 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
     assert_eq!((s.stroke_levels, levels), (Some(true), vec![Some(0), Some(1)]));
     assert!(!report.notes.iter().any(|n| n.text.contains("levels")), "{:?}", report.notes);
+    // Markers with no pass: all at pass 0, as QGIS reads them, so they draw a feature at a time.
+    let unpassed = layers.replace(" pass=\"0\"", "").replace(" pass=\"1\"", "");
+    let s = read_style(&qml("marker", &unpassed), "Towns", &mut Report::default()).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!(levels, vec![Some(0), Some(0)]);
+    // A pass past the last level: the last.
+    let high = layers.replace(" pass=\"1\"", " pass=\"300\"");
+    let s = read_style(&qml("marker", &high), "Towns", &mut Report::default()).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!(levels, vec![Some(0), Some(255)]);
     // A lone marker at pass 2: a mark at level 2, not the plain symbol (at level 0).
     let s = read_style(&qml("marker", &marker(2, "0,0,255,255", 3.0)), "Towns", &mut Report::default()).unwrap();
     let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
