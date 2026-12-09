@@ -1307,15 +1307,16 @@ the frame says so. `layer.glow` sets it (`spread`, `blur`, `color`, `opacity`; `
 removes it, and clears one saved with a raster layer, which casts none).
 
 A layout's legend draws both under the layer's rows, cast from each row's symbol as the map casts
-them (from a block of nested sizes as one), at the symbol's own size, in a PNG, PDF or SVG alike.
+them (from a block of nested sizes as one), at the symbol's own size, in a PNG, PDF or SVG.
 A row cuts them where it cuts its symbol: at its top and bottom, at its column's indent (the
-legend's edge, in the first column) and before its text; a block of nested sizes stands on its
-base, so what falls below it is cut. A drop shadow whose offset moves its symbol mostly outside
+legend's edge, in the first column) and before its text; a block of nested sizes is cut at its
+bottom: its base, or its lowest label. A drop shadow whose offset moves its symbol mostly outside
 its row is drawn as far as the row reaches, and the export says so; a taller legend patch or a
-smaller offset may show it. The Layers pane, and the Style pane's sizes or widths "In the legend",
-draw both as a soft shape round each row's patch (a circle for a point, a band along a line, the
+smaller offset may show it. The Layers pane, and a line layer's widths "In the legend" in the Style
+pane, draw both as a soft shape round each row's patch (a circle for a point, a band along a line, the
 patch's box for an area, whatever marks or fills it stacks), with its offset, spread and blur each
-drawn at most 3 points, so that it stays beside the patch.
+drawn at most 3 points, so that it stays beside the patch; a layer that is wholly transparent
+shows neither.
 
 ## Graphics
 

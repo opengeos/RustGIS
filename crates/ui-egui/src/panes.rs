@@ -632,10 +632,11 @@ const BENEATH_ROOM: f32 = 3.0;
 /// circle for a point, the patch's box for a polygon, a band along a line's zigzag), not cast from
 /// the symbol's own pixels as the map and the layout's legends cast it. Its offset, spread and blur
 /// are each drawn at most [`BENEATH_ROOM`] points, so that it stays by the patch and shows however
-/// large it is. The shape is the size [`patch_sized`] draws the symbol at: a size or width row's at
-/// its scale `k`. None for a raster, which the map draws without them.
+/// large it is. The shape is about the size [`patch_sized`] draws the symbol at: a size or width
+/// row's at its scale `k`. None for a raster or a wholly transparent layer, which the map draws
+/// without them.
 pub(crate) fn beneath_patch(p: &egui::Painter, r: Rect, s: &Symbol, l: &Layer, k: Option<f32>) {
-    if l.is_raster() {
+    if l.is_raster() || l.opacity() <= 0.0 {
         return;
     }
     let held = |v: f64| (v as f32).clamp(-BENEATH_ROOM, BENEATH_ROOM);
@@ -9350,7 +9351,9 @@ pub(crate) mod tests {
         app.run("layer.shadow", json!({"layer": "Cities", "dx": 10})).unwrap();
         app.run("layer.glow", json!({"layer": "Cities", "spread": 1, "blur": 0})).unwrap();
         let s = app.session.map().layer_by_name("Cities").unwrap().renderer.base_symbol();
-        let d = s.size.clamp(4.0, 14.0).min(14.0);
+        // The sample's city marker, at its own size, which the patch holds.
+        assert!((4.0..=14.0).contains(&s.size), "{}", s.size);
+        let d = s.size;
         let marker = Rect::from_center_size(r.center(), vec2(d, d));
         let shapes = painted(&app, "Cities", None);
         let [(clip, shadow), (_, glow)] = shapes.as_slice() else { panic!("{shapes:?}") };
@@ -9365,7 +9368,9 @@ pub(crate) mod tests {
         let shapes = painted(&app, "Cities", Some(1.0 / 3.0));
         let [_, (_, glow)] = shapes.as_slice() else { panic!("{shapes:?}") };
         assert_eq!(glow.rect, small.expand(1.0));
-        // A raster's saved ones paint nothing, as the map draws none.
+        // A wholly transparent layer's paint nothing, nor a raster's saved ones, as the map draws none.
+        app.session.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().transparency = 100.0;
+        assert!(painted(&app, "Cities", None).is_empty());
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
         let grid = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
