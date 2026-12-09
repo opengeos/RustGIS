@@ -680,9 +680,10 @@ fn left(
         ui.selectable_value(&mut st.view, View::ByType, tl!("By type"));
         ui.selectable_value(&mut st.view, View::ByPlace, tl!("By place"));
     });
-    // A new layout starts from its top, as a new list does.
+    // A new layout starts from its top with no motion left over (a fling still coasting would carry on
+    // into it, and an offset of zero leaves that speed), so the list's scroll state is made anew.
     if st.view != view {
-        st.scroll_top = true;
+        egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id("crs_list"));
         // The list of this pass was made for the old view.
         ui.ctx().request_repaint();
     }
@@ -816,7 +817,10 @@ fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, height: 
             let text = egui::RichText::new(crate::i18n::fmt("{mark} {label}", &[("mark", mark), ("label", label)])).strong();
             // The count has its own place at the right, so a long name truncates alone and never hides it.
             let shown = egui::Button::new(text).right_text(format!("({count})")).frame(false).truncate();
-            let header = ui.push_id(id, |ui| ui.add(shown.min_size(vec2(ui.available_width(), height)))).inner;
+            // Its id is its group's, whatever the rows around it: opening a group can turn the list from drawn
+            // whole to drawn by the rows in view, and the focus must stay on the header through that.
+            let scope = egui::UiBuilder::new().scope_id(egui::Id::unique(("crs_group", id)));
+            let header = ui.scope_builder(scope, |ui| ui.add(shown.min_size(vec2(ui.available_width(), height)))).inner;
             // A screen reader hears the name and the count, not the glyph, and whether the group is open.
             let name = crate::i18n::fmt("{label}  ({count})", &[("label", label), ("count", &count)]);
             ui.ctx().accesskit_node_builder(header.id, |node| {
@@ -1152,6 +1156,21 @@ mod tests {
         h.run_steps(4);
         // Liechtenstein and Switzerland, with CH1903+ / LV95 under each, its star in each row.
         assert_eq!(h.query_all_by_label("Favourite: EPSG:2056").count(), 2);
+    }
+
+    #[test]
+    fn a_header_keeps_its_widget_when_opening_its_group_makes_the_list_drawn_by_rows() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = window_over("projectProperties", Offer::All, "", vec2(1400.0, 900.0), std::rc::Rc::new(std::cell::Cell::new(None)));
+        h.run_steps(4);
+        h.get_by_label("By type").click();
+        h.run_steps(4);
+        let before = h.get_by_label_contains("Geographic  (").accesskit_node().id();
+        h.get_by_label_contains("Geographic  (").click();
+        h.run_steps(4);
+        assert!(load(&h.ctx).open_groups.contains("type:geographic"));
+        // Geographic holds hundreds of systems: the list is now drawn by its rows in view.
+        assert_eq!(h.get_by_label_contains("Geographic  (").accesskit_node().id(), before);
     }
 
     #[test]

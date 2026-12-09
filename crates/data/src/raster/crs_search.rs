@@ -200,7 +200,13 @@ pub fn area_places(area: &str) -> Vec<String> {
     let mut out = Vec::new();
     for place in read_places(parts(area, ';')) {
         if let Some(p) = place_of(&place) {
-            out.push(p);
+            // `France and Italy` is two places each named elsewhere: it is under both, not under a third.
+            let two: Vec<_> = p.split(" and ").map(|s| place_of(s.trim()).filter(|s| is_known(s))).collect();
+            if two.len() == 2 && two.iter().all(Option::is_some) {
+                out.extend(two.into_iter().flatten());
+            } else {
+                out.push(p);
+            }
             continue;
         }
         // A list: each comma or sentence piece is a known place, or `X and Y` of two.
@@ -257,7 +263,16 @@ fn description_start(text: &str) -> Option<usize> {
                 // Only a parenthesis outside every other one is looked into: each stretch of text is read once.
                 if depth == 0 && i > 0 && lower.as_bytes()[i - 1] == b' ' {
                     let rest = &lower[i + 1..];
-                    let inside = &rest[..rest.find(')').unwrap_or(rest.len())];
+                    // Up to the `)` that closes this `(`, nested ones included: `Arctic (Norway (Svalbard) onshore)`.
+                    let mut open = 1usize;
+                    let end = rest
+                        .char_indices()
+                        .find(|&(_, ch)| {
+                            open = (open + usize::from(ch == '(')).saturating_sub(usize::from(ch == ')'));
+                            open == 0
+                        })
+                        .map_or(rest.len(), |(j, _)| j);
+                    let inside = &rest[..end];
                     if inside.contains(['°', ';']) || inside.char_indices().any(|(j, _)| word_at(inside, j)) {
                         return Some(before);
                     }
@@ -440,11 +455,13 @@ mod tests {
         // A part that is only a description is no place.
         assert_eq!(
             area_places("Guam and Northern Mariana Islands; onshore and offshore east of 144°E."),
-            ["Guam and Northern Mariana Islands"]
+            ["Guam", "Northern Mariana Islands"]
         );
         // What follows a colon lists parts of the place before it.
         assert_eq!(area_places("World: Afghanistan; Albania; BES Islands - Bonaire."), ["World"]);
         assert_eq!(area_places("North and central America: Antigua and Barbuda - onshore."), ["North and central America"]);
+        assert_eq!(area_places("Arctic (Norway (Svalbard) onshore and offshore) - between 81°10'N and 76°10'N."), ["Arctic"]);
+        assert_eq!(area_places("Cocos (Keeling) Islands."), ["Cocos (Keeling) Islands"]);
         // A colon after a head that is no place falls through to the reading of the whole text.
         assert_eq!(area_places("Canada (Nunavut: onshore)."), ["Canada"]);
         assert!(area_places("Onshore: Bulgaria, Czechia and Slovakia. Onshore and offshore: Albania and Romania.").is_empty());
@@ -503,6 +520,12 @@ mod tests {
                 assert!(is_place(&p) && description_start(&p).is_none(), "{}: {p:?}", f.code);
             }
         }
+        // A pair of places each named elsewhere is under both, not under a group of the two.
+        let rail = |code: &str| area_places(lookup(code).and_then(|f| f.area.as_deref()).unwrap_or_default());
+        assert_eq!(rail("EPSG:9549"), ["France", "Italy"]);
+        // And a system named by two places that only go together stays one.
+        assert_eq!(area_places("Trinidad and Tobago - onshore."), ["Trinidad and Tobago"]);
+        assert_eq!(rail("EPSG:6070"), ["Arctic"]);
         // The world's system is one group, not one for each country of its list.
         assert_eq!(area_places(lookup("EPSG:4326").and_then(|f| f.area.as_deref()).unwrap_or_default()), ["World"]);
     }
