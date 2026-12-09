@@ -112,7 +112,7 @@ fn a_full_map_adds_the_model_loose_and_says_so() {
     assert_eq!(s.map().groups.len(), rustgis_map::MAX_GROUPS, "no group past the limit");
     assert_eq!(s.map().layers.len(), 2, "the layers are added loose");
     let said = s.notices_since(mark);
-    assert!(said.iter().any(|n| n.text.contains("without a group") && n.text.contains('1')), "{said:?}");
+    assert!(said.iter().any(|n| n.text.ends_with("1 city model added without a group: a map holds at most 2000 groups")), "{said:?}");
 }
 
 #[test]

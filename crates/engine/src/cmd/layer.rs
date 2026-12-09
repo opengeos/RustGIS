@@ -3618,13 +3618,6 @@ fn add_reads(
     let room = rustgis_map::MAX_GROUPS.saturating_sub(s.map().groups.len());
     let ungrouped = models.len().saturating_sub(room);
     models.truncate(room);
-    if ungrouped > 0 {
-        let what = if ungrouped == 1 { "city model" } else { "city models" };
-        s.notify(
-            format!("{file_name}: {ungrouped} {what} added without a group: a map holds at most {} groups", rustgis_map::MAX_GROUPS),
-            false,
-        );
-    }
     let slot: std::collections::HashMap<String, usize> = models.iter().enumerate().map(|(i, (m, _))| (m.clone(), i)).collect();
     let mut q = p.clone();
     // A name given names the group of a model added by itself; a zip's goes to its first layer.
@@ -3675,6 +3668,13 @@ fn add_reads(
     }
     for f in &failed {
         s.notify(format!("{file_name}: {f}"), true);
+    }
+    if ungrouped > 0 {
+        let what = if ungrouped == 1 { "city model" } else { "city models" };
+        s.notify(
+            format!("{file_name}: {ungrouped} {what} added without a group: a map holds at most {} groups", rustgis_map::MAX_GROUPS),
+            false,
+        );
     }
     let mut groups: Vec<u32> = Vec::new();
     let mut cut = 0usize;
