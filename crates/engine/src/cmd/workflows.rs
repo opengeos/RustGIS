@@ -834,10 +834,15 @@ fn environments(s: &mut Session, p: &Value) -> CmdResult {
             Value::String(t) => Some(s.map().layer_by_name(t).map(|l| l.extent()).ok_or_else(|| format!("no layer '{t}'"))?),
             Value::Array(a) if a.len() == 4 => {
                 let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
-                match n.as_slice() {
-                    [a, b, c, d] if a < c && b < d => Some(Extent::new(*a, *b, *c, *d)),
+                let e = match n.as_slice() {
+                    [a, b, c, d] if a < c && b < d => Extent::new(*a, *b, *c, *d),
                     _ => return Err("extent is [minLon, minLat, maxLon, maxLat]".into()),
+                };
+                // Numbers in metres made the Geostatistical Wizard's grid far past the pole (#4071).
+                if rustgis_analysis::beyond_degrees(&e) {
+                    return Err(format!("extent is [minLon, minLat, maxLon, maxLat] in degrees ({})", rustgis_analysis::DEGREES_HOLD));
                 }
+                Some(e)
             }
             _ => return Err("extent is \"view\", \"full\", a layer name, four numbers or null".into()),
         };

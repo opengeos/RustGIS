@@ -65043,6 +65043,17 @@ fn interpolation_in_a_projected_coordinate_system() {
     assert_eq!(s.project.gp_env, before, "the extent set before the refusal is rolled back too");
     assert!(s.run("gp.env", &json!({"crs": "EPSG:4326", "cellSize": 100})).is_err());
     assert_eq!(s.project.gp_env, before);
+    // Four numbers in metres aren't degrees, and are refused, not made into a grid past the pole
+    // (#4071); a turn of longitude past 180 still is degrees.
+    let e = s.run("gp.env", &json!({"extent": [5_303_000, 7_394_000, 6_526_000, 8_424_000]})).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "extent is [minLon, minLat, maxLon, maxLat] in degrees (latitude within -90..90, longitude within -360..360 and at most 360 across)"
+    );
+    assert_eq!(s.project.gp_env, before);
+    s.run("gp.env", &json!({"extent": [0, -90, 360, 90]})).unwrap();
+    assert_eq!(s.project.gp_env.extent, Some(rustgis_geom::Extent::new(0.0, -90.0, 360.0, 90.0)));
+    s.project.gp_env = before;
 
     // A point Web Mercator can't hold is left out and counted; the others make the surface.
     let mut polar = Dataset::new("polar", GeometryType::Point, vec![Field::new("depth", FieldType::Double)]);

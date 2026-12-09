@@ -844,7 +844,10 @@ before `crs` was there; so does a layer read in a system that can't hold a raste
 geocentric one) or that this version can't project to, with a notice saying which. A script
 written when these tools worked in degrees is told: the notice names the extent, pixel size or range
 it gave, now read in the layer's units, and says when a given extent holds none of the points. Another geographic `crs` is refused, and points the system can't
-hold are left out and counted.
+hold are left out and counted. A raster made in degrees refuses an extent that degrees can't
+hold (a latitude past ±90, a longitude past ±360, or more than 360° across), such as one in
+metres given without `crs`; the error says to set `crs` to the extent's projected system. The
+environment's extent, given as four numbers, is refused on the same terms.
 
 **Ordinary Kriging** (`kriging`) estimates both a value and its uncertainty. Set `input` and a
 numeric `field`, then choose a `model`: **Spherical** (default), **Exponential** or **Gaussian**.
