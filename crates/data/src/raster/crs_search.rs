@@ -253,14 +253,13 @@ fn description_start(text: &str) -> Option<usize> {
         let before = i.saturating_sub(1);
         match c {
             '(' => {
-                let inside = &lower[i + 1..];
-                let inside = &inside[..inside.find(')').unwrap_or(inside.len())];
-                if depth == 0
-                    && i > 0
-                    && lower.as_bytes()[i - 1] == b' '
-                    && (inside.contains(['°', ';']) || inside.char_indices().any(|(j, _)| word_at(inside, j)))
-                {
-                    return Some(before);
+                // Only a parenthesis outside every other one is looked into: each stretch of text is read once.
+                if depth == 0 && i > 0 && lower.as_bytes()[i - 1] == b' ' {
+                    let rest = &lower[i + 1..];
+                    let inside = &rest[..rest.find(')').unwrap_or(rest.len())];
+                    if inside.contains(['°', ';']) || inside.char_indices().any(|(j, _)| word_at(inside, j)) {
+                        return Some(before);
+                    }
                 }
                 depth += 1;
             }
@@ -475,9 +474,12 @@ mod tests {
         assert_eq!(parts("A (b; c) d; e", ';'), ["A (b; c) d", " e"]);
         assert_eq!(parts("A (b, c) d, e", ','), ["A (b, c) d", " e"]);
         // Nested parentheses cost one pass, not one level of recursion each.
-        let deep = "a (".repeat(50_000);
+        let deep = "a (".repeat(200_000);
+        let started = std::time::Instant::now();
         assert_eq!(description_start(&deep), None);
         assert!(area_places(&deep).is_empty());
+        // Linear: milliseconds. Scanning to the next `)` from every `(` is ~120 GB here, tens of seconds.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         // The search keeps reading every `;`, so a country typed still ranks: `bonaire` is a place of this area.
         assert_eq!(
             places("South America (Aruba; Bonaire; Venezuela) between 72°W and 66°W, onshore."),
