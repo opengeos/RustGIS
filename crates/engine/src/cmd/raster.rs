@@ -886,12 +886,8 @@ fn add_path_read(
     let ReadRaster { raster: mut r, admission } = read?;
     #[cfg(not(target_arch = "wasm32"))]
     let preview = matches!(&admission, RasterAdmission::Preview(_));
-    #[cfg(target_arch = "wasm32")]
-    let preview = false;
-    let mut ignored = ignored;
-    if !preview {
-        r.lost.extend(ignored.take());
-    }
+    // On the drawing grid too: a preview whose overview never lands says the grid's losses.
+    r.lost.extend(ignored.clone());
     if scan {
         r = r.into_scan().map_err(|e| format!("{path}: {e}"))?;
     }
@@ -3464,6 +3460,54 @@ mod tests {
             cog::forget_local_file(name);
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    /// A preview whose overview is cancelled says what reading its header lost (here a sidecar's
+    /// transform over the file's own), coded and once; one whose overview lands says it once too.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancelled_preview_says_its_header_losses_once() {
+        use crate::cmd::reads;
+        use crate::render::rustgis_tiles::cog;
+        use rustgis_data::loss::LossCode;
+
+        let path = std::env::temp_dir().join(format!("rustgis-preview-loss-{}.tif", std::process::id()));
+        let name = path.to_str().unwrap();
+        let sidecar = raster::pam::sidecar_paths(&path).remove(0);
+        std::fs::write(&path, raster::cog::example(32, 16)).unwrap();
+        std::fs::write(&sidecar, "<PAMDataset><GeoTransform>10, 0.01, 0, 46, 0, -0.01</GeoTransform></PAMDataset>").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        s.in_place_wait = false;
+        let p = json!({"path": name, "qgisStyle": false});
+        for cancel in [true, false] {
+            let work = reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+            let read = HELD_WHOLE.with(|limit| {
+                let before = limit.replace(Some(1));
+                let read = work.run(&rustgis_analysis::control::Control::stoppable());
+                limit.set(before);
+                read.unwrap()
+            });
+            let mark = s.notice_mark();
+            let answer = reads::read_land(&mut s, read).unwrap();
+            assert_eq!(answer["pending"], true);
+            let id = answer["layer"].as_u64().unwrap() as u32;
+            let rl = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+            if cancel {
+                rl.cancel_overview();
+                let error = rl.wait_for_overview().unwrap_err();
+                assert!(error.contains("cancelled"), "{error}");
+            } else {
+                rl.wait_for_overview().unwrap();
+            }
+            s.notice_landed_rasters();
+            s.notice_landed_rasters();
+            let replaced = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedGeoreference)).count();
+            assert_eq!(replaced, 1, "cancelled {cancel}: {:?}", s.notices_since(mark));
+            s.run("edit.undo", &Value::Null).unwrap();
+        }
+        cog::forget_local_file(name);
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

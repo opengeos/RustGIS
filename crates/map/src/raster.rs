@@ -91,6 +91,10 @@ pub struct RasterLayer {
     /// Transient drawing state of an in-place preview.
     #[serde(skip)]
     overview_display: Option<OverviewDisplay>,
+    /// A web address's header-only drawing grid while its overview reads, made once its header
+    /// lands and shared by the render copies of the opening.
+    #[serde(skip)]
+    header_grid: HeaderGrid,
     /// Cancel for the local background hold, shared by all copies of its opening.
     #[serde(skip)]
     overview_progress: Option<Arc<OverviewProgress>>,
@@ -307,8 +311,14 @@ type RasterRead = Arc<OverviewSlot>;
 enum OverviewDisplay {
     Opening(Arc<Raster>),
     Opened,
+    /// The hold failed or was cancelled, and the grid's losses are still to be said.
+    Dropped(Arc<Raster>),
     TilesOnly(Arc<Raster>),
 }
+
+/// A remote opening's drawing grid and the units it was made in, shared by its copies.
+#[derive(Clone, Default)]
+struct HeaderGrid(Arc<Mutex<Option<(bool, Arc<Raster>)>>>);
 
 #[derive(Default)]
 struct OverviewProgress {
@@ -361,7 +371,7 @@ impl RasterLayer {
     /// the screen draws its source tiles. Value readers use `data` or wait for the hold.
     pub fn drawing_grid(&self) -> Option<&Arc<Raster>> {
         self.data.as_ref().or(match &self.overview_display {
-            Some(OverviewDisplay::Opening(grid) | OverviewDisplay::TilesOnly(grid)) => Some(grid),
+            Some(OverviewDisplay::Opening(grid) | OverviewDisplay::Dropped(grid) | OverviewDisplay::TilesOnly(grid)) => Some(grid),
             _ => None,
         })
     }
@@ -388,6 +398,31 @@ impl RasterLayer {
     /// Marks an overview that replaced a preview ready for its Add Data notices, once.
     pub fn take_landed_preview(&mut self) -> bool {
         matches!(self.overview_display, Some(OverviewDisplay::Opened)) && self.overview_display.take().is_some()
+    }
+
+    /// The drawing grid of a preview whose overview failed or was cancelled, once, for its Add
+    /// Data losses: the overview that would have said them won't land.
+    pub fn take_dropped_preview(&mut self) -> Option<Arc<Raster>> {
+        let Some(OverviewDisplay::Dropped(grid)) = &self.overview_display else { return None };
+        let grid = grid.clone();
+        self.overview_display = Some(OverviewDisplay::TilesOnly(grid.clone()));
+        Some(grid)
+    }
+
+    /// A web address's drawing grid while its overview reads: `make` builds it from the header
+    /// once that has landed, and later calls (by any copy of this opening) reuse it.
+    pub fn header_grid(&self, make: impl FnOnce() -> Option<Raster>) -> Option<Arc<Raster>> {
+        let cached =
+            |slot: &Option<(bool, Arc<Raster>)>| slot.as_ref().filter(|(scaled, _)| *scaled == self.scaled).map(|(_, g)| g.clone());
+        if let Some(grid) = cached(&self.header_grid.0.lock().unwrap_or_else(|e| e.into_inner())) {
+            return Some(grid);
+        }
+        let grid = Arc::new(make()?);
+        let mut slot = self.header_grid.0.lock().unwrap_or_else(|e| e.into_inner());
+        Some(cached(&slot).unwrap_or_else(|| {
+            *slot = Some((self.scaled, grid.clone()));
+            grid
+        }))
     }
 
     /// Whether the background overview read offers Cancel, with its count so far.
@@ -445,6 +480,7 @@ impl RasterLayer {
         self.cast = CastLight::default();
         self.opening = None;
         self.overview_display = None;
+        self.header_grid = HeaderGrid::default();
         self.overview_progress = None;
         self.read_still = None;
         self.restyle = false;
@@ -515,6 +551,7 @@ impl RasterLayer {
             error: None,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
+            header_grid: HeaderGrid::default(),
             opening: None,
             overview_display: None,
             overview_progress: None,
@@ -580,6 +617,7 @@ impl RasterLayer {
             error: None,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
+            header_grid: HeaderGrid::default(),
             opening: None,
             overview_display: None,
             overview_progress: None,
@@ -646,6 +684,7 @@ impl RasterLayer {
             error: None,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
+            header_grid: HeaderGrid::default(),
             opening: None,
             overview_display: None,
             overview_progress: None,
@@ -717,6 +756,7 @@ impl RasterLayer {
             error: None,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
+            header_grid: HeaderGrid::default(),
             opening: None,
             overview_display: None,
             overview_progress: None,
@@ -824,6 +864,7 @@ impl RasterLayer {
         self.opening = Some(slot);
         self.read_still = still.clone();
         self.overview_display = grid.map(|grid| OverviewDisplay::Opening(Arc::new(grid)));
+        self.header_grid = HeaderGrid::default();
         #[cfg(not(target_arch = "wasm32"))]
         let _probe = self.overview_display.is_some().then(|| {
             let progress =
@@ -1216,7 +1257,7 @@ impl RasterLayer {
     fn keep_preview_tiles(&mut self) {
         self.overview_progress = None;
         if let Some(OverviewDisplay::Opening(grid)) = self.overview_display.as_mut() {
-            self.overview_display = Some(OverviewDisplay::TilesOnly(grid.clone()));
+            self.overview_display = Some(OverviewDisplay::Dropped(grid.clone()));
         }
     }
 
@@ -1246,6 +1287,7 @@ impl RasterLayer {
                 }
                 self.say_stored_values(&raster);
                 self.data = Some(raster);
+                self.header_grid = HeaderGrid::default();
                 if matches!(self.overview_display, Some(OverviewDisplay::Opening(_))) {
                     self.overview_display = Some(OverviewDisplay::Opened);
                 }
@@ -1320,6 +1362,7 @@ impl RasterLayer {
             cast: _,
             opening,
             overview_display: _,
+            header_grid: _,
             overview_progress: _,
             read_still,
             read_generation: _,
@@ -3892,6 +3935,7 @@ impl RasterLayer {
             cast: _,
             opening: _,
             overview_display: _,
+            header_grid: _,
             overview_progress: _,
             read_still: _,
             read_generation: _,

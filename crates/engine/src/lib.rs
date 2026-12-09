@@ -3416,6 +3416,10 @@ impl Session {
                     preview_notices.extend(cmd::raster::take_read_notices(&l.name, rl, None));
                     continue;
                 }
+                // Its overview failed or was cancelled: what reading its header lost, said once.
+                if let Some(grid) = rl.take_dropped_preview() {
+                    lost.extend(grid.lost.iter().cloned().map(|what| (l.name.clone(), what)));
+                }
                 let (in_place, tiled) = (rl.reads_in_place(), rl.tiled);
                 lost.extend(rl.lost_unsaid().into_iter().map(|what| (l.name.clone(), what)));
                 let Some(d) = rl.pixels_unsaid() else { continue };
@@ -3710,7 +3714,8 @@ impl Session {
                 codes.push(code);
             }
             for layer in &map.layers {
-                let raster = layer.raster.as_ref().and_then(|r| r.data.as_ref()).map(|r| r.crs);
+                // A preview's grid too: its overview may still be on its way.
+                let raster = layer.raster.as_ref().and_then(|r| r.drawing_grid()).map(|r| r.crs);
                 for crs in layer.dataset.crs.into_iter().chain(raster) {
                     if !systems.contains(&crs) {
                         systems.push(crs);
@@ -3862,7 +3867,7 @@ impl Session {
                 add(rustgis_map::projection::transformer_key(&def, &label), crs);
             }
             for layer in &map.layers {
-                let raster = layer.raster.as_ref().and_then(|r| r.data.as_ref()).map(|r| r.crs);
+                let raster = layer.raster.as_ref().and_then(|r| r.drawing_grid()).map(|r| r.crs);
                 for crs in layer.dataset.crs.into_iter().chain(raster) {
                     if let Some((def, _)) = definition_and_label(crs) {
                         add(def, crs);

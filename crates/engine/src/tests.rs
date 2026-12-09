@@ -8478,6 +8478,34 @@ fn a_missing_datum_grid_is_said_once() {
     assert!(s.notices.iter().all(|n| !n.text.starts_with("EPSG:32617:")), "{:?}", s.notices);
 }
 
+/// A preview's coordinate system counts as in use while its overview is still being read: its
+/// missing datum grid is said, and asked for, before the overview lands.
+#[test]
+fn a_preview_in_a_system_without_its_grid_is_said_before_its_overview() {
+    let nad27 = rustgis_data::raster::Crs::from_epsg(4267).unwrap();
+    let transform = rustgis_data::raster::GeoTransform { origin_x: -90., origin_y: 40., pixel_width: 1., pixel_height: -1. };
+    let grid = rustgis_data::raster::Raster::new(
+        "nad27",
+        1,
+        1,
+        vec![vec![f32::NAN]],
+        transform,
+        nad27,
+        None,
+        rustgis_data::raster::ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    let layer = rustgis_map::RasterLayer::opening_tiled("/nowhere/nad27.tif".into(), grid, false, |_| {});
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("nad27".to_string(), layer);
+    assert!(s.systems_in_use().iter().any(|(_, crs)| *crs == nad27));
+    let mark = s.notice_mark();
+    s.notice_landed_rasters();
+    let said = s.notices_since(mark).iter().filter(|n| n.text.starts_with("EPSG:4267:") && n.text.contains("grid")).count();
+    assert_eq!(said, 1, "{:?}", s.notices_since(mark));
+}
+
 /// A background export's target system is said as the export lands, as when it runs here; and
 /// several systems that need a missing grid are said in one notice, with their count.
 #[cfg(not(target_arch = "wasm32"))]

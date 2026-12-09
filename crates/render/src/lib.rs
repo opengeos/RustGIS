@@ -6318,14 +6318,17 @@ fn render_frame_attempt(
                     std::borrow::Cow::Borrowed(a)
                 }
             });
+            // Made once its header lands, then kept on the layer for the rest of the read.
             let remote_grid = (preview && rl.in_place && rl.is_reading() && rl.drawing_grid().is_none())
                 .then(|| {
-                    let address = address.as_deref()?;
-                    let info = rustgis_tiles::cog::info(address).ok().flatten()?;
-                    rustgis_tiles::cog::raster::display_grid(address, &info, rl.scaled).ok()
+                    rl.header_grid(|| {
+                        let address = address.as_deref()?;
+                        let info = rustgis_tiles::cog::info(address).ok().flatten()?;
+                        rustgis_tiles::cog::raster::display_grid(address, &info, rl.scaled).ok()
+                    })
                 })
                 .flatten();
-            if let Some(data) = rl.drawing_grid().map(std::sync::Arc::as_ref).or(remote_grid.as_ref()) {
+            if let Some(data) = rl.drawing_grid().or(remote_grid.as_ref()).map(std::sync::Arc::as_ref) {
                 let preview_style = preview.then(|| rl.preview_style(data));
                 let place = match &globe {
                     Some(g) => raster::Place::Globe(g),
@@ -11929,6 +11932,17 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
         }
     });
     dependencies.extend(dem);
+    // A pitched block's water section reads its bed's heights, a raster named as
+    // `block::water_runs` finds it (#2434).
+    let bed = map.view.terrain.as_ref().filter(|t| t.water.is_some() && camera.pitch != 0.0).and_then(|terrain| {
+        if map.projection != rustgis_map::Projection::WebMercator {
+            return None;
+        }
+        let name = terrain.block.as_ref()?.water.as_ref()?.bed.as_deref()?;
+        let mut named = map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name));
+        named.next().filter(|l| l.raster.is_some() && named.next().is_none()).map(|l| l.id)
+    });
+    dependencies.extend(bed);
     let needed: std::collections::HashSet<_> = drawn.map(|l| l.id).chain(dependencies.iter().copied()).collect();
     let mut errors = Vec::new();
     if wait {
@@ -11938,8 +11952,9 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
             .filter(|l| needed.contains(&l.id))
             .filter_map(|l| {
                 let raster = l.raster.as_mut()?;
-                (raster.has_pending_preview() || (dependencies.contains(&l.id) && raster.is_reading() && raster.reads_in_place()))
-                    .then_some(((l.id, &l.name), raster))
+                // Every one it draws or depends on whose overview is still being read: a local
+                // preview's, and a web address's, which has no drawing grid on the layer.
+                (raster.is_reading() && raster.reads_in_place()).then_some(((l.id, &l.name), raster))
             })
             .unzip();
         for (i, reason) in rustgis_map::raster::wait_for_reads(&mut rasters) {
@@ -11956,6 +11971,8 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
         {
             let reason = raster.error.as_deref().unwrap_or(if dem == Some(layer.id) {
                 "the terrain DEM's overview is unavailable"
+            } else if bed == Some(layer.id) {
+                "the block's water bed overview is still being read"
             } else {
                 "the raster mask's overview is still being read"
             });
@@ -18086,6 +18103,80 @@ mod tests {
         finish.take().unwrap()(Ok((raster, false)));
         assert!(render_png(&mut map, &view).is_ok());
         assert!(terrain::Ground::has_heights(&map, &view.camera));
+    }
+
+    /// An export waits for a web address's overview still being read, which, unlike a local
+    /// preview's, has no drawing grid on the layer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_export_waits_for_a_drawn_cog_still_reading() {
+        let mut map = hill_map();
+        let raster = map.layer_by_name("dem").unwrap().raster.as_ref().unwrap().data.as_deref().unwrap().clone();
+        rustgis_map::raster::set_in_place_reader(move |_, done| {
+            let raster = raster.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    // The overview answers after the export has started, as a slow host's does.
+                    std::thread::sleep(std::time::Duration::from_millis(200)); // test-wait: a slow host's answer
+                    done(Ok(raster));
+                })
+                .unwrap();
+        });
+        let layer = rustgis_map::RasterLayer::opening_in_place("https://export-wait.invalid/dem.tif");
+        assert!(layer.is_reading() && !layer.has_pending_preview());
+        let id = map.add_raster("remote", layer);
+        let view = View {
+            width: 160.0,
+            height: 120.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 600.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        assert!(export_overviews(&mut map, &view, true).is_empty());
+        assert!(map.layer(id).unwrap().raster.as_ref().unwrap().data.is_some());
+    }
+
+    /// A pitched block's water section reads its bed from another raster: an export waits for a
+    /// hidden bed's overview as for the DEM's, and says the bed when its pixels aren't there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_preview_export_waits_for_a_hidden_block_water_bed() {
+        let mut map = hill_map();
+        let raster = map.layer_by_name("dem").unwrap().raster.as_ref().unwrap().data.as_deref().unwrap().clone();
+        map.view.terrain = Some(rustgis_map::view::Terrain {
+            source: rustgis_map::view::TerrainSource::Layer("dem".into()),
+            exaggeration: 1.0,
+            block: Some(rustgis_map::view::TerrainBlock {
+                extent: None,
+                depth: None,
+                walls: rustgis_map::view::BLOCK_WALLS,
+                walls_layer: None,
+                walls_top: None,
+                shape: rustgis_map::view::BlockShape::Box,
+                water: Some(rustgis_map::view::BlockWater { depth: Some(5.0), field: None, bed: Some("bed".into()) }),
+            }),
+            water: Some(rustgis_map::view::TerrainWater { layer: "lakes".into(), level: None, glint: 0.0, shore: 0.0 }),
+        });
+        let view = View {
+            width: 160.0,
+            height: 120.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 600.0, bearing: 0.0, pitch: 60.0 },
+            sky: false,
+        };
+        let mut finish = None;
+        let bed = map.add_raster(
+            "bed",
+            rustgis_map::RasterLayer::opening_tiled("bed.tif".into(), raster.clone(), false, |done| finish = Some(done)),
+        );
+        map.layer_mut(bed).unwrap().visible = false;
+        let said = export_overviews(&mut map, &view, false);
+        assert!(said.iter().any(|(id, why)| *id == bed && why.contains("bed: the block's water bed overview")), "{said:?}");
+        let flat = View { camera: Camera { pitch: 0.0, ..view.camera }, ..view };
+        assert!(export_overviews(&mut map, &flat, false).is_empty(), "a flat view draws no block walls");
+        finish.take().unwrap()(Ok((raster, false)));
+        assert!(export_overviews(&mut map, &view, true).is_empty());
+        assert!(map.layer(bed).unwrap().raster.as_ref().unwrap().data.is_some());
     }
 
     /// A masked-out block whose middle is just below the view's edge, its walls rising into view,
