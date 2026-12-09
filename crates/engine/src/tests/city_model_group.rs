@@ -53,7 +53,10 @@ fn members(s: &Session, group: usize) -> Vec<String> {
 #[test]
 fn a_cityjson_model_of_several_layers_is_one_group() {
     let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
     let r = add_text(&mut s, "town.city.json", &cityjson(&["Bridge", "Road"]));
+    let cut = |n: &crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::ChangedCut);
+    assert!(!s.notices_since(mark).iter().any(cut), "a name that fits is not cut");
     assert_eq!(s.map().groups.len(), 1);
     assert_eq!(s.map().groups[0].name, "town");
     assert_eq!(s.map().groups[0].id, r["group"].as_u64().unwrap() as u32);
