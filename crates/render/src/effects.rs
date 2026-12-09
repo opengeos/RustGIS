@@ -229,7 +229,7 @@ impl ClusterGroups {
     /// `geoms`, or on the globe, where `geoms` are in longitude/latitude, those `plane` projects
     /// them to): each point that joins another is left out of `rows`, so the layer draws only
     /// those alone. `grouped` says whether a row is grouped (not one whose class is switched off:
-    /// [`rustgis_map::Renderer::switched_off`]), `fill` its colour, read only for a row that joins
+    /// [`rustgis_map::Renderer::switched_off`]), `fill` its colour, read only for a row that gets into
     /// a cluster, `selected` whether it is selected.
     ///
     /// A layer read in parts groups each part's points with the clusters before it: a point
