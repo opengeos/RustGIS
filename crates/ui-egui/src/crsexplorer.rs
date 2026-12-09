@@ -783,6 +783,10 @@ fn left(
             // A code or a definition a map can't be drawn in says why, under the search box, as the dialog did.
             Some(Err(why)) => {
                 ui.label(egui::RichText::new(why).size(11.0).color(t.red));
+                // The card left from before is not what is typed: nothing is chosen until a system is picked.
+                if search.changed() {
+                    st.selected = None;
+                }
             }
             // One typed in full is the system chosen, the one the card shows and Apply draws.
             Some(Ok((code, _))) if search.changed() => st.selected = Some(code),
@@ -1201,11 +1205,7 @@ fn map_buttons(ui: &mut Ui, st: &mut Explorer, chosen: &str) {
             }
         }
     });
-    // What is typed and can't be drawn is what Apply says no to, not the card left from before.
-    let check = match typed_check(&st.query) {
-        Some(Err(why)) => Err(why),
-        _ => rustgis_engine::map::Projection::from_code(chosen),
-    };
+    let check = rustgis_engine::map::Projection::from_code(chosen);
     let same = st.map.as_ref().is_some_and(|m| check.as_ref().is_ok_and(|p| p.code() == m.current));
     ui.horizontal(|ui| {
         let apply = ui.add_enabled(check.is_ok() && !same, egui::Button::new(tl!("Apply")));
@@ -2390,6 +2390,22 @@ mod tests {
     }
 
     #[test]
+    fn a_pick_after_typing_a_code_that_cannot_be_drawn_can_be_applied() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        h.state_mut().run("project.coordinateSystem", serde_json::json!({"crs": "EPSG:2056"})).unwrap();
+        h.run_steps(3);
+        search_map(&mut h, "4326");
+        assert!(h.get_by_label("Apply").accesskit_node().is_disabled(), "what is typed can't be drawn");
+        h.get_by_label("Use the project's").click();
+        h.run_steps(3);
+        assert!(!h.get_by_label("Apply").accesskit_node().is_disabled(), "the system picked since is the one Apply draws");
+        h.get_by_label("Apply").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "EPSG:2056");
+    }
+
+    #[test]
     fn a_definition_typed_is_offered_under_a_registry_or_favourites_filter() {
         use egui_kittest::kittest::Queryable;
         let mut h = map_window("mercator", vec2(1400.0, 900.0));
@@ -2416,13 +2432,25 @@ mod tests {
     }
 
     #[test]
-    fn the_search_box_keeps_escape_from_the_tool_shortcuts() {
+    fn escape_in_the_search_box_does_not_switch_the_maps_tool() {
         use egui_kittest::kittest::Queryable;
-        let mut h = map_window("mercator", vec2(1400.0, 900.0));
-        // The window opens with the search focused; the record must outlive the focus Escape takes away.
+        let mut app = crate::RustGisApp::with_sample();
+        app.run("tool.set", serde_json::json!({"tool": "zoomIn"})).unwrap();
+        app.run("ui.dialog", serde_json::json!({"name": "coordinateSystem"})).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
         h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").click();
-        h.run_steps(3);
-        assert!(crate::crspicker::list_is_open(&h.ctx), "the shortcuts see a text field in use, as for a coordinate system box");
+        h.run_steps(2);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert_eq!(h.state().session.tool, rustgis_engine::Tool::ZoomIn, "Escape in the field is the field's, not the Explore shortcut");
     }
 
     #[test]
