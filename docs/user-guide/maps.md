@@ -1010,7 +1010,8 @@ the first layer's** pick those systems, and are off, with the reason on hover, w
 or the map can't be drawn in it. **Apply** draws the map in the system chosen and zooms to the full
 extent; it is off for the system in use and, with the reason on hover, for one a map can't be drawn
 in. **Cancel** closes the window. Enter in the search box applies a code typed in full (`3035`,
-`EPSG:3035`) or a definition; words only search.
+`EPSG:3035`) or a definition, as long as the card still shows it (a system picked since is what
+Apply and Enter both draw); words only search.
 
 ### The project's coordinate system
 

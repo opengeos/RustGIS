@@ -779,10 +779,6 @@ fn left(
         if search.has_focus() || search.lost_focus() {
             crate::crspicker::mark_open(ui.ctx());
         }
-        // Enter on a code typed in full applies it to the map.
-        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            st.apply = enter_code(&st.query, st.map.as_ref());
-        }
         match typed_check(&st.query) {
             // A code or a definition a map can't be drawn in says why, under the search box, as the dialog did.
             Some(Err(why)) => {
@@ -795,6 +791,11 @@ fn left(
             // One typed in full is the system chosen, the one the card shows and Apply draws.
             Some(Ok((code, _))) if search.changed() => st.selected = Some(code),
             _ => {}
+        }
+        // Enter on a code typed in full applies it, but only while the card shows that code: a system picked
+        // since is Apply's, and Enter draws what Apply would.
+        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            st.apply = enter_code(&st.query, st.map.as_ref()).filter(|code| st.selected.as_deref() == Some(code.as_str()));
         }
     }
     let view = st.view;
@@ -2417,6 +2418,25 @@ mod tests {
         h.get_by_label("Apply").click();
         h.run_steps(3);
         assert_eq!(h.state().session.map().projection.code(), "EPSG:2056");
+    }
+
+    #[test]
+    fn enter_draws_what_the_card_shows_not_a_code_typed_before_a_pick() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        h.state_mut().run("project.coordinateSystem", serde_json::json!({"crs": "EPSG:2056"})).unwrap();
+        h.run_steps(3);
+        search_map(&mut h, "3035");
+        assert_eq!(load(&h.ctx).selected.as_deref(), Some("EPSG:3035"));
+        h.get_by_label("Use the project's").click();
+        h.run_steps(3);
+        assert_eq!(load(&h.ctx).selected.as_deref(), Some("EPSG:2056"));
+        // Back in the search box, Enter takes the card's system, not the text left in the box.
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").click();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_ne!(h.state().session.map().projection.code(), "EPSG:3035", "Enter must not draw the typed code over the card");
     }
 
     #[test]
