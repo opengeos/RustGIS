@@ -84,6 +84,8 @@ pub struct GeoJsonSource {
     /// whole read and a read of a box in its own system, but no read of a box in
     /// longitude/latitude, which they meet none of. Sorted.
     unplaced: Vec<u32>,
+    /// The guard it was opened under, checked again at each read ([`crate::open_guard::Kept`]).
+    guard: crate::open_guard::Kept,
 }
 
 /// The features of a file as it's scanned.
@@ -292,6 +294,7 @@ impl GeoJsonSource {
         let unreadable = scan.skipped;
         version.check(&file)?;
         Ok(GeoJsonSource {
+            guard: crate::open_guard::Kept::now(),
             info,
             path: path.to_path_buf(),
             version,
@@ -336,6 +339,7 @@ impl GeoJsonSource {
         let req = Request { extent, limit: usize::MAX, own: None };
         let native = extent.and_then(|e| self.reproject.extent_from_lonlat(&e));
         rows.check_workspace(crate::memory::allocation_block(BUFFER))?;
+        self.guard.check(&self.path)?;
         let mut f = BufReader::with_capacity(BUFFER, crate::provenance::open(&self.path)?);
         self.version.check(f.get_ref())?;
         let mut pos = 0;
@@ -492,6 +496,7 @@ impl GeoJsonSource {
         let late = req.extent.is_some() && extent.is_none();
         let step = if late { 1 } else { stride(matched as u64, limit).max(1) as usize };
         let mut sample = Sampler::new(limit);
+        self.guard.check(&self.path)?;
         let mut f = BufReader::with_capacity(BUFFER, crate::provenance::open(&self.path)?);
         let mut pos = 0u64;
         let mut buf = Vec::new();
@@ -657,7 +662,8 @@ fn convert_pass(file: &mut File, places: &[Place], t: &crate::raster::Transforme
             // every place that converts to a finite one, beyond longitude/latitude too; each
             // place converted once.
             let (mut all, mut e) = (true, Extent::EMPTY);
-            g.for_each_coord(|c| match t.to_lonlat(c).filter(|l| l.is_finite()) {
+            // Boxes and a count, the places kept as the file holds them: not a missing grid's loss.
+            g.for_each_coord(|c| match t.to_lonlat_unnoted(c).filter(|l| l.is_finite()) {
                 Some(l) => {
                     pass.extent.expand(l);
                     e.expand(l);

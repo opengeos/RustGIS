@@ -1381,7 +1381,8 @@
           "raster-scaled",
           "point-clusters",
           "layout-element-anchor",
-          "point-displacement"
+          "point-displacement",
+          "displacement-centre-outline"
         ],
         "type": "string"
       },
@@ -1574,7 +1575,8 @@
     "raster-scaled",
     "point-clusters",
     "layout-element-anchor",
-    "point-displacement"
+    "point-displacement",
+    "displacement-centre-outline"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

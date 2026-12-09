@@ -1329,6 +1329,8 @@ pub(crate) fn publication_style(id: &str) -> Option<(&'static str, &'static str)
 /// are named by their page size, as New Layout names it.
 pub(crate) fn publication_label(id: &str) -> Option<&'static str> {
     Some(match id {
+        "slide-16x9" => tl!("Slide 16:9"),
+        "slide-4x3" => tl!("Slide 4:3"),
         "figure-1col" => tl!("Journal figure, 1 column (90 mm)"),
         "figure-1.5col" => tl!("Journal figure, 1.5 columns (140 mm)"),
         "figure-2col" => tl!("Journal figure, 2 columns (190 mm)"),
@@ -1340,7 +1342,14 @@ pub(crate) fn publication_label(id: &str) -> Option<&'static str> {
 
 /// A sheet of `size` (a page size's id) turned `orientation`, as `layout.publication` names it.
 fn publication_sheet(size: &str, orientation: &str) -> Option<&'static rustgis_engine::cmd::layout::PublicationProfile> {
-    let id = format!("{size}-{orientation}");
+    let id = if rustgis_engine::map::layout::is_slide_page(size) {
+        if orientation != "landscape" {
+            return None;
+        }
+        size.to_string()
+    } else {
+        format!("{size}-{orientation}")
+    };
     rustgis_engine::cmd::layout::PUBLICATION_PROFILES.iter().find(|p| p.sheet && p.id == id)
 }
 
@@ -3493,7 +3502,7 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
     group(ui, "Page", |ui| {
         big_form_menu(ui, app, "new_layout", "Page\nSize", "Change the page size and orientation.", |ui, app| {
             for (id, label, w, h) in rustgis_engine::map::layout::PAGES {
-                let landscape = layout.width > layout.height;
+                let landscape = layout.width > layout.height || rustgis_engine::map::layout::is_slide_page(id);
                 let (pw, ph) = if landscape { (h.max(*w), h.min(*w)) } else { (*w, *h) };
                 let on = (layout.width - pw).abs() < 0.5 && (layout.height - ph).abs() < 0.5;
                 if ui.radio(on, page_label(label, *w, *h)).clicked() {
@@ -5292,30 +5301,45 @@ fn displacement_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, d: &rustgis
     for (label, key, current, tip) in [
         ("Show ring", "ring", d.ring, "Draw the ring, or a grid's lines, joining the points."),
         ("Show center", "center", d.centre, "Draw a circle at the points' middle."),
+        (
+            "Center outline",
+            "centerOutline",
+            d.centre_outline,
+            "Outline the center circle. A clear center with none draws nothing but keeps its room.",
+        ),
     ] {
         let mut on = current.is_some();
-        if ui.checkbox(&mut on, tl!(label)).on_hover_text(tl!(tip)).changed() {
+        // The outline only with a centre to draw it round.
+        let enabled = key != "centerOutline" || d.centre.is_some();
+        if ui.add_enabled(enabled, egui::Checkbox::new(&mut on, tl!(label))).on_hover_text(tl!(tip)).changed() {
             set(app, json!({key: on}));
         }
     }
     let which = egui::Id::unique(("displacement_colour", id));
-    let mut centre_colour = ui.data(|m| m.get_temp::<bool>(which)).unwrap_or(false);
-    let shown: Vec<(&str, &str, rustgis_engine::map::Rgba, bool)> =
-        [("Ring color", "ring", d.ring, false), ("Center color", "center", d.centre, true)]
-            .into_iter()
-            .filter_map(|(label, key, c, is_centre)| c.map(|c| (label, key, c, is_centre)))
-            .collect();
+    let mut chosen = ui.data(|m| m.get_temp::<usize>(which)).unwrap_or(0);
+    let shown: Vec<(&str, &str, rustgis_engine::map::Rgba, usize)> = [
+        ("Ring color", "ring", d.ring, 0),
+        ("Center color", "center", d.centre, 1),
+        ("Outline color", "centerOutline", d.centre_outline.filter(|_| d.centre.is_some()), 2),
+    ]
+    .into_iter()
+    .filter_map(|(label, key, c, n)| c.map(|c| (label, key, c, n)))
+    .collect();
+    // The one chosen if shown, else the first: the one the picker below edits, highlighted.
+    if !shown.iter().any(|(.., n)| *n == chosen) {
+        chosen = shown.first().map_or(0, |s| s.3);
+    }
     if shown.len() > 1 {
         ui.horizontal(|ui| {
-            for (label, _, _, is_centre) in &shown {
-                if ui.selectable_label(centre_colour == *is_centre, tl!(*label)).clicked() {
-                    centre_colour = *is_centre;
+            for (label, _, _, n) in &shown {
+                if ui.selectable_label(chosen == *n, tl!(*label)).clicked() {
+                    chosen = *n;
                 }
             }
         });
-        ui.data_mut(|m| m.insert_temp(which, centre_colour));
+        ui.data_mut(|m| m.insert_temp(which, chosen));
     }
-    let picked = shown.iter().find(|(.., is_centre)| *is_centre == centre_colour).or(shown.first());
+    let picked = shown.iter().find(|(.., n)| *n == chosen);
     if let Some((_, key, colour, _)) = picked {
         if shown.len() == 1 {
             ui.label(tl!(shown[0].0));
@@ -7662,14 +7686,18 @@ mod tests {
     #[test]
     fn every_publication_profile_is_in_the_menu() {
         use rustgis_engine::cmd::layout::PUBLICATION_PROFILES;
-        for p in PUBLICATION_PROFILES.iter().filter(|p| !p.sheet) {
+        for p in PUBLICATION_PROFILES.iter().filter(|p| !p.sheet || rustgis_engine::map::layout::is_slide_page(p.id)) {
             assert_eq!(publication_label(p.id), Some(p.label), "{}", p.id);
         }
         let pages = rustgis_engine::map::layout::PAGES;
+        let mut sheets = 0;
         for (id, ..) in pages {
-            assert!(publication_sheet(id, "portrait").is_some() && publication_sheet(id, "landscape").is_some(), "{id}");
+            let slide = rustgis_engine::map::layout::is_slide_page(id);
+            assert_eq!(publication_sheet(id, "portrait").is_some(), !slide, "{id}");
+            assert!(publication_sheet(id, "landscape").is_some(), "{id}");
+            sheets += if slide { 1 } else { 2 };
         }
-        assert_eq!(PUBLICATION_PROFILES.iter().filter(|p| p.sheet).count(), 2 * pages.len());
+        assert_eq!(PUBLICATION_PROFILES.iter().filter(|p| p.sheet).count(), sheets);
     }
 
     /// Every sheet style has its literal name in the menu, the engine's name word for word, and

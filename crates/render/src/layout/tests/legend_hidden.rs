@@ -45,7 +45,7 @@ fn a_legend_leaves_out_the_classes_it_hides() {
     assert!(!rows.iter().any(|r| matches!(r, LegendRow::Class(_, e) if e.label == "X")));
     // With every class hidden, the layer goes, its name too.
     assert!(rows_of(&map, &hiding("pts", &["c0", "c1", "c2", "c99"])).is_empty());
-    // The layer still has its three classes.
+    // The layer still has its three classes and its fallback row.
     assert_eq!(class_row_labels(&map.layers[0]), ["c0", "c1", "c2", "c99"]);
 }
 

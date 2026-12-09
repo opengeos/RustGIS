@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 
 use crate::{Project, Session, sample};
 
+#[path = "tests/city_model_group.rs"]
+mod city_model_group;
 #[path = "tests/drop_shadow.rs"]
 mod drop_shadow;
 #[path = "tests/raster_palette.rs"]
@@ -26,6 +28,8 @@ mod held_databases;
 mod own_grid_edits;
 #[path = "tests/own_segments.rs"]
 mod own_segments;
+#[path = "tests/plugin_fetch_post.rs"]
+mod plugin_fetch_post;
 #[path = "tests/plugin_fetch_ranges.rs"]
 mod plugin_fetch_ranges;
 #[path = "tests/raster_mask.rs"]
@@ -318,6 +322,9 @@ mod layout_north_font;
 #[path = "tests/layout_scale_font.rs"]
 mod layout_scale_font;
 
+#[path = "tests/layout_publication_slides.rs"]
+mod layout_publication_slides;
+
 #[path = "tests/layout_publication_sheet_options.rs"]
 mod layout_publication_sheet_options;
 #[path = "tests/layout_scale_division.rs"]
@@ -348,6 +355,8 @@ mod layout_grid_step_y;
 /// A layout grid's labels outside its map frame (#3847).
 #[path = "tests/layout_grid_labels_outside.rs"]
 mod layout_grid_labels_outside;
+#[path = "tests/layout_grid_step.rs"]
+mod layout_grid_step;
 
 /// A halo a file gives that can't be read (#3722).
 #[path = "tests/layout_halo_damage.rs"]
@@ -8569,6 +8578,174 @@ fn a_missing_grid_a_frame_found_is_not_the_next_commands_loss() {
     let mark = s.notice_mark();
     s.settle_notices();
     assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+}
+
+/// A missing datum grid is a loss of each command whose data goes through it: the full notice
+/// once a session, then a short coded line for each later export, here and in the background, so
+/// each call's own notices hold it. None for an export to a clean system, nor for a view command
+/// on a map drawn through such a system.
+#[test]
+fn a_missing_datum_grid_is_a_loss_of_each_command_converting_through_it() {
+    use crate::cmd::exports::{export_land, export_start};
+    use rustgis_analysis::control::Control;
+    let approximated = |s: &Session, mark| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-grid-per-command-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = world();
+    let mut full = Vec::new();
+    for i in 0..3 {
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &json!({"layer": "Cities", "path": dir.join(format!("cities-{i}.gpkg")), "crs": "EPSG:4267"})).unwrap();
+        let said = approximated(&s, mark);
+        assert_eq!(said.len(), 1, "export {i}: {said:?}");
+        full.push(said[0].starts_with("EPSG:4267: "));
+    }
+    assert_eq!(full, [true, false, false]);
+    let run =
+        export_start(&mut s, "share.exportLayer", &json!({"layer": "Cities", "path": dir.join("later.gpkg"), "crs": "EPSG:4267"})).unwrap();
+    let (mark, started) = (s.notice_mark(), run.started());
+    let wrote = std::thread::spawn(move || run.run(&Control::new())).join().unwrap();
+    export_land(&mut s, started, wrote).unwrap();
+    let said = approximated(&s, mark);
+    assert!(said.len() == 1 && said[0].starts_with("1 coordinate system placed this data"), "{said:?}");
+    let mark = s.notice_mark();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": dir.join("utm.gpkg"), "crs": "EPSG:32617"})).unwrap();
+    assert_eq!(approximated(&s, mark), Vec::<String>::new());
+    // A map in NAD27's UTM: said as it is chosen, then not again by zooming, which draws through it.
+    s.run("map.projection", &json!({"type": "EPSG:26717"})).unwrap();
+    assert!(crate::cmd::share::map_png(&mut s, Some(200.0), Some(150.0), None).unwrap().len() > 100);
+    let mark = s.notice_mark();
+    s.run("map.zoomIn", &json!({})).unwrap();
+    assert!(crate::cmd::share::map_png(&mut s, Some(200.0), Some(150.0), None).unwrap().len() > 100);
+    s.run("map.zoomOut", &json!({})).unwrap();
+    assert_eq!(approximated(&s, mark), Vec::<String>::new());
+    // A map link reads a file, so its conversions would count, but placing the camera through the
+    // map's projection places no data.
+    let mark = s.notice_mark();
+    s.run("map.goToLink", &json!({"url": "6/28/-81"})).unwrap();
+    assert_eq!(approximated(&s, mark), Vec::<String>::new());
+    // Exporting the map image projects WGS84 layers into EPSG:26717, so it records the loss again.
+    let mark = s.notice_mark();
+    s.run("share.exportMap", &json!({"path": dir.join("map.png").display().to_string(), "width": 200, "height": 150})).unwrap();
+    let said = approximated(&s, mark);
+    assert!(said.len() == 1 && said[0].ends_with("as said before"), "exportMap: {said:?}");
+    // What counts: data changed, or files written or read; not a view.
+    for (id, counts) in [("share.exportLayer", true), ("gp.finish", true), ("map.package", true), ("map.zoomIn", false)] {
+        assert_eq!(s.converts_data(id), counts, "{id}");
+    }
+    // A mobile package, simplified in longitude/latitude from data in NAD27: the loss again.
+    s.run("layer.addData", &json!({"path": dir.join("cities-0.gpkg").display().to_string(), "name": "nad27"})).unwrap();
+    for i in 0..2 {
+        let mark = s.notice_mark();
+        s.run(
+            "map.package",
+            &json!({"path": dir.join(format!("map-{i}.rgismpk")).display().to_string(), "mobile": true, "tolerance": 0.0001}),
+        )
+        .unwrap();
+        let said = approximated(&s, mark);
+        assert!(said.len() == 1 && said[0].ends_with("as said before"), "package {i}: {said:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// What a command's data went through is said in one notice: a system no layer, map or output
+/// uses (one a background run converted through on its thread) in full, the first time; one said
+/// before and one new together, the new in full with the other counted, not a second notice.
+#[test]
+fn a_missing_datum_grid_is_one_notice_per_command() {
+    use rustgis_data::raster::{Crs, crs::definition_and_label};
+    let coded = |s: &Session, mark| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let system = |code| {
+        assert!(Crs::Epsg(code).transformer().is_ok());
+        definition_and_label(Crs::Epsg(code)).unwrap()
+    };
+    let (nad27, utm) = (system(4267), system(26717));
+    // Asked for here, by the test: not what the commands below used.
+    let _ = rustgis_data::raster::crs::take_used();
+    let mut s = Session::new(Project::default());
+    // Converted elsewhere, as `gp.finish` hands on a tool's, through a system nothing here uses:
+    // what a command's end says of them.
+    let mark = s.notice_mark();
+    s.note_grid_conversions(std::slice::from_ref(&nad27));
+    s.say_grid_notes();
+    let said = coded(&s, mark);
+    assert!(said.len() == 1 && said[0].starts_with("EPSG:4267: "), "{said:?}");
+    let mark = s.notice_mark();
+    s.note_grid_conversions(&[nad27, utm]);
+    s.say_grid_notes();
+    let said = coded(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("EPSG:26717: ") && said[0].ends_with("; 1 coordinate system said before placed this data too"), "{said:?}");
+}
+
+/// Data added in a system without its grid is said in full once and, read in its own system, not
+/// again; a tool run in the background, whose conversions run on its own thread, is said by
+/// `gp.finish` applying it: the second through the same system gets the short line. A clean
+/// system gets none.
+#[test]
+fn a_missing_datum_grid_is_a_loss_of_each_add_and_background_tool_converting_through_it() {
+    use crate::cmd::gp::{tool_complete, tool_start};
+    use rustgis_analysis::control::Control;
+    let approximated = |s: &Session, mark| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-grid-add-tool-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).display().to_string();
+    std::fs::write(dir.join("sites.csv"), "name,longitude,latitude,v\nA,-81.0,28.0,1\nB,-80.8,28.2,2\nC,-81.2,28.3,3\n").unwrap();
+    std::fs::write(dir.join("utm.csv"), "name,x,y,v\nA,500000,3100000,1\nB,520000,3120000,2\n").unwrap();
+    let mut s = Session::new(Project::default());
+    let add = |s: &mut Session, file: &str, name: &str, x: &str, y: &str, crs: &str| {
+        let mark = s.notice_mark();
+        s.run("layer.addData", &json!({"path": path(file), "name": name, "x": x, "y": y, "crs": crs})).unwrap();
+        approximated(s, mark)
+    };
+    let first = add(&mut s, "sites.csv", "nad27", "longitude", "latitude", "EPSG:4267");
+    assert!(first.len() == 1 && first[0].starts_with("EPSG:4267: "), "{first:?}");
+    // Read again: its places are only checked in longitude/latitude, not converted, so not again.
+    assert_eq!(add(&mut s, "sites.csv", "again", "longitude", "latitude", "EPSG:4267"), Vec::<String>::new());
+    assert_eq!(add(&mut s, "utm.csv", "utm", "x", "y", "EPSG:32617"), Vec::<String>::new());
+    let tool = |s: &mut Session, crs: &str| {
+        let run = tool_start(s, "idwInterpolation", &json!({"input": "nad27", "field": "v", "pixelSize": 2000.0, "crs": crs})).unwrap();
+        let id = run.id;
+        let done = std::thread::spawn(move || run.run(&Control::new())).join().unwrap();
+        tool_complete(s, id, done).unwrap();
+        let mark = s.notice_mark();
+        s.run("gp.finish", &json!({"id": id})).unwrap();
+        approximated(s, mark)
+    };
+    // Made in NAD27's UTM from NAD27 longitude/latitude: the new system said in full, then each
+    // later run through it says it again.
+    let first = tool(&mut s, "EPSG:26717");
+    assert_eq!(first.iter().filter(|t| t.contains("needs a grid")).count(), 1, "{first:?}");
+    let second = tool(&mut s, "EPSG:26717");
+    assert!(second.len() == 1 && second[0].ends_with("as said before"), "{second:?}");
+    // From a clean layer to a clean system: none.
+    let run =
+        tool_start(&mut s, "idwInterpolation", &json!({"input": "utm", "field": "v", "pixelSize": 2000.0, "crs": "EPSG:32617"})).unwrap();
+    let id = run.id;
+    let done = std::thread::spawn(move || run.run(&Control::new())).join().unwrap();
+    tool_complete(&mut s, id, done).unwrap();
+    let mark = s.notice_mark();
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    assert_eq!(approximated(&s, mark), Vec::<String>::new());
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -18214,13 +18391,22 @@ fn a_publication_on_a5_portrait_keeps_its_legend_at_the_scale_that_fits() {
     assert!(!r["warnings"].to_string().contains("veiled"), "{r}");
 }
 
-/// Every page size `layout.new` offers has a publication sheet, portrait and landscape, of its
-/// size turned, and none other (#2309).
+/// Every page size has its publication profiles: paper in either orientation (#2309),
+/// slides once at their fixed landscape size (#3860), and none other.
 #[test]
 fn publication_sheets_follow_the_page_sizes() {
     use crate::cmd::layout::PUBLICATION_PROFILES;
     let pages = rustgis_map::layout::PAGES;
+    let mut sheets = 0;
     for (id, label, w, h) in pages {
+        if rustgis_map::layout::is_slide_page(id) {
+            let slide = PUBLICATION_PROFILES.iter().find(|p| p.id == *id).unwrap();
+            assert!(slide.sheet);
+            assert_eq!((slide.width, slide.height, slide.label), (*w, *h, *label));
+            sheets += 1;
+            continue;
+        }
+        sheets += 2;
         let sheet = |o: &str| PUBLICATION_PROFILES.iter().find(|p| p.id == format!("{id}-{o}")).unwrap_or_else(|| panic!("{id}-{o}"));
         let (portrait, landscape) = (sheet("portrait"), sheet("landscape"));
         assert!(portrait.sheet && landscape.sheet, "{id}");
@@ -18229,12 +18415,12 @@ fn publication_sheets_follow_the_page_sizes() {
         assert_eq!(portrait.label, format!("{label} portrait sheet"));
         assert_eq!(landscape.label, format!("{label} landscape sheet"));
     }
-    assert_eq!(PUBLICATION_PROFILES.iter().filter(|p| p.sheet).count(), 2 * pages.len());
+    assert_eq!(PUBLICATION_PROFILES.iter().filter(|p| p.sheet).count(), sheets);
     // Each sheet's surrounds, A4's sizes scaled by its short side, take a size a text size can
     // have, so none is brought into range when the project is read again (#2581).
     let range = rustgis_map::layout::LAYOUT_TEXT_SIZE;
     for (id, _, w, h) in pages {
-        let k = w.min(*h) / 210.0;
+        let k = if rustgis_map::layout::is_slide_page(id) { 1.5 } else { w.min(*h) / 210.0 };
         for pt in [rustgis_map::layout::LEGEND_TEXT_PT, rustgis_map::layout::SCALE_BAR_TEXT_PT, rustgis_map::layout::GRID_LABEL_PT] {
             assert!(range.contains(&(pt * k)), "{id}: {} pt", pt * k);
         }
@@ -43247,6 +43433,140 @@ fn flatgeobuf_and_geoparquet_by_address_are_read_in_place() {
     assert!(s.run("layer.addUrl", &json!({"url": format!("{base}/x.fgb")})).is_err());
 }
 
+#[test]
+fn area_import_finishes_before_the_next_automation_step() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let mut rows = Dataset::new("points", GeometryType::Point, Vec::new());
+    rows.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), Vec::new());
+    let bytes = rustgis_data::source::fgb::write(&rows).unwrap();
+    for script in [false, true] {
+        let (base, _) = serve_ranges(bytes.clone());
+        let mut s = Session::new(Project::default());
+        s.vector_area_off_frame = true;
+        let import = json!({"url": format!("{base}/points.fgb"), "bbox": [0, 0, 2, 2], "name": "Area"});
+        let rename = json!({"layer": "Area", "name": "Renamed"});
+        if script {
+            s.run("script.run", &json!({"script": format!("layer.addUrl {import}\nlayer.rename {rename}")})).unwrap();
+        } else {
+            s.run(
+                "task.new",
+                &json!({"name": "Import and rename", "steps": [
+                    {"title": "Import", "command": "layer.addUrl", "params": import},
+                    {"title": "Rename", "command": "layer.rename", "params": rename},
+                ]}),
+            )
+            .unwrap();
+            let cancel = rustgis_analysis::control::Control::new();
+            cancel.cancel();
+            {
+                let _progress = rustgis_data::progress::install(Some(cancel));
+                let error = s.run("task.run", &json!({"task": "Import and rename"})).unwrap_err();
+                assert!(error.contains("cancelled"), "{error}");
+                assert!(s.map().layer_by_name("Area").is_none());
+            }
+            s.run("task.run", &json!({"task": "Import and rename"})).unwrap();
+        }
+        assert_eq!(s.map().layer_by_name("Renamed").unwrap().dataset.features.len(), 1);
+        assert!(s.take_url_requests().is_empty());
+    }
+}
+
+/// On the app's window thread a step can't wait for an area read: refused before anything is
+/// fetched (the address answers nothing), so the window is never held.
+#[test]
+fn area_import_step_is_refused_on_the_window_thread() {
+    let import = json!({"url": "http://127.0.0.1:1/points.fgb", "bbox": [0, 0, 2, 2], "name": "Area"});
+    let mut s = Session::new(Project::default());
+    s.vector_area_off_frame = true;
+    s.on_window_thread = true;
+    s.run("task.new", &json!({"name": "Import", "steps": [{"title": "Import", "command": "layer.addUrl", "params": import}]})).unwrap();
+    s.run("notebook.new", &json!({"name": "Import"})).unwrap();
+    let cell = s.run("notebook.addCell", &json!({"source": format!("layer.addUrl {import}")})).unwrap()["cell"].clone();
+    for (command, p) in [("task.run", json!({"task": "Import"})), ("script.run", json!({"script": format!("layer.addUrl {import}")}))] {
+        let error = s.run(command, &p).unwrap_err();
+        assert!(error.contains("can't wait for"), "{command}: {error}");
+    }
+    // A notebook keeps its cell's error as the cell's output.
+    assert_eq!(s.run("notebook.run", &json!({"cell": cell})).unwrap()["error"], cell);
+    let at = usize::try_from(cell.as_u64().unwrap()).unwrap();
+    assert!(s.project.notebooks[0].cells[at].output.as_deref().is_some_and(|text| text.contains("can't wait for")));
+    assert!(s.map().layer_by_name("Area").is_none());
+    assert!(s.take_url_requests().is_empty());
+    // Run on its own, the app reads it off the window.
+    assert_eq!(s.run("layer.addUrl", &import).unwrap()["pending"], true);
+}
+
+#[test]
+fn add_url_bbox_materializes_whole_features_from_both_range_readers() {
+    use rustgis_data::{Coord, Dataset, Feature, Geometry, GeometryType};
+    let mut roads = Dataset::new("Roads", GeometryType::Polyline, Vec::new());
+    roads.features.push_row(Feature::new(1, Some(Geometry::Line(vec![vec![Coord::new(-2.0, 0.0), Coord::new(2.0, 0.0)]])), vec![]));
+    roads.features.push_row(Feature::new(2, Some(Geometry::Line(vec![vec![Coord::new(10.0, 10.0), Coord::new(20.0, 20.0)]])), vec![]));
+    for (ext, file) in
+        [("fgb", rustgis_data::source::fgb::write(&roads).unwrap()), ("parquet", rustgis_data::source::parquet::write(&roads).unwrap())]
+    {
+        let (base, _) = serve_ranges(file);
+        let url = format!("{base}/roads.{ext}");
+        let mut s = Session::new(Project::default());
+        let p = json!({"url": url, "name": "Area", "bbox": [-1, -1, 1, 1]});
+        let r = s.run("layer.addUrl", &p).unwrap();
+        assert_eq!(r["features"], 1, "{ext}");
+        let l = s.map().layer_by_name("Area").unwrap();
+        assert!(!l.is_streamed());
+        assert_eq!(l.dataset.features.row(0).unwrap().geometry(), roads.features.row(0).unwrap().geometry());
+        assert!(s.notices.iter().any(|n| n.text.contains("1 feature read by range") && n.text.contains("only the requested area")));
+        s.run(
+            "layer.addDataText",
+            &json!({
+                "fileName": "Mask.geojson",
+                "text": r#"{"type":"Polygon","coordinates":[[[-1,-1],[1,-1],[1,1],[-1,1],[-1,-1]]]}"#
+            }),
+        )
+        .unwrap();
+        s.run("gp.run", &json!({"tool": "clip", "params": {"input": "Area", "clip": "Mask", "output": "Clipped"}})).unwrap();
+        assert_eq!(s.map().layer_by_name("Clipped").unwrap().dataset.features.len(), 1);
+    }
+}
+
+#[test]
+fn add_url_bbox_applies_a_definition_query_to_both_formats() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("kind", FieldType::Integer)]);
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Int(1)]);
+    ds.push(Some(Geometry::Point(Coord::new(2.0, 2.0))), vec![Value::Int(2)]);
+    for (ext, bytes) in
+        [("fgb", rustgis_data::source::fgb::write(&ds).unwrap()), ("parquet", rustgis_data::source::parquet::write(&ds).unwrap())]
+    {
+        let (base, _) = serve_ranges(bytes);
+        let mut s = Session::new(Project::default());
+        let p = json!({"url": format!("{base}/points.{ext}"), "name": "Area", "bbox": [0, 0, 3, 3], "where": "kind = 2"});
+        let r = s.run("layer.addUrl", &p).unwrap();
+        assert_eq!(r["features"], 1, "{ext}");
+        let l = s.map().layer_by_name("Area").unwrap();
+        assert_eq!(l.dataset.features.value(0, 0), &Value::Int(2));
+    }
+}
+
+#[test]
+fn add_url_bbox_downloads_a_small_parquet_whole_when_ranges_are_unavailable() {
+    use rustgis_data::{Coord, Dataset, Feature, Geometry, GeometryType};
+    let mut points = Dataset::new("Points", GeometryType::Point, Vec::new());
+    for (id, x) in [(1, 0.0), (2, 40.0)] {
+        points.features.push_row(Feature::new(id, Some(Geometry::Point(Coord::new(x, x))), vec![]));
+    }
+    let mut bytes = rustgis_data::source::parquet::write(&points).unwrap();
+    // A whole response bigger than the initial footer probe cannot be mistaken for a range.
+    let footer_len = 8 + u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap()) as usize;
+    let footer = bytes.split_off(bytes.len() - footer_len);
+    bytes.resize(512 << 10, 0);
+    bytes.extend(footer);
+    let (base, _) = serve_file(bytes, false);
+    let mut s = Session::new(Project::default());
+    let r = s.run("layer.addUrl", &json!({"url": format!("{base}/points.parquet"), "bbox": [-1, -1, 1, 1]})).unwrap();
+    assert_eq!(r["features"], 1);
+    assert!(s.notices.iter().any(|n| n.text.contains("after downloading the whole file") && n.text.contains("only the requested area")));
+}
+
 /// Data sources: what was added lands in Recent (once, newest first); favourites and saved
 /// sources are kept and removed by command; nothing kept holds a secret; the library lists
 /// well-known public sources.
@@ -45187,6 +45507,8 @@ fn expression_keys_are_marked_by_their_type() {
         "labels.by text",
         "labels.class.add where",
         "labels.class.update where",
+        "layer.addDownload where",
+        "layer.addUrl where",
         "layer.aggregation weight",
         "layer.definitionQuery where",
         "layer.symbolBy angle",
@@ -53180,7 +53502,10 @@ fn legends_label_layers() {
     // Its label is dropped, and said once for the four legends that had it (this one and the
     // three layouts imported above); following a rename or a removal is not.
     assert_eq!(lost(&s, mark), 1);
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("'Hidrografia', renamed 'Cities', lost its label in 4 legend(s)")));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("'Hidrografia', renamed 'Cities', lost its label in 4 legend(s)")
+        && n.loss == Some(rustgis_data::loss::LossCode::DroppedLegendSetting)
+            // A template the interface translates, the names kept as they are.
+            && matches!(&n.localized, Some(crate::notice_text::NoticeText::Format { key, .. }) if key.contains("renamed '{new}'"))));
     assert!(labels(&s, id).is_empty());
     // A WMS or WMTS layer is labelled by name too.
     let wms = json!({"url": "https://maps.example.org/wms/{bbox-epsg-3857}", "name": "Soils", "overlay": true, "legend": "https://maps.example.org/legend.png"});
@@ -58851,7 +59176,7 @@ fn a_cog_window_comes_in_as_a_raster() {
     // An address that names another kind of file is refused before anything is fetched.
     let before = sent.load(std::sync::atomic::Ordering::Relaxed);
     for (url, ext) in
-        [(format!("{base}/roads.geojson"), "geojson"), (format!("{base}/a.FGB?x=1"), "fgb"), (format!("{base}/t.pmtiles"), "pmtiles")]
+        [(format!("{base}/roads.geojson"), "geojson"), (format!("{base}/a.GPKG?x=1"), "gpkg"), (format!("{base}/t.pmtiles"), "pmtiles")]
     {
         let e = s.run("layer.addUrl", &json!({"url": url, "bbox": [10.25, 45.5, 10.5, 45.75]})).unwrap_err();
         assert!(e.contains(&format!("this address names a .{ext} file")), "{e}");
@@ -65058,6 +65383,88 @@ fn interpolation_in_a_projected_coordinate_system() {
     assert_eq!(s.project.gp_env, before, "the extent set before the refusal is rolled back too");
     assert!(s.run("gp.env", &json!({"crs": "EPSG:4326", "cellSize": 100})).is_err());
     assert_eq!(s.project.gp_env, before);
+    // Four numbers in metres aren't degrees, and are refused, not made into a grid past the pole
+    // (#4071); a turn of longitude past 180 still is degrees.
+    let e = s.run("gp.env", &json!({"extent": [5_303_000, 7_394_000, 6_526_000, 8_424_000]})).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "extent is [minLon, minLat, maxLon, maxLat] in degrees (latitude within -90..90, longitude within -360..360 and at most 360 across)"
+    );
+    assert_eq!(s.project.gp_env, before);
+    s.run("gp.env", &json!({"extent": [0, -90, 360, 90]})).unwrap();
+    assert_eq!(s.project.gp_env.extent, Some(rustgis_geom::Extent::new(0.0, -90.0, 360.0, 90.0)));
+    // Such an extent in a project saved before `gp.env` refused it stops the Geostatistical Wizard,
+    // in degrees or not, rather than making a grid past the pole.
+    s.project.gp_env.extent = Some(rustgis_geom::Extent::new(5_303_000.0, 7_394_000.0, 6_526_000.0, 8_424_000.0));
+    let layers = s.map().layers.len();
+    let refused = "the environment's extent is not in degrees (latitude within -90..90, longitude within -360..360 and at most 360 across); if it was taken from a layer whose coordinates don't match its system (metres read as degrees), fix that layer with Define Projection first; then set it again with gp.env";
+    for crs in ["EPSG:4326", "EPSG:32616"] {
+        let e = s.run("analysis.interpolate", &json!({"layer": "wells", "field": "depth", "crs": crs})).unwrap_err();
+        assert_eq!(e.to_string(), refused, "{crs}");
+    }
+    assert_eq!(s.map().layers.len(), layers, "no surface is added");
+    s.project.gp_env = before;
+    // A layer named, or the full extent, is set in longitude/latitude, even from a layer held in
+    // metres in its own system, so the Wizard takes it.
+    let mut held = Dataset::new("wells_utm", GeometryType::Point, vec![Field::new("depth", FieldType::Double)]);
+    for (x, y, depth) in [(-90.05, 35.10, 10.0), (-89.95, 35.10, 20.0), (-90.05, 35.20, 30.0), (-89.95, 35.20, 40.0)] {
+        held.push(Some(Geometry::Point(Coord::new(x, y))), vec![V::Float(depth)]);
+    }
+    held.hold_in(Crs::Epsg(32616)).unwrap();
+    assert!(held.extent().min_y > 3_000_000.0, "held in metres: {:?}", held.extent());
+    crate::cmd::layer::add_dataset(&mut s, held);
+    for extent in [json!("wells_utm"), json!("full")] {
+        s.run("gp.env", &json!({"extent": extent})).unwrap();
+        let e = s.project.gp_env.extent.unwrap_or_else(|| panic!("{extent}"));
+        assert!(!rustgis_analysis::beyond_degrees(&e) && e.contains(Coord::new(-90.0, 35.15)), "{extent}: {e:?}");
+        surface(&mut s, json!({"layer": "wells_utm", "field": "depth", "crs": "EPSG:4326"}));
+    }
+    // The view zoomed all the way out on a wide window spans more than a turn of longitude, the
+    // world repeated: it is set as the whole world's longitudes, which the Wizard takes.
+    let (size, res) = (s.view_size, s.map().camera.res);
+    s.view_size = (1600.0, 900.0);
+    s.map_mut().camera.res = rustgis_map::camera::MAX_RES;
+    let answer = s.run("gp.env", &json!({"extent": "view"})).unwrap();
+    let e = s.project.gp_env.extent.unwrap_or_else(|| panic!("view"));
+    assert!(!rustgis_analysis::beyond_degrees(&e) && (e.min_x, e.max_x) == (-180.0, 180.0), "{e:?}");
+    assert!(e.min_y >= -90.0 && e.max_y <= 90.0 && e.height() > 100.0, "{e:?}");
+    assert_eq!(answer["extent"], json!([-180.0, e.min_y, 180.0, e.max_y]), "the answer says what was set");
+    surface(&mut s, json!({"layer": "wells_utm", "field": "depth", "crs": "EPSG:4326", "cellSize": 2}));
+    // A view 200° wide panned across the antimeridian into the world repeated (170..370) stays
+    // where it is, cut at 360: the tools keep the points at 175-177 it shows, not the one at -175,
+    // which they don't wrap to 185, and the Wizard's grid runs from 170 to 360.
+    let mut dateline = Dataset::new("dateline", GeometryType::Point, vec![Field::new("depth", FieldType::Double)]);
+    for (x, y, depth) in [(175.0, 0.0, 10.0), (176.0, 1.0, 20.0), (177.0, 2.0, 30.0), (-175.0, 1.0, 40.0)] {
+        dateline.push(Some(Geometry::Point(Coord::new(x, y))), vec![V::Float(depth)]);
+    }
+    crate::cmd::layer::add_dataset(&mut s, dateline);
+    let centre = s.map().camera.center;
+    s.map_mut().camera.center = Coord::new(1.5 * std::f64::consts::PI * rustgis_geom::MERCATOR_R, 0.0);
+    s.map_mut().camera.res = 200.0 / 360.0 * 2.0 * std::f64::consts::PI * rustgis_geom::MERCATOR_R / 1600.0;
+    s.run("gp.env", &json!({"extent": "view"})).unwrap();
+    let e = s.project.gp_env.extent.unwrap_or_else(|| panic!("panned view"));
+    assert!(!rustgis_analysis::beyond_degrees(&e), "{e:?}");
+    assert!((e.min_x - 170.0).abs() < 1e-6 && e.max_x == 360.0, "{e:?}");
+    s.run("gp.run", &json!({"tool": "buffer", "params": {"input": "dateline", "distance": 10, "output": "dateline buffers"}})).unwrap();
+    assert_eq!(s.map().layer_by_name("dateline buffers").unwrap().dataset.features.len(), 3);
+    surface(&mut s, json!({"layer": "dateline", "field": "depth", "crs": "EPSG:4326", "cellSize": 2}));
+    let grid = s.map().layer_by_name("dateline_depth_idw").unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    assert!((grid.transform.origin_x - 170.0).abs() < 1e-6 && grid.width == 95, "{} + {}", grid.transform.origin_x, grid.width);
+    s.map_mut().camera.center = centre;
+    (s.view_size, s.map_mut().camera.res) = (size, res);
+    // A layer whose coordinates don't match its system (metres read as degrees) gives an extent
+    // past degrees, taken by name as it is; the Wizard's refusal names Define Projection.
+    let mut metres = Dataset::new("metres_as_degrees", GeometryType::Point, vec![Field::new("depth", FieldType::Double)]);
+    for (x, y) in [(5_303_000.0, 7_394_000.0), (6_526_000.0, 8_424_000.0)] {
+        metres.push(Some(Geometry::Point(Coord::new(x, y))), vec![V::Float(1.0)]);
+    }
+    crate::cmd::layer::add_dataset(&mut s, metres);
+    s.run("gp.env", &json!({"extent": "metres_as_degrees"})).unwrap();
+    assert!(s.project.gp_env.extent.is_some_and(|e| rustgis_analysis::beyond_degrees(&e)));
+    let e = s.run("analysis.interpolate", &json!({"layer": "wells", "field": "depth"})).unwrap_err();
+    assert_eq!(e.to_string(), refused);
+    s.run("layer.remove", &json!({"layer": "metres_as_degrees"})).unwrap();
+    s.run("gp.env", &json!({"extent": null})).unwrap();
 
     // A point Web Mercator can't hold is left out and counted; the others make the surface.
     let mut polar = Dataset::new("polar", GeometryType::Point, vec![Field::new("depth", FieldType::Double)]);

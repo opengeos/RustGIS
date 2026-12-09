@@ -269,6 +269,12 @@ loss_codes! {
         "A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.",
         "Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.",
     ),
+    DroppedLegendSetting => (
+        "dropped.legend-setting",
+        Dropped,
+        "A legend dropped what it held for a layer, such as its label, its class labels or the classes it leaves out, because the layer was renamed to a name another layer already has, and a legend holds them by layer name.",
+        "Rename the layer to a name no other layer has, then set the label, class labels or hidden classes on the legend again.",
+    ),
     ChangedRepaired => (
         "changed.repaired",
         Changed,
@@ -316,6 +322,12 @@ loss_codes! {
         Changed,
         "A number or time was rounded to what the format or the field holds.",
         "Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field)."
+    ),
+    ChangedGridStep => (
+        "changed.grid-step",
+        Changed,
+        "A map frame's graticule was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a step across of its own).",
+        "Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.",
     ),
     ChangedPosition => (
         "changed.position",

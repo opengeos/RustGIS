@@ -88,24 +88,46 @@ fn a_class_the_legend_cannot_find_is_refused_and_changes_nothing() {
         let err = s.run(command, &p).expect_err(&p.to_string()).to_string();
         assert!(err.contains("only legends take hiddenClasses"), "{p}: {err}");
     }
+    // An element that isn't there is said as such, with either list (`update_element` looks it up
+    // before any of its keys).
+    for key in ["hiddenClasses", "classLabels"] {
+        let p = json!({"element": 999, key: if key == "hiddenClasses" { json!({"Countries": ["Africa"]}) } else { json!({"Countries": {"Africa": "a"}}) }});
+        let err = s.run("layout.update", &p).expect_err(&p.to_string()).to_string();
+        assert!(err.contains("no element 999"), "{p}: {err}");
+    }
 }
 
 #[test]
 fn hidden_classes_follow_a_renamed_or_removed_layer_and_a_shared_name_is_said() {
+    let dropped = |s: &Session| s.notices.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedLegendSetting));
     let (mut s, legend) = laid_out();
     hide(&mut s, legend, json!({"Countries": ["Africa"]}));
+    s.notices.clear();
     s.run("layer.rename", &json!({"layer": "Countries", "name": "Nations"})).unwrap();
     assert_eq!(hidden(&s, legend), json!({"Nations": ["Africa"]}));
     s.run("layer.remove", &json!({"layer": "Nations"})).unwrap();
     assert_eq!(hidden(&s, legend), Value::Null);
+    // Following a rename or a removal loses nothing, and says no loss.
+    assert!(!dropped(&s), "{:?}", s.notices);
+    // Nor does a rename onto a shared name when the legend hides none of the layer's classes.
+    let (mut s, _) = laid_out();
+    s.notices.clear();
+    s.run("layer.rename", &json!({"layer": "Countries", "name": "Rivers"})).unwrap();
+    assert!(!dropped(&s), "{:?}", s.notices);
     // Onto a name another layer bears: they go, said.
     let (mut s, legend) = laid_out();
     hide(&mut s, legend, json!({"Countries": ["Africa"]}));
     s.notices.clear();
     s.run("layer.rename", &json!({"layer": "Countries", "name": "Rivers"})).unwrap();
     assert_eq!(hidden(&s, legend), Value::Null);
-    let said = "'Countries', renamed 'Rivers', lists every class again in 1 legend(s)";
-    assert!(s.notices.iter().any(|n| n.text.contains(said)), "{:?}", s.notices);
+    let said = "'Countries', renamed 'Rivers', lost its hidden classes in 1 legend(s)";
+    assert!(
+        s.notices.iter().any(|n| n.text.contains(said) && n.loss == Some(rustgis_data::loss::LossCode::DroppedLegendSetting)
+            // A template the interface translates, the names kept as they are.
+            && matches!(&n.localized, Some(crate::notice_text::NoticeText::Format { key, .. }) if key.contains("renamed '{new}'"))),
+        "{:?}",
+        s.notices
+    );
 }
 
 #[test]
