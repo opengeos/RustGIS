@@ -498,14 +498,18 @@ pub fn archive_target(s: &Session, p: &Value) -> Option<(usize, rustgis_map::Til
     Some((i, tile.clone()))
 }
 
-/// `work` as a read for the command to take under `key`.
+/// `work` as a read for the command to take under `key`, on its thread under the request predicate
+/// and the open guard of the run that made it ([`rustgis_data::open_guard`]).
 pub(crate) fn ahead<T: Send + 'static>(name: &'static str, key: String, work: impl FnOnce() -> T + Send + 'static) -> ReadWork {
     let still = crate::render::rustgis_tiles::cache::current_still();
+    let guard = rustgis_data::open_guard::current();
     ReadWork {
         name,
         key,
         work: Work::Blocking(Box::new(move || {
-            crate::render::rustgis_tiles::cache::with_optional_still(still, || Box::new(work()) as Answer)
+            rustgis_data::open_guard::with_guard(guard, || {
+                crate::render::rustgis_tiles::cache::with_optional_still(still, || Box::new(work()) as Answer)
+            })
         })),
     }
 }
