@@ -810,7 +810,8 @@ fn out_name(p: &Value, default: String) -> Result<String, String> {
 /// `gp.env`: sets what it's given of the geoprocessing environment (the extent, the projected
 /// system rasters are made in, the cell size in that system's units or in degrees), and answers
 /// the whole environment with this computer's memory limits. A system and cell size given together
-/// are both checked before either is set.
+/// are both checked before either is set. The extent is in longitude/latitude: four numbers that
+/// degrees can't hold are refused ([`rustgis_analysis::beyond_degrees`]).
 fn environments(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(v) = p.get("extent") {
         let e = match v {

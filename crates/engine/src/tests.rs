@@ -65067,6 +65067,22 @@ fn interpolation_in_a_projected_coordinate_system() {
     }
     assert_eq!(s.map().layers.len(), layers, "no surface is added");
     s.project.gp_env = before;
+    // A layer named, or the full extent, is set in longitude/latitude, even from a layer held in
+    // metres in its own system, so the Wizard takes it.
+    let mut held = Dataset::new("wells_utm", GeometryType::Point, vec![Field::new("depth", FieldType::Double)]);
+    for (x, y, depth) in [(-90.05, 35.10, 10.0), (-89.95, 35.10, 20.0), (-90.05, 35.20, 30.0), (-89.95, 35.20, 40.0)] {
+        held.push(Some(Geometry::Point(Coord::new(x, y))), vec![V::Float(depth)]);
+    }
+    held.hold_in(Crs::Epsg(32616)).unwrap();
+    assert!(held.extent().min_y > 3_000_000.0, "held in metres: {:?}", held.extent());
+    crate::cmd::layer::add_dataset(&mut s, held);
+    for extent in [json!("wells_utm"), json!("full")] {
+        s.run("gp.env", &json!({"extent": extent})).unwrap();
+        let e = s.project.gp_env.extent.unwrap_or_else(|| panic!("{extent}"));
+        assert!(!rustgis_analysis::beyond_degrees(&e) && e.contains(Coord::new(-90.0, 35.15)), "{extent}: {e:?}");
+        surface(&mut s, json!({"layer": "wells_utm", "field": "depth", "crs": "EPSG:4326"}));
+    }
+    s.run("gp.env", &json!({"extent": null})).unwrap();
 
     // A point Web Mercator can't hold is left out and counted; the others make the surface.
     let mut polar = Dataset::new("polar", GeometryType::Point, vec![Field::new("depth", FieldType::Double)]);
