@@ -2326,8 +2326,8 @@ pub fn take_used() -> Vec<(String, String)> {
 }
 
 /// The systems (and direct operations between two) coordinates went through since a thread last
-/// looked ([`take_converted`]), by the key [`note_used`] notes them under: shared with the
-/// transformers that thread asked for, which note into it from whichever thread converts.
+/// looked ([`take_converted`]), by the key [`note_used`] notes them under: what the thread
+/// converted, and what threads it started converted by the transformers it asked for.
 #[derive(Default, Debug)]
 struct Converted {
     /// How many times the thread has looked: a mark notes its system again after each.
@@ -2335,18 +2335,41 @@ struct Converted {
     keys: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
-thread_local! {
-    static CONVERTED: std::sync::Arc<Converted> = std::sync::Arc::default();
+impl Converted {
+    fn note(&self, key: &str) {
+        // Without a limit: one key per system converted through between two looks.
+        self.keys.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string());
+    }
 }
 
-/// A transformer's note of the conversions made through it, for the thread that asked for it
-/// ([`take_converted`]): once between two looks, so a place converted costs two atomic loads.
+/// How many marks made on another thread a thread remembers having noted since it last looked
+/// ([`ConvertMark::hit`]): a conversion goes through a few at once (its two systems and their
+/// direct operation); past them, a key is noted again, which costs a lock, not a wrong answer.
+const NOTED_HERE: usize = 8;
+
+thread_local! {
+    static CONVERTED: std::sync::Arc<Converted> = std::sync::Arc::default();
+    /// The marks made on another thread that this one has noted into its own [`CONVERTED`], by
+    /// their number and the look they were noted for.
+    static HERE: std::cell::Cell<[(u64, u64); NOTED_HERE]> = const { std::cell::Cell::new([(0, u64::MAX); NOTED_HERE]) };
+}
+
+/// The number of the next mark made ([`ConvertMark::id`]).
+static NEXT_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A transformer's note of the conversions made through it ([`take_converted`]): for the thread
+/// that asked for it, which covers the threads it starts to convert, and for the thread
+/// converting when that is another (a background tool or export converting with a layer's or a
+/// raster's transformer made where it was read). Once between two looks of each, so a place
+/// converted on the thread that asked costs two atomic loads, and on another a short scan.
 #[derive(Debug)]
 pub(crate) struct ConvertMark {
     key: String,
     into: std::sync::Arc<Converted>,
-    /// The look it last noted for.
+    /// The look of `into` it last noted for.
     noted: std::sync::atomic::AtomicU64,
+    /// What tells it from other marks on a thread that converts with it ([`HERE`]).
+    id: u64,
 }
 
 impl ConvertMark {
@@ -2357,6 +2380,7 @@ impl ConvertMark {
                     key: key.to_string(),
                     into: into.clone(),
                     noted: std::sync::atomic::AtomicU64::new(u64::MAX),
+                    id: NEXT_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 })
             })
             .ok()
@@ -2366,16 +2390,34 @@ impl ConvertMark {
         use std::sync::atomic::Ordering::Relaxed;
         let looked = self.into.looked.load(Relaxed);
         if self.noted.load(Relaxed) != looked && self.noted.swap(looked, Relaxed) != looked {
-            // Without a limit: one key per system converted through between two looks.
-            self.into.keys.lock().unwrap_or_else(|e| e.into_inner()).insert(self.key.clone());
+            self.into.note(&self.key);
         }
+        let _ = CONVERTED.try_with(|here| {
+            if std::sync::Arc::ptr_eq(here, &self.into) {
+                return;
+            }
+            let looked = here.looked.load(Relaxed);
+            let _ = HERE.try_with(|seen| {
+                let mut marks = seen.get();
+                if marks.contains(&(self.id, looked)) {
+                    return;
+                }
+                marks.rotate_right(1);
+                if let Some(first) = marks.first_mut() {
+                    *first = (self.id, looked);
+                }
+                seen.set(marks);
+                here.note(&self.key);
+            });
+        });
     }
 }
 
 /// The systems, by [`note_used`]'s key, that coordinates went through since this thread last
-/// looked, by the transformers it asked for ([`Crs::transformer`], [`Crs::to`]), on whichever
-/// thread they converted: what a command converted, where [`take_used`] gives what it asked for
-/// (an export in its layer's own system asks for the system and converts nothing).
+/// looked: those this thread converted through, and those threads it started converted through
+/// by the transformers it asked for ([`Crs::transformer`], [`Crs::to`]). What a command or a
+/// background run converted, where [`take_used`] gives what it asked for (an export in its
+/// layer's own system asks for the system and converts nothing).
 pub fn take_converted() -> Vec<String> {
     CONVERTED
         .try_with(|c| {
@@ -2385,6 +2427,13 @@ pub fn take_converted() -> Vec<String> {
             keys
         })
         .unwrap_or_default()
+}
+
+/// Those of [`take_converted`]'s systems whose most accurate transformation needed a grid RustGIS
+/// doesn't have ([`needs_a_missing_grid`]), decided now, by the thread that converted: a grid
+/// arriving before a background run's result lands doesn't take back what the run went through.
+pub fn take_approximated() -> Vec<String> {
+    take_converted().into_iter().filter(|key| needs_a_missing_grid(key)).collect()
 }
 
 /// [`grid_note`] for a PROJ definition (a map's projection), called `label`.

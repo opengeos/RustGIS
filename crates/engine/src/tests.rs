@@ -8605,6 +8605,68 @@ fn a_missing_datum_grid_is_a_loss_of_each_command_converting_through_it() {
     s.run("map.zoomIn", &json!({})).unwrap();
     assert!(crate::cmd::share::map_png(&mut s, Some(200.0), Some(150.0), None).unwrap().len() > 100);
     s.run("map.zoomOut", &json!({})).unwrap();
+    s.run("map.goToLink", &json!({"url": "6/28/-81"})).unwrap();
+    assert_eq!(approximated(&s, mark), Vec::<String>::new());
+    // What counts: data changed or written, not a view, though it reads a file (a map link).
+    for (id, counts) in [("share.exportLayer", true), ("gp.finish", true), ("map.zoomIn", false), ("map.goToLink", false)] {
+        assert_eq!(s.converts_data(id), counts, "{id}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The same for data added (a file read in a system without its grid) and for a tool run in the
+/// background, whose conversions run on its own thread and are said by `gp.finish` applying it:
+/// the second through the same system gets the short line; a clean system gets none.
+#[test]
+fn a_missing_datum_grid_is_a_loss_of_each_add_and_background_tool_converting_through_it() {
+    use crate::cmd::gp::{tool_complete, tool_start};
+    use rustgis_analysis::control::Control;
+    let approximated = |s: &Session, mark| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-grid-add-tool-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).display().to_string();
+    std::fs::write(dir.join("sites.csv"), "name,longitude,latitude,v\nA,-81.0,28.0,1\nB,-80.8,28.2,2\nC,-81.2,28.3,3\n").unwrap();
+    std::fs::write(dir.join("utm.csv"), "name,x,y,v\nA,500000,3100000,1\nB,520000,3120000,2\n").unwrap();
+    let mut s = Session::new(Project::default());
+    let add = |s: &mut Session, file: &str, name: &str, x: &str, y: &str, crs: &str| {
+        let mark = s.notice_mark();
+        s.run("layer.addData", &json!({"path": path(file), "name": name, "x": x, "y": y, "crs": crs})).unwrap();
+        approximated(s, mark)
+    };
+    let first = add(&mut s, "sites.csv", "nad27", "longitude", "latitude", "EPSG:4267");
+    assert!(first.len() == 1 && first[0].starts_with("EPSG:4267: "), "{first:?}");
+    let second = add(&mut s, "sites.csv", "again", "longitude", "latitude", "EPSG:4267");
+    assert!(second.len() == 1 && second[0].starts_with("1 coordinate system placed this data"), "{second:?}");
+    assert_eq!(add(&mut s, "utm.csv", "utm", "x", "y", "EPSG:32617"), Vec::<String>::new());
+    let tool = |s: &mut Session, crs: &str| {
+        let run = tool_start(s, "idwInterpolation", &json!({"input": "nad27", "field": "v", "pixelSize": 2000.0, "crs": crs})).unwrap();
+        let id = run.id;
+        let done = std::thread::spawn(move || run.run(&Control::new())).join().unwrap();
+        tool_complete(s, id, done).unwrap();
+        let mark = s.notice_mark();
+        s.run("gp.finish", &json!({"id": id})).unwrap();
+        approximated(s, mark)
+    };
+    // Made in NAD27's UTM from NAD27 longitude/latitude: the new system said in full, then each
+    // later run through it says it again.
+    let first = tool(&mut s, "EPSG:26717");
+    assert_eq!(first.iter().filter(|t| t.contains("needs a grid")).count(), 1, "{first:?}");
+    let second = tool(&mut s, "EPSG:26717");
+    assert!(second.len() == 1 && second[0].ends_with("as said before"), "{second:?}");
+    // From a clean layer to a clean system: none.
+    let run =
+        tool_start(&mut s, "idwInterpolation", &json!({"input": "utm", "field": "v", "pixelSize": 2000.0, "crs": "EPSG:32617"})).unwrap();
+    let id = run.id;
+    let done = std::thread::spawn(move || run.run(&Control::new())).join().unwrap();
+    tool_complete(&mut s, id, done).unwrap();
+    let mark = s.notice_mark();
+    s.run("gp.finish", &json!({"id": id})).unwrap();
     assert_eq!(approximated(&s, mark), Vec::<String>::new());
     std::fs::remove_dir_all(&dir).ok();
 }

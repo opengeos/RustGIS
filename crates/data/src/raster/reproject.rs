@@ -341,6 +341,24 @@ mod tests {
         assert!(keys.iter().any(|k| k == def) && keys.iter().any(|k| k.starts_with("PAIR ")), "{keys:?}");
     }
 
+    /// A conversion made here with a transformer asked for on another thread (a layer's, read
+    /// there) is noted for this thread, the one converting, as well as for that one.
+    #[test]
+    fn a_conversion_is_noted_for_the_thread_converting() {
+        use crate::raster::crs::{epsg_proj4, take_converted};
+        let lv95 = Crs::Epsg(2056);
+        let def = epsg_proj4(2056).unwrap().to_string();
+        let r = std::thread::scope(|scope| {
+            std::thread::Builder::new().spawn_scoped(scope, || Crs::LonLat.to(lv95).unwrap()).unwrap().join().unwrap()
+        });
+        let _ = take_converted();
+        for _ in 0..2 {
+            r.point(Coord::new(7.44, 46.95)).unwrap();
+            r.point(Coord::new(7.45, 46.96)).unwrap();
+            assert_eq!(take_converted(), std::slice::from_ref(&def));
+        }
+    }
+
     /// Between two projected systems on WGS 84's ensemble it gives what PROJ gives: LV95 to UTM 32N
     /// at Bern, against PROJ 9.9.0, network off (`cs2cs -d 6 EPSG:2056 EPSG:32632 <<< "2600000
     /// 1200000"`: 381188.815114, 5200911.299290).

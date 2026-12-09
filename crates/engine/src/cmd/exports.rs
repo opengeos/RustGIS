@@ -938,7 +938,7 @@ impl ExportRun {
         .map(|w| Wrote {
             owner: Some(owner),
             crs_used: rustgis_data::raster::crs::take_used(),
-            crs_converted: rustgis_data::raster::crs::take_converted(),
+            crs_converted: rustgis_data::raster::crs::take_approximated(),
             ..w
         });
         if let Some(inputs) = inputs {

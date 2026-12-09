@@ -1079,6 +1079,10 @@ pub struct Session {
     /// The coordinate systems a background export used on its worker thread, as (definition,
     /// label), for [`Session::say_grid_notes`].
     pub(crate) crs_used_elsewhere: Vec<(String, String)>,
+    /// The coordinate systems a background tool's run converted through on its worker thread,
+    /// taken by the command that applies it (`gp.finish`, a script's run taken ahead), for
+    /// [`Session::say_grid_loss_again`] after it.
+    pub(crate) crs_converted_elsewhere: Vec<String>,
     /// When the frame path last looked for missing datum grids ([`Session::say_grid_notes`]).
     grid_notes_checked: Option<web_time::Instant>,
     /// Whether a frame skipped those checks since they last ran, so what it found may wait to be
@@ -1419,6 +1423,9 @@ pub(crate) struct PendingRun {
     /// When the run started, in milliseconds since 1970.
     pub started: u64,
     pub millis: u64,
+    /// The coordinate systems its worker thread converted through, for the loss of the command
+    /// that applies it ([`Session::say_grid_loss_again`]).
+    pub(crate) crs_converted: Vec<String>,
 }
 
 /// Empties the windows of a project's streamed layers (they are read again from their sources).
@@ -1710,6 +1717,7 @@ impl Session {
             crs_notes_said: Vec::new(),
             grid_pairs: Vec::new(),
             crs_used_elsewhere: Vec::new(),
+            crs_converted_elsewhere: Vec::new(),
             grid_notes_checked: None,
             frame_notes_owed: false,
             unplaced_checked: Default::default(),
@@ -2326,8 +2334,10 @@ impl Session {
             let kept_before = self.undo.len() + self.redo.len();
             // What frames drew since the last command isn't this command's conversion.
             let _ = rustgis_data::raster::crs::take_converted();
+            self.crs_converted_elsewhere.clear();
             let res = self.with_unread_bools(source, run);
-            let converted = rustgis_data::raster::crs::take_converted();
+            let mut converted = rustgis_data::raster::crs::take_approximated();
+            converted.append(&mut self.crs_converted_elsewhere);
             self.beyond_said = None;
             // Whichever command took its last layer away (removed, undone, the project closed):
             // the file can now be moved or replaced, so what was read of it is forgotten too.
@@ -3689,36 +3699,40 @@ impl Session {
     }
 
     /// Whether command `id` makes or changes data, whose coordinates a conversion places: one
-    /// that changes the project or writes files, or a plugin's, and not the app's own (`ui.*`),
-    /// nor one that only shows the map (a zoom draws through the same conversions).
-    fn converts_data(&self, id: &str) -> bool {
+    /// that changes the project, an export or a raster command written in the background (run
+    /// here too), or a plugin's. Not the app's own (`ui.*`), nor one that only shows the map (a
+    /// zoom, a map link: they draw and move through the same conversions), even one that reads
+    /// a file.
+    pub(crate) fn converts_data(&self, id: &str) -> bool {
         if id.starts_with("ui.") {
             return false;
         }
         id.starts_with(rustgis_plugins::PREFIX)
-            || self.registry.get(id).is_some_and(|spec| spec.changes_project() || spec.effects.contains(policy::Effect::Files))
+            || self.registry.get(id).is_some_and(|spec| {
+                spec.changes_project() || matches!(spec.off_the_window, OffTheWindow::Export { .. } | OffTheWindow::Raster { .. })
+            })
     }
 
     /// Says the loss again for a command whose data went through systems (`converted`, by the
-    /// definitions [`rustgis_data::raster::crs::take_converted`] gives) that a missing datum grid
-    /// was said to place before ([`Self::say_grid_notes`] says each once a session): one short
+    /// definitions [`rustgis_data::raster::crs::take_approximated`] gives: those that needed a
+    /// missing grid when the converting thread took them) that a missing datum grid was said to
+    /// place before ([`Self::say_grid_notes`] says each once a session): one short
     /// coded notice with their count, so a command's own notices (Python's, MCP's, `--strict`)
     /// hold its loss. A system said first by this command keeps the full notice alone.
     pub(crate) fn say_grid_loss_again(&mut self, converted: &[String]) {
-        let again = converted
-            .iter()
-            .filter(|def| self.crs_notes_said.contains(def) && rustgis_data::raster::crs::needs_a_missing_grid(def))
-            .count();
-        let template = if again == 1 {
-            "{n} coordinate system placed this data by a less accurate datum transformation, for want of a grid, as said before"
-        } else {
-            "{n} coordinate systems placed this data by a less accurate datum transformation, for want of a grid, as said before"
+        let mut again: Vec<&String> = Vec::new();
+        for def in converted {
+            if !again.contains(&def) && self.crs_notes_said.contains(def) {
+                again.push(def);
+            }
+        }
+        let key = match again.len() {
+            0 => return,
+            1 => "{count} coordinate system placed this data by a less accurate datum transformation, for want of a grid, as said before",
+            _ => "{count} coordinate systems placed this data by a less accurate datum transformation, for want of a grid, as said before",
         };
-        self.notify_counted(
-            Some(rustgis_data::loss::LossCode::ApproximatedTransformation),
-            template,
-            u32::try_from(again).unwrap_or(u32::MAX),
-        );
+        let text = notice_text::NoticeText::format(key, [("count", again.len().to_string().into())]);
+        self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
     }
 
     /// Says, once per system, that a coordinate system this project uses (a map's projection, a
