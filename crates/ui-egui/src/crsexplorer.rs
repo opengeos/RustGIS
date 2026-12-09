@@ -817,9 +817,15 @@ fn left(
         covers.on_disabled_hover_text(tl!("The map has no center in longitude and latitude."));
     }
     ui.checkbox(&mut st.favorites_only, tl!("Favourites only"));
+    // A code or a definition a map can't be drawn in says why, under any filter, as the dialog did.
+    if st.map_mode
+        && let Some(Err(why)) = typed_check(&st.query)
+    {
+        ui.label(egui::RichText::new(why).size(11.0).color(t.red));
+    }
     // The map's own projections are no EPSG or ESRI system, nor a favourite, nor cover a place.
     if st.map_mode && st.authority == Authority::All && !st.favorites_only && !(st.covers_center && has_center) {
-        map_projections(ui, st, t);
+        map_projections(ui, st);
     }
     let count = list.len().to_string();
     let counted = if list.len() == 1 { tl!("1 system").to_string() } else { crate::i18n::fmt("{count} systems", &[("count", &count)]) };
@@ -1115,15 +1121,10 @@ fn enter_code(query: &str, map: Option<&MapInput>) -> Option<String> {
 }
 
 /// The map's own projections, and a definition typed, above the list: one is chosen as a row is.
-fn map_projections(ui: &mut Ui, st: &mut Explorer, t: &Tokens) {
-    let checked = typed_check(&st.query);
+fn map_projections(ui: &mut Ui, st: &mut Explorer) {
     let own = presets(&st.query);
-    // A code or a definition a map can't be drawn in says why, as the dialog did, instead of listing nothing.
-    if let Some(Err(why)) = &checked {
-        ui.label(egui::RichText::new(why).size(11.0).color(t.red));
-    }
     // Only a definition is offered as a row: a code typed in full is a row of the catalog already.
-    let as_typed = checked.and_then(Result::ok).filter(|_| is_a_definition(st.query.trim())).map(|(code, _)| code);
+    let as_typed = typed_check(&st.query).and_then(Result::ok).filter(|_| is_a_definition(st.query.trim())).map(|(code, _)| code);
     if as_typed.is_none() && own.is_empty() {
         return;
     }
@@ -2327,6 +2328,26 @@ mod tests {
         h.run_steps(3);
         assert_eq!(h.state().session.map().projection.code(), "mercator");
         assert!(load(&h.ctx).open, "the window stays");
+    }
+
+    #[test]
+    fn the_reason_shows_under_a_filter_that_hides_the_maps_projections() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        let why = rustgis_engine::map::Projection::from_code("EPSG:4326").expect_err("a map isn't drawn in degrees");
+        search_map(&mut h, "4326");
+        for filter in ["EPSG", "Any"] {
+            h.get_by_label(filter).click();
+            h.run_steps(3);
+            assert!(h.query_by_label(&why).is_some(), "the reason is shown under {filter}: {why}");
+        }
+        h.get_by_label("Favourites only").click();
+        h.run_steps(3);
+        assert!(h.query_by_label(&why).is_some(), "the reason is shown under Favourites only: {why}");
+        h.get_by_label("Favourites only").click();
+        h.get_by_label("Cover the center of the map").click();
+        h.run_steps(3);
+        assert!(h.query_by_label(&why).is_some(), "the reason is shown under the center filter: {why}");
     }
 
     #[test]
