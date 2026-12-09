@@ -1628,8 +1628,9 @@ three-quarters of the computer's memory, less what RustGIS already holds, and no
 free less a margin, so the last quarter stays for drawing and the window. A cap of 256 MiB or
 less is always given in full, and a larger one never gets less than 256 MiB. When the cap is
 more than RustGIS can give, it says so when you set it, and a read it refuses names the smaller
-budget. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows caps up to
-1,024 MiB to leave space for the rest of the app. The preference is kept with the app's settings.
+budget. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
+caps up to 1,024 MiB to leave space for the rest of the app. The preference is kept with the
+app's settings.
 For a command-line invocation, use `--read-budget-mib N`. In Python use
 `rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.
 The Python setting applies to the whole process. Use `mib=None` to restore Automatic, or

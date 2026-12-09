@@ -327,6 +327,22 @@ impl Holding {
         Some((Self { bytes, reserved: true }, value))
     }
 
+    /// Reserves what `choose` takes of [`room`] for one job the user sized, deciding and reserving
+    /// under one lock as [`Holding::plan`] does, so two jobs starting together share the room
+    /// instead of each taking all of it. `None` when the memory isn't known.
+    pub fn reserve_room(choose: impl FnOnce(u64) -> u64) -> Option<(Self, u64)> {
+        let memory = physical()?;
+        let free = available();
+        let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = u64::try_from(total.held).unwrap_or(u64::MAX);
+        let reserved = u64::try_from(total.reserved).unwrap_or(u64::MAX);
+        let free = free.map(|free| free.saturating_sub(reserved));
+        let bytes = choose(room(Some(memory), held, free)?);
+        replace_held(&mut total.held, 0, bytes);
+        replace_held(&mut total.reserved, 0, bytes);
+        Some((Self { bytes, reserved: true }, bytes))
+    }
+
     /// Counts `bytes` in place of what this holding counted before.
     pub fn set(&mut self, bytes: u64) {
         if bytes != self.bytes {
@@ -393,6 +409,31 @@ mod tests {
         assert_eq!(room(Some(16 * GIB), 20 * GIB, None), Some(0));
         assert_eq!(room(Some(8 * GIB), 0, Some(GIB)), Some(GIB - 8 * GIB / 20), "what is free, less the margin");
         assert_eq!(room(None, 0, None), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_second_job_reserving_room_gets_what_the_first_left() {
+        // Other tests hold memory meanwhile. Read exact totals in their own process.
+        const CHILD: &str = "RUSTGIS_TEST_MEMORY_ROOM";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "memory::tests::a_second_job_reserving_room_gets_what_the_first_left"])
+                .env(CHILD, "1")
+                .env(OVERRIDE, (16 * GIB).to_string())
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+            return;
+        }
+        let base = held();
+        let (first, got) = Holding::reserve_room(|room| room.min(8 * GIB)).unwrap();
+        assert_eq!(got, 8 * GIB);
+        let (_second, left) = Holding::reserve_room(|room| room).unwrap();
+        assert_eq!(left, 12 * GIB - base - 8 * GIB, "three quarters, less the first's reservation");
+        drop(first);
+        let (_third, again) = Holding::reserve_room(|room| room).unwrap();
+        assert_eq!(again, 8 * GIB, "the first's room is back, the second's still held");
     }
 
     #[test]

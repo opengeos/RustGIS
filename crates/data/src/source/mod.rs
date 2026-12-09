@@ -1143,9 +1143,14 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
 /// only be walked by extent, and sources that must be measured after a read at once.
 fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Result<(Dataset, ReadReport)> {
     let (batch, held) = if src.visits_chunks() || (limit.is_some() && src.visits_extent_chunks()) {
+        // Held until the read ends, so a read starting meanwhile plans for what is left.
+        let reserved;
         let (budget, refusal) = match limit {
             Some((budget, refusal)) => (budget, Some(refusal)),
-            None => (read_budget::bytes(), None),
+            None => {
+                reserved = read_budget::reserve();
+                (reserved.bytes(), None)
+            }
         };
         let (batch, held) = read_chunks(src, budget, refusal)?;
         (batch, Some(held))
@@ -1155,7 +1160,8 @@ fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Re
         if src.visits_extent_chunks() {
             check_read_at_once_count(src.info())?;
             let builder = crate::columns::ReadBuilder::new(&src.info().fields);
-            let budget = usize::try_from(read_budget::bytes()).unwrap_or(usize::MAX);
+            let reserved = read_budget::reserve();
+            let budget = usize::try_from(reserved.bytes()).unwrap_or(usize::MAX);
             let too_large = || whole_read_budget_error(src.info(), budget as u64, None);
             if let Some(result) = read_whole_rows(src, builder, budget, too_large) {
                 let (batch, held) = result?;

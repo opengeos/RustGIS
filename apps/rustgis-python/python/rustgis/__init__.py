@@ -952,9 +952,10 @@ class Session(_Api):
             the default.
         read_budget_mib: Cap in MiB for complete chunked feature reads, given up to
             three-quarters of the computer's memory less what RustGIS holds, and no more
-            than is free; a larger cap is lowered to that, and ``notices()`` says so. Applies to every session in the
-            process. ``None`` leaves the setting as it is, initially Automatic.
-            Use ``s.run("gp.readBudget", mib=None)`` to restore Automatic.
+            than is free; a larger cap is lowered to that, and ``notices()`` says so.
+            Applies to every session in the process. ``None`` leaves the setting as it
+            is, initially Automatic. Use ``s.run("gp.readBudget", mib=None)`` to restore
+            Automatic.
 
     Example:
         >>> s = rustgis.Session(data=["parcels.gpkg"])
