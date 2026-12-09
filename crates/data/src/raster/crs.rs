@@ -2455,18 +2455,29 @@ thread_local! {
     static WORKER_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` on a background worker thread whose conversions belong to this thread's own
-/// [`take_approximated`] rather than the creating thread's set.
-pub fn on_worker<R>(f: impl FnOnce() -> R) -> R {
+/// Whether this thread is currently inside [`on_worker`].
+pub fn is_on_worker() -> bool {
+    WORKER_OWN.try_with(std::cell::Cell::get).unwrap_or(false)
+}
+
+/// Runs `f` with `WORKER_OWN` set to `on`, so helper threads spawned from a worker inherit its
+/// isolation without leaking into a UI-thread creator set.
+pub fn with_worker<R>(on: bool, f: impl FnOnce() -> R) -> R {
     struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {
             let _ = WORKER_OWN.try_with(|w| w.set(self.0));
         }
     }
-    let prev = WORKER_OWN.try_with(|w| w.replace(true)).unwrap_or(false);
+    let prev = WORKER_OWN.try_with(|w| w.replace(on)).unwrap_or(false);
     let _reset = Reset(prev);
     f()
+}
+
+/// Runs `f` on a background worker thread whose conversions belong to this thread's own
+/// [`take_approximated`] rather than the creating thread's set.
+pub fn on_worker<R>(f: impl FnOnce() -> R) -> R {
+    with_worker(true, f)
 }
 
 /// The systems, by [`note_used`]'s key, that coordinates went through since this thread last
@@ -2669,7 +2680,9 @@ impl Transformer {
     /// Native coordinates to longitude/latitude.
     pub fn to_lonlat(&self, c: Coord) -> Option<Coord> {
         let out = self.to_lonlat_unnoted(c);
-        self.converted();
+        if out.is_some() {
+            self.converted();
+        }
         out
     }
 
