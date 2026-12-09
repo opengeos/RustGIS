@@ -795,7 +795,8 @@ that needs it left out.
   so asking for the same address again costs nothing (a POST's are not: see
   [below](#sending-a-request-body-post)). Each plugin has answers of its own: one
   never reads what another fetched. Errors are kept for 30 seconds,
-  so every command waiting for an address sees its error; after that it is fetched again.
+  so every command waiting for an address sees its error; after that it is fetched again (a POST's
+  error is kept longer, for its own command: see below).
 - On the desktop and the command line the request waits for the answer: at most 20 seconds for
   one, and 60 seconds for all the fetches of one plugin call. A call makes at most 64 fetches. In
   a command the desktop app runs (from its button, panel or menu), one that asks for more than
@@ -885,7 +886,7 @@ RustGIS 0.11.0, as the keys above: earlier versions ignore them and send a GET.
   is followed: one is an error (`http status: 302` on the desktop and the command line), so the
   body never reaches another address. In the web app the server must allow the request from web pages (CORS): the browser
   asks it first for the types other than a form's.
-- A POST is never answered from what was kept, nor is its error: each one is sent, two alike in
+- A new command run's POST is never answered from what was kept, nor is its error: each one is sent, two alike in
   one call too, since it may change something on the server. In the web app (and for one over
   2 MiB in a command the desktop app runs) it answers `{"pending": true, "url"}` as a GET does,
   and the command's next runs get its answer without sending it again; the same command run again
@@ -895,7 +896,10 @@ RustGIS 0.11.0, as the keys above: earlier versions ignore them and send a GET.
   differs is sent too, and the command runs again for it. If a POST's answer hasn't come in
   2 minutes, or was dropped before the command ran again, the next run gets an error saying so
   instead of sending it again, however long it waited (RustGIS remembers the last 65,536 POSTs
-  sent while it runs).
+  sent while it runs); asked for again in that run, it is refused again, and so are the same
+  POSTs after it in that run. A POST's error is kept
+  for those next runs as long as an answer is, so a command that tried it again after the error
+  reads both again while that error is kept; once it is dropped, the retry is refused too.
 
 ```rust
 let answer = host::call("host.fetch", json!({
