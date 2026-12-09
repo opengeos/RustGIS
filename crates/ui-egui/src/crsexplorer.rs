@@ -1774,7 +1774,7 @@ mod tests {
     #[test]
     fn use_is_shown_off_for_a_system_a_map_cannot_be_drawn_in() {
         use egui_kittest::kittest::{NodeT, Queryable};
-        let mut h = window_on("map", Offer::Map, "EPSG:4326", vec2(1400.0, 900.0));
+        let mut h = window_on("startProjection", Offer::Map, "EPSG:4326", vec2(1400.0, 900.0));
         h.run_steps(4);
         assert!(h.get_by_label("Use EPSG:4326").accesskit_node().is_disabled(), "degrees can't be taken by the map");
     }
