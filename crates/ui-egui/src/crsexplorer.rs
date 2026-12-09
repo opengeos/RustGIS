@@ -95,7 +95,7 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
             let mut places: BTreeMap<String, (String, Vec<&'static Found>)> = BTreeMap::new();
             let mut none = Vec::new();
             for f in list {
-                let named = crs_search::places(f.area.as_deref().unwrap_or_default());
+                let named = crs_search::area_places(f.area.as_deref().unwrap_or_default());
                 if named.is_empty() {
                     none.push(*f);
                 }
@@ -110,7 +110,7 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
                     rows.extend(held.iter().map(|f| Row::System(f, 1)));
                 }
             }
-            if !none.is_empty() && group(&mut rows, "place:".into(), tl_raw!("No place").into(), 0, &none) {
+            if !none.is_empty() && group(&mut rows, "place:".into(), tl_raw!("Other areas").into(), 0, &none) {
                 rows.extend(none.iter().map(|f| Row::System(f, 1)));
             }
         }
@@ -1062,8 +1062,11 @@ mod tests {
         };
         assert!(under("Switzerland").contains(&"EPSG:2056"));
         assert!(under("Liechtenstein").contains(&"EPSG:2056"));
+        // The places in order, then «Other areas» last.
         let g = groups(&rows);
-        assert!(g.windows(2).all(|w| w[0].0.to_lowercase() <= w[1].0.to_lowercase()), "the places in order");
+        let places: Vec<_> = g.iter().filter(|g| g.0 != "Other areas").collect();
+        assert!(places.windows(2).all(|w| w[0].0.to_lowercase() <= w[1].0.to_lowercase()), "the places in order");
+        assert!(g.iter().position(|g| g.0 == "Other areas").is_none_or(|at| at == g.len() - 1), "and «Other areas» only last");
     }
 
     fn made(code: &str, area: Option<&str>) -> &'static Found {
@@ -1084,7 +1087,7 @@ mod tests {
         let rows = tree_rows(&list, View::ByPlace, &HashSet::new(), true);
         let g: Vec<_> = groups(&rows).iter().map(|g| (g.0.to_string(), g.1)).collect();
         // One header for `USA` and `usa`, with the first spelling; a place named twice counts once.
-        assert_eq!(g, [("Spain".to_string(), 2), ("USA".to_string(), 2), ("No place".to_string(), 1)]);
+        assert_eq!(g, [("Spain".to_string(), 2), ("USA".to_string(), 2), ("Other areas".to_string(), 1)]);
     }
 
     #[test]

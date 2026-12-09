@@ -1,7 +1,7 @@
 //! Finding a coordinate system by name or code in terrio-crs's catalog, for the coordinate system
 //! pickers: `lv95`, `switzerland`, `2056`, `EPSG:2056` and `epsg lv95` all find EPSG:2056.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// What a coordinate system found by [`search`] is.
@@ -117,7 +117,7 @@ fn words_of(text: &str) -> Vec<String> {
 /// until a part goes on with ` - `, whose own `;` list names places within it (`United States
 /// (USA) - Indiana - counties of Adams; …; Switzerland; …` is the United States only), as the
 /// registry spells them.
-pub fn places(area: &str) -> Vec<String> {
+fn places(area: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in area.split(';') {
         let (place, within) = match part.split_once(" - ") {
@@ -133,6 +133,53 @@ pub fn places(area: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Where a system is used, as names to group a catalog by: [`places`] where each is a place, a
+/// place cut from a description of it (`Canada between 66°W and 60°W` is `Canada`), or the pieces
+/// of a list of places each of which names a place somewhere else in the catalog (`Bahrain,
+/// Kuwait and Saudi Arabia`). A band of longitude (`Between 6°E and 12°E, northern hemisphere`)
+/// names none, so it is empty: about 500 systems would otherwise fall into groups
+/// named like the whole text of their areas. Not every list is split (one with a place that is
+/// named only inside lists stays whole, and is empty).
+pub fn area_places(area: &str) -> Vec<String> {
+    static KNOWN: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let is_place = |p: &str| !p.is_empty() && !p.contains([',', '°']) && !p.contains(". ");
+    let known = KNOWN.get_or_init(|| entries().iter().flat_map(|e| &e.places).map(String::as_str).filter(|p| is_place(p)).collect());
+    let mut out = Vec::new();
+    for place in places(area) {
+        let head = description_start(&place).map_or(place.as_str(), |at| &place[..at]).trim();
+        if is_place(&place) {
+            out.push(place);
+        } else if is_place(head) {
+            out.push(head.to_string());
+        } else {
+            let pieces: Vec<&str> =
+                place.split([',']).flat_map(|p| p.split(" and ")).map(|p| p.trim().trim_start_matches("and ").trim()).collect();
+            if pieces.len() > 1 && pieces.iter().all(|p| known.contains(p.to_lowercase().as_str())) {
+                out.extend(pieces.into_iter().map(str::to_string));
+            }
+        }
+    }
+    out
+}
+
+/// Where the description of a place begins in `text`: the first of these words after a space, as a
+/// whole word (`Canada between 66°W and 60°W` begins it at ` between`).
+fn description_start(text: &str) -> Option<usize> {
+    const WORDS: [&str; 8] = ["between", "west of", "east of", "north of", "south of", "onshore", "offshore", "including"];
+    // ASCII lower case keeps every byte where it was, so an index of one is an index of the other.
+    let lower = text.to_ascii_lowercase();
+    WORDS
+        .iter()
+        .filter_map(|w| {
+            lower
+                .match_indices(w)
+                .map(|(i, _)| i)
+                .find(|&i| i > 0 && lower.as_bytes()[i - 1] == b' ' && !lower[i + w.len()..].starts_with(|c: char| c.is_alphanumeric()))
+        })
+        .min()
+        .map(|i| i - 1)
 }
 
 /// How well `e` matches the query, lower first, and how many words were found only inside a word
@@ -288,6 +335,28 @@ pub fn name_of(code: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_description_is_cut_to_its_place_and_a_list_splits_only_into_known_places() {
+        assert_eq!(area_places("Liechtenstein; Switzerland."), ["Liechtenstein", "Switzerland"]);
+        assert_eq!(area_places("Canada between 66°W and 60°W onshore and offshore - New Brunswick, Quebec."), ["Canada"]);
+        assert_eq!(area_places("Norway including Svalbard south of 84°N between 30°E and 36°E, onshore and offshore."), ["Norway"]);
+        assert_eq!(area_places("Latin America between 108°W and 102°W, northern hemisphere, onshore and offshore."), ["Latin America"]);
+        assert!(area_places("Between 6°E and 12°E, northern hemisphere between equator and 84°N, onshore and offshore.").is_empty());
+        assert!(area_places("").is_empty());
+        // A list whose every piece names a place of its own somewhere else; «Taiwan, Republic of China» is not one.
+        assert_eq!(area_places("Bahrain, Kuwait and Saudi Arabia."), ["Bahrain", "Kuwait", "Saudi Arabia"]);
+        assert!(area_places("Taiwan, Republic of China - onshore - Taiwan Island.").is_empty());
+    }
+
+    #[test]
+    fn no_place_a_catalog_groups_by_is_a_description_or_a_list() {
+        for f in catalog() {
+            for p in area_places(f.area.as_deref().unwrap_or_default()) {
+                assert!(!p.is_empty() && !p.contains([',', '°']) && !p.contains(". "), "{}: {p:?}", f.code);
+            }
+        }
+    }
 
     #[test]
     fn a_system_is_found_by_its_code_and_by_words_of_its_name() {
