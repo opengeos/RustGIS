@@ -1102,8 +1102,8 @@ the Layers pane, it changes what that pane shows, not the layer, so it isn't a s
 
 On the **Style** tab, **Masking** shows a layer only inside another layer's polygons;
 **Display Filters** show different features at different scales (a SQL condition per scale
-range); **Aggregation** draws points as hexagon or square bins coloured by count, as a heat map, or
-near points as clusters.
+range); **Aggregation** draws points as hexagon or square bins coloured by count (the darkest for the most points a bin on the map holds),
+as a heat map, or near points as clusters.
 **Extrusion** raises polygons by a constant height or numeric field (in metres), multiplied by
 **Factor**, with **Face Culling**, **Lighting** and **Cast Shadow** controls. It draws in an
 oblique view on an untilted flat map and in perspective on a tilted map; the globe draws the
@@ -1289,9 +1289,28 @@ at the export's resolution; a PDF or SVG keeps the layer as vectors over one pic
 unless something else already makes the layer a picture there (a mask, for one). Features just
 outside the map's edge cast their shadows onto it, except a water layer's shore band and, in a PDF
 or SVG, what is drawn there as pixels (a shapeburst fill, a heat map); a heat map without the memory
-for its heat past the edge casts none from there, and says so, and a hexagon bin that reaches onto
-the map with all its points past the edge is left out, as without a shadow, and casts none. A tilted view's extrusions cast none (the frame says so). `layer.shadow` sets it (`dx`, `dy`, `blur`, `color`, `opacity`; `"off": true` removes it,
+for its heat past the edge casts none from there, and says so. A tilted view's extrusions cast none (the frame says so). When there
+isn't memory for the pictures a shadow is cast with, the layer is drawn without it, and the frame
+says so. These notices carry the loss code [`dropped.effect`](loss-codes.md#dropped.effect), so
+`rustgis-cli run --strict` stops at them unless `--allow dropped.effect` (or `dropped`) is given.
+`layer.shadow` sets it (`dx`, `dy`, `blur`, `color`, `opacity`; `"off": true` removes it,
 and clears one saved with a raster layer, which casts none).
+
+A feature layer can also have an **Outer Glow** (**Style › Drawing Effects › Outer Glow**): a soft
+halo round its features, widened by a **Spread** and softened by a **Blur** (both in points), with
+an **Opacity** and a **Colour** (white, at 90%, by default), so a small coloured symbol reads over
+any part of an aerial photo, or a line glows on a dark basemap. It is drawn just beneath the layer
+and over its drop shadow, each cast from the layer's own features, and everything said above of
+the shadow holds for it: labels cast none, the layer's transparency, blend and mask apply to it,
+a PDF or SVG keeps it as one more picture under the layer's vectors, and features just outside the
+map's edge cast theirs onto it. What is drawn at a quarter of full opacity or more is widened as
+an opaque feature is, and before the blur the glow under it is no stronger than it (the blur can
+then spread a stronger part's glow under it). Fainter parts (a fill under a quarter of full
+opacity, a line thinner than a quarter of a pixel) are blurred but not widened, and within the
+spread of a stronger part (a faint fill inside an opaque outline) the glow under them is as strong
+as round that part. When there isn't memory for one of them, the layer is drawn without both, and
+the frame says so, with the same [`dropped.effect`](loss-codes.md#dropped.effect) code. `layer.glow` sets it (`spread`, `blur`, `color`, `opacity`; `"off": true`
+removes it, and clears one saved with a raster layer, which casts none).
 
 ## Graphics
 

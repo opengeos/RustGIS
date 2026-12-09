@@ -247,6 +247,7 @@ layer.faces layer? culling? lighting?
 layer.fields layer?
 layer.fillLayers layer? value? index? other? fills
 layer.geocode table? layer? address provider? url? name? places?
+layer.glow layer? spread? blur? color? opacity? off?
 layer.group layer? group before?
 layer.groupClasses layer? values label?
 layer.indent layer?
@@ -359,7 +360,7 @@ map.selectTiles name? index? id?
 map.setBearing bearing by
 map.setPitch pitch by
 map.setScale scale
-map.setTiles name? index? id? visible? opacity? blend? resampling? move? to? rename? bands? range? dequantize? legend? hiddenLayers? singleImage? tileSize?
+map.setTiles name? index? id? visible? opacity? blend? resampling? move? to? rename? bands? range? dequantize? scaled? legend? hiddenLayers? singleImage? tileSize?
 map.terrain layer? tiles? encoding? exaggeration? block? water? off?
 map.thumbnail create? image? path? clear?
 map.tiles

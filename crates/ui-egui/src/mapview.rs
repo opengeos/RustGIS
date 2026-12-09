@@ -1028,11 +1028,19 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // A text selected on the map opens the Format pane (#516).
     crate::graphicformat::follow(app, ui.ctx());
     animate(app, ui);
-    // Side by side: the other map on the right, following this one when views are linked.
-    if let Some(other) = split_map(app).filter(|i| *i != app.session.project.active_map) {
+    // Side by side: the other map on the right, following this one when views are linked. In its
+    // window of its own, the active map has the room.
+    if let Some(other) = crate::splitwindow::other(app).filter(|_| !crate::splitwindow::detached(app)) {
         let full = ui.available_rect_before_wrap();
         let right = Rect::from_min_max(pos2(full.center().x + 1.0, full.min.y), full.max);
         split_view(app, ui, other, right, &t);
+        // Not in the touch interface, which has no such window.
+        if app.chrome.is_none()
+            && crate::splitwindow::corner_button(ui, right, tl!("Detach"), tl!("Show the second map in a window of its own"))
+            && let Err(why) = app.run("ui.splitView", json!({"window": true}))
+        {
+            app.session.notify(why, false);
+        }
         let mut left = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(full.min, pos2(full.center().x - 1.0, full.max.y))));
         main_view(app, &mut left, &t);
         ui.allocate_rect(full, Sense::hover());
@@ -1064,8 +1072,9 @@ fn animate(app: &mut RustGisApp, ui: &mut Ui) {
     ui.ctx().request_repaint();
 }
 
-/// The second map of a side-by-side view: drawn read-only at its own (or the linked) camera.
-fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &Tokens) {
+/// The second map of a side-by-side view: drawn read-only at its own (or the linked) camera, beside
+/// the active map or in its window.
+pub(crate) fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &Tokens) {
     let ppp = ui.ctx().pixels_per_point();
     rustgis_engine::render::rustgis_tiles::template::with_display_scale(ppp, || paint_split_view(app, ui, other, rect, t));
 }
@@ -7922,6 +7931,71 @@ mod tests {
         h.state_mut().ui.measurement_imperial = true;
         h.step();
         assert_eq!(crate::measure_units::parse_distance(&h.state().map.radius_text, true).unwrap(), Some(1000.0));
+    }
+
+    /// Steps frames until the read queue is idle, for a search that lands on the frame after its thread ends.
+    fn radius_search_settles(h: &mut egui_kittest::Harness<'_, RustGisApp>) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        h.step();
+        while crate::readjob::under_way(h.state()).is_some() {
+            assert!(std::time::Instant::now() < end, "the radius search never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the worker's completion is delivered by a real frame
+            h.step();
+        }
+    }
+
+    /// Select by Radius searches off the frame (#3241): by the drag and by the typed centre, Cancel keeps
+    /// the selection, a layer changed meanwhile refuses the result, and otherwise it lands.
+    #[test]
+    fn radius_selection_runs_off_the_frame_and_cancel_keeps_the_selection() {
+        for typed in [false, true] {
+            for outcome in ["land", "cancel", "stale"] {
+                let mut h = selection_harness();
+                h.state_mut().reads_off_frame = true;
+                h.state_mut().run("select.rows", json!({"layer": "Points", "rows": [3]})).unwrap();
+                h.state_mut().run("tool.set", json!({"tool": "selectRadius"})).unwrap();
+                let mark = h.state().session.notice_mark();
+                let label = format!("{typed} {outcome}");
+                if typed {
+                    h.state_mut().map.radius_text = "100 km".into();
+                    selection_click(&mut h, [0.5, 0.5]);
+                } else {
+                    let center = selection_screen(&h, [0.5, 0.5]);
+                    selection_pointer(&mut h, center, Some(true), egui::Modifiers::NONE);
+                    let end = selection_screen(&h, [1.5, 0.5]);
+                    selection_pointer(&mut h, end, None, egui::Modifiers::NONE);
+                    selection_pointer(&mut h, end, Some(false), egui::Modifiers::NONE);
+                }
+                // The search is under way, not done on the frame that asked for it.
+                assert!(crate::readjob::showing(h.state()), "{label}: no read under way");
+                assert_eq!(selection_rows(&h), vec![3], "{label}: selected on the frame");
+                let mut kept = vec![3];
+                match outcome {
+                    "cancel" => h.state().reads.cancel_for_tests(),
+                    "stale" => {
+                        let point = json!({"type": "Point", "coordinates": [0.5, 0.5]});
+                        h.state_mut().run("edit.addFeature", json!({"layer": "Points", "geometry": point})).unwrap();
+                        // The new feature is the selection now: the refused result leaves it.
+                        kept = selection_rows(&h);
+                    }
+                    _ => {}
+                }
+                radius_search_settles(&mut h);
+                let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+                let has = |text: &str| said.iter().any(|n| n.contains(text));
+                match outcome {
+                    "land" => assert_eq!(selection_rows(&h), vec![0], "{label}: {said:?}"),
+                    "cancel" => {
+                        assert_eq!(selection_rows(&h), kept, "{label}");
+                        assert!(has("Select by Radius was cancelled"), "{label}: {said:?}");
+                    }
+                    _ => {
+                        assert_eq!(selection_rows(&h), kept, "{label}");
+                        assert!(has("changed while Select by Radius searched"), "{label}: {said:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
