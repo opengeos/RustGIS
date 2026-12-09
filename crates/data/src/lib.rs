@@ -1548,7 +1548,8 @@ impl Dataset {
     /// `extent_from_lonlat`, it isn't refused. Empty when its system can't be converted, which
     /// longitude/latitude never fails to be (see [`Dataset::extent_to_lonlat`]).
     pub fn extent_from_lonlat(&self, e: &Extent) -> Extent {
-        match raster::Crs::LonLat.to(self.coord_crs()) {
+        // A box to ask with, not data placed: not a missing grid's loss.
+        match raster::Crs::LonLat.to(self.coord_crs()).map(raster::Reprojection::unnoted) {
             Ok(to) => to.extent(e),
             Err(_) => Extent::EMPTY,
         }

@@ -2619,8 +2619,9 @@ impl Transformer {
     }
 
     /// This transformer, its conversions not noted ([`take_converted`]): for one that measures
-    /// (an extent, a count) rather than placing the data a command makes or writes.
-    pub(crate) fn unnoted(mut self) -> Transformer {
+    /// (an extent, a count) or shows (a map's projection, which places the camera) rather than
+    /// placing the data a command makes or writes.
+    pub fn unnoted(mut self) -> Transformer {
         self.mark = None;
         self
     }

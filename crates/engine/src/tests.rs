@@ -8605,11 +8605,27 @@ fn a_missing_datum_grid_is_a_loss_of_each_command_converting_through_it() {
     s.run("map.zoomIn", &json!({})).unwrap();
     assert!(crate::cmd::share::map_png(&mut s, Some(200.0), Some(150.0), None).unwrap().len() > 100);
     s.run("map.zoomOut", &json!({})).unwrap();
+    assert_eq!(approximated(&s, mark), Vec::<String>::new());
+    // A map link reads a file, so its conversions would count, but placing the camera through the
+    // map's projection places no data.
+    let mark = s.notice_mark();
     s.run("map.goToLink", &json!({"url": "6/28/-81"})).unwrap();
     assert_eq!(approximated(&s, mark), Vec::<String>::new());
-    // What counts: data changed or written, not a view, though it reads a file (a map link).
-    for (id, counts) in [("share.exportLayer", true), ("gp.finish", true), ("map.zoomIn", false), ("map.goToLink", false)] {
+    // What counts: data changed, or files written or read; not a view.
+    for (id, counts) in [("share.exportLayer", true), ("gp.finish", true), ("map.package", true), ("map.zoomIn", false)] {
         assert_eq!(s.converts_data(id), counts, "{id}");
+    }
+    // A mobile package, simplified in longitude/latitude from data in NAD27: the loss again.
+    s.run("layer.addData", &json!({"path": dir.join("cities-0.gpkg").display().to_string(), "name": "nad27"})).unwrap();
+    for i in 0..2 {
+        let mark = s.notice_mark();
+        s.run(
+            "map.package",
+            &json!({"path": dir.join(format!("map-{i}.rgismpk")).display().to_string(), "mobile": true, "tolerance": 0.0001}),
+        )
+        .unwrap();
+        let said = approximated(&s, mark);
+        assert!(said.len() == 1 && said[0].ends_with("as said before"), "package {i}: {said:?}");
     }
     std::fs::remove_dir_all(&dir).ok();
 }

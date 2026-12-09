@@ -1087,8 +1087,8 @@ pub struct Session {
     /// yet, for [`Session::say_grid_notes`] to say in full without asking again
     /// ([`Session::note_grid_conversions`]).
     grid_approximated: Vec<(String, String)>,
-    /// How many systems said before the command converted through again, for the same notice.
-    grid_again: usize,
+    /// The systems said before that the command converted through again, for the same notice.
+    grid_again: Vec<String>,
     /// When the frame path last looked for missing datum grids ([`Session::say_grid_notes`]).
     grid_notes_checked: Option<web_time::Instant>,
     /// Whether a frame skipped those checks since they last ran, so what it found may wait to be
@@ -1727,7 +1727,7 @@ impl Session {
             crs_used_elsewhere: Vec::new(),
             crs_converted_elsewhere: Vec::new(),
             grid_approximated: Vec::new(),
-            grid_again: 0,
+            grid_again: Vec::new(),
             grid_notes_checked: None,
             frame_notes_owed: false,
             unplaced_checked: Default::default(),
@@ -3709,18 +3709,16 @@ impl Session {
     }
 
     /// Whether command `id` makes or changes data, whose coordinates a conversion places: one
-    /// that changes the project, an export or a raster command written in the background (run
-    /// here too), or a plugin's. Not the app's own (`ui.*`), nor one that only shows the map (a
-    /// zoom, a map link: they draw and move through the same conversions), even one that reads
-    /// a file.
+    /// that changes the project or writes or reads files (an export, a package), or a plugin's.
+    /// Not the app's own (`ui.*`), nor one that only shows the map (a zoom draws through the same
+    /// conversions). A conversion that only places the camera (the map's projection, a map
+    /// link's) or checks is left unnoted where it is made.
     pub(crate) fn converts_data(&self, id: &str) -> bool {
         if id.starts_with("ui.") {
             return false;
         }
         id.starts_with(rustgis_plugins::PREFIX)
-            || self.registry.get(id).is_some_and(|spec| {
-                spec.changes_project() || matches!(spec.off_the_window, OffTheWindow::Export { .. } | OffTheWindow::Raster { .. })
-            })
+            || self.registry.get(id).is_some_and(|spec| spec.changes_project() || spec.effects.contains(policy::Effect::Files))
     }
 
     /// Notes, for the [`Self::say_grid_notes`] that follows, the systems a command's data went
@@ -3730,17 +3728,15 @@ impl Session {
     /// grid (one may have arrived since), and those said before are counted in the same notice,
     /// so a command's own notices (Python's, MCP's, `--strict`) hold its loss, once.
     pub(crate) fn note_grid_conversions(&mut self, converted: &[(String, String)]) {
-        let mut again: Vec<&str> = Vec::new();
         for (def, label) in converted {
             if self.crs_notes_said.contains(def) {
-                if !again.contains(&def.as_str()) {
-                    again.push(def);
+                if !self.grid_again.contains(def) {
+                    self.grid_again.push(def.clone());
                 }
             } else if !self.grid_approximated.iter().any(|(d, _)| d == def) {
                 self.grid_approximated.push((def.clone(), label.clone()));
             }
         }
-        self.grid_again = again.len();
     }
 
     /// Says, once per system, that a coordinate system this project uses (a map's projection, a
@@ -3756,7 +3752,19 @@ impl Session {
         // Those a command's data went through that a missing grid placed then
         // ([`Self::note_grid_conversions`]): said without asking again.
         let approximated = std::mem::take(&mut self.grid_approximated);
-        let again = std::mem::take(&mut self.grid_again);
+        let again = std::mem::take(&mut self.grid_again).len();
+        // Each form a key of its own, to be translated whole.
+        let (also, short) = if again == 1 {
+            (
+                "{notice}; {count} coordinate system said before placed this data too",
+                "{count} coordinate system placed this data by a less accurate datum transformation, for want of a grid, as said before",
+            )
+        } else {
+            (
+                "{notice}; {count} coordinate systems said before placed this data too",
+                "{count} coordinate systems placed this data by a less accurate datum transformation, for want of a grid, as said before",
+            )
+        };
         used.extend(approximated.iter().cloned());
         // Each system once: this runs after every frame.
         let mut codes: Vec<&str> = Vec::new();
@@ -3853,24 +3861,12 @@ impl Session {
             let full: notice_text::NoticeText = format!("{}{tail}", grid_notes_text(labels.len(), &names_said(&labels))).into();
             let text = match again {
                 0 => full,
-                1 => notice_text::NoticeText::format(
-                    "{notice}; {count} coordinate system said before placed this data too",
-                    [("notice", full), ("count", again.to_string().into())],
-                ),
-                _ => notice_text::NoticeText::format(
-                    "{notice}; {count} coordinate systems said before placed this data too",
-                    [("notice", full), ("count", again.to_string().into())],
-                ),
+                _ => notice_text::NoticeText::format(also, [("notice", full), ("count", again.to_string().into())]),
             };
             self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
             self.crs_notes_said.extend(found.into_iter().map(|(def, _)| def));
         } else if again > 0 {
-            let key = if again == 1 {
-                "{count} coordinate system placed this data by a less accurate datum transformation, for want of a grid, as said before"
-            } else {
-                "{count} coordinate systems placed this data by a less accurate datum transformation, for want of a grid, as said before"
-            };
-            let text = notice_text::NoticeText::format(key, [("count", again.to_string().into())]);
+            let text = notice_text::NoticeText::format(short, [("count", again.to_string().into())]);
             self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
         }
         let (failed, shown) = rustgis_data::raster::crs::rebuild_failures_since(&mut self.rebuild_failures_seen);

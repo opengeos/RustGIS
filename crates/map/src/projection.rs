@@ -624,6 +624,10 @@ impl Projector {
             (None, Some(wkt)) => rustgis_data::raster::crs::transformer_of_wkt(wkt),
             (None, None) => rustgis_data::raster::crs::transformer_of(&def),
         }
+        // The map's own, which places the camera and what is shown, not data: its conversions
+        // aren't a command's missing-grid loss (data drawn or written into the map's system goes
+        // by a conversion of its own, which is).
+        .map(rustgis_data::raster::Transformer::unnoted)
         .map_err(|e| refusal(code, proj, &e))?;
         let params = t.params().cloned();
         let to_meter = params.as_ref().map_or(1.0, |p| p.to_meter);
