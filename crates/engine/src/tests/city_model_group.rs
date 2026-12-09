@@ -59,7 +59,8 @@ fn a_cityjson_model_of_several_layers_is_one_group() {
     assert_eq!(s.map().groups[0].id, r["group"].as_u64().unwrap() as u32);
     assert_eq!(s.map().layers.len(), 2);
     assert!(s.map().layers.iter().all(|l| s.map().group_of(l.id).is_some_and(|g| g.name == "town")));
-    // Top first, as the map draws them: the layer added last is on top.
+    // Top first, as the map draws them: the order the layers had loose, the last added on top (so
+    // that a polygon never covers the model's points).
     assert_eq!(members(&s, 0), ["town Road", "town Bridge"]);
 }
 
@@ -196,4 +197,80 @@ fn a_hidden_group_holds_both_layers_of_the_model() {
     add_text(&mut s, "town.city.json", &cityjson(&["Bridge", "Road"]));
     s.map_mut().groups[0].visible = false;
     assert_eq!(s.map().held_by_group(1.0).len(), 2);
+}
+
+fn model_file(tag: &str, name: &str, text: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("rustgis-citygroup-{}-{tag}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path.display().to_string()
+}
+
+#[test]
+fn a_model_with_one_drawn_layer_and_one_without_geometry_is_loose_and_keeps_the_name() {
+    let mut model: Value = serde_json::from_str(&cityjson(&["Bridge", "Road"])).unwrap();
+    model["CityObjects"]["o1"].as_object_mut().unwrap().remove("geometry");
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataText", &json!({"fileName": "m.city.json", "text": model.to_string(), "name": "Centre"})).unwrap();
+    assert!(s.map().groups.is_empty(), "one layer is drawn: {:?}", s.map().groups);
+}
+
+#[test]
+fn a_model_by_path_with_or_without_a_crs_is_one_group() {
+    let file = model_file("path", "town.city.json", &cityjson(&["Bridge", "Road"]));
+    for params in [json!({"path": file}), json!({"path": file, "crs": "EPSG:4326"}), json!({"path": file, "stream": false})] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &params).unwrap();
+        assert_eq!(s.map().groups.len(), 1, "{params}");
+        assert_eq!(s.map().groups[0].name, "town");
+    }
+    drop_zip(&file);
+}
+
+#[test]
+fn a_json_named_model_with_a_crs_and_a_citygml_in_an_xml_file_are_one_group() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataText", &json!({"fileName": "town.json", "text": cityjson(&["Bridge", "Road"]), "crs": "EPSG:4326"})).unwrap();
+    assert_eq!(s.map().groups.len(), 1);
+    assert_eq!(s.map().groups[0].name, "town");
+    let mut s = Session::new(Project::default());
+    add_text(&mut s, "town.xml", &citygml());
+    assert_eq!(s.map().groups.len(), 1);
+}
+
+#[test]
+fn a_name_goes_to_the_first_layer_in_a_zip_and_to_the_layer_picked() {
+    let path = zip("named", &[("d/m.city.json", cityjson(&["Bridge", "Road"]))]);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path, "name": "Centre"})).unwrap();
+    assert_eq!(s.map().groups[0].name, "m", "the zip's group is named by the model");
+    assert!(s.map().layer_by_name("Centre").is_some());
+    drop_zip(&path);
+    let mut s = Session::new(Project::default());
+    s.run(
+        "layer.addDataText",
+        &json!({"fileName": "m.city.json", "text": cityjson(&["Bridge", "Road"]), "layer": "Road", "name": "Centre"}),
+    )
+    .unwrap();
+    assert!(s.map().groups.is_empty() && s.map().layer_by_name("Centre").is_some());
+}
+
+#[test]
+fn other_files_of_several_layers_stay_ungrouped() {
+    let gpx = r#"<gpx version="1.1"><wpt lat="1" lon="1"><name>a</name></wpt><rte><name>r</name><rtept lat="1" lon="1"/><rtept lat="2" lon="2"/></rte></gpx>"#;
+    let mut s = Session::new(Project::default());
+    add_text(&mut s, "walk.gpx", gpx);
+    assert!(s.map().layers.len() >= 2 && s.map().groups.is_empty());
+}
+
+#[test]
+fn the_result_names_the_group_and_redo_brings_it_back() {
+    let mut s = Session::new(Project::default());
+    let r = add_text(&mut s, "town.city.json", &cityjson(&["Bridge", "Road"]));
+    assert_eq!(r["groups"], json!([r["group"]]));
+    s.run("edit.undo", &Value::Null).unwrap();
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(s.map().groups.len(), 1);
+    assert_eq!(s.map().groups[0].children.len(), 2);
 }
