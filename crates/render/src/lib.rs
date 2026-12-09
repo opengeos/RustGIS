@@ -1719,7 +1719,7 @@ impl Ctx<'_> {
     /// A point's marks, or its marker turned ([`point_marks::draw`]), unless it lies off the picture.
     fn marks(&self, pm: &mut Canvas, c: Coord, s: &Symbol, strokes: &[LineStroke], turn: f32, halo: Option<Rgba>) {
         let (x, y) = self.px(c);
-        let reach = (point_marks::reach(s, strokes) + 4.0) * self.ppp;
+        let reach = (point_marks::reach_turned(s, strokes, turn) + 4.0) * self.ppp;
         if !(x.is_finite() && y.is_finite()) || off_the_map(pm, f64::from(x), f64::from(y), f64::from(reach)) {
             return;
         }
@@ -5844,7 +5844,8 @@ fn render_frame_attempt(
     let mut captured_alone: Option<(usize, frame_cache::Alone)> = None;
     // A layer drawn without its drop shadow, as the pictures it needs couldn't be had: the frame
     // isn't kept, so the next one draws the layer again, with its shadow once they can be. Nor is
-    // one with a line that left marks out (#4079): a frame drawn from it wouldn't say so.
+    // one with a line that left marks out (#4079), or a layer drawn partly out of its symbol
+    // levels: a frame drawn from it wouldn't say so.
     let mut shadow_left_out = false;
     // The label candidates each layer drawn gives the frame, kept for the next (see `frame_cache`).
     let mut layer_labels: frame_cache::LayerLabels = Vec::new();
@@ -7209,7 +7210,7 @@ fn render_frame_attempt(
                                 _ => {
                                     let marks = styler.marks(row, strokes);
                                     match sym.marker {
-                                        _ if !marks.is_empty() => point_marks::reach(&sym, &marks),
+                                        _ if !marks.is_empty() => point_marks::reach_turned(&sym, &marks, styler.marker_turn(row)),
                                         Marker::Picture(_) => sym.size * marker_reach(sym.marker),
                                         _ => return false,
                                     }
@@ -7355,6 +7356,8 @@ fn render_frame_attempt(
                     }
                     if levels_past {
                         approximations::levels_past_memory(&layer.name);
+                        // Nor kept so: a frame drawn from it wouldn't say it (as #4079).
+                        shadow_left_out = true;
                     }
                     // A second batch of a layer read in place that draws in levels: its levels went
                     // down after the first batch's, all of them.
@@ -7362,6 +7365,7 @@ fn render_frame_attempt(
                         level_batches.set(level_batches.get() + 1);
                         if level_batches.get() > 1 {
                             approximations::levels_by_batch(&layer.name);
+                            shadow_left_out = true;
                         }
                     }
                     // A feature that left marks out at any of its levels: counted once.
@@ -7419,6 +7423,7 @@ fn render_frame_attempt(
                     // With levels on, their marks draw a point at a time: said where one of them has marks.
                     if layer.stroke_levels && displaced_marked.borrow().iter().any(|r| displaced_rows.binary_search(r).is_ok()) {
                         approximations::displaced_marks_unlevelled(&layer.name);
+                        shadow_left_out = true;
                     }
                     // The layer's diagrams over them.
                     if let Some(sheet) = extruded_charts.take() {

@@ -347,7 +347,7 @@ pub(crate) struct DisplacedGroups {
     /// its style (in `styles`) and whether it is selected. 12 bytes a point; a style is kept once
     /// for points that share one of the latest few kept ([`DISPLACED_STYLE_LOOKBACK`]).
     points: Vec<(u32, u32, bool)>,
-    /// The points' styles: symbol, marks, turn (radians) and the size laid out by (points).
+    /// The points' styles: symbol, marks, turn (degrees clockwise) and the size laid out by (points).
     styles: Vec<(Symbol, Vec<LineStroke>, f32, f32)>,
     /// The largest size laid out by of all `styles`, and how far any one's marks reach beyond its
     /// place (points): kept as styles are added, so a frame needn't go over them all.
@@ -427,7 +427,7 @@ impl DisplacedGroups {
                 Some(i) => from + i,
                 None => {
                     self.largest = self.largest.max(f64::from(st.3).max(0.0));
-                    self.marks = self.marks.max(crate::point_marks::reach(&st.0, &st.1));
+                    self.marks = self.marks.max(crate::point_marks::reach_turned(&st.0, &st.1, st.2));
                     self.styles.push(st);
                     self.styles.len() - 1
                 }
