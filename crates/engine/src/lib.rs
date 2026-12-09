@@ -3718,7 +3718,9 @@ impl Session {
             return false;
         }
         id.starts_with(rustgis_plugins::PREFIX)
-            || self.registry.get(id).is_some_and(|spec| spec.changes_project() || spec.effects.contains(policy::Effect::Files))
+            || self.registry.get(id).is_some_and(|spec| {
+                spec.changes_project() || spec.effects.contains(policy::Effect::Files) || spec.effects.contains(policy::Effect::Replaces)
+            })
     }
 
     /// Notes, for the [`Self::say_grid_notes`] that follows, the systems a command's data went
