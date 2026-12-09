@@ -750,6 +750,21 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 - **Side by Side** shows a second project map beside the active one (add another map first);
   **Link Views** keeps maps at the same place and scale, and **Link Cursors** marks the
   pointer's place on the other map.
+- **Detach**, at the top right of the second map, moves it to a window of its own, for a second
+  monitor: a system window on the desktop, a window inside the app in the browser. The active map
+  then has the whole view. It is the same second map, drawn as beside the active one: read-only,
+  following **Link Views**, with the **Link Cursors** mark. You can't pan, zoom or turn it in its
+  window; a 3D view is not offered there. **Attach**, at the top right of the window, or closing
+  the window, puts it back beside the active one. `ui.splitView {"window": true}` (with `"map"`
+  to pick the map) shows the second map in its window, and `{"window": false}` beside the active
+  one; without `"window"`, `ui.splitView` turns the side-by-side view on or off as before. With
+  `"window"`, the active map is refused as the second one. Turned
+  off while in its window, the second map goes back to its window the next time it is shown.
+  While the File menu is open, the window is hidden. Whether the second map is in its window, and
+  where that desktop window was and how large, are kept in your settings, not in the project; a
+  window whose place is off every monitor opens over the main window. Showing the second map again,
+  or another one, while it is in its window brings the window forward. The touch interface has no
+  such window, nor its Detach.
 - **Browser View** shows the project's maps, layouts, tables, styles, tasks, models, folders and
   offline areas as cards (double-click to open); **Item Pop-ups** add hover details.
 - **Pane Sets** (View › Workspace) save the left pane, open right-hand pane tabs, active pane
