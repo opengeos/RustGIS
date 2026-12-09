@@ -477,13 +477,20 @@ mod tests {
         assert_eq!(description_start("Cocos (Keeling) Islands"), None);
         assert_eq!(parts("A (b; c) d; e", ';'), ["A (b; c) d", " e"]);
         assert_eq!(parts("A (b, c) d, e", ','), ["A (b, c) d", " e"]);
-        // Nested parentheses cost one pass, not one level of recursion each.
+    }
+
+    #[test]
+    fn nested_parentheses_cost_one_pass_not_one_level_of_recursion_each() {
         let deep = "a (".repeat(1_000_000);
         let started = std::time::Instant::now();
         assert_eq!(description_start(&deep), None);
         assert!(area_places(&deep).is_empty());
         // Linear: milliseconds. Scanning to the next `)` from every `(` is ~3 TB here, minutes.
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_search_keeps_reading_every_semicolon_so_a_country_typed_still_ranks() {
         // The search keeps reading every `;`, so a country typed still ranks: `bonaire` is a place of this area.
         let places = places("South America (Aruba; Bonaire; Venezuela) between 72°W and 66°W, onshore.");
         assert!(places.iter().any(|p| p == "Bonaire"), "{places:?}");

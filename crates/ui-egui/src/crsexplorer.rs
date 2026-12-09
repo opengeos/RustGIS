@@ -813,13 +813,16 @@ fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, height: 
         ui.allocate_ui_with_layout(vec2(width, height), egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
             let mark = if *open { "▾" } else { "▸" };
             let count = count.to_string();
-            let text =
-                egui::RichText::new(crate::i18n::fmt("{mark} {label}  ({count})", &[("mark", mark), ("label", label), ("count", &count)]))
-                    .strong();
-            let header = egui::Button::new(text).frame(false).truncate().min_size(vec2(ui.available_width(), height));
-            let header = ui.push_id(id, |ui| ui.add(header)).inner;
-            // Open or closed is said to a screen reader, not only drawn as a glyph.
-            ui.ctx().accesskit_node_builder(header.id, |node| node.set_expanded(*open));
+            let text = egui::RichText::new(crate::i18n::fmt("{mark} {label}", &[("mark", mark), ("label", label)])).strong();
+            // The count has its own place at the right, so a long name truncates alone and never hides it.
+            let shown = egui::Button::new(text).right_text(format!("({count})")).frame(false).truncate();
+            let header = ui.push_id(id, |ui| ui.add(shown.min_size(vec2(ui.available_width(), height)))).inner;
+            // A screen reader hears the name and the count, not the glyph, and whether the group is open.
+            let name = crate::i18n::fmt("{label}  ({count})", &[("label", label), ("count", &count)]);
+            ui.ctx().accesskit_node_builder(header.id, |node| {
+                node.set_label(name);
+                node.set_expanded(*open);
+            });
             // While searching every group is open: a click changes nothing.
             if all_open {
                 header.on_hover_text(tl!("Every group stays open while you search"));
@@ -1158,10 +1161,10 @@ mod tests {
         h.run_steps(4);
         h.get_by_label("By type").click();
         h.run_steps(4);
-        h.get_by_label_contains("▸ Projected").click();
+        h.get_by_label_contains("Projected  (").click();
         h.run_steps(4);
         assert!(load(&h.ctx).open_groups.contains("type:projected"));
-        h.get_by_label_contains("▾ Projected").click();
+        h.get_by_label_contains("Projected  (").click();
         h.run_steps(4);
         assert!(load(&h.ctx).open_groups.is_empty());
         // While searching every group is open and a click changes nothing.
@@ -1169,7 +1172,7 @@ mod tests {
         h.run_steps(2);
         h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").type_text("lv95");
         h.run_steps(3);
-        h.get_by_label_contains("▾ Projected").click();
+        h.get_by_label_contains("Projected  (").click();
         h.run_steps(3);
         assert!(load(&h.ctx).open_groups.is_empty());
     }
