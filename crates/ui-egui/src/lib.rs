@@ -10658,6 +10658,11 @@ mod record_tests {
         app.add_url(&p, None, None).unwrap();
         assert_eq!(app.ui.table_reads.len(), 1);
         assert_eq!(app.ui.table_reads[0].params["anonymous"], true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.ui.table_reads[0].slot.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for area read worker");
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: wait for area read worker to finish before releasing fetcher lock
+        }
     }
 
     /// `ui.addUrl` with `"bbox"`: a slow server doesn't hold the

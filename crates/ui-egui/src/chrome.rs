@@ -903,7 +903,7 @@ fn downloads_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// rows. The spinner shows work while its total is unknown.
 fn download_row(ui: &mut Ui, t: &Tokens, size: StripSize, d: &crate::UnderWay, cancel: &mut Option<u64>) {
     let hint = tl!("Stop this download; nothing is added");
-    if size.cancel_first(ui, true) || !size.finger && ui.small_button(tl!("Cancel")).on_hover_text(hint).clicked() {
+    if size.cancel_first(ui, true) || (!size.finger && ui.small_button(tl!("Cancel")).on_hover_text(hint).clicked()) {
         *cancel = Some(d.id);
     }
     let received = d.progress.as_ref().map_or(0, |p| p.received());

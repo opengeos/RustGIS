@@ -926,7 +926,7 @@ impl FgbSource {
 /// ([`super::unlocated_area_note`]); the rest go unseen. A file read without its index counts all.
 fn unindexed_rows_note(mut batch: Batch) -> Batch {
     batch.notes.push(crate::loss::Note::plain(
-        "rows without a location are found only where the file's spatial index places them, so any it places outside the area were left out uncounted"
+        "rows without a location are found only where the file's spatial index places them, so any it places outside the area may have been left out uncounted"
             .to_string(),
     ));
     batch
