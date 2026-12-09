@@ -497,3 +497,25 @@ fn a_query_changed_while_the_count_ran_is_refused() {
     let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
     assert_eq!(said, ["pts: the statistics of 'v' leave out the 1 feature(s) its definition query hides"]);
 }
+
+/// The definition query is matched inside the count, so its walk over the rows it hides reports
+/// progress and looks at Cancel too, and no list of the rows it keeps is made first.
+#[test]
+fn the_query_is_matched_within_the_counts_progress_and_cancel() {
+    use crate::cmd::reads::read_ahead;
+    use rustgis_analysis::control::Control;
+    // 3,000 rows, the first 2,000 hidden: the count's second look at Cancel (row 1,024) falls among
+    // the hidden rows, so a Cancel there stops the query's walk. Matched before the count, the
+    // query would leave 1,000 rows and a single look, and the count would finish.
+    let rows: Vec<Vec<V>> = (0..3000).map(|i| vec![V::Int(i)]).collect();
+    let mut s = layer_of("w", vec![Field::new("n", FieldType::Integer)], rows);
+    s.run("layer.definitionQuery", &json!({"layer": "w", "where": "n >= 2000"})).unwrap();
+    let control = Control::cancelled_at_look(2);
+    let e = read_ahead(&mut s, "table.statistics", &json!({"layer": "w", "field": "n"})).unwrap().run(&control).err();
+    assert_eq!(e.as_deref(), Some("Column Statistics was cancelled 34% of the way through its current step"));
+    let mut s = stations();
+    s.run("layer.definitionQuery", &json!({"layer": "pts", "where": "days >= 183"})).unwrap();
+    let control = Control::stoppable();
+    read_ahead(&mut s, "table.statistics", &json!({"layer": "pts", "field": "v"})).unwrap().run(&control).unwrap();
+    assert_eq!(control.progress(), Some((4, 4)), "every row walked, the hidden one included");
+}

@@ -298,60 +298,31 @@ struct Done {
     query_error: Option<String>,
 }
 
-/// The rows to count: the selected ones (sorted, once each) or all of them, less those the layer's
-/// definition query hides, through the path the tools take a layer by
-/// ([`rustgis_map::Layer::resolve_rows`], #1995). `None` is every row. With it, how many the query
-/// left out, whether a query applied, and why one that doesn't read was not applied. The query is
-/// one pass over the rows that doesn't look at Cancel, as for the tools.
-struct Kept {
-    rows: Option<Vec<usize>>,
-    hidden: usize,
-    filtered: bool,
-    query_error: Option<String>,
-}
-
-fn kept(ds: &Dataset, t: &Target) -> Result<Kept, String> {
-    use rustgis_map::rows::{Policy, Rows};
-    let picked = t.selected.then(|| covered(ds, &t.rows));
-    let before = picked.as_ref().map_or(ds.features.len(), Vec::len);
-    // A layer of the rows alone, as Generate Embeddings reads one off the window's thread: the
-    // features are shared with the layer, not copied.
-    let mut read = rustgis_map::Layer::new(t.id, ds.clone());
-    read.definition_query = t.query.clone();
-    let resolved = read.resolve_rows(ds, Policy::Query, picked.as_deref())?;
-    let filtered = resolved.query_error.is_none() && t.query.as_deref().is_some_and(|q| !q.trim().is_empty());
-    let rows = match resolved.rows {
-        Rows::All => None,
-        Rows::Subset(rows) => Some(rows),
-    };
-    let hidden = before.saturating_sub(rows.as_ref().map_or(before, Vec::len));
-    Ok(Kept { rows, hidden, filtered, query_error: resolved.query_error })
-}
-
 /// Counts column `t.column` of `ds` over its rows, looking at Cancel as it goes (see
 /// [`rustgis_data::progress`]).
+///
+/// The rows are the selected ones (sorted, once each) or all of them, less those the layer's
+/// definition query hides (#1995). The query is compiled once and matched row by row in the count's
+/// own loop, with the matcher the tools' [`rustgis_map::Layer::resolve_rows`] uses, so no list of
+/// the kept rows is made and Cancel is looked at through the query too. A query that doesn't read is not
+/// applied, as on the map and in the tools; why is returned for a notice.
 fn gather(ds: &Dataset, t: &Target) -> Result<Done, String> {
     let cancelled = |_| "the column statistics were cancelled".to_string();
     let fi = t.column;
     let f = ds.fields.get(fi).ok_or_else(|| format!("{}: no column {fi}", t.layer))?;
-    let Kept { rows: picked, hidden, filtered, query_error } = kept(ds, t)?;
-    let rows = picked.as_ref().map_or(ds.features.len(), Vec::len);
-    let rows_at = |i: usize| match &picked {
-        Some(picked) => picked.get(i).copied(),
-        None => Some(i),
+    let picked = if t.selected { covered(ds, &t.rows) } else { Vec::new() };
+    let rows = if t.selected { picked.len() } else { ds.features.len() };
+    let rows_at = |i: usize| if t.selected { picked.get(i).copied() } else { Some(i) };
+    let (query, query_error) = match rustgis_data::rows::Query::compile(t.query.as_deref(), ds) {
+        Ok(query) if query.is_filtered() => (Some(query), None),
+        Ok(_) => (None, None),
+        Err(error) => (None, Some(error)),
     };
-    let mut out = json!({
-        "layer": t.layer, "layerId": t.id, "field": f.name, "index": fi, "selected": t.selected, "rows": rows,
-        "definitionQuery": filtered, "hiddenByQuery": hidden,
-    });
+    let env = rustgis_data::query::Env::default();
+    let shown = |r: usize| query.as_ref().is_none_or(|q| q.matches(ds, r, &env));
+    let mut hidden = 0usize;
+    let mut out = json!({"layer": t.layer, "layerId": t.id, "field": f.name, "index": fi, "selected": t.selected});
     let mut notices = Vec::new();
-    if hidden > 0 {
-        let of = if t.selected { "selected feature(s)" } else { "feature(s)" };
-        notices.push(Note::plain(format!(
-            "{}: the statistics of '{}' leave out the {hidden} {of} its definition query hides",
-            t.layer, f.name
-        )));
-    }
     let map = out.as_object_mut().ok_or("no answer")?;
     rustgis_data::progress::begin(rows);
     if f.ty.is_numeric() {
@@ -361,6 +332,10 @@ fn gather(ds: &Dataset, t: &Target) -> Result<Done, String> {
                 rustgis_data::progress::step((rows - i).min(1024)).map_err(cancelled)?;
             }
             let Some(r) = rows_at(i) else { continue };
+            if !shown(r) {
+                hidden += 1;
+                continue;
+            }
             match ds.value(r, fi) {
                 Cell::Null => n.nulls += 1,
                 v if is_empty_text(v) => n.nulls += 1,
@@ -456,6 +431,10 @@ fn gather(ds: &Dataset, t: &Target) -> Result<Done, String> {
                 rustgis_data::progress::step((rows - i).min(1024)).map_err(cancelled)?;
             }
             let Some(r) = rows_at(i) else { continue };
+            if !shown(r) {
+                hidden += 1;
+                continue;
+            }
             let v = ds.value(r, fi);
             if v.is_null() || is_empty_text(v) {
                 t2.nulls += 1;
@@ -530,6 +509,16 @@ fn gather(ds: &Dataset, t: &Target) -> Result<Done, String> {
         }
         map.insert("min".into(), json!(min));
         map.insert("max".into(), json!(max));
+    }
+    map.insert("rows".into(), json!(rows - hidden));
+    map.insert("definitionQuery".into(), json!(query.is_some()));
+    map.insert("hiddenByQuery".into(), json!(hidden));
+    if hidden > 0 {
+        let of = if t.selected { "selected feature(s)" } else { "feature(s)" };
+        notices.insert(
+            0,
+            Note::plain(format!("{}: the statistics of '{}' leave out the {hidden} {of} its definition query hides", t.layer, f.name)),
+        );
     }
     Ok(Done { answer: out, notices, query_error })
 }
