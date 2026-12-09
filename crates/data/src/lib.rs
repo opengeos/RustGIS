@@ -1912,12 +1912,7 @@ impl AreaAmbiguity {
 
     /// The message [`Dataset::ambiguous_area_message`] gives for what was counted, if any.
     pub(crate) fn message(&self) -> Option<String> {
-        let (rings, features) = (self.rings, self.features);
-        let ambiguous = (rings > 0).then(|| {
-            format!(
-                "area is ambiguous for {rings} ring(s) in {features} feature(s): a ring through both poles winds beyond one whole surface"
-            )
-        });
+        let ambiguous = geometry::ambiguous_area_counted(self.rings, self.features);
         let unplaced = (self.unplaced > 0).then(|| {
             format!("area can't be measured for {} feature(s) with a place that can't be given in longitude/latitude", self.unplaced)
         });

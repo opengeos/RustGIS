@@ -4942,7 +4942,9 @@ impl RustGisApp {
         }
         // A task is saved with the project and shared as a file: a command holding a password,
         // key or token (a database connection, a signed address) isn't recorded.
-        if rustgis_engine::sources::holds_secret(params) {
+        // An area read's filter naming a password's field compares it with what may be one.
+        let private_filter = id == "layer.addUrl" && params.get("where").is_some_and(rustgis_engine::sources::private_filter);
+        if private_filter || rustgis_engine::sources::holds_secret(params) {
             let text = crate::i18n::fmt(
                 "{command} isn't recorded: its parameters may hold a password, key or token (one is named like it, an address carries one, or they nest too deep to check), and a task would keep it.",
                 &[("command", tl_raw!(spec.label))],
@@ -7331,7 +7333,7 @@ impl RustGisApp {
                 q["request"] = number.clone();
             }
             for k in ["service", "coverage", "anonymous"] {
-                if p.get(k).and_then(Value::as_bool) == Some(true) {
+                if p.get(k).and_then(rustgis_engine::cmd::bool_value) == Some(true) {
                     q[k] = json!(true);
                 }
             }
@@ -10634,6 +10636,27 @@ mod record_tests {
         let step = &steps[0];
         assert_eq!(step.command, "layer.addUrl");
         assert_eq!(step.params, params);
+        // A filter naming a password's field isn't recorded: the step is left out whole.
+        let private = json!({"url": url, "bbox": [1, 2, 3, 4], "where": "\"Password\" = 'fixture'", "name": "Private"});
+        let mut rows = Dataset::new("areas", GeometryType::Point, vec![Field::new("Password", FieldType::Text)]);
+        rows.push(Some(Geometry::Point(Coord::new(2.0, 3.0))), vec![Value::Text("fixture".into())]);
+        let mark = app.session.notice_mark();
+        let id = app.session.download_started();
+        app.add_landed_read(crate::serviceui::Landed { id, url: url.into(), params: private, origin: None }, rows, ReadReport::default());
+        assert!(app.session.map().layer_by_name("Private").is_some());
+        assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1);
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("isn't recorded")));
+    }
+
+    /// An area read asked anonymously in text (`"true"`, as the engine reads it) stays anonymous
+    /// through the read off the frame.
+    #[test]
+    fn a_vector_area_keeps_anonymous_given_as_text() {
+        let mut app = RustGisApp::with_sample();
+        let p = json!({"url": "http://127.0.0.1:1/roads.fgb", "bbox": [1, 2, 3, 4], "anonymous": "true"});
+        app.add_url(&p, None, None).unwrap();
+        assert_eq!(app.ui.table_reads.len(), 1);
+        assert_eq!(app.ui.table_reads[0].params["anonymous"], true);
     }
 
     /// `ui.addUrl` with `"bbox"`: a slow server doesn't hold the

@@ -937,13 +937,6 @@ fn area_budget() -> DataError {
 }
 
 impl FeatureSource for FgbSource {
-    fn read_complete_extent(&self, req: &Request) -> Result<Batch> {
-        match &self.input {
-            Input::Remote(file) if req.extent.is_some() && req.limit > 0 => self.read_remote(file, req, true, false, None),
-            _ => Err(DataError::Unsupported("a complete FlatGeobuf extent read without an indexed web source and a box".into())),
-        }
-    }
-
     fn read_url_area(&self, req: &Request, filter: Option<&super::AreaQuery>) -> Result<Batch> {
         let input = match &self.input {
             Input::Remote(file) => return self.read_remote(file, req, true, true, filter).map(unindexed_rows_note),

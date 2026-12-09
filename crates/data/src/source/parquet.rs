@@ -783,7 +783,10 @@ impl ParquetSource {
             return Err(DataError::Format("GeoParquet: a complete extent read needs source bounds and a positive feature limit".into()));
         }
         let checked = complete_extent || (req.extent.is_some() && native.is_none());
-        let area_too_large = || DataError::Format("GeoParquet: the requested area exceeds the read budget; use a smaller box".into());
+        // What to make smaller: Clip's area (which keeps rows without a location), or the box drawn.
+        let smaller = if keep_unlocated { "clip area" } else { "box" };
+        let area_too_large =
+            || DataError::Format(format!("GeoParquet: the requested area exceeds the read budget; use a smaller {smaller}"));
         let feature_budget = std::cell::LazyCell::new(super::read_budget::bytes);
         // Preserve ordinary candidate counts; a refused view needs a geometry scan to count.
         if limit == 0 && req.extent.is_some() && native.is_none() {
@@ -1096,7 +1099,7 @@ impl ParquetSource {
                     }
                     if complete_extent && sample.items.len() == limit {
                         return Err(DataError::Format(format!(
-                            "GeoParquet: the requested area exceeds the {limit} feature read limit; use a smaller box"
+                            "GeoParquet: the requested area exceeds the {limit} feature read limit; use a smaller {smaller}"
                         )));
                     }
                     super::add_unread_dates(&mut unread_dates, &unread);
@@ -1141,7 +1144,7 @@ impl ParquetSource {
                     let remaining = held_limit.checked_sub(reserved).ok_or_else(area_too_large)?;
                     budget.charge(slots, "attribute storage").map_err(|_| {
                         DataError::Format(format!(
-                            "GeoParquet: attribute storage exceeds the decoded-column budget in row group {g}; use a smaller box"
+                            "GeoParquet: attribute storage exceeds the decoded-column budget in row group {g}; use a smaller {smaller}"
                         ))
                     })?;
                     // Decoded text and its row copies are live together. Bound the text as it is
@@ -3575,7 +3578,7 @@ mod tests {
         let source: Arc<dyn FeatureSource> = Arc::new(ParquetSource::open_bytes(bytes, "points").unwrap());
         let req = Request { extent: Some(Extent::new(0.5, 0.5, 2.5, 2.5)), limit: 1, own: None };
         let error = source.read_complete_extent(&req).unwrap_err().to_string();
-        assert!(error.contains("exceeds the 1 feature read limit"), "{error}");
+        assert!(error.contains("exceeds the 1 feature read limit; use a smaller clip area"), "{error}");
         let (dataset, report) = super::super::materialize_extent(&source, &req).unwrap();
         assert_eq!(dataset.features.rows().map(|row| row.id()).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(report.skipped, 0);

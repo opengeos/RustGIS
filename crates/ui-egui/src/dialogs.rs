@@ -91,6 +91,8 @@ pub struct Dialogs {
     pub a: String,
     pub b: String,
     pub c: String,
+    /// Add Data From URL: the area of a vector file to read, as typed (empty for the whole file).
+    pub area: String,
     /// Go To XY: the system its X and Y are in: empty for degrees, `map` for the map's own, or a
     /// layer's name for the system it was read in.
     pub xy_system: String,
@@ -2448,7 +2450,7 @@ fn add_url(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         ui.end_row();
         if vector {
             let input_label = ui.label(tl!("Area (optional)"));
-            ui.add(egui::TextEdit::singleline(&mut app.dialogs.b).hint_text(tl!("min x, min y, max x, max y")).desired_width(400.0))
+            ui.add(egui::TextEdit::singleline(&mut app.dialogs.area).hint_text(tl!("min x, min y, max x, max y")).desired_width(400.0))
                 .labelled_by(input_label.id)
                 .on_hover_text(tl!("Use the file's coordinate system. The layer will contain only features whose bounds meet this box."));
             ui.end_row();
@@ -2477,10 +2479,10 @@ fn add_url(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             return Err(tl!("Give the file's web address").to_string());
         }
         let mut p = json!({"url": url, "name": app.dialogs.a.trim()});
-        if vector && !app.dialogs.b.trim().is_empty() {
+        if vector && !app.dialogs.area.trim().is_empty() {
             let bbox = app
                 .dialogs
-                .b
+                .area
                 .split(',')
                 .map(|v| v.trim().parse::<f64>())
                 .collect::<Result<Vec<_>, _>>()

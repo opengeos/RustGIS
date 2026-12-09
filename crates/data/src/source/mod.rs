@@ -976,6 +976,13 @@ pub struct AreaQuery {
 
 impl AreaQuery {
     fn compile(src: &dyn FeatureSource, text: &str) -> Result<Self> {
+        // Rows are filtered before there is a layer to number them, and the file's order isn't
+        // the layer's: a row number here would pick other rows than on the layer.
+        if crate::query::reads_row_number(text) {
+            return Err(DataError::Format(
+                "an area filter runs before the layer has row numbers, so it can't use @row_number: filter on a field instead".into(),
+            ));
+        }
         let info = src.info();
         let mut schema = Dataset::new(info.name.clone(), info.geometry_type, info.fields.clone());
         schema.crs = info.coordinate_system();
@@ -1024,10 +1031,16 @@ pub fn read_downloaded_extent(url: &str, bytes: Vec<u8>, extent: Extent, filter:
     read_area_with_progress(crate::progress::current(), || {
         let name = url_name(url);
         let path = crate::login_address::inner(crate::s3_address::inner(url)).split(['?', '#']).next().unwrap_or(url);
-        if path.to_ascii_lowercase().ends_with(".fgb") {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".fgb") {
             read_area(&fgb::FgbSource::open_area_bytes(bytes, &name)?, extent, filter, false)
-        } else {
+        } else if lower.ends_with(".parquet") || lower.ends_with(".geoparquet") {
             read_area(&parquet::ParquetSource::open_bytes(bytes, &name)?, extent, filter, false)
+        } else {
+            Err(DataError::Unsupported(crate::diagnostics::message_with_address(
+                url,
+                "only FlatGeobuf and GeoParquet are read by area from an address",
+            )))
         }
     })
 }

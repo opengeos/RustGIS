@@ -2633,6 +2633,21 @@ fn vector_area_query_refuses_an_ambiguous_area_as_a_definition_query_does() {
 }
 
 #[test]
+fn vector_area_query_refuses_row_numbers_and_unknown_files() {
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("kind", FieldType::Integer)]);
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Int(1)]);
+    let bytes = fgb::write(&ds).unwrap();
+    let extent = Extent::new(0.0, 0.0, 2.0, 2.0);
+    let url = "https://test.example/numbered.fgb";
+    // The file's order isn't the layer's, and there is no layer yet to number.
+    let error = read_downloaded_extent(url, bytes.clone(), extent, Some("@row_number = 1")).unwrap_err().to_string();
+    assert!(error.contains("@row_number"), "{error}");
+    assert!(read_downloaded_extent(url, bytes.clone(), extent, Some("kind = 1")).is_ok());
+    let error = read_downloaded_extent("https://test.example/points.csv", bytes, extent, None).unwrap_err().to_string();
+    assert!(error.contains("only FlatGeobuf and GeoParquet"), "{error}");
+}
+
+#[test]
 fn vector_area_query_counts_only_matching_rows() {
     let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("kind", FieldType::Integer)]);
     for (x, kind) in [(1.0, 1), (2.0, 2), (3.0, 1)] {

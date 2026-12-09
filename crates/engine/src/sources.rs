@@ -989,8 +989,9 @@ fn private_source_filter(source: &Source) -> bool {
     source.extra.get("where").is_some_and(private_filter)
 }
 
-/// Whether a source's filter (`extra.where`) holds a secret or names a secret's field.
-fn private_filter(filter: &Value) -> bool {
+/// Whether a filter (a source's `extra.where`, an area read's `where`) holds a secret or names a
+/// secret's field.
+pub fn private_filter(filter: &Value) -> bool {
     holds_secret(filter) || filter.as_str().is_some_and(names_secret_field)
 }
 
