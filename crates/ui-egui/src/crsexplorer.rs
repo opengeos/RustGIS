@@ -2438,12 +2438,25 @@ mod tests {
 
     #[test]
     fn apply_and_cancel_stay_reachable_in_a_short_window() {
+        use egui_kittest::kittest::NodeT;
         use egui_kittest::kittest::Queryable;
         let mut h = map_window("mercator", vec2(1000.0, 360.0));
         search_map(&mut h, "robinson");
         h.get_by_label("Robinson").click();
         h.run_steps(3);
+        // The right pane scrolls: Apply is brought into view as assistive technology would, then it
+        // must be inside the window itself (not only the screen) before it is clicked.
+        let (node, tree) = h.get_by_label("Apply").accesskit_node().locate();
+        h.event(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::ScrollIntoView,
+            target_tree: tree,
+            target_node: node,
+            data: None,
+        }));
+        h.run_steps(3);
+        let window = h.ctx.memory(|m| m.area_rect(Id::unique("crs_explorer_window"))).expect("the window is drawn");
         let apply = h.get_by_label("Apply");
+        assert!(window.contains_rect(apply.rect()), "Apply {:?} is outside the window {window:?}", apply.rect());
         assert!(h.ctx.content_rect().contains_rect(apply.rect()), "Apply is outside the screen");
         apply.click();
         h.run_steps(3);
