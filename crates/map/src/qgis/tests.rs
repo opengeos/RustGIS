@@ -2483,6 +2483,8 @@ fn a_categorized_renderer_by_an_expression_classes_by_it() {
         other_fills: Vec::new(),
         expression: None,
         keep_order: false,
+        off: Default::default(),
+        other_off: false,
     };
     assert!(!rename_class(&mut r, "true", "x") && !rename_class(&mut r, "nosuch", "y"));
     assert!(rename_class(&mut r, "true", "True"));
@@ -4736,4 +4738,32 @@ fn point_cluster_and_displacement_renderers_are_read() {
     s.check_grouping(&polygons, "p", &mut report);
     assert!(polygons.aggregation.is_none());
     assert_eq!(texts(&report), ["its point displacement renderer, which groups only points: its features drawn ungrouped"]);
+}
+
+/// QGIS's unticked categories and ranges, and the rest where no category or rule draws it, are
+/// read as switched off ([`Renderer::switched_off`]): left out of a point layer's clusters and
+/// displacement, as QGIS groups only what its renderer draws. A category switched on whose marker
+/// is clear and of no size isn't: QGIS groups it.
+#[test]
+fn unticked_classes_are_read_as_switched_off() {
+    let symbols = r#"<symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"><prop k="color" v="255,0,0,255"/></layer></symbol>
+        <symbol type="marker" name="1"><layer class="SimpleMarker" enabled="1"><prop k="color" v="0,0,0,0"/><prop k="outline_style" v="no"/><prop k="size" v="0"/></layer></symbol></symbols>"#;
+    let qml = format!(
+        r#"<qgis version="3.10"><renderer-v2 type="categorizedSymbol" attr="kind"><categories><category value="a" symbol="0" render="false"/><category value="b" symbol="1"/><category value="c" symbol="0"/></categories>{symbols}</renderer-v2></qgis>"#
+    );
+    let s = read_style(&qml, "points", &mut Report::default()).unwrap();
+    let Some(Renderer::Unique { off, other_off, .. }) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!(off.iter().map(String::as_str).collect::<Vec<_>>(), ["a"]);
+    assert!(*other_off, "no category for the rest: QGIS draws it not");
+    // A category for the rest, switched on: the rest is grouped.
+    let qml = qml.replace(r#"<category value="c" symbol="0"/>"#, r#"<category value="" symbol="0"/>"#);
+    let s = read_style(&qml, "points", &mut Report::default()).unwrap();
+    assert!(matches!(&s.renderer, Some(Renderer::Unique { other_off: false, .. })), "{:?}", s.renderer);
+    // Ranges: the second unticked.
+    let qml = format!(
+        r#"<qgis version="3.10"><renderer-v2 type="graduatedSymbol" attr="v"><ranges><range lower="0" upper="1" symbol="0"/><range lower="1" upper="2" symbol="0" render="false"/></ranges>{symbols}</renderer-v2></qgis>"#
+    );
+    let s = read_style(&qml, "points", &mut Report::default()).unwrap();
+    let Some(Renderer::Graduated { off, .. }) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!(off.iter().copied().collect::<Vec<_>>(), [1]);
 }

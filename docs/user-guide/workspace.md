@@ -369,7 +369,10 @@ Each layer keeps its look:
   grid), its ring's colour (none where it is clear) and width, the room added to the ring, and its
   centre symbol's fill and size, a circle outlined dark grey. Other symbol layers, shapes other
   than a circle, a centre symbol's outline of another colour and a displacement's labels beside
-  each displaced point (the layer's own labels stay at each point's place) are noted. A layer
+  each displaced point (the layer's own labels stay at each point's place) are noted. Points of
+  a category or range switched off in QGIS, and the rest where no category or rule draws it, are
+  left out of the clusters and the displacement, as QGIS groups only what it draws (an older
+  RustGIS groups them). A layer
   that isn't of points, or a raster, draws neither, noted, and either style takes the place of a
   layer's heat map, clusters or displacement of another kind, noted, as does one replacing a
   layer's own settings of its kind with different ones. Inside another of them, only the outer

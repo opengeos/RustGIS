@@ -899,9 +899,13 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
     let mut other_strokes = Vec::new();
     let (mut class_fills, mut other_fills) = (BTreeMap::new(), Vec::new());
     let mut bools: Vec<String> = Vec::new();
+    // The classes switched off, and whether the rest is (none listed for it: QGIS draws it not).
+    let mut off = std::collections::BTreeSet::new();
+    let mut other_off = true;
     for cat in &cats {
         // A switched-off class draws nothing; its symbol isn't read (its field would turn the rest).
-        let c = if cat.attribute("render") == Some("false") {
+        let switched = cat.attribute("render") == Some("false");
+        let c = if switched {
             switched_off()
         } else {
             let Some(c) = sym(cat.attribute("symbol"), report) else { continue };
@@ -927,6 +931,7 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
             // An empty value is QGIS's "all other values".
             if v.is_empty() || v == "NULL" {
                 style.other_values = true;
+                other_off = switched;
                 other = c.symbol;
                 other_strokes = if c.stacked() { c.strokes.clone() } else { Vec::new() };
                 other_fills.clone_from(&c.fills);
@@ -948,6 +953,9 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
             if boolean && super::bool_key(&v, false).is_some() {
                 bools.push(v.clone());
             }
+            if switched {
+                off.insert(v.clone());
+            }
             classes.push((v, c.symbol));
         }
     }
@@ -966,6 +974,8 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
         other_fills,
         expression,
         keep_order: false,
+        off,
+        other_off,
     });
     // Its boolean categories, matched to the layer's field or the expression's value where the
     // layer is added (each value once).
@@ -975,24 +985,25 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
 }
 
 fn graduated(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &SymbolOf) {
-    let mut ranges: Vec<(f64, f64, Converted, Option<String>)> = Vec::new();
+    let mut ranges: Vec<(f64, f64, Converted, Option<String>, bool)> = Vec::new();
     for rg in child(r, "ranges").map(|c| c.children().filter(|n| n.has_tag_name("range")).collect::<Vec<_>>()).unwrap_or_default() {
         let num = |k: &str| rg.attribute(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
         let (Some(lower), Some(upper)) = (num("lower"), num("upper")) else { continue };
-        let c = if rg.attribute("render") == Some("false") {
+        let switched = rg.attribute("render") == Some("false");
+        let c = if switched {
             switched_off()
         } else {
             let Some(c) = sym(rg.attribute("symbol"), report) else { continue };
             c
         };
-        ranges.push((lower, upper, c, rg.attribute("label").map(str::to_string)));
+        ranges.push((lower, upper, c, rg.attribute("label").map(str::to_string), switched));
         if ranges.len() >= MAX_CLASSES {
             report.skipped(layer, format!("ranges past the first {MAX_CLASSES}"));
             break;
         }
     }
     let Some(field) = field_of(r.attribute("attr").unwrap_or_default(), layer, report) else {
-        if let Some((.., c, _)) = ranges.first() {
+        if let Some((_, _, c, ..)) = ranges.first() {
             style.fill_layers = Some(c.fills.clone());
             style.renderer = Some(Renderer::Single(c.symbol));
         }
@@ -1013,7 +1024,7 @@ fn graduated(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: 
     let mut class_labels = BTreeMap::new();
     let mut class_strokes: BTreeMap<usize, Vec<LineStroke>> = BTreeMap::new();
     let mut class_fills = BTreeMap::new();
-    for (i, (.., c, label)) in ranges.iter().enumerate() {
+    for (i, (_, _, c, label, _)) in ranges.iter().enumerate() {
         if let Some(l) = label.as_ref().filter(|l| !l.is_empty()) {
             class_labels.insert(i, l.clone());
         }
@@ -1037,6 +1048,7 @@ fn graduated(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: 
         class_labels,
         class_strokes,
         class_fills,
+        off: ranges.iter().enumerate().filter(|(_, r)| r.4).map(|(i, _)| i).collect(),
     });
 }
 
@@ -1201,6 +1213,9 @@ fn unique(
         other_fills,
         expression,
         keep_order: false,
+        off: Default::default(),
+        // With no rule for the rest, QGIS draws it not.
+        other_off: other.is_none(),
     });
 }
 

@@ -550,61 +550,25 @@ fn past_the_groupings_memory_a_point_still_joins_its_displaced_group() {
     assert_eq!(d.room.left_out(), 2);
 }
 
-/// A point that draws nothing (a switched-off class's symbol) isn't grouped, as QGIS groups only
-/// what its renderer draws: its neighbour stays alone in a cluster or a displaced group, and a
-/// clear point of some size is grouped still.
+/// A point whose class is switched off (given no fill or style) isn't grouped, as QGIS groups only
+/// what its renderer draws: its neighbour stays alone in a cluster or a displaced group, while a
+/// clear point of no size in a class switched on is grouped still.
 #[test]
-fn a_point_that_draws_nothing_is_not_grouped() {
+fn a_point_whose_class_is_switched_off_is_not_grouped() {
     let at = |x: f64| Geometry::Point(Coord::new(x, 0.0));
     let shapes = [at(0.0), at(0.5), at(100.0), at(100.5)];
     let geoms: Vec<Option<&Geometry>> = shapes.iter().map(Some).collect();
     let clear = Rgba::new(0, 0, 0, 0);
-    let off = Symbol { fill: clear, stroke: clear, stroke_width: 0.0, size: 0.0, marker: Marker::Circle };
-    let see_through = Symbol { size: 4.0, ..off };
-    let shown = Symbol { fill: Rgba::rgb(0, 0, 0), ..see_through };
-    // Row 1 is switched off; row 3 is clear but drawn.
-    let symbol = |r: usize| match r {
-        1 => off,
-        3 => see_through,
-        _ => shown,
-    };
+    let unseen = Symbol { fill: clear, stroke: clear, stroke_width: 0.0, size: 0.0, marker: Marker::Circle };
+    // Row 1's class is switched off; row 3's draws nothing but is switched on.
+    let off = |r: usize| r == 1;
     let mut rows = vec![true; shapes.len()];
     let mut c = effects::ClusterGroups::default();
-    c.add(
-        &geoms,
-        &mut rows,
-        5.0,
-        None,
-        |r| (!rustgis_map::effects::draws_nothing(&symbol(r), || false)).then_some(symbol(r).fill),
-        |_| false,
-    );
+    c.add(&geoms, &mut rows, 5.0, None, |r| (!off(r)).then_some(unseen.fill), |_| false);
     assert_eq!(rows, [true, true, false, false]);
     let mut rows = vec![true; shapes.len()];
     let mut d = effects::DisplacedGroups::default();
-    let moved = d.add(
-        &geoms,
-        &mut rows,
-        5.0,
-        None,
-        |r| (!rustgis_map::effects::draws_nothing(&symbol(r), || false)).then(|| (symbol(r), Vec::new(), 0.0, symbol(r).size)),
-        |_| false,
-    );
+    let moved = d.add(&geoms, &mut rows, 5.0, None, |r| (!off(r)).then(|| (unseen, Vec::new(), 0.0, 0.0)), |_| false);
     assert_eq!(moved, [2, 3]);
     assert_eq!(rows, [true, true, false, false]);
-}
-
-/// A kept picture sized 0 and clear is still drawn (at least a point wide): it is grouped. One not
-/// kept is drawn as a circle, clear: not grouped.
-#[test]
-fn a_picture_of_no_size_is_grouped() {
-    use base64::Engine;
-    let mut png = tiny_skia::Pixmap::new(2, 2).unwrap();
-    png.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
-    let kept = rustgis_map::Picture::new(&base64::engine::general_purpose::STANDARD.encode(png.encode_png().unwrap()));
-    assert!(!kept.is_default());
-    let clear = Rgba::new(0, 0, 0, 0);
-    let picture = Symbol { fill: clear, stroke: clear, stroke_width: 0.0, size: 0.0, marker: Marker::Picture(kept) };
-    assert!(!rustgis_map::effects::draws_nothing(&picture, || false));
-    assert!(rustgis_map::effects::draws_nothing(&Symbol { marker: Marker::Picture(Default::default()), ..picture }, || false));
-    assert!(rustgis_map::effects::draws_nothing(&Symbol { marker: Marker::Circle, ..picture }, || false));
 }

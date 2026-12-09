@@ -6845,28 +6845,18 @@ fn render_frame_attempt(
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             // Laid out by the symbols in the view shown, as a click finds them: a tilted view's band
             // styles them at its own scale (`@map_scale`) to draw them.
-            let shown_styler = (layer.aggregation.is_some() && matches!(labels_to, Labels::Tilted(..)))
+            let shown_styler = ((layer.clusters().is_some() || layer.displacement().is_some()) && matches!(labels_to, Labels::Tilted(..)))
                 .then(|| layer.styler_with(chunk_label_env.clone()));
-            // Whether a point is grouped: not one that draws nothing (a switched-off class's) in
-            // the view shown, as the map's hit tests judge it. `sym` and `strokes`: its style as
-            // drawn, the view shown's where no band styles it otherwise.
-            let grouped = |r: usize, sym: &Symbol, strokes: &[LineStroke]| match &shown_styler {
-                Some(s) => {
-                    let (sym, strokes) = s.style(r);
-                    !rustgis_map::effects::draws_nothing(&sym, || !s.marks(r, strokes).is_empty())
-                }
-                None => !rustgis_map::effects::draws_nothing(sym, || !styler.marks(r, strokes).is_empty()),
-            };
+            // Whether a point is grouped: not one whose class is switched off, in the view shown,
+            // as the map's hit tests judge it.
+            let grouped = |r: usize| !shown_styler.as_ref().unwrap_or(&styler).switched_off(r);
             if let Some(c) = layer.clusters() {
                 // In the map's coordinates at the view's map units a pixel, as the map's hit tests
                 // group them (on the globe too, its lon/lat points projected as the flat map's, so a
                 // click reaches the points of the circle drawn).
                 let (points, _) = c.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
-                let fill = |r: usize| {
-                    let (sym, strokes) = styler.style(r);
-                    grouped(r, &sym, strokes).then_some(sym.fill)
-                };
+                let fill = |r: usize| grouped(r).then(|| styler.symbol(r).fill);
                 clusters.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), fill, |r| {
                     picked.contains(&r)
                 });
@@ -6877,10 +6867,10 @@ fn render_frame_attempt(
                 let (points, ..) = d.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let style = |r: usize| {
-                    let (sym, strokes) = styler.style(r);
-                    if !grouped(r, &sym, strokes) {
+                    if !grouped(r) {
                         return None;
                     }
+                    let (sym, strokes) = styler.style(r);
                     let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
                     Some((sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size))
                 };
@@ -19977,6 +19967,8 @@ mod tests {
             other_fills: Vec::new(),
             expression: None,
             keep_order: false,
+            off: Default::default(),
+            other_off: false,
         };
         l.line_strokes = vec![stroke(green, 3.0)];
         // 0.3° is about 22 px from the centre at this resolution.

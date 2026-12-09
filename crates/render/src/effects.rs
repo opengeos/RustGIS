@@ -214,8 +214,8 @@ impl ClusterGroups {
     /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates (those of
     /// `geoms`, or on the globe, where `geoms` are in longitude/latitude, those `plane` projects
     /// them to): each point that joins another is left out of `rows`, so the layer draws only
-    /// those alone. `fill` gives a row's colour, none for a row that draws nothing (not grouped:
-    /// [`rustgis_map::effects::draws_nothing`]), `selected` whether it is selected.
+    /// those alone. `fill` gives a row's colour, none for a row whose class is switched off (not grouped:
+    /// [`rustgis_map::Renderer::switched_off`]), `selected` whether it is selected.
     ///
     /// A layer read in parts groups each part's points with the clusters before it: a point
     /// alone in its part, drawn with it, that a later part's point joins stays drawn, under its
@@ -345,8 +345,8 @@ impl DisplacedGroups {
     /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates, as
     /// [`ClusterGroups::add`] does: each point that joins another is left out of `rows`, to be
     /// drawn displaced. `style` gives a row's symbol, marks, turn and the size it is laid out by
-    /// (its symbol's in the view shown), none for a row not grouped (one that draws nothing:
-    /// [`rustgis_map::effects::draws_nothing`]), `selected` whether it is selected. Returns the rows
+    /// (its symbol's in the view shown), none for a row not grouped (its class switched off:
+    /// [`rustgis_map::Renderer::switched_off`]), `selected` whether it is selected. Returns the rows
     /// left out, ascending.
     pub fn add(
         &mut self,

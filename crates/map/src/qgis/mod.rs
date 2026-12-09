@@ -379,7 +379,7 @@ pub fn quoted_expression(expr: &str) -> String {
 /// Renames the Unique Values class `from` of `r` to `to`, with its label, strokes and fills;
 /// `false` (nothing renamed) when there is no such class or another class is already `to`.
 pub fn rename_class(r: &mut Renderer, from: &str, to: &str) -> bool {
-    let Renderer::Unique { classes, class_labels, class_strokes, class_fills, .. } = r else { return false };
+    let Renderer::Unique { classes, class_labels, class_strokes, class_fills, off, .. } = r else { return false };
     if from == to {
         return true;
     }
@@ -396,6 +396,9 @@ pub fn rename_class(r: &mut Renderer, from: &str, to: &str) -> bool {
     }
     if let Some(v) = class_fills.remove(from) {
         class_fills.insert(to.to_string(), v);
+    }
+    if off.remove(from) {
+        off.insert(to.to_string());
     }
     true
 }
