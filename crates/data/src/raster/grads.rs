@@ -444,7 +444,8 @@ pub fn read_file(path: &Path) -> Result<Raster> {
         return Err(bad(format!("it is more than the {MAX_DESCRIPTOR_BYTES} bytes read")));
     }
     // Keywords and numbers are ASCII; a title in another encoding (Latin-1) needn't be read.
-    let d = Descriptor::parse(&String::from_utf8_lossy(&bytes))?;
+    // A UTF-8 byte-order mark would make the first line look like a comment.
+    let d = Descriptor::parse(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}'))?;
     let data = path.parent().unwrap_or(Path::new(".")).join(&d.data_file);
     let data_meta = std::fs::metadata(&data).map_err(|e| bad(format!("its data file {}: {e}", d.data_file)))?;
     if !data_meta.is_file() {
@@ -807,6 +808,10 @@ mod tests {
         let r = super::super::read_path(&ctl).unwrap();
         assert_eq!((r.name.as_str(), r.value(0, 0, 0), r.source.clone()), ("rain", Some(1.0), Some(ctl.display().to_string())));
         assert!(!texts(&r).iter().any(|t| t.contains("UNDEF")), "{:?}", r.lost);
+        // A byte-order mark, as some Windows editors write one, doesn't hide the first line.
+        let marked = dir.join("marked.ctl");
+        std::fs::write(&marked, ["\u{feff}".as_bytes(), RAIN.as_bytes()].concat()).unwrap();
+        assert_eq!(super::super::read_path(&marked).map(|r| r.value(0, 0, 0)).map_err(|e| e.to_string()), Ok(Some(1.0)));
         let e = super::super::read_bytes("rain.ctl", RAIN.as_bytes()).unwrap_err().to_string();
         assert!(e.contains(NEEDS_ITS_DATA), "{e}");
         let said = super::super::elevation_ignores("rain.CTL", Some("rr"), Some("EPSG:4326"));
