@@ -1008,16 +1008,14 @@ fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, St
     let mut converted: Vec<(String, String)> = Vec::new();
     let landed: CmdResult = (|| {
         if let Ok(wrote) = &done {
+            s.crs_used_elsewhere.extend(wrote.crs_used.iter().cloned());
+            converted.extend(wrote.crs_converted.iter().cloned());
             let completed = wrote.owner.as_ref().ok_or("the export has no initiating authority")?;
             if !owner.same_run(completed) {
                 return Err("this export result belongs to another run".into());
             }
         }
         let written_path = done.as_ref().ok().and_then(|wrote| wrote.written_path.clone());
-        if let Ok(wrote) = &done {
-            s.crs_used_elsewhere.extend(wrote.crs_used.iter().cloned());
-            converted.extend(wrote.crs_converted.iter().cloned());
-        }
         let notes = done.as_ref().ok().map(Wrote::completion_notes).unwrap_or_default();
         s.finish_export(&owner, |s| done.and_then(|wrote| said(s, wrote)))
             .map_err(|why| completion_with_notes(command, written_path.as_deref(), &notes, why))?

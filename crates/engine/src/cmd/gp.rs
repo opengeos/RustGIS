@@ -781,7 +781,7 @@ impl ToolRun {
                         };
                     }
                 };
-                let mut result = pin.run(&inputs, &params, control, &|| continuation.check());
+                let mut result = rustgis_data::raster::crs::on_worker(|| pin.run(&inputs, &params, control, &|| continuation.check()));
                 if let Ok(r) = &mut result {
                     r.messages.extend(inputs.messages.iter().cloned());
                     r.losses.extend(inputs.losses.iter().cloned());
