@@ -179,6 +179,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layer-shadow",
     "layer-credit",
     "unique-keep-order",
+    CLASSES_OFF,
     "tile-resampling",
     "layout-page-color",
     "layout-day-first-date",
@@ -226,6 +227,10 @@ pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
 pub(crate) const HEAT_MAP: &str = "heat-map";
 /// A point layer drawn as clusters (`Aggregation::cluster`, #882 piece 8c): an older reader would
 /// draw it as bins and save it so.
+/// Renderer classes kept switched off (a QGIS style's unticked classes under its point cluster or
+/// displacement renderer, #882 piece 8c), left out of the layer's groups: an older reader would
+/// group them, and save the project without them.
+pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
 pub(crate) const POINT_CLUSTERS: &str = "point-clusters";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.

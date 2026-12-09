@@ -371,8 +371,8 @@ Each layer keeps its look:
   than a circle, a centre symbol's outline of another colour and a displacement's labels beside
   each displaced point (the layer's own labels stay at each point's place) are noted. Points of
   a category or range switched off in QGIS, and the rest where no category or rule draws it, are
-  left out of the clusters and the displacement, as QGIS groups only what it draws (an older
-  RustGIS groups them). A layer
+  left out of the clusters and the displacement, as QGIS groups only what it draws (a project
+  keeping them requires `classes-switched-off`, which an older RustGIS refuses). A layer
   that isn't of points, or a raster, draws neither, noted, and either style takes the place of a
   layer's heat map, clusters or displacement of another kind, noted, as does one replacing a
   layer's own settings of its kind with different ones. Inside another of them, only the outer

@@ -1737,6 +1737,18 @@ impl Renderer {
         }
     }
 
+    /// Switches every class on again.
+    pub fn clear_off(&mut self) {
+        match self {
+            Renderer::Unique { off, other_off, .. } => {
+                off.clear();
+                *other_off = false;
+            }
+            Renderer::Graduated { off, .. } => off.clear(),
+            Renderer::Single(_) | Renderer::Proportional { .. } => {}
+        }
+    }
+
     fn off_in(&self, slot: Option<Slot>) -> bool {
         match (self, slot) {
             (Renderer::Unique { classes, off, .. }, Some(Slot::Class(i))) => classes.get(i).is_some_and(|(v, _)| off.contains(v)),
