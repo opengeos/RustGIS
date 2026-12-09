@@ -875,8 +875,8 @@ pub(in crate::cmd::layout) fn legend_hidden_classes(
         }
         room = room.checked_sub(classes.len()).ok_or_else(too_many)?;
         let listed = if classes.is_empty() { Vec::new() } else { class_rows(map, name) };
-        // A class hidden before the layer's classes changed may stay: the Format pane sends it back
-        // with the others.
+        // A class hidden before the layer's classes changed may stay when the layer's list is sent
+        // again with another, so the list can still be edited.
         let before = kept.of(name);
         let mut hidden = Vec::new();
         for class in classes {

@@ -739,8 +739,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     follows a renamed layer. If the layer's label for a class changes later, the legend shows the
     new one. A project or layout file with such a legend lists it in its `requires`, so a RustGIS
     that checks that list and doesn't know the capability refuses to open it.
-  - **Hidden classes** (`"hiddenClasses"`, or the box beside each class in the Layers section): the
-    classes a legend leaves out though the map draws them, a white class on white paper say:
+  - **Hidden classes** (`"hiddenClasses"`): the classes a legend leaves out though the map draws
+    them, a white class on white paper say:
     `layout.update {"element": 3, "hiddenClasses": {"Streets": ["Local street"]}}`. A class is named
     as in `"classLabels"`, by the label the layer shows for it, `<all other values>` included; a
     layer with every class left out goes from the legend, its name too. Each layer's list replaces
@@ -801,8 +801,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     shows it followed by the name) and, for a layer drawn by classes, a box for each class it can
     list, beside the label the layer shows for it (also the box's hint while empty). Leaving a box
     sets that text, one undo step, and emptying it shows the original again, as `"labels"` and
-    `"classLabels"` do. The box before a class's label leaves it out of the legend when unticked,
-    as `"hiddenClasses"` does.
+    `"classLabels"` do.
   - **Layer order** (`"layerOrder"`, or ▲ and ▼ in the Layers section): a legend lists its layers as the
     map draws them, top first, unless it is given its own order:
     `layout.update {"element": 3, "layerOrder": ["Rivers", "Roads"]}` lists those layers first, in
