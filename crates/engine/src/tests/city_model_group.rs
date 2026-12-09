@@ -274,3 +274,22 @@ fn the_result_names_the_group_and_redo_brings_it_back() {
     assert_eq!(s.map().groups.len(), 1);
     assert_eq!(s.map().groups[0].children.len(), 2);
 }
+
+#[test]
+fn long_group_names_in_a_zip_are_said_once_with_their_count() {
+    let long = |c: char| c.to_string().repeat(crate::cmd::layer::MAX_LAYER_NAME + 5);
+    let path = zip(
+        "longs",
+        &[
+            (&format!("{}.city.json", long('a')), cityjson(&["Bridge", "Road"])),
+            (&format!("{}.city.json", long('b')), cityjson(&["Bridge", "Road"])),
+        ],
+    );
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let cuts: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedCut)).collect();
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    assert!(cuts[0].text.contains(" 2 "), "{cuts:?}");
+    remove_test_dir(&path);
+}

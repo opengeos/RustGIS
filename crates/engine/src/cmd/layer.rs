@@ -3661,28 +3661,33 @@ fn add_reads(
         s.notify(format!("{file_name}: {f}"), true);
     }
     let mut groups: Vec<u32> = Vec::new();
+    let most = MAX_LAYER_NAME;
+    let mut cut = 0usize;
     for (model, mut ids) in models {
         // Only one layer got in (the others failed, said above): loose, with the name given.
         if let ([id], Some(name)) = (ids.as_slice(), &group_name)
             && let Some(layer) = s.map_mut().layer_mut(*id)
         {
-            layer.name = name.chars().take(MAX_LAYER_NAME).collect();
+            layer.name = name.chars().take(most).collect();
+            cut += usize::from(name.chars().count() > most);
         }
         if ids.len() < 2 {
             continue;
         }
         let mut title = group_name.clone().unwrap_or_else(|| rustgis_data::io::city_model_group_name(&model));
-        let most = MAX_LAYER_NAME;
         if title.chars().count() > most {
             title = format!("{}\u{2026}", title.chars().take(most - 1).collect::<String>());
-            let note = format!("{file_name}: the group's name is cut to {most} characters");
-            s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
+            cut += 1;
         }
         // Top first, as the map draws them (the layers went in bottom first).
         ids.reverse();
         let mut group = rustgis_map::LayerGroup::new(title);
         group.children = ids;
         groups.push(s.map_mut().add_group(group));
+    }
+    if cut > 0 {
+        let note = format!("{file_name}: {cut} group or layer name(s) cut to {most} characters");
+        s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
     }
     let layers: Vec<Value> = added.iter().filter_map(|r| r.get("layer").cloned()).collect();
     let tables: Vec<Value> = added.iter().filter_map(|r| r.get("table").cloned()).collect();
