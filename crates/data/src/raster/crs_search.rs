@@ -137,16 +137,18 @@ fn parts(text: &str, sep: char) -> Vec<&str> {
 /// (USA) - Indiana - counties of Adams; …; Switzerland; …` is the United States only), as the
 /// registry spells them.
 fn places(area: &str) -> Vec<String> {
-    read_places(area.split(';'))
+    read_places(area.split(';'), false)
 }
 
 /// [`places`] from the parts of an area as the caller cut them: the search cuts at every `;`, the
-/// grouping ([`area_places`]) not at one inside parentheses.
-fn read_places<'a>(parts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+/// grouping ([`area_places`]) not at one inside parentheses, and neither at a ` - ` inside one
+/// (`outside`): the search keeps its own reading of those.
+fn read_places<'a>(parts: impl IntoIterator<Item = &'a str>, outside: bool) -> Vec<String> {
     let mut out = Vec::new();
     for part in parts {
-        let (place, within) = match part.split_once(" - ") {
-            Some((place, _)) => (place, true),
+        let cut = if outside { dash_outside(part) } else { part.find(" - ") };
+        let (place, within) = match cut {
+            Some(i) => (&part[..i], true),
             None => (part, false),
         };
         let place = place.trim().trim_end_matches('.').trim().to_string();
@@ -175,15 +177,29 @@ fn place_of(text: &str) -> Option<String> {
     is_place(head).then(|| head.to_string())
 }
 
+/// Where the first ` - ` of `text` is that is not inside parentheses.
+fn dash_outside(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ' ' if depth == 0 && text[i..].starts_with(" - ") => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Where a system is used, as names to group a catalog by: [`places`] where each is a place, a
 /// place cut from a description of it (`Canada between 66°W and 60°W` is `Canada`), or the pieces
 /// of a list of places each of which names a place somewhere else in the catalog (`Bahrain,
 /// Kuwait and Saudi Arabia`). `World: Afghanistan; Albania; …` is the world: what follows a colon
 /// lists parts of it. A band of longitude (`Between 6°E and 12°E, northern hemisphere`) names
 /// none, so it is empty: about 500 systems would otherwise fall into groups named like the whole
-/// text of their areas. Not every list is split (one with a place that is named only inside lists
-/// stays whole, and is empty), and in `Russian Federation onshore and Turkmenistan` what follows
-/// `onshore` is read as description.
+/// text of their areas. Not every list is split: one with a place that is named only inside lists
+/// has no group, so its system is under **Other areas**; and in `Russian Federation onshore and
+/// Turkmenistan` what follows `onshore` is read as description.
 pub fn area_places(area: &str) -> Vec<String> {
     static KNOWN: OnceLock<HashSet<&'static str>> = OnceLock::new();
     let known = KNOWN.get_or_init(|| {
@@ -198,7 +214,7 @@ pub fn area_places(area: &str) -> Vec<String> {
         return vec![place];
     }
     let mut out = Vec::new();
-    for place in read_places(parts(area, ';')) {
+    for place in read_places(parts(area, ';'), true) {
         if let Some(p) = place_of(&place) {
             // `France and Italy` is two places each named elsewhere: it is under both, not under a third.
             let two: Vec<_> = p.split(" and ").map(|s| place_of(s.trim()).filter(|s| is_known(s))).collect();
@@ -462,6 +478,11 @@ mod tests {
         assert_eq!(area_places("North and central America: Antigua and Barbuda - onshore."), ["North and central America"]);
         assert_eq!(area_places("Arctic (Norway (Svalbard) onshore and offshore) - between 81°10'N and 76°10'N."), ["Arctic"]);
         assert_eq!(area_places("Cocos (Keeling) Islands."), ["Cocos (Keeling) Islands"]);
+        // A ` - ` inside a parenthesis does not end the place; the search keeps its own reading of it.
+        assert_eq!(
+            area_places("South America (Chile - north of 45°S; Ecuador; Peru) between 78°W and 72°W, southern hemisphere, onshore."),
+            ["South America"]
+        );
         // A colon after a head that is no place falls through to the reading of the whole text.
         assert_eq!(area_places("Canada (Nunavut: onshore)."), ["Canada"]);
         assert!(area_places("Onshore: Bulgaria, Czechia and Slovakia. Onshore and offshore: Albania and Romania.").is_empty());
