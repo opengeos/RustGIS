@@ -1114,14 +1114,16 @@ fn is_in_use(current: &str, code: &str) -> bool {
 /// Whether `query` is written as a definition rather than words to search: PROJ parameters
 /// (`albers +lat_1=30 +lat_2=40`) or a Vietnamese province alias (`vn2000:hanoi`, `VN2000/Đà Nẵng`).
 fn is_a_definition(query: &str) -> bool {
-    query.contains(['+', '=']) || rustgis_engine::map::projection::resolve_vn2000_alias(query).is_some()
+    // A `=` alone is a word in a name; a PROJ definition carries `+` (`+proj=merc`, `albers +lat_1=30`).
+    query.contains('+') || rustgis_engine::map::projection::resolve_vn2000_alias(query).is_some()
 }
 
 /// Whether `query` is written as a code or a definition, to be taken as typed, not words to search.
 fn is_a_code(query: &str) -> bool {
     !query.is_empty()
         && (query.bytes().all(|b| b.is_ascii_digit())
-            || query.contains([':', '='])
+            // `EPSG:3035`, `vn2000:hanoi`: an authority and a number or name, no spaces; words with a colon only search.
+            || (query.contains(':') && !query.contains(char::is_whitespace))
             || is_a_definition(query)
             // `EPSG 3035`: the catalog reads an authority and a number with a space too.
             || rustgis_engine::data::raster::crs_search::lookup(query).is_some())
@@ -2443,6 +2445,21 @@ mod tests {
         h.get_by_label("Apply").click();
         h.run_steps(3);
         assert_eq!(h.state().session.map().projection.code(), "EPSG:2056");
+    }
+
+    #[test]
+    fn words_with_a_colon_or_an_equals_sign_only_search() {
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        for words in ["utm zone: 33", "name = lambert", "NAD83: Texas"] {
+            search_map(&mut h, words);
+            assert_eq!(load(&h.ctx).selected.as_deref(), Some("mercator"), "{words}: the card stays on the map's system");
+            assert!(typed_check(words).is_none(), "{words}: words, not a code");
+        }
+        // A code with its authority is still one.
+        assert!(typed_check("EPSG:3035").is_some());
+        assert!(typed_check("vn2000:hanoi").is_some());
+        assert!(typed_check("esri:102033").is_some());
+        assert!(typed_check("albers +lat_1=30 +lat_2=40").is_some());
     }
 
     #[test]
