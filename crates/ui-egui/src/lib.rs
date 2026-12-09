@@ -7332,8 +7332,8 @@ impl RustGisApp {
             if let Some(number) = p.get("request").filter(|v| v.is_u64()) {
                 q["request"] = number.clone();
             }
-            for k in ["service", "coverage", "anonymous"] {
-                if p.get(k).and_then(rustgis_engine::cmd::bool_value) == Some(true) {
+            for k in rustgis_engine::cmd::READ_FLAGS {
+                if rustgis_engine::cmd::read_flag(p, k) {
                     q[k] = json!(true);
                 }
             }
@@ -7749,7 +7749,7 @@ impl RustGisApp {
         let watch = std::sync::Arc::downgrade(&slot);
         let claim = remote::current_still();
         let wanted: remote::Still = std::sync::Arc::new(move || watch.strong_count() > 1 && claim.as_ref().is_none_or(|still| still()));
-        let anonymous = params.get("anonymous").and_then(rustgis_engine::cmd::bool_value) == Some(true);
+        let anonymous = rustgis_engine::cmd::asks_anonymous(&params);
         let address = rustgis_engine::service_logins::fetch_url(area.is_some() && anonymous, &url);
         let rows = area.map(|_| rustgis_engine::analysis::control::Control::new());
         let probe_rows = rows.clone();
@@ -8344,9 +8344,7 @@ impl RustGisApp {
                         if cache::ceiling_for(&get) == Reach::Public {
                             p["fromDocument"] = json!(true);
                         }
-                        if params.get("anonymous").and_then(Value::as_bool) == Some(true)
-                            || c.get("anonymous").and_then(Value::as_bool) == Some(true)
-                        {
+                        if rustgis_engine::cmd::asks_anonymous(&params) || rustgis_engine::cmd::asks_anonymous(&c) {
                             p["anonymous"] = json!(true);
                         } else if let Some(connection) = connection {
                             p["connection"] = connection;
@@ -10651,7 +10649,10 @@ mod record_tests {
     /// An area read asked anonymously in text (`"true"`, as the engine reads it) stays anonymous
     /// through the read off the frame.
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn a_vector_area_keeps_anonymous_given_as_text() {
+        // Its read starts on a worker: one fetching test at a time.
+        let _turn = crate::fetching::turn();
         let mut app = RustGisApp::with_sample();
         let p = json!({"url": "http://127.0.0.1:1/roads.fgb", "bbox": [1, 2, 3, 4], "anonymous": "true"});
         app.add_url(&p, None, None).unwrap();

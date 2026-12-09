@@ -1708,13 +1708,8 @@ mod geometry_fits_tests {
                 assert!(losses.is_empty(), "{losses:?}");
                 assert_eq!(report.skipped, 0);
             } else {
-                assert_eq!(
-                    losses,
-                    [
-                        "points: 2 features without a location were left out of the area",
-                        "points: 1 unreadable row was left out of the area read"
-                    ]
-                );
+                // One notice, both counts named.
+                assert_eq!(losses, ["points: 2 features without a location and 1 unreadable row were left out of the area"]);
                 assert_eq!(report.skipped, 1);
             }
         }

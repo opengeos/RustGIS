@@ -287,14 +287,39 @@ pub struct Batch {
     pub not_utf8: Vec<usize>,
 }
 
-/// A vector area read leaves out features whose geometry has no location.
+/// A vector area read leaves out features whose geometry has no location: counted by its tally,
+/// which [`read_area`] takes to say them with the area's unreadable rows in one notice.
 fn unlocated_area_note(count: usize) -> Option<crate::loss::Note> {
+    use crate::loss::{Counted, Finder, LossCode, Note, Tally};
     let text = match count {
         0 => return None,
         1 => "1 feature without a location was left out of the area".into(),
         _ => format!("{count} features without a location were left out of the area"),
     };
-    Some(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text))
+    let tally = Tally::new(Finder::Rustgis, Counted::RowsWithoutGeometry, Some(count as u64));
+    Some(Note::loss(LossCode::DroppedFeature, text).with_tally(tally))
+}
+
+/// The features an area read left out, without a location and unreadable, said in one notice.
+fn area_losses_note(name: &str, unlocated: u64, unreadable: usize) -> Option<crate::loss::Note> {
+    let mut parts = Vec::new();
+    match unlocated {
+        0 => {}
+        1 => parts.push("1 feature without a location".to_string()),
+        n => parts.push(format!("{n} features without a location")),
+    }
+    match unreadable {
+        0 => {}
+        1 => parts.push("1 unreadable row".to_string()),
+        n => parts.push(format!("{n} unreadable rows")),
+    }
+    let verb = if unlocated + unreadable as u64 == 1 { "was" } else { "were" };
+    (!parts.is_empty()).then(|| {
+        crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedFeature,
+            format!("{name}: {} {verb} left out of the area", parts.join(" and ")),
+        )
+    })
 }
 
 /// Counts one more value of the field at `k` that wasn't a date, or one date-time rounded to the
@@ -1078,19 +1103,18 @@ fn read_area_with_progress(
 fn read_area(src: &dyn FeatureSource, extent: Extent, filter: Option<&str>, ranged: bool) -> Result<(Dataset, ReadReport)> {
     let req = Request { extent: Some(extent), own: Some((src.coord_crs(), extent)), limit: MAX_LIMIT };
     let filter = filter.filter(|s| !s.trim().is_empty()).map(|text| AreaQuery::compile(src, text)).transpose()?;
-    let batch = src.read_url_area(&req, filter.as_ref())?;
+    let mut batch = src.read_url_area(&req, filter.as_ref())?;
     if let Some(why) = filter.as_ref().and_then(AreaQuery::refusal) {
         return Err(DataError::Format(why));
     }
-    let (ds, mut report) = finish_extent(src, batch, read_budget::bytes(), "box")?;
-    if report.skipped > 0 {
-        let text = if report.skipped == 1 {
-            format!("{}: 1 unreadable row was left out of the area read", ds.name)
-        } else {
-            format!("{}: {} unreadable rows were left out of the area read", ds.name, report.skipped)
-        };
-        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text));
+    // The features without a location the reader counted, said below with the unreadable rows.
+    fn unlocated(n: &crate::loss::Note) -> Option<u64> {
+        n.tally.as_ref().filter(|t| t.counted == crate::loss::Counted::RowsWithoutGeometry).map(|t| t.count.unwrap_or(0))
     }
+    let without_location: u64 = batch.notes.iter().filter_map(unlocated).sum();
+    batch.notes.retain(|n| unlocated(n).is_none());
+    let (ds, mut report) = finish_extent(src, batch, read_budget::bytes(), "box")?;
+    report.messages.extend(area_losses_note(&ds.name, without_location, report.skipped));
     let method = if ranged { "read by range" } else { "read after downloading the whole file" };
     let count = ds.features.len();
     let noun = if count == 1 { "feature" } else { "features" };

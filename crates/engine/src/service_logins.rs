@@ -960,7 +960,7 @@ pub fn request_params<'a>(s: &mut Session, p: &'a Value) -> Result<std::borrow::
         Some(Value::String(id)) => Some(id.as_str()),
         Some(_) => return Err(CONNECTION_TEXT.into()),
     };
-    if id.is_none() && (s.web_logins.anonymous || p.get("anonymous").and_then(Value::as_bool) == Some(true)) {
+    if id.is_none() && (s.web_logins.anonymous || crate::cmd::asks_anonymous(p)) {
         // An address bound to a web login or saved S3 connection is no authority for it here either.
         let mut plain = url;
         for _ in 0..8 {

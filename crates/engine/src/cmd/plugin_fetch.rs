@@ -1295,6 +1295,12 @@ impl Session {
             // Only the session tells windows of the view apart ([`Session::with_view`]): a caller's
             // own `viewAsked` is left out.
             o.remove(VIEW_ASKED);
+            // Kept as the booleans the app reads them as, so completing the download matches.
+            for key in crate::cmd::READ_FLAGS {
+                if let Some(read) = o.get(key).and_then(crate::cmd::bool_value) {
+                    o.insert(key.into(), json!(read));
+                }
+            }
             if self.web_logins.is_anonymous() {
                 o.insert("anonymous".into(), json!(true));
             }
