@@ -181,7 +181,7 @@ impl Key {
 /// What the map has, for the window that chooses its system: the one in use, and the project's and the
 /// first layer's, each as the code and name the map would be drawn in, or why it can't be.
 #[derive(Clone, Default)]
-pub(crate) struct MapInput {
+struct MapInput {
     current: String,
     project: Option<Result<(String, String), String>>,
     first: Option<Result<(String, String), String>>,
@@ -769,9 +769,25 @@ fn left(
     if search.changed() {
         ui.ctx().request_repaint();
     }
-    // Enter on a code typed in full applies it to the map.
-    if st.map_mode && search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        st.apply = enter_code(&st.query, st.map.as_ref());
+    if st.map_mode {
+        // The text field is in use while it has the focus, and the pass Escape takes it away: the keys are its own,
+        // not shortcuts (the tool), as for a coordinate system box.
+        if search.has_focus() || search.lost_focus() {
+            crate::crspicker::mark_open(ui.ctx());
+        }
+        // Enter on a code typed in full applies it to the map.
+        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            st.apply = enter_code(&st.query, st.map.as_ref());
+        }
+        match typed_check(&st.query) {
+            // A code or a definition a map can't be drawn in says why, under the search box, as the dialog did.
+            Some(Err(why)) => {
+                ui.label(egui::RichText::new(why).size(11.0).color(t.red));
+            }
+            // One typed in full is the system chosen, the one the card shows and Apply draws.
+            Some(Ok((code, _))) if search.changed() => st.selected = Some(code),
+            _ => {}
+        }
     }
     let view = st.view;
     ui.horizontal_wrapped(|ui| {
@@ -817,15 +833,10 @@ fn left(
         covers.on_disabled_hover_text(tl!("The map has no center in longitude and latitude."));
     }
     ui.checkbox(&mut st.favorites_only, tl!("Favourites only"));
-    // A code or a definition a map can't be drawn in says why, under any filter, as the dialog did.
-    if st.map_mode
-        && let Some(Err(why)) = typed_check(&st.query)
-    {
-        ui.label(egui::RichText::new(why).size(11.0).color(t.red));
-    }
-    // The map's own projections are no EPSG or ESRI system, nor a favourite, nor cover a place.
-    if st.map_mode && st.authority == Authority::All && !st.favorites_only && !(st.covers_center && has_center) {
-        map_projections(ui, st);
+    // The presets are no EPSG or ESRI system, nor a favourite, nor cover a place; a definition typed is offered anyway.
+    if st.map_mode {
+        let presets = st.authority == Authority::All && !st.favorites_only && !(st.covers_center && has_center);
+        map_projections(ui, st, presets);
     }
     let count = list.len().to_string();
     let counted = if list.len() == 1 { tl!("1 system").to_string() } else { crate::i18n::fmt("{count} systems", &[("count", &count)]) };
@@ -1099,7 +1110,12 @@ fn is_a_definition(query: &str) -> bool {
 
 /// Whether `query` is written as a code or a definition, to be taken as typed, not words to search.
 fn is_a_code(query: &str) -> bool {
-    !query.is_empty() && (query.bytes().all(|b| b.is_ascii_digit()) || query.contains([':', '=']) || is_a_definition(query))
+    !query.is_empty()
+        && (query.bytes().all(|b| b.is_ascii_digit())
+            || query.contains([':', '='])
+            || is_a_definition(query)
+            // `EPSG 3035`: the catalog reads an authority and a number with a space too.
+            || rustgis_engine::data::raster::crs_search::lookup(query).is_some())
 }
 
 /// What was typed, if it is a code or a definition (see [`is_a_code`]; words alone are searched, not taken
@@ -1121,8 +1137,8 @@ fn enter_code(query: &str, map: Option<&MapInput>) -> Option<String> {
 }
 
 /// The map's own projections, and a definition typed, above the list: one is chosen as a row is.
-fn map_projections(ui: &mut Ui, st: &mut Explorer) {
-    let own = presets(&st.query);
+fn map_projections(ui: &mut Ui, st: &mut Explorer, with_presets: bool) {
+    let own = if with_presets { presets(&st.query) } else { Vec::new() };
     // Only a definition is offered as a row: a code typed in full is a row of the catalog already.
     let as_typed = typed_check(&st.query).and_then(Result::ok).filter(|_| is_a_definition(st.query.trim())).map(|(code, _)| code);
     if as_typed.is_none() && own.is_empty() {
@@ -1185,7 +1201,11 @@ fn map_buttons(ui: &mut Ui, st: &mut Explorer, chosen: &str) {
             }
         }
     });
-    let check = rustgis_engine::map::Projection::from_code(chosen);
+    // What is typed and can't be drawn is what Apply says no to, not the card left from before.
+    let check = match typed_check(&st.query) {
+        Some(Err(why)) => Err(why),
+        _ => rustgis_engine::map::Projection::from_code(chosen),
+    };
     let same = st.map.as_ref().is_some_and(|m| check.as_ref().is_ok_and(|p| p.code() == m.current));
     ui.horizontal(|ui| {
         let apply = ui.add_enabled(check.is_ok() && !same, egui::Button::new(tl!("Apply")));
@@ -2348,6 +2368,61 @@ mod tests {
         h.get_by_label("Cover the center of the map").click();
         h.run_steps(3);
         assert!(h.query_by_label(&why).is_some(), "the reason is shown under the center filter: {why}");
+    }
+
+    #[test]
+    fn apply_draws_what_the_search_holds_not_the_card_left_from_before() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        search_map(&mut h, "robinson");
+        h.get_by_label("Robinson").click();
+        h.run_steps(3);
+        assert!(!h.get_by_label("Apply").accesskit_node().is_disabled(), "Robinson is chosen");
+        // What is typed can't be drawn: Apply says so instead of drawing Robinson.
+        search_map(&mut h, "albers +lat_1=-30 +lat_2=30");
+        assert!(h.get_by_label("Apply").accesskit_node().is_disabled(), "Apply must not draw Robinson over a reason");
+        // A code typed in full is the one chosen, and the one Apply draws.
+        search_map(&mut h, "3035");
+        assert_eq!(load(&h.ctx).selected.as_deref(), Some("EPSG:3035"));
+        h.get_by_label("Apply").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "EPSG:3035");
+    }
+
+    #[test]
+    fn a_definition_typed_is_offered_under_a_registry_or_favourites_filter() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        search_map(&mut h, "albers +lat_1=30 +lat_2=40");
+        h.get_by_label("EPSG").click();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("Use as typed").is_some(), "under the registry filter");
+        h.get_by_label("Any").click();
+        h.get_by_label("Favourites only").click();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("Use as typed").is_some(), "under Favourites only");
+        h.get_by_label_contains("Use as typed").click();
+        h.run_steps(3);
+        assert!(load(&h.ctx).selected.as_deref().is_some_and(|c| c.starts_with("albers")));
+    }
+
+    #[test]
+    fn enter_applies_an_authority_and_number_written_with_a_space() {
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        search_map(&mut h, "EPSG 3035");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().projection.code(), "EPSG:3035");
+    }
+
+    #[test]
+    fn the_search_box_keeps_escape_from_the_tool_shortcuts() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = map_window("mercator", vec2(1400.0, 900.0));
+        // The window opens with the search focused; the record must outlive the focus Escape takes away.
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").click();
+        h.run_steps(3);
+        assert!(crate::crspicker::list_is_open(&h.ctx), "the shortcuts see a text field in use, as for a coordinate system box");
     }
 
     #[test]
