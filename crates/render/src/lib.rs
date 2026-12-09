@@ -7320,7 +7320,10 @@ fn render_frame_attempt(
                         };
                         (sym, marks)
                     };
-                    // (The sort is the one step here that looks for no stop.)
+                    // A frame stopped while they waited draws none of their levels.
+                    if cancel::requested() {
+                        turns.clear();
+                    }
                     turns.sort_unstable();
                     turns.dedup();
                     let mut one: Vec<LineStroke> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
