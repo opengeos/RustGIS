@@ -8626,23 +8626,32 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
         }
     }
     if let Some(n) = new.filter(|_| unhidden > 0) {
-        s.notify(
-            format!("'{old}', renamed '{n}', lists every class again in {unhidden} legend(s): another layer is called '{n}', and a legend leaves classes out by layer name"),
-            false,
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedLegendSetting,
+            crate::notice_text::NoticeText::format(
+                "'{old}', renamed '{new}', lists every class again in {count} legend(s): another layer is called '{new}', and a legend leaves classes out by layer name",
+                [("old", old.to_string().into()), ("new", n.to_string().into()), ("count", unhidden.to_string().into())],
+            ),
         );
     }
     if let Some(n) = new.filter(|_| unclassed > 0) {
-        s.notify(
-            format!("'{old}', renamed '{n}', lost its class labels in {unclassed} legend(s): another layer is called '{n}', and a legend labels layers by name"),
-            false,
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedLegendSetting,
+            crate::notice_text::NoticeText::format(
+                "'{old}', renamed '{new}', lost its class labels in {count} legend(s): another layer is called '{new}', and a legend labels layers by name",
+                [("old", old.to_string().into()), ("new", n.to_string().into()), ("count", unclassed.to_string().into())],
+            ),
         );
     }
     // The text given for the layer goes while the layer stays: said. (A removed layer's goes
     // with its row.)
     if let Some(n) = new.filter(|_| unlabelled > 0) {
-        s.notify(
-            format!("'{old}', renamed '{n}', lost its label in {unlabelled} legend(s): another layer is called '{n}', and a legend labels layers by name"),
-            false,
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedLegendSetting,
+            crate::notice_text::NoticeText::format(
+                "'{old}', renamed '{new}', lost its label in {count} legend(s): another layer is called '{new}', and a legend labels layers by name",
+                [("old", old.to_string().into()), ("new", n.to_string().into()), ("count", unlabelled.to_string().into())],
+            ),
         );
     }
 }

@@ -105,7 +105,13 @@ fn hidden_classes_follow_a_renamed_or_removed_layer_and_a_shared_name_is_said() 
     s.run("layer.rename", &json!({"layer": "Countries", "name": "Rivers"})).unwrap();
     assert_eq!(hidden(&s, legend), Value::Null);
     let said = "'Countries', renamed 'Rivers', lists every class again in 1 legend(s)";
-    assert!(s.notices.iter().any(|n| n.text.contains(said)), "{:?}", s.notices);
+    assert!(
+        s.notices.iter().any(|n| n.text.contains(said) && n.loss == Some(rustgis_data::loss::LossCode::DroppedLegendSetting)
+            // A template the interface translates, the names kept as they are.
+            && matches!(&n.localized, Some(crate::notice_text::NoticeText::Format { key, .. }) if key.contains("renamed '{new}'"))),
+        "{:?}",
+        s.notices
+    );
 }
 
 #[test]
