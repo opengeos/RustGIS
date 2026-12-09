@@ -7172,6 +7172,11 @@ fn render_frame_attempt(
                     // at any of its levels: its style is looked up again as each of its levels goes
                     // down, so a feature waiting holds 24 bytes, not its symbol and marks.
                     let mut stacked: Vec<(&Geometry, f32, usize, bool)> = Vec::new();
+                    // A turn per waiting feature and level it has strokes at (one however many of its
+                    // strokes share it; a point with no marks has its marker at level 0), taken as it
+                    // is styled for the wait.
+                    let mut turns: Vec<(u8, usize)> = Vec::new();
+                    let mut its: Vec<u8> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
                     // As many as the memory left holds wait; the rest draw a feature at a time, said.
                     let level_room = if levels { *level_room.get_or_init(levels_room) } else { 0 };
                     let mut levels_past = false;
@@ -7254,11 +7259,9 @@ fn render_frame_attempt(
                         // stacked strokes: a splat would draw them unshifted, in one colour. Stacked
                         // fills show as the colour they make together at that size.
                         let splat_sym = if fills.is_empty() { sym } else { Symbol { fill: pattern_fill::tint(fills, sym.fill), ..sym } };
-                        // Nor a point drawn in levels: it waits for its level-0 turn.
                         if globe.is_none()
                             && !layer.graphics
                             && strokes.is_empty()
-                            && !(levels && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)))
                             && let Some(e) = extents.get(row)
                             && (ctx.splat(dest, e, g, &splat_sym)
                                 || (!gpu && direct && fills.is_empty() && ctx.small_polygon(dest, e, g, &sym)))
@@ -7280,6 +7283,17 @@ fn render_frame_attempt(
                             };
                         let room = stacked.len() < level_room;
                         levels_past |= waits && !room;
+                        if waits && room {
+                            its.clear();
+                            its.extend(marks.iter().enumerate().map(|(i, s)| s.level_at(i)));
+                            its.sort_unstable();
+                            its.dedup();
+                            if its.is_empty() {
+                                its.push(0);
+                            }
+                            let f = stacked.len();
+                            turns.extend(its.iter().map(|l| (*l, f)));
+                        }
                         match g {
                             Geometry::Point(_) | Geometry::MultiPoint(_) if waits && room => stacked.push((g, turn, row, false)),
                             Geometry::Point(c) if !point_marks::plain(&marks, turn) => ctx.marks(dest, *c, &sym, &marks, turn, None),
@@ -7296,10 +7310,9 @@ fn render_frame_attempt(
                             _ => ctx.feature(dest, g, &sym),
                         }
                     }
-                    // A turn per feature and level it has strokes at, by level and then the features'
-                    // order: a feature is visited only for its own levels, however many the layer has.
-                    // (A point with no marks has its marker at level 0.) A feature's strokes, or a
-                    // point's marks, as drawn.
+                    // The turns by level and then the features' order: a feature is visited only for its
+                    // own levels, however many the layer has, styled again for each. A feature's
+                    // strokes, or a point's marks, as drawn.
                     let marks_of = |g: &Geometry, row: usize| {
                         let (sym, strokes) = styler.style(row);
                         let marks = match g {
@@ -7308,25 +7321,7 @@ fn render_frame_attempt(
                         };
                         (sym, marks)
                     };
-                    // One turn per level a feature has, however many of its strokes share it; the
-                    // features are styled again here, a stop looked for every few thousand (the
-                    // sort after is the one step that isn't).
-                    let mut turns: Vec<(u8, usize)> = Vec::new();
-                    let mut its: Vec<u8> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
-                    for (f, (g, _, row, _)) in stacked.iter().enumerate() {
-                        if f % cancel::EVERY == 0 && f > 0 && cancel::requested() {
-                            break;
-                        }
-                        let (_, st) = marks_of(g, *row);
-                        its.clear();
-                        its.extend(st.iter().enumerate().map(|(i, s)| s.level_at(i)));
-                        its.sort_unstable();
-                        its.dedup();
-                        if its.is_empty() {
-                            its.push(0);
-                        }
-                        turns.extend(its.iter().map(|l| (*l, f)));
-                    }
+                    // (The sort is the one step here that looks for no stop.)
                     turns.sort_unstable();
                     turns.dedup();
                     let mut one: Vec<LineStroke> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
