@@ -779,8 +779,8 @@ mod tests {
         let left = "5 columns of types RustGIS has no field for were left out: names (struct), tags (list), nums (list), vals (list), counts (list)";
         // Nothing for the geometry, and `blob` said once, with why.
         assert_eq!(notes, [refused.as_str(), "1 column asked for isn't in the file: nope", left]);
-        // Past the first 64.
-        let many: Vec<String> = (0..65).map(|i| format!("c{i}")).collect();
+        // Past the first 64; a path asked for before (`c0`) or read already (`id`) isn't left out.
+        let many: Vec<String> = (0..65).map(|i| format!("c{i}")).chain(["c0".into(), "id".into()]).collect();
         let paths: Vec<&str> = many.iter().map(String::as_str).collect();
         let src = ParquetSource::open_bytes(file(0, "en"), "t").unwrap().with_columns(&paths);
         let notes: Vec<&str> = src.info().notes.iter().map(|n| n.text.as_str()).collect();
@@ -822,10 +822,21 @@ mod tests {
     /// but not after it (`[7]`), a list whose group holds one repeated field
     /// (`[{"values":[1,2]}]`), a map without values (`{"en":null}`, then `{}`), text that isn't
     /// UTF-8 (`bad`), a MAP whose entry group is a list (`m`, read as the list `[[1,2]]`) and a
-    /// map with a null key (`nk`).
+    /// map with a null key (`nk`), a struct holding a decimal (`dec`) and a list of text in DELTA
+    /// pages (`dl`).
     fn legacy_file(bare: &[Vec<i32>]) -> Vec<u8> {
         use ::parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
-        let message = "message schema { required binary geometry; optional group tags (LIST) { repeated binary array (UTF8); } repeated int32 bare;             optional group other (LIST) { repeated group x_tuple { required int32 v; } }             optional group nest (LIST) { repeated group element { repeated int32 values; } }             optional group keys (MAP) { repeated group key_value { required binary key (UTF8); } }             optional group bad (LIST) { repeated binary array (UTF8); }             optional group m (MAP) { repeated group key_value (LIST) { repeated int32 element; } }             optional group nk (MAP) { repeated group key_value { optional binary key (UTF8); } } }";
+        let message = "message schema { required binary geometry; \
+            optional group tags (LIST) { repeated binary array (UTF8); } \
+            repeated int32 bare; \
+            optional group other (LIST) { repeated group x_tuple { required int32 v; } } \
+            optional group nest (LIST) { repeated group element { repeated int32 values; } } \
+            optional group keys (MAP) { repeated group key_value { required binary key (UTF8); } } \
+            optional group bad (LIST) { repeated binary array (UTF8); } \
+            optional group m (MAP) { repeated group key_value (LIST) { repeated int32 element; } } \
+            optional group nk (MAP) { repeated group key_value { optional binary key (UTF8); } } \
+            optional group dec { optional int32 d (DECIMAL(5,2)); } \
+            optional group dl (LIST) { repeated binary array (UTF8); } }";
         let schema = Arc::new(::parquet::schema::parser::parse_message_type(message).unwrap());
         let geo = r#"{"version":"1.0.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#;
         let props = ::parquet::file::properties::WriterProperties::builder()
@@ -833,6 +844,7 @@ mod tests {
             .set_data_page_size_limit(16 << 10)
             .set_write_batch_size(256)
             .set_dictionary_enabled(false)
+            .set_column_encoding(vec!["dl".to_string(), "array".to_string()].into(), ::parquet::basic::Encoding::DELTA_BYTE_ARRAY)
             .build();
         let mut out = Vec::new();
         let mut w = ::parquet::file::writer::SerializedFileWriter::new(&mut out, schema, Arc::new(props)).unwrap();
@@ -874,6 +886,8 @@ mod tests {
         first_row!(ByteArrayType, [ByteArray::from(vec![0xff_u8])], [2], [0], 0);
         first_row!(Int32Type, [1, 2], [3, 3], [0, 2], 0);
         first_row!(ByteArrayType, Vec::<ByteArray>::new(), [2], [0], 0);
+        first_row!(Int32Type, [1234], [2], [0], 0);
+        first_row!(ByteArrayType, [ByteArray::from("x")], [2], [0], 0);
         rg.close().unwrap();
         w.close().unwrap();
         out
@@ -892,6 +906,12 @@ mod tests {
         assert_eq!(column(&fields, &batch.features, "nest"), [text(r#"[{"values":[1,2]}]"#), Value::Null]);
         assert_eq!(column(&fields, &batch.features, "keys"), [text(r#"{"en":null}"#), text("{}")]);
         assert_eq!(column(&fields, &batch.features, "m"), [text("[[1,2]]"), Value::Null]);
+        // Read cleanly, nothing is said to be left out of what was asked for.
+        assert!(src.info().notes.iter().all(|n| !n.text.contains("asked for")), "{:?}", src.info().notes);
+        let src = ParquetSource::open_bytes(legacy_file(&[vec![1], vec![]]), "t").unwrap().with_columns(&["dec", "dl"]);
+        let refused = "2 columns asked for were left out: dec (dec.d holds decimals), \
+            dl (dl.array holds text in DELTA pages, which a list or struct read as JSON doesn't take)";
+        assert!(src.info().notes.iter().any(|n| n.text == refused), "{:?}", src.info().notes);
     }
 
     #[test]
@@ -912,6 +932,18 @@ mod tests {
             .with_decoded_bytes(1 << 20);
         let err = src.read(&ALL).unwrap_err().to_string();
         assert!(err.contains("the levels of its pages take") && err.contains("budget has left"), "{err}");
+    }
+
+    #[test]
+    fn a_page_a_skip_stops_in_is_held_when_the_read_takes_from_it() {
+        // Row 1's 50,000 levels (about 2.4 MB) share row 0's page: the skip over row 0 fetches it,
+        // and the read of row 1 holds it whole before the crate decodes its levels.
+        let src = ParquetSource::open_bytes(legacy_file(&[vec![0], (0..50_000).collect()]), "t")
+            .unwrap()
+            .with_columns(&["bare"])
+            .with_decoded_bytes(1 << 20);
+        let err = src.read(&Request { extent: Some(Extent::new(0.5, -1.0, 1.5, 1.0)), limit: 100, own: None }).unwrap_err().to_string();
+        assert!(err.contains("the levels of its pages take"), "{err}");
     }
 
     #[test]

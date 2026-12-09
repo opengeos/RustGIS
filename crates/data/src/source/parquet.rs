@@ -47,7 +47,7 @@ const MAX_SCAN_BYTES: u64 = if cfg!(target_arch = "wasm32") { 64 << 20 } else { 
 /// The largest geometry, encoded, decoded to look at a file's coordinates as it opens.
 const PEEK_BYTES: usize = 1 << 20;
 
-/// The most nested columns [`ParquetSource::with_columns`] takes.
+/// The most paths [`ParquetSource::with_columns`] takes; it says the ones past them left out.
 const MAX_COLUMNS: usize = 64;
 
 /// What the notice of top-level columns not read as fields says of one, then of several.
@@ -269,8 +269,14 @@ impl ParquetSource {
                 }
             }
         }
-        let past: Vec<(String, String)> =
-            paths.iter().skip(MAX_COLUMNS).map(|p| (p.to_string(), format!("past the first {MAX_COLUMNS}"))).collect();
+        // Past the first 64, a path read already or asked for before isn't left out.
+        let past: Vec<(String, String)> = paths
+            .iter()
+            .enumerate()
+            .skip(MAX_COLUMNS)
+            .filter(|(k, p)| !paths.get(..*k).is_some_and(|before| before.contains(*p)) && !self.info.fields.iter().any(|f| f.name == **p))
+            .map(|(_, p)| (p.to_string(), format!("past the first {MAX_COLUMNS}")))
+            .collect();
         self.left_out.retain(|(name, _)| !past.iter().any(|(p, _)| p == name));
         refused.extend(past);
         if let Some(note) = super::columns_note(&refused, ["asked for was left out", "asked for were left out"]) {
@@ -1874,9 +1880,6 @@ impl CheckedPages {
         Ok(())
     }
 
-    /// Refuses a data page whose levels are longer than it is: the crate slices the page by their
-    /// lengths (`parquet` 60.2.0 `read_new_page`, `parse_v1_level`). A version 1 page's RLE levels, whose
-    /// length the crate checks, are walked to find where the bit-packed ones start.
     /// Refuses a data page of a column inside a list whose levels, with those of the pages before it,
     /// take more than the read has left: the crate decodes a whole list's levels in one call, and a
     /// few bytes of run-length levels can hold billions. A column not repeated has one level a row,
@@ -1897,6 +1900,9 @@ impl CheckedPages {
         self.note.hold(bytes).map_err(parquet::errors::ParquetError::General)
     }
 
+    /// Refuses a data page whose levels are longer than it is: the crate slices the page by their
+    /// lengths (`parquet` 60.2.0 `read_new_page`, `parse_v1_level`). A version 1 page's RLE levels, whose
+    /// length the crate checks, are walked to find where the bit-packed ones start.
     fn check_levels(&self, page: &parquet::column::page::Page) -> parquet::errors::Result<()> {
         use parquet::column::page::Page;
         let (bytes, len) = match page {
