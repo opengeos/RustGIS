@@ -359,11 +359,15 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
             shown.push(on);
         }
     }
+    // A tab ends before the », Detach and the ✕ that closes all: the one in view, alone and wider
+    // than the room, is cut there, with its own ✕ kept clear of theirs.
+    let end = r.min.x + 6.0 + room - if shown.len() < open.len() { more_w } else { 0.0 };
     let mut x = r.min.x + 6.0;
     for &i in &shown {
         let (Some(pane), Some(name), Some(w)) = (open.get(i).copied(), names.get(i).map(String::as_str), widths.get(i).copied()) else {
             continue;
         };
+        let w = w.min(end - x).max(pad + cross + 5.0);
         let (_, cmd) = right_title(pane);
         let on = pane == right;
         let tr = Rect::from_min_size(pos2(x, r.min.y), vec2(w, r.height()));
@@ -374,7 +378,8 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
             p.rect_filled(tr.shrink2(vec2(1.0, 5.0)), CornerRadius::same(4), t.hover);
         }
         let ink = if on { t.text } else { t.text_dim };
-        p.with_clip_rect(tr).text(pos2(tr.min.x + pad, tr.center().y), Align2::LEFT_CENTER, name, font(on), ink);
+        let label = tr.with_max_x(tr.max.x - 5.0 - cross - 2.0);
+        p.with_clip_rect(label).text(pos2(tr.min.x + pad, tr.center().y), Align2::LEFT_CENTER, name, font(on), ink);
         if on {
             p.line_segment([pos2(tr.min.x + 4.0, r.max.y - 1.5), pos2(tr.max.x - 4.0, r.max.y - 1.5)], Stroke::new(2.0, t.accent));
         }

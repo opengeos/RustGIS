@@ -258,6 +258,26 @@ fn detach_in_the_header_sends_the_pane_in_view_to_its_window() {
 }
 
 #[test]
+fn a_long_tab_in_view_keeps_its_close_clear_of_detach() {
+    let mut h = harness(false);
+    let id = h.state().session.map().layers.iter().find(|l| l.name == "Countries").unwrap().id;
+    // Layer Properties names its layer, up to 24 letters: at some length its tab reaches Detach.
+    for n in 1..=24 {
+        let name: String = "Wide layer name, longer!".chars().take(n).collect();
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().name = name;
+        run(&mut h, "ui.pane.layerProperties", json!({"layer": id}));
+        let tab = crate::layerprops::tab_name(h.state());
+        let close = h.get_by_label(&format!("Close {tab}")).rect();
+        let detach = h.get_by_label("Detach").rect();
+        let all = h.get_by_label("Close all panes").rect();
+        assert!(!close.intersects(detach) && !close.intersects(all), "{n}: {close:?} {detach:?} {all:?}");
+        // Wider still, Bookmarks and History go to the » menu: the ✕ stays clear of it too.
+        let more = h.query_by_label("2 more panes").map(|m| m.rect());
+        assert!(more.is_none_or(|m| !close.intersects(m)), "{n}: {close:?} {more:?}");
+    }
+}
+
+#[test]
 fn only_the_panes_that_go_to_a_window_offer_detach() {
     let mut h = harness(false);
     h.state_mut().ui.open_right(RightPane::Annotation);
