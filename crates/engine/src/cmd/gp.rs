@@ -757,39 +757,47 @@ impl ToolRun {
         let still = std::sync::Arc::new(move || current.check().is_ok()) as crate::render::rustgis_tiles::cache::Still;
         // A bug in reading the inputs, like one in a tool, must not take the app down.
         let mut done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::render::rustgis_tiles::cache::with_still(still, || {
-                let inputs = match inputs_of(snap, Some(spec), &params, tiled_for(&pin)) {
-                    Ok(inputs) => inputs,
-                    // A Cancel while the inputs are read names the tool, as one while it runs does.
-                    Err(_) if control.is_cancelled() => {
-                        let result = Err(format!("{name} was cancelled while it read its inputs"));
-                        return ToolDone {
-                            inputs: Vec::new(),
-                            result,
-                            full_ids: FullIds::new(),
-                            crs_converted: Vec::new(),
-                            crs_used: Vec::new(),
-                        };
+            rustgis_data::raster::crs::on_worker(|| {
+                crate::render::rustgis_tiles::cache::with_still(still, || {
+                    let inputs = match inputs_of(snap, Some(spec), &params, tiled_for(&pin)) {
+                        Ok(inputs) => inputs,
+                        // A Cancel while the inputs are read names the tool, as one while it runs does.
+                        Err(_) if control.is_cancelled() => {
+                            let result = Err(format!("{name} was cancelled while it read its inputs"));
+                            return ToolDone {
+                                inputs: Vec::new(),
+                                result,
+                                full_ids: FullIds::new(),
+                                crs_converted: Vec::new(),
+                                crs_used: Vec::new(),
+                            };
+                        }
+                        Err(e) => {
+                            return ToolDone {
+                                inputs: Vec::new(),
+                                result: Err(e),
+                                full_ids: FullIds::new(),
+                                crs_converted: Vec::new(),
+                                crs_used: Vec::new(),
+                            };
+                        }
+                    };
+                    let mut result = pin.run(&inputs, &params, control, &|| continuation.check());
+                    if let Ok(r) = &mut result {
+                        r.messages.extend(inputs.messages.iter().cloned());
+                        r.losses.extend(inputs.losses.iter().cloned());
                     }
-                    Err(e) => {
-                        return ToolDone {
-                            inputs: Vec::new(),
-                            result: Err(e),
-                            full_ids: FullIds::new(),
-                            crs_converted: Vec::new(),
-                            crs_used: Vec::new(),
-                        };
+                    if let Err(e) = result.as_mut().map_or(Ok(()), |r| inputs.hold_results(r)) {
+                        result = Err(e);
                     }
-                };
-                let mut result = rustgis_data::raster::crs::on_worker(|| pin.run(&inputs, &params, control, &|| continuation.check()));
-                if let Ok(r) = &mut result {
-                    r.messages.extend(inputs.messages.iter().cloned());
-                    r.losses.extend(inputs.losses.iter().cloned());
-                }
-                if let Err(e) = result.as_mut().map_or(Ok(()), |r| inputs.hold_results(r)) {
-                    result = Err(e);
-                }
-                ToolDone { inputs: Vec::new(), result, full_ids: full_ids(&inputs.loaded), crs_converted: Vec::new(), crs_used: Vec::new() }
+                    ToolDone {
+                        inputs: Vec::new(),
+                        result,
+                        full_ids: full_ids(&inputs.loaded),
+                        crs_converted: Vec::new(),
+                        crs_used: Vec::new(),
+                    }
+                })
             })
         }))
         .unwrap_or_else(|payload| ToolDone {

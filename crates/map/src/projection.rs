@@ -608,7 +608,8 @@ impl Projector {
         let esri = esri_wkt_of(&def, &label);
         // Noted as used, so a background export of a map drawn in it says its missing grid: under
         // the key its transformer is kept by ([`transformer_key`]).
-        rustgis_data::raster::crs::note_used(&transformer_key(&def, &label), || label.to_string());
+        let key = transformer_key(&def, &label);
+        rustgis_data::raster::crs::note_used(&key, || label.to_string());
         let crs = match (epsg, esri) {
             (Some(c), _) => Some(Crs::Epsg(c)),
             (None, Some(_)) => {
@@ -621,8 +622,8 @@ impl Projector {
             (Some(c), _) => rustgis_data::raster::Crs::Epsg(c)
                 .transformer()
                 .map_err(|e| e.strip_prefix(&format!("{label}: ")).unwrap_or(&e).to_string()),
-            (None, Some(wkt)) => rustgis_data::raster::crs::transformer_of_wkt(wkt),
-            (None, None) => rustgis_data::raster::crs::transformer_of(&def),
+            (None, Some(wkt)) => rustgis_data::raster::crs::transformer_of_wkt(wkt).map(|t| t.marked(&key, || label.to_string())),
+            (None, None) => rustgis_data::raster::crs::transformer_of(&def).map(|t| t.marked(&key, || label.to_string())),
         }
         .map_err(|e| refusal(code, proj, &e))?;
         let params = engine.params().cloned();

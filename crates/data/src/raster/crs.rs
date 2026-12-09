@@ -2635,7 +2635,8 @@ impl Transformer {
     /// This transformer, noting each conversion through it under `key` (its system's, as
     /// [`note_used`] notes it, called `label`) for the thread asking for it now
     /// ([`take_converted`]).
-    fn marked(mut self, key: &str, label: impl FnOnce() -> String) -> Transformer {
+    /// Marks this transformer so conversions through it are noted under `key` ([`take_converted`]).
+    pub fn marked(mut self, key: &str, label: impl FnOnce() -> String) -> Transformer {
         if matches!(self.kind, Kind::Terrio(_)) {
             self.mark = ConvertMark::of(key, label);
         }
