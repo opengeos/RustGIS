@@ -345,15 +345,16 @@ impl DisplacedGroups {
     /// Groups a chunk's drawn points (`rows`) at `distance` in the map's coordinates, as
     /// [`ClusterGroups::add`] does: each point that joins another is left out of `rows`, to be
     /// drawn displaced. `style` gives a row's symbol, marks, turn and the size it is laid out by
-    /// (its symbol's in the view shown), `selected` whether it is selected. Returns the rows left
-    /// out, ascending.
+    /// (its symbol's in the view shown), none for a row not grouped (one that draws nothing:
+    /// [`rustgis_map::effects::draws_nothing`]), `selected` whether it is selected. Returns the rows
+    /// left out, ascending.
     pub fn add(
         &mut self,
         geoms: &[Option<&Geometry>],
         rows: &mut [bool],
         distance: f64,
         plane: Option<&rustgis_map::projection::Flat>,
-        style: impl Fn(usize) -> (Symbol, Vec<LineStroke>, f32, f32),
+        style: impl Fn(usize) -> Option<(Symbol, Vec<LineStroke>, f32, f32)>,
         selected: impl Fn(usize) -> bool,
     ) -> Vec<usize> {
         if self.grouping.is_none() {
@@ -376,11 +377,8 @@ impl DisplacedGroups {
             if rows.get(row) != Some(&true) || !c.is_finite() {
                 continue;
             }
-            let st = style(row);
-            // One that draws nothing isn't grouped (as clusters leave it out).
-            if rustgis_map::effects::draws_nothing(&st.0, || !st.1.is_empty()) {
-                continue;
-            }
+            // None: one not grouped (one that draws nothing, as clusters leave it out).
+            let Some(st) = style(row) else { continue };
             let from = self.styles.len().saturating_sub(DISPLACED_STYLE_LOOKBACK);
             let found = self.styles.iter().skip(from).position(|s| *s == st);
             let style_bytes = if found.is_some() { 0 } else { std::mem::size_of_val(&st) + std::mem::size_of::<LineStroke>() * st.1.len() };

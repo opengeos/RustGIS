@@ -4684,7 +4684,7 @@ fn point_cluster_and_displacement_renderers_are_read() {
     assert!(t.iter().any(|t| t.contains("point displacement distance in map units, taken as QGIS's default 3 mm")), "{t:?}");
     assert!(t.iter().any(|t| t.contains("centre symbol's square shape, drawn as a circle")), "{t:?}");
     // A centre outline dashed and 0.5 mm wide: drawn solid and half a point wide, noted; a clear
-    // centre symbol: no centre, as QGIS draws none.
+    // centre symbol keeps its place, its outline noted.
     let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();
     let (head, centre) = text.split_once("name=\"centerSymbol\"").unwrap();
     let dashed = centre
@@ -4701,7 +4701,9 @@ fn point_cluster_and_displacement_renderers_are_read() {
     let clear = format!("{}alpha=\"0\"{}", &head[..at], &head[at + "alpha=\"1\"".len()..]);
     let mut report = Report::default();
     let st = read_style(&format!("{clear}name=\"centerSymbol\"{centre}"), "points", &mut report).unwrap();
-    assert_eq!(st.displacement.unwrap().centre, None, "{:?}", texts(&report));
+    // Its place kept, its fill clear, its outline (drawn opaque) noted.
+    assert_eq!(st.displacement.unwrap().centre.map(|c| c.a()), Some(0), "{:?}", texts(&report));
+    assert!(texts(&report).iter().any(|t| t.contains("centre symbol's opacity of 0, given to its fill only")), "{:?}", texts(&report));
     // A centre with no outline: drawn outlined dark grey, noted.
     let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();
     let (head, centre) = text.split_once("name=\"centerSymbol\"").unwrap();

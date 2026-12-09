@@ -6843,16 +6843,29 @@ fn render_frame_attempt(
             let mut displaced_rows: Vec<usize> = Vec::new();
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
+            // Laid out by the symbols in the view shown, as a click finds them: a tilted view's band
+            // styles them at its own scale (`@map_scale`) to draw them.
+            let shown_styler = (layer.aggregation.is_some() && matches!(labels_to, Labels::Tilted(..)))
+                .then(|| layer.styler_with(chunk_label_env.clone()));
+            // Whether a point is grouped: not one that draws nothing (a switched-off class's) in
+            // the view shown, as the map's hit tests judge it. `sym` and `strokes`: its style as
+            // drawn, the view shown's where no band styles it otherwise.
+            let grouped = |r: usize, sym: &Symbol, strokes: &[LineStroke]| match &shown_styler {
+                Some(s) => {
+                    let (sym, strokes) = s.style(r);
+                    !rustgis_map::effects::draws_nothing(&sym, || !s.marks(r, strokes).is_empty())
+                }
+                None => !rustgis_map::effects::draws_nothing(sym, || !styler.marks(r, strokes).is_empty()),
+            };
             if let Some(c) = layer.clusters() {
                 // In the map's coordinates at the view's map units a pixel, as the map's hit tests
                 // group them (on the globe too, its lon/lat points projected as the flat map's, so a
                 // click reaches the points of the circle drawn).
                 let (points, _) = c.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
-                // A point that draws nothing (a switched-off class's) isn't grouped.
                 let fill = |r: usize| {
                     let (sym, strokes) = styler.style(r);
-                    (!rustgis_map::effects::draws_nothing(&sym, || !styler.marks(r, strokes).is_empty())).then_some(sym.fill)
+                    grouped(r, &sym, strokes).then_some(sym.fill)
                 };
                 clusters.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), fill, |r| {
                     picked.contains(&r)
@@ -6863,13 +6876,13 @@ fn render_frame_attempt(
                 // symbol moves: its label and diagram stay at its own place, as QGIS keeps them.
                 let (points, ..) = d.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
-                // Laid out by the symbols' sizes in the view shown, as a click finds them: a tilted
-                // view's band styles them at its own scale (`@map_scale`) to draw them.
-                let shown_styler = matches!(labels_to, Labels::Tilted(..)).then(|| layer.styler_with(chunk_label_env.clone()));
                 let style = |r: usize| {
                     let (sym, strokes) = styler.style(r);
+                    if !grouped(r, &sym, strokes) {
+                        return None;
+                    }
                     let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
-                    (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size)
+                    Some((sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size))
                 };
                 displaced_rows =
                     displaced.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), style, |r| {
