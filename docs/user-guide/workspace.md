@@ -119,8 +119,9 @@ changes?**
   keeps that file. A separate recovered copy or a project that was never saved has no file,
   so **Save** asks where to write it. **Cancel** while it restores keeps what is back so far,
   and **Undo** steps back through the restored changes. If some changes can't be restored,
-  do the step RustGIS names, and any after it, again. If it names no step, do your last changes again. **Messages** says why,
-  such as a step that used a password or other private detail, or read or wrote outside the project.
+  do the step RustGIS names, and any after it, again. If it names no step, do your last
+  changes again. **Messages** says why, such as a step that used a password or other private
+  detail, or read or wrote outside the project.
   Copies skipped because they are damaged or need a newer version stay on disk.
 - **Discard** deletes the copy.
 - **Later** keeps the copy for the next launch.

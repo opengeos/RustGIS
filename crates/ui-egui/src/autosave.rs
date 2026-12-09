@@ -15,6 +15,8 @@ use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::RustGisApp;
 use crate::theme::{Tokens, semibold};
+#[cfg(not(target_arch = "wasm32"))]
+use rustgis_engine::data::provenance::StampedReadError;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod journal;
@@ -616,9 +618,6 @@ struct FileRestoreIssue {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-use rustgis_engine::data::provenance::StampedReadError;
-
-#[cfg(not(target_arch = "wasm32"))]
 enum ReplayFailure {
     Open(String),
     ProjectFile(StampedReadError),
@@ -750,14 +749,29 @@ fn finish_replay(app: &mut RustGisApp) {
             if let Some(stopped) = replay.stopped {
                 let step = app.session.registry.get(&stopped.command).map(|spec| tl_raw!(spec.label).trim_end_matches('…').to_string());
                 let reason = tl_raw!(&stopped.reason);
-                // Messages keeps why; the dialog says only what to do again.
-                let (notice, shown) = match &step {
-                    Some(step) => (
+                // Messages keeps why; the dialog says only what to do again. One notice says both
+                // losses when an earlier autosave also stopped partway.
+                let (notice, shown) = match (&step, fell_back) {
+                    (Some(step), false) => (
                         fmt("Changes from “{step}” onward weren't restored: {reason}.", &[("step", step), ("reason", reason)]),
                         fmt("Changes before “{step}” are back. Do that step and any after it again.", &[("step", step)]),
                     ),
-                    None => (
+                    (Some(step), true) => (
+                        fmt(
+                            "Changes from “{step}” onward weren't restored: {reason}. Changes made after the last autosave weren't restored either.",
+                            &[("step", step), ("reason", reason)],
+                        ),
+                        fmt("Changes before “{step}” are back. Do that step and any after it again.", &[("step", step)]),
+                    ),
+                    (None, false) => (
                         fmt("The last changes weren't restored: {reason}. Do your last changes again.", &[("reason", reason)]),
+                        tl!("Your last changes are missing. Do them again.").to_string(),
+                    ),
+                    (None, true) => (
+                        fmt(
+                            "The last changes weren't restored: {reason}. Changes made after the last autosave weren't restored either. Do your last changes again.",
+                            &[("reason", reason)],
+                        ),
                         tl!("Your last changes are missing. Do them again.").to_string(),
                     ),
                 };
@@ -2595,7 +2609,8 @@ mod folder {
             use egui_kittest::kittest::Queryable;
             use serde_json::json;
 
-            for problem in ["changed", "unreadable", "same metadata"] {
+            // The last case's earlier autosave also stops partway: one notice says both losses.
+            for (problem, earlier_stops) in [("changed", false), ("unreadable", false), ("same metadata", false), ("changed", true)] {
                 let temp = tempfile::tempdir().unwrap();
                 let dir = temp.path().join("recovery");
                 let path = temp.path().join("Survey.rgis");
@@ -2639,6 +2654,11 @@ mod folder {
                 };
                 store.write(session.project.clone(), copy);
                 session.run("layer.template", &json!({"template":"points","name":"Earlier journal edit"})).unwrap();
+                if earlier_stops {
+                    session
+                        .run("layer.template", &json!({"template":"points","name":"Earlier stop","password":"synthetic-credential"}))
+                        .unwrap();
+                }
                 store.flush();
                 drop(session);
                 drop(store);
@@ -2687,15 +2707,21 @@ mod folder {
                 if unrelated_copy {
                     expected_notices.push("More unsaved changes will be offered next time RustGIS starts.");
                 }
-                expected_notices.push("Changes made after the last autosave weren't restored. Do them again.");
+                expected_notices.push(if earlier_stops {
+                    "Changes from “Layer Template” onward weren't restored: it used a password or other private detail. Changes made after the last autosave weren't restored either."
+                } else {
+                    "Changes made after the last autosave weren't restored. Do them again."
+                });
                 let notices = app.session.notices_since(notices_before).iter().map(|notice| notice.text.as_str()).collect::<Vec<_>>();
                 assert_eq!(notices, expected_notices);
                 let lost = app.session.notices_since(notices_before).iter().filter(|n| n.loss().is_some()).count();
                 assert_eq!(lost, 1, "the newer changes left out are a counted loss");
-                assert_eq!(
-                    app.autosave.replay_summary.as_deref(),
-                    Some("Changes made after the last autosave are missing. Do them again.")
-                );
+                let summary = if earlier_stops {
+                    "Changes before “Layer Template” are back. Do that step and any after it again."
+                } else {
+                    "Changes made after the last autosave are missing. Do them again."
+                };
+                assert_eq!(app.autosave.replay_summary.as_deref(), Some(summary));
                 let store = app.services.recovery.as_ref().unwrap();
                 store.flush();
                 assert_eq!(store.waiting(), usize::from(unrelated_copy));
