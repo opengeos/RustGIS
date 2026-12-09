@@ -2143,8 +2143,11 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
         }
         Err(e) => return Err(format!("{path}: {e}")),
     };
-    let reads =
-        read.layers.into_iter().map(|(dataset, report)| rustgis_data::io::LayerRead { dataset, report, styles: Vec::new() }).collect();
+    let reads = read
+        .layers
+        .into_iter()
+        .map(|(dataset, report)| rustgis_data::io::LayerRead { dataset, report, styles: Vec::new(), group: None })
+        .collect();
     // The tables read, then those it couldn't read (compressed, raster fields), through GDAL when it
     // is installed; else, or if GDAL can't either, said. The second go on whether the first added.
     let mut results: Vec<Value> = Vec::new();
@@ -2737,7 +2740,12 @@ fn city_reads(file_name: &str, bytes: &[u8], crs: Option<rustgis_data::raster::C
         .into_iter()
         .map(|(mut dataset, report)| {
             dataset.source.get_or_insert_with(|| file_name.to_string());
-            rustgis_data::io::LayerRead { dataset, report, styles: Vec::new() }
+            rustgis_data::io::LayerRead {
+                dataset,
+                report,
+                styles: Vec::new(),
+                group: Some(rustgis_data::io::city_model_group_name(file_name)),
+            }
         })
         .collect())
 }
@@ -2897,7 +2905,7 @@ fn dxf_reads(
     Ok(rustgis_data::dxf::read(name, bytes, &opts)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .map(|(dataset, report)| rustgis_data::io::LayerRead { dataset, report, styles: Vec::new() })
+        .map(|(dataset, report)| rustgis_data::io::LayerRead { dataset, report, styles: Vec::new(), group: None })
         .collect())
 }
 
@@ -3479,7 +3487,7 @@ pub(crate) fn add_layers(
             rustgis_data::landxml::read(file_name, bytes, Some(crs))
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|(dataset, report)| rustgis_data::io::LayerRead { dataset, report, styles: Vec::new() })
+                .map(|(dataset, report)| rustgis_data::io::LayerRead { dataset, report, styles: Vec::new(), group: None })
                 .collect()
         }
         None => match rustgis_data::io::read_layers(file_name, bytes) {
@@ -3593,16 +3601,42 @@ fn add_reads(
         }
     }
     reads.sort_by_key(|r| stack_rank(r.dataset.geometry_type));
+    // A city model that gives two or more layers goes in a group of its own (#4135), the map's
+    // limit checked before any layer is added so none is left loose.
+    let mut models: Vec<(String, Vec<u32>)> = Vec::new();
+    for g in reads.iter().filter_map(|r| r.group.as_deref()) {
+        if !models.iter().any(|(m, _)| m == g) {
+            models.push((g.to_string(), Vec::new()));
+        }
+    }
+    models.retain(|(g, _)| reads.iter().filter(|r| r.group.as_deref() == Some(g)).count() > 1);
+    if s.map().groups.len() + models.len() > rustgis_map::MAX_GROUPS {
+        return Err(format!("a map holds at most {} groups", rustgis_map::MAX_GROUPS));
+    }
     let mut q = p.clone();
+    // A name given names the group of a model added by itself; a zip's goes to its first layer.
+    let group_name = ps(p, "name")
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && models.len() == 1 && !file_name.to_ascii_lowercase().ends_with(".zip"))
+        .map(str::to_string);
+    if group_name.is_some()
+        && let Some(o) = q.as_object_mut()
+    {
+        o.remove("name");
+    }
     for read in reads {
         let name = read.dataset.name.clone();
         let styles = read.styles;
+        let group = read.group;
         // A layer that can't be added is skipped and said; the others are still added. A name
         // given goes to the first layer actually added.
         match add_read(s, &q, (read.dataset, read.report), read_zoom) {
             Ok(r) => {
                 if let Some(id) = r.get("layer").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok()) {
                     apply_styles(s, id, &styles);
+                    if let Some((_, ids)) = models.iter_mut().find(|(m, _)| group.as_deref() == Some(m)) {
+                        ids.push(id);
+                    }
                 }
                 // A standalone table isn't drawn, so it frames nothing.
                 if r.get("layer").is_some() {
@@ -3629,10 +3663,31 @@ fn add_reads(
     for f in &failed {
         s.notify(format!("{file_name}: {f}"), true);
     }
+    let groups: Vec<u32> = models
+        .into_iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(model, mut ids)| {
+            let mut title = group_name.clone().unwrap_or(model);
+            let most = MAX_LAYER_NAME;
+            if title.chars().count() > most {
+                title = format!("{}\u{2026}", title.chars().take(most - 1).collect::<String>());
+                s.notify(format!("{file_name}: the group's name is cut to {most} characters"), false);
+            }
+            // Top first, as the map draws them (the layers went in bottom first).
+            ids.reverse();
+            let mut group = rustgis_map::LayerGroup::new(title);
+            group.children = ids;
+            s.map_mut().add_group(group)
+        })
+        .collect();
     let layers: Vec<Value> = added.iter().filter_map(|r| r.get("layer").cloned()).collect();
     let tables: Vec<Value> = added.iter().filter_map(|r| r.get("table").cloned()).collect();
     let features = added.iter().filter_map(|r| r.get("features").and_then(Value::as_u64)).fold(0, u64::saturating_add);
     let mut out = json!({"layers": layers, "tables": tables, "features": features});
+    if let Some(first) = groups.first() {
+        out["group"] = json!(first);
+        out["groups"] = json!(groups);
+    }
     // The first layer, as the result of adding a single file says it.
     if let Some(first) = layers.first() {
         out["layer"] = first.clone();
