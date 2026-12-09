@@ -240,3 +240,35 @@ fn plugins_fetch_ranges_in_the_browser() {
     fetch_mode(false, true);
     rustgis_plugins::unload("eng-fetch-range-web");
 }
+
+/// In the desktop app (downloads left to the app) a fetch over the default limit doesn't hold the
+/// window: it answers pending, is made off the frame, and the command runs again with it. One
+/// within the default still waits for its answer, as before.
+#[test]
+fn plugins_fetch_large_documents_off_the_frame_in_the_desktop_app() {
+    let mut s = world();
+    s.leave_downloads = true;
+    plugin("eng-fetch-app", &["network"]);
+    let (base, seen) = serve_ranges();
+    fetch_mode(true, true);
+    let small = forward(&mut s, "eng-fetch-app", "host.fetch", json!({"url": format!("{base}/small"), "encoding": "base64"})).unwrap();
+    assert_eq!(decoded(&small), octets(50), "waited for");
+    let url = format!("{base}/json3");
+    let r = forward(&mut s, "eng-fetch-app", "host.fetch", json!({"url": url, "maxBytes": 4_000_000})).unwrap();
+    assert_eq!(r["pending"], true, "{r}");
+    assert_eq!(r["fetching"], json!([url]));
+    let t0 = std::time::Instant::now();
+    let ran = loop {
+        let ran = s.poll_plugin_retries();
+        if !ran.is_empty() || t0.elapsed() > std::time::Duration::from_secs(10) {
+            break ran;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: polling for the resumed plugin command
+    };
+    assert_eq!(ran.len(), 1);
+    let answer = ran.first().unwrap().1.as_ref().unwrap();
+    assert_eq!(answer["json"]["v"].as_str().map(str::len), Some(3_000_000));
+    assert_eq!(seen.lock().unwrap().len(), 2, "each fetched once");
+    fetch_mode(false, true);
+    rustgis_plugins::unload("eng-fetch-app");
+}

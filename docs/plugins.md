@@ -795,7 +795,9 @@ that needs it left out.
   never reads what another fetched. Errors are kept for 30 seconds,
   so every command waiting for an address sees its error; after that it is fetched again.
 - On the desktop and the command line the request waits for the answer: at most 20 seconds for
-  one, and 60 seconds for all the fetches of one plugin call. A call makes at most 64 fetches.
+  one, and 60 seconds for all the fetches of one plugin call. A call makes at most 64 fetches. In
+  a command the desktop app runs (from its button, panel or menu), one that asks for more than
+  2 MiB (`maxBytes`, below) answers as in the web app, next, instead (still within 20 seconds).
 - In the web app nothing may wait. A fetch that isn't kept yet answers
   `{"pending": true, "url"}` and starts in the background. The command should then return
   straight away, before doing anything outside the project (writing a file): RustGIS undoes
@@ -831,9 +833,11 @@ out of bounds or of the wrong type (`null` too) is an error, never clamped. They
   limit is 2 MiB. An answer over the limit is an error that says the limit and that `maxBytes`
   raises it. The fetches of one plugin call that ask for more than 2 MiB may ask for 16 MiB in
   all: past that the fetch is an error. Answers fetched with more than 2 MiB are kept apart from the
-  rest (about 32 MiB of them), so they don't push the small ones out, and only in the web app,
-  where the command's next run reads them: on the desktop and the command line each such fetch is
-  made again. They are kept without `json`, which is made again for each call that wants it.
+  rest (about 32 MiB of them), so they don't push the small ones out, and only where the
+  command's next run reads them: on the command line each such fetch is made again. In a command the
+  desktop app runs (from its button, panel or menu) such a fetch doesn't hold the window: it answers
+  `{"pending": true, "url"}` and runs off the frame, and the command runs again with it, as in the
+  web app (see above). Run by the Assistant or a script, it waits. They are kept without `json`, which is made again for each call that wants it.
   Several commands waiting at once share that room, so one may have to fetch its answer again.
 - `"range": [first, last]` asks for the octets `first` to `last` of the file, counted from 0
   (`Range: bytes=first-last`), and `"tail": n` for its last `n` octets (`Range: bytes=-n`), when
