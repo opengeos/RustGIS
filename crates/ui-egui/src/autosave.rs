@@ -1585,7 +1585,7 @@ mod folder {
                     let snapshot = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
                     if let Some((project, about)) = snapshot {
                         match write(*project, &about) {
-                            Ok(()) => leftover.drain(..).for_each(|p| remove(&p)),
+                            Ok(()) => leftover.drain(..).for_each(|p| remove_copy(dir, &p)),
                             Err(e) => fail(e),
                         }
                     }
@@ -1650,14 +1650,19 @@ mod folder {
                 }
                 Job::Remove(path) => remove_copy(dir, &path),
                 Job::RetireSource { source, copy } => {
-                    let retained = (|| {
+                    let moved = (|| {
                         let prefix = restored_source_prefix(&copy).ok_or_else(|| std::io::Error::other("missing copy name"))?;
                         let anchor = describe(&source).journal.ok_or_else(|| std::io::Error::other("missing journal identity"))?;
                         let retained = dir.join(format!("{prefix}{}", anchor.id));
-                        std::fs::rename(&source, retained)
+                        std::fs::rename(&source, &retained).map(|()| retained)
                     })();
-                    if let Err(error) = retained.and_then(|()| sync_copy(dir)) {
-                        leftover.push(source);
+                    // Whichever name the record has now is the one the next durable copy removes.
+                    let failed = match moved {
+                        Ok(retained) => sync_copy(dir).err().map(|error| (retained, error)),
+                        Err(error) => Some((source, error)),
+                    };
+                    if let Some((path, error)) = failed {
+                        leftover.push(path);
                         log::warn!("autosave: could not set aside the restored source: {error}");
                         fail(tl!("RustGIS couldn't set aside the original record of your changes.").to_string());
                     }
