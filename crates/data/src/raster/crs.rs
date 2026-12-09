@@ -2418,15 +2418,31 @@ impl ConvertMark {
 
     pub(crate) fn hit(&self) {
         use std::sync::atomic::Ordering::Relaxed;
-        let own_only = WORKER_OWN.try_with(std::cell::Cell::get).unwrap_or(false);
-        if !own_only {
-            let looked = self.into.looked.load(Relaxed);
-            if self.noted.load(Relaxed) != looked && self.noted.swap(looked, Relaxed) != looked {
-                self.into.note(&self.key, &self.label);
+        let worker = WORKER_SET.try_with(|w| w.borrow().clone()).ok().flatten();
+        if let Some(target) = worker {
+            let looked = target.looked.load(Relaxed);
+            let noted = HERE.try_with(|seen| {
+                let Ok(mut marks) = seen.try_borrow_mut() else { return true };
+                if marks.contains(&(self.id, looked)) {
+                    return true;
+                }
+                marks.rotate_right(1);
+                if let Some(first) = marks.first_mut() {
+                    *first = (self.id, looked);
+                }
+                false
+            });
+            if noted == Ok(false) {
+                target.note(&self.key, &self.label);
             }
+            return;
+        }
+        let looked = self.into.looked.load(Relaxed);
+        if self.noted.load(Relaxed) != looked && self.noted.swap(looked, Relaxed) != looked {
+            self.into.note(&self.key, &self.label);
         }
         let _ = CONVERTED.try_with(|here| {
-            if !own_only && std::sync::Arc::ptr_eq(here, &self.into) {
+            if std::sync::Arc::ptr_eq(here, &self.into) {
                 return;
             }
             let looked = here.looked.load(Relaxed);
@@ -2449,35 +2465,39 @@ impl ConvertMark {
 }
 
 thread_local! {
-    /// True while this thread is a background worker that hands back its own `take_approximated()`
-    /// (such as `ExportRun::run`), so a transformer created on the UI thread does not also note
-    /// into the UI thread's set.
-    static WORKER_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When set, this thread (or a helper thread it spawned) belongs to a background worker whose
+    /// conversions record into this `Converted` set rather than a UI-thread creator's `self.into`.
+    static WORKER_SET: std::cell::RefCell<Option<std::sync::Arc<Converted>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Whether this thread is currently inside [`on_worker`].
-pub fn is_on_worker() -> bool {
-    WORKER_OWN.try_with(std::cell::Cell::get).unwrap_or(false)
+/// Captured background-worker conversion target for helper threads spawned from [`on_worker`].
+#[derive(Clone)]
+pub struct WorkerScope(Option<std::sync::Arc<Converted>>);
+
+/// Captures the current thread's [`WorkerScope`] so scoped helper threads can inherit it.
+pub fn worker_scope() -> WorkerScope {
+    WorkerScope(WORKER_SET.try_with(|w| w.borrow().clone()).ok().flatten())
 }
 
-/// Runs `f` with `WORKER_OWN` set to `on`, so helper threads spawned from a worker inherit its
-/// isolation without leaking into a UI-thread creator set.
-pub fn with_worker<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    struct Reset(bool);
+/// Runs `f` with `scope` installed as the worker conversion target.
+pub fn with_worker_scope<R>(scope: &WorkerScope, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<std::sync::Arc<Converted>>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            let _ = WORKER_OWN.try_with(|w| w.set(self.0));
+            let _ = WORKER_SET.try_with(|w| *w.borrow_mut() = self.0.take());
         }
     }
-    let prev = WORKER_OWN.try_with(|w| w.replace(on)).unwrap_or(false);
+    let prev = WORKER_SET.try_with(|w| std::mem::replace(&mut *w.borrow_mut(), scope.0.clone())).ok().flatten();
     let _reset = Reset(prev);
     f()
 }
 
-/// Runs `f` on a background worker thread whose conversions belong to this thread's own
-/// [`take_approximated`] rather than the creating thread's set.
+/// Runs `f` on a background worker thread whose conversions (and those of helper threads that
+/// inherit [`worker_scope`]) belong to this thread's own [`take_approximated`] rather than the
+/// creating thread's set.
 pub fn on_worker<R>(f: impl FnOnce() -> R) -> R {
-    with_worker(true, f)
+    let here = CONVERTED.try_with(std::sync::Arc::clone).ok();
+    with_worker_scope(&WorkerScope(here), f)
 }
 
 /// The systems, by [`note_used`]'s key, that coordinates went through since this thread last
@@ -2777,8 +2797,11 @@ impl Transformer {
                     return None;
                 }
                 let (x, y) = live.now().from_lonlat.transform(c.x, c.y).ok()?;
-                self.converted();
-                Coord::new(x, y)
+                let out = Coord::new(x, y);
+                if out.is_finite() {
+                    self.converted();
+                }
+                out
             }
         };
         out.is_finite().then_some(out)

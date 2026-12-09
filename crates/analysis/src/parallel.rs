@@ -135,13 +135,14 @@ pub(crate) fn for_each_row<T: Send, S>(
             }
         })
     };
-    let worker = rustgis_data::raster::crs::is_on_worker();
+    let worker = rustgis_data::raster::crs::worker_scope();
     std::thread::scope(|scope| {
         let others: Vec<_> = (1..threads)
             .filter_map(|_| {
+                let worker = worker.clone();
                 std::thread::Builder::new()
                     .stack_size(STACK_BYTES)
-                    .spawn_scoped(scope, move || rustgis_data::raster::crs::with_worker(worker, work))
+                    .spawn_scoped(scope, move || rustgis_data::raster::crs::with_worker_scope(&worker, work))
                     .ok()
             })
             .collect();
@@ -265,13 +266,14 @@ fn try_map_by<S, R: Send, E: Send + From<Cancelled>>(
     };
 
     let mut parts = Vec::with_capacity(threads);
-    let worker = rustgis_data::raster::crs::is_on_worker();
+    let worker = rustgis_data::raster::crs::worker_scope();
     std::thread::scope(|scope| {
         let others: Vec<_> = (1..threads)
             .filter_map(|_| {
+                let worker = worker.clone();
                 std::thread::Builder::new()
                     .stack_size(STACK_BYTES)
-                    .spawn_scoped(scope, move || rustgis_data::raster::crs::with_worker(worker, work))
+                    .spawn_scoped(scope, move || rustgis_data::raster::crs::with_worker_scope(&worker, work))
                     .ok()
             })
             .collect();
