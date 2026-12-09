@@ -221,3 +221,33 @@ fn a_block_of_nested_sizes_glows() {
         assert!(near(&pm, (cx, top - 6), BLUE), "above the largest, recorded {record}");
     }
 }
+
+/// A line swatch with more marks than a stroke draws (#4079) says so with a glow on, as without
+/// one; with as many as it draws, it says nothing.
+#[test]
+fn a_glowing_swatch_with_marks_left_out_is_said() {
+    use rustgis_data::Dataset;
+    use rustgis_map::{LineMarkers, LineStroke};
+    let mut map = Map::new("Map");
+    let id = map.add_dataset(Dataset::new("line", GeometryType::Polyline, Vec::new()));
+    let mut l = map.layer(id).unwrap().clone();
+    (l.reference_scale, l.glow) = (Some(1_000.0), Some(blue_glow()));
+    let marks = LineMarkers { size: 1.0, interval: 0.5, ..LineMarkers::default() };
+    let strokes = [LineStroke { color: Some(Rgba::rgb(200, 0, 0)), width: Some(0.0), markers: Some(marks), ..LineStroke::default() }];
+    let s = l.symbol(0);
+    // A patch 150 points across: about 300 marks at 1:1,000, 30,000 at 1:100,000.
+    let said = |scale: f64| {
+        let mut pm = Canvas::new(200, 40).unwrap();
+        let across = PatchSize { width: 150.0, height: 9.0, shape: rustgis_map::layout::LegendPatchShape::Rectangle };
+        let _ = crate::approximations::take();
+        swatch(&mut pm, (10.0, 10.0, 160.0, 20.0), &l, (&s, &strokes, &[]), 1.0, scale, (1.0, across, (0.0, 0.0)));
+        crate::approximations::take().into_iter().map(|n| n.text).collect::<Vec<_>>()
+    };
+    assert!(said(1_000.0).is_empty());
+    assert_eq!(
+        said(100_000.0),
+        [
+            "Lines outside any layer: 1 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all"
+        ]
+    );
+}
