@@ -1364,7 +1364,11 @@ fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>
             };
             let mib = 1 << 20;
             let limit = if budget.is_multiple_of(mib) { format!("{} MiB", budget / mib) } else { format!("{budget} bytes") };
-            format!("{}: the whole-read budget is {limit}. Clip or filter it first, or change the cap in {change}.", info.name)
+            // A set cap the memory can't give in full says so, or the cap would seem ignored.
+            let lowered = read_budget::lowered()
+                .filter(|&(cap, _)| budget < cap)
+                .map_or_else(String::new, |(cap, _)| format!(", less than the {} MiB cap: the most the memory allows now", cap >> 20));
+            format!("{}: the whole-read budget is {limit}{lowered}. Clip or filter it first, or change the cap in {change}.", info.name)
         }
     })
 }

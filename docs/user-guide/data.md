@@ -1623,8 +1623,11 @@ and how much memory is free. If total memory is unknown, Automatic uses 4 GiB on
 1 GiB in the web app.
 
 Use **Settings › Performance › Whole-Read Memory** to set a custom cap in MiB for subsequent
-reads. The desktop planner can still use less than the cap. When it can't determine total memory, the
-cap can lower the 4 GiB fallback. The web app allows caps up to
+reads. On the desktop a custom cap can go past Automatic's quarter: it is given up to
+three-quarters of the computer's memory, less what RustGIS already holds, and no more than is
+free, so the last quarter stays for drawing and the window. When the cap is more than that,
+RustGIS says so when you set it, and a read it refuses names the smaller budget. When it can't
+determine total memory, the cap is used as set. The web app allows caps up to
 1,024 MiB to leave space for the rest of the app. The preference is kept with the app's settings.
 For a command-line invocation, use `--read-budget-mib N`. In Python use
 `rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.

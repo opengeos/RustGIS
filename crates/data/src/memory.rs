@@ -199,9 +199,23 @@ pub fn planned(floor: usize, ceiling: usize, bytes: u64) -> usize {
 /// memory or less held and enough free, it is the share.
 pub fn share(memory: Option<u64>, held: u64, free: Option<u64>) -> Option<u64> {
     let memory = memory?;
+    room(Some(memory), held, free).map(|room| room.min(memory / SHARE))
+}
+
+/// The most one job the user sized themselves can plan for on a computer with `memory` bytes
+/// (`None`: not known) while `held` bytes are held and `free` bytes are free (`None`: not known):
+/// [`share`] without its quarter, so what is left of [`usable`] after what is held, and no more than
+/// what is free less [`margin`]. A quarter of the memory stays for drawing and the window.
+pub fn room(memory: Option<u64>, held: u64, free: Option<u64>) -> Option<u64> {
+    let memory = memory?;
     let left = usable(Some(memory)).unwrap_or(0).saturating_sub(held);
     let free = free.map_or(u64::MAX, |free| free.saturating_sub(margin(memory)));
-    Some((memory / SHARE).min(left).min(free))
+    Some(left.min(free))
+}
+
+/// [`room`] for this computer now.
+pub fn room_now() -> Option<u64> {
+    room(physical(), held(), available())
 }
 
 /// What is kept free beside a job or an edit's copy on a computer with `memory` bytes, for what
@@ -370,6 +384,15 @@ mod tests {
         assert_eq!(within(share(Some(16 * GIB), 12 * GIB, None), 100, 1 << 40, 8), 100, "never below the floor");
         assert_eq!(within(share(None, 12 * GIB, None), 100, 1 << 40, 8), 100);
         assert_eq!(within(share(Some(1024 * GIB), 0, None), 100, 1_000, 8), 1_000);
+    }
+
+    #[test]
+    fn a_job_the_user_sized_keeps_only_the_quarter_for_drawing() {
+        assert_eq!(room(Some(16 * GIB), 0, None), Some(12 * GIB), "three quarters");
+        assert_eq!(room(Some(16 * GIB), 10 * GIB, None), Some(2 * GIB), "less what is held");
+        assert_eq!(room(Some(16 * GIB), 20 * GIB, None), Some(0));
+        assert_eq!(room(Some(8 * GIB), 0, Some(GIB)), Some(GIB - 8 * GIB / 20), "what is free, less the margin");
+        assert_eq!(room(None, 0, None), None);
     }
 
     #[test]

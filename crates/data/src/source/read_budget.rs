@@ -51,13 +51,74 @@ pub fn valid(cap_mib: u32) -> bool {
     (1..=MOST_MIB).contains(&cap_mib)
 }
 
+/// The least a whole read gets on the desktop while the memory is known, unless a smaller cap is set.
+const FLOOR: u64 = 256 << 20;
+
 /// The feature bytes a whole read may hold now.
+///
+/// Automatic plans as other limits do ([`memory::planned`]): a quarter of the memory, from 256 MiB
+/// up to [`super::MAX_READ_BYTES`], or that ceiling when the memory isn't known. A cap the user set
+/// is honored up to [`memory::room`]: three-quarters of the memory less what RustGIS holds, and no
+/// more than what is free less a margin, as an edit's copy is (#2431). The quarter left over is
+/// for drawing and the window. [`lowered`] says when that is less than the cap. With the memory
+/// unknown, the cap holds as set.
 pub fn bytes() -> u64 {
-    let ceiling = setting().map_or(super::MAX_READ_BYTES, |n| u64::from(n) << 20);
-    let fallback = ceiling.min(super::MAX_READ_BYTES);
-    if memory::physical().is_none() {
-        return fallback;
+    match setting() {
+        None if memory::physical().is_none() => super::MAX_READ_BYTES,
+        None => {
+            let ceiling = usize::try_from(super::MAX_READ_BYTES).unwrap_or(usize::MAX);
+            memory::planned(FLOOR as usize, ceiling, 1) as u64
+        }
+        Some(mib) => explicit(u64::from(mib) << 20, memory::room_now()),
     }
-    let ceiling = usize::try_from(ceiling).unwrap_or(usize::MAX);
-    memory::planned((256 << 20).min(ceiling), ceiling, 1) as u64
+}
+
+/// A set cap of `cap` bytes with `room` bytes to plan for (`None`: memory not known).
+fn explicit(cap: u64, room: Option<u64>) -> u64 {
+    room.map_or(cap, |room| cap.min(room.max(FLOOR.min(cap))))
+}
+
+/// The cap set and the smaller budget the memory allows now, when a set cap can't be given in
+/// full; `None` for Automatic or a cap given in full.
+pub fn lowered() -> Option<(u64, u64)> {
+    let cap = u64::from(setting()?) << 20;
+    let budget = bytes();
+    (budget < cap).then_some((cap, budget))
+}
+
+/// What to tell the user when a set cap can't be given in full ([`lowered`]).
+pub fn lowered_note() -> Option<String> {
+    lowered().map(|(cap, budget)| note(cap, budget))
+}
+
+fn note(cap: u64, budget: u64) -> String {
+    format!(
+        "The whole-read memory cap of {} MiB is more than this computer can give now, so whole reads get {} MiB: three-quarters of its memory less what RustGIS holds, and no more than is free.",
+        cap >> 20,
+        budget >> 20
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_set_cap_is_honored_up_to_the_room() {
+        // A 3 GiB computer holding nothing has 2,304 MiB of room: a 3,072 MiB cap gets that,
+        // not the quarter (768 MiB) Automatic plans for.
+        assert_eq!(explicit(3072 * MIB, Some(2304 * MIB)), 2304 * MIB);
+        assert_eq!(explicit(1024 * MIB, Some(2304 * MIB)), 1024 * MIB, "a cap within the room holds");
+        assert_eq!(explicit(3072 * MIB, None), 3072 * MIB, "memory not known: the cap");
+        assert_eq!(explicit(3072 * MIB, Some(0)), FLOOR, "no room left: the floor");
+        assert_eq!(explicit(MIB, Some(0)), MIB, "a cap below the floor holds");
+    }
+
+    #[test]
+    fn the_note_names_the_cap_and_the_budget() {
+        let text = note(3072 * MIB, 2304 * MIB + 5);
+        assert!(text.contains("cap of 3072 MiB") && text.contains("get 2304 MiB"), "{text}");
+    }
 }
