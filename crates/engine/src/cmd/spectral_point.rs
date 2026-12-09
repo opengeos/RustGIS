@@ -98,7 +98,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     let layer = s.map().layer_by_name(name).ok_or("no raster layer")?;
     let raster = layer.raster.as_ref().ok_or("no raster")?;
     if raster.overview_reading() {
-        return Err(crate::cmd::raster::OVERVIEW_PENDING.into());
+        return Err(format!("{}: {}", layer.name, crate::cmd::raster::OVERVIEW_PENDING));
     }
     if spectral_zone(s.map(), p)?.is_some() {
         return Ok(Plan {

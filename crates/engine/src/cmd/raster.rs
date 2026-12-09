@@ -31,14 +31,21 @@ pub(crate) const JPEG2000_WEB_LIMITATION: &str = "JPEG 2000 opens in the desktop
 
 pub(crate) const OVERVIEW_PENDING: &str = "the raster overview is still being read";
 
-/// A raster layer's pixels, or why it has none: its overview still being read (a preview's or a
-/// web address's), else what `missing` says.
+/// A raster layer's pixels, or why it has none, each said the same way wherever pixels are read:
+/// its overview still being read (a preview's or a web address's), the read that failed (its
+/// overview cancelled), or none loaded; no raster layer at all is what `missing` says.
 pub(crate) fn pixels_of(layer: Option<&RasterLayer>, name: &str, missing: impl FnOnce() -> String) -> Result<Arc<Raster>, String> {
-    match layer {
-        Some(rl) if rl.data.is_some() => rl.data.clone().ok_or_else(missing),
-        Some(rl) if rl.overview_reading() => Err(format!("{name}: {OVERVIEW_PENDING}")),
-        _ => Err(missing()),
+    let Some(rl) = layer else { return Err(missing()) };
+    if let Some(data) = &rl.data {
+        return Ok(data.clone());
     }
+    Err(if rl.overview_reading() {
+        format!("{name}: {OVERVIEW_PENDING}")
+    } else if let Some(error) = &rl.error {
+        format!("{name}: {error}")
+    } else {
+        format!("{name}: the raster's pixels are not loaded")
+    })
 }
 
 pub(crate) fn need_raster(s: &Session) -> Option<&'static str> {
@@ -3066,20 +3073,18 @@ pub fn identify(s: &Session, lon: f64, lat: f64) -> Option<Value> {
 
 /// Whether an identify point is within a raster's grid. An opening COG may have a cached
 /// header before it has an overview. Identify can use that geometry without starting a read.
-pub(super) fn covers_point(s: &Session, layer: &rustgis_map::Layer, point: rustgis_geom::Coord) -> bool {
+pub(super) fn covers_point(layer: &rustgis_map::Layer, point: rustgis_geom::Coord) -> bool {
     use crate::render::rustgis_tiles::cog;
     let Some(raster) = layer.raster.as_ref() else { return false };
     if let Some(grid) = raster.drawing_grid() {
         return grid.pixel_at(point).is_some();
     }
-    let Some(path) = raster.path.as_deref().filter(|_| raster.reads_in_place() && raster.is_reading()) else { return false };
     // The grid the map draws it with, kept on the layer once its header landed (made here if the
-    // map hasn't drawn it yet).
+    // map hasn't drawn it yet), found by the address the map reads it by. This reads only what is
+    // cached, so a command run anonymously finds it too; its pixel reads stay anonymous.
+    let Some(address) = crate::render::in_place_address(layer).filter(|_| raster.is_reading()) else { return false };
     raster
-        .header_grid(|| {
-            let address = crate::service_logins::fetch_url(s.web_logins.is_anonymous() || layer.anonymous || raster.anonymous, path);
-            cog::info_landed(&address).and_then(|info| cog::raster::display_grid(&address, &info, raster.scaled).ok())
-        })
+        .header_grid(|| cog::info_landed(&address).and_then(|info| cog::raster::display_grid(&address, &info, raster.scaled).ok()))
         .is_some_and(|grid| grid.pixel_at(point).is_some())
 }
 
@@ -3100,7 +3105,7 @@ pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::La
     let pixels = drawn.filter(|(_, l)| l.is_raster() && keep(l) && map.draws_at(l, scale)).filter_map(|(i, l)| {
         let layer = l.raster.as_ref()?;
         if layer.reads_in_place() {
-            if !covers_point(s, l, c) {
+            if !covers_point(l, c) {
                 return None;
             }
             let mut pixel = json!({"layer": l.name, "layerId": l.id, "raster": true, "pixelState": "pending"});

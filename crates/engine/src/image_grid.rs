@@ -48,8 +48,24 @@ impl Source {
                 l.instance_id() == self.instance
                     && l.replacement_revision() == self.replacement
                     && l.raster.as_ref().is_some_and(|r| {
-                        r.path == self.raster.path && same_arc(&r.embedded, &self.raster.embedded) && same_arc(&r.data, &self.raster.data)
+                        r.path == self.raster.path
+                            && same_arc(&r.embedded, &self.raster.embedded)
+                            && same_arc(&r.data, &self.raster.data)
+                            && r.overview_reading() == self.raster.overview_reading()
+                            && r.error == self.raster.error
                     })
+            })
+    }
+    /// Whether this source was captured while its overview was still loading and the same layer
+    /// opening now holds the landed overview.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn overview_landed(&self, s: &Session) -> bool {
+        self.raster.overview_reading()
+            && s.map().instance_id() == self.map
+            && s.map().layer(self.layer).is_some_and(|l| {
+                l.instance_id() == self.instance
+                    && l.replacement_revision() == self.replacement
+                    && l.raster.as_ref().is_some_and(|r| r.path == self.raster.path && r.data.is_some() && !r.overview_reading())
             })
     }
 }

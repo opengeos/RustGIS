@@ -385,7 +385,7 @@ fn identify_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
     Ok(super::Inputs::layers(
         map.layers
             .iter()
-            .filter(|l| map.draws_at(l, s.scale()) && (!l.is_raster() || super::raster::covers_point(s, l, point)))
+            .filter(|l| map.draws_at(l, s.scale()) && (!l.is_raster() || super::raster::covers_point(l, point)))
             .map(|l| (map, l)),
     ))
 }

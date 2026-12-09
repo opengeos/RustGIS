@@ -65,7 +65,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     let layer = s.map().layer_by_name(raster_name(s.map(), p)?).ok_or("no raster layer")?;
     let raster = layer.raster.as_ref().ok_or("no raster")?;
     if raster.overview_reading() {
-        return Err(crate::cmd::raster::OVERVIEW_PENDING.into());
+        return Err(format!("{}: {}", layer.name, crate::cmd::raster::OVERVIEW_PENDING));
     }
     Ok(Plan {
         source: Source::capture(s, layer.id)?,

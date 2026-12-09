@@ -1803,14 +1803,14 @@ the overview read. The map can still draw source tiles within its cache budget.
 In the desktop and phone apps, `layer.addData` can return before the overview is ready, with
 `"pending": true` and null `width` and `height`. This applies to every caller in those apps: the
 Add Data dialog, the Assistant, MCP clients attached to the app and plugins. The command line,
-Python and standalone MCP wait and return the completed size. Identify reports a pending overview when it can locate the point
-in the raster. Run Identify again once the overview is ready to get the full-resolution values.
-After Cancel or an overview read failure, use **Reload Data** before running Identify or a
-spectral query on that layer.
+Python and standalone MCP wait and return the completed size. Identify reports a pending
+overview when it can locate the point in the raster. Run Identify again once the overview is
+ready to get the full-resolution values. After Cancel or an overview read failure, use
+**Reload Data** before running Identify or a spectral query on that layer.
 
 Commands that make a raster from a GeoTIFF read in place read the file again as they run.
-**Clip** by an extent reads only the part under the extent,
-at the file's full resolution when that part fits. **Indices**, **Raster Functions** (band math,
+**Clip** by an extent reads only the part under the extent, at the file's full resolution
+when that part fits. **Indices**, **Raster Functions** (band math,
 NDVI, remap, threshold, slope, aspect and hillshade, those over a cell's neighbours reading each
 block with the cells around it), the **Function Editor** with those steps, and **Classification
 Tools** (each class's mean summed from the rows of the file under the training polygons, as
