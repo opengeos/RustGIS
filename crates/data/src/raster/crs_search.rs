@@ -137,8 +137,14 @@ fn parts(text: &str) -> Vec<&str> {
 /// (USA) - Indiana - counties of Adams; …; Switzerland; …` is the United States only), as the
 /// registry spells them.
 fn places(area: &str) -> Vec<String> {
+    read_places(area.split(';'))
+}
+
+/// [`places`] from the parts of an area as the caller cut them: the search cuts at every `;`, the
+/// grouping ([`area_places`]) not at one inside parentheses.
+fn read_places<'a>(parts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut out = Vec::new();
-    for part in parts(area) {
+    for part in parts {
         let (place, within) = match part.split_once(" - ") {
             Some((place, _)) => (place, true),
             None => (part, false),
@@ -187,7 +193,7 @@ pub fn area_places(area: &str) -> Vec<String> {
         return place_of(head).into_iter().collect();
     }
     let mut out = Vec::new();
-    for place in places(area) {
+    for place in read_places(parts(area)) {
         if let Some(p) = place_of(&place) {
             out.push(p);
             continue;
@@ -449,6 +455,11 @@ mod tests {
         assert_eq!(description_start("Spain (including the Canary Islands)"), Some(5), "a parenthesis holding one");
         assert_eq!(description_start("Cocos (Keeling) Islands"), None);
         assert_eq!(parts("A (b; c) d; e"), ["A (b; c) d", " e"]);
+        // The search keeps reading every `;`, so a country typed still ranks: `bonaire` is a place of this area.
+        assert_eq!(
+            places("South America (Aruba; Bonaire; Venezuela) between 72°W and 66°W, onshore."),
+            ["South America (Aruba", "Bonaire", "Venezuela) between 72°W and 66°W, onshore"]
+        );
     }
 
     #[test]
