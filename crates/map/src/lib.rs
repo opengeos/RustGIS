@@ -4019,7 +4019,7 @@ impl Map {
             return true;
         }
         let min_pad = if e.width() > 0.0 || e.height() > 0.0 { 1e-6 } else { 0.02 };
-        let m = flat.extent(&e.padded(0.06, min_pad));
+        let m = flat.unnoted().extent(&e.padded(0.06, min_pad));
         if m.is_empty() {
             return false;
         }
