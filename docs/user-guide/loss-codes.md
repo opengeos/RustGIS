@@ -315,9 +315,10 @@ A legend dropped what it held for a layer, such as its label, its class labels o
 leaves out, because the layer was renamed to a name another layer already has, and a legend holds
 them by layer name.
 
-**Where you see it:** renaming a layer (`layer.rename`) to the name of another layer on the same
-map, when a legend gives the renamed layer its own label or class labels, or leaves some of its
-classes out. The legend then lists the layer's classes again, with their own labels.
+**Where you see it:** renaming a layer (`layer.rename`, or `map.setTiles` giving a web layer a
+new name) to the name of another layer on the same map, when a legend gives the renamed layer its
+own label or class labels, or leaves some of its classes out. The legend then treats the renamed
+layer as it treats the other layer of that name.
 
 **What to do:** Rename the layer to a name no other layer has, then set the label, class labels or
 hidden classes on the legend again.

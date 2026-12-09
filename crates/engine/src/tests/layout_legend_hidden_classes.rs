@@ -92,12 +92,21 @@ fn a_class_the_legend_cannot_find_is_refused_and_changes_nothing() {
 
 #[test]
 fn hidden_classes_follow_a_renamed_or_removed_layer_and_a_shared_name_is_said() {
+    let dropped = |s: &Session| s.notices.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedLegendSetting));
     let (mut s, legend) = laid_out();
     hide(&mut s, legend, json!({"Countries": ["Africa"]}));
+    s.notices.clear();
     s.run("layer.rename", &json!({"layer": "Countries", "name": "Nations"})).unwrap();
     assert_eq!(hidden(&s, legend), json!({"Nations": ["Africa"]}));
     s.run("layer.remove", &json!({"layer": "Nations"})).unwrap();
     assert_eq!(hidden(&s, legend), Value::Null);
+    // Following a rename or a removal loses nothing, and says no loss.
+    assert!(!dropped(&s), "{:?}", s.notices);
+    // Nor does a rename onto a shared name when the legend hides none of the layer's classes.
+    let (mut s, _) = laid_out();
+    s.notices.clear();
+    s.run("layer.rename", &json!({"layer": "Countries", "name": "Rivers"})).unwrap();
+    assert!(!dropped(&s), "{:?}", s.notices);
     // Onto a name another layer bears: they go, said.
     let (mut s, legend) = laid_out();
     hide(&mut s, legend, json!({"Countries": ["Africa"]}));

@@ -745,9 +745,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     as in `"classLabels"`, by the label the layer shows for it, `<all other values>` included; a
     layer with every class left out goes from the legend, its name too. Each layer's list replaces
     the one it had; a layer's `null` or `[]` lists all of its classes again, and `{}` every
-    layer's. A layer or class that isn't there is refused, unless the legend already leaves that
-    class out, and a layer with no class rows has none to leave out (use `"exclude"`). The list
-    follows a renamed layer. A project or layout file with such a legend lists it in its `requires`.
+    layer's. A layer the map hasn't is refused, and so is a class the layer doesn't list unless the
+    legend already leaves that class out; a layer with no class rows has none to leave out (use
+    `"exclude"`). The list follows a renamed layer. If the layer's label for a class changes later,
+    the legend lists that class again. A project or layout file with such a legend lists it in its
+    `requires`.
   - **Text size** (`"textSize"`, 4 to 100 points, 9 by default; a size outside that range is
     refused): the size of its layers' names and classes' labels. Its title, rows, indents and the
     gap between columns follow in proportion, and so do a web layer's legend pictures and the length
