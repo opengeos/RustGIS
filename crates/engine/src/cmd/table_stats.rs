@@ -8,6 +8,10 @@
 //! to [`MAX_DISTINCT`] entries and [`MAX_DISTINCT_BYTES`] of UTF-8 text: past either the count stops and says so, so a column of identifiers is not
 //! copied whole into memory.
 //!
+//! The rows counted are those the layer's definition query keeps, of its selection or of all, as
+//! the tools take a layer (#1995): the answer says whether a query applied (`definitionQuery`) and
+//! how many rows it left out (`hiddenByQuery`).
+//!
 //! The work grows with the rows, so the desktop app does it on a thread of its own first
 //! ([`stats_ahead`]), with progress and **Cancel**, and the command takes that result as it lands;
 //! a layer changed meanwhile is told to ask again rather than counted again here, which would
@@ -248,6 +252,9 @@ struct Target {
     /// The field index in dataset order, independent of the table's displayed order.
     column: usize,
     selected: bool,
+    /// The layer's definition query as it was asked: a count made ahead under another query is
+    /// refused when it lands, as one made under another selection is.
+    query: Option<String>,
     /// The selection as the layer had it when asked (empty when all are counted); [`gather`] sorts
     /// it and keeps each row once.
     rows: Vec<usize>,
@@ -279,7 +286,7 @@ fn resolve(s: &Session, p: &Value) -> Result<Target, String> {
     let column = column_of(ds, &l.name, p)?;
     // Copied as it is: the sort and the dedup wait for `gather`, on the thread that counts.
     let rows = if selected { l.selection.clone() } else { Vec::new() };
-    Ok(Target { id, layer: l.name.clone(), column, selected, rows })
+    Ok(Target { id, layer: l.name.clone(), column, selected, query: l.definition_query.clone(), rows })
 }
 
 /// An answer, and what it says to the user.
@@ -287,6 +294,38 @@ struct Done {
     answer: Value,
     /// What the count left out or rounded, each with its code: every one is a real loss.
     notices: Vec<Note>,
+    /// The layer's definition query couldn't be read, so every row was counted: why.
+    query_error: Option<String>,
+}
+
+/// The rows to count: the selected ones (sorted, once each) or all of them, less those the layer's
+/// definition query hides, through the path the tools take a layer by
+/// ([`rustgis_map::Layer::resolve_rows`], #1995). `None` is every row. With it, how many the query
+/// left out, whether a query applied, and why one that doesn't read was not applied. The query is
+/// one pass over the rows that doesn't look at Cancel, as for the tools.
+struct Kept {
+    rows: Option<Vec<usize>>,
+    hidden: usize,
+    filtered: bool,
+    query_error: Option<String>,
+}
+
+fn kept(ds: &Dataset, t: &Target) -> Result<Kept, String> {
+    use rustgis_map::rows::{Policy, Rows};
+    let picked = t.selected.then(|| covered(ds, &t.rows));
+    let before = picked.as_ref().map_or(ds.features.len(), Vec::len);
+    // A layer of the rows alone, as Generate Embeddings reads one off the window's thread: the
+    // features are shared with the layer, not copied.
+    let mut read = rustgis_map::Layer::new(t.id, ds.clone());
+    read.definition_query = t.query.clone();
+    let resolved = read.resolve_rows(ds, Policy::Query, picked.as_deref())?;
+    let filtered = resolved.query_error.is_none() && t.query.as_deref().is_some_and(|q| !q.trim().is_empty());
+    let rows = match resolved.rows {
+        Rows::All => None,
+        Rows::Subset(rows) => Some(rows),
+    };
+    let hidden = before.saturating_sub(rows.as_ref().map_or(before, Vec::len));
+    Ok(Kept { rows, hidden, filtered, query_error: resolved.query_error })
 }
 
 /// Counts column `t.column` of `ds` over its rows, looking at Cancel as it goes (see
@@ -295,11 +334,24 @@ fn gather(ds: &Dataset, t: &Target) -> Result<Done, String> {
     let cancelled = |_| "the column statistics were cancelled".to_string();
     let fi = t.column;
     let f = ds.fields.get(fi).ok_or_else(|| format!("{}: no column {fi}", t.layer))?;
-    let picked = if t.selected { covered(ds, &t.rows) } else { Vec::new() };
-    let rows = if t.selected { picked.len() } else { ds.features.len() };
-    let rows_at = |i: usize| if t.selected { picked.get(i).copied() } else { Some(i) };
-    let mut out = json!({"layer": t.layer, "layerId": t.id, "field": f.name, "index": fi, "selected": t.selected, "rows": rows});
+    let Kept { rows: picked, hidden, filtered, query_error } = kept(ds, t)?;
+    let rows = picked.as_ref().map_or(ds.features.len(), Vec::len);
+    let rows_at = |i: usize| match &picked {
+        Some(picked) => picked.get(i).copied(),
+        None => Some(i),
+    };
+    let mut out = json!({
+        "layer": t.layer, "layerId": t.id, "field": f.name, "index": fi, "selected": t.selected, "rows": rows,
+        "definitionQuery": filtered, "hiddenByQuery": hidden,
+    });
     let mut notices = Vec::new();
+    if hidden > 0 {
+        let of = if t.selected { "selected feature(s)" } else { "feature(s)" };
+        notices.push(Note::plain(format!(
+            "{}: the statistics of '{}' leave out the {hidden} {of} its definition query hides",
+            t.layer, f.name
+        )));
+    }
     let map = out.as_object_mut().ok_or("no answer")?;
     rustgis_data::progress::begin(rows);
     if f.ty.is_numeric() {
@@ -479,7 +531,7 @@ fn gather(ds: &Dataset, t: &Target) -> Result<Done, String> {
         map.insert("min".into(), json!(min));
         map.insert("max".into(), json!(max));
     }
-    Ok(Done { answer: out, notices })
+    Ok(Done { answer: out, notices, query_error })
 }
 
 /// The key a count made ahead is taken by (see [`super::reads`]).
@@ -529,9 +581,21 @@ pub(super) fn run(s: &mut Session, p: &Value) -> CmdResult {
     let done = match ahead {
         Some(a) if a.of(l, &target) => a.done?,
         // Counting again here would hold the window: the count made on its thread is dropped.
-        Some(_) => return Err(format!("{}: the layer or its selection changed while the statistics were counted: ask again", l.name)),
+        Some(_) => {
+            return Err(format!(
+                "{}: the layer, its selection or its definition query changed while the statistics were counted: ask again",
+                l.name
+            ));
+        }
         None => gather(&l.dataset, &target)?,
     };
+    if let Some(error) = done.query_error {
+        use crate::notice_text::NoticeText;
+        let detail = NoticeText::format("{layer}: {error}", [("layer", target.layer.into()), ("error", error.into())]);
+        if let Some(notice) = NoticeText::unreadable_queries(1, vec![detail]) {
+            s.notify_text(notice, false);
+        }
+    }
     for n in done.notices {
         s.say(n);
     }
