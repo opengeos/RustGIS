@@ -56,5 +56,5 @@ fn a_set_read_budget_is_given_up_to_the_room_and_a_lower_one_is_said() {
     let out = run("4096");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains("cap of 4096 MiB") && err.contains(lowered), "{err}");
+    assert!(err.contains("cap of 4096 MiB") && err.matches(lowered).count() == 1, "said once: {err}");
 }

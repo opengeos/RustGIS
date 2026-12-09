@@ -45,8 +45,8 @@ open app's own setting holds, so `--threads` is refused there. Without it, a run
 the computer's cores, up to 16.
 
 `--read-budget-mib N` caps the memory for complete chunked feature reads. The cap is given up
-to three-quarters of the computer's memory less what RustGIS holds; a larger cap is lowered to
-that, with a note on standard error. Without the option, it chooses the budget automatically.
+to three-quarters of the computer's memory less what RustGIS holds, and no more than is free; a
+larger cap is lowered to that, with a note on standard error. Without the option, it chooses the budget automatically.
 `mcp --attach` uses the open app's setting and refuses this option.
 See [Large files](user-guide/data.md#large-files).
 

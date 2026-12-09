@@ -61,7 +61,8 @@ const FLOOR: u64 = 256 << 20;
 /// is honored up to [`memory::room`]: three-quarters of the memory less what RustGIS holds, and no
 /// more than what is free less a margin, as an edit's copy is (#2431). The quarter left over is
 /// for drawing and the window. [`lowered`] says when that is less than the cap. With the memory
-/// unknown, the cap holds as set.
+/// unknown, the cap holds up to [`super::MAX_READ_BYTES`], the most Automatic gives there. Either
+/// way a cap of 256 MiB or less is never lowered.
 pub fn bytes() -> u64 {
     match setting() {
         None if memory::physical().is_none() => super::MAX_READ_BYTES,
@@ -75,7 +76,10 @@ pub fn bytes() -> u64 {
 
 /// A set cap of `cap` bytes with `room` bytes to plan for (`None`: memory not known).
 fn explicit(cap: u64, room: Option<u64>) -> u64 {
-    room.map_or(cap, |room| cap.min(room.max(FLOOR.min(cap))))
+    match room {
+        Some(room) => cap.min(room.max(FLOOR.min(cap))),
+        None => cap.min(super::MAX_READ_BYTES),
+    }
 }
 
 /// The cap set and the smaller budget the memory allows now, when a set cap can't be given in
@@ -88,12 +92,17 @@ pub fn lowered() -> Option<(u64, u64)> {
 
 /// What to tell the user when a set cap can't be given in full ([`lowered`]).
 pub fn lowered_note() -> Option<String> {
-    lowered().map(|(cap, budget)| note(cap, budget))
+    lowered().map(|(cap, budget)| note(cap, budget, memory::physical().is_some()))
 }
 
-fn note(cap: u64, budget: u64) -> String {
+fn note(cap: u64, budget: u64, known: bool) -> String {
+    let why = if known {
+        "three-quarters of its memory less what RustGIS holds, and no more than is free"
+    } else {
+        "the most RustGIS plans for when it can't tell how much memory the computer has"
+    };
     format!(
-        "The whole-read memory cap of {} MiB is more than this computer can give now, so whole reads get {} MiB: three-quarters of its memory less what RustGIS holds, and no more than is free.",
+        "The whole-read memory cap of {} MiB is more than this computer can give now, so whole reads get {} MiB: {why}.",
         cap >> 20,
         budget >> 20
     )
@@ -112,13 +121,15 @@ mod tests {
         assert_eq!(explicit(3072 * MIB, Some(2304 * MIB)), 2304 * MIB);
         assert_eq!(explicit(1024 * MIB, Some(2304 * MIB)), 1024 * MIB, "a cap within the room holds");
         assert_eq!(explicit(3072 * MIB, None), 3072 * MIB, "memory not known: the cap");
+        assert_eq!(explicit(8192 * MIB, None), super::super::MAX_READ_BYTES, "up to the 4 GiB fallback");
         assert_eq!(explicit(3072 * MIB, Some(0)), FLOOR, "no room left: the floor");
         assert_eq!(explicit(MIB, Some(0)), MIB, "a cap below the floor holds");
     }
 
     #[test]
     fn the_note_names_the_cap_and_the_budget() {
-        let text = note(3072 * MIB, 2304 * MIB + 5);
-        assert!(text.contains("cap of 3072 MiB") && text.contains("get 2304 MiB"), "{text}");
+        let text = note(3072 * MIB, 2304 * MIB + 5, true);
+        assert!(text.contains("cap of 3072 MiB") && text.contains("get 2304 MiB") && text.contains("three-quarters"), "{text}");
+        assert!(note(8192 * MIB, 4096 * MIB, false).contains("can't tell how much memory"));
     }
 }
