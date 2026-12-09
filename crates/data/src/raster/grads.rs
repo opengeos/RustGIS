@@ -24,10 +24,10 @@
 //!   and writes `THEADER` as a record of its own, so these are refused there.
 //!
 //! What this reader leaves out is refused by its keyword: templates (`%` in `DSET`, `OPTIONS
-//! template`), `PDEF`, `EDEF`, `DTYPE` (GRIB, NetCDF, HDF, station data), Gaussian or uneven
-//! `XDEF`/`YDEF` levels, the transposed layouts (`-1,10`, `-1,20`, `-1,30`) and anything it
-//! doesn't know. The data file must be named relative to the descriptor (`DSET ^name`) and lie in
-//! its folder.
+//! template`), `PDEF`, `EDEF`, `DTYPE` (GRIB, NetCDF, HDF, station data), `UNPACK` (packed
+//! values), Gaussian or uneven `XDEF`/`YDEF` levels, the transposed layouts (`-1,10`, `-1,20`,
+//! `-1,30`), a layout entry or a length given twice and anything it doesn't know. The data file
+//! must be named relative to the descriptor (`DSET ^name`) and lie in its folder.
 //!
 //! The descriptor names no coordinate system: the grid is read as WGS 84 longitude/latitude, and
 //! said to be assumed. A grid whose longitudes all lie at or past 180° (GrADS's 0–360°) is moved
@@ -277,11 +277,16 @@ impl Descriptor {
             i += 1;
             let keyword = t.first().map(|k| k.to_ascii_uppercase()).unwrap_or_default();
             // An entry given twice would be read one way or the other: neither is guessed.
-            if ["DSET", "UNDEF", "XDEF", "YDEF", "ZDEF", "TDEF", "VARS"].contains(&keyword.as_str()) {
-                if seen.contains(&keyword) {
-                    return Err(bad(format!("{keyword} is given twice")));
+            // HEADERBYTES sets the same length as THEADER.
+            let entry = if keyword == "HEADERBYTES" { "THEADER".to_string() } else { keyword.clone() };
+            if ["DSET", "UNDEF", "XDEF", "YDEF", "ZDEF", "TDEF", "VARS", "FILEHEADER", "THEADER", "TRAILERBYTES", "XYHEADER", "XYTRAILER"]
+                .contains(&entry.as_str())
+            {
+                if seen.contains(&entry) {
+                    let alias = if keyword == entry { "" } else { " (HEADERBYTES is another name for it)" };
+                    return Err(bad(format!("{entry} is given twice{alias}")));
                 }
-                seen.push(keyword.clone());
+                seen.push(entry);
             }
             let rest = || t.get(1..).unwrap_or(&[]).join(" ");
             let bytes = |t: &[&str]| -> Result<u64> {
@@ -320,7 +325,7 @@ impl Descriptor {
                     d.undef_text = t.get(1).copied().unwrap_or_default().to_string();
                 }
                 // Text, the calendar, wind pairs and NetCDF settings don't change the layout.
-                "TITLE" | "VECTORPAIRS" | "UNPACK" | "CACHESIZE" => {}
+                "TITLE" | "VECTORPAIRS" | "CACHESIZE" => {}
                 "OPTIONS" => {
                     for o in t.get(1..).unwrap_or(&[]) {
                         match o.to_ascii_lowercase().as_str() {
@@ -386,7 +391,9 @@ impl Descriptor {
                     }
                     vars = Some(list);
                 }
-                "DTYPE" | "PDEF" | "EDEF" | "CHSUB" | "INDEX" | "STNMAP" => {
+                // UNPACK names the scale and offset attributes of packed NetCDF or HDF values: a
+                // descriptor that carries one isn't read as plain binary.
+                "DTYPE" | "PDEF" | "EDEF" | "CHSUB" | "INDEX" | "STNMAP" | "UNPACK" => {
                     return Err(bad(format!("{keyword} {} isn't read: only plain gridded binary data is", rest())));
                 }
                 other => return Err(bad(format!("{other} isn't a keyword this reader knows"))),
@@ -745,7 +752,7 @@ mod tests {
     #[test]
     fn hostile_or_unread_descriptors_are_refused() {
         let base = RAIN.to_string();
-        let cases: [(String, &str); 17] = [
+        let cases: [(String, &str); 21] = [
             (base.replace("^S11166352_202612060120.bin", "^../up.bin"), "must be in the descriptor's folder"),
             (base.replace("^S11166352_202612060120.bin", "^C:x.bin"), "must be in the descriptor's folder"),
             (base.replace("^S11166352_202612060120.bin", "/etc/passwd"), "only a data file named beside the descriptor"),
@@ -763,6 +770,12 @@ mod tests {
             (format!("{base}DSET ^other.bin\n"), "DSET is given twice"),
             (format!("THEADER 2\n{base}"), "THEADER 2: GrADS reads it in 4-byte words, so it must be a multiple of 4"),
             (base.replace("yrev", "sequential\nXYHEADER 4"), "OPTIONS sequential with THEADER, XYHEADER or XYTRAILER isn't read"),
+            // Packed NetCDF or HDF values, which aren't plain binary.
+            (format!("{base}UNPACK scale_factor add_offset\n"), "UNPACK scale_factor add_offset isn't read"),
+            // A length given twice would move every offset after it one way or the other.
+            (format!("FILEHEADER 3\nFILEHEADER 5\n{base}"), "FILEHEADER is given twice"),
+            (format!("THEADER 4\nHEADERBYTES 8\n{base}"), "THEADER is given twice (HEADERBYTES is another name for it)"),
+            (format!("{base}XYTRAILER 4\nXYTRAILER 8\n"), "XYTRAILER is given twice"),
         ];
         for (ctl, want) in cases {
             let e = Descriptor::parse(&ctl).unwrap_err().to_string();
