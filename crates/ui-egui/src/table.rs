@@ -1432,9 +1432,9 @@ fn stats_coverage(answer: &Value) -> String {
     let args = [("n", count.as_str()), ("hidden", left_out.as_str())];
     if hidden > 0 {
         return if selected {
-            crate::i18n::fmt("{n} selected row(s), leaving out {hidden} the definition query hides", &args)
+            crate::i18n::fmt("{n} selected row(s) counted; {hidden} hidden by the definition query", &args)
         } else {
-            crate::i18n::fmt("{n} row(s), leaving out {hidden} the definition query hides", &args)
+            crate::i18n::fmt("{n} row(s) counted; {hidden} hidden by the definition query", &args)
         };
     }
     match (selected, n) {
@@ -3221,9 +3221,9 @@ mod tests {
         let some = json!({"layer": "L", "field": "f", "selected": true, "rows": 12});
         assert_eq!(stats_coverage(&some), "The 12 selected rows");
         let kept = json!({"layer": "L", "field": "f", "selected": false, "rows": 1234, "hiddenByQuery": 2});
-        assert_eq!(stats_coverage(&kept), "1,234 row(s), leaving out 2 the definition query hides");
+        assert_eq!(stats_coverage(&kept), "1,234 row(s) counted; 2 hidden by the definition query");
         let kept = json!({"layer": "L", "field": "f", "selected": true, "rows": 1, "hiddenByQuery": 1});
-        assert_eq!(stats_coverage(&kept), "1 selected row(s), leaving out 1 the definition query hides");
+        assert_eq!(stats_coverage(&kept), "1 selected row(s) counted; 1 hidden by the definition query");
         let none = json!({"layer": "L", "field": "f", "selected": false, "rows": 4, "hiddenByQuery": 0});
         assert_eq!(stats_coverage(&none), "All 4 rows", "nothing left out: as before");
         let numbers = json!({"kind": "number", "count": 3, "nulls": 1, "skipped": 0, "sum": 12000.5, "mean": 4000.1667, "min": 2.0, "max": 6.0, "stdDev": 1.5});

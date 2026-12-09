@@ -488,7 +488,12 @@ fn a_query_changed_while_the_count_ran_is_refused() {
     let read = read_ahead(&mut s, "table.statistics", &p).unwrap().run(&Control::stoppable()).unwrap();
     s.run("layer.definitionQuery", &json!({"layer": "pts", "where": "days >= 183"})).unwrap();
     let e = read_land(&mut s, read).unwrap_err();
-    assert!(e.contains("changed while the statistics were counted"), "{e}");
+    assert_eq!(e, "pts: the layer, its selection or its definition query changed while the statistics were counted: ask again");
+    // Asked again, the count made ahead (the desktop's path) leaves the hidden row out and says so.
     let read = read_ahead(&mut s, "table.statistics", &p).unwrap().run(&Control::stoppable()).unwrap();
-    assert_eq!(read_land(&mut s, read).unwrap()["rows"], 3);
+    let mark = s.notice_mark();
+    let v = read_land(&mut s, read).unwrap();
+    assert_eq!((v["rows"].clone(), v["hiddenByQuery"].clone(), v["sum"].clone()), (json!(3), json!(1), json!(31.0)), "{v}");
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said, ["pts: the statistics of 'v' leave out the 1 feature(s) its definition query hides"]);
 }
