@@ -1312,10 +1312,22 @@ fn write_path_as(
         notes
     };
     let writer = write_spec(&ext).map_or(PathWriter::Atomic, |write| write.path);
-    let mut written = match writer {
-        PathWriter::Special(write) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
+    // A text file goes to its staged file as it is made (CSV, GeoJSON, KML, GPX), never held
+    // whole: only a KMZ's document is zipped once made.
+    let streamed = write_spec(&ext).and_then(|write| match write.bytes {
+        ByteWriter::Text(text) if !text.zip_document => Some(text),
+        _ => None,
+    });
+    let mut written = match (writer, streamed) {
+        (PathWriter::Special(write), _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
         _ if crs != Crs::LonLat && !holds_a_system(&ext) => {
             return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
+        }
+        (_, Some(text)) => {
+            crate::progress::begin(ds.features.len());
+            let input = TextInput { ds, walk: Walk::held(ds), tally: &Cell::default(), name_field: name_field(ds), crs };
+            let left_out = write_atomic_with(path, |file| text.write(input, file))?;
+            PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes: DeclarationChanges::Unchanged }
         }
         _ => {
             let (bytes, left_out) = projected_bytes(ds, &ext, crs)?;
@@ -9503,6 +9515,25 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         assert!(open_lock_file(&path, false, 0o600).is_ok());
         assert!(open_lock_file(&path, true, 0o600).is_ok());
+    }
+
+    /// A text file written to a path is made as it goes, byte for byte the file the buffered
+    /// writer gives a download, with the same features left out.
+    #[test]
+    fn a_text_file_written_to_a_path_is_the_buffered_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fields = vec![Field::new("name", FieldType::Text), Field::new("n", FieldType::Double)];
+        let mut ds = Dataset::new("places", GeometryType::Point, fields);
+        ds.push(Some(Geometry::Point(Coord::new(-93.27, 44.98))), vec![Value::Text("a, \"quoted\" one".into()), Value::Float(1.5)]);
+        ds.push(None, vec![Value::Text("no place".into()), Value::Null]);
+        ds.push(Some(Geometry::Point(Coord::new(2.35, 48.86))), vec![Value::Text("ü".into()), Value::Float(-0.0)]);
+        for ext in ["csv", "geojson", "kml", "gpx"] {
+            let path = dir.path().join(format!("places.{ext}"));
+            let left_out = write_path(&ds, &path).unwrap();
+            let (bytes, buffered_left_out) = projected_bytes(&ds, ext, Crs::LonLat).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{ext}");
+            assert_eq!(left_out, buffered_left_out, "{ext}");
+        }
     }
 
     /// CSV and WKT CSV share header protection, including collisions with an existing guarded name.
