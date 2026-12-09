@@ -113,13 +113,32 @@ fn words_of(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
 
+/// The parts of `text` between its `;`, not counting a `;` inside parentheses (`South America
+/// (Aruba; Bonaire) between …` is one).
+fn parts(text: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut start) = (Vec::new(), 0usize, 0);
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => {
+                out.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&text[start..]);
+    out
+}
+
 /// The places an area of use's name lists first: each `;`-separated part up to its first ` - `,
 /// until a part goes on with ` - `, whose own `;` list names places within it (`United States
 /// (USA) - Indiana - counties of Adams; …; Switzerland; …` is the United States only), as the
 /// registry spells them.
 fn places(area: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for part in area.split(';') {
+    for part in parts(area) {
         let (place, within) = match part.split_once(" - ") {
             Some((place, _)) => (place, true),
             None => (part, false),
@@ -135,51 +154,102 @@ fn places(area: &str) -> Vec<String> {
     out
 }
 
+/// Whether `p` is one place's name: no list, degrees, colon or `;` in it, and its parentheses close.
+fn is_place(p: &str) -> bool {
+    !p.is_empty() && !p.contains([',', '°', ':', ';']) && !p.contains(". ") && p.matches('(').count() == p.matches(')').count()
+}
+
+/// The place `text` names once its description is cut: `Canada between 66°W and 60°W` is `Canada`.
+fn place_of(text: &str) -> Option<String> {
+    let head = description_start(text).map_or(text, |at| &text[..at]).trim();
+    is_place(head).then(|| head.to_string())
+}
+
 /// Where a system is used, as names to group a catalog by: [`places`] where each is a place, a
 /// place cut from a description of it (`Canada between 66°W and 60°W` is `Canada`), or the pieces
 /// of a list of places each of which names a place somewhere else in the catalog (`Bahrain,
-/// Kuwait and Saudi Arabia`). A band of longitude (`Between 6°E and 12°E, northern hemisphere`)
-/// names none, so it is empty: about 500 systems would otherwise fall into groups
-/// named like the whole text of their areas. Not every list is split (one with a place that is
-/// named only inside lists stays whole, and is empty).
+/// Kuwait and Saudi Arabia`). `World: Afghanistan; Albania; …` is the world: what follows a colon
+/// lists parts of it. A band of longitude (`Between 6°E and 12°E, northern hemisphere`) names
+/// none, so it is empty: about 500 systems would otherwise fall into groups named like the whole
+/// text of their areas. Not every list is split (one with a place that is named only inside lists
+/// stays whole, and is empty), and in `Russian Federation onshore and Turkmenistan` what follows
+/// `onshore` is read as description.
 pub fn area_places(area: &str) -> Vec<String> {
     static KNOWN: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    let is_place = |p: &str| !p.is_empty() && !p.contains([',', '°']) && !p.contains(". ");
-    let known = KNOWN.get_or_init(|| entries().iter().flat_map(|e| &e.places).map(String::as_str).filter(|p| is_place(p)).collect());
+    let known = KNOWN.get_or_init(|| {
+        entries().iter().flat_map(|e| &e.places).map(String::as_str).filter(|p| is_place(p) && description_start(p).is_none()).collect()
+    });
+    let is_known = |p: &str| known.contains(p.to_lowercase().as_str());
+    if let Some((head, _)) = area.split_once(':')
+        && !head.contains(';')
+        && !head.contains(" - ")
+    {
+        return place_of(head).into_iter().collect();
+    }
     let mut out = Vec::new();
     for place in places(area) {
-        let head = description_start(&place).map_or(place.as_str(), |at| &place[..at]).trim();
-        if is_place(&place) {
-            out.push(place);
-        } else if is_place(head) {
-            out.push(head.to_string());
-        } else {
-            let pieces: Vec<&str> =
-                place.split([',']).flat_map(|p| p.split(" and ")).map(|p| p.trim().trim_start_matches("and ").trim()).collect();
-            if pieces.len() > 1 && pieces.iter().all(|p| known.contains(p.to_lowercase().as_str())) {
-                out.extend(pieces.into_iter().map(str::to_string));
+        if let Some(p) = place_of(&place) {
+            out.push(p);
+            continue;
+        }
+        // A list: each comma or sentence piece is a known place, or `X and Y` of two.
+        let mut pieces = Vec::new();
+        let mut all = true;
+        for chunk in place.split(',').flat_map(|c| c.split(". ")) {
+            let chunk = chunk.trim().trim_start_matches("and ").trim();
+            if chunk.is_empty() {
+                continue;
             }
+            match place_of(chunk).filter(|p| is_known(p)) {
+                Some(p) => pieces.push(p),
+                None => {
+                    let both: Vec<_> = chunk.split(" and ").map(|p| place_of(p.trim()).filter(|p| is_known(p))).collect();
+                    all &= both.len() > 1 && both.iter().all(Option::is_some);
+                    pieces.extend(both.into_iter().flatten());
+                }
+            }
+        }
+        if all && pieces.len() > 1 {
+            out.extend(pieces);
         }
     }
     out
 }
 
-/// Where the description of a place begins in `text`: the first of these words after a space, as a
-/// whole word (`Canada between 66°W and 60°W` begins it at ` between`).
+/// Where the description of a place begins in `text`: at the space before the first of these
+/// words, as a whole word and not inside parentheses (`Canada between 66°W and 60°W` begins it at
+/// ` between`), or at 0 when `text` begins with one; or at the space before a parenthesis that
+/// holds one, a `;` or degrees (`South America (Aruba; Bonaire) between …` begins at ` (`).
 fn description_start(text: &str) -> Option<usize> {
     const WORDS: [&str; 8] = ["between", "west of", "east of", "north of", "south of", "onshore", "offshore", "including"];
     // ASCII lower case keeps every byte where it was, so an index of one is an index of the other.
     let lower = text.to_ascii_lowercase();
-    WORDS
-        .iter()
-        .filter_map(|w| {
-            lower
-                .match_indices(w)
-                .map(|(i, _)| i)
-                .find(|&i| i > 0 && lower.as_bytes()[i - 1] == b' ' && !lower[i + w.len()..].starts_with(|c: char| c.is_alphanumeric()))
-        })
-        .min()
-        .map(|i| i - 1)
+    let word_at = |i: usize| {
+        (i == 0 || lower.as_bytes()[i - 1] == b' ')
+            && WORDS.iter().any(|w| lower[i..].starts_with(w) && !lower[i + w.len()..].starts_with(|c: char| c.is_alphanumeric()))
+    };
+    let mut depth = 0usize;
+    for (i, c) in lower.char_indices() {
+        let before = i.saturating_sub(1);
+        match c {
+            '(' => {
+                let inside = &lower[i + 1..];
+                let inside = &inside[..inside.find(')').unwrap_or(inside.len())];
+                if depth == 0
+                    && i > 0
+                    && lower.as_bytes()[i - 1] == b' '
+                    && (inside.contains(['°', ';']) || description_start(inside).is_some())
+                {
+                    return Some(before);
+                }
+                depth += 1;
+            }
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && word_at(i) => return Some(before),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// How well `e` matches the query, lower first, and how many words were found only inside a word
@@ -341,21 +411,55 @@ mod tests {
         assert_eq!(area_places("Liechtenstein; Switzerland."), ["Liechtenstein", "Switzerland"]);
         assert_eq!(area_places("Canada between 66°W and 60°W onshore and offshore - New Brunswick, Quebec."), ["Canada"]);
         assert_eq!(area_places("Norway including Svalbard south of 84°N between 30°E and 36°E, onshore and offshore."), ["Norway"]);
+        // With or without a degree in it, one place is one group.
+        assert_eq!(area_places("Norway including Svalbard - west of 0°E."), ["Norway"]);
+        assert_eq!(area_places("France onshore."), ["France"]);
         assert_eq!(area_places("Latin America between 108°W and 102°W, northern hemisphere, onshore and offshore."), ["Latin America"]);
         assert!(area_places("Between 6°E and 12°E, northern hemisphere between equator and 84°N, onshore and offshore.").is_empty());
         assert!(area_places("").is_empty());
+        // A part that is only a description is no place.
+        assert_eq!(
+            area_places("Guam and Northern Mariana Islands; onshore and offshore east of 144°E."),
+            ["Guam and Northern Mariana Islands"]
+        );
+        // What follows a colon lists parts of the place before it.
+        assert!(area_places("World: Afghanistan; Albania; BES Islands - Bonaire.") == ["World"]);
+        assert_eq!(area_places("North and central America: Antigua and Barbuda - onshore."), ["North and central America"]);
+        // A `;` inside parentheses doesn't end the place, and the parenthesis is cut with the description.
+        assert_eq!(area_places("South America (Aruba; Bonaire; Curacao; Venezuela) between 72°W and 66°W, onshore."), ["South America"]);
+        assert_eq!(
+            area_places(
+                "Ecuador (mainland whole country including areas east of 78°W), onshore and offshore. In remainder of South America."
+            ),
+            ["Ecuador"]
+        );
+        assert_eq!(area_places("Cocos (Keeling) Islands."), ["Cocos (Keeling) Islands"]);
         // A list whose every piece names a place of its own somewhere else; «Taiwan, Republic of China» is not one.
         assert_eq!(area_places("Bahrain, Kuwait and Saudi Arabia."), ["Bahrain", "Kuwait", "Saudi Arabia"]);
+        assert_eq!(area_places("Eritrea. Ethiopia."), ["Eritrea", "Ethiopia"]);
         assert!(area_places("Taiwan, Republic of China - onshore - Taiwan Island.").is_empty());
+    }
+
+    #[test]
+    fn a_description_begins_at_a_whole_word_outside_parentheses() {
+        assert_eq!(description_start("Canada between 66°W"), Some(6));
+        assert_eq!(description_start("Onshore and offshore"), Some(0), "a word at the start");
+        assert_eq!(description_start("Betweenness"), None, "a word inside a longer one");
+        assert_eq!(description_start("Côte d'Ivoire onshore"), Some("Côte d'Ivoire".len()));
+        assert_eq!(description_start("Spain (including the Canary Islands)"), Some(5), "a parenthesis holding one");
+        assert_eq!(description_start("Cocos (Keeling) Islands"), None);
+        assert_eq!(parts("A (b; c) d; e"), ["A (b; c) d", " e"]);
     }
 
     #[test]
     fn no_place_a_catalog_groups_by_is_a_description_or_a_list() {
         for f in catalog() {
             for p in area_places(f.area.as_deref().unwrap_or_default()) {
-                assert!(!p.is_empty() && !p.contains([',', '°']) && !p.contains(". "), "{}: {p:?}", f.code);
+                assert!(is_place(&p) && description_start(&p).is_none(), "{}: {p:?}", f.code);
             }
         }
+        // The world's system is one group, not one for each country of its list.
+        assert_eq!(area_places(lookup("EPSG:4326").and_then(|f| f.area.as_deref()).unwrap_or_default()), ["World"]);
     }
 
     #[test]

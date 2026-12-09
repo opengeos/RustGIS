@@ -48,8 +48,15 @@ enum View {
 /// A row of a grouped view: a group's header, or a system inside the groups above it.
 #[derive(Clone, PartialEq, Debug)]
 enum Row {
-    Group { id: String, label: String, count: usize, depth: u8, open: bool },
-    System(&'static Found, u8),
+    Group {
+        id: String,
+        label: String,
+        count: usize,
+        depth: u8,
+        open: bool,
+    },
+    /// A system, how deep, and the id of the group it is in: a system may be in several.
+    System(&'static Found, u8, Arc<str>),
 }
 
 /// `list` as the rows of `view` (not [`View::List`]): each group followed by its systems when it is
@@ -57,10 +64,12 @@ enum Row {
 /// them, so a group's count is what it holds, and the counts of the places add up to more than the list.
 fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_open: bool) -> Vec<Row> {
     let mut rows = Vec::new();
-    let group = |rows: &mut Vec<Row>, id: String, label: String, depth: u8, members: &[&'static Found]| -> bool {
+    // The id of the group when it is open, to name the systems in it.
+    let group = |rows: &mut Vec<Row>, id: String, label: String, depth: u8, members: &[&'static Found]| -> Option<Arc<str>> {
         let open = all_open || open.contains(&id);
+        let shared: Arc<str> = Arc::from(id.as_str());
         rows.push(Row::Group { id, label, count: members.len(), depth, open });
-        open
+        open.then_some(shared)
     };
     match view {
         View::List => {}
@@ -69,11 +78,14 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
                 [(Kind::Geographic, tl_raw!("Geographic"), "type:geographic"), (Kind::Projected, tl_raw!("Projected"), "type:projected")]
             {
                 let members: Vec<_> = list.iter().copied().filter(|f| f.kind == kind).collect();
-                if members.is_empty() || !group(&mut rows, id.into(), label.into(), 0, &members) {
+                if members.is_empty() {
                     continue;
                 }
+                let Some(gid) = group(&mut rows, id.into(), label.into(), 0, &members) else {
+                    continue;
+                };
                 if kind == Kind::Geographic {
-                    rows.extend(members.iter().map(|f| Row::System(f, 1)));
+                    rows.extend(members.iter().map(|f| Row::System(f, 1, gid.clone())));
                     continue;
                 }
                 let mut methods: BTreeMap<&str, Vec<&'static Found>> = BTreeMap::new();
@@ -84,8 +96,8 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
                 let none = methods.remove("");
                 for (method, held) in methods.into_iter().map(|(m, h)| (Some(m), h)).chain(none.map(|h| (None, h))) {
                     let label = method.map_or_else(|| tl_raw!("Other").to_string(), str::to_string);
-                    if group(&mut rows, format!("{id}/{}", method.unwrap_or_default()), label, 1, &held) {
-                        rows.extend(held.iter().map(|f| Row::System(f, 2)));
+                    if let Some(gid) = group(&mut rows, format!("{id}/{}", method.unwrap_or_default()), label, 1, &held) {
+                        rows.extend(held.iter().map(|f| Row::System(f, 2, gid.clone())));
                     }
                 }
             }
@@ -106,12 +118,15 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
                 }
             }
             for (key, (label, held)) in places {
-                if group(&mut rows, format!("place:{key}"), label, 0, &held) {
-                    rows.extend(held.iter().map(|f| Row::System(f, 1)));
+                if let Some(gid) = group(&mut rows, format!("place:{key}"), label, 0, &held) {
+                    rows.extend(held.iter().map(|f| Row::System(f, 1, gid.clone())));
                 }
             }
-            if !none.is_empty() && group(&mut rows, "place:".into(), tl_raw!("Other areas").into(), 0, &none) {
-                rows.extend(none.iter().map(|f| Row::System(f, 1)));
+            if none.is_empty() {
+                return rows;
+            }
+            if let Some(gid) = group(&mut rows, "place:".into(), tl_raw!("Other areas").into(), 0, &none) {
+                rows.extend(none.iter().map(|f| Row::System(f, 1, gid.clone())));
             }
         }
     }
@@ -226,6 +241,9 @@ pub(crate) fn open_for(ctx: &egui::Context, salt: &str, offer: Offer, current: &
     state.authority = Authority::default();
     state.covers_center = false;
     state.favorites_only = false;
+    state.view = View::default();
+    state.open_groups.clear();
+    state.open_stamp += 1;
     state.globe = globe::Globe::default();
     state.flat = false;
     state.globe_for = None;
@@ -717,7 +735,7 @@ fn left(
     let row = row_height(ui);
     let total = tree.map_or(list.len(), |(r, _)| r.len());
     let draw = |ui: &mut Ui, st: &mut Explorer, i: usize| match tree {
-        Some((rows, all_open)) => draw_tree_row(ui, st, t, &rows[i], i, row, all_open),
+        Some((rows, all_open)) => draw_tree_row(ui, st, t, &rows[i], row, all_open),
         None => draw_row(ui, st, t, list[i], row, &list[i].code),
     };
     if total <= WHOLE_LIST {
@@ -763,16 +781,17 @@ fn rows_in_view(min_y: f32, max_y: f32, stride: f32, total: usize) -> (usize, us
 
 /// A row of a grouped view: a header that opens and closes its group (or just names it while a
 /// search keeps every group open), or a system indented under the headers above it.
-fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, index: usize, height: f32, all_open: bool) {
+fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, height: f32, all_open: bool) {
     ui.horizontal_top(|ui| {
         let depth = match row {
-            Row::System(_, depth) | Row::Group { depth, .. } => *depth,
+            Row::System(_, depth, _) | Row::Group { depth, .. } => *depth,
         };
         ui.add_space(14.0 * f32::from(depth));
         let Row::Group { id, label, count, open, .. } = row else {
-            // A system may be under several groups: its row's place in the tree names it.
-            if let Row::System(found, _) = row {
-                draw_row(ui, st, t, found, height, index);
+            // A system may be under several groups: its group and it name the row, so it is the same
+            // control, with its focus, wherever the rows move.
+            if let Row::System(found, _, group) = row {
+                draw_row(ui, st, t, found, height, (&**group, &found.code));
             }
             return;
         };
@@ -785,6 +804,8 @@ fn draw_tree_row(ui: &mut Ui, st: &mut Explorer, t: &Tokens, row: &Row, index: u
                     .strong();
             let header = egui::Button::new(text).frame(false).truncate().min_size(vec2(ui.available_width(), height));
             let header = ui.push_id(id, |ui| ui.add(header)).inner;
+            // Open or closed is said to a screen reader, not only drawn as a glyph.
+            ui.ctx().accesskit_node_builder(header.id, |node| node.set_expanded(*open));
             // While searching every group is open: a click changes nothing.
             if all_open {
                 header.on_hover_text(tl!("Every group stays open while you search"));
@@ -1026,7 +1047,7 @@ mod tests {
         assert_eq!((g[0].0, g[1].0), ("Geographic", "Projected"));
         assert_eq!(g[0].1 + g[1].1, list.len());
         let open = tree_rows(&list, View::ByType, &open_all(&["type:geographic"]), false);
-        let held = open.iter().filter(|r| matches!(r, Row::System(f, 1) if f.kind == Kind::Geographic)).count();
+        let held = open.iter().filter(|r| matches!(r, Row::System(f, 1, _) if f.kind == Kind::Geographic)).count();
         assert_eq!(held, g[0].1);
         assert_eq!(open.len(), 2 + held);
     }
@@ -1059,7 +1080,7 @@ mod tests {
             for r in &rows {
                 match r {
                     Row::Group { label, .. } => inside = label == place,
-                    Row::System(f, _) if inside => codes.push(f.code.as_str()),
+                    Row::System(f, _, _) if inside => codes.push(f.code.as_str()),
                     Row::System(..) => {}
                 }
             }
@@ -1106,6 +1127,29 @@ mod tests {
         h.run_steps(4);
         // Liechtenstein and Switzerland, with CH1903+ / LV95 under each, its star in each row.
         assert_eq!(h.query_all_by_label("Favourite: EPSG:2056").count(), 2);
+    }
+
+    #[test]
+    fn a_header_opens_and_closes_its_group_and_does_nothing_while_searching() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = window_over("projectProperties", Offer::All, "", vec2(1400.0, 900.0), std::rc::Rc::new(std::cell::Cell::new(None)));
+        h.run_steps(4);
+        h.get_by_label("By type").click();
+        h.run_steps(4);
+        h.get_by_label_contains("▸ Projected").click();
+        h.run_steps(4);
+        assert!(load(&h.ctx).open_groups.contains("type:projected"));
+        h.get_by_label_contains("▾ Projected").click();
+        h.run_steps(4);
+        assert!(load(&h.ctx).open_groups.is_empty());
+        // While searching every group is open and a click changes nothing.
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").type_text("lv95");
+        h.run_steps(3);
+        h.get_by_label_contains("▾ Projected").click();
+        h.run_steps(3);
+        assert!(load(&h.ctx).open_groups.is_empty());
     }
 
     #[test]
@@ -1210,10 +1254,13 @@ mod tests {
         state.kind = KindFilter::Projected;
         state.authority = Authority::Esri;
         state.covers_center = true;
+        state.view = View::ByPlace;
+        state.open_groups.insert("place:spain".into());
         store(&ctx, state);
         open_for(&ctx, "dxf", Offer::All, "");
         let state = load(&ctx);
         assert_eq!((state.kind, state.authority, state.covers_center), (KindFilter::All, Authority::All, false));
+        assert_eq!((state.view, state.open_groups.len()), (View::List, 0));
     }
 
     #[test]
