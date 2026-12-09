@@ -1354,6 +1354,7 @@ impl Ctx<'_> {
             self.ring_path_at(&mut pb, part, false, &mut starts);
         }
         let Some(path) = pb.finish() else { return };
+        // Drawn again over the line as selected: marks it leaves out were counted with the line.
         self.stacked_path(pm, &path, s, strokes, &starts, parts, pass);
     }
 
@@ -1374,6 +1375,9 @@ impl Ctx<'_> {
     ///
     /// `parts` is the line `path` was made from: markers along it are placed along the line as a
     /// whole ([`line_markers`]). `pass`: the line, or its halo as selected, drawn under it.
+    ///
+    /// Gives whether a stroke's marks were left out, past what it draws (#4079), for its caller to
+    /// count the line once however many levels it is drawn at ([`approximations::marks_capped`]).
     #[expect(clippy::too_many_arguments, reason = "a line's path, what it was made from and how it is drawn")]
     fn stacked_path(
         &self,
@@ -1384,18 +1388,20 @@ impl Ctx<'_> {
         starts: &DashStarts,
         parts: &[Vec<Coord>],
         pass: line_markers::Pass,
-    ) {
+    ) -> bool {
         // Shifted once per offset: a casing and its core usually share one.
         let mut shifted: Vec<(f32, Option<tiny_skia::Path>)> = Vec::new();
         // The line in device pixels, made for the first stroke of markers.
         let mut runs: Option<Vec<line_markers::Run>> = None;
         // Whether a dashed stroke of the line was drawn solid: said once for the line.
         let mut solid = false;
+        // Whether a stroke of the line left marks out, past what it draws.
+        let mut capped = false;
         for st in strokes {
             let (c, w) = st.resolve(s);
             if let Some(m) = &st.markers {
                 let runs = runs.get_or_insert_with(|| self.marker_runs(parts));
-                line_markers::draw(pm, runs, m, c, if w.is_nan() { 0.0 } else { w }, st.offset, self.ppp, pass);
+                capped |= line_markers::draw(pm, runs, m, c, if w.is_nan() { 0.0 } else { w }, st.offset, self.ppp, pass);
                 continue;
             }
             if w.is_nan() || w <= 0.0 || c.a() == 0 {
@@ -1438,6 +1444,7 @@ impl Ctx<'_> {
         if solid {
             approximations::dashes_drawn_solid();
         }
+        capped
     }
 
     /// A line's parts in device pixels, for markers along it: each broken where the projection
@@ -2453,14 +2460,14 @@ pub(crate) fn flush_acc(pm: &mut Pixmap, cmds: &mut Vec<gpu_scene::DrawCmd>, dir
     Some(())
 }
 
-/// Draws layer `name`'s drop shadow, if it has one, under what `target` holds of it (its features,
-/// bins or heat map, extrusions, shore band); when the pictures it needs can't be allocated, the
-/// layer is left without it, that is said, and it gives `false`.
-fn cast_shadow(target: &mut Canvas, shadow: Option<&rustgis_map::effects::DropShadow>, name: &str, ppp: f32) -> bool {
-    if let Some(s) = shadow
-        && !shadow::under(target, s, ppp)
+/// Draws layer `name`'s drop shadow and outer glow, if it has them, under what `target` holds of
+/// it (its features, bins or heat map, extrusions, shore band); when the pictures they need can't
+/// be allocated, the layer is left without them, that is said, and it gives `false`.
+fn cast_shadow(target: &mut Canvas, beneath: Option<shadow::Beneath>, name: &str, ppp: f32) -> bool {
+    if let Some(b) = beneath
+        && !shadow::under(target, b, ppp)
     {
-        approximations::shadow_left_out(name);
+        approximations::shadow_left_out(name, b.what());
         return false;
     }
     true
@@ -4141,7 +4148,7 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
             && l.mask.is_none()
             && l.raster_mask.is_none()
             && l.blend == rustgis_map::effects::Blend::Normal
-            && l.shadow.is_none_or(|s| !s.drawn().shows())
+            && shadow::Beneath::of(l.shadow, l.glow).is_none()
             && map.swipe.is_none_or(|(id, _)| id != l.id)
             && l.aggregation.is_none()
             && !l.graphics
@@ -4493,7 +4500,7 @@ fn stands_up(map: &Map, layer: &rustgis_map::Layer) -> bool {
         && layer.mask.is_none()
         && layer.raster_mask.is_none()
         && layer.blend == rustgis_map::effects::Blend::Normal
-        && layer.shadow.is_none_or(|s| !s.drawn().shows())
+        && shadow::Beneath::of(layer.shadow, layer.glow).is_none()
         && map.swipe.is_none_or(|(id, _)| id != layer.id)
         // Marks and turned markers stay on the ground, drawn as the flat map draws them.
         && !layer.has_strokes()
@@ -5106,9 +5113,10 @@ fn extrusions_tilted(
         if opacity <= 0.0 {
             continue;
         }
-        // Stood up apart from the layer's flat drawing, they cast none of its drop shadow (#3734).
-        if layer.shadow.is_some_and(|s| s.drawn().shows()) {
-            approximations::shadow_not_stood_up(&layer.name);
+        // Stood up apart from the layer's flat drawing, they cast none of its drop shadow or glow
+        // (#3734).
+        if let Some(b) = shadow::Beneath::of(layer.shadow, layer.glow) {
+            approximations::shadow_not_stood_up(&layer.name, b.what());
         }
         let mut rows = layer.drawn_rows_with(scale, env);
         // A masked or swiped layer's features stand up where its ground shows them.
@@ -5815,7 +5823,8 @@ fn render_frame_attempt(
     let mut drawn_alone: Option<(usize, std::sync::Arc<Pixmap>)> = None;
     let mut captured_alone: Option<(usize, frame_cache::Alone)> = None;
     // A layer drawn without its drop shadow, as the pictures it needs couldn't be had: the frame
-    // isn't kept, so the next one draws the layer again, with its shadow once they can be.
+    // isn't kept, so the next one draws the layer again, with its shadow once they can be. Nor is
+    // one with a line that left marks out (#4079): a frame drawn from it wouldn't say so.
     let mut shadow_left_out = false;
     // The label candidates each layer drawn gives the frame, kept for the next (see `frame_cache`).
     let mut layer_labels: frame_cache::LayerLabels = Vec::new();
@@ -6172,6 +6181,7 @@ fn render_frame_attempt(
         // Each layer drawn is a layer of the recording (#1815); what comes between them isn't.
         pm.layer(None);
         // And what it approximates is said under its name (see `approximations`).
+        shadow_left_out |= approximations::marks_capped_in_layer();
         approximations::layer(None);
         // A frame no longer wanted stops between layers (see `cancel`).
         if cancel::requested() {
@@ -6245,10 +6255,10 @@ fn render_frame_attempt(
         let opacity = layer.opacity() * group_opacity.get(&layer.id).copied().unwrap_or(1.0);
         let mask = masks.iter().find(|(id, _)| *id == layer.id).map(|(_, m)| m);
         let (blend, layer_blend) = (blend_mode(layer.blend), layer.blend);
-        // A vector layer's drop shadow (#3734), cast from its own drawing: none from one that
-        // shows nothing (no opacity, or a colour with no alpha), nor under a layer that shows
-        // nothing, so neither is drawn on a canvas of its own for it.
-        let mut drop_shadow = layer.shadow.filter(|s| layer.raster.is_none() && opacity > 0.0 && s.drawn().shows());
+        // A vector layer's drop shadow and outer glow (#3734), cast from its own drawing: none from
+        // one that shows nothing (no opacity, or a colour with no alpha), nor under a layer that
+        // shows nothing, so neither is drawn on a canvas of its own for it.
+        let mut drop_shadow = if layer.raster.is_none() && opacity > 0.0 { shadow::Beneath::of(layer.shadow, layer.glow) } else { None };
         // Drawn on its own and composited when it is see-through, masked, blended or casts a
         // shadow.
         let mut offscreen =
@@ -6379,15 +6389,20 @@ fn render_frame_attempt(
                     // Drawn from less than the view needs (a coarser level, tiles that couldn't be
                     // read): shown, and said with the tile errors.
                     Some(a) => {
+                        // Its file read under the open guard the layer kept (#4005).
                         #[cfg(not(target_arch = "wasm32"))]
-                        let result = if let Some(style) = &preview_style {
-                            raster::draw_preview(pm, a, data, style, view, opacity, place, !rl.is_reading())
-                        } else if full_res_rasters && !NO_TILE_WAIT.with(std::cell::Cell::get) && !NO_SHADOW_WAIT.with(std::cell::Cell::get)
-                        {
-                            raster::export_in_place(pm, a, data, &rl.style, stats, view, opacity, place, light)
-                        } else {
-                            raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light)
-                        };
+                        let result = rl.open_guard.with(|| {
+                            if let Some(style) = &preview_style {
+                                raster::draw_preview(pm, a, data, style, view, opacity, place, !rl.is_reading())
+                            } else if full_res_rasters
+                                && !NO_TILE_WAIT.with(std::cell::Cell::get)
+                                && !NO_SHADOW_WAIT.with(std::cell::Cell::get)
+                            {
+                                raster::export_in_place(pm, a, data, &rl.style, stats, view, opacity, place, light)
+                            } else {
+                                raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light)
+                            }
+                        });
                         #[cfg(target_arch = "wasm32")]
                         let result = if let Some(style) = &preview_style {
                             raster::draw_preview(pm, a, data, style, view, opacity, place, !rl.is_reading())
@@ -6640,14 +6655,14 @@ fn render_frame_attempt(
         // can't be, the layer is drawn as without the shadow, which is said.
         let size_factor = layer.size_factor(scale);
         let pad =
-            drop_shadow.filter(|_| !records).map_or(crate::shadow::Pad::default(), |s| crate::shadow::Pad::of(&s, ctx.ppp * size_factor));
+            drop_shadow.filter(|_| !records).map_or(crate::shadow::Pad::default(), |s| crate::shadow::Pad::of(s, ctx.ppp * size_factor));
         // A recording draws as far past its canvas as the pad (pictures it keeps, the replay the
         // shadow is cast from): within what memory allows, checked before anything is drawn.
         let reserved = drop_shadow
-            .filter(|s| !records || crate::shadow::pad_fits(w, h, crate::shadow::Pad::of(s, ctx.ppp * size_factor)))
+            .filter(|s| !records || crate::shadow::pad_fits(w, h, crate::shadow::Pad::of(*s, ctx.ppp * size_factor)))
             .and_then(|_| crate::shadow::try_padded(w, h, pad));
-        if drop_shadow.is_some() && reserved.is_none() {
-            approximations::shadow_left_out(&layer.name);
+        if let Some(b) = drop_shadow.filter(|_| reserved.is_none()) {
+            approximations::shadow_left_out(&layer.name, b.what());
             shadow_left_out = true;
             drop_shadow = None;
             // Drawn on its own only for its shadow: drawn directly instead.
@@ -6663,12 +6678,12 @@ fn render_frame_attempt(
             (false, ..) => Canvas::new(1, 1)?,
         };
         if let Some(s) = drop_shadow.filter(|_| records) {
-            target.keep_past(crate::shadow::Pad::of(&s, ctx.ppp * size_factor));
+            target.keep_past(crate::shadow::Pad::of(s, ctx.ppp * size_factor));
         }
         // How far past the map, in map units, the layer's features are drawn: as far as their
         // shadows reach onto it.
         let shadow_px = drop_shadow.map_or(0.0, |s| {
-            let p = crate::shadow::Pad::of(&s, ctx.ppp * size_factor);
+            let p = crate::shadow::Pad::of(s, ctx.ppp * size_factor);
             f64::from(p.left.max(p.top).max(p.right).max(p.bottom))
         });
         let shadow_reach = shadow_px * map_per_px;
@@ -6863,6 +6878,15 @@ fn render_frame_attempt(
             let mut displaced_rows: Vec<usize> = Vec::new();
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
+            // Laid out by the symbols in the view shown, as a click finds them: a tilted view's band
+            // styles them at its own scale (`@map_scale`) to draw them.
+            // Clusters need it only to leave out switched-off classes; displacement for its sizes too.
+            let shown_styler = (((layer.clusters().is_some() && layer.renderer.has_off()) || layer.displacement().is_some())
+                && matches!(labels_to, Labels::Tilted(..)))
+            .then(|| layer.styler_with(chunk_label_env.clone()));
+            // Whether a point is grouped: not one whose class is switched off, in the view shown,
+            // as the map's hit tests judge it.
+            let grouped = |r: usize| !shown_styler.as_ref().unwrap_or(&styler).switched_off(r);
             if let Some(c) = layer.clusters() {
                 // In the map's coordinates at the view's map units a pixel, as the map's hit tests
                 // group them (on the globe too, its lon/lat points projected as the flat map's, so a
@@ -6870,27 +6894,35 @@ fn render_frame_attempt(
                 let (points, _) = c.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
                 let fill = |r: usize| styler.symbol(r).fill;
-                clusters.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), fill, |r| {
-                    picked.contains(&r)
-                });
+                clusters.add(
+                    &geoms,
+                    &mut rows,
+                    points * page_res(&labels_to, view),
+                    globe.is_some().then_some(&flat),
+                    grouped,
+                    fill,
+                    |r| picked.contains(&r),
+                );
                 cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
             } else if let Some(d) = layer.displacement() {
                 // Grouped as clusters are; each point keeps its own symbol, marks and turn. Only its
                 // symbol moves: its label and diagram stay at its own place, as QGIS keeps them.
                 let (points, ..) = d.drawn();
                 let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
-                // Laid out by the symbols' sizes in the view shown, as a click finds them: a tilted
-                // view's band styles them at its own scale (`@map_scale`) to draw them.
-                let shown_styler = matches!(labels_to, Labels::Tilted(..)).then(|| layer.styler_with(chunk_label_env.clone()));
                 let style = |r: usize| {
                     let (sym, strokes) = styler.style(r);
                     let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
                     (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size)
                 };
-                displaced_rows =
-                    displaced.add(&geoms, &mut rows, points * page_res(&labels_to, view), globe.is_some().then_some(&flat), style, |r| {
-                        picked.contains(&r)
-                    });
+                displaced_rows = displaced.add(
+                    &geoms,
+                    &mut rows,
+                    points * page_res(&labels_to, view),
+                    globe.is_some().then_some(&flat),
+                    grouped,
+                    style,
+                    |r| picked.contains(&r),
+                );
             }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
             // aggregation, extrusion or per-row graphics (an inert aggregation/extrusion on the
@@ -7072,7 +7104,7 @@ fn render_frame_attempt(
                         if let (Some(grid), Some(env)) = (&mut heat_grid, &heat_env) {
                             add_heat(grid, ctx, ds_ptr, &geoms, &rows, heat.weight.as_deref(), env);
                             if grid.heat_past() {
-                                approximations::heat_shadow_short(&layer.name);
+                                approximations::heat_shadow_short(&layer.name, drop_shadow.map_or("drop shadow", |b| b.what()));
                                 // Not kept so: a frame drawn from the kept layer wouldn't say it.
                                 shadow_left_out = true;
                             }
@@ -7122,9 +7154,13 @@ fn render_frame_attempt(
                     // after the rest (each batch of a streamed layer on its own).
                     let has_strokes = layer.has_strokes();
                     let levels = layer.stroke_levels && has_strokes;
+                    // Whether row's marks show, for those it left out to be said: not in a layer wholly
+                    // transparent, but for a selected line's, its highlight drawing them over it.
+                    let marks_show = |row: usize| opacity > 0.0 || selection.contains(&row);
                     // Polygons with stacked fills (patterns) draw them in place of their single fill.
                     let has_fills = layer.has_fills();
-                    let mut stacked: Vec<(&[Vec<Coord>], Symbol, &[LineStroke])> = Vec::new();
+                    // Each with its row, and whether it left marks out at any of its levels.
+                    let mut stacked: Vec<(&[Vec<Coord>], Symbol, &[LineStroke], usize, bool)> = Vec::new();
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     for (row, g) in drawn.iter().enumerate() {
@@ -7225,8 +7261,12 @@ fn render_frame_attempt(
                             Geometry::MultiPoint(v) if !point_marks::plain(&marks, turn) => {
                                 v.iter().for_each(|c| ctx.marks(dest, *c, &sym, &marks, turn, None))
                             }
-                            Geometry::Line(parts) if !strokes.is_empty() && levels => stacked.push((parts, sym, strokes)),
-                            Geometry::Line(parts) if !strokes.is_empty() => stroke_paths.draw(ctx, dest, parts, &sym, strokes),
+                            Geometry::Line(parts) if !strokes.is_empty() && levels => stacked.push((parts, sym, strokes, row, false)),
+                            Geometry::Line(parts) if !strokes.is_empty() => {
+                                if stroke_paths.draw(ctx, dest, parts, &sym, strokes) && marks_show(row) {
+                                    approximations::marks_capped();
+                                }
+                            }
                             Geometry::Polygon(polys) if !fills.is_empty() => ctx.filled(dest, polys, &sym, fills),
                             _ => ctx.feature(dest, g, &sym),
                         }
@@ -7236,16 +7276,22 @@ fn render_frame_attempt(
                     let mut turns: Vec<(u8, usize)> = stacked
                         .iter()
                         .enumerate()
-                        .flat_map(|(f, (.., st))| st.iter().enumerate().map(move |(i, s)| (s.level_at(i), f)))
+                        .flat_map(|(f, (_, _, st, ..))| st.iter().enumerate().map(move |(i, s)| (s.level_at(i), f)))
                         .collect();
                     turns.sort_unstable();
                     turns.dedup();
                     let mut one: Vec<LineStroke> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
                     for (level, f) in turns {
-                        let Some((parts, sym, strokes)) = stacked.get(f) else { continue };
+                        let Some((parts, sym, strokes, _, capped)) = stacked.get_mut(f) else { continue };
                         one.clear();
                         one.extend(strokes.iter().enumerate().filter(|(i, s)| s.level_at(*i) == level).map(|(_, s)| *s));
-                        stroke_paths.draw(ctx, dest, parts, sym, &one);
+                        *capped |= stroke_paths.draw(ctx, dest, parts, sym, &one);
+                    }
+                    // A feature that left marks out at any of its levels: counted once.
+                    for (.., row, capped) in &stacked {
+                        if *capped && marks_show(*row) {
+                            approximations::marks_capped();
+                        }
                     }
                     // Diagrams: a small chart on each feature from several fields, over the
                     // renderer's own symbol (pie or bars, as ArcGIS Pro's Chart symbology draws).
@@ -7308,7 +7354,7 @@ fn render_frame_attempt(
                     layer_drew = true;
                 }
                 if !direct {
-                    shadow_left_out |= !cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
+                    shadow_left_out |= !cast_shadow(&mut target, drop_shadow, &layer.name, ctx.ppp);
                     // The pad its shadow was cast from cut off.
                     let no_target = || rustgis_data::DataError::Format("cannot allocate render target".into());
                     let empty = Canvas::new(1, 1).ok_or_else(no_target)?;
@@ -9118,7 +9164,7 @@ fn render_frame_attempt(
                 layer_drew = true;
             }
             if !direct {
-                shadow_left_out |= !cast_shadow(&mut target, drop_shadow.as_ref(), &layer.name, ctx.ppp);
+                shadow_left_out |= !cast_shadow(&mut target, drop_shadow, &layer.name, ctx.ppp);
                 // The pad its shadow was cast from cut off.
                 let target = target.into_map()?;
                 if target.is_recording() {
@@ -9142,6 +9188,7 @@ fn render_frame_attempt(
         }
     }
     pm.layer(None);
+    shadow_left_out |= approximations::marks_capped_in_layer();
     approximations::layer(None);
     // A frame stopped part-way (see `cancel`) is no frame: its tiles, labels and effects aren't
     // worth working out. Nor is one the last layer left a picture in (see `pictureless`).
@@ -9166,7 +9213,7 @@ fn render_frame_attempt(
         }
     }
     // Kept once the frame is done: not a GPU scene that the CPU draws whole instead, nor a frame
-    // that left a layer's shadow out.
+    // that left a layer's shadow out or a line's marks.
     let keep =
         cached.take().filter(|_| !shadow_left_out).map(|plan| move || frame_cache::keep(plan, captured, captured_alone, layer_labels));
     // A band of a tilted view: the sun's glint on the terrain's water, over the water's own fill.
@@ -11223,7 +11270,7 @@ const SAME_PLACE: f32 = 1.0;
 const PICTURE_MARKER_MAX_PX: f32 = 1e5;
 
 /// Whether a marker has no shape to draw: a space no font here shapes (`marker_path`).
-fn blank_marker(marker: Marker) -> bool {
+pub(crate) fn blank_marker(marker: Marker) -> bool {
     matches!(marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none())
 }
 
@@ -20312,6 +20359,8 @@ mod tests {
             other_fills: Vec::new(),
             expression: None,
             keep_order: false,
+            off: Default::default(),
+            other_off: false,
         };
         l.line_strokes = vec![stroke(green, 3.0)];
         // 0.3° is about 22 px from the centre at this resolution.

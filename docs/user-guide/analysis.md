@@ -15,7 +15,12 @@ distance and retained geographic prefilter; its outline and readout are approxim
 features near the outline may be excluded. The radius outline must stay between 85.05°S and
 85.05°N; a radius crossing that limit is refused. A feature reaching beyond 85.05°, where Web
 Mercator stops, is measured on the ground instead, so it may be selected outside the outline or
-left out inside it. The main Select button remains click/rectangle selection.
+left out inside it. On the desktop, Select by Radius measures the features on a thread of its own,
+with progress and **Cancel** in the status bar; Cancel leaves the selection as it was. A result is
+dropped, with a notice, if the project, the map or a searched layer's rows, query or display filters
+changed while it ran (zooming does not drop it, unless the zoom changes which layers or filters apply); Shift and Ctrl/Cmd apply to the selection as it is
+when the result lands. The browser searches in one step. The main Select button remains
+click/rectangle selection.
 All selection tools take only features that are drawn, in selectable layers: a definition query or
 a display filter hiding a feature keeps it out, and a click picks the feature drawn on top among the
 selectable layers. **Select By Attributes** takes a SQL clause and checks it as you type and shows how many rows
@@ -91,7 +96,10 @@ Undo takes the rename back. Scripts and the Assistant rename a column with `edit
 
 **Statistics…** in the same menu shows the count, sum, mean, minimum, maximum and standard
 deviation of a number column in a small window, without making a table. With **Selected only** on
-it covers the selected rows, otherwise every row; the window says which. Empty values are counted
+it covers the selected rows, otherwise every row; the window says which. Rows the layer's
+definition query hides are left out, of the selection too, as the tools read a layer; the window
+and a notice say how many. A query that hides every row gives no numbers rather than an error, and
+a query that no longer reads isn't applied, with a notice. Empty values are counted
 apart, and numbers that aren't finite (NaN, infinity) are left out and counted in a notice. The
 standard deviation is the population one (divided by n), as in Summary Statistics. A column of
 whole numbers is added up exactly, so a sum, minimum or maximum past 2^53 keeps all its digits;
@@ -100,10 +108,12 @@ sum or mean too large for a decimal number is left out, with a notice. A text or
 its count, distinct values (up to 100,000 entries or 8 MiB of distinct text; beyond either bound, a notice gives the lower bound), and
 first and last in order. The count runs in the background in the desktop app, with progress and
 Cancel. Scripts run `table.statistics` (`"layer"`, `"field"` or `"index"` (the field's zero-based position in dataset order, for columns of the same name; Move Left/Right does not change it), and `"selected"` for the selected rows only), which
-answers the same numbers as JSON. Headless scripts can call it synchronously. In a desktop
+answers the same numbers as JSON, with `"definitionQuery"` (whether a query was applied) and
+`"hiddenByQuery"` (how many rows it left out). Headless scripts can call it synchronously. In a desktop
 window, use the column menu or a direct attached-MCP command; synchronous script and embedded
 assistant calls are refused rather than holding the window. It changes nothing in the project,
-so there is nothing to undo. Selected-only results close when the selection changes.
+so there is nothing to undo. Selected-only results close when the selection changes, and any
+result closes when the definition query changes.
 
 A text column's menu also has **Convert to Date** and **Convert to Date and Time**
 (`edit.convertField`, `"type"`: `date` or `datetime`). A dialog lists only presets that read
@@ -839,7 +849,18 @@ before `crs` was there; so does a layer read in a system that can't hold a raste
 geocentric one) or that this version can't project to, with a notice saying which. A script
 written when these tools worked in degrees is told: the notice names the extent, pixel size or range
 it gave, now read in the layer's units, and says when a given extent holds none of the points. Another geographic `crs` is refused, and points the system can't
-hold are left out and counted.
+hold are left out and counted. A raster made in degrees refuses an extent that degrees can't
+hold (a latitude past ±90, a longitude past ±360, or more than 360° across), such as one in
+metres given without `crs`; the error says to set `crs` to the extent's projected system. The
+environment's extent is in longitude and latitude (a layer's or the full extent is converted to
+them) and is held to the same limits: Environments refuses four numbers past them; a view
+showing the world repeated is taken as the whole world's longitudes when it is wider than a turn,
+or cut at ±360 when it is panned past them (the tools compare longitudes without wrapping at
+±180, so a view from 170 to 370 holds the features at 170 to 180, not those at -180 to -170); and the
+Geostatistical Wizard refuses an extent past them however it was set (one saved in an older
+project, for example), asking to set it again. A layer whose coordinates don't match its system,
+such as metres read as degrees, can give one too, and its points land in the wrong place wherever
+they are converted: fix its system with Define Projection, then set the environment's extent again.
 
 **Ordinary Kriging** (`kriging`) estimates both a value and its uncertainty. Set `input` and a
 numeric `field`, then choose a `model`: **Spherical** (default), **Exponential** or **Gaussian**.

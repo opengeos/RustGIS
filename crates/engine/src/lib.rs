@@ -1207,6 +1207,11 @@ pub struct Session {
     runs: u64,
     #[cfg(not(target_arch = "wasm32"))]
     pub on_journal: Option<journal::Observe>,
+    /// Enabled by the native recovery owner while autosave is on.
+    #[cfg(not(target_arch = "wasm32"))]
+    capture_recovery_file: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery_file: Option<journal::SavedBase>,
     #[cfg(not(target_arch = "wasm32"))]
     journal_group: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1322,6 +1327,9 @@ pub struct Session {
     pub(crate) rerun_requests: Vec<u64>,
     /// How many times the plugin command running now has been run again for its fetches.
     pub(crate) retry_tries: u32,
+    /// The run of the plugin command running again, as its first run was numbered
+    /// (`Calls::in_run`): the POSTs it sent answer it again (#3885). 0 for a first run.
+    pub(crate) retry_run: u64,
     /// Set for [`Session::guarded`] by a command whose failure is no news (a plugin command
     /// undone to run again once its fetches land): no error notice.
     pub(crate) quiet_failure: bool,
@@ -1771,6 +1779,10 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             on_journal: None,
             #[cfg(not(target_arch = "wasm32"))]
+            capture_recovery_file: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            recovery_file: None,
+            #[cfg(not(target_arch = "wasm32"))]
             journal_group: 0,
             #[cfg(not(target_arch = "wasm32"))]
             journal_replay: None,
@@ -1820,6 +1832,7 @@ impl Session {
             rerun_said: Vec::new(),
             rerun_requests: Vec::new(),
             retry_tries: 0,
+            retry_run: 0,
             quiet_failure: false,
             #[cfg(not(target_arch = "wasm32"))]
             sql_results: Vec::new(),

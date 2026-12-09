@@ -182,7 +182,7 @@ loss_codes! {
     DroppedFeature => (
         "dropped.feature",
         Dropped,
-        "Whole features, rows or items were left out because they could not be read or are not supported.",
+        "Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON \"features\" member.",
         "Correct those features in the source, or read the source in the way the notice suggests."
     ),
     DroppedGeometry => (
@@ -220,6 +220,12 @@ loss_codes! {
         Dropped,
         "Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.",
         "Make a font that covers those characters available to RustGIS and draw or export again. For Japanese, Chinese or Korean, try Noto Sans CJK.",
+    ),
+    DroppedEffect => (
+        "dropped.effect",
+        Dropped,
+        "A layer's drop shadow or outer glow was left out of a drawing, in whole or in part, because there wasn't memory for it, because a tilted view's extrusions cast none of it, or because a shadow's offset moved it mostly outside the layer's legend rows.",
+        "Export a smaller map or page, or draw a smaller view, which may leave memory for it. In a tilted view, set the tilt to 0: a view with no tilt casts the effect under the extruded layer. In a legend, a taller legend patch or a smaller shadow offset may show it.",
     ),
     DroppedOffPage => (
         "dropped.off-page",

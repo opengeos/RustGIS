@@ -121,7 +121,7 @@ impl ValueMask {
 
 /// How far a [`DropShadow`] may be offset either way, in points.
 pub const SHADOW_OFFSET_POINTS: f64 = 100.0;
-/// The widest blur a [`DropShadow`] takes, in points.
+/// The widest blur a [`DropShadow`] or an [`OuterGlow`] takes, in points.
 pub const SHADOW_BLUR_POINTS: f64 = 50.0;
 
 /// A soft shadow under a vector layer's drawing (#3734): the layer's shapes, offset across and
@@ -186,6 +186,67 @@ impl DropShadow {
     }
 }
 
+/// The widest spread an [`OuterGlow`] takes, in points.
+pub const GLOW_SPREAD_POINTS: f64 = 50.0;
+
+/// A soft glow round a vector layer's drawing (#3734): the layer's shapes, widened by the spread,
+/// blurred and tinted, drawn just beneath it (over its drop shadow, when it has one). Sizes are in
+/// points, as [`DropShadow`]'s are. Labels cast none. A key left out of a saved one takes its
+/// default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OuterGlow {
+    /// How far the shapes are widened before the blur, in points (0 to [`GLOW_SPREAD_POINTS`]).
+    pub spread: f64,
+    /// How far the edge spreads, in points (0 to [`SHADOW_BLUR_POINTS`]; 0: a hard edge).
+    pub blur: f64,
+    /// Its colour; a translucent one is drawn with its alpha times `opacity`.
+    pub color: crate::Rgba,
+    /// 0 to 1.
+    pub opacity: f64,
+}
+
+impl Default for OuterGlow {
+    fn default() -> Self {
+        OuterGlow { spread: 1.0, blur: 3.0, color: crate::Rgba::rgb(255, 255, 255), opacity: 0.9 }
+    }
+}
+
+impl OuterGlow {
+    /// Why the settings can't be drawn as they are: a spread, a blur or an opacity outside its
+    /// range, or not a number.
+    pub fn check(&self) -> Result<(), String> {
+        if !(self.spread.is_finite() && (0.0..=GLOW_SPREAD_POINTS).contains(&self.spread)) {
+            return Err(format!("spread is 0 to {GLOW_SPREAD_POINTS} points"));
+        }
+        if !(self.blur.is_finite() && (0.0..=SHADOW_BLUR_POINTS).contains(&self.blur)) {
+            return Err(format!("blur is 0 to {SHADOW_BLUR_POINTS} points"));
+        }
+        if !(self.opacity.is_finite() && (0.0..=1.0).contains(&self.opacity)) {
+            return Err("opacity is 0 to 1".into());
+        }
+        Ok(())
+    }
+
+    /// Whether it shows: its opacity and its colour's alpha above 0.
+    pub fn shows(&self) -> bool {
+        self.opacity > 0.0 && self.color.0[3] > 0
+    }
+
+    /// The glow drawn: each setting held to its range (one that isn't a number takes the
+    /// default), as [`OuterGlow::check`] would have it.
+    pub fn drawn(&self) -> OuterGlow {
+        let d = OuterGlow::default();
+        let held = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        OuterGlow {
+            spread: held(self.spread, 0.0, GLOW_SPREAD_POINTS, d.spread),
+            blur: held(self.blur, 0.0, SHADOW_BLUR_POINTS, d.blur),
+            color: self.color,
+            opacity: held(self.opacity, 0.0, 1.0, d.opacity),
+        }
+    }
+}
+
 /// Points drawn as bins coloured by how many fall in each, or as a heat map.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Aggregation {
@@ -220,6 +281,9 @@ impl Aggregation {
         self.heat.is_some() || (self.cluster.is_none() && self.displacement.is_none())
     }
 }
+
+/// RustGIS points (1/96 inch) per millimetre, in which QGIS's defaults are given.
+const MM: f64 = crate::layout::PT_PER_MM;
 
 /// The nearest and farthest a cluster's points lie apart, and its symbol's smallest and largest
 /// size, in points on the page.
@@ -264,7 +328,7 @@ impl Default for Cluster {
     /// QGIS 4.4.0's: 3 millimetres apart; a circle of 4 millimetres, outlined dark grey, its
     /// number in white.
     fn default() -> Self {
-        Cluster { distance: 3.0 * 72.0 / 25.4, size: 4.0 * 72.0 / 25.4, fill: None, outline: cluster_outline(), count: cluster_count() }
+        Cluster { distance: 3.0 * MM, size: 4.0 * MM, fill: None, outline: cluster_outline(), count: cluster_count() }
     }
 }
 
@@ -319,12 +383,18 @@ pub struct Displacement {
     /// Points more between the middle and the ring, or between a grid's places, in points.
     #[serde(default)]
     pub gap: f64,
-    /// The centre symbol's fill, a circle outlined dark grey; None: no centre symbol.
+    /// The centre symbol's fill, a circle outlined in `centre_outline`; None: no centre symbol (nor
+    /// room kept for one).
     #[serde(default = "centre_fill")]
     pub centre: Option<crate::Rgba>,
     /// The centre symbol's diameter in points.
     #[serde(default = "centre_size")]
     pub centre_size: f64,
+    /// The centre symbol's outline colour (dark grey by default); None: no outline. A centre clear
+    /// and with no outline draws nothing but keeps its room, as QGIS's clear centre symbol does.
+    /// Written only when not the default.
+    #[serde(default = "centre_outline", skip_serializing_if = "is_centre_outline")]
+    pub centre_outline: Option<crate::Rgba>,
 }
 
 /// How a displaced group's points are placed around its middle ([`displaced_layout`]).
@@ -356,7 +426,7 @@ fn ring_colour() -> Option<crate::Rgba> {
 }
 
 fn ring_width() -> f64 {
-    0.4 * 72.0 / 25.4
+    0.4 * MM
 }
 
 fn centre_fill() -> Option<crate::Rgba> {
@@ -364,7 +434,18 @@ fn centre_fill() -> Option<crate::Rgba> {
 }
 
 fn centre_size() -> f64 {
-    2.0 * 72.0 / 25.4
+    2.0 * MM
+}
+
+/// QGIS's default centre symbol's outline, dark grey.
+pub const CENTRE_OUTLINE: crate::Rgba = crate::Rgba::rgb(35, 35, 35);
+
+fn centre_outline() -> Option<crate::Rgba> {
+    Some(CENTRE_OUTLINE)
+}
+
+fn is_centre_outline(o: &Option<crate::Rgba>) -> bool {
+    *o == centre_outline()
 }
 
 impl Default for Displacement {
@@ -379,6 +460,7 @@ impl Default for Displacement {
             gap: 0.0,
             centre: centre_fill(),
             centre_size: centre_size(),
+            centre_outline: centre_outline(),
         }
     }
 }
@@ -925,9 +1007,8 @@ mod extrusion_tests {
 mod displaced_layout_tests {
     use super::*;
 
-    const MM: f64 = 72.0 / 25.4;
-    /// Pixels at 96 dpi to points.
-    const PX: f64 = 0.75;
+    /// Pixels at 96 dpi to points (1/96 inch).
+    const PX: f64 = 1.0;
 
     fn check(placement: Placement, gap_mm: f64, measured: &[(f64, f64)]) {
         let l = displaced_layout(measured.len(), 4.0 * MM, 2.0 * MM, gap_mm * MM, placement);

@@ -1102,8 +1102,8 @@ the Layers pane, it changes what that pane shows, not the layer, so it isn't a s
 
 On the **Style** tab, **Masking** shows a layer only inside another layer's polygons;
 **Display Filters** show different features at different scales (a SQL condition per scale
-range); **Aggregation** draws points as hexagon or square bins coloured by count, as a heat map, or
-near points as clusters.
+range); **Aggregation** draws points as hexagon or square bins coloured by count (the darkest for the most points a bin on the map holds),
+as a heat map, or near points as clusters.
 **Extrusion** raises polygons by a constant height or numeric field (in metres), multiplied by
 **Factor**, with **Face Culling**, **Lighting** and **Cast Shadow** controls. It draws in an
 oblique view on an untilted flat map and in perspective on a tilted map; the globe draws the
@@ -1171,8 +1171,8 @@ many were left out; filtering or clipping the layer to fewer groups than that gr
 click still finds such a point where the clusters would take it, as a click groups the layer in
 memory without that limit. The **Clusters** menu beside **Aggregation** sets:
 
-- **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
-- **Symbol size**, the circle's diameter in points (11.3 by default, QGIS's 4 mm; 4 to 100);
+- **Distance**, how near on the page, in points (11.3 by default, QGIS's 3 mm; 1 to 200);
+- **Symbol size**, the circle's diameter in points (15.1 by default, QGIS's 4 mm; 4 to 100);
 - **Show count**, the number written in white;
 - **Points' colour**: on, each circle takes its points' colour where they share one, else the
   layer's first symbol's; off, the colour you pick.
@@ -1188,7 +1188,8 @@ colour, or `false` for none. A cluster key left out keeps the layer's setting, a
 size saved out of range (a file edited by hand) draws, and is saved at its next change, held to its
 range. Bins or a heat map in the clusters' place keep none of their settings. A project, map or
 layer file with clusters lists the `point-clusters` capability, so a RustGIS from before it refuses
-the file instead of drawing bins.
+the file instead of drawing bins. A QGIS layer drawn with QGIS's point cluster renderer comes in
+as clusters ([QGIS projects and styles](workspace.md#qgis-projects-and-styles)).
 
 **Aggregation › Displacement** draws points that lie near one another on the page apart, each with
 its own symbol, around the middle of their group, as QGIS's point displacement renderer does. The
@@ -1210,23 +1211,32 @@ and in its group, and a click reaches it in its group. Past the points memory al
 grouped point is kept until all are in), a point that doesn't fit is drawn alone at its own place,
 as for clusters, while a later one may still fit; filtering or clipping the layer to fewer points
 than that groups them all. A QGIS style with a renderer of its own, or a
-heat map, imported onto the layer takes the displacement's place (said). The **Displacement** menu
+heat map, imported onto the layer takes the displacement's place (said); one drawn with QGIS's
+point displacement renderer comes in as displacement
+([QGIS projects and styles](workspace.md#qgis-projects-and-styles)). The **Displacement** menu
 beside **Aggregation** sets:
 
 - the placement (**Ring**, **Concentric rings** or **Grid**);
-- **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
+- **Distance**, how near on the page, in points (11.3 by default, QGIS's 3 mm; 1 to 200);
 - **Gap**, more room between the middle and the ring, or between a grid's places, in points (0 by
   default; up to 100);
-- **Ring width** (1.1 points by default, QGIS's 0.4 mm; up to 20) and **Show ring**, which on a
+- **Ring width** (1.5 points by default, QGIS's 0.4 mm; up to 20) and **Show ring**, which on a
   grid are its lines;
-- **Center size** (5.7 points by default, QGIS's 2 mm; up to 100) and **Show center**, a circle at
+- **Center size** (7.6 points by default, QGIS's 2 mm; up to 100) and **Show center**, a circle at
   the group's middle;
-- **Ring color** (grey by default) or **Center color** (red by default), picked one at a time.
+- **Center outline**, the circle's outline (dark grey by default). A clear center with no outline
+  draws nothing but keeps its room, as QGIS's clear center symbol does;
+- **Ring color** (grey by default), **Center color** (red by default) or **Outline color**, picked
+  one at a time.
+
+A center outline other than dark grey, or none, is saved with the `displacement-centre-outline`
+capability, so a RustGIS from before it refuses the project instead of drawing it dark grey.
 
 ```text
 layer.aggregation={"layer":"Museums","shape":"displacement"}
 layer.aggregation={"layer":"Museums","shape":"displacement","placement":"grid","gap":4,"ring":"#2850C8"}
 layer.aggregation={"layer":"Museums","shape":"displacement","center":false,"ringWidth":0.5}
+layer.aggregation={"layer":"Museums","shape":"displacement","center":"#00000000","centerOutline":false}
 ```
 
 A displacement key left out keeps the layer's setting; switching from clusters, or back to
@@ -1286,9 +1296,42 @@ at the export's resolution; a PDF or SVG keeps the layer as vectors over one pic
 unless something else already makes the layer a picture there (a mask, for one). Features just
 outside the map's edge cast their shadows onto it, except a water layer's shore band and, in a PDF
 or SVG, what is drawn there as pixels (a shapeburst fill, a heat map); a heat map without the memory
-for its heat past the edge casts none from there, and says so, and a hexagon bin that reaches onto
-the map with all its points past the edge is left out, as without a shadow, and casts none. A tilted view's extrusions cast none (the frame says so). `layer.shadow` sets it (`dx`, `dy`, `blur`, `color`, `opacity`; `"off": true` removes it,
+for its heat past the edge casts none from there, and says so. A tilted view's extrusions cast none (the frame says so). When there
+isn't memory for the pictures a shadow is cast with, the layer is drawn without it, and the frame
+says so. These notices carry the loss code [`dropped.effect`](loss-codes.md#dropped.effect), so
+`rustgis-cli run --strict` stops at them unless `--allow dropped.effect` (or `dropped`) is given.
+`layer.shadow` sets it (`dx`, `dy`, `blur`, `color`, `opacity`; `"off": true` removes it,
 and clears one saved with a raster layer, which casts none).
+
+A feature layer can also have an **Outer Glow** (**Style › Drawing Effects › Outer Glow**): a soft
+halo round its features, widened by a **Spread** and softened by a **Blur** (both in points), with
+an **Opacity** and a **Colour** (white, at 90%, by default), so a small coloured symbol reads over
+any part of an aerial photo, or a line glows on a dark basemap. It is drawn just beneath the layer
+and over its drop shadow, each cast from the layer's own features, and everything said above of
+the shadow holds for it: labels cast none, the layer's transparency, blend and mask apply to it,
+a PDF or SVG keeps it as one more picture under the layer's vectors, and features just outside the
+map's edge cast theirs onto it. What is drawn at a quarter of full opacity or more is widened as
+an opaque feature is, and before the blur the glow under it is no stronger than it (the blur can
+then spread a stronger part's glow under it). Fainter parts (a fill under a quarter of full
+opacity, a line thinner than a quarter of a pixel) are blurred but not widened, and within the
+spread of a stronger part (a faint fill inside an opaque outline) the glow under them is as strong
+as round that part. When there isn't memory for one of them, the layer is drawn without both, and
+the frame says so, with the same [`dropped.effect`](loss-codes.md#dropped.effect) code. `layer.glow` sets it (`spread`, `blur`, `color`, `opacity`; `"off": true`
+removes it, and clears one saved with a raster layer, which casts none).
+
+A layout's legend draws both under the layer's rows, cast from each row's symbol as the map casts
+them (from a block of nested sizes as one), at the symbol's own size, in a PNG, PDF or SVG.
+A row cuts them where it cuts its symbol: at its top and bottom, at its column's indent (the
+legend's edge, in the first column) and before its text; a block of nested sizes is cut at its
+bottom: its base, or its lowest label. A drop shadow whose offset moves its symbol mostly outside
+its row is drawn as far as the row reaches, and the export says so; a taller legend patch or a
+smaller offset may show it. When there isn't memory for the pictures a row casts them with, the
+row draws its swatch without them, and the export says so. Both notices carry the
+[`dropped.effect`](loss-codes.md#dropped.effect) code, as the map's do. The Layers pane, and a line layer's widths "In the legend" in the Style
+pane, draw both as a soft shape round each row's patch (a circle for a point, a band along a line, the
+patch's box for an area, whatever marks or fills it stacks), with its offset, spread and blur each
+drawn at most 3 points, so that it stays beside the patch; a layer that is itself wholly
+transparent shows neither.
 
 ## Graphics
 

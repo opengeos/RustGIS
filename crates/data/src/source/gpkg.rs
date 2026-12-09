@@ -54,6 +54,9 @@ pub struct GpkgSource {
     /// it may be past them (an `INSERT OR REPLACE` leaves it high, a file may say any number), so
     /// a read doesn't start its sample's step from it.
     count_kept: bool,
+    /// The guard it was opened under, checked again as a traversal opens the file
+    /// ([`crate::open_guard::Kept`]).
+    guard: crate::open_guard::Kept,
 }
 
 impl Drop for GpkgSource {
@@ -146,6 +149,7 @@ impl GpkgUpload {
 const PAGE_CACHE_KIB: usize = 65_536;
 
 fn open_db(path: &Path) -> Result<Connection> {
+    crate::open_guard::check(path)?;
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(err)?;
     crate::provenance::sqlite(path);
     // A cap on SQLite's page cache, so a huge database can't take all the memory; and the file is
@@ -399,6 +403,7 @@ impl GpkgSource {
             temp: None,
             file,
             count_kept: kept.is_some(),
+            guard: crate::open_guard::Kept::now(),
         };
         if src.info.geometry_type == GeometryType::None {
             src.info.geometry_type = src.peek_kind();
@@ -732,6 +737,7 @@ impl GpkgSource {
         workspace_left: Option<&dyn Fn() -> usize>,
     ) -> Result<Batch> {
         let Some((path, id)) = &self.file else { return Err(DataError::Format("GeoPackage: no file to read".into())) };
+        self.guard.check(path)?;
         let same_file = || {
             // A missing file is an error of its own, not a replacement.
             std::fs::metadata(path)?;
@@ -1983,6 +1989,21 @@ fn not_gpkg(e: rusqlite::Error) -> DataError {
 mod tests {
     use super::source_date_epoch;
     use std::ffi::OsStr;
+
+    /// A GeoPackage an agent's step was let through for, now in RustGIS's own folders, is refused
+    /// before SQLite opens it (#4005).
+    #[test]
+    fn a_guarded_geopackage_in_a_protected_folder_is_refused_before_it_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.gpkg");
+        let mut points = crate::Dataset::new("points", crate::GeometryType::Point, Vec::new());
+        points.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        super::write(&points, &path).unwrap();
+        let guard = crate::open_guard::Guard::new(vec![dir.path().to_path_buf()], std::slice::from_ref(&path), "run it yourself");
+        let opened = crate::open_guard::with_guard(Some(guard), || super::GpkgSource::open(&path, Some("points")));
+        let error = opened.err().expect("a guarded GeoPackage in a protected folder is refused").to_string();
+        assert!(error.contains(&crate::open_guard::protected(&path, false, "run it yourself")), "{error}");
+    }
 
     #[test]
     fn a_small_layer_fits_beside_an_unrelated_large_table() {

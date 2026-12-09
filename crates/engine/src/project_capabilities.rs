@@ -181,6 +181,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (styles.iter().any(|s| s.renderer.any_picture(svg_picture)), "svg-markers"),
         // And its class order (#3319): an older reader would apply the style with the classes sorted.
         (styles.iter().any(|s| keeps_class_order(&s.renderer)), UNIQUE_KEEP_ORDER),
+        // And its classes switched off: an older reader would apply the style with them grouped.
+        (styles.iter().any(|s| s.renderer.has_off()), super::CLASSES_OFF),
         // And its label guide line (#2262): an older reader would apply the style without it.
         (labels().any(|c| c.guide.is_some()), "label-guide"),
         // And its obstacle weight (#3526): an older reader would apply the style without it.
@@ -541,12 +543,14 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::HEAT_MAP, command_draws_heat_map),
     (super::POINT_CLUSTERS, command_draws_clusters),
     (super::POINT_DISPLACEMENT, command_displaces),
+    (super::DISPLACEMENT_CENTRE_OUTLINE, command_outlines_centre),
     ("label-clearance", command_clears_labels),
     ("label-duplicates", command_removes_duplicate_labels),
     ("label-stack", command_stacks_labels),
     ("label-shrink", command_shrinks_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("layer-shadow", command_casts_shadow),
+    ("layer-glow", command_casts_glow),
     ("tile-resampling", command_resamples_tiles),
     ("raster-scaled", command_scales_tiles),
     ("tile-style-file", command_adds_style_file),
@@ -774,6 +778,16 @@ fn command_casts_shadow(id: &str, params: &Value) -> bool {
     match id {
         "layer.shadow" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_shadow)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.glow` step, whatever it sets (a glow or none): an older reader has no such
+/// command, so the step would fail where it runs (#3734).
+fn command_casts_glow(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.glow" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_glow)),
         _ => false,
     }
 }
@@ -2670,6 +2684,18 @@ fn command_displaces(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `layer.aggregation` that sets a displacement's centre outline (#882 piece 8c): an older
+/// reader ignores the key, drawing it dark grey.
+fn command_outlines_centre(id: &str, params: &Value) -> bool {
+    match id {
+        // Null too, which takes the outline away; and true, which puts it back where it was taken
+        // away, while an older reader, not knowing the key, would leave it away.
+        "layer.aggregation" => params.get("centerOutline").is_some(),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_outlines_centre)),
+        _ => false,
+    }
+}
+
 /// Whether a line layer's widths come from a field (#3684), which an older reader would keep
 /// unused. A mapping kept unused here too (a layer of graphics) draws alike in both.
 fn sizes_lines(layer: &Layer) -> bool {
@@ -2692,6 +2718,16 @@ fn clusters(layer: &Layer) -> bool {
 /// as [`clusters`] is.
 fn displaced(layer: &Layer) -> bool {
     layer.aggregation.as_ref().is_some_and(|a| a.displacement.is_some())
+}
+
+/// Whether a layer's displacement outlines its centre otherwise than dark grey, or not at all
+/// (#882 piece 8c), kept as `displaced` keeps it.
+fn outlines_centre(layer: &Layer) -> bool {
+    layer
+        .aggregation
+        .as_ref()
+        .and_then(|a| a.displacement.as_ref())
+        .is_some_and(|d| d.centre_outline != rustgis_map::effects::Displacement::default().centre_outline)
 }
 
 fn has_lidar_crs_override(layer: &Layer) -> bool {
@@ -2717,6 +2753,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (heat_map(layer), super::HEAT_MAP),
         (clusters(layer), super::POINT_CLUSTERS),
         (displaced(layer), super::POINT_DISPLACEMENT),
+        (outlines_centre(layer), super::DISPLACEMENT_CENTRE_OUTLINE),
         (layer.has_picture_markers(), "picture-markers"),
         (layer.any_picture(svg_picture), "svg-markers"),
         (zarr_window(layer), "zarr-window"),
@@ -2725,10 +2762,13 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.raster_mask.is_some(), "layer-raster-mask"),
         // A drop shadow (#3734): an older reader would draw the layer without it and save it so.
         (layer.shadow.is_some(), "layer-shadow"),
+        // An outer glow (#3734): an older reader would draw the layer without it and save it so.
+        (layer.glow.is_some(), "layer-glow"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
         (raster_scaled(layer), "raster-scaled"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
+        (layer.renderer.has_off(), super::CLASSES_OFF),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_obstacle(layer), "label-obstacles"),
@@ -2766,7 +2806,9 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
-    let mut shadow = false;
+    let mut classes_off = false;
+    let mut centre_outline = false;
+    let (mut shadow, mut glow) = (false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -2840,6 +2882,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         heat |= map.layers.iter().any(heat_map);
         clustered |= map.layers.iter().any(clusters);
         displacing |= map.layers.iter().any(displaced);
+        centre_outline |= map.layers.iter().any(outlines_centre);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
         svg |= map.layers.iter().any(|layer| layer.any_picture(svg_picture));
         zarr |= map.layers.iter().any(zarr_window);
@@ -2847,9 +2890,11 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
+        glow |= map.layers.iter().any(|layer| layer.glow.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
+        classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
@@ -2882,15 +2927,18 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (heat, super::HEAT_MAP),
         (clustered, super::POINT_CLUSTERS),
         (displacing, super::POINT_DISPLACEMENT),
+        (centre_outline, super::DISPLACEMENT_CENTRE_OUTLINE),
         (pictures, "picture-markers"),
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
         (rows, "grib-rows-source"),
         (raster_mask, "layer-raster-mask"),
         (shadow, "layer-shadow"),
+        (glow, "layer-glow"),
         (credit, "layer-credit"),
         (scaled, "raster-scaled"),
         (class_order, UNIQUE_KEEP_ORDER),
+        (classes_off, super::CLASSES_OFF),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (obstructing, "label-obstacles"),
@@ -4379,6 +4427,11 @@ mod tests {
             (&[crate::project::HEAT_MAP], "layer.aggregation", json!({"shape": "heatmap"})),
             (&[crate::project::POINT_CLUSTERS], "layer.aggregation", json!({"shape": "cluster"})),
             (&[crate::project::POINT_DISPLACEMENT], "layer.aggregation", json!({"shape": "displacement"})),
+            (
+                &[crate::project::POINT_DISPLACEMENT, crate::project::DISPLACEMENT_CENTRE_OUTLINE],
+                "layer.aggregation",
+                json!({"shape": "displacement", "centerOutline": false}),
+            ),
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
@@ -4494,6 +4547,8 @@ mod tests {
             (&[], "layer.mask", json!({"mask": null})),
             (&["layer-shadow"], "layer.shadow", json!({"dx": 2})),
             (&["layer-shadow"], "layer.shadow", json!({"off": true})),
+            (&["layer-glow"], "layer.glow", json!({"spread": 2})),
+            (&["layer-glow"], "layer.glow", json!({"off": true})),
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),

@@ -1349,8 +1349,10 @@
           "label-shrink",
           "layer-raster-mask",
           "layer-shadow",
+          "layer-glow",
           "layer-credit",
           "unique-keep-order",
+          "classes-switched-off",
           "tile-resampling",
           "layout-page-color",
           "layout-day-first-date",
@@ -1378,7 +1380,8 @@
           "raster-scaled",
           "point-clusters",
           "layout-element-anchor",
-          "point-displacement"
+          "point-displacement",
+          "displacement-centre-outline"
         ],
         "type": "string"
       },
@@ -1539,8 +1542,10 @@
     "label-shrink",
     "layer-raster-mask",
     "layer-shadow",
+    "layer-glow",
     "layer-credit",
     "unique-keep-order",
+    "classes-switched-off",
     "tile-resampling",
     "layout-page-color",
     "layout-day-first-date",
@@ -1568,7 +1573,8 @@
     "raster-scaled",
     "point-clusters",
     "layout-element-anchor",
-    "point-displacement"
+    "point-displacement",
+    "displacement-centre-outline"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

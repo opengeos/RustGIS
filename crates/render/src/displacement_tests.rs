@@ -373,6 +373,77 @@ fn a_displaced_groups_diagrams_are_drawn_over_its_centre() {
     assert!(like(c, magenta), "the middle shows {c:?}, not the chart");
 }
 
+/// A clear centre with no outline (QGIS's clear centre symbol) draws nothing at the middle, and the
+/// points are laid out around its room as around a centre drawn.
+#[test]
+fn a_clear_centre_with_no_outline_draws_nothing_but_keeps_its_room() {
+    // On concentric rings, where the first ring starts from the centre's room, too.
+    for placement in [Placement::Ring, Placement::Rings] {
+        let clear = clear_of(placement);
+        let shown =
+            Displacement { centre: Some(Rgba::rgb(20, 20, 220)), centre_outline: Displacement::default().centre_outline, ..clear.clone() };
+        let v = view(10.0);
+        let draw = |d: Displacement| {
+            let mut m = points(&[0.0, 0.0], d);
+            m.camera = v.camera;
+            render(&mut m, &v).unwrap()
+        };
+        let (shown_r, clear_r) = (draw(shown), draw(clear.clone()));
+        assert!(like(at(&shown_r, (0.0, 0.0)), Rgba::rgb(20, 20, 220)), "{placement:?}: {:?}", at(&shown_r, (0.0, 0.0)));
+        // The middle shows the background, as a corner far from the points does.
+        assert_eq!(at(&clear_r, (0.0, 0.0)), at(&clear_r, (-95.0, -95.0)), "{placement:?}");
+        // The points where they were: every pixel off the middle alike.
+        let off_middle = |i: &usize| ((i % 200) as i32 - 100).abs() > 8 || ((i / 200) as i32 - 100).abs() > 8;
+        let (a, b) = (shown_r.pixmap.pixels(), clear_r.pixmap.pixels());
+        let differ = (0..200 * 200).filter(off_middle).filter(|&i| a[i] != b[i]).count();
+        assert_eq!(differ, 0, "{placement:?}: the displaced points moved");
+        // On concentric rings, with no centre and so no room, they would: the test tells them apart.
+        if placement == Placement::Rings {
+            let none = draw(Displacement { centre: None, ..clear });
+            let c = none.pixmap.pixels();
+            assert!((0..200 * 200).filter(off_middle).any(|i| b[i] != c[i]), "the test tells room from none");
+        }
+    }
+}
+
+/// `a_clear_centre_with_no_outline_draws_nothing_but_keeps_its_room`'s settings with `placement`.
+fn clear_of(placement: Placement) -> Displacement {
+    Displacement {
+        distance: 20.0,
+        centre: Some(Rgba::new(0, 0, 0, 0)),
+        centre_outline: None,
+        centre_size: 12.0,
+        ring: None,
+        placement,
+        ..Displacement::default()
+    }
+}
+
+/// A clear centre with an outline draws the outline alone: a ring of its colour at its edge, the
+/// background inside.
+#[test]
+fn a_clear_centre_with_an_outline_draws_a_ring() {
+    let d = Displacement {
+        distance: 20.0,
+        centre: Some(Rgba::new(0, 0, 0, 0)),
+        centre_outline: Some(Rgba::rgb(0, 0, 255)),
+        centre_size: 40.0,
+        ring: None,
+        gap: 40.0,
+        ..Displacement::default()
+    };
+    let mut m = points(&[0.0, 0.0], d);
+    let v = view(10.0);
+    m.camera = v.camera;
+    let r = render(&mut m, &v).unwrap();
+    assert_eq!(at(&r, (0.0, 0.0)), at(&r, (-95.0, -95.0)), "the middle shows the background");
+    // On its edge, 20 points out (one pixel a point), its half-point line shows blue, smoothed.
+    let bluish = |c: tiny_skia::PremultipliedColorU8| c.blue() > 200 && c.blue() > c.red().saturating_add(40);
+    let edge = (-2..=2).any(|dy| (18..=21).any(|dx| bluish(at(&r, (f64::from(dx), f64::from(dy))))));
+    assert!(edge, "no ring at the edge: {:?}", at(&r, (20.0, 0.0)));
+    assert!(!bluish(at(&r, (10.0, 0.0))), "inside it is clear");
+}
+
 #[test]
 fn a_tilted_view_with_a_reference_scale_draws_the_places_where_a_click_finds_them() {
     let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 40.0, ..Displacement::default() };
@@ -523,9 +594,52 @@ fn past_the_groupings_memory_a_point_still_joins_its_cluster() {
     let mut rows = vec![true; shapes.len()];
     let mut c = effects::ClusterGroups::default();
     effects::GROUPING_LIMIT.with(|l| l.set(Some(effects::GROUP_BYTES)));
-    c.add(&geoms, &mut rows, 5.0, None, |_| Rgba::rgb(0, 0, 0), |_| false);
+    c.add(&geoms, &mut rows, 5.0, None, |_| true, |_| Rgba::rgb(0, 0, 0), |_| false);
     effects::GROUPING_LIMIT.with(|l| l.set(None));
     // The cluster at 0 takes the four points near it; the one at 100 would start another.
     assert_eq!(rows, [true, false, false, false, true, false]);
     assert_eq!(c.room.left_out(), 1);
+}
+
+/// Displaced points are kept by group, as clusters are: past the grouping's memory a point
+/// joining a group still joins it, one that would start a group is drawn alone, and the rows
+/// moved are the grouped ones of this chunk, ascending, the first of a group among them.
+#[test]
+fn past_the_groupings_memory_a_point_still_joins_its_displaced_group() {
+    let at = |x: f64| Geometry::Point(Coord::new(x, 0.0));
+    let shapes = [at(0.0), at(0.5), at(100.0), at(1.0), at(100.5)];
+    let geoms: Vec<Option<&Geometry>> = shapes.iter().map(Some).collect();
+    let mut rows = vec![true; shapes.len()];
+    let mut d = effects::DisplacedGroups::default();
+    let style = std::mem::size_of::<(Symbol, Vec<LineStroke>, f32, f32)>();
+    let symbol = Symbol { fill: Rgba::rgb(0, 0, 0), stroke: Rgba::rgb(0, 0, 0), stroke_width: 0.0, size: 4.0, marker: Marker::Circle };
+    effects::GROUPING_LIMIT.with(|l| l.set(Some(effects::GROUP_BYTES + 3 * effects::DISPLACED_POINT_BYTES + style)));
+    let moved = d.add(&geoms, &mut rows, 5.0, None, |_| true, |_| (symbol, Vec::new(), 0.0, 4.0), |_| false);
+    effects::GROUPING_LIMIT.with(|l| l.set(None));
+    assert_eq!(moved, [0, 1, 3]);
+    assert_eq!(rows, [false, false, true, false, true]);
+    assert_eq!(d.room.left_out(), 2);
+}
+
+/// A point whose class is switched off (given no fill or style) isn't grouped, as QGIS groups only
+/// what its renderer draws: its neighbour stays alone in a cluster or a displaced group, while a
+/// clear point of no size in a class switched on is grouped still.
+#[test]
+fn a_point_whose_class_is_switched_off_is_not_grouped() {
+    let at = |x: f64| Geometry::Point(Coord::new(x, 0.0));
+    let shapes = [at(0.0), at(0.5), at(100.0), at(100.5)];
+    let geoms: Vec<Option<&Geometry>> = shapes.iter().map(Some).collect();
+    let clear = Rgba::new(0, 0, 0, 0);
+    let unseen = Symbol { fill: clear, stroke: clear, stroke_width: 0.0, size: 0.0, marker: Marker::Circle };
+    // Row 1's class is switched off; row 3's draws nothing but is switched on.
+    let off = |r: usize| r == 1;
+    let mut rows = vec![true; shapes.len()];
+    let mut c = effects::ClusterGroups::default();
+    c.add(&geoms, &mut rows, 5.0, None, |r| !off(r), |_| unseen.fill, |_| false);
+    assert_eq!(rows, [true, true, false, false]);
+    let mut rows = vec![true; shapes.len()];
+    let mut d = effects::DisplacedGroups::default();
+    let moved = d.add(&geoms, &mut rows, 5.0, None, |r| !off(r), |_| (unseen, Vec::new(), 0.0, 0.0), |_| false);
+    assert_eq!(moved, [2, 3]);
+    assert_eq!(rows, [true, true, false, false]);
 }
