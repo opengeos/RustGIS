@@ -1096,41 +1096,35 @@ fn is_a_code(query: &str) -> bool {
     !query.is_empty() && (query.bytes().all(|b| b.is_ascii_digit()) || query.contains([':', '=']) || is_a_definition(query))
 }
 
-/// What was typed, as the code the map takes, if it is a definition (see [`is_a_definition`]) a map can
-/// be drawn in; words alone are searched, not taken for one. `Err` is why a definition can't be.
-fn typed_definition(query: &str) -> Option<Result<String, String>> {
+/// What was typed, if it is a code or a definition (see [`is_a_code`]; words alone are searched, not taken
+/// for one): the code the map takes and the code it is then drawn in (`vn2000:hanoi` is drawn in
+/// `vn2000tm3`), or why a map can't be drawn in it. The one place the list and Enter read it from.
+fn typed_check(query: &str) -> Option<Result<(String, String), String>> {
     let query = query.trim();
-    is_a_definition(query).then(|| {
+    is_a_code(query).then(|| {
         let code = crate::dialogs::typed_crs(query);
-        rustgis_engine::map::Projection::from_code(&code).map(|_| code)
+        rustgis_engine::map::Projection::from_code(&code).map(|p| (code, p.code()))
     })
 }
 
 /// The code Enter in the search box applies to the map: one typed in full (a number, `EPSG:3035`, a
 /// definition) that the map can be drawn in and isn't drawn in already; not words, which only search.
 fn enter_code(query: &str, map: Option<&MapInput>) -> Option<String> {
-    let query = query.trim();
-    if !is_a_code(query) {
-        return None;
-    }
-    let code = crate::dialogs::typed_crs(query);
-    let drawn = rustgis_engine::map::Projection::from_code(&code).ok()?.code();
+    let (code, drawn) = typed_check(query)?.ok()?;
     map.is_none_or(|m| m.current != drawn).then_some(code)
 }
 
 /// The map's own projections, and a definition typed, above the list: one is chosen as a row is.
 fn map_projections(ui: &mut Ui, st: &mut Explorer, t: &Tokens) {
-    let typed = typed_definition(&st.query);
+    let checked = typed_check(&st.query);
     let own = presets(&st.query);
     // A code or a definition a map can't be drawn in says why, as the dialog did, instead of listing nothing.
-    let query = st.query.trim();
-    if is_a_code(query)
-        && let Err(why) = rustgis_engine::map::Projection::from_code(&crate::dialogs::typed_crs(query))
-    {
+    if let Some(Err(why)) = &checked {
         ui.label(egui::RichText::new(why).size(11.0).color(t.red));
     }
-    let typed = typed.and_then(Result::ok);
-    if typed.is_none() && own.is_empty() {
+    // Only a definition is offered as a row: a code typed in full is a row of the catalog already.
+    let as_typed = checked.and_then(Result::ok).filter(|_| is_a_definition(st.query.trim())).map(|(code, _)| code);
+    if as_typed.is_none() && own.is_empty() {
         return;
     }
     egui::CollapsingHeader::new(tl!("Map projections")).id_salt("crs_map_projections").default_open(true).show(ui, |ui| {
@@ -1138,7 +1132,7 @@ fn map_projections(ui: &mut Ui, st: &mut Explorer, t: &Tokens) {
         let room = (ui.available_height() * 0.35).clamp(48.0, 120.0);
         egui::ScrollArea::vertical().id_salt("crs_presets").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
             ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                if let Some(code) = typed {
+                if let Some(code) = as_typed {
                     let chosen = st.selected.as_deref() == Some(code.as_str());
                     if ui.selectable_label(chosen, crate::i18n::fmt("Use as typed: {code}", &[("code", &code)])).clicked() {
                         st.selected = Some(code);
