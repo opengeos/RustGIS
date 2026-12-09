@@ -3678,11 +3678,12 @@ fn add_reads(
     for (model, mut ids) in models {
         // Only one layer got in (the others failed, said above): loose, with the name given.
         if let ([id], Some(name)) = (ids.as_slice(), &group_name) {
+            // As `layer.rename` names a layer: both names, the name given its own (a repeat of
+            // another layer's is allowed there), here cut to the limit and said.
             let (name, was_cut) = cut_name(name);
-            let unique = unique_name(s, &name);
             if let Some(layer) = s.map_mut().layer_mut(*id) {
-                layer.dataset.name.clone_from(&unique);
-                layer.name = unique;
+                layer.dataset.name.clone_from(&name);
+                layer.name = name;
             }
             cut += usize::from(was_cut);
         }
