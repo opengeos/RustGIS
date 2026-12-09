@@ -3521,6 +3521,25 @@ mod tests {
     use super::*;
     use parquet::column::page::{Page, PageMetadata, PageReader};
 
+    /// An empty line has no location; a one-vertex line has a place but no shape, so it is
+    /// unreadable. Both are said in one notice.
+    #[test]
+    fn url_area_tells_an_empty_line_from_a_one_vertex_line() {
+        use crate::{Coord, Geometry, loss::LossCode};
+        let c = Coord::new;
+        let rows = [
+            Feature::new(1, Some(Geometry::Line(vec![vec![c(1.0, 1.0), c(2.0, 2.0)]])), Vec::new()),
+            Feature::new(2, Some(Geometry::Line(vec![vec![]])), Vec::new()),
+            Feature::new(3, Some(Geometry::Line(vec![vec![c(1.5, 1.5)]])), Vec::new()),
+        ];
+        let (bytes, _, _) = write_features(GeometryType::Polyline, &[], Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap();
+        let src = ParquetSource::open_bytes(bytes, "lines").unwrap();
+        let (dataset, report) = super::super::read_area(&src, Extent::new(0.0, 0.0, 4.0, 4.0), None, false).unwrap();
+        assert_eq!(dataset.features.len(), 1);
+        let losses: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).map(|n| n.as_str()).collect();
+        assert_eq!(losses, ["lines: 1 feature without a location and 1 unreadable row were left out of the area"]);
+    }
+
     #[test]
     fn url_area_reports_features_without_a_location() {
         use crate::{Coord, Geometry, loss::LossCode};

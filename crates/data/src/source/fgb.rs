@@ -1667,6 +1667,44 @@ mod geometry_fits_tests {
         }
     }
 
+    /// An empty line has no location; a one-vertex line has a place but no shape, so it is
+    /// unreadable. Both are said in one notice.
+    #[test]
+    fn flatgeobuf_area_tells_an_empty_line_from_a_one_vertex_line() {
+        use crate::Extent;
+        use crate::loss::LossCode;
+        use flatgeobuf::{Feature, FeatureArgs, Header, HeaderArgs};
+        let records: [&[f64]; 3] = [&[1.0, 1.0, 2.0, 2.0], &[], &[1.5, 1.5]];
+        let mut fbb = FlatBufferBuilder::new();
+        let name = fbb.create_string("lines");
+        let header = Header::create(
+            &mut fbb,
+            &HeaderArgs {
+                name: Some(name),
+                geometry_type: GeometryKind::LineString,
+                features_count: records.len() as u64,
+                index_node_size: 0,
+                ..Default::default()
+            },
+        );
+        fbb.finish_size_prefixed(header, None);
+        let mut bytes = [b'f', b'g', b'b', flatgeobuf::VERSION, b'f', b'g', b'b', 0].to_vec();
+        bytes.extend_from_slice(fbb.finished_data());
+        for xy in records {
+            fbb.reset();
+            let xy = fbb.create_vector(xy);
+            let geometry = Some(Geometry::create(&mut fbb, &GeometryArgs { xy: Some(xy), ..Default::default() }));
+            let row = Feature::create(&mut fbb, &FeatureArgs { geometry, ..Default::default() });
+            fbb.finish_size_prefixed(row, None);
+            bytes.extend_from_slice(fbb.finished_data());
+        }
+        let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
+        let (ds, report) = super::super::read_downloaded_extent("https://example.com/lines.fgb", bytes, extent, None).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        let losses: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).map(|n| n.as_str()).collect();
+        assert_eq!(losses, ["lines: 1 feature without a location and 1 unreadable row were left out of the area"]);
+    }
+
     #[test]
     fn flatgeobuf_area_distinguishes_unlocated_and_unreadable_rows() {
         use crate::Extent;
