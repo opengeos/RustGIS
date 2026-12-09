@@ -490,8 +490,12 @@ impl Domain {
 #[derive(Clone)]
 pub struct Projector {
     /// Computed by terrio-crs, as rustgis-data computes the same system, so a raster drawn in its
-    /// own coordinates lands where the map puts the same longitude/latitude.
+    /// own coordinates lands where the map puts the same longitude/latitude. Unnoted so camera and
+    /// extent checks don't record a command's missing-grid loss.
     engine: rustgis_data::raster::Transformer,
+    /// The same transformer with its conversion mark intact, noted when [`Flat::project`] places
+    /// geometry into the map's system (e.g. for `share.exportMap`).
+    noted: rustgis_data::raster::Transformer,
     /// Metres per map unit.
     to_meter: f64,
     domain: Domain,
@@ -616,7 +620,7 @@ impl Projector {
             }
             (None, None) => None,
         };
-        let t = match (epsg, esri) {
+        let noted = match (epsg, esri) {
             // Without the code its error already starts with.
             (Some(c), _) => rustgis_data::raster::Crs::Epsg(c)
                 .transformer()
@@ -624,12 +628,8 @@ impl Projector {
             (None, Some(wkt)) => rustgis_data::raster::crs::transformer_of_wkt(wkt),
             (None, None) => rustgis_data::raster::crs::transformer_of(&def),
         }
-        // The map's own, which places the camera and what is shown, not data: its conversions
-        // aren't a command's missing-grid loss (data drawn or written into the map's system goes
-        // by a conversion of its own, which is).
-        .map(rustgis_data::raster::Transformer::unnoted)
         .map_err(|e| refusal(code, proj, &e))?;
-        let params = t.params().cloned();
+        let params = noted.params().cloned();
         let to_meter = params.as_ref().map_or(1.0, |p| p.to_meter);
         // The prime and central meridians the projection is computed with, so the area of use,
         // the edge and the projection all agree.
@@ -638,9 +638,10 @@ impl Projector {
         let lon0 = params.as_ref().map_or(0.0, |p| finite(p.lon_0)) + pm;
         let lat0 = params.as_ref().map_or(0.0, |p| finite(p.lat_0));
         let domain = Domain::of(preset, &def, (lon0, lat0), pm);
-        let engine = t;
+        // Camera and extent checks use the unnoted engine; geometry projection notes `noted`.
+        let engine = noted.clone().unnoted();
         let to_meter = if to_meter.is_finite() && to_meter > 0.0 { to_meter } else { 1.0 };
-        Ok(Projector { engine, to_meter, domain, lon0, edge: std::sync::OnceLock::new(), crs })
+        Ok(Projector { engine, noted, to_meter, domain, lon0, edge: std::sync::OnceLock::new(), crs })
     }
 
     /// The central meridian, in WGS84 longitudes, of a projection that shows the whole world: the
@@ -854,6 +855,9 @@ impl Flat {
     /// meridian) is drawn on both sides rather than as a band across the map (#209). Points the
     /// projection can't show become NaN, which the renderer skips.
     pub fn project(&self, g: &rustgis_data::Geometry) -> rustgis_data::Geometry {
+        if let Flat::Custom(p) = self {
+            p.noted.note();
+        }
         let f = |c: Coord| self.forward_checked(c).unwrap_or(Coord::new(f64::NAN, f64::NAN));
         if let Flat::Custom(p) = self
             && let Some(edge) = p.edge()

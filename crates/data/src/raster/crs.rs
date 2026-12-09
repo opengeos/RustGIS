@@ -2626,6 +2626,13 @@ impl Transformer {
         self
     }
 
+    /// Notes a conversion through this transformer ([`take_converted`]): for a caller whose main
+    /// transformer is [`Transformer::unnoted`] for camera or extent checks, when it projects data
+    /// geometry instead.
+    pub fn note(&self) {
+        self.converted();
+    }
+
     /// Notes a conversion through it ([`take_converted`]).
     fn converted(&self) {
         if let Some(mark) = &self.mark {

@@ -8611,6 +8611,11 @@ fn a_missing_datum_grid_is_a_loss_of_each_command_converting_through_it() {
     let mark = s.notice_mark();
     s.run("map.goToLink", &json!({"url": "6/28/-81"})).unwrap();
     assert_eq!(approximated(&s, mark), Vec::<String>::new());
+    // Exporting the map image projects WGS84 layers into EPSG:26717, so it records the loss again.
+    let mark = s.notice_mark();
+    s.run("share.exportMap", &json!({"path": dir.join("map.png").display().to_string(), "width": 200, "height": 150})).unwrap();
+    let said = approximated(&s, mark);
+    assert!(said.len() == 1 && said[0].ends_with("as said before"), "exportMap: {said:?}");
     // What counts: data changed, or files written or read; not a view.
     for (id, counts) in [("share.exportLayer", true), ("gp.finish", true), ("map.package", true), ("map.zoomIn", false)] {
         assert_eq!(s.converts_data(id), counts, "{id}");
