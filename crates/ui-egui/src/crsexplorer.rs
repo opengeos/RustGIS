@@ -138,6 +138,17 @@ fn tree_rows(list: &[&'static Found], view: View, open: &HashSet<String>, all_op
     rows
 }
 
+/// The rows of a grouped view, with what they were made for: the list (by identity), the view, whether a
+/// search kept every group open, and the count of changes to the open groups.
+#[derive(Clone)]
+struct TreeCache {
+    list: Arc<Vec<&'static Found>>,
+    view: View,
+    all_open: bool,
+    stamp: u64,
+    rows: Arc<Vec<Row>>,
+}
+
 /// What the list was last made for, so it is made again only when that changes.
 #[derive(Clone, PartialEq)]
 struct Key {
@@ -184,7 +195,7 @@ struct Explorer {
     open_groups: HashSet<String>,
     open_stamp: u64,
     /// The rows of the grouped view: made for this list, view, searching or not, and these groups.
-    tree: Option<(Arc<Vec<&'static Found>>, View, bool, u64, Arc<Vec<Row>>)>,
+    tree: Option<TreeCache>,
     /// The starred and the recently used systems, copied from the app each pass.
     favorites: Vec<String>,
     recent: Vec<String>,
@@ -565,14 +576,12 @@ fn show(ctx: &egui::Context, dialogs_opened: u64, center: Option<(f64, f64)>, fa
     let rows = if st.view == View::List {
         None
     } else {
-        let fresh = |t: &(Arc<Vec<&'static Found>>, View, bool, u64, Arc<Vec<Row>>)| {
-            Arc::ptr_eq(&t.0, &list) && t.1 == st.view && t.2 == all_open && t.3 == st.open_stamp
-        };
+        let fresh = |t: &TreeCache| Arc::ptr_eq(&t.list, &list) && t.view == st.view && t.all_open == all_open && t.stamp == st.open_stamp;
         if !st.tree.as_ref().is_some_and(fresh) {
-            let built = Arc::new(tree_rows(&list, st.view, &st.open_groups, all_open));
-            st.tree = Some((list.clone(), st.view, all_open, st.open_stamp, built));
+            let rows = Arc::new(tree_rows(&list, st.view, &st.open_groups, all_open));
+            st.tree = Some(TreeCache { list: list.clone(), view: st.view, all_open, stamp: st.open_stamp, rows });
         }
-        st.tree.as_ref().map(|t| t.4.clone())
+        st.tree.as_ref().map(|t| t.rows.clone())
     };
     let mut open = true;
     let mut taken: Option<String> = None;

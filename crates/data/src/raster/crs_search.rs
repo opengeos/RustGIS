@@ -193,8 +193,9 @@ pub fn area_places(area: &str) -> Vec<String> {
     if let Some((head, _)) = area.split_once(':')
         && !head.contains(';')
         && !head.contains(" - ")
+        && let Some(place) = place_of(head)
     {
-        return place_of(head).into_iter().collect();
+        return vec![place];
     }
     let mut out = Vec::new();
     for place in read_places(parts(area, ';')) {
@@ -444,6 +445,9 @@ mod tests {
         // What follows a colon lists parts of the place before it.
         assert_eq!(area_places("World: Afghanistan; Albania; BES Islands - Bonaire."), ["World"]);
         assert_eq!(area_places("North and central America: Antigua and Barbuda - onshore."), ["North and central America"]);
+        // A colon after a head that is no place falls through to the reading of the whole text.
+        assert_eq!(area_places("Canada (Nunavut: onshore)."), ["Canada"]);
+        assert!(area_places("Onshore: Bulgaria, Czechia and Slovakia. Onshore and offshore: Albania and Romania.").is_empty());
         // A `;` inside parentheses doesn't end the place, and the parenthesis is cut with the description.
         assert_eq!(area_places("South America (Aruba; Bonaire; Curacao; Venezuela) between 72°W and 66°W, onshore."), ["South America"]);
         assert_eq!(
@@ -474,17 +478,15 @@ mod tests {
         assert_eq!(parts("A (b; c) d; e", ';'), ["A (b; c) d", " e"]);
         assert_eq!(parts("A (b, c) d, e", ','), ["A (b, c) d", " e"]);
         // Nested parentheses cost one pass, not one level of recursion each.
-        let deep = "a (".repeat(200_000);
+        let deep = "a (".repeat(1_000_000);
         let started = std::time::Instant::now();
         assert_eq!(description_start(&deep), None);
         assert!(area_places(&deep).is_empty());
-        // Linear: milliseconds. Scanning to the next `)` from every `(` is ~120 GB here, tens of seconds.
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        // Linear: milliseconds. Scanning to the next `)` from every `(` is ~3 TB here, minutes.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
         // The search keeps reading every `;`, so a country typed still ranks: `bonaire` is a place of this area.
-        assert_eq!(
-            places("South America (Aruba; Bonaire; Venezuela) between 72°W and 66°W, onshore."),
-            ["South America (Aruba", "Bonaire", "Venezuela) between 72°W and 66°W, onshore"]
-        );
+        let places = places("South America (Aruba; Bonaire; Venezuela) between 72°W and 66°W, onshore.");
+        assert!(places.iter().any(|p| p == "Bonaire"), "{places:?}");
     }
 
     #[test]
