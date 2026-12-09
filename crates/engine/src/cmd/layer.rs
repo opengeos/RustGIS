@@ -3660,24 +3660,30 @@ fn add_reads(
     for f in &failed {
         s.notify(format!("{file_name}: {f}"), true);
     }
-    let groups: Vec<u32> = models
-        .into_iter()
-        .filter(|(_, ids)| !ids.is_empty())
-        .map(|(model, mut ids)| {
-            let mut title = group_name.clone().unwrap_or_else(|| rustgis_data::io::city_model_group_name(&model));
-            let most = MAX_LAYER_NAME;
-            if title.chars().count() > most {
-                title = format!("{}\u{2026}", title.chars().take(most - 1).collect::<String>());
-                let note = format!("{file_name}: the group's name is cut to {most} characters");
-                s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
-            }
-            // Top first, as the map draws them (the layers went in bottom first).
-            ids.reverse();
-            let mut group = rustgis_map::LayerGroup::new(title);
-            group.children = ids;
-            s.map_mut().add_group(group)
-        })
-        .collect();
+    let mut groups: Vec<u32> = Vec::new();
+    for (model, mut ids) in models {
+        // Only one layer got in (the others failed, said above): loose, with the name given.
+        if let ([id], Some(name)) = (ids.as_slice(), &group_name)
+            && let Some(layer) = s.map_mut().layer_mut(*id)
+        {
+            layer.name = name.chars().take(MAX_LAYER_NAME).collect();
+        }
+        if ids.len() < 2 {
+            continue;
+        }
+        let mut title = group_name.clone().unwrap_or_else(|| rustgis_data::io::city_model_group_name(&model));
+        let most = MAX_LAYER_NAME;
+        if title.chars().count() > most {
+            title = format!("{}\u{2026}", title.chars().take(most - 1).collect::<String>());
+            let note = format!("{file_name}: the group's name is cut to {most} characters");
+            s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
+        }
+        // Top first, as the map draws them (the layers went in bottom first).
+        ids.reverse();
+        let mut group = rustgis_map::LayerGroup::new(title);
+        group.children = ids;
+        groups.push(s.map_mut().add_group(group));
+    }
     let layers: Vec<Value> = added.iter().filter_map(|r| r.get("layer").cloned()).collect();
     let tables: Vec<Value> = added.iter().filter_map(|r| r.get("table").cloned()).collect();
     let features = added.iter().filter_map(|r| r.get("features").and_then(Value::as_u64)).fold(0, u64::saturating_add);

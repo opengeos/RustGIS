@@ -125,7 +125,7 @@ fn undo_takes_the_group_and_its_layers_in_one_step_and_a_saved_project_keeps_the
     assert!(s.map().groups.is_empty() && s.map().layers.is_empty());
 }
 
-/// A zip of `members` in a folder of its own, named by the test (`tag`), removed by [`drop_zip`].
+/// A zip of `members` in a folder of its own, named by the test (`tag`), removed by [`remove_test_dir`].
 fn zip(tag: &str, members: &[(&str, String)]) -> String {
     let dir = std::env::temp_dir().join(format!("rustgis-citygroup-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -135,7 +135,7 @@ fn zip(tag: &str, members: &[(&str, String)]) -> String {
     path.display().to_string()
 }
 
-fn drop_zip(path: &str) {
+fn remove_test_dir(path: &str) {
     let _ = std::fs::remove_dir_all(std::path::Path::new(path).parent().unwrap());
 }
 
@@ -160,7 +160,7 @@ fn each_model_of_a_zip_is_its_own_group_and_the_other_members_stay_loose() {
     }
     let loose = s.map().layers.iter().filter(|l| s.map().group_of(l.id).is_none()).count();
     assert_eq!(loose, 1, "the one-layer model; the csv is a table");
-    drop_zip(&path);
+    remove_test_dir(&path);
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn two_models_of_one_file_name_in_different_folders_are_two_groups() {
     s.run("layer.addData", &json!({"path": path})).unwrap();
     assert_eq!(s.map().groups.len(), 2);
     assert!(s.map().groups.iter().all(|g| g.name == "tile" && g.children.len() == 2));
-    drop_zip(&path);
+    remove_test_dir(&path);
 }
 
 #[test]
@@ -187,7 +187,7 @@ fn a_layer_picked_from_a_zip_is_loose() {
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": path, "layer": "Road"})).unwrap();
     assert!(s.map().groups.is_empty() && s.map().layers.len() == 1);
-    drop_zip(&path);
+    remove_test_dir(&path);
 }
 
 #[test]
@@ -225,7 +225,7 @@ fn a_model_by_path_with_or_without_a_crs_is_one_group() {
         assert_eq!(s.map().groups.len(), 1, "{params}");
         assert_eq!(s.map().groups[0].name, "town");
     }
-    drop_zip(&file);
+    remove_test_dir(&file);
 }
 
 #[test]
@@ -246,7 +246,7 @@ fn a_name_goes_to_the_first_layer_in_a_zip_and_to_the_layer_picked() {
     s.run("layer.addData", &json!({"path": path, "name": "Centre"})).unwrap();
     assert_eq!(s.map().groups[0].name, "m", "the zip's group is named by the model");
     assert!(s.map().layer_by_name("Centre").is_some());
-    drop_zip(&path);
+    remove_test_dir(&path);
     let mut s = Session::new(Project::default());
     s.run(
         "layer.addDataText",
