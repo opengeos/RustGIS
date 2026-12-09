@@ -630,7 +630,7 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
             }
         }
         None => {
-            note(NoteKind::Approximated, "its cluster symbol, which has no simple marker: drawn as a circle in RustGIS's colours".into())
+            note(NoteKind::Approximated, "its cluster symbol, which has no simple marker: drawn as a circle in the points' colour".into())
         }
     }
     if let Some((p, expression)) = &count {
@@ -663,7 +663,8 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
     let first = layers.iter().position(|l| l.attribute("class") == Some("SimpleMarker"));
     let others = layers.len() - usize::from(first.is_some());
     if others > 0 {
-        note(NoteKind::Skipped, format!("{others} of its point displacement centre symbol's layers (RustGIS draws a circle)"));
+        let drawn = if first.is_some() { "RustGIS draws a circle" } else { "no simple marker among them: the centre is left out" };
+        note(NoteKind::Skipped, format!("{others} of its point displacement centre symbol's layers ({drawn})"));
     }
     let Some(p) = first.and_then(|i| layers.get(i)).map(|l| super::props(*l)) else {
         d.centre = None;
