@@ -798,6 +798,17 @@ fn open_guard_refuses_a_tiled_raster_read_in_blocks_after_it_was_swapped() {
     assert!(refused_now(&swap, &error) && s.map().layer_by_name("index").is_none(), "{error}");
 }
 
+/// Original Image Grid, which reads the file's own grid (`image_grid::read`).
+#[test]
+fn open_guard_refuses_a_tiled_raster_image_grid_read_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_image_grid_read_after_it_was_swapped") {
+        return;
+    }
+    let (s, swap, _held) = later("later-grid");
+    let error = crate::image_grid::read(s.map().layer_by_name("checks").unwrap().raster.as_ref().unwrap()).err().unwrap_or_default();
+    assert!(refused_now(&swap, &error), "{error}");
+}
+
 /// Raster to PMTiles, which draws the file as the map does.
 #[test]
 fn open_guard_refuses_a_tiled_raster_exported_to_pmtiles_after_it_was_swapped() {
