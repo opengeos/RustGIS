@@ -57,6 +57,9 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     if r.attribute("symbollevels") == Some("1") {
         style.stroke_levels = Some(true);
     }
+    // Marker layers' passes as levels: the outer renderer's switch (a point cluster or
+    // displacement renderer's) reaches the one it wraps.
+    let levels = style.stroke_levels == Some(true);
     let order_by = "features drawn in the order QGIS's order-by sets, drawn in the data's order";
     if r.attribute("enableorderby") == Some("1") {
         if r.attribute("type") == Some("25dRenderer") {
@@ -87,7 +90,7 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     // Every symbol's data-defined expressions: the first that has any are the layer's.
     let by: std::cell::RefCell<Vec<SymbolBy>> = std::cell::RefCell::new(Vec::new());
     let read = |n: Node, report: &mut Report| {
-        let c = symbol::read(n, reference, turned, r.attribute("symbollevels") == Some("1"), layer, report);
+        let c = symbol::read(n, reference, turned, levels, layer, report);
         if let (Some(r), Ok(mut had)) = (&c.rotation, rotation.try_borrow_mut())
             && *had.get_or_insert_with(|| r.clone()) != *r
         {
