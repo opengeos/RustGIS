@@ -2367,6 +2367,10 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     };
     let crs_note = rustgis_analysis::in_its_units(p, crs, crs_note, &Extent::EMPTY, &[], &["cellSize"]);
     let env_extent = env.extent;
+    // One saved before `gp.env` refused it would make the grid far past the pole (#4071).
+    if env_extent.is_some_and(|e| rustgis_analysis::beyond_degrees(&e)) {
+        return Err(format!("the environment's extent is not in degrees ({}); set it again with gp.env", rustgis_analysis::DEGREES_HOLD));
+    }
     let given_cell = f(p, "cellSize").or(env.cell_in(crs));
     // The environment's cell sizes this run doesn't use are said: the projected one when the run is
     // in another system, the degree one when it isn't in degrees. Run in the environment's own

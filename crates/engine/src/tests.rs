@@ -65053,6 +65053,19 @@ fn interpolation_in_a_projected_coordinate_system() {
     assert_eq!(s.project.gp_env, before);
     s.run("gp.env", &json!({"extent": [0, -90, 360, 90]})).unwrap();
     assert_eq!(s.project.gp_env.extent, Some(rustgis_geom::Extent::new(0.0, -90.0, 360.0, 90.0)));
+    // Such an extent in a project saved before `gp.env` refused it stops the Geostatistical Wizard,
+    // in degrees or not, rather than making a grid past the pole.
+    s.project.gp_env.extent = Some(rustgis_geom::Extent::new(5_303_000.0, 7_394_000.0, 6_526_000.0, 8_424_000.0));
+    let layers = s.map().layers.len();
+    for crs in ["EPSG:4326", "EPSG:32616"] {
+        let e = s.run("analysis.interpolate", &json!({"layer": "wells", "field": "depth", "crs": crs})).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "the environment's extent is not in degrees (latitude within -90..90, longitude within -360..360 and at most 360 across); set it again with gp.env",
+            "{crs}"
+        );
+    }
+    assert_eq!(s.map().layers.len(), layers, "no surface is added");
     s.project.gp_env = before;
 
     // A point Web Mercator can't hold is left out and counted; the others make the surface.
