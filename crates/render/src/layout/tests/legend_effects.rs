@@ -183,6 +183,23 @@ fn a_shadow_past_its_row_is_said() {
         (l.name, l.shadow) = ("Parks".into(), Some(black_shadow(9.0)));
     });
     assert_eq!(said(&outlined), past);
+    // An area's stacked strokes (a QGIS style can bring them) aren't drawn, on the map or in its
+    // swatch: a clear area with them says nothing, an opaque one still says it.
+    let stroked = |fill: Rgba| {
+        red_polygon(|l| {
+            let mut s = l.symbol(0);
+            (s.fill, s.stroke) = (fill, Rgba::rgb(0, 0, 0).with_alpha(0));
+            l.renderer = rustgis_map::Renderer::Single(s);
+            l.line_strokes = vec![rustgis_map::LineStroke { color: Some(Rgba::rgb(0, 0, 255)), width: Some(2.0), ..Default::default() }];
+            (l.name, l.shadow) = ("Parks".into(), Some(black_shadow(9.0)));
+        })
+    };
+    assert!(said(&stroked(Rgba::rgb(255, 0, 0).with_alpha(0))).is_empty());
+    assert_eq!(said(&stroked(Rgba::rgb(255, 0, 0))), past);
+    // Nor with a stack of fills that draw nothing.
+    let mut stacked = stroked(Rgba::rgb(255, 0, 0).with_alpha(0));
+    stacked.layers[0].fill_layers = vec![rustgis_map::fills::FillLayer::default()];
+    assert!(said(&stacked).is_empty());
     // A point sized 0 is still drawn a point wide, and its shadow past its row is said.
     let dot = point_legend_map(|l| {
         let s = rustgis_map::Symbol { size: 0.0, fill: Rgba::rgb(255, 0, 0), stroke: Rgba::rgb(0, 0, 0).with_alpha(0), ..l.symbol(0) };
@@ -332,6 +349,29 @@ fn a_line_of_marks_says_its_shadow_past_its_row_only_when_they_show() {
     let past = "Trails: its drop shadow's offset moves it mostly outside its legend rows, so a row shows only part of it or none; a taller legend patch or a smaller offset may show it";
     assert_eq!(said(Rgba::rgb(200, 0, 0)), [(Some(rustgis_data::loss::LossCode::DroppedEffect), past.to_string())]);
     assert!(said(Rgba::rgb(200, 0, 0).with_alpha(0)).is_empty());
+}
+
+/// A line's marks of a blank character (a space, which no font shapes) draw nothing, whatever
+/// their colour: they cast no shadow, and say nothing.
+#[test]
+fn a_line_of_blank_character_marks_says_nothing_of_its_shadow() {
+    use rustgis_map::{LineMarkers, LineStroke, Marker, symbology::Glyph};
+    let marks = LineMarkers {
+        size: 4.0,
+        interval: 4.0,
+        mark: rustgis_map::LineMark::Marker(Marker::Char(Glyph::new(' ', ""))),
+        outline: None,
+        ..LineMarkers::default()
+    };
+    let map = shape_legend_map(GeometryType::Polyline, |l| {
+        l.line_strokes =
+            vec![LineStroke { color: Some(Rgba::rgb(200, 0, 0)), width: Some(1.0), markers: Some(marks), ..LineStroke::default() }];
+        (l.name, l.shadow) = ("Trails".into(), Some(black_shadow(100.0)));
+    });
+    let _ = crate::approximations::take();
+    drawn(&map, opts(true), false);
+    let said = crate::approximations::take();
+    assert!(said.is_empty(), "{said:?}");
 }
 
 /// A line swatch with more marks than a stroke draws (#4079) says so with a glow on, as without

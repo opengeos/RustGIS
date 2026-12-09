@@ -138,8 +138,8 @@ pub(super) fn say_past_row(
 /// with some alpha, whatever its width (a line is stroked at least a hairline, an area's outline
 /// at least half a point); a plain area's fill; a stacked area's fills that draw
 /// ([`rustgis_map::fills::FillLayer::draws`]), or its outline with some alpha and some width. A
-/// line's stack of strokes counts as showing, and an area's too, though its swatch doesn't draw
-/// them. One that shows none casts no shadow, so [`say_past_row`] has nothing to say of it.
+/// line's stack of strokes counts as showing; an area's isn't drawn, so it doesn't count. One that
+/// shows none casts no shadow, so [`say_past_row`] has nothing to say of it.
 pub(super) fn shows_ink(
     gt: GeometryType,
     s: &rustgis_map::Symbol,
@@ -150,8 +150,9 @@ pub(super) fn shows_ink(
     match gt {
         GeometryType::Point => point_marks::ink_reach(s, strokes).is_some(),
         GeometryType::Polyline => !strokes.is_empty() || outline,
-        _ if fills.is_empty() => !strokes.is_empty() || outline || s.fill.a() > 0,
-        _ => !strokes.is_empty() || (outline && s.stroke_width > 0.0) || fills.iter().any(|f| f.draws(s.fill)),
+        // An area's stacked strokes aren't drawn ([`flat_swatch`], [`stacked_swatch`], as on the map).
+        _ if fills.is_empty() => outline || s.fill.a() > 0,
+        _ => (outline && s.stroke_width > 0.0) || fills.iter().any(|f| f.draws(s.fill)),
     }
 }
 

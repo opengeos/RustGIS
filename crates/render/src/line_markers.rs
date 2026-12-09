@@ -401,16 +401,15 @@ pub(crate) fn reach(strokes: &[LineStroke], width: f32) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// Whether marks `m` of a stroke of `color`, `width` points wide, show anything by their colours,
-/// as [`draw`] checks before drawing them: an image that decodes, a hash mark of some width and
-/// colour, or a marker with a fill or an outline that shows. A character marker with no glyph
-/// still counts, though it draws nothing.
+/// Whether marks `m` of a stroke of `color`, `width` points wide, show anything as [`draw`] draws
+/// them: an image that decodes, a hash mark of some width and colour, or a marker with a shape
+/// (not a blank character, [`crate::blank_marker`]) and a fill or an outline that shows.
 pub(crate) fn shows(m: &LineMarkers, color: Rgba, width: f32) -> bool {
     let outline = m.outline.is_some_and(|c| c.a() > 0 && width > 0.0);
     drawn_picture(m).is_some()
         || match m.mark {
             LineMark::Hash => width > 0.0 && color.a() > 0,
-            LineMark::Marker(_) => color.a() > 0 || outline,
+            LineMark::Marker(shape) => !crate::blank_marker(shape) && (color.a() > 0 || outline),
         }
 }
 
