@@ -2359,7 +2359,7 @@ fn lonlat_of(b: [f64; 4], crs: crate::raster::Crs) -> Option<[f64; 4]> {
             let f = i as f64 / STEPS as f64;
             let (x, y) = (x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
             let (px, py) = [(x, y0), (x, y1), (x0, y), (x1, y)][edge];
-            let c = t.to_lonlat(rustgis_geom::Coord::new(px, py)).filter(|c| c.x.is_finite() && c.y.is_finite())?;
+            let c = t.to_lonlat_unnoted(rustgis_geom::Coord::new(px, py)).filter(|c| c.x.is_finite() && c.y.is_finite())?;
             crosses |= last.is_some_and(|l| (c.x - l).abs() > 180.0);
             last = Some(c.x);
             out = [out[0].min(c.x), out[1].min(c.y), out[2].max(c.x), out[3].max(c.y)];

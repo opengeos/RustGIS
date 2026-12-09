@@ -50,11 +50,11 @@ pub struct Wrote {
     /// say which needed a missing datum grid (`Session::say_grid_notes`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) crs_used: Vec<(String, String)>,
-    /// The coordinate systems the worker thread converted coordinates through, by the same
-    /// definitions, for the session to say again which a missing datum grid placed
-    /// (`Session::say_grid_loss_again`).
+    /// The coordinate systems the worker thread converted coordinates through that a missing
+    /// datum grid placed then, as (definition, label), for the session to say
+    /// (`Session::note_grid_conversions`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) crs_converted: Vec<String>,
+    pub(crate) crs_converted: Vec<(String, String)>,
 }
 
 impl Wrote {
@@ -1003,7 +1003,7 @@ fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, St
     let Started { command, params, at, start, owner, project, .. } = started;
     let before = s.diagnostic_source.replace(command);
     let mark = s.notice_mark();
-    let mut converted: Vec<String> = Vec::new();
+    let mut converted: Vec<(String, String)> = Vec::new();
     let landed: CmdResult = (|| {
         if let Ok(wrote) = &done {
             let completed = wrote.owner.as_ref().ok_or("the export has no initiating authority")?;
@@ -1022,7 +1022,7 @@ fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, St
     })();
     // The coordinate systems its worker used that needed a missing datum grid, as the command
     // run here says them after it.
-    s.say_grid_loss_again(&converted);
+    s.note_grid_conversions(&converted);
     s.say_grid_notes();
     // Its failure said once, under the command, as `Session::run` says one.
     if let Err(e) = &landed {

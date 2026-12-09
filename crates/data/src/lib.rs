@@ -782,7 +782,8 @@ impl Dataset {
     /// looking at Cancel every 256 features; nothing while its coordinates are longitude/latitude
     /// or its system can't be converted (the map says that).
     pub fn kept_unplaced_notes(&self) -> std::result::Result<Vec<String>, String> {
-        let Ok(to) = self.lonlat_conversion() else { return Ok(Vec::new()) };
+        // A count, none kept: not a missing grid's loss ([`raster::Reprojection::unnoted`]).
+        let Ok(to) = self.lonlat_conversion().map(raster::Reprojection::unnoted) else { return Ok(Vec::new()) };
         if to.is_identity() {
             return Ok(Vec::new());
         }

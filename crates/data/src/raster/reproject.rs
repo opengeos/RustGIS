@@ -57,7 +57,7 @@ impl Crs {
             (Some(a), Some(b)) => DirectPair::new(self, other, a, b).map(std::sync::Arc::new),
             _ => None,
         };
-        let pair = direct.as_ref().and_then(|d| ConvertMark::new(d.key()));
+        let pair = direct.as_ref().and_then(|d| ConvertMark::of(d.key(), || d.label()));
         Ok(Reprojection { source: self, target: other, unproject, project, direct, pair, through: None })
     }
 
@@ -157,7 +157,13 @@ impl Reprojection {
     /// the target, as a caller with its own checks there found it (the map's projection): the
     /// direct operation's coordinates where it has one that lands near `via`, else `via`.
     pub fn point_near(&self, c: Coord, via: Coord) -> Coord {
-        self.direct.as_ref().and_then(|d| d.point(c, via)).unwrap_or(via)
+        let direct = self.direct.as_ref().and_then(|d| d.point(c, via));
+        if direct.is_some()
+            && let Some(pair) = &self.pair
+        {
+            pair.hit();
+        }
+        direct.unwrap_or(via)
     }
 
     /// A copy of `g` in the target system, its places that can't be converted NaN (which drawing
