@@ -34,10 +34,10 @@ named source or a calculation from the data.
 ## 2. Encode the subject
 
 - **Ground**. Choose a mood from the subject. Mid-tones drawn from it (sea green, slate,
-  sand, grey-blue) often suit better than black or cream; use a near-black with a hue for
-  night and light, and a light tone from the place or material for print. Use `map.basemap`
-  with `name` `blank` and a matching `color`. Keep context quiet with thin boundaries and
-  only the reference features that explain the pattern. Hide the rest with
+  sand, grey-blue) often suit better than black or cream; use a hued near-black for a
+  subject of night or light, and a light tone from the place or material for print. Use
+  `map.basemap` with `name` `blank` and a matching `color`. Keep context quiet with thin
+  boundaries and only the reference features that explain the pattern. Hide the rest with
   `layer.visibility`.
 - **Colour**. Reserve an accent for the subject and a distinct second hue for a second
   variable that makes the contrast visible. For ordered values, vary lightness within a hue.
@@ -68,11 +68,9 @@ named source or a calculation from the data.
 2. Build the page yourself: `layout.new` with `"template": "blank"`, the chosen `page` (or
    `width` and `height`) and always its `orientation`, which otherwise turns a tall page
    landscape. Skip `layout.publication`, whose sheet adds a reference block and a row of
-   figures under the map. Add a `rectangle` with `x` and `y` 0, `w` and `h` the page size,
-   and `fill` and `outline` in the ground colour (given none of `x`, `y`, `w` or `h`, it
-   becomes an inset neatline with a dark outline), then one main map frame with
-   `layout.addFrame`. Give the frame most of the page; an art print can run it to the page
-   edge.
+   figures under the map. Set the ground colour with `layout.page` `color`, then add one
+   main map frame with `layout.addFrame`. Give the frame most of the page; an art print can
+   run it to the page edge.
 3. Use the returned frame ID in `layout.update`. Set `center` on the subject and `scale` so
    the subject nearly reaches the frame along its limiting dimension. Start from the
    denominator N = ground span in metres ÷ usable frame span in metres (frame millimetres ÷
