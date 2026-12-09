@@ -6747,6 +6747,8 @@ fn render_frame_attempt(
         let dirty_before = cpu_dirty;
         // Whether the layer drew anything (`gpu_own`: a picture of its own only then).
         let mut layer_drew = false;
+        // The batches of the layer that drew in symbol levels: past one, each drew its own levels.
+        let level_batches = std::cell::Cell::new(0usize);
         let mut draw_chunk = |layer: &mut rustgis_map::Layer, row_offset: usize| -> rustgis_data::Result<()> {
             // A stopped frame draws no more of a layer or a streamed chunk (see `cancel`).
             if cancel::requested() {
@@ -6851,6 +6853,8 @@ fn render_frame_attempt(
             // The rows left out of `rows` to be drawn displaced, ascending: their labels and
             // diagrams are drawn still, at the point's own place.
             let mut displaced_rows: Vec<usize> = Vec::new();
+            // The grouped points with marks (for symbol levels' notice, where one is drawn displaced).
+            let displaced_marked = std::cell::RefCell::new(Vec::<usize>::new());
             // A point that joins others in a cluster is drawn as its cluster once all the layer's
             // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
             // Laid out by the symbols in the view shown, as a click finds them: a tilted view's band
@@ -6887,7 +6891,11 @@ fn render_frame_attempt(
                 let style = |r: usize| {
                     let (sym, strokes) = styler.style(r);
                     let size = shown_styler.as_ref().map_or(sym.size, |s| s.symbol(r).size);
-                    (sym, styler.marks(r, strokes).into_owned(), styler.marker_turn(r), size)
+                    let marks = styler.marks(r, strokes).into_owned();
+                    if !marks.is_empty() {
+                        displaced_marked.borrow_mut().push(r);
+                    }
+                    (sym, marks, styler.marker_turn(r), size)
                 };
                 displaced_rows = displaced.add(
                     &geoms,
@@ -7300,6 +7308,14 @@ fn render_frame_attempt(
                             points.iter().for_each(|c| ctx.marks(dest, *c, sym, &one, *turn, None));
                         }
                     }
+                    // A second batch of a layer read in place that draws in levels: its levels went
+                    // down after the first batch's, all of them.
+                    if !stacked.is_empty() {
+                        level_batches.set(level_batches.get() + 1);
+                        if level_batches.get() > 1 {
+                            approximations::levels_by_batch(&layer.name);
+                        }
+                    }
                     // A feature that left marks out at any of its levels: counted once.
                     for (.., row, capped) in &stacked {
                         if *capped && marks_show(*row) {
@@ -7352,14 +7368,8 @@ fn render_frame_attempt(
                     };
                     let room = (&mut obstacle_cells, &mut label_obstacles, obstacles_before, &mut obstacle_room);
                     draw_displaced(&displaced, if direct { &mut pm } else { &mut target }, ctx, layer, lid, d, place, room, mask);
-                    // Their marks a point at a time, levels or not: said where one of them has marks.
-                    if layer.stroke_levels
-                        && layer.has_strokes()
-                        && displaced_rows.iter().any(|&r| {
-                            let (_, strokes) = styler.style(r);
-                            !styler.marks(r, strokes).is_empty()
-                        })
-                    {
+                    // With levels on, their marks draw a point at a time: said where one of them has marks.
+                    if layer.stroke_levels && displaced_marked.borrow().iter().any(|r| displaced_rows.binary_search(r).is_ok()) {
                         approximations::displaced_marks_unlevelled(&layer.name);
                     }
                     // The layer's diagrams over them.

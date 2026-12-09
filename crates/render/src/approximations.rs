@@ -629,6 +629,18 @@ pub(crate) fn grouping_left_out(name: &str, n: usize) {
     }
 }
 
+/// Layer `name`, read in place from its source and drawn in symbol levels, drew its levels a batch
+/// of features at a time: a later batch's lower marks or strokes may cover an earlier one's upper.
+pub(crate) fn levels_by_batch(name: &str) {
+    note_loss(
+        format!("{name}\0batched levels"),
+        LossCode::ApproximatedLevels,
+        format!(
+            "{name}: read in place from its file, it draws its symbol levels a batch of features at a time, so where batches overlap a later one's lower levels may cover an earlier one's upper ones"
+        ),
+    );
+}
+
 /// Displaced points of layer `name`, drawn in symbol levels, whose marks went down a point at a
 /// time: a displacement group's points are drawn after the layer's other features, each whole.
 pub(crate) fn displaced_marks_unlevelled(name: &str) {

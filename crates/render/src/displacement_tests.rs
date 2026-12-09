@@ -670,4 +670,10 @@ fn displaced_points_in_levels_are_said_to_draw_their_marks_a_point_at_a_time() {
     assert!(said(&mut m));
     m.layers[0].stroke_levels = false;
     assert!(!said(&mut m), "levels off");
+    // Points too far apart to group, each drawn at its own place in levels: nothing said.
+    let mut apart = points(&[-80.0, 80.0], Displacement { distance: 20.0, ring: None, ..Displacement::default() });
+    apart.camera = v.camera;
+    apart.layers[0].line_strokes = vec![mark(8.0), mark(4.0)];
+    apart.layers[0].stroke_levels = true;
+    assert!(!said(&mut apart), "no group");
 }

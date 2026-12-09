@@ -4875,10 +4875,14 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     assert!(s.line_strokes.unwrap_or_default().is_empty());
     let s = read_style(&qml_levels("marker", &marker(2, "0,0,255,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
     assert!(s.line_strokes.unwrap_or_default().is_empty());
-    // A polygon's stacked fills in levels: noted.
+    // A polygon's stacked fills in levels: noted; one fill alone draws alike, unnoted.
     let hatch = r#"<layer class="SimpleFill" enabled="1" pass="1"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="style" value="horizontal"/><Option name="outline_style" value="no"/></Option></layer>"#;
     let mut report = Report::default();
     read_style(&qml("fill", hatch), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
+    let hatch = format!("{hatch}{}", hatch.replace("horizontal", "vertical").replace("pass=\"1\"", "pass=\"2\""));
+    let mut report = Report::default();
+    read_style(&qml("fill", &hatch), "Fields", &mut report).unwrap();
     assert!(
         report
             .notes
@@ -4889,6 +4893,6 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     );
     // Without symbol levels: nothing said.
     let mut report = Report::default();
-    read_style(&qml_levels("fill", hatch, 0), "Fields", &mut report).unwrap();
+    read_style(&qml_levels("fill", &hatch, 0), "Fields", &mut report).unwrap();
     assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
 }

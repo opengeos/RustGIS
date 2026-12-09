@@ -27,8 +27,14 @@ pub(super) fn reference_scale(r: Node) -> Option<f64> {
 pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     read_depth(r, layer, style, report, 0);
     // Symbol levels reach lines' strokes and points' marks; a polygon's stacked fills are drawn
-    // feature by feature still.
-    let fills = style.fill_layers.as_ref().is_some_and(|f| !f.is_empty()) || style.renderer.as_ref().is_some_and(|r| r.has_class_fills());
+    // feature by feature still, which matters only where a stack has more than one fill.
+    let several = |f: &Vec<crate::fills::FillLayer>| f.len() > 1;
+    let fills = style.fill_layers.as_ref().is_some_and(several)
+        || style.renderer.as_ref().is_some_and(|r| match r {
+            Renderer::Unique { class_fills, other_fills, .. } => class_fills.values().any(several) || several(other_fills),
+            Renderer::Graduated { class_fills, .. } => class_fills.values().any(several),
+            Renderer::Single(_) | Renderer::Proportional { .. } => false,
+        });
     if style.stroke_levels == Some(true) && fills {
         report.lost(
             layer,
