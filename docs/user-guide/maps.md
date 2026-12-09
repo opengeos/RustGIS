@@ -991,23 +991,23 @@ recent** forgets the recently used systems in every box (favourites stay).
 
 Enter in an empty box leaves it empty (no system, or the map's own for the measured grid) unless ↑
 or ↓ chose a row. The start-up projection's box, the measured grid's and the analysis environment's
-list projected systems only. Text the list doesn't hold, such as WKT or a PROJ string, is used as typed. A system
-is remembered once it is applied or its import starts; **Clear recent** in the
+list projected systems only. Text the list doesn't hold, such as WKT or a PROJ string, is used as
+typed. A system is remembered once it is applied or its import starts; **Clear recent** in the
 Coordinate Systems window forgets them all.
 
 The **Coordinate Systems** window that **Coordinate System** opens (it replaces the old dialog) sets
 the map's own system. It opens on the system the map is drawn in, marked **In use** on its card, and
-lists projected systems only; a few of them (the ESRI two-point oblique Mercators, for one) are
-ones a map can't be drawn in, and stay listed so they can be found, with **Apply** off and the
-reason on hover. Above the list, **Map projections** has Web Mercator, the globe and
-the presets (Robinson, Equal Earth, VN-2000…) whose name has the words typed; they are hidden
-while the registry or **Favourites only** is narrowed, or the center filter is on, since none is an
-EPSG or ESRI system (a definition typed is still offered). A preset shows its parameters (central meridian, a conic's standard parallels,
-VN-2000's provinces) in place of a card. A definition typed (`albers +lat_1=30 +lat_2=40`, or a
-province such as `vn2000:hanoi`) that a map can be drawn in is offered as **Use as typed**, and one
-it can't be drawn in says why under the search box. **Use the project's** and **Use the first
-layer's** pick those systems, and are off, with the reason on hover, where there is none or the
-map can't be drawn in it. **Apply** draws the map in the system chosen and zooms to the full
+lists projected systems only; a few of them (the ESRI two-point oblique Mercators, for one) are ones
+a map can't be drawn in, and stay listed so they can be found, with **Apply** off and the reason on
+hover. Above the list, **Map projections** has Web Mercator, the globe and the presets (Robinson,
+Equal Earth, VN-2000…) whose name has the words typed; they are hidden while the registry or
+**Favourites only** is narrowed, or the center filter is on, since none is an EPSG or ESRI system (a
+definition typed is still offered). A preset shows its parameters (central meridian, a conic's
+standard parallels, VN-2000's provinces) in place of a card. A definition typed (`albers +lat_1=30
++lat_2=40`, or a province such as `vn2000:hanoi`) that a map can be drawn in is offered as **Use as
+typed**, and one it can't be drawn in says why under the search box. **Use the project's** and **Use
+the first layer's** pick those systems, and are off, with the reason on hover, where there is none
+or the map can't be drawn in it. **Apply** draws the map in the system chosen and zooms to the full
 extent; it is off for the system in use and, with the reason on hover, for one a map can't be drawn
 in. **Cancel** closes the window. Enter in the search box applies a code typed in full (`3035`,
 `EPSG:3035`) or a definition; words only search.
