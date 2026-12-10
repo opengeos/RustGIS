@@ -538,8 +538,8 @@ clause, `"where"`:
 rustgis-cli run --cmd 'service.add={"url":"https://geoservicos.ibge.gov.br/geoserver/wfs","layer":"CGMAT:qg_2024_030_munic","bbox":[-45.99,-10.93,-40.37,-2.74]}'
 ```
 
-A WFS whose request for its total is the one the minute cuts short keeps the features read, with
-a notice that they may be incomplete.
+That includes a WFS whose request for its total, which checks that no server cap cut its
+features, is the one the minute cuts short.
 
 The layer holds the features of the area it was added for: moving the map doesn't ask for more.
 

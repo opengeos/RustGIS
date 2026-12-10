@@ -4569,12 +4569,6 @@ impl Pages {
         matches!(self.phase, Phase::Describe { .. } | Phase::WfsOffsets { order: WfsOrder::Describe { .. }, .. })
     }
 
-    /// Whether the next request is a WFS's request for its total (`RESULTTYPE=hits`), not a
-    /// feature page.
-    pub fn counting(&self) -> bool {
-        matches!(self.phase, Phase::WfsHits)
-    }
-
     /// Leaves time for smaller-page retries within a blocking reader's total deadline.
     /// A single-feature page cannot shrink, so it keeps the reader's remaining wait.
     pub fn page_timeout(&self) -> Option<std::time::Duration> {

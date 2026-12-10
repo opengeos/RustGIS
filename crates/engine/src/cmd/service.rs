@@ -877,8 +877,9 @@ fn download_layer_with(
         let mut whole_wait = false;
         let answer = allowed.and_then(|()| {
             let left_to_wait = until.saturating_duration_since(std::time::Instant::now());
-            // A description gets a short wait. On timeout WFS keeps the rows already read;
-            // other services proceed without the schema.
+            // A description gets a short wait. When that wait ends first, WFS keeps the rows
+            // already read and other services proceed without the schema; when the command's
+            // does, the read is refused below.
             let wait = if describing {
                 left_to_wait.min(DESCRIPTION_TIMEOUT)
             } else {
@@ -904,10 +905,10 @@ fn download_layer_with(
             }
             Ok(page)
         });
-        // Not a WFS's request for its total (`RESULTTYPE=hits`): its features may all be read.
-        let counting = pages.counting();
+        // A WFS's request for its total (`RESULTTYPE=hits`) included: it is what tells a read the
+        // server capped from a whole one.
         if !before_features {
-            timed_out = answer.as_ref().err().filter(|e| whole_wait && !counting && timed_out_error(e)).map(|_| pages.read());
+            timed_out = answer.as_ref().err().filter(|e| whole_wait && timed_out_error(e)).map(|_| pages.read());
         }
         step = (*pages).land(answer);
         // A description before the features leaves their full budget. A WFS description
@@ -966,9 +967,7 @@ fn timed_out_error(e: &str) -> bool {
 fn cut_by_wait(read: usize) -> String {
     let wait = command_wait().as_secs();
     let when = if read > 0 { format!("after {read} were read") } else { "before they were all read".into() };
-    format!(
-        "its features timed out {when}, within the {wait} seconds a command waits for them, so none are used (Home › Add › Add Data › From Service reads a large layer in the background)"
-    )
+    format!("its features timed out {when}, within the {wait} seconds a command waits for them, so none are used")
 }
 
 /// A tile template given for a service's layer: a web address with `{z}`, `{x}` and `{y}`, that
@@ -2636,8 +2635,8 @@ mod tests {
         let url = serve_slow_squares(wait * 4);
         let e = s.run("service.add", &json!({"url": url, "layer": "squares", "text": doc})).unwrap_err();
         let said = concat!(
-            "its features timed out after 2 were read, within the 2 seconds a command waits for them, so none are used ",
-            "(Home › Add › Add Data › From Service reads a large layer in the background); or ask for the features in an area only, ",
+            "its features timed out after 2 were read, within the 2 seconds a command waits for them, so none are used; ",
+            "or ask for the features in an area only, ",
             "with \"bbox\": [west, south, east, north] or \"view\", or for only those a \"where\" clause matches (SQL in the layer's field names)"
         );
         assert!(e.ends_with(said), "{e}");
@@ -2652,22 +2651,19 @@ mod tests {
     /// An OGC API Features layer whose next page runs out of the command's wait isn't used, the
     /// features read counted (#4169); one whose next page is refused keeps them, with its notice,
     /// as before. (A `next` page has no shorter wait of its own: its fetch has all that's left.)
-    /// A next link that only says `resulttype=hits` is still a feature page; a next address
-    /// refused, before its fetch or by it, isn't a timeout, though its text says "timeout", nor
-    /// is a fetch that fails otherwise with "timeout" in its address.
+    /// A next address refused, before its fetch or by it, isn't a timeout, though its text says
+    /// "timeout", nor is a fetch that fails otherwise with "timeout" in its address.
     #[test]
     fn a_next_page_the_wait_ends_is_refused_and_a_refused_one_keeps_the_read() {
         use crate::render::rustgis_tiles::{address::Origin, cache::Fetched};
         let root = "https://ogc.example.invalid/collections/a/items?limit=1";
         let next = "https://ogc.example.invalid/collections/a/items?offset=1";
-        let hits = "https://ogc.example.invalid/collections/a/items?offset=1&other_resulttype=hits";
         let local = "http://127.0.0.1/timeout/collections/a/items?offset=1";
         let resolved = "https://ogc.example.invalid/timeout/items?offset=1";
         let resolved_refusal =
             "https://ogc.example.invalid/timeout/items?offset=1: the name resolves to this computer or the local network";
         for (link, second, refused) in [
             (next, "timeout: global", true),
-            (hits, "timeout: global", true),
             (next, "http status: 500", false),
             (local, "fetched", false),
             (resolved, resolved_refusal, false),
@@ -2704,12 +2700,42 @@ mod tests {
         }
     }
 
+    /// A WFS whose request for its total, the check that no server cap cut its features, is the one
+    /// the command's wait ends isn't used either (#4169); one whose total matches is read whole.
+    #[test]
+    fn a_wfs_total_the_wait_ends_is_refused_and_a_matching_one_is_read() {
+        use crate::render::rustgis_tiles::{address::Origin, cache::Fetched};
+        let root = "https://gis.example.invalid/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
+        let first = br#"{"features":[{"id":"r.1"},{"id":"r.2"},{"id":"r.3"}]}"#;
+        for (total, refused) in [(Err("timeout: global"), true), (Ok(br#"<FeatureCollection numberMatched="3"/>"#), false)] {
+            let mut s = Session::new(crate::Project::default());
+            let result = download_layer_with(&mut s, "roads", root, 65536, false, |url, _, _, ceiling| {
+                let bytes = if url.contains("RESULTTYPE=hits") {
+                    total.map_err(str::to_string)?.to_vec()
+                } else {
+                    assert_eq!(url, root);
+                    first.to_vec()
+                };
+                Ok(Fetched { validators: Default::default(), bytes, origin: Origin::named(url).narrow_reach(ceiling) })
+            });
+            if refused {
+                let Err(e) = result else { panic!("a WFS whose total the wait ended is refused") };
+                assert!(e.ends_with(&super::cut_by_wait(3)), "{e}");
+            } else {
+                let Ok((Downloaded::Bytes(bytes), _)) = result else { panic!("a WFS whose total matches is read") };
+                let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(doc["features"].as_array().map(Vec::len), Some(3));
+                assert!(s.notices_since(0).is_empty(), "{:?}", s.notices_since(0));
+            }
+        }
+    }
+
     /// Why a cut-short read isn't used names how many features were read, and says so without a
     /// count when none were joined yet (a first page kept whole, its paged re-read cut short).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_read_cut_short_names_its_count_when_there_is_one() {
-        let tail = "within the 60 seconds a command waits for them, so none are used (Home › Add › Add Data › From Service reads a large layer in the background)";
+        let tail = "within the 60 seconds a command waits for them, so none are used";
         assert_eq!(super::cut_by_wait(3), format!("its features timed out after 3 were read, {tail}"));
         assert_eq!(super::cut_by_wait(0), format!("its features timed out before they were all read, {tail}"));
     }
