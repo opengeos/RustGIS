@@ -1681,7 +1681,7 @@ fn parse_expression(text: &str, ds: &Dataset, validate_areas: bool) -> Result<Ex
 fn eq(a: &Value, b: &Value) -> bool {
     // Fast paths for same-type text and integer values (neither is a date/date-time).
     if let (Value::Text(x), Value::Text(y)) = (a, b) {
-        return x.eq_ignore_ascii_case(y);
+        return same_text(x, y);
     }
     // Whole numbers compare exactly: through f64, neighbours above 2^53 would be equal.
     if let (Value::Int(x), Value::Int(y)) = (a, b) {
@@ -1696,8 +1696,14 @@ fn eq(a: &Value, b: &Value) -> bool {
             a.partial_cmp(b) == Some(std::cmp::Ordering::Equal)
         }
         (Some(x), Some(y)) if !matches!(a, Value::Text(_)) || !matches!(b, Value::Text(_)) => x == y,
-        _ => a.to_string().eq_ignore_ascii_case(&b.to_string()),
+        _ => same_text(&a.to_string(), &b.to_string()),
     }
+}
+
+/// Two texts equal ignoring the case of every letter, not only A to Z (`'MÜNCHEN' = 'München'`),
+/// as `<` and `>` order texts by their lower case; ASCII texts without allocating.
+fn same_text(x: &str, y: &str) -> bool {
+    if x.is_ascii() && y.is_ascii() { x.eq_ignore_ascii_case(y) } else { x.to_lowercase() == y.to_lowercase() }
 }
 
 /// A comparison of two values: unknown when either is null.
