@@ -1357,8 +1357,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         draft,
         tiles: 0,
         sources: rustgis_engine::map::source::generation(),
-        // Read only for tiled maps (see `keeps_frame`).
-        shown: if app.session.map().tiles.is_empty() { 0 } else { shown_layers(&app.session) },
+        // What is drawn (not how it looks), so style edits keep the frame and settle off-frame.
+        shown: shown_layers(&app.session),
     };
     // Tiles arriving draw the map again, at most a few times a second.
     static WAKER: std::sync::Once = std::sync::Once::new();
@@ -1425,11 +1425,33 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // Exact globe, tilted and tiled flat frames are composed off the UI thread. A drape or
     // cached flat picture keeps navigation and layer changes responsive while they finish.
     let tiled_flat = !globe_view && cam.bearing == 0.0 && cam.pitch == 0.0 && !app.session.map().tiles.is_empty();
-    // A change to a tiled flat map's contents that leaves the same layers shown (a layer's colour
+    // A flat, north-up map's exact frame after a pan, zoom or same-view content restyle is drawn
+    // off the UI thread too (#1750): its last frame stays on screen until the new one arrives, and
+    // moving again stops it. A visibility/order change or resize is still drawn at once, so it
+    // shows without waiting. The browser has one thread: there the worker draws it at once, as
+    // before.
+    // Opening a linked raster also uses the worker, so a wave of newly available tiles can be
+    // composed while the already drawn ones stay on the map.
+    let flat_settle = cfg!(not(target_arch = "wasm32"))
+        && !app.map.inline_frames
+        && !globe_view
+        && cam.bearing == 0.0
+        && cam.pitch == 0.0
+        && settles_off_frame(
+            drawing_raster_tiles,
+            app.session.map().tiles.is_empty() && (app.map.texture.is_some() || app.map.gpu_frame.is_some()),
+            app.map.key,
+            key,
+        )
+        // A frame the worker couldn't draw (it panicked, or the system refused its thread) is
+        // drawn on the UI thread, as before: a refused thread costs smoothness, not the frame.
+        && !app.map.tilt_settle.failed(key);
+    // A change to a flat map's contents that leaves the same layers shown (a layer's colour
     // or transparency, its labels, an edit) keeps the frame on screen, labels and all, until the
     // exact frame arrives (#1051).
-    let restyled =
-        tiled_flat && (app.map.texture.is_some() || app.map.gpu_frame.is_some()) && keeps_frame(app.map.key, key, app.map.render_ms);
+    let restyled = (tiled_flat || flat_settle)
+        && (app.map.texture.is_some() || app.map.gpu_frame.is_some())
+        && keeps_frame(app.map.key, key, app.map.render_ms);
     // At most `KEEP_FRAME_S` from when the frame went out of date: the exact frame of a change
     // can take longer than the last one did. A frame shown meanwhile starts the wait again.
     if !restyled {
@@ -1451,27 +1473,6 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         app.map.callout_lonlat.clear();
         app.map.callout_map.clear();
     }
-    // A flat, north-up map's exact frame after a pan or zoom is drawn off the UI thread too
-    // (#1750): its last frame, shifted and scaled, stays on screen until the new one arrives, and
-    // moving again stops it. A change to the map itself (an edit, a layer shown or hidden, a
-    // resize) is still drawn at once, so it shows without waiting. The browser has one thread: there
-    // the worker draws it at once, as before.
-    // Opening a linked raster also uses the worker, so a wave of newly available tiles can be
-    // composed while the already drawn ones stay on the map.
-    let flat_settle = cfg!(not(target_arch = "wasm32"))
-        && !app.map.inline_frames
-        && !globe_view
-        && cam.bearing == 0.0
-        && cam.pitch == 0.0
-        && settles_off_frame(
-            drawing_raster_tiles,
-            app.session.map().tiles.is_empty() && (app.map.texture.is_some() || app.map.gpu_frame.is_some()),
-            app.map.key,
-            key,
-        )
-        // A frame the worker couldn't draw (it panicked, or the system refused its thread) is
-        // drawn on the UI thread, as before: a refused thread costs smoothness, not the frame.
-        && !app.map.tilt_settle.failed(key);
     // A turned or tilted map on the GPU re-projects its scene as the camera moves, but only so far
     // (`SceneBuffers::fits`): turned or tilted half a degree, zoomed by 0.7 or 1.4 or panned a quarter
     // of the view, it needs a scene of its own. Made on the UI thread, each one stopped the window
@@ -1532,7 +1533,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             }
             // One drawn before tiles or data arrived still shows; the next follows. So does one
             // of a change made since, for a view whose frame on screen is older still.
-            if (same_view(k, key) || (tiled_flat && shows_finished(k, key, app.map.key)))
+            if (same_view(k, key) || ((tiled_flat || flat_settle) && shows_finished(k, key, app.map.key)))
                 && done.archives.current([&done.map])
                 && let Some(r) = done.rendered
             {
@@ -6037,10 +6038,10 @@ fn later(a: u64, b: u64) -> bool {
 /// the map itself (`rev`, size, streamed reads) is drawn at once either way.
 fn settles_off_frame(drawing_raster_tiles: bool, frame_to_move: bool, shown: Option<Key>, key: Key) -> bool {
     shown.is_some_and(|k| {
-        k.rev == key.rev
-            && k.size == key.size
+        k.size == key.size
             && k.sources == key.sources
-            && (drawing_raster_tiles || (frame_to_move && (k.cam != key.cam || k.draft)))
+            && ((k.rev == key.rev && (drawing_raster_tiles || (frame_to_move && (k.cam != key.cam || k.draft))))
+                || (frame_to_move && k.cam == key.cam && k.shown == key.shown && later(key.rev, k.rev)))
     })
 }
 
@@ -6254,9 +6255,13 @@ mod tile_redraw_tests {
         let moved = Key { cam: (9, 9, 9, 0, 0), ..key(3) };
         assert!(settles_off_frame(true, false, Some(key(3)), key(4)));
         assert!(settles_off_frame(true, false, Some(key(3)), moved));
-        // An edit, a layer shown or hidden, a resize: drawn at once (a dropped preview's tiles
-        // are still drawn from the file, so this holds for the rest of the session).
-        assert!(!settles_off_frame(true, true, Some(key(3)), Key { rev: 5, ..key(3) }));
+        // A same-view content restyle with a frame on screen settles off the UI thread too.
+        assert!(settles_off_frame(true, true, Some(key(3)), Key { rev: 5, ..key(3) }));
+        assert!(settles_off_frame(false, true, Some(key(3)), Key { rev: 5, ..key(3) }));
+        // A layer shown or hidden, a resize, or no frame on screen: drawn at once (a dropped
+        // preview's tiles are still drawn from the file, so this holds for the rest of the session).
+        assert!(!settles_off_frame(true, true, Some(key(3)), Key { rev: 5, shown: 1, ..key(3) }));
+        assert!(!settles_off_frame(true, false, Some(key(3)), Key { rev: 5, ..key(3) }));
         assert!(!settles_off_frame(true, true, Some(key(3)), Key { size: [400, 300], ..key(3) }));
         assert!(!settles_off_frame(true, true, None, key(3)));
         // Without raster tiles, a move with a frame to move settles; the same view doesn't.
@@ -7994,6 +7999,10 @@ mod tests {
         h.step();
         drag(&mut h, false);
         assert_eq!(moved(&h).len(), 1, "the move is kept");
+        if h.state().map.tilt_settle.busy() {
+            h.state_mut().map.tilt_settle.wait_for_result().expect("moved label frame");
+            h.step();
+        }
         // Shift-click on the moved one: put back, and moved again by undo.
         let pinned = h.state().map.labels.iter().find(|l| l.collide.pinned).map(|l| rect.min + vec2(l.x, l.y));
         let shift = egui::Modifiers { shift: true, ..none };
@@ -8795,6 +8804,67 @@ mod tests {
         h.step();
         let st = h.state();
         assert!(st.map.key.is_some_and(|k| k.rev == st.session.revision), "the hidden layer stayed on screen");
+    }
+
+    /// A style change on a flat map without tile layers settles off the UI thread, keeping the
+    /// frame on screen until the worker finishes, and still honours `inline_frames`.
+    #[test]
+    fn a_style_change_without_tiles_settles_off_frame() {
+        let app = RustGisApp::with_sample();
+        assert!(app.session.map().tiles.is_empty());
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(900.0, 550.0)).with_step_dt(0.000_05).with_max_steps(10_000).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.step();
+        let before = h.state().map.key.expect("initial frame");
+        assert!(!h.state().map.tilt_settle.busy());
+
+        // Restyling a layer starts the worker and keeps the existing frame on screen.
+        h.state_mut().run("layer.color", json!({"layer": "Countries", "color": "#336699"})).expect("color");
+        h.step();
+        assert_eq!(h.state().map.key.map(|k| k.rev), Some(before.rev), "restyle kept the previous frame while drawing");
+        assert!(h.state().map.tilt_settle.busy(), "restyle runs on the worker thread");
+        let target = h.state().session.revision;
+        h.state_mut().map.tilt_settle.wait_for_result().expect("restyle worker finished");
+        h.step();
+        assert_eq!(h.state().map.key.map(|k| (k.rev, k.draft)), Some((target, false)));
+        assert!(!h.state().map.tilt_settle.busy());
+
+        // Changing again while the worker is busy shows the earlier finished frame before the latest.
+        let shown = h.state().map.key.expect("frame").rev;
+        h.state_mut().run("layer.color", json!({"layer": "Countries", "color": "#4477aa"})).expect("color 2");
+        h.step();
+        let first = h.state().session.revision;
+        assert!(h.state().map.tilt_settle.busy(), "first drag restyle is running");
+        h.state_mut().run("layer.color", json!({"layer": "Countries", "color": "#5588bb"})).expect("color 3");
+        let second = h.state().session.revision;
+        h.state_mut().map.tilt_settle.wait_for_result().expect("first drag restyle finished");
+        h.step();
+        assert_eq!(h.state().map.key.map(|k| k.rev), Some(first), "the earlier finished frame shows immediately");
+        assert_ne!(first, shown);
+        assert!(h.state().map.tilt_settle.busy(), "the latest restyle starts immediately");
+        h.state_mut().map.tilt_settle.wait_for_result().expect("latest restyle finished");
+        h.step();
+        assert_eq!(h.state().map.key.map(|k| (k.rev, k.draft)), Some((second, false)));
+
+        // Visibility changes still draw at once so the hidden layer disappears immediately.
+        h.state_mut().run("layer.visibility", json!({"layer": "Countries", "visible": false})).expect("hide");
+        h.step();
+        assert_eq!(h.state().map.key.map(|k| k.rev), Some(h.state().session.revision));
+        assert!(!h.state().map.tilt_settle.busy());
+
+        // `inline_frames` keeps restyles synchronous for tests and headless screenshots.
+        h.state_mut().map.inline_frames = true;
+        h.state_mut().run("layer.color", json!({"layer": "Countries", "color": "#6699cc"})).expect("inline color");
+        h.step();
+        assert_eq!(h.state().map.key.map(|k| k.rev), Some(h.state().session.revision));
+        assert!(!h.state().map.tilt_settle.busy());
     }
 
     /// Over terrain the settled frame's mesh is finer than the moving drape's (#1523): the
