@@ -7345,7 +7345,9 @@ impl RustGisApp {
             // address, such as a plugin's: the dialog gives none of these).
             // "fields": a Parquet table's columns read (#3539); "columns": a GeoParquet's nested
             // columns (#3889); "scaled": a raster's values as stored.
-            for k in ["x", "y", "wkt", "crs", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields", "columns", "scaled"] {
+            for k in
+                ["x", "y", "wkt", "crs", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields", "columns", "scaled"]
+            {
                 if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                     q[k] = v.clone();
                 }
