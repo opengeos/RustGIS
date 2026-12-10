@@ -871,7 +871,7 @@ numeric `field`, then choose a `model`: **Spherical** (default), **Exponential**
 `neighbours` defaults to 12 (minimum 2, capped at 32). Optional `nugget`, `sill` and `range`
 override the defaults: zero nugget, the sample variance (1 for near-constant values), and a
 third of the extent's diagonal. `range`, `extent` and `pixelSize` are in the units of `crs`, or
-in degrees without it (see above). Points at the same location are averaged; multipoints
+in degrees without it (see above); an `extent` naming a layer is taken into them, as for IDW. Points at the same location are averaged; multipoints
 contribute their points, while lines and polygons contribute their bounding-box centres. At least
 two distinct locations with numeric values are needed. Features with no geometry or no numeric
 value, and coordinates that aren't finite numbers, are left out and said, as for IDW

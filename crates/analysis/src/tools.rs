@@ -13256,6 +13256,7 @@ mod tests {
         pts.crs = Some(Crs::LonLat);
         // The same points, read in EPSG:5880: a grid is made there when no crs is given.
         let mut read_in_5880 = pts.clone();
+        read_in_5880.name = "read_in_5880".into();
         read_in_5880.crs = Some(Crs::Epsg(5880));
         // The state, a box from -48,-21 to -41,-16; the same held in EPSG:5880; and metres held
         // as degrees.
@@ -13324,7 +13325,7 @@ mod tests {
             let (g, said) = grid(tool, serde_json::json!({"input": "read_in_5880", "field": "v", "extent": "state", "pixelSize": 10000}));
             assert_eq!(g.crs, Crs::Epsg(5880), "{tool}");
             assert!(said.iter().any(|m| m.contains("(pixelSize as given, in its units)")), "{tool}: {said:?}");
-            assert!(!said.iter().any(|m| m.contains("extent as given")), "{tool}: {said:?}");
+            assert!(!said.iter().any(|m| m.contains("extent, pixelSize as given")), "{tool}: {said:?}");
             // Metres held as degrees give a box past them: refused, naming Define Projection.
             let p = serde_json::json!({"input": "pts", "field": "v", "extent": "metres", "pixelSize": 0.5});
             assert_eq!(

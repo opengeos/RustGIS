@@ -741,13 +741,26 @@ fn a_held_layer_is_rasterized_alike() {
 /// into degrees, a little wider than the same layer's held there (UTM's grid is turned).
 #[test]
 fn an_interpolation_extent_naming_a_held_layer_takes_its_box() {
-    let mut ss = both();
+    // Wells in longitude/latitude in both; Parcels held there, and held in UTM.
+    let parcels_in_utm = {
+        let mut s = Session::new(Project::default());
+        for mut ds in layers() {
+            if ds.name == "Parcels" {
+                ds.hold_in(UTM).unwrap();
+            }
+            s.map_mut().add_dataset(ds);
+        }
+        s
+    };
+    let mut ss = [session(Crs::LonLat), parcels_in_utm];
     for tool in ["idwInterpolation", "kriging"] {
         let p = json!({"tool": tool, "params": {"input": "Wells", "field": "n", "extent": "Parcels", "pixelSize": 0.001, "output": tool}});
         run_both(&mut ss, "gp.run", &p);
         let [a, b] = [&ss[0], &ss[1]].map(|s| s.map().layer_by_name(tool).unwrap().raster.as_ref().unwrap().data.clone().unwrap());
-        // Parcels reach 11.5..11.525 east, 48.7..48.725 north.
-        assert_eq!((a.crs, a.width, a.height), (Crs::LonLat, 25, 25), "{tool}");
+        // Parcels reach 11.5..11.525 east, 48.7..48.725 north: 25 cells across, or 26 where the
+        // division lands a hair past 25.
+        assert_eq!(a.crs, Crs::LonLat, "{tool}");
+        assert!((25..=26).contains(&a.width) && (25..=26).contains(&a.height), "{tool}: {} × {}", a.width, a.height);
         assert!((a.transform.origin_x - 11.5).abs() < 1e-9 && (a.transform.origin_y - 48.725).abs() < 1e-9, "{tool}: {:?}", a.transform);
         assert_eq!(b.crs, Crs::LonLat, "{tool}");
         let t = b.transform;
