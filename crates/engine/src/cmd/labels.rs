@@ -1462,7 +1462,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     });
     let placed_note = if paused {
         NoticeText::format(
-            "{name}: the map's labels are paused, so each label is at its feature's label point",
+            "{name}: the map's labels are paused, so each point is at its feature's label point and the classes keep their offset",
             [("name", ds.name.clone().into())],
         )
     } else {
