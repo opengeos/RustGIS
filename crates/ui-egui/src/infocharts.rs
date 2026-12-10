@@ -481,14 +481,28 @@ fn form(app: &mut RustGisApp, ui: &mut Ui) {
     if cancel {
         app.ws.charts.form = None;
     } else if done && let Some(form) = app.ws.charts.form.take() {
-        let charts = &mut app.ws.charts;
-        match form.editing.and_then(|id| charts.charts.iter_mut().find(|c| c.id == id)) {
-            // Read again as changed: what it showed was of the request before, so it goes now.
-            Some(chart) => (chart.asked, chart.key, chart.shown) = (form.asked, None, None),
-            None => {
-                charts.next += 1;
-                charts.charts.push(Chart { id: charts.next, asked: form.asked, key: None, shown: None });
+        save(app, form);
+    }
+}
+
+/// Saves `form`: a new chart, or the chart it edits, which is read again as it asks now.
+fn save(app: &mut RustGisApp, form: Form) {
+    let charts = &mut app.ws.charts;
+    match form.editing.and_then(|id| charts.charts.iter_mut().find(|c| c.id == id)) {
+        // Read again as changed: what it showed was of the request before, so it goes now, and
+        // so does a read of that request still under way (as when the chart is closed), so it
+        // doesn't hold back this chart's read and every other's until it lands.
+        Some(chart) => {
+            (chart.asked, chart.key, chart.shown) = (form.asked, None, None);
+            if charts.reading.as_ref().is_some_and(|(reading, _)| *reading == chart.id) {
+                charts.reading = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                app.reads.cancel_info_chart(charts.generation);
             }
+        }
+        None => {
+            charts.next += 1;
+            charts.charts.push(Chart { id: charts.next, asked: form.asked, key: None, shown: None });
         }
     }
 }
@@ -754,6 +768,39 @@ mod tests {
             assert_eq!(app.ws.charts.reading.as_ref().unwrap().0, app.ws.charts.next);
             assert!(app.ws.charts.charts[0].shown.is_none());
         }
+        landed_all(&mut h);
+        assert!(features(&h, 0).is_some());
+    }
+
+    #[test]
+    fn saving_a_chart_while_it_is_read_releases_that_read_and_the_edited_chart_is_read() {
+        let mut h = window();
+        click(&mut h, "Chart this layer…");
+        click(&mut h, "Add chart");
+        let app = h.state_mut();
+        app.reads_off_frame = true;
+        let first = &mut app.ws.charts.charts[0];
+        let same_query = first.shown.take().unwrap().unwrap();
+        first.key = None;
+        let id = first.id;
+        let mut asked = first.asked.clone();
+
+        // A read under way, not landed: the queue isn't pumped.
+        egui::__run_test_ui(|ui| refresh(app, ui));
+        let old = app.ws.charts.generation;
+        assert_eq!(app.ws.charts.reading.as_ref().map(|r| r.0), Some(id));
+        assert!(!asked.field.is_empty(), "the layer has a numeric field");
+        asked.statistic = "sum";
+        save(app, Form { asked: asked.clone(), editing: Some(id) });
+        assert!(app.ws.charts.reading.is_none(), "the read of the request before is let go");
+        // The edited chart is read at once, before the read before lands.
+        egui::__run_test_ui(|ui| refresh(app, ui));
+        assert_ne!(app.ws.charts.generation, old);
+        assert_eq!(app.ws.charts.reading.as_ref().map(|r| (r.0, r.1.statistic)), Some((id, asked.statistic)));
+        // Its late answer changes nothing.
+        landed(app, old, crate::Landed::Ran(Ok(same_query)));
+        assert_eq!(app.ws.charts.reading.as_ref().map(|r| r.0), Some(id));
+        assert!(app.ws.charts.charts[0].shown.is_none());
         landed_all(&mut h);
         assert!(features(&h, 0).is_some());
     }

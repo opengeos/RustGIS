@@ -89,7 +89,12 @@ fn resolve(s: &Session, p: &Value) -> Result<Target, String> {
         None | Some(Some("layer")) => None,
         Some(Some("view")) => {
             let lonlat = super::workspace::view_extent(s);
-            Some((ds.extent_from_lonlat(&lonlat), lonlat))
+            // Refused, not an empty view (`extent_from_lonlat` gives one), when the view can't be
+            // given in the layer's coordinates: no feature would be counted, and nothing would say why.
+            let to = rustgis_data::raster::Crs::LonLat.to(ds.coord_crs()).map_err(|e| {
+                format!("{}: the view can't be given in the layer's coordinates, so it can't be charted in view: {e}", l.name)
+            })?;
+            Some((to.unnoted().extent(&lonlat), lonlat))
         }
         Some(_) => return Err("scope is \"layer\" (the whole layer) or \"view\" (the features in view)".into()),
     };

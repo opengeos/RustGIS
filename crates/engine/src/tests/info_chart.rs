@@ -317,3 +317,19 @@ fn a_chart_of_the_view_read_ahead_is_asked_again_when_its_projection_was_defined
     s.run("layer.defineProjection", &json!({"layer": "Shops", "crs": "EPSG:25832"})).unwrap();
     assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap(), here);
 }
+
+/// A view that can't be given in the layer's coordinates is refused, not taken for an empty view
+/// that would count no feature and say nothing of why.
+#[test]
+fn a_chart_in_view_is_refused_when_the_view_cannot_be_given_in_the_layers_coordinates() {
+    let mut s = shops();
+    let id = s.map().layer_by_name("Shops").unwrap().id;
+    // A system with no conversion: no catalog has the code.
+    s.map_mut().layer_mut(id).unwrap().dataset.held_in = rustgis_data::raster::Crs::Epsg(1);
+    let asked = json!({"layer": "Shops", "group": "region", "scope": "view"});
+    let e = s.run("info.chart", &asked).unwrap_err();
+    assert!(e.starts_with("Shops: the view can't be given in the layer's coordinates"), "{e}");
+    // The whole layer reads no coordinate, so it is still charted.
+    let whole = s.run("info.chart", &json!({"layer": "Shops", "group": "region"})).unwrap();
+    assert_eq!(whole["features"].as_u64(), Some(6));
+}
