@@ -443,7 +443,7 @@ impl ClassLosses {
 /// The raw and retained feature layers Import Styles takes, matched by id (and by name when a
 /// hand-written file has none): normalization may reorder layers and names need not be unique.
 fn pairs_for_styles<'a>(raw: &'a [Layer], retained: &'a [rustgis_map::Layer]) -> Vec<(&'a Layer, &'a rustgis_map::Layer)> {
-    let mut used: Vec<usize> = Vec::new();
+    let mut used = vec![false; raw.len()];
     retained
         .iter()
         .filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None)
@@ -451,13 +451,15 @@ fn pairs_for_styles<'a>(raw: &'a [Layer], retained: &'a [rustgis_map::Layer]) ->
             // Each raw layer is taken once: a hand-edited file may repeat an id, so the id with
             // the name comes first, then the id alone, then the name alone.
             let id = |r: &Layer| r.id.as_ref().and_then(serde_json::Value::as_u64) == Some(u64::from(l.id));
-            let free = |i: &usize| !used.contains(i);
+            let free = |i: &usize| used.get(*i).copied() == Some(false);
             let found = (0..raw.len())
                 .filter(free)
                 .find(|&i| raw.get(i).is_some_and(|r| id(r) && r.name == l.name))
                 .or_else(|| (0..raw.len()).filter(free).find(|&i| raw.get(i).is_some_and(id)))
                 .or_else(|| (0..raw.len()).filter(free).find(|&i| raw.get(i).is_some_and(|r| r.name == l.name)))?;
-            used.push(found);
+            if let Some(u) = used.get_mut(found) {
+                *u = true;
+            }
             Some((raw.get(found)?, l))
         })
         .collect()
