@@ -6,10 +6,14 @@ use rustgis_data::raster::Crs;
 use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
 use std::collections::HashMap;
 
+/// Layers given to a tool in UTM zone 16N, the system an overlay works in for a projected input.
 struct Map(HashMap<String, Dataset>);
 impl Inputs for Map {
     fn dataset(&self, layer: &str) -> Option<&Dataset> {
         self.0.get(layer)
+    }
+    fn work_crs(&self) -> Crs {
+        Crs::Epsg(32616)
     }
     fn selection(&self, _: &str) -> &[usize] {
         &[]
@@ -21,7 +25,7 @@ fn square(x0: f64, y0: f64, x1: f64, y1: f64) -> Geometry {
     Geometry::Polygon(vec![vec![vec![c(x0, y0), c(x1, y0), c(x1, y1), c(x0, y1), c(x0, y0)]]])
 }
 
-/// A layer of `geometries`, held in longitude/latitude and read from a file in `crs`.
+/// A layer of `geometries`, held in UTM zone 16N and read from a file in `crs`.
 fn layer(name: &str, ty: GeometryType, geometries: Vec<Geometry>, crs: Option<Crs>) -> (String, Dataset) {
     let mut ds = Dataset::new(name, ty, vec![Field::new("name", FieldType::Text)]);
     for g in geometries {
@@ -37,10 +41,10 @@ fn honduras() -> Map {
     let utm = Some(Crs::Epsg(32616));
     let c = Coord::new;
     Map(HashMap::from([
-        layer("fields", GeometryType::Polygon, vec![square(-87.2, 14.9, -87.0, 15.1), square(-87.0, 14.9, -86.8, 15.1)], utm),
-        layer("roads", GeometryType::Polyline, vec![Geometry::Line(vec![vec![c(-87.2, 15.0), c(-86.8, 15.0)]])], utm),
-        layer("wells", GeometryType::Point, vec![Geometry::Point(c(-87.05, 15.0)), Geometry::Point(c(-87.15, 15.0))], utm),
-        layer("area", GeometryType::Polygon, vec![square(-87.1, 14.8, -86.9, 15.2)], None),
+        layer("fields", GeometryType::Polygon, vec![square(480e3, 1650e3, 500e3, 1670e3), square(500e3, 1650e3, 520e3, 1670e3)], utm),
+        layer("roads", GeometryType::Polyline, vec![Geometry::Line(vec![vec![c(480e3, 1660e3), c(520e3, 1660e3)]])], utm),
+        layer("wells", GeometryType::Point, vec![Geometry::Point(c(495e3, 1660e3)), Geometry::Point(c(485e3, 1660e3))], utm),
+        layer("area", GeometryType::Polygon, vec![square(490e3, 1640e3, 510e3, 1680e3)], None),
     ]))
 }
 
@@ -65,7 +69,7 @@ fn run(m: &Map, tool: &str, input: &str) -> Vec<Dataset> {
         "intersect" => "overlay",
         other => other,
     };
-    let params = serde_json::json!({"input": input, mask: "area"});
+    let params = serde_json::json!({"input": input, (mask): "area"});
     let out = layers(rustgis_analysis::run(tool, m, &params).unwrap_or_else(|e| panic!("{tool} of {input}: {e}")));
     assert!(!out.is_empty(), "{tool} of {input}: no output");
     out
