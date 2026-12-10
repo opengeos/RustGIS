@@ -1065,11 +1065,18 @@ pub(crate) struct MeshTileDraw {
     bind: wgpu::BindGroup,
 }
 
-/// The offscreen scene target: a 4× MSAA color attachment plus the plain texture it resolves
-/// to (the blit source in egui's pass). Recreated when the map view's physical size changes.
+/// Maximum physical pixel count for cached `under`/`over` textures (4K: ~33 MB per RGBA8 texture).
+/// Views larger than this fall back to a full `record_scene` pass instead of allocating extra
+/// offscreen targets.
+const MAX_CACHE_PIXELS: u64 = 3840 * 2160;
+
 /// A cached offscreen 1× texture holding an unchanged prefix (`under`) or suffix (`over`) of a
 /// flat north-up GPU scene, composited around a restyled layer so unchanged layers aren't
 /// re-rasterized on every edit.
+///
+/// Resolving cached runs to 1× premultiplied RGBA before compositing trades per-sample MSAA
+/// correlation across cached layer boundaries for skipping unchanged geometry during interactive
+/// restyles; panning, zooming, and exports still draw in a single MSAA pass.
 struct LayerTex {
     tex: Owned<wgpu::Texture>,
     bind: wgpu::BindGroup,
@@ -1181,6 +1188,8 @@ fn view_sig(bufs: &SceneBuffers) -> ViewSig {
     }
 }
 
+/// The offscreen scene target: a 4× MSAA color attachment plus the plain texture it resolves
+/// to (the blit source in egui's pass). Recreated when the map view's physical size changes.
 pub(crate) struct SceneTarget {
     msaa_view: wgpu::TextureView,
     /// The extrusions' depth buffer, multisampled like the colour.
@@ -1368,7 +1377,8 @@ fn record_scene_cached(
 ) {
     #[cfg(test)]
     let mut stats = PrepareStats::default();
-    if bufs.tilt.is_some() || live || bufs.draws.len() < 2 {
+    let target_pixels = u64::from(tgt.size[0]).saturating_mul(u64::from(tgt.size[1]));
+    if bufs.tilt.is_some() || live || bufs.draws.len() < 2 || target_pixels > MAX_CACHE_PIXELS {
         tgt.prev_view = None;
         tgt.prev_keys.clear();
         tgt.under = None;
