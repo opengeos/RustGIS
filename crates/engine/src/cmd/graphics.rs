@@ -620,9 +620,9 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
         // values before it writes any: the shape is written last, so a refused style leaves it where
         // it was even in a transaction no outer guard restores (a plugin that handles the error).
         let in_layer = match shifted {
-            Some(shifted) => {
-                let held = super::design::held_places(s, id, &[], &[&shifted]);
-                Some(s.map().layer(id).ok_or("no such layer")?.dataset.edit_from_lonlat(shifted, &held)?)
+            Some(shape) => {
+                let held = super::design::held_places(s, id, &[], &[&shape]);
+                Some(s.map().layer(id).ok_or("no such layer")?.dataset.edit_from_lonlat(shape, &held)?)
             }
             None => None,
         };
@@ -713,7 +713,8 @@ const SEAM: &str = "this map draws the world once: a move across its edge, or fr
 enum Off {
     /// A vertex is, or would go, where the map doesn't show.
     Hidden,
-    /// The shape is across the edge of a world drawn once, or would touch it.
+    /// The shape, once moved, would touch the edge of a world drawn once (one already across it is
+    /// refused by [`MoveMap::one_copy`] with the same message).
     Seam,
 }
 
@@ -756,7 +757,9 @@ impl MoveMap {
     /// `a_whole_turn_is_no_distance_for_any_longitude_on_the_globe`,
     /// `a_whole_turn_typed_in_decimals_is_no_distance_on_a_world_drawn_once`,
     /// `a_hair_of_a_real_drag_on_a_world_drawn_once_is_not_swallowed`,
-    /// `a_grab_past_the_latitude_mercator_draws_is_refused`.
+    /// `a_grab_past_the_latitude_mercator_draws_is_refused`,
+    /// `a_move_past_the_edge_mercator_draws_is_refused`,
+    /// `a_move_of_no_distance_leaves_no_step`.
     fn drag(&self, mut from: Coord, mut to: Coord) -> Result<Option<(f64, f64)>, String> {
         let here = "the map doesn't show where the graphic is moved from or to";
         match self.world {
@@ -820,6 +823,7 @@ impl MoveMap {
 
     /// A shape that is not all in one copy of a world drawn once straddles the edge, and is torn
     /// there. Tests: `a_shape_across_the_antimeridian_is_refused_whole_on_another_projection`,
+    /// `a_shape_stored_past_180_is_not_torn_by_a_short_move_on_another_projection`,
     /// `a_vertex_a_hair_past_the_edge_is_in_the_other_copy_and_the_move_is_refused`.
     fn one_copy(&self, shape: &rustgis_data::Geometry) -> Result<(), String> {
         let Some(lo) = self.world else { return Ok(()) };
@@ -834,11 +838,10 @@ impl MoveMap {
     }
 
     /// Where one vertex goes, in longitude/latitude. Tests:
-    /// `a_shape_stored_past_180_is_not_torn_by_a_short_move_on_another_projection`,
-    /// `a_move_across_the_date_line_on_a_polar_view_is_made`,
+    /// `an_ordinary_move_works_on_another_world_projection`,
+    /// `a_move_across_the_centre_of_a_regional_view_is_made`,
     /// `a_place_stored_in_another_copy_of_the_world_is_written_back_in_it`,
-    /// `a_result_on_the_edge_of_a_world_drawn_once_is_refused`,
-    /// `a_move_past_the_edge_mercator_draws_is_refused`.
+    /// `a_result_on_the_edge_of_a_world_drawn_once_is_refused`.
     fn shifted_vertex(&self, c: Coord, (dx, dy): (f64, f64)) -> Result<Coord, Off> {
         let k = self.world.map_or(0.0, |lo| into_world(lo, c.x));
         let c_in = Coord::new(c.x + k, c.y);
