@@ -2716,6 +2716,7 @@ pub(crate) fn lonlat_to_screen(app: &RustGisApp, rect: Rect, c: Coord) -> Option
 /// doesn't show (behind the globe) is left out; a shape with a place that can't be given in
 /// longitude/latitude is left out whole (not grabbed, no preview), as the move would be refused;
 /// so is one across the edge of a world a projection draws once.
+///
 /// A line or a ring with a place the map doesn't show (behind the globe) is cut there into the runs
 /// of places that are shown, each its own open line: no edge is made across what is hidden, and a ring
 /// with a place hidden isn't closed (its inside isn't grabbed). On the globe the places of any shape
@@ -2780,7 +2781,11 @@ fn visible_runs(cs: &[Coord], closed: bool, at: impl Fn(&Coord) -> Option<Pos2>)
     let mut runs: Vec<Vec<Pos2>> = vec![Vec::new()];
     for p in &shown {
         match p {
-            Some(p) => runs.last_mut().map(|r| r.push(*p)).unwrap_or(()),
+            Some(p) => {
+                if let Some(run) = runs.last_mut() {
+                    run.push(*p);
+                }
+            }
             None if runs.last().is_some_and(|r| !r.is_empty()) => runs.push(Vec::new()),
             None => {}
         }
