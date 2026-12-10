@@ -353,3 +353,118 @@ fn ambiguous_areas_in_a_window_a_copy_read_are_said_once() {
     }
     assert_eq!(said(&s, mark, "area is ambiguous"), 1);
 }
+
+/// Draws the first layout on the copy's maps, as the Layout view does.
+fn draw(s: &Session, copy: &mut crate::cmd::layout::PageMaps) {
+    let layout = s.project.layouts[0].clone();
+    crate::render::layout::render_preview(&layout, copy.maps_mut(), 48.0, &Default::default()).unwrap();
+}
+
+/// A session with a layout of one map frame over UTM 17N points at `places`.
+fn utm(dir: &Dir, places: &[&str]) -> Session {
+    let features: Vec<String> = places
+        .iter()
+        .map(|c| format!(r#"{{"type":"Feature","properties":{{}},"geometry":{{"type":"Point","coordinates":{c}}}}}"#))
+        .collect();
+    let path = dir.0.join("utm.geojson");
+    let text = format!(
+        r#"{{"type":"FeatureCollection","crs":{{"type":"name","properties":{{"name":"EPSG:32617"}}}},"features":[{}]}}"#,
+        features.join(",")
+    );
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
+    s
+}
+
+const NEAR: [&str; 2] = ["[500000,4649776]", "[500100,4649776]"];
+const FAR: [&str; 3] = ["[500000,4649776]", "[1e9,0]", "[500100,4649776]"];
+
+#[test]
+fn places_a_copys_drawing_couldnt_give_are_said_once() {
+    for (places, times) in [(&FAR[..], 1), (&NEAR[..], 0)] {
+        let dir = Dir::new("unplaced");
+        let mut s = utm(&dir, places);
+        let mark = s.notice_mark();
+        let mut copy = s.page_maps();
+        for _ in 0..3 {
+            draw(&s, &mut copy);
+            s.land_noted(&mut copy);
+        }
+        let part = "can't be given in longitude/latitude";
+        assert_eq!(said(&s, mark, part), times, "places: {places:?}");
+        let mut next = s.page_maps();
+        draw(&s, &mut next);
+        s.land_noted(&mut next);
+        assert_eq!(said(&s, mark, part), times, "places: {places:?}");
+    }
+}
+
+#[test]
+fn geometry_a_copy_projected_is_kept_by_the_maps_layer() {
+    let dir = Dir::new("cache");
+    let mut s = utm(&dir, &NEAR);
+    let mut copy = s.page_maps();
+    draw(&s, &mut copy);
+    let before = s.project.maps[0].layers[0].view_cache_bytes();
+    s.land_noted(&mut copy);
+    assert!(s.project.maps[0].layers[0].view_cache_bytes() > before);
+}
+
+#[test]
+fn a_layer_removed_since_the_copy_was_made_takes_nothing() {
+    let dir = Dir::new("removed");
+    let mut s = utm(&dir, &FAR);
+    let mut copy = s.page_maps();
+    draw(&s, &mut copy);
+    s.project.maps[0].layers.clear();
+    let mark = s.notice_mark();
+    s.land_noted(&mut copy);
+    assert_eq!(said(&s, mark, "longitude/latitude"), 0);
+}
+
+/// A raster read in place whose overview lands when `done` is called.
+fn reading(s: &mut Session) -> rustgis_map::raster::InPlaceRead {
+    let held = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let keep = held.clone();
+    rustgis_map::raster::set_in_place_reader(move |_, done| *keep.lock().unwrap() = Some(done));
+    let layer = rustgis_map::raster::RasterLayer::opening_in_place("https://page-landed.invalid/scene.tif");
+    s.map_mut().add_raster("Scene".to_string(), layer);
+    let done = held.lock().unwrap().take().unwrap();
+    done
+}
+
+#[test]
+fn a_raster_read_a_copy_installed_reaches_the_maps_layer() {
+    for stale in [false, true] {
+        let mut s = Session::new(Project::default());
+        let done = reading(&mut s);
+        let mut copy = s.page_maps();
+        if stale {
+            command(&mut s, |_| {});
+        }
+        let gt = rustgis_data::raster::GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let crs = rustgis_data::raster::Crs::LonLat;
+        let color = rustgis_data::raster::ColorHint::Gray;
+        let raster = rustgis_data::raster::Raster::new("dem", 4, 4, vec![vec![1.0; 16]], gt, crs, None, color, "Float32");
+        done(Ok(raster.unwrap()));
+        read(copy.maps_mut());
+        s.land_noted(&mut copy);
+        assert!(s.project.maps[0].layers[0].raster.as_ref().unwrap().data.is_some(), "stale: {stale}");
+    }
+}
+
+#[test]
+fn a_raster_read_that_failed_is_said_once() {
+    let mut s = Session::new(Project::default());
+    let done = reading(&mut s);
+    let mark = s.notice_mark();
+    let mut copy = s.page_maps();
+    done(Err("no such overview".into()));
+    for _ in 0..2 {
+        read(copy.maps_mut());
+        s.land_noted(&mut copy);
+    }
+    assert_eq!(said(&s, mark, "no such overview"), 1);
+}
