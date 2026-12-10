@@ -5530,7 +5530,13 @@ pub fn points_held_in_degrees(crs: Crs, pts: &[(Coord, f64)], layer: &str) -> Re
     if !crs.is_geographic() {
         return Ok(());
     }
-    let past = pts.iter().filter(|(c, _)| beyond_degrees(&Extent::new(c.x, c.y, c.x, c.y))).count();
+    let mut past = 0usize;
+    for (i, (c, _)) in pts.iter().enumerate() {
+        if i % LOOK_EVERY == 0 {
+            crate::control::check()?;
+        }
+        past += usize::from(beyond_degrees(&Extent::new(c.x, c.y, c.x, c.y)));
+    }
     if past == 0 {
         return Ok(());
     }
@@ -13426,6 +13432,17 @@ mod tests {
         }
     }
 
+    /// The pass over the points looks at Cancel every 4,096 of them (#4136): cancelled at the
+    /// second look, at point 4,096, it stops there.
+    #[test]
+    fn points_held_in_degrees_looks_at_cancel_as_it_goes() {
+        let cancelled = crate::control::Control::cancelled_at_look(2);
+        let _installed = crate::control::install(Some(cancelled.clone()));
+        let pts = vec![(Coord::new(0.0, 0.0), 1.0); 5_000];
+        assert!(points_held_in_degrees(Crs::LonLat, &pts, "pts").unwrap_err().contains("cancel"));
+        assert_eq!(cancelled.looked(), 2);
+    }
+
     /// #4136: in degrees, points degrees can't hold (metres held as longitude/latitude, or in a
     /// layer with no system) are refused, counted and naming Define Projection, with no `extent`
     /// (rather than a grid made around them far past the pole) and with one in degrees (rather
@@ -13607,17 +13624,18 @@ mod tests {
         // Never cancelled: counts the looks.
         let counting = crate::control::Control::cancelled_at_look(u64::MAX);
         let _ = crate::run_with("kriging", &m, &params, &counting);
-        // Reading the rows and merging the points, each every 4,096: at least 20 looks before the grid.
-        assert!(counting.looked() >= 20, "{}", counting.looked());
-        // The reading's ten looks (rows 0, 4096, … 36864), the merge's ten, then the grid's few
-        // (and the one after its last row).
-        assert!(counting.looked() <= 26, "{}", counting.looked());
+        // Reading the rows, looking for points past degrees and merging the points, each every
+        // 4,096: at least 30 looks before the grid.
+        assert!(counting.looked() >= 30, "{}", counting.looked());
+        // The reading's ten looks (rows 0, 4096, … 36864), the degrees pass's ten, the merge's
+        // ten, then the grid's few (and the one after its last row).
+        assert!(counting.looked() <= 36, "{}", counting.looked());
         // Cancelled at the merge's fifth look, after 16,384 points merged: it stops there. (A look
-        // added to reading the rows would move this.)
-        let cancelled = crate::control::Control::cancelled_at_look(15);
+        // added before the merge would move this.)
+        let cancelled = crate::control::Control::cancelled_at_look(25);
         let e = crate::run_with("kriging", &m, &params, &cancelled).unwrap_err();
         assert!(e.contains("cancelled"), "{e}");
-        assert_eq!(cancelled.looked(), 15);
+        assert_eq!(cancelled.looked(), 25);
     }
 
     /// Kriging's preparation in a projected system looks at Cancel while it projects the points

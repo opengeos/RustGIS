@@ -2436,8 +2436,6 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     Ok(Box::new(move || {
         // Off the window's thread: the points, and the grid they set, in the system.
         let (pts, beyond_note) = rustgis_analysis::points_from(work, crs, pts)?;
-        // In degrees, points degrees can't hold are refused (#4136).
-        rustgis_analysis::points_held_in_degrees(crs, &pts, &layer_name)?;
         let e = match env_extent {
             Some(e) if crs == Crs::LonLat => e,
             Some(e) => {
@@ -2472,6 +2470,8 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
                 None => e,
             }
         };
+        // In degrees, points degrees can't hold are refused (#4136), saying what else was left out.
+        rustgis_analysis::points_held_in_degrees(crs, &pts, &layer_name).map_err(&left_out)?;
         let m = made(rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?, None)?;
         if no_point == 0 && no_value == 0 && beyond_note.is_none() && crs_note.is_none() && cell_note.is_none() {
             return Ok(m);
