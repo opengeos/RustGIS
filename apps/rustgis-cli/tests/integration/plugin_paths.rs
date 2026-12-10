@@ -15,6 +15,7 @@ fn a_plugin_tool_takes_a_folder_and_a_new_file_as_paths() {
             "run": ["sh", "run.sh"], "permissions": ["files"], "tools": [{"id": "c", "name": "Convert", "params": [
             {"name": "input", "label": "Input", "kind": "layer"},
             {"name": "models", "label": "Models", "kind": "folder", "required": true},
+            {"name": "source", "label": "Source", "kind": "file", "mode": "path"},
             {"name": "out", "label": "Out", "kind": "file", "mode": "save", "required": true}]}]}"#,
     )
     .unwrap();
@@ -47,5 +48,11 @@ fn a_plugin_tool_takes_a_folder_and_a_new_file_as_paths() {
     let out = command(&dir, &["run", "--plugin", "conv", "--cmd", add, "--cmd", over]).output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("source of layer"), "{said}");
+    assert!(!plugin.join("request.json").exists());
+    // Nor is a file the run itself reads, however it is spelled.
+    let same = r#"gp.run={"tool":"plugin:conv/c","params":{"models":"models","source":"kept.geojson","out":"./kept.geojson"}}"#;
+    let out = command(&dir, &["run", "--plugin", "conv", "--cmd", same]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("the run reads"), "{said}");
     assert!(!plugin.join("request.json").exists());
 }

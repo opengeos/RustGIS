@@ -1618,11 +1618,20 @@ fn map_inputs<'a>(
     // the path.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(spec) = spec {
-        for p in spec.params {
-            let save =
-                rustgis_plugins::tools::path_param(spec.id, p.name).is_some_and(|d| d.mode == rustgis_plugins::manifest::FileMode::Save);
-            if save && let Some(path) = params.get(p.name).and_then(Value::as_str) {
-                refuse_own_source(s, std::path::Path::new(path))?;
+        use rustgis_plugins::manifest::FileMode;
+        // The files the run names with this mode.
+        let named = |mode: FileMode| {
+            spec.params
+                .iter()
+                .filter(move |p| rustgis_plugins::tools::path_param(spec.id, p.name).is_some_and(|d| d.kind == "file" && d.mode == mode))
+                .filter_map(|p| params.get(p.name).and_then(Value::as_str))
+                .map(std::path::Path::new)
+        };
+        for path in named(FileMode::Save) {
+            refuse_own_source(s, path)?;
+            let same = |read: &std::path::Path| resolved(read).is_ok_and(|read| resolved(path).is_ok_and(|path| path == read));
+            if named(FileMode::Path).any(same) {
+                return Err("destination is a file the run reads; choose a different output file".into());
             }
         }
     }
