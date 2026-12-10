@@ -708,7 +708,8 @@ fn drag_ends(m: &Value) -> Result<(Coord, Coord), String> {
 
 const SEAM: &str = "this map draws the world once: a move across its edge, or from a place already past it, is refused";
 
-/// Why a shape can't be moved. A shape with both gets the seam's message.
+/// Why a shape can't be moved. Declared in order of precedence: [`MoveMap::shifted`] keeps the
+/// `max`, so a shape with both gets the seam's message.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Off {
     /// A vertex is, or would go, where the map doesn't show.
@@ -875,8 +876,9 @@ impl MoveMap {
     /// and a world drawn once centred elsewhere keeps the copy a shape was stored in: past what
     /// `graphics.add` keeps (540°) the shape is brought back by whole turns, one for every vertex so
     /// it keeps its width, the same place on those maps. On flat Web Mercator a turn is a world away
-    /// on the screen, so no turn is taken there. A shape that still lies past the bound (one wider
-    /// than 720°, or any on flat Web Mercator) is refused. Tests:
+    /// on the screen, so no turn is taken there. A shape that still lies past the bound is refused;
+    /// where turns are taken, one no wider than 720° always fits and a wider one only if where it
+    /// lies allows. Tests:
     /// `moves_on_the_globe_do_not_carry_the_longitudes_past_what_add_keeps`,
     /// `a_world_centred_elsewhere_keeps_the_stored_longitudes_within_540`,
     /// `a_shape_whose_far_end_passes_540_is_brought_back_whole`,
