@@ -828,7 +828,11 @@ gp.run={"tool":"pointsAlongLines","params":{"input":"Rivers","distance":500,"uni
 **IDW Interpolation** works like the QGIS tool of the same name: every point weighs on every
 cell by 1/distanceᴾ, where P is the distance coefficient (2 by default). Lines and polygons
 contribute their vertices. Leave the extent empty to use the input's, or give it as
-`xmin,ymin,xmax,ymax`. `pixelSize` sets the cell size; when omitted it starts at 300 cells
+`xmin,ymin,xmax,ymax`, or as the name of a vector or raster layer on the map to make the raster
+over that layer's extent, as ArcGIS's Processing Extent does (Kriging too). The whole layer is
+used, not its selection or definition query; a layer held in another system has its box followed
+into the raster's, which can make it a little larger, and a layer read from its source as the map
+needs it is refused, since only the rows read so far are held. `pixelSize` sets the cell size; when omitted it starts at 300 cells
 across the extent and coarsens for large inputs. The result is a Float32 GeoTIFF layer. Features
 with no geometry, or whose field isn't a finite number, and coordinates that aren't finite numbers,
 are left out and said, once for each kind with its count (`dropped.feature`, `dropped.geometry`);
