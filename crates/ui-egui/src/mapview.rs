@@ -2783,8 +2783,13 @@ fn grabbable_shape(app: &RustGisApp, id: u32, row: usize) -> Option<&rustgis_eng
 fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<(u32, usize)> {
     let (id, row) = only_selected(app.session.map())?;
     let l = grabbable_shape(app, id, row)?;
-    let parts = shape_on_screen(app, rect, &l.dataset, l.dataset.features.geometry(row)?);
-    let (near, point_extra) = (6.0, 4.0);
+    let g = l.dataset.features.geometry(row)?;
+    let parts = shape_on_screen(app, rect, &l.dataset, g);
+    // A point has the wider reach; a line left with one place on the screen has the reach of a line.
+    let (near, point_extra) = (
+        6.0,
+        if matches!(g, rustgis_engine::data::Geometry::Point(_) | rustgis_engine::data::Geometry::MultiPoint(_)) { 4.0 } else { 0.0 },
+    );
     let on_outline = parts.iter().any(|(pts, closed)| match pts.as_slice() {
         [] => false,
         [only] => (*only - p).length() <= near + point_extra,
