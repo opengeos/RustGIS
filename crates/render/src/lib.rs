@@ -610,9 +610,10 @@ pub struct Rendered {
 
 impl Rendered {
     /// Each placed label with the key of its feature, class and repeat, as the placement keeps it
-    /// for a lock (#4178); graphics text and graticule labels have none and are left out. Only a
-    /// frame drawn by the CPU has them: a GPU scene (`RenderOutput::Gpu`) carries its labels
-    /// without keys.
+    /// for a lock (#4178); graphics text, graticule labels and a tile style's labels have none and
+    /// are left out. Only a frame drawn by the CPU has them: a GPU scene (`RenderOutput::Gpu`)
+    /// carries its labels without keys. Keep `labels` and the keys in step: a caller that adds or
+    /// removes a label of a `Rendered` thins [`LabelLayers`] too, as `leave_out_labels_over` does.
     pub fn keyed_labels(&self) -> impl Iterator<Item = (rustgis_map::LabelKey, &PlacedLabel)> {
         debug_assert!(
             self.label_layers.keys.is_empty() || self.label_layers.keys.len() == self.labels.len(),
