@@ -6238,7 +6238,7 @@ fn a_shape_drag_does_not_outlive_an_undo() {
     h.step();
     h.input_mut().events.push(egui::Event::PointerMoved(at + egui::vec2(50.0, 0.0)));
     h.step();
-    assert!(h.state().session.map().camera.center == camera, "the second press grabbed the shape");
+    assert_eq!(h.state().session.map().camera.center, camera, "the second press grabbed the shape");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     h.input_mut().events.push(button(at + egui::vec2(50.0, 0.0), false));
     h.step();
