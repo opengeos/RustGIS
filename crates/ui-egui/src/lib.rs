@@ -4342,8 +4342,7 @@ impl RustGisApp {
             }
             // A chart of a layer goes over every row too: the Infographics pane shows the landed answer.
             if id == "info.chart" {
-                let then: Option<readjob::Then> = infocharts::asking(self).then_some(infocharts::landed);
-                return readjob::run_then(self, "info.chart", params, then);
+                return readjob::run_info_chart(self, params, infocharts::asking(self));
             }
             if id == "data.similar" {
                 return readjob::run(self, "data.similar", params);

@@ -122,10 +122,10 @@ fn view(app: &RustGisApp) -> [f64; 7] {
     [cam.center.x, cam.center.y, cam.res, cam.bearing, cam.pitch, w, h]
 }
 
-/// Whether the pane is asking `info.chart` now, so that what the command answers is a chart's
+/// The request id while the pane is asking `info.chart`, so that what the command answers is a chart's
 /// ([`landed`]); run by anyone else, it is theirs alone. The browser reads in place and asks no one.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn asking(app: &RustGisApp) -> bool {
+pub(crate) fn asking(app: &RustGisApp) -> Option<u64> {
     app.ws.charts.asking
 }
 
@@ -155,7 +155,9 @@ pub struct InfoCharts {
     reading: Option<(u64, Asked)>,
     /// The pane is asking `info.chart` now: only then is the answer, or why there is none, a
     /// chart's ([`asking`]). The command is anyone's to run, and another's failure isn't a chart's.
-    asking: bool,
+    asking: Option<u64>,
+    /// Last request issued, retained when the project changes.
+    generation: u64,
     /// The view as last seen and when (the frame's time, in seconds): a chart of the view is read
     /// once the view has stood still for [`STILL`], not at each step of a zoom or a flight.
     view: Option<([f64; 7], f64)>,
@@ -190,8 +192,11 @@ fn answers(answer: &Value, asked: &Asked) -> bool {
 
 /// Keeps what `info.chart` answered for the chart that asked (on a thread of its own on the
 /// desktop, so here as it lands), or why it never ran.
-pub(crate) fn landed(app: &mut RustGisApp, landed: crate::Landed) {
-    let Some((id, sent)) = app.ws.charts.reading.clone() else { return };
+pub(crate) fn landed(app: &mut RustGisApp, request: u64, landed: crate::Landed) {
+    if request != app.ws.charts.generation {
+        return;
+    }
+    let Some((id, sent)) = app.ws.charts.reading.take() else { return };
     let shown = match landed {
         crate::Landed::Ran(answer) => answer,
         crate::Landed::NotRun(why) => Err(why),
@@ -199,7 +204,6 @@ pub(crate) fn landed(app: &mut RustGisApp, landed: crate::Landed) {
     // Only the pane's own run lands here ([`asking`]), so the read is over whatever it answered:
     // left waiting, no chart would be read again. An answer that isn't to what was sent is not
     // shown as the chart's: the chart says so and offers to try again.
-    app.ws.charts.reading = None;
     let shown = match shown {
         Ok(answer) if !answers(&answer, &sent) => Err(tl!("The answer was to another request.").to_string()),
         shown => shown,
@@ -214,7 +218,12 @@ pub(crate) fn landed(app: &mut RustGisApp, landed: crate::Landed) {
 /// Asks `info.chart` for the first chart that is out of date, when none is being read.
 fn refresh(app: &mut RustGisApp, ui: &Ui) {
     if app.ws.charts.opened != app.session.opened {
-        app.ws.charts = InfoCharts { opened: app.session.opened, next: app.ws.charts.next, ..InfoCharts::default() };
+        app.ws.charts = InfoCharts {
+            opened: app.session.opened,
+            next: app.ws.charts.next,
+            generation: app.ws.charts.generation,
+            ..InfoCharts::default()
+        };
     }
     // A view that moves (a drag, the wheel, a flight) is read once it has stood still a moment,
     // not at each step: every read goes over the layer.
@@ -244,13 +253,27 @@ fn refresh(app: &mut RustGisApp, ui: &Ui) {
     }
     // On the desktop the read starts on its thread and lands through `landed` (its start answers
     // `started`, which has no bars); read here, or refused, it is kept now.
-    app.ws.charts.asking = true;
+    app.ws.charts.generation += 1;
+    let request = app.ws.charts.generation;
+    app.ws.charts.asking = Some(request);
     let answer = app.run("info.chart", params);
-    app.ws.charts.asking = false;
+    app.ws.charts.asking = None;
     match answer {
-        Ok(answer) if answer.get("bars").is_some() => landed(app, crate::Landed::Ran(Ok(answer))),
+        Ok(answer) if answer.get("bars").is_some() => landed(app, request, crate::Landed::Ran(Ok(answer))),
         Ok(_) => {}
-        Err(e) => landed(app, crate::Landed::Ran(Err(e))),
+        Err(e) => landed(app, request, crate::Landed::Ran(Err(e))),
+    }
+}
+
+fn close_chart(app: &mut RustGisApp, id: u64) {
+    if app.ws.charts.reading.as_ref().is_some_and(|(chart, _)| *chart == id) {
+        app.ws.charts.reading = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        app.reads.cancel_info_chart(app.ws.charts.generation);
+    }
+    app.ws.charts.charts.retain(|c| c.id != id);
+    if app.ws.charts.form.as_ref().is_some_and(|f| f.editing == Some(id)) {
+        app.ws.charts.form = None;
     }
 }
 
@@ -295,10 +318,8 @@ pub fn section(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.add_space(6.0);
     }
     if let Some(id) = close {
-        app.ws.charts.charts.retain(|c| c.id != id);
-        if app.ws.charts.form.as_ref().is_some_and(|f| f.editing == Some(id)) {
-            app.ws.charts.form = None;
-        }
+        close_chart(app, id);
+        ui.ctx().request_repaint();
     }
     if let Some(chart) = again.and_then(|id| app.ws.charts.charts.iter_mut().find(|c| c.id == id)) {
         (chart.key, chart.shown) = (None, None);
@@ -703,6 +724,40 @@ mod tests {
         assert!(h.state().ws.charts.reading.is_none());
     }
 
+    #[test]
+    fn closing_a_chart_releases_its_read_and_late_answers_leave_the_next_chart_alone() {
+        let mut h = window();
+        click(&mut h, "Chart this layer…");
+        click(&mut h, "Add chart");
+        let app = h.state_mut();
+        app.reads_off_frame = true;
+        let charts = &mut app.ws.charts;
+        let first = &mut charts.charts[0];
+        let same_query = first.shown.take().unwrap().unwrap();
+        first.key = None;
+        let first_id = first.id;
+        let mut second = first.clone();
+        charts.next += 1;
+        second.id = charts.next;
+        charts.charts.push(second);
+
+        // Run pane refreshes without pumping the desktop landing queue.
+        egui::__run_test_ui(|ui| refresh(app, ui));
+        let old = app.ws.charts.generation;
+        assert_eq!(app.ws.charts.reading.as_ref().unwrap().0, first_id);
+        close_chart(app, first_id);
+        egui::__run_test_ui(|ui| refresh(app, ui));
+        let current = app.ws.charts.generation;
+        assert_ne!(current, old);
+        for stale in [crate::Landed::NotRun("cancelled".into()), crate::Landed::Ran(Ok(same_query))] {
+            landed(app, old, stale);
+            assert_eq!(app.ws.charts.reading.as_ref().unwrap().0, app.ws.charts.next);
+            assert!(app.ws.charts.charts[0].shown.is_none());
+        }
+        landed_all(&mut h);
+        assert!(features(&h, 0).is_some());
+    }
+
     /// A chart saved with another request while its read is under way drops that read's answer
     /// and is read again as it asks now; the charts go on being read after it.
     #[test]
@@ -722,7 +777,7 @@ mod tests {
         // What the read before answers, as `info.chart` words it for a count of the whole layer.
         let stale = json!({"layerId": before.layer, "group": before.group, "statistic": "count", "field": null,
             "scope": "layer", "features": whole, "bars": []});
-        landed(state, crate::Landed::Ran(Ok(stale)));
+        landed(state, state.ws.charts.generation, crate::Landed::Ran(Ok(stale)));
         assert!(h.state().ws.charts.reading.is_none(), "the read before is over");
         assert!(h.state().ws.charts.charts[0].shown.is_none(), "its answer isn't the edited chart's");
         landed_all(&mut h);
@@ -747,7 +802,7 @@ mod tests {
         let mut other = asked.clone();
         other.in_view = true;
         let answer = state.session.run("info.chart", &other.params()).unwrap();
-        landed(state, crate::Landed::Ran(Ok(answer)));
+        landed(state, state.ws.charts.generation, crate::Landed::Ran(Ok(answer)));
         assert!(h.state().ws.charts.reading.is_none(), "the read is over");
         assert!(matches!(h.state().ws.charts.charts[0].shown, Some(Err(_))), "not shown as the chart's");
         h.run_steps(3);
