@@ -226,12 +226,12 @@ pub(crate) fn crs_box(
     // would draw the box once the menu closes.
     let with_globe = !in_menu || crate::crsexplorer::box_is_in_a_menu(salt);
     // The edit and, beside it, the globe that opens the explorer of coordinate systems.
-    let globe_width = if with_globe { 24.0 } else { -3.0 };
+    let (globe_width, gap) = if with_globe { (24.0, 3.0) } else { (0.0, 0.0) };
     let (r, globe) = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             let r = ui.add(
-                egui::TextEdit::singleline(text).id(id.with("edit")).hint_text(hint).desired_width((width - globe_width - 3.0).max(60.0)),
+                egui::TextEdit::singleline(text).id(id.with("edit")).hint_text(hint).desired_width((width - globe_width - gap).max(60.0)),
             );
             if !with_globe {
                 return (r, None);

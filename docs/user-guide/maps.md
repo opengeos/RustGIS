@@ -950,9 +950,9 @@ start-up menus a system taken applies at once; in the analysis environment, **Se
 System** applies it.
 
 The globe button beside a box in a dialog, in the analysis environment or in the graticule and
-start-up menus opens the
-**Coordinate Systems** window, titled with what it sets (such as *Coordinate system of the project*). It searches
-the catalog by name, code, method or place, and lists every system when the search is empty.
+start-up menus opens the **Coordinate Systems** window, titled with what it sets (such as
+*Coordinate system of the project*). It searches the catalog by name, code, method or place, and
+lists every system when the search is empty.
 The list can be narrowed by type (geographic or projected), by registry (EPSG or ESRI) and by
 whether the system's area of use covers the center of the map; that last choice is off when the map
 has no center in longitude and latitude (such as a map of another planet). Each time the window
@@ -970,9 +970,10 @@ projected systems lists no geographic ones and offers no geographic filter, and 
 system it can't take. The window of a box lists the catalog only; the map's own projections (such as
 Robinson or Equal Earth) are in the window that **Coordinate System** opens, below. The window closes
 with the dialog it serves; a menu's box has no dialog, so its window stays until you use it or
-close it. From a menu's box the menu closes and the window's **Use** sets the system at once (the measured grid's, or the projection the map opens in), as the menu's own **Use**
-does, and the window then closes; if the system is refused, a message says why and the window stays
-open to choose another.
+close it. From a menu's box the menu closes and the window's **Use** sets the system at once (the
+measured grid's, or the projection the map opens in), as the menu's own **Use** does, and the window
+then closes; if the system is refused, a message says why and the window stays open to choose
+another.
 
 **View** lays the systems out as one list (**List**), or in groups to browse: **By type** puts
 geographic systems in one group and projected ones in a group for each projection method, and **By
