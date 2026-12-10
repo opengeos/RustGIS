@@ -13451,6 +13451,12 @@ mod tests {
             // degrees hold.
             layer("past", Some(Crs::LonLat), &[(-47.0, -20.0, 1.0), (-42.0, 90.5, 2.0), (-45.0, -18.0, 3.0), (-42.0, -17.0, 4.0)]),
             layer("edges", Some(Crs::LonLat), &[(0.0, -90.0, 1.0), (360.0, 90.0, 2.0), (180.0, 0.0, 3.0)]),
+            // Past in longitude only, either way, and past the south pole.
+            layer(
+                "sides",
+                Some(Crs::LonLat),
+                &[(-47.0, -20.0, 1.0), (400.0, 10.0, 2.0), (-45.0, -18.0, 3.0), (-360.5, 0.0, 4.0), (0.0, -90.5, 5.0), (-42.0, -17.0, 6.0)],
+            ),
         ]));
         let refusal = |past: usize, of: usize, name: &str| {
             format!(
@@ -13471,6 +13477,8 @@ mod tests {
             }
             let p = serde_json::json!({"input": "past", "field": "v", "pixelSize": 1});
             assert_eq!(crate::run(tool, &m, &p).err(), Some(refusal(1, 4, "past")), "{tool}: past");
+            let p = serde_json::json!({"input": "sides", "field": "v", "pixelSize": 1});
+            assert_eq!(crate::run(tool, &m, &p).err(), Some(refusal(3, 6, "sides")), "{tool}: sides");
             // Points in degrees still make their grid around them, with nothing said.
             let p = serde_json::json!({"input": "edges", "field": "v", "pixelSize": 10});
             let r = crate::run(tool, &m, &p).unwrap_or_else(|e| panic!("{tool}: edges: {e}"));
