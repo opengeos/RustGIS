@@ -636,7 +636,8 @@ pub(crate) fn levels_past_memory(name: &str, n: usize) {
         format!("{name}\0levels memory"),
         LossCode::ApproximatedLevels,
         format!(
-            "{name}: {n} of its features are drawn a feature at a time, not in symbol levels, as a frame holds only as many waiting as memory allows; filter or clip the layer to fewer features to draw them all in levels"
+            "{name}: {n} of its features {} drawn a feature at a time, not in symbol levels, as a frame holds only as many waiting as memory allows; filter or clip the layer to fewer features to draw them all in levels",
+            if n == 1 { "is" } else { "are" }
         ),
     );
 }

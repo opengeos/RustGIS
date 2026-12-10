@@ -20225,7 +20225,7 @@ mod tests {
         let notes = approximations::take();
         assert!(
             notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)
-                && n.contains("1 of its features are drawn a feature at a time")),
+                && n.contains("1 of its features is drawn a feature at a time")),
             "{notes:?}"
         );
         // Levels set by hand: the core at level 0 and the halo at 1 bury both cores.
