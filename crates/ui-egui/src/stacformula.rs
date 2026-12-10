@@ -240,8 +240,10 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
                         });
                         // Only the saved formula the fields show: a typed name alone deletes nothing.
                         // As stored (a hand-edited entry may have spaces around it), or as the fields trim it.
-                        let known =
-                            list.iter().find(|(n, f)| (*n == d.name && *f == d.text) || (*n == d.name.trim() && f == d.text.trim()));
+                        let known = list
+                            .iter()
+                            .find(|(n, f)| *n == d.name && *f == d.text)
+                            .or_else(|| list.iter().find(|(n, f)| *n == d.name.trim() && f == d.text.trim()));
                         if ui
                             .add_enabled(known.is_some(), egui::Button::new(tl!("Delete")))
                             .on_hover_text(tl!("Forget this saved formula"))
