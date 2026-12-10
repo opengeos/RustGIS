@@ -65,7 +65,9 @@ enum DragKind {
     Shape {
         layer: u32,
         row: usize,
-        origin: Pos2,
+        /// The place on the map that was grabbed: the press follows it when the view moves under
+        /// the drag (the arrow keys), and the move starts from it.
+        from: Coord,
         /// The project and the map it was grabbed in: another one shown drops the drag.
         scene: (u64, usize),
     },
@@ -810,7 +812,7 @@ impl MapView {
         self.sketch_class = None;
         self.sketch_done = false;
         self.sketch_full_said = false;
-        if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::SelectLasso | DragKind::SelectRadius)) {
+        if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::SelectLasso | DragKind::SelectRadius | DragKind::Shape { .. })) {
             self.drag = None;
         }
         self.selection_gesture = None;
@@ -3558,11 +3560,12 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         // A plugin waiting for a box keeps the drag, as it does over a text.
         let shape = (grabbed.is_none() && plain_grab && !touch && !crate::pluginpanel::picks_box(app))
             .then(|| shape_graphic_at(app, rect, origin))
-            .flatten();
+            .flatten()
+            .and_then(|(layer, row)| Some((layer, row, screen_to_lonlat(app, rect, origin)?)));
         let kind = if let Some((layer, row)) = grabbed {
             DragKind::Text { layer, row, origin }
-        } else if let Some((layer, row)) = shape {
-            DragKind::Shape { layer, row, origin, scene: (app.session.opened, app.session.project.active_map) }
+        } else if let Some((layer, row, from)) = shape {
+            DragKind::Shape { layer, row, from, scene: (app.session.opened, app.session.project.active_map) }
         } else if let Some(l) = label
             && let Some((layer, feature, class)) = l.collide.source
             && let Some(class) = label_class_name(app, layer, class)
@@ -3690,12 +3693,16 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // A dragged shape shows where it will land, moved on the screen as the pointer moves; it is moved
     // there, as one undo step, on release. A move the engine refuses (a place the map doesn't show)
     // is said.
-    if let Some((_, DragKind::Shape { layer, row, origin, scene })) = app.map.drag {
+    if let Some((_, DragKind::Shape { layer, row, from, scene })) = app.map.drag {
         // Dropped where it was when what was grabbed is no longer what is selected (an undo, another
         // map or project, a click elsewhere) or the tool is no longer one that grabs it.
+        // Where the grab is now on the screen: the view may have moved under the drag (the arrow
+        // keys), and the grab with it; off the screen (round the globe) it is let go.
+        let grab = lonlat_to_screen(app, rect, from);
         if only_selected(app.session.map()) != Some((layer, row))
             || scene != (app.session.opened, app.session.project.active_map)
             || !matches!(app.session.tool, Tool::Explore | Tool::Select)
+            || grab.is_none()
         {
             app.map.drag = None;
             return;
@@ -3703,7 +3710,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         let end = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
         if resp.drag_stopped() {
             app.map.drag = None;
-            let places = end.and_then(|end| screen_to_lonlat(app, rect, origin).zip(screen_to_lonlat(app, rect, end)));
+            let places = end.and_then(|end| screen_to_lonlat(app, rect, end)).map(|to| (from, to));
             // (With no pointer position at all, a release the window never saw, there is nothing to say.)
             if places.is_none() && end.is_some() {
                 // Past the globe's edge or over a tilted map's sky there is no place to move it to.
@@ -3711,10 +3718,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             }
             if let Some((from, to)) = places
                 && from != to
-                && let Err(e) =
-                    app.run("graphics.edit", json!({"layer": layer, "row": row, "move": {"from": [from.x, from.y], "to": [to.x, to.y]}}))
             {
-                app.session.notify(e, true);
+                // (A refusal is said by the run itself.)
+                let _ =
+                    app.run("graphics.edit", json!({"layer": layer, "row": row, "move": {"from": [from.x, from.y], "to": [to.x, to.y]}}));
             }
             return;
         }
@@ -3726,7 +3733,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 .layer(layer)
                 .and_then(|l| l.dataset.features.geometry(row).map(|g| shape_on_screen(app, rect, &l.dataset, g)))
                 .unwrap_or_default();
-            let by = end - origin;
+            let by = end - grab.unwrap_or(end);
             let painter =
                 ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("shape_drag"))).with_clip_rect(rect);
             let stroke = Stroke::new(2.0, t.accent);

@@ -6167,6 +6167,76 @@ fn a_shape_drag_whose_project_changed_moves_nothing() {
     assert_eq!(h.state().session.map().camera.center, camera, "the grab happened (a drag that missed would have panned)");
 }
 
+/// The view moving under a drag (the arrow keys) takes the grab with it: the place pressed is the
+/// one that ends under the pointer.
+#[test]
+fn a_shape_drag_follows_the_place_grabbed_when_the_view_moves() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, c) = (rectangle_west(&h, shape), {
+        let map = h.state().session.map();
+        map.to_lonlat(map.camera.center).unwrap()
+    });
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let end = centre + egui::vec2(80.0, 0.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(end));
+    h.step();
+    h.state_mut().session.map_mut().camera.center.x += 3.0e5;
+    h.run_steps(2);
+    h.input_mut().events.push(button(end, false));
+    h.step();
+    h.step();
+    let moved = rectangle_west(&h, shape) - before;
+    assert!(moved != 0.0, "the shape moved");
+    let landed = h.state().lonlat_to_screen(c.x + moved, c.y).unwrap();
+    assert!((landed.x - end.x).abs() < 2.0, "the place grabbed ends under the pointer: {landed:?} not {end:?}");
+}
+
+/// A tool chosen and left again during a drag does not bring the old drag back.
+#[test]
+fn a_shape_drag_does_not_outlive_a_tool_change() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let before = rectangle_west(&h, shape);
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(80.0, 0.0)));
+    h.step();
+    h.state_mut().run("tool.set", json!({"tool": "measure"})).unwrap();
+    h.state_mut().run("tool.set", json!({"tool": "explore"})).unwrap();
+    h.input_mut().events.push(button(centre + egui::vec2(80.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before);
+}
+
+/// A move the engine refuses is said once, by the run, not again by the drag.
+#[test]
+fn a_shape_move_the_engine_refuses_is_said_once() {
+    let mut h = harness();
+    h.step();
+    // A graphic stored across the edge of a world drawn once: any move of it is refused.
+    h.state_mut().run("map.projection", json!({"type": "ESRI:54030"})).unwrap();
+    let r = h.state_mut().run("graphics.add", json!({"shape": "rectangle", "points": [[178.0, 10.0], [182.0, 14.0]]})).unwrap();
+    let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+    h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
+    h.state_mut().run("map.zoomToExtent", json!({"extent": [170, 5, 180, 20]})).unwrap();
+    h.run_steps(3);
+    let grab = h.state().lonlat_to_screen(179.0, 12.0).unwrap();
+    let (before, mark) = (rectangle_west(&h, at), h.state().session.notice_mark());
+    drag_map(&mut h, grab, grab + egui::vec2(-30.0, 0.0));
+    let errors: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).collect();
+    assert_eq!(rectangle_west(&h, at), before, "the refused move leaves the shape");
+    assert_eq!(errors.len(), 1, "said once: {errors:?}");
+}
+
 /// The text of the one text graphic selected, if that is what is selected.
 fn selected_text(h: &egui_kittest::Harness<'_, RustGisApp>) -> Option<String> {
     use rustgis_ui_egui::rustgis_engine::map::graphics;
