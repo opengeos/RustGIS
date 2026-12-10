@@ -34,5 +34,5 @@ fn a_plugin_tool_takes_a_folder_and_a_new_file_as_paths() {
     let batch = r#"gp.batch={"tool":"plugin:conv/c","inputs":["Cities","Countries"],"params":{"models":"models","out":"result.gpkg"}}"#;
     let out = command(&dir, &["run", "--plugin", "conv", "--sample", "--cmd", batch]).output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && said.contains("writes a file"), "{said}");
+    assert!(!out.status.success() && said.contains("every item of a batch"), "{said}");
 }
