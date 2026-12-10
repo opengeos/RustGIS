@@ -531,13 +531,15 @@ A WFS 1.0 service reads its box in the feature type's own coordinate system, so 
 the whole layer, as is an area across the antimeridian; a note says so. When a whole layer takes
 longer than `service.add` waits (a minute for its features), the layer isn't added, even when
 some of its pages were read: the error says how many features were, when any were, and suggests
-`"bbox"` (and, for an ArcGIS feature layer added without one, `"where"`). A WFS whose request
-for its total is the one the minute cuts short keeps the features read, with a notice that they
-may be incomplete:
+`"bbox"` when none was given and, for an ArcGIS feature layer asked for without a `"where"`
+clause, `"where"`:
 
 ```sh
 rustgis-cli run --cmd 'service.add={"url":"https://geoservicos.ibge.gov.br/geoserver/wfs","layer":"CGMAT:qg_2024_030_munic","bbox":[-45.99,-10.93,-40.37,-2.74]}'
 ```
+
+A WFS whose request for its total is the one the minute cuts short keeps the features read, with
+a notice that they may be incomplete.
 
 The layer holds the features of the area it was added for: moving the map doesn't ask for more.
 

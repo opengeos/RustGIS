@@ -857,8 +857,8 @@ fn download_layer_with(
         _ => None,
     };
     let mut previous: Option<address::Origin> = None;
-    // How many features were read when the last fetch after the first features ran out of the
-    // command's wait (#4169): a read that ends there was cut short by it.
+    // How many features were read when the last fetch past the description read before the
+    // features ran out of the command's wait (#4169): a read that ends there was cut short by it.
     let mut timed_out = None;
     let (downloaded, note) = loop {
         let pages = match step {
@@ -872,8 +872,9 @@ fn download_layer_with(
         let before_features = describing && pages.read() == 0;
         let allowed = previous.as_ref().map_or_else(|| address::check(pages.next_url(), None), |origin| origin.check(pages.next_url()));
         // Whether this fetch has all the wait the command has left (not a page's or a description's
-        // shorter one): its timeout is then the command's.
-        let mut whole_wait = true;
+        // shorter one): its timeout is then the command's. Not set for an address refused before
+        // any fetch, whatever its text says.
+        let mut whole_wait = false;
         let answer = allowed.and_then(|()| {
             let left_to_wait = until.saturating_duration_since(std::time::Instant::now());
             // A description gets a short wait. On timeout WFS keeps the rows already read;
@@ -904,7 +905,7 @@ fn download_layer_with(
             Ok(page)
         });
         // Not a WFS's request for its total (`RESULTTYPE=hits`): its features may all be read.
-        let counting = pages.next_url().to_ascii_lowercase().contains("resulttype=hits");
+        let counting = pages.counting();
         if !before_features {
             timed_out = answer.as_ref().err().filter(|e| whole_wait && !counting && timed_out_error(e)).map(|_| pages.read());
         }
@@ -949,10 +950,13 @@ thread_local! {
 /// Whether a fetch's error `e` is a timeout: the wait run out before it was asked for
 /// ([`PAGES_TIMED_OUT`](rustgis_data::diagnostics::fetch_reason::PAGES_TIMED_OUT), "the pages
 /// timed out"), or its answer not in time. A refusal (an HTTP status, the address it may be
-/// prefixed with set aside) isn't one, whatever its text says.
+/// prefixed with set aside, or an address refused for where it reaches) isn't one, whatever its
+/// text says.
 #[cfg(not(target_arch = "wasm32"))]
 fn timed_out_error(e: &str) -> bool {
-    refusal_status(e).is_none() && (e.contains("timeout") || e.contains("timed out"))
+    refusal_status(e).is_none()
+        && !crate::render::rustgis_tiles::address::is_refusal(e)
+        && (e.contains("timeout") || e.contains("timed out"))
 }
 
 /// Why the features of a layer whose reading the wait cut short, after `read` features, aren't
@@ -2644,17 +2648,33 @@ mod tests {
     /// An OGC API Features layer whose next page runs out of the command's wait isn't used, the
     /// features read counted (#4169); one whose next page is refused keeps them, with its notice,
     /// as before. (A `next` page has no shorter wait of its own: its fetch has all that's left.)
+    /// A next link that only says `resulttype=hits` is still a feature page; a next address
+    /// refused, before its fetch or by it, isn't a timeout, though its text says "timeout".
     #[test]
     fn a_next_page_the_wait_ends_is_refused_and_a_refused_one_keeps_the_read() {
         use crate::render::rustgis_tiles::{address::Origin, cache::Fetched};
         let root = "https://ogc.example.invalid/collections/a/items?limit=1";
-        for (second, refused) in [("timeout: global", true), ("http status: 500", false)] {
+        let next = "https://ogc.example.invalid/collections/a/items?offset=1";
+        let hits = "https://ogc.example.invalid/collections/a/items?offset=1&other_resulttype=hits";
+        let local = "http://127.0.0.1/timeout/collections/a/items?offset=1";
+        let resolved = "https://ogc.example.invalid/timeout/items?offset=1";
+        let resolved_refusal =
+            "https://ogc.example.invalid/timeout/items?offset=1: the name resolves to this computer or the local network";
+        for (link, second, refused) in [
+            (next, "timeout: global", true),
+            (hits, "timeout: global", true),
+            (next, "http status: 500", false),
+            (local, "fetched", false),
+            (resolved, resolved_refusal, false),
+        ] {
             let mut s = Session::new(crate::Project::default());
+            let mut asked = Vec::new();
             let result = download_layer_with(&mut s, "a", root, 65536, false, |url, _, _, ceiling| {
                 if url != root {
+                    asked.push(url.to_string());
                     return Err(second.to_string());
                 }
-                let body = json!({"type": "FeatureCollection", "links": [{"rel": "next", "href": "https://ogc.example.invalid/collections/a/items?offset=1"}],
+                let body = json!({"type": "FeatureCollection", "links": [{"rel": "next", "href": link}],
                     "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [0, 0]}, "properties": {}}]});
                 Ok(Fetched {
                     validators: Default::default(),
@@ -2670,6 +2690,10 @@ mod tests {
                 let doc: Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(doc["features"].as_array().map(Vec::len), Some(1));
                 assert!(s.notices_since(0).iter().any(|n| n.text.starts_with("a: ")), "{:?}", s.notices_since(0));
+            }
+            // The local address is refused before it is fetched.
+            if link == local {
+                assert!(asked.is_empty(), "{asked:?}");
             }
         }
     }
