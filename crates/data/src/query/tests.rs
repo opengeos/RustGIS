@@ -1051,6 +1051,12 @@ fn text_equality_ignores_the_case_of_letters_past_ascii() {
     assert_eq!(select("name = 'οδος'", &d).unwrap(), vec![4]);
     assert_eq!(select("name IN ('οδος')", &d).unwrap(), vec![4]);
     assert_eq!(select("name BETWEEN 'οδος' AND 'οδος'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name LIKE 'οδοσ'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name LIKE 'οδος'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name LIKE '%Σ'", &d).unwrap(), vec![4]);
+    // So is a letter variant: ſ is s, as in `CaseFolding.txt`.
+    assert_eq!(select("name = 'ſão paulo'", &d).unwrap(), vec![0]);
+    assert_eq!(select("name LIKE 'ſão%'", &d).unwrap(), vec![0]);
     // Different letters stay different.
     assert_eq!(select("name = 'Sao Paulo'", &d).unwrap(), Vec::<usize>::new());
 }

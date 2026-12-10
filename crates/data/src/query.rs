@@ -111,8 +111,8 @@ pub enum Op {
     Ge,
 }
 
-/// Pre-lowercased `LIKE` pattern kept on [`Expr::Like`] so row evaluation avoids re-allocating
-/// and re-lowercasing the constant pattern on every row.
+/// Pre-folded `LIKE` pattern kept on [`Expr::Like`] so row evaluation avoids re-allocating
+/// and re-folding the constant pattern on every row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LikePattern {
     kind: CompiledLike,
@@ -122,7 +122,7 @@ pub struct LikePattern {
 enum CompiledLike {
     /// Pure ASCII pattern, already lowercased to ASCII bytes.
     Ascii(Vec<u8>),
-    /// Pattern containing non-ASCII characters, already lowercased to `char`s.
+    /// Pattern containing non-ASCII characters, already folded to `char`s ([`crate::value::fold_case`]).
     Unicode(Vec<char>),
 }
 
@@ -131,7 +131,7 @@ impl LikePattern {
         let kind = if pat.is_ascii() {
             CompiledLike::Ascii(pat.bytes().map(|b| b.to_ascii_lowercase()).collect())
         } else {
-            CompiledLike::Unicode(pat.to_lowercase().chars().collect())
+            CompiledLike::Unicode(pat.chars().flat_map(crate::value::fold_case).collect())
         };
         Self { kind }
     }
@@ -1773,11 +1773,11 @@ fn like_within_compiled(text: &str, pat: &LikePattern, budget: &Cell<usize>) -> 
     let m = match &pat.kind {
         CompiledLike::Ascii(p) if text.is_ascii() => like_steps_ascii::<true>(text.as_bytes(), p, &mut left),
         CompiledLike::Ascii(p) => {
-            let t: Vec<char> = text.to_lowercase().chars().collect();
+            let t: Vec<char> = text.chars().flat_map(crate::value::fold_case).collect();
             like_steps_chars(&t, p, &mut left)
         }
         CompiledLike::Unicode(p) => {
-            let t: Vec<char> = text.to_lowercase().chars().collect();
+            let t: Vec<char> = text.chars().flat_map(crate::value::fold_case).collect();
             like_steps_chars(&t, p, &mut left)
         }
     };
@@ -1790,8 +1790,8 @@ fn like_steps(text: &str, pat: &str, left: &mut usize) -> Option<bool> {
     if text.is_ascii() && pat.is_ascii() {
         return like_steps_ascii::<false>(text.as_bytes(), pat.as_bytes(), left);
     }
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    let p: Vec<char> = pat.to_lowercase().chars().collect();
+    let t: Vec<char> = text.chars().flat_map(crate::value::fold_case).collect();
+    let p: Vec<char> = pat.chars().flat_map(crate::value::fold_case).collect();
     like_steps_chars(&t, &p, left)
 }
 
