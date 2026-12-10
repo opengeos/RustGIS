@@ -160,16 +160,18 @@ fn columns_for_another_reader_are_refused() {
     assert!(s.map().layers.is_empty());
 }
 
-/// The desktop app's read ahead of a copied file (a download, an upload, `open_read`) leaves a
-/// file with `columns` unread, as it would come without them, unsaid; the command then reads the
-/// same bytes with them (here without a read ahead, which ends in the same `add_source_read`).
+/// The desktop app's read ahead of a copied file (a download, an upload, `open_read`) reads it
+/// with its `columns`, off the frame as without them; one read in place is left to the command.
+/// The command reads the same bytes with them too (here without a read ahead, which ends in the
+/// same `add_source_read`).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_file_with_columns_is_not_read_ahead_without_them() {
+fn a_file_with_columns_is_read_ahead_with_them() {
     let bytes = std::sync::Arc::new(nested_geoparquet());
     let read = |p: serde_json::Value| crate::cmd::layer::open_read("addresses.parquet", bytes.clone(), None, &p).unwrap().1;
-    assert!(read(json!({"stream": false})).is_some());
-    assert!(read(json!({"stream": false, "columns": ["names.primary"]})).is_none());
+    let (ds, _) = read(json!({"stream": false, "columns": ["names.primary", "address_levels"]})).unwrap().unwrap();
+    read_as_asked(&ds);
+    assert!(read(json!({"stream": true, "columns": ["names.primary"]})).is_none());
     // The command reads them from the same bytes.
     let mut s = Session::new(Project::default());
     use base64::Engine;
@@ -194,6 +196,8 @@ fn columns_for_a_table_by_address_or_overtures_tiles_are_refused() {
     s.landed_reads.push((42, Box::new((table.clone(), rustgis_data::ReadReport::default()))));
     let e = s.run("layer.addDownload", &json!({"id": 42, "url": format!("{base}/t.parquet"), "columns": ["n"]})).unwrap_err();
     assert!(e.contains("\"columns\" reads nested columns of a GeoParquet file only"), "{e}");
+    // Its rows aren't kept for a download that won't land.
+    assert!(s.landed_reads.is_empty());
     let e = s.run("overture.add", &json!({"theme": "addresses", "tiles": true, "columns": ["names"]})).unwrap_err();
     assert!(e.contains("\"columns\" is for the features in view"), "{e}");
     assert!(s.map().layers.is_empty() && s.map().tiles.is_empty());

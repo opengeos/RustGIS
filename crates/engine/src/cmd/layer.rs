@@ -3026,8 +3026,9 @@ pub(crate) type OpenedRead =
 
 /// The Parquet file `name` holds in `bytes`, opened, and read as [`add_source_read`] reads it: a
 /// standalone table whole, with the columns `fields` names; a GeoParquet whole unless it is read
-/// in place (`stream`, or by its count). A GeoParquet with `fields`, and a file with `columns`
-/// (`p`'s, #3889), are left to the command, which reads them or refuses them.
+/// in place (`stream`, or by its count), with its `columns` (`p`'s, #3889). A GeoParquet with
+/// `fields`, and a file with `columns` read in place or that has none to read, are left to the
+/// command, which reads them or refuses them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_read(
     name: &str,
@@ -3037,13 +3038,18 @@ pub(crate) fn open_read(
 ) -> rustgis_data::Result<OpenedRead> {
     use rustgis_data::source;
     let mut src = source::open_shared(name, bytes, None)?;
-    let info = src.info();
-    let columns = p.get("columns").is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|c| !c.is_empty()));
-    let whole = if columns {
+    let table = src.info().format == source::parquet::TABLE_FORMAT;
+    let copy = fields.is_none() && !b(p, "stream").unwrap_or(streams_by_count(src.info().count));
+    let asked = p.get("columns").is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|c| !c.is_empty()));
+    // A copied GeoParquet is read with its `columns` here, off the frame as without them (#3889).
+    // One read in place, a file that has none to read, or `columns` that isn't a list of paths is
+    // left to the command, which reads them or says why not.
+    let mut with_columns = || copy && !table && chosen_columns(p).ok().flatten().is_some_and(|c| src.read_columns(&c));
+    let whole = if asked && !with_columns() {
         None
-    } else if info.format == source::parquet::TABLE_FORMAT {
+    } else if table {
         Some(keep_chosen(src.as_mut(), fields).and_then(|()| source::materialize(src.as_ref())))
-    } else if fields.is_none() && !b(p, "stream").unwrap_or(streams_by_count(info.count)) {
+    } else if copy {
         Some(source::materialize(src.as_ref()))
     } else {
         None
@@ -8636,11 +8642,13 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(i) = s.landed_reads.iter().position(|(d, _)| *d == id) {
         // Rows read off the frame (a Parquet table by range, a service's pages): no nested
         // columns to read, so `"columns"` is refused rather than left unread (#3889).
-        if chosen_columns(p)?.is_some_and(|c| !c.is_empty()) {
+        let columns = chosen_columns(p)?.is_some_and(|c| !c.is_empty());
+        // Refused, the rows aren't kept for a download that won't land.
+        let (_, read) = s.landed_reads.remove(i);
+        if columns {
             return Err(format!("{}: {ONLY_GEOPARQUET_COLUMNS}", crate::sources::address_in_message(&url)));
         }
         dbf_encoding_ignored(s, encoding.as_deref());
-        let (_, read) = s.landed_reads.remove(i);
         let r = add_read(s, p, *read, b(p, "zoom"))?;
         return added_download(s, p, r, service || coverage, &url);
     }

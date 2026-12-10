@@ -3317,7 +3317,7 @@ fn command_uses_parquet_columns(id: &str, params: &Value) -> bool {
     match id {
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_parquet_columns)),
         "layer.addData" | "layer.addDataBytes" | "layer.addUrl" | "layer.addDownload" => asked(),
-        "overture.add" if params.get("tiles").and_then(Value::as_bool) == Some(true) => false,
+        "overture.add" if params.get("tiles").and_then(crate::cmd::bool_value) == Some(true) => false,
         "overture.add" if params.get("columns").is_some_and(|c| !c.is_null()) => asked(),
         "overture.add" => {
             let text = |key| params.get(key).and_then(Value::as_str);
@@ -4575,6 +4575,8 @@ mod tests {
             (&[], "overture.add", json!({"theme": "addresses", "columns": []})),
             (&[], "overture.add", json!({"theme": "buildings"})),
             (&[], "overture.add", json!({"theme": "addresses", "tiles": true})),
+            (&[], "overture.add", json!({"theme": "addresses", "tiles": "true"})),
+            (&[], "overture.add", json!({"theme": "addresses", "tiles": 1})),
             (&["dggs-system"], "a5Grid", json!({"system": "H3"})),
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
