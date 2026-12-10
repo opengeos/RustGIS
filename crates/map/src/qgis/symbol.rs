@@ -391,8 +391,13 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
     // layer that crosses the cap keeps its first fills but not its colour, unless no layer before
     // it set one). Outlines aren't fills, so every layer's outline still counts.
     let mut kept = fill;
-    // Drawn in levels: the pass of the layer that drew its outline last.
-    let mut outline_pass = None;
+    // Drawn in levels: the pass of the layer that drew its outline last, and of the last one that
+    // shows (or an expression may show).
+    let (mut outline_pass, mut shown_pass) = (None, None);
+    let shows = |l: Node, stroke: Option<Rgba>, width: f32| {
+        let by = |name: &str| active_properties_in(l, "data_defined_properties").iter().any(|(n, _)| *n == name);
+        (stroke.is_some_and(|c| c.a() > 0) || by("outlineColor")) && (width > 0.0 || by("outlineWidth"))
+    };
     for (l, p) in layers {
         if stack.len() <= crate::fills::MAX_FILLS {
             kept = fill;
@@ -428,22 +433,22 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                     }
                 });
                 if prop(p, "outline_style") != Some("no") {
-                    outline_at(&mut outline_pass, pass, layer, report);
                     if dashed(prop(p, "outline_style")) {
                         report.approximated(layer, "dashed polygon outlines, drawn solid");
                     }
                     stroke = prop(p, "outline_color").and_then(color).or(stroke);
                     width = size(p, "outline_width", reference, layer, report).unwrap_or(0.26 * 96.0 / 25.4);
+                    outline_at(&mut outline_pass, &mut shown_pass, pass, shows(*l, stroke, width), layer, report);
                 }
             }
             "SimpleLine" => {
                 if prop(p, "line_style") != Some("no") {
-                    outline_at(&mut outline_pass, pass, layer, report);
                     if dashed(prop(p, "line_style")) || prop(p, "use_custom_dash") == Some("1") {
                         report.approximated(layer, "dashed polygon outlines, drawn solid");
                     }
                     stroke = prop(p, "line_color").and_then(color).or(stroke);
                     width = size(p, "line_width", reference, layer, report).unwrap_or(width);
+                    outline_at(&mut outline_pass, &mut shown_pass, pass, shows(*l, stroke, width), layer, report);
                 }
             }
             class @ ("GradientFill" | "ShapeburstFill") => {
@@ -563,9 +568,13 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
 }
 
 /// A polygon outline drawn at `pass` (in levels), over any before it: RustGIS draws one outline,
-/// the last, so one before it at another level is said.
-fn outline_at(outline_pass: &mut Option<u8>, pass: Option<u8>, layer: &str, report: &mut Report) {
-    if let (Some(had), Some(now)) = (*outline_pass, pass)
+/// the last, so one before it that `shows` at another level is said.
+fn outline_at(outline_pass: &mut Option<u8>, shown_pass: &mut Option<u8>, pass: Option<u8>, shows: bool, layer: &str, report: &mut Report) {
+    *outline_pass = pass;
+    if !shows {
+        return;
+    }
+    if let (Some(had), Some(now)) = (*shown_pass, pass)
         && had != now
     {
         report.lost(
@@ -575,7 +584,7 @@ fn outline_at(outline_pass: &mut Option<u8>, pass: Option<u8>, layer: &str, repo
             "polygon outlines at different symbol levels in one symbol: drawn once, at the last one's level",
         );
     }
-    *outline_pass = pass;
+    *shown_pass = pass;
 }
 
 /// A gradient fill's (or a shapeburst fill's, `burst`) first colour and the rest of it: its two

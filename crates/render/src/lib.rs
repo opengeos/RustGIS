@@ -7310,6 +7310,11 @@ fn render_frame_attempt(
                             && (ctx.splat(dest, e, g, &splat_sym)
                                 || (!gpu && direct && fills.is_empty() && ctx.small_polygon(dest, e, g, &sym)))
                         {
+                            // (A polygon here in a layer drawing fills in levels found no room to
+                            // wait: drawn now, counted as the others past the room are.)
+                            if fill_levels && matches!(g, Geometry::Polygon(_)) {
+                                levels_past.set(levels_past.get() + 1);
+                            }
                             continue;
                         }
                         // A point's marks (sized with an expression's size), or its marker turned by a
@@ -7412,11 +7417,22 @@ fn render_frame_attempt(
                             } else {
                                 let here: Vec<rustgis_map::fills::FillLayer> =
                                     fills.iter().enumerate().filter(|(i, fl)| fl.level_at(*i) == level).map(|(_, fl)| *fl).collect();
-                                // (Pictures keep their path: a tint has no colour of theirs.)
-                                let pictures = rustgis_map::fills::fills_have_pictures(&here, |_| true);
-                                if !here.is_empty()
-                                    && (pictures || !splat(ctx, dest, &Symbol { fill: pattern_fill::tint(&here, sym.fill), ..bare }))
+                                // Pictures keep their path (a tint has no colour of theirs); the
+                                // level's other fills are still blended in under a pixel, where
+                                // none of them lies over a picture.
+                                let picture = |fl: &rustgis_map::fills::FillLayer| {
+                                    rustgis_map::fills::fills_have_pictures(std::slice::from_ref(fl), |_| true)
+                                };
+                                let (pictures, rest): (Vec<_>, Vec<_>) = here.iter().copied().partition(|fl| picture(fl));
+                                let in_order = !here.iter().skip_while(|fl| !picture(fl)).any(|fl| !picture(fl));
+                                if in_order
+                                    && !rest.is_empty()
+                                    && splat(ctx, dest, &Symbol { fill: pattern_fill::tint(&rest, sym.fill), ..bare })
                                 {
+                                    if !pictures.is_empty() {
+                                        ctx.filled(dest, polys, &bare, &pictures);
+                                    }
+                                } else if !here.is_empty() {
                                     ctx.filled(dest, polys, &bare, &here);
                                 }
                             }
@@ -19958,6 +19974,7 @@ mod tests {
         l.renderer = rustgis_map::Renderer::Single(symbol);
         l.stroke_levels = true;
         l.fill_layers = small.layer(tiny).unwrap().fill_layers.clone();
+        approximations::take();
         LEVEL_LIMIT.with(|c| c.set(Some(1)));
         let r = render(&mut two, &view);
         LEVEL_LIMIT.with(|c| c.set(None));
@@ -19965,6 +19982,27 @@ mod tests {
         let sides =
             |left: bool| (0..20u32).any(|y| (0..20u32).any(|x| (x < 10) == left && r.pixmap.pixel(x, y).is_some_and(|p| p.green() < 255)));
         assert!(sides(true) && sides(false), "both specks shown");
+        // The one drawn at once is said, as any past the room is.
+        let notes = approximations::take();
+        assert!(notes.iter().any(|n| n.contains("1 of its features is drawn a feature at a time")), "{notes:?}");
+        // A picture fill at a solid fill's level keeps its path; the solid is still blended in.
+        let l = small.layer_mut(tiny).unwrap();
+        let dots = FillPattern::Dots {
+            marker: rustgis_map::Marker::Picture(rustgis_map::Picture::new(&picture_png())),
+            size: 3.0,
+            outline: None,
+            outline_width: 0.0,
+            spacing: [8.0, 8.0],
+            displacement: [0.0, 0.0],
+            offset: [0.0, 0.0],
+        };
+        l.fill_layers = vec![
+            FillLayer { level: Some(0), color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid },
+            FillLayer { level: Some(0), color: None, pattern: dots },
+        ];
+        let r = render(&mut small, &view).unwrap();
+        let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
+        assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck of red: {specks:?}");
     }
 
     #[test]
