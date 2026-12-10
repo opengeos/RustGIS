@@ -555,6 +555,7 @@ mod tests {
         let mut text = String::new();
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(600.0, 400.0)).build_ui(move |ui| {
             let t = Tokens::get(ui.ctx());
+            crs_box(ui, "outside", &mut String::new(), &[], &[], Offer::All, 200.0, "hint", &t);
             egui::containers::menu::MenuButton::new("Open menu").ui(ui, |ui| {
                 crs_box(ui, "someNewMenuBox", &mut text, &[], &[], Offer::All, 200.0, "hint", &t);
             });
@@ -562,7 +563,11 @@ mod tests {
         h.run_steps(3);
         h.get_by_label("Open menu").click();
         h.run_steps(4);
-        assert!(h.query_by_label("Browse coordinate systems").is_none());
+        assert_eq!(
+            h.query_all_by_label("Browse coordinate systems").count(),
+            1,
+            "the box outside the menu keeps its globe and the menu box the explorer doesn't know has none"
+        );
     }
 
     /// A box lists the favourites it is given, with no window drawn beside it.
