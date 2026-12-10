@@ -9331,9 +9331,6 @@ fn shapefile_parts_within(
     let (mut shp, mut shx, mut dbf) = (limit.watched_buffer(&shp_room), limit.watched_buffer(&shx_room), limit.buffer());
     let mut left_out = 0;
     let mut written = 0;
-    // The record, field and text of each number a kept float column holds only in exponent
-    // notation, which `dbase` doesn't write: put in its cell once the table is written.
-    let mut exponents = Vec::new();
     {
         let mut shapes = shapefile::ShapeWriter::with_shx(&mut shp, &mut shx);
         let mut table = table.build_with_dest(&mut dbf);
@@ -9357,10 +9354,6 @@ fn shapefile_parts_within(
             if write_shape(&mut shapes, f.geometry(), ds.geometry_type, multi_points)? {
                 let record = shapefile_record(f, &ds.fields, &names, &specs, style);
                 table.write_record(&record).map_err(shapefile_error)?;
-                for (k, (field, spec)) in ds.fields.iter().zip(&specs).enumerate().filter(|(_, (_, spec))| spec.ty == b'F') {
-                    let (d, width) = (usize::from(spec.decimals), usize::from(spec.len));
-                    exponents.extend(dbf_float_exponent(f.value(k), field.ty, d, width).map(|text| (written, k, text)));
-                }
                 written += 1;
             } else {
                 left_out += 1;
@@ -9386,12 +9379,15 @@ fn shapefile_parts_within(
             }
         }
     }
-    if !exponents.is_empty() {
-        // Each cell right-aligned, as numbers are: after the header, each record's deletion flag
-        // and the columns before it.
-        let le16 =
-            |at: usize| dbf.get(at..at + 2).and_then(|b| <[u8; 2]>::try_from(b).ok()).map_or(0, |b| usize::from(u16::from_le_bytes(b)));
-        let (header, stride) = (le16(8), le16(10));
+    if specs.iter().any(|spec| spec.ty == b'F') {
+        // A number a kept float column holds only in exponent notation, which `dbase` doesn't
+        // write, goes into its cell now, right-aligned as numbers are: after the header, its
+        // record's deletion flag and the columns before it. The records are the features
+        // `write_shape` kept, counted again rather than held, so nothing is kept per cell.
+        let le16 = |at: usize| dbf.get(at..at + 2).and_then(|b| <[u8; 2]>::try_from(b).ok()).map(|b| usize::from(u16::from_le_bytes(b)));
+        let (Some(header), Some(stride)) = (le16(8), le16(10)) else {
+            return Err(shapefile_error("the written table has no header"));
+        };
         let starts: Vec<usize> = specs
             .iter()
             .scan(1usize, |at, spec| {
@@ -9400,12 +9396,17 @@ fn shapefile_parts_within(
                 Some(start)
             })
             .collect();
-        for (record, k, text) in exponents {
-            let (Some(start), Some(spec)) = (starts.get(k), specs.get(k)) else { continue };
-            let width = usize::from(spec.len);
-            let at = header + record * stride + start;
-            if let Some(cell) = dbf.get_mut(at..at + width) {
-                cell.copy_from_slice(format!("{text:>width$}").as_bytes());
+        let kept = ds.features.rows().filter(|f| shapefile_keeps(f.geometry(), ds.geometry_type));
+        for (record, f) in kept.enumerate() {
+            crate::progress::check()?;
+            for (k, (field, spec)) in ds.fields.iter().zip(&specs).enumerate().filter(|(_, (_, spec))| spec.ty == b'F') {
+                let (d, width) = (usize::from(spec.decimals), usize::from(spec.len));
+                let Some(text) = dbf_float_exponent(f.value(k), field.ty, d, width) else { continue };
+                let Some(start) = starts.get(k) else { continue };
+                let at = header + record * stride + start;
+                if let Some(cell) = dbf.get_mut(at..at + width) {
+                    cell.copy_from_slice(format!("{text:>width$}").as_bytes());
+                }
             }
         }
     }
@@ -10057,6 +10058,44 @@ mod tests {
         let (spec, changed) = kept_column(&ds, 0, "NOTE", &style, new_column(&ds, 0, 0));
         assert_eq!(spec.len, 254);
         assert_eq!(changed.as_deref(), Some("'NOTE' C(255) to C(254)"));
+    }
+
+    /// A number a kept float column holds only in exponent notation goes into its own feature's
+    /// record when features before it are left out (no geometry, or none that can be drawn), and
+    /// a number its fixed-point text holds stays in that text (#4163).
+    #[test]
+    fn exponent_text_goes_to_its_record_past_features_left_out() {
+        let mut ds =
+            Dataset::new("zones", GeometryType::Point, vec![Field::new("NAME", FieldType::Text), Field::new("AREA", FieldType::Double)]);
+        let point = |x: f64| Some(Geometry::Point(Coord::new(x, 1.0)));
+        ds.push(None, vec![Value::Text("none".into()), Value::Float(9.0e8)]);
+        ds.push(point(f64::NAN), vec![Value::Text("nan".into()), Value::Float(7.0e8)]);
+        ds.push(point(0.0), vec![Value::Text("a".into()), Value::Float(2.5e8)]);
+        ds.push(None, vec![Value::Text("none".into()), Value::Float(8.0e8)]);
+        ds.push(point(1.0), vec![Value::Text("b".into()), Value::Float(1.5)]);
+        ds.push(point(2.0), vec![Value::Text("c".into()), Value::Float(3.5e8)]);
+        let style = DbfStyle {
+            encoding: crate::dbf::DbfEncoding::Utf8,
+            ldid: 0,
+            columns: vec![
+                crate::dbf::Column { name: b"NAME".to_vec(), ty: b'C', len: 10, decimals: 0 },
+                crate::dbf::Column { name: b"AREA".to_vec(), ty: b'F', len: 19, decimals: 11 },
+            ],
+        };
+        let (parts, left_out, widened) = shapefile_parts_styled(&ds, Crs::LonLat, Some(&style)).unwrap();
+        assert_eq!((left_out, widened.len()), (3, 0), "{widened:?}");
+        let dbf = &parts.iter().find(|(ext, _)| *ext == "dbf").unwrap().1;
+        let raw = crate::dbf::raw_table(dbf).unwrap();
+        let cells: Vec<(String, String)> = raw
+            .records
+            .iter()
+            .map(|r| (String::from_utf8_lossy(r[0]).trim().to_string(), String::from_utf8_lossy(r[1]).to_string()))
+            .collect();
+        let padded = |s: &str| format!("{s:>19}");
+        assert_eq!(
+            cells,
+            [("a".into(), padded("2.50000000000e+08")), ("b".into(), padded("1.50000000000")), ("c".into(), padded("3.50000000000e+08"))]
+        );
     }
 
     /// A Shapefile export of a polygon layer holding a point and a feature without geometry writes
