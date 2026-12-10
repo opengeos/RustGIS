@@ -277,6 +277,8 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
             });
         });
     if let Some(shown) = delete {
+        // The entry is no longer saved as picked: a later Add under this name remembers the formula again.
+        d.picked = None;
         // Only the formula shown is forgotten: one changed since under that name is kept, and shown.
         let found = std::cell::Cell::new(false);
         let forget = |list: &mut Vec<(String, String)>| {
@@ -294,7 +296,9 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
     if added {
         let (name, text) = (d.name.trim().to_string(), d.text.trim().to_string());
         // A saved formula added as it was loaded is reused: nothing to remember again.
-        let reused = d.picked.as_ref().is_some_and(|(n, f)| *n == d.name && *f == d.text);
+        // Only while the list still holds it: one forgotten since is remembered again.
+        let held = |e: &(String, String)| saved.as_ref().is_ok_and(|l| l.contains(e));
+        let reused = d.picked.as_ref().is_some_and(|e| e.0 == d.name && e.1 == d.text && held(e));
         // A run that can't start keeps the dialog and what is typed in it.
         let item = app.ui.stac.items.get(d.item).cloned();
         if item.is_some_and(|item| add(app, &item, &name, &text)) {
