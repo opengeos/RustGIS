@@ -792,7 +792,7 @@ fn command_sets_fill_levels(id: &str, params: &Value) -> bool {
         "layer.fillLayers" => {
             params.get("fills").and_then(Value::as_array).is_some_and(|l| l.iter().any(|f| f.get("level").is_some_and(|v| !v.is_null())))
         }
-        "layer.strokeLevels" => params.get("outlineLevel").is_some(),
+        "layer.strokeLevels" => params.get("outlineLevel").is_some_and(|v| !v.is_null()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_fill_levels)),
         _ => false,
     }
@@ -4614,6 +4614,8 @@ mod tests {
             (&[], "layer.fillLayers", json!({"layer": "Lakes", "fills": [{"color": "#336699", "level": null}]})),
             (&[crate::project::FILL_LEVELS], "layer.strokeLevels", json!({"layer": "Lakes", "outlineLevel": 1})),
             (&[], "layer.strokeLevels", json!({"layer": "Lakes", "on": true})),
+            // null puts the outlines back with the fills, as an older reader draws them.
+            (&[], "layer.strokeLevels", json!({"layer": "Lakes", "outlineLevel": null})),
             (&["layer-shadow"], "layer.shadow", json!({"dx": 2})),
             (&["layer-shadow"], "layer.shadow", json!({"off": true})),
             (&["layer-glow"], "layer.glow", json!({"spread": 2})),

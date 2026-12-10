@@ -4624,8 +4624,6 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker], held: us
 /// each of up to [`rustgis_map::symbology::MAX_STROKES`] levels, twice over for the lists' growth.
 const LEVEL_FEATURE_BYTES: u64 = 2 * (24 + 16 * rustgis_map::symbology::MAX_STROKES as u64);
 
-/// How many features a layer's symbol levels may hold waiting, as the memory left allows: at
-/// least as many as 112 MiB holds.
 /// A polygon's levels as it waits to be drawn in them: each of its stacked fills' (level 0 for
 /// its single fill, with none) and its outline's, the layer's outline level or else its top
 /// fill's, drawn over that level's fills.
@@ -4635,6 +4633,8 @@ fn polygon_levels(fills: &[rustgis_map::fills::FillLayer], outline: Option<u8>) 
     (at.chain(fills.is_empty().then_some(0)), outline.unwrap_or(top))
 }
 
+/// How many features a layer's symbol levels may hold waiting, as the memory left allows: at
+/// least as many as 112 MiB holds.
 fn levels_room() -> usize {
     #[cfg(test)]
     if let Some(n) = LEVEL_LIMIT.with(std::cell::Cell::get) {
@@ -7298,11 +7298,13 @@ fn render_frame_attempt(
                         // A feature under a pixel across: blend its coverage into the pixels it touches
                         // (a dense layer seen whole is mostly these, and a path each is slow). Not
                         // stacked strokes: a splat would draw them unshifted, in one colour. Stacked
-                        // fills show as the colour they make together at that size.
+                        // fills show as the colour they make together at that size. Nor a polygon
+                        // drawn in levels: its fill and outline go down with their levels.
                         let splat_sym = if fills.is_empty() { sym } else { Symbol { fill: pattern_fill::tint(fills, sym.fill), ..sym } };
                         if globe.is_none()
                             && !layer.graphics
                             && strokes.is_empty()
+                            && !(fill_levels && matches!(g, Geometry::Polygon(_)))
                             && let Some(e) = extents.get(row)
                             && (ctx.splat(dest, e, g, &splat_sym)
                                 || (!gpu && direct && fills.is_empty() && ctx.small_polygon(dest, e, g, &sym)))

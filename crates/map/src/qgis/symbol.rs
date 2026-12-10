@@ -376,7 +376,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
         }
         // Its level (QGIS's pass), in levels only: its fills take it.
         let pass = if levels { pass_of(*l, true, layer, report) } else { None };
-        let (before, outline_before) = (stack.len(), (stroke, width));
+        let before = stack.len();
         match l.attribute("class").unwrap_or_default() {
             "SimpleFill" => {
                 let c = prop(p, "color").and_then(color).unwrap_or(none);
@@ -404,6 +404,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                     }
                 });
                 if prop(p, "outline_style") != Some("no") {
+                    outline_pass = pass;
                     if dashed(prop(p, "outline_style")) {
                         report.approximated(layer, "dashed polygon outlines, drawn solid");
                     }
@@ -413,6 +414,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
             }
             "SimpleLine" => {
                 if prop(p, "line_style") != Some("no") {
+                    outline_pass = pass;
                     if dashed(prop(p, "line_style")) || prop(p, "use_custom_dash") == Some("1") {
                         report.approximated(layer, "dashed polygon outlines, drawn solid");
                     }
@@ -509,9 +511,6 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
         }
         for f in stack.iter_mut().skip(before) {
             f.level = pass;
-        }
-        if (stroke, width) != outline_before {
-            outline_pass = pass;
         }
     }
     // One colour and nothing over it is the symbol's fill alone, as before fills were stacked

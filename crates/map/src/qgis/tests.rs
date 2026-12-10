@@ -5197,6 +5197,14 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(Some(1)), vec![]));
     let s = read_style(&qml("fill", &format!("{}{}", fill_at(0), line_at(0))), "Fields", &mut Report::default()).unwrap();
     assert_eq!(s.fill_outline_level, Some(None));
+    // Two fills each with the same outline: the upper one's pass is the outline's, over both.
+    let outlined_at = |pass: u8| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1" pass="{pass}"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="outline_color" value="0,0,0,255"/><Option name="outline_width" value="0.26"/></Option></layer>"#
+        )
+    };
+    let s = read_style(&qml("fill", &format!("{}{}", outlined_at(0), outlined_at(1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(None), vec![Some(0), Some(1)]));
     // A lone fill at a pass of its own stays a fill at it, under an outline at a lower one.
     let s = read_style(&qml("fill", &format!("{}{}", fill_at(2), line_at(1))), "Fields", &mut Report::default()).unwrap();
     assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(Some(1)), vec![Some(2)]));

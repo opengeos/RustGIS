@@ -752,7 +752,9 @@ fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Optio
             let k = k.unwrap_or(1.0).min(half / strokes_reach(stack.strokes, s));
             strokes_preview(&p.with_clip_rect(r), (r.min.x + 2.0, r.max.x - 2.0), r.center().y, stack.strokes, s, stack.levels, k);
         }
-        GeometryType::Polygon if !stack.fills.is_empty() => crate::fill_editor::preview(p, r.shrink(2.0), &crate::fill_editor::in_levels(stack.fills, stack.levels), s),
+        GeometryType::Polygon if !stack.fills.is_empty() => {
+            crate::fill_editor::preview(p, r.shrink(2.0), &crate::fill_editor::in_levels(stack.fills, stack.levels), s)
+        }
         GeometryType::Point => {
             // At most 14 points tall (less in a shorter patch), as far as its shape and half its
             // outline reach (a star's top point past its size). A shape is cut to the patch, as the

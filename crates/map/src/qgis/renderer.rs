@@ -1200,7 +1200,8 @@ fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &Sym
         match parts.as_deref() {
             Some([(f, values)]) if field.as_ref().is_none_or(|g| g.eq_ignore_ascii_case(f)) => {
                 field = Some(f.clone());
-                let Some(c) = sym(rule.node.attribute("symbol"), report) else { continue };
+                // (A rule past the classes kept isn't read: its symbol would count where it draws none.)
+                let Some(c) = (classes.len() < MAX_CLASSES).then(|| sym(rule.node.attribute("symbol"), report)).flatten() else { continue };
                 for v in values {
                     if classes.len() < MAX_CLASSES {
                         classes.push((v.clone(), c.clone(), label.clone()));
