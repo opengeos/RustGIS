@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(not(target_arch = "wasm32"))]
 use rustgis_data::loss::{LossCode, Note};
 use rustgis_data::{Geometry, GeometryType, raster};
 use rustgis_map::raster::RasterLayer;
