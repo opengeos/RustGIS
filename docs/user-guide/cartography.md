@@ -1411,10 +1411,11 @@ focus, or Esc is pressed, or the place held turns behind the globe (said in the 
 projection that draws the world once, a shape across its edge isn't grabbed. On the globe the
 preview slides the shape across the screen; it lands where the move puts it, which can differ in
 size and outline. There a shape is grabbed and previewed by its places joined by straight edges,
-where the map bends a long edge along the globe, and a place behind the globe is left out. A picture
-is drawn upright between its corners, so on the globe, on a turned or tilted map or in a projection
-other than Web Mercator it is grabbed by its outline and inside as the map projects them, which can
-differ from the picture. A graphics layer that isn't **Selectable**
+where the map bends a long edge along the globe; a line or a shape with a place behind the globe is
+grabbed on the stretches of it that the map shows (no edge is made across what is hidden), and one
+of them with such a place isn't grabbed inside. A picture is grabbed where the map draws it: the
+upright rectangle between two opposite corners of its extent, as the map draws it on a turned map,
+on the globe or in another projection, whatever it lands as. A graphics layer that isn't **Selectable**
 keeps its texts and shapes from being picked, moved or edited. Closing the
 pane keeps the text selected; double-clicking it or right-clicking it › **Edit Text…** opens the
 pane again. Text sizes go from 2 to 400 points, on the map as on a layout page.

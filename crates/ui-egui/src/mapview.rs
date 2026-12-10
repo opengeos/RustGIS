@@ -2716,13 +2716,17 @@ pub(crate) fn lonlat_to_screen(app: &RustGisApp, rect: Rect, c: Coord) -> Option
 /// doesn't show (behind the globe) is left out; a shape with a place that can't be given in
 /// longitude/latitude is left out whole (not grabbed, no preview), as the move would be refused;
 /// so is one across the edge of a world a projection draws once.
-/// On the globe the places of any shape are joined by straight edges between its vertices, where the
-/// map bends a long edge along the globe, so the grab and the preview have a chord there, and one
-/// where a shape's own edge goes behind the horizon.
+/// A line or a ring with a place the map doesn't show (behind the globe) is cut there into the runs
+/// of places that are shown, each its own open line: no edge is made across what is hidden, and a ring
+/// with a place hidden isn't closed (its inside isn't grabbed). On the globe the places of any shape
+/// are joined by straight edges between its vertices, where the map bends a long edge along the globe,
+/// so the grab and the preview have a chord there. A picture is the upright rectangle between two
+/// opposite corners of its extent, as the map draws it, whatever the map's turn.
 fn shape_on_screen(
     app: &RustGisApp,
     rect: Rect,
     ds: &rustgis_engine::data::Dataset,
+    row: usize,
     g: &rustgis_engine::data::Geometry,
 ) -> Vec<(Vec<Pos2>, bool)> {
     use rustgis_engine::data::{Dataset, Geometry};
@@ -2748,13 +2752,49 @@ fn shape_on_screen(
             return Vec::new();
         }
     }
-    let on = |cs: &[Coord]| -> Vec<Pos2> { cs.iter().filter_map(|c| lonlat_to_screen(app, rect, *c)).collect() };
-    match &*g {
-        Geometry::Point(c) => vec![(on(std::slice::from_ref(c)), false)],
-        Geometry::MultiPoint(v) => v.iter().map(|c| (on(std::slice::from_ref(c)), false)).collect(),
-        Geometry::Line(parts) => parts.iter().map(|p| (on(p), false)).collect(),
-        Geometry::Polygon(polygons) => polygons.iter().flatten().map(|ring| (on(ring), true)).collect(),
+    let at = |c: &Coord| lonlat_to_screen(app, rect, *c);
+    if rustgis_engine::map::graphics::kind(ds, row) == "picture" {
+        // The two corners the renderer draws between (`render_frame`): the upright rectangle of a picture.
+        let e = g.extent();
+        let (Some(a), Some(b)) = (at(&Coord::new(e.min_x, e.max_y)), at(&Coord::new(e.max_x, e.min_y))) else {
+            return Vec::new();
+        };
+        return vec![(vec![a, pos2(b.x, a.y), b, pos2(a.x, b.y)], true)];
     }
+    match &*g {
+        Geometry::Point(c) => vec![(at(c).into_iter().collect(), false)],
+        Geometry::MultiPoint(v) => v.iter().map(|c| (at(c).into_iter().collect(), false)).collect(),
+        Geometry::Line(parts) => parts.iter().flat_map(|p| visible_runs(p, false, at)).collect(),
+        Geometry::Polygon(polygons) => polygons.iter().flatten().flat_map(|ring| visible_runs(ring, true, at)).collect(),
+    }
+}
+
+/// The places of a line or ring that `at` gives a screen point for, cut into runs where one isn't
+/// shown: a ring with every place shown is one closed run; with one hidden, open runs, the last
+/// joined to the first when the ring's closing edge is between two shown places.
+fn visible_runs(cs: &[Coord], closed: bool, at: impl Fn(&Coord) -> Option<Pos2>) -> Vec<(Vec<Pos2>, bool)> {
+    let shown: Vec<Option<Pos2>> = cs.iter().map(&at).collect();
+    if shown.iter().all(Option::is_some) {
+        return vec![(shown.into_iter().flatten().collect(), closed)];
+    }
+    let mut runs: Vec<Vec<Pos2>> = vec![Vec::new()];
+    for p in &shown {
+        match p {
+            Some(p) => runs.last_mut().map(|r| r.push(*p)).unwrap_or(()),
+            None if runs.last().is_some_and(|r| !r.is_empty()) => runs.push(Vec::new()),
+            None => {}
+        }
+    }
+    if runs.last().is_some_and(Vec::is_empty) {
+        runs.pop();
+    }
+    if closed && runs.len() > 1 && shown.first().is_some_and(Option::is_some) && shown.last().is_some_and(Option::is_some) {
+        let last = runs.pop().unwrap_or_default();
+        if let Some(first) = runs.first_mut() {
+            first.splice(0..0, last);
+        }
+    }
+    runs.into_iter().map(|r| (r, false)).collect()
 }
 
 /// How far the point `p` is from the segment `a`-`b`.
@@ -2807,7 +2847,7 @@ fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<(u32, usize
     let (id, row) = only_selected(app.session.map())?;
     let l = grabbable_shape(app, id, row)?;
     let g = l.dataset.features.geometry(row)?;
-    let parts = shape_on_screen(app, rect, &l.dataset, g);
+    let parts = shape_on_screen(app, rect, &l.dataset, row, g);
     // A point has the wider reach; a line left with one place on the screen has the reach of a line.
     let (near, point_extra) = (
         6.0,
@@ -3806,7 +3846,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 .session
                 .map()
                 .layer(layer)
-                .and_then(|l| l.dataset.features.geometry(row).map(|g| shape_on_screen(app, rect, &l.dataset, g)))
+                .and_then(|l| l.dataset.features.geometry(row).map(|g| shape_on_screen(app, rect, &l.dataset, row, g)))
                 .unwrap_or_default();
             let by = end - grab;
             let painter =
@@ -6467,6 +6507,30 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_or_ring_is_cut_where_a_place_is_hidden_and_a_ring_wraps_when_its_closing_edge_is_shown() {
+        // Places 0..=5 along x; those in `hidden` aren't shown.
+        let runs = |hidden: &[f64], closed: bool| {
+            let cs: Vec<Coord> = (0..6).map(|i| Coord::new(f64::from(i), 0.0)).collect();
+            visible_runs(&cs, closed, |c| (!hidden.contains(&c.x)).then(|| pos2(c.x as f32, 0.0)))
+                .into_iter()
+                .map(|(r, closed)| (r.iter().map(|p| p.x as i32).collect::<Vec<_>>(), closed))
+                .collect::<Vec<_>>()
+        };
+        // All shown: one run, closed as it was.
+        assert_eq!(runs(&[], true), [(vec![0, 1, 2, 3, 4, 5], true)]);
+        assert_eq!(runs(&[], false), [(vec![0, 1, 2, 3, 4, 5], false)]);
+        // A line cut at a hidden place: two open runs, nothing across the hole.
+        assert_eq!(runs(&[2.0], false), [(vec![0, 1], false), (vec![3, 4, 5], false)]);
+        // A ring with its closing edge between two shown places: the last run joins the first.
+        assert_eq!(runs(&[2.0], true), [(vec![3, 4, 5, 0, 1], false)]);
+        // A ring with its first place hidden: no wrap, the closing edge isn't shown.
+        assert_eq!(runs(&[0.0, 3.0], true), [(vec![1, 2], false), (vec![4, 5], false)]);
+        // Several hidden in a row, or all hidden: no empty run.
+        assert_eq!(runs(&[1.0, 2.0], false), [(vec![0], false), (vec![3, 4, 5], false)]);
+        assert!(runs(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], true).is_empty());
+    }
 
     #[test]
     fn a_point_is_inside_a_ring_by_the_even_odd_rule_and_a_segment_has_a_distance() {

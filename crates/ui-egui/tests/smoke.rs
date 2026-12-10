@@ -6485,6 +6485,91 @@ fn a_selected_line_is_grabbed_on_itself_and_not_between_its_arms() {
     }
 }
 
+/// On the globe a line with a place behind the horizon is grabbed on the runs of places the map shows, not
+/// along a chord drawn across the visible map between the neighbours of the hidden place.
+#[test]
+fn a_line_with_a_place_behind_the_globe_is_not_grabbed_along_a_chord_across_the_map() {
+    // (where to press; whether it grabs): at the first shown place it does; half way along the chord
+    // between the two shown places, far from both, it doesn't.
+    for (half_way, grabs) in [(false, true), (true, false)] {
+        let mut h = harness();
+        h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+        h.run_steps(2);
+        let at = selected_graphic(&mut h, "line", &[(-40.0, -20.0), (170.0, 0.0), (-40.0, 20.0)]);
+        let map = h.state().session.map();
+        let c = map.to_lonlat(map.camera.center).unwrap();
+        let first = h.state().lonlat_to_screen(c.x - 40.0, c.y - 20.0).expect("the first place is shown");
+        let last = h.state().lonlat_to_screen(c.x - 40.0, c.y + 20.0).expect("the last place is shown");
+        assert!(h.state().lonlat_to_screen(c.x + 170.0, c.y).is_none(), "the middle place is behind the globe");
+        assert!((last - first).length() > 60.0, "the two shown places are far apart on the screen");
+        let press = if half_way { first + (last - first) * 0.5 } else { first };
+        let camera = h.state().session.map().camera.center;
+        drag_map(&mut h, press, press + egui::vec2(20.0, 0.0));
+        let _ = at;
+        assert_eq!(
+            h.state().session.map().camera.center == camera,
+            grabs,
+            "press {}",
+            if half_way { "on the chord" } else { "on the first place" }
+        );
+    }
+}
+
+/// A picture is drawn upright between two opposite corners of its extent whatever the map's turn, so it is
+/// grabbed there: where the turned outline lies outside that rectangle nothing is drawn to grab.
+#[test]
+fn a_picture_on_a_turned_map_is_grabbed_where_the_map_draws_it() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let contains = |poly: &[egui::Pos2], p: egui::Pos2| {
+        let mut inside = false;
+        for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+            if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+                inside = !inside;
+            }
+        }
+        inside
+    };
+    for upright in [true, false] {
+        let mut h = harness();
+        h.step();
+        h.state_mut().run("map.setBearing", json!({"bearing": 45.0})).unwrap();
+        let map = h.state().session.map();
+        let c = map.to_lonlat(map.camera.center).unwrap();
+        let r = h
+            .state_mut()
+            .run("graphics.add", json!({"shape": "picture", "image": PNG, "points": [[c.x - 10.0, c.y - 6.0], [c.x + 10.0, c.y + 6.0]]}))
+            .unwrap();
+        let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+        h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
+        h.run_steps(3);
+        let sc = |lon: f64, lat: f64| h.state().lonlat_to_screen(lon, lat).unwrap();
+        let (nw, ne, se, sw) = (sc(c.x - 10.0, c.y + 6.0), sc(c.x + 10.0, c.y + 6.0), sc(c.x + 10.0, c.y - 6.0), sc(c.x - 10.0, c.y - 6.0));
+        let turned = [nw, ne, se, sw];
+        let drawn = egui::Rect::from_two_pos(nw, se);
+        // Upright: a point near a corner of the drawn rectangle that the turned outline misses. Turned: a
+        // point near a corner of the turned outline that the drawn rectangle misses.
+        let toward = |from: egui::Pos2, to: egui::Pos2| from + (to - from).normalized() * 6.0;
+        let press = if upright {
+            toward(egui::pos2(nw.x, se.y), drawn.center())
+        } else {
+            toward(if drawn.contains(ne) { sw } else { ne }, drawn.center())
+        };
+        if upright {
+            assert!(drawn.contains(press) && !contains(&turned, press), "the point is in the drawn rectangle only");
+        } else {
+            assert!(contains(&turned, press) && !drawn.contains(press), "the point is in the turned outline only");
+        }
+        let camera = h.state().session.map().camera.center;
+        drag_map(&mut h, press, press + egui::vec2(10.0, 0.0));
+        assert_eq!(
+            h.state().session.map().camera.center == camera,
+            upright,
+            "press {}",
+            if upright { "in the drawn rectangle" } else { "outside it" }
+        );
+    }
+}
+
 /// A move the engine refuses is said once, by the run, not again by the drag.
 #[test]
 fn a_shape_move_the_engine_refuses_is_said_once() {
