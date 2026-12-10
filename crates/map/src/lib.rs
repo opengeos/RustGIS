@@ -276,6 +276,12 @@ pub struct Layer {
     /// instead of cutting across them where lines meet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stroke_levels: bool,
+    /// When a polygon layer draws in levels, the level its outlines draw at: every feature's
+    /// outline goes down with that level's fills, over them (QGIS's outline layer at a pass of its
+    /// own, so outlines lie over every neighbour's fill). `None` draws each outline with its
+    /// feature's top fill, over it, as with levels off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_outline_level: Option<u8>,
     /// Turns each point's marker (and its marks, their offsets with them) by the angle in a
     /// field, as QGIS's data-defined symbol angle does.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "symbology::de_marker_rotation")]
@@ -467,6 +473,7 @@ impl Layer {
             no_fill: _,
             hidden_fills: _,
             stroke_levels: _,
+            fill_outline_level: _,
             marker_rotation: _,
             diagram: _,
             symbol_by: _,
@@ -758,6 +765,7 @@ impl Layer {
             no_fill: None,
             hidden_fills: None,
             stroke_levels: false,
+            fill_outline_level: None,
             marker_rotation: None,
             diagram: None,
             symbol_by: Default::default(),
@@ -1441,6 +1449,19 @@ impl Layer {
         }
         let (symbol, strokes, fills) = self.renderer.style_fills_with(&self.dataset, row, c);
         (symbol, strokes.unwrap_or(&self.line_strokes), fills.unwrap_or(&self.fill_layers))
+    }
+
+    /// Whether its polygons draw in levels: symbol levels on, with stacked fills (each at its level)
+    /// or an outline level; a polygon of one fill and its outline is otherwise drawn whole at level 0.
+    pub fn draws_fill_levels(&self) -> bool {
+        self.stroke_levels && (self.has_fills() || self.fill_outline_level.is_some())
+    }
+
+    /// Whether it keeps a level for its fills of its own: a fill's ([`fills::FillLayer::level`],
+    /// the layer's or a class's) or its outlines' ([`Layer::fill_outline_level`]).
+    pub fn keeps_fill_levels(&self) -> bool {
+        let set = |fl: &[fills::FillLayer]| fl.iter().any(|f| f.level.is_some());
+        self.fill_outline_level.is_some() || set(&self.fill_layers) || self.renderer.any_class_fills(set)
     }
 
     /// Whether some feature may be drawn with stacked fills ([`Layer::fills`]).
@@ -4681,6 +4702,7 @@ impl Layer {
             no_fill: _,
             hidden_fills: _,
             stroke_levels: _,
+            fill_outline_level: _,
             marker_rotation: _,
             symbol_by: _,
             size_by: _,
@@ -5573,6 +5595,7 @@ mod tests {
     fn an_image_no_fill_hid_is_one_the_layer_keeps() {
         let mut l = Layer::new(1, Dataset::new("parcels", GeometryType::Polygon, vec![]));
         let dots = fills::FillLayer {
+            level: None,
             color: None,
             pattern: fills::FillPattern::Dots {
                 marker: symbology::Marker::Picture(symbology::Picture::new("aGlkZGVu")),

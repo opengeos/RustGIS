@@ -386,7 +386,7 @@ loss_codes! {
     ApproximatedLevels => (
         "approximated.levels",
         Approximated,
-        "Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, levels of polygon fills not kept, a lone marker drawn at level 0), so where features overlap, one feature's lower marks may cover another's upper ones.",
+        "Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, polygon outlines at different levels in its classes drawn at one, a lone marker drawn at level 0), so where features overlap, one feature's lower marks, strokes or fills may cover another's upper ones.",
         "Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest."
     ),
     ApproximatedResolution => (

@@ -26,43 +26,6 @@ pub(super) fn reference_scale(r: Node) -> Option<f64> {
 /// scale and symbol levels.
 pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     read_depth(r, layer, style, report, 0);
-    // Symbol levels reach lines' strokes and points' marks; a polygon's fill symbols are drawn
-    // feature by feature still, which differs only where their layers (in one symbol or across
-    // classes) are at more than one pass (0 where they have none, as QGIS reads it).
-    // Only symbols something draws count: not one only switched-off classes or rules refer to, nor
-    // one nothing refers to.
-    let refs = |on: bool| -> std::collections::BTreeSet<&str> {
-        r.descendants()
-            .filter(|n| matches!(n.tag_name().name(), "category" | "range" | "rule"))
-            // A category or range switched off, or a rule inactive (itself or a rule above it).
-            .filter(|n| {
-                let drawn = n.attribute("render") != Some("false")
-                    && !n.ancestors().any(|a| a.has_tag_name("rule") && a.attribute("active") == Some("0"));
-                drawn == on
-            })
-            .filter_map(|n| n.attribute("symbol"))
-            .collect()
-    };
-    let (drawn, off) = (refs(true), refs(false));
-    let passes: std::collections::BTreeSet<u32> = r
-        .descendants()
-        // The renderer's own symbols (not one nested in a layer, as a geometry generator's).
-        .filter(|n| n.has_tag_name("symbol") && n.attribute("type") == Some("fill"))
-        .filter(|n| n.parent().is_some_and(|p| p.has_tag_name("symbols")))
-        // Where classes or rules refer to symbols, only those drawn count (not one no class uses);
-        // a single symbol's renderer refers to none, and its symbol counts.
-        .filter(|n| (drawn.is_empty() && off.is_empty()) || n.attribute("name").is_some_and(|name| drawn.contains(name)))
-        .flat_map(|s| s.children().filter(|l| l.has_tag_name("layer") && l.attribute("enabled") != Some("0")))
-        .map(|l| l.attribute("pass").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0))
-        .collect();
-    if style.stroke_levels == Some(true) && passes.len() > 1 {
-        report.lost(
-            layer,
-            NoteKind::Approximated,
-            rustgis_data::loss::LossCode::ApproximatedLevels,
-            "symbol levels of polygon fills: each feature's fills drawn together, one feature after another",
-        );
-    }
     // Classes switched off are kept only where they matter: in a point cluster or displacement
     // renderer, which leaves them out of its groups. Elsewhere a switched-off class draws
     // nothing either way, and the project needn't require what an older RustGIS can't read.
@@ -119,8 +82,13 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     let turned = symbols.values().any(|n| symbol::turns_by_field(*n));
     // Every symbol's data-defined expressions: the first that has any are the layer's.
     let by: std::cell::RefCell<Vec<SymbolBy>> = std::cell::RefCell::new(Vec::new());
+    // The drawn fill symbols' outline levels (see `Converted::outline_level`).
+    let outlines: std::cell::RefCell<Vec<Option<u8>>> = std::cell::RefCell::new(Vec::new());
     let read = |n: Node, report: &mut Report| {
         let c = symbol::read(n, reference, turned, levels, layer, report);
+        if let (Some(o), Ok(mut all)) = (c.outline_level, outlines.try_borrow_mut()) {
+            all.push(o);
+        }
         if let (Some(r), Ok(mut had)) = (&c.rotation, rotation.try_borrow_mut())
             && *had.get_or_insert_with(|| r.clone()) != *r
         {
@@ -190,6 +158,20 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
             }
         };
         style.symbol_by = Some(one);
+        // Its polygons' outlines: one level for the layer, the highest any drawn class sets.
+        let all = outlines.try_borrow().map(|o| o.clone()).unwrap_or_default();
+        let level = all.iter().flatten().max().copied();
+        if let Some(l) = level
+            && all.iter().any(|o| *o != Some(l))
+        {
+            report.lost(
+                layer,
+                NoteKind::Approximated,
+                rustgis_data::loss::LossCode::ApproximatedLevels,
+                format!("polygon outlines at different symbol levels in its classes, all drawn at level {l}"),
+            );
+        }
+        style.fill_outline_level = Some(level);
     }
 }
 
@@ -949,7 +931,14 @@ fn field_of(attr: &str, layer: &str, report: &mut Report) -> Option<String> {
 
 /// A switched-off class (`render="false"`): it draws nothing.
 fn switched_off() -> Converted {
-    Converted { symbol: symbol::hidden(), strokes: Vec::new(), rotation: None, by: Default::default(), fills: Vec::new() }
+    Converted {
+        symbol: symbol::hidden(),
+        strokes: Vec::new(),
+        rotation: None,
+        by: Default::default(),
+        fills: Vec::new(),
+        outline_level: None,
+    }
 }
 
 type SymbolOf<'a> = dyn Fn(Option<&str>, &mut Report) -> Option<Converted> + 'a;

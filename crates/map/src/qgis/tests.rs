@@ -409,7 +409,7 @@ fn pattern_fills_carry_over_as_stacked_fills() {
         <Option name="size" value="0.2"/><Option name="size_unit" value="MM"/><Option name="outline_style" value="no"/></Option></layer></symbol></layer>"#;
     let (fills, renderer, report) = read(&format!("{}{dots}", simple("solid")));
     assert_eq!(fills.len(), 2, "{fills:?}");
-    assert_eq!(fills[0], FillLayer { color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }, "bottom first");
+    assert_eq!(fills[0], FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }, "bottom first");
     let mm = |v: f32| v * 96.0 / 25.4;
     let FillPattern::Dots { size, spacing, displacement, outline, .. } = fills[1].pattern else { panic!("{fills:?}") };
     assert_eq!(fills[1].color, Some(Rgba::rgb(0, 0, 255)));
@@ -5170,66 +5170,61 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     assert!(s.line_strokes.unwrap_or_default().is_empty());
     let s = read_style(&qml_levels("marker", &marker(2, "0,0,255,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
     assert!(s.line_strokes.unwrap_or_default().is_empty());
-    // A polygon's stacked fills in levels: noted where they are at different passes; one fill
-    // alone, or fills at one pass, draw alike, unnoted.
+    // A polygon's stacked fills in levels: each at its pass, unnoted; without levels, at none.
     let hatch = r#"<layer class="SimpleFill" enabled="1" pass="1"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="style" value="horizontal"/><Option name="outline_style" value="no"/></Option></layer>"#;
-    let mut report = Report::default();
-    read_style(&qml("fill", hatch), "Fields", &mut report).unwrap();
-    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
-    let same = format!("{hatch}{}", hatch.replace("horizontal", "vertical"));
-    let mut report = Report::default();
-    read_style(&qml("fill", &same), "Fields", &mut report).unwrap();
-    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
     let hatch = format!("{hatch}{}", hatch.replace("horizontal", "vertical").replace("pass=\"1\"", "pass=\"2\""));
+    let fill_levels = |s: &crate::qgis::Style| s.fill_layers.clone().unwrap_or_default().iter().map(|f| f.level).collect::<Vec<_>>();
     let mut report = Report::default();
-    read_style(&qml("fill", &hatch), "Fields", &mut report).unwrap();
-    assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.text.contains("symbol levels of polygon fills") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)),
-        "{:?}",
-        report.notes
-    );
-    // A class switched off draws nothing: its fill at another pass is not noted.
+    let s = read_style(&qml("fill", &hatch), "Fields", &mut report).unwrap();
+    assert_eq!(fill_levels(&s), vec![Some(1), Some(2)]);
+    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(None));
+    let s = read_style(&qml_levels("fill", &hatch, 0), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(fill_levels(&s), vec![None, None]);
+    // A fill and an outline at a pass of its own over it: the outline's level, the fill alone the
+    // symbol's; an outline at its fill's pass draws with it.
     let fill_at = |pass: u8| {
         format!(
             r#"<layer class="SimpleFill" enabled="1" pass="{pass}"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="outline_style" value="no"/></Option></layer>"#
         )
     };
+    let line_at = |pass: u8| {
+        format!(
+            r#"<layer class="SimpleLine" enabled="1" pass="{pass}"><Option type="Map"><Option name="line_color" value="0,0,0,255"/><Option name="line_width" value="0.5"/></Option></layer>"#
+        )
+    };
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(0), line_at(1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(Some(1)), vec![]));
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(0), line_at(0))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_outline_level, Some(None));
+    // A lone fill at a pass of its own stays a fill at it, under an outline at a lower one.
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(2), line_at(1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(Some(1)), vec![Some(2)]));
+    // Classes whose outlines are at different levels: all at the highest, said; a class switched
+    // off draws none, and isn't counted.
     let categorized = |second_on: &str| {
         format!(
-            r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories><category value="a" symbol="0" render="true" label="a"/><category value="b" symbol="1" render="{second_on}" label="b"/></categories><symbols><symbol type="fill" name="0" alpha="1">{}</symbol><symbol type="fill" name="1" alpha="1">{}</symbol></symbols></renderer-v2></qgis>"#,
+            r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories><category value="a" symbol="0" render="true" label="a"/><category value="b" symbol="1" render="{second_on}" label="b"/></categories><symbols><symbol type="fill" name="0" alpha="1">{}{}</symbol><symbol type="fill" name="1" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
             fill_at(0),
-            fill_at(1)
+            line_at(1),
+            fill_at(0),
+            line_at(0)
         )
     };
-    let noted = |r: &Report| r.notes.iter().any(|n| n.text.contains("symbol levels of polygon fills"));
-    let mut report = Report::default();
-    read_style(&categorized("false"), "Fields", &mut report).unwrap();
-    assert!(!noted(&report), "{:?}", report.notes);
-    let mut report = Report::default();
-    read_style(&categorized("true"), "Fields", &mut report).unwrap();
-    assert!(noted(&report), "{:?}", report.notes);
-    // Nor does a symbol no class refers to.
-    let unused = categorized("true").replace(r#"<category value="b" symbol="1" render="true" label="b"/>"#, "");
-    let mut report = Report::default();
-    read_style(&unused, "Fields", &mut report).unwrap();
-    assert!(!noted(&report), "{:?}", report.notes);
-    // So does a rule inactive, or under an inactive rule.
-    let ruled = |active: &str| {
-        format!(
-            r#"<qgis version="4.2.3"><renderer-v2 type="RuleRenderer" symbollevels="1"><rules key="r"><rule key="a" symbol="0"/><rule key="p" active="{active}"><rule key="b" symbol="1"/></rule></rules><symbols><symbol type="fill" name="0" alpha="1">{}</symbol><symbol type="fill" name="1" alpha="1">{}</symbol></symbols></renderer-v2></qgis>"#,
-            fill_at(0),
-            fill_at(1)
-        )
+    let noted = |r: &Report| {
+        r.notes.iter().any(|n| {
+            n.text.contains("polygon outlines at different symbol levels")
+                && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)
+        })
     };
     let mut report = Report::default();
-    read_style(&ruled("0"), "Fields", &mut report).unwrap();
-    assert!(!noted(&report), "{:?}", report.notes);
-    let mut report = Report::default();
-    read_style(&ruled("1"), "Fields", &mut report).unwrap();
+    let s = read_style(&categorized("true"), "Fields", &mut report).unwrap();
     assert!(noted(&report), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
+    let mut report = Report::default();
+    let s = read_style(&categorized("false"), "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
     // Symbol levels switched off, said so: a style applied to a layer in levels turns them off.
     let s = read_style(&qml_levels("marker", &marker(0, "0,0,0,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
     assert_eq!(s.stroke_levels, Some(false));

@@ -42,6 +42,11 @@ pub struct FillLayer {
     pub color: Option<Rgba>,
     #[serde(default)]
     pub pattern: FillPattern,
+    /// When the layer draws in levels (`Layer::stroke_levels`), the level this fill draws at:
+    /// every feature's fills of one level go down before any of the next. `None` is its place in
+    /// the stack, the bottom one 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
 }
 
 /// Whether any of `fills` draws an image as its dots' marker that `f` holds true for.
@@ -326,7 +331,12 @@ fn within(v: f32, lo: f32, hi: f32, none: f32) -> f32 {
 impl FillLayer {
     /// A fill in the feature's colour, hatched `angle` degrees `spacing` points apart.
     pub fn hatch(angle: f32, spacing: f32, width: f32) -> FillLayer {
-        FillLayer { color: None, pattern: FillPattern::Hatch { angle, spacing, width, offset: 0.0 } }.clamped()
+        FillLayer { level: None, color: None, pattern: FillPattern::Hatch { angle, spacing, width, offset: 0.0 } }.clamped()
+    }
+
+    /// The level it draws at as the `i`th fill of its stack (see [`FillLayer::level`]).
+    pub fn level_at(&self, i: usize) -> u8 {
+        self.level.unwrap_or_else(|| u8::try_from(i).unwrap_or(u8::MAX))
     }
 
     /// Kept as the command would leave it: sizes within their ranges, an angle within a turn,
@@ -437,6 +447,7 @@ mod tests {
     fn fills_read_leniently_and_within_their_ranges() {
         let hatch = FillLayer::hatch(45.0, 4.0, 0.5);
         let dots = FillLayer {
+            level: None,
             color: Some(Rgba::rgb(0, 0, 255)),
             pattern: FillPattern::Dots {
                 marker: Marker::Circle,
@@ -500,6 +511,7 @@ mod tests {
         let held = super::ramp(red, blue, &stops, true);
         assert_eq!((color_at(&held, 0.49), color_at(&held, 0.51), color_at(&held, 1.0)), (red, green, blue));
         let g = FillLayer {
+            level: None,
             color: Some(red),
             pattern: FillPattern::Gradient {
                 shape: GradientShape::Conical,
@@ -541,6 +553,7 @@ mod tests {
         // What draws: either colour showing.
         let clear = Rgba::new(0, 0, 0, 0);
         let burst = |c2| FillLayer {
+            level: None,
             color: Some(clear),
             pattern: FillPattern::Shapeburst {
                 color2: c2,

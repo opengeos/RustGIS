@@ -182,6 +182,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layer-credit",
     "unique-keep-order",
     CLASSES_OFF,
+    FILL_LEVELS,
     "tile-resampling",
     "layout-page-color",
     "layout-day-first-date",
@@ -237,6 +238,9 @@ pub(crate) const POINT_CLUSTERS: &str = "point-clusters";
 /// displacement renderer, #882 piece 8c), left out of the layer's groups: an older reader would
 /// group them, and save the project without them.
 pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
+/// A polygon layer's fills or outlines kept at levels of their own (`FillLayer::level`,
+/// `Layer::fill_outline_level`, #882 piece 16b): an older reader would save the project without them.
+pub(crate) const FILL_LEVELS: &str = "fill-levels";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.
 pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";
