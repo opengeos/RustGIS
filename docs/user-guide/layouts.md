@@ -422,7 +422,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Outside (`"labelPosition": "outside"`), on the page around it, where map labels and credits no
   longer keep clear of them (MGRS square names stay inside; the frame doesn't move to make room,
   so a profile on a labelled side may need a wider gap; an export says when labels run off the
-  page, and a publication refuses it), and their **Label size** (`"labelSize"`, 4 to 100
+  page; `layout.publication` leaves a ring for them round its frame on the labelled edges, but
+  an edge sheet, whose map runs to the page's edges, refuses it), and their **Label size** (`"labelSize"`, 4 to 100
   points, 8 by default; their room from the frame's edge and a measured grid's MGRS square names
   follow in proportion, labels that would then touch, or that reach further in than the frame is
   across, are left out, and `null` gives the default back). A map label that would fall under a

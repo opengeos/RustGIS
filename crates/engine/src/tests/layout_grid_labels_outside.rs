@@ -129,11 +129,56 @@ fn a_damaged_label_position_opens_inside_and_is_counted() {
     }
 }
 
-#[test]
-fn a_publication_refuses_labels_outside() {
+/// The frame's box of a publication given `parts`, and the project's `requires`.
+fn published(parts: Value) -> (Session, (f64, f64, f64, f64)) {
     let mut s = world();
-    refused(&mut s, "layout.publication", json!({"title": "T", "grid": {"labelPosition": "outside"}}), "outside");
-    s.run("layout.publication", &json!({"title": "T", "grid": {"labelPosition": "inside"}})).unwrap();
+    let mut p = json!({"profile": "a4-portrait", "extent": [-30.0, -30.0, -20.0, -22.0]});
+    p.as_object_mut().unwrap().extend(parts.as_object().unwrap().clone());
+    s.run("layout.publication", &p).unwrap();
+    let f = s.project.layouts[0].elements.iter().find(|e| e.name == "Map Frame").unwrap();
+    let at = (f.x, f.y, f.w, f.h);
+    (s, at)
+}
+
+#[test]
+fn a_publication_gives_its_frame_a_ring_for_labels_outside_on_the_edges_labelled() {
+    let (_, (x, y, w, h)) = published(json!({}));
+    let (s, (ox, oy, ow, oh)) = published(json!({"grid": {"labelPosition": "outside"}}));
+    // Labels on all four edges: the same area, the frame inside it by the strip the labels took.
+    let (side, end) = (ox - x, oy - y);
+    assert!(side > 5.0 && end > 3.0, "{side} {end}");
+    assert!((x + w - (ox + ow) - side).abs() < 1e-6 && (y + h - (oy + oh) - end).abs() < 1e-6);
+    assert!(requires_outside(&s));
+    let (_, (bx, by, bw, bh)) = published(json!({"grid": {"labelPosition": "outside", "edges": ["bottom"]}}));
+    assert_eq!((bx, by, bw), (x, y, w), "only the bottom edge is written on");
+    assert!((y + h - (by + bh) - end).abs() < 1e-6);
+}
+
+#[test]
+fn a_publication_with_its_labels_outside_leaves_the_surrounds_clear_of_a_strip_inside() {
+    let room = |s: &Session| {
+        let find = |n: &str| s.project.layouts[0].elements.iter().find(|e| e.name == n).map(|e| (e.x, e.w)).unwrap();
+        let (frame, arrow) = (find("Map Frame"), find("North Arrow"));
+        frame.0 + frame.1 - (arrow.0 + arrow.1)
+    };
+    let (outside, _) = published(json!({"grid": {"labelPosition": "outside"}}));
+    assert!((room(&outside) - 4.0).abs() < 1e-6, "{}", room(&outside));
+}
+
+#[test]
+fn a_publication_figure_keeps_its_labels_outside_on_the_page() {
+    let (_, (x, y, w, h)) = published(json!({"profile": "figure-1col"}));
+    let (_, (ox, oy, ow, oh)) = published(json!({"profile": "figure-1col", "grid": {"labelPosition": "outside"}}));
+    // A figure labels its left and bottom edges: the frame leaves the page's edge there only.
+    assert!(ox > x && oy == y && (ox + ow - (x + w)).abs() < 1e-6 && oh < h, "{ox} {oy} {ow} {oh}");
+}
+
+#[test]
+fn an_edge_sheet_refuses_labels_outside() {
+    let mut s = world();
+    let params =
+        json!({"profile": "a4-portrait", "style": "edge", "extent": [-30.0, -30.0, -20.0, -22.0], "grid": {"labelPosition": "outside"}});
+    refused(&mut s, "layout.publication", params, "edge sheet");
 }
 
 #[test]

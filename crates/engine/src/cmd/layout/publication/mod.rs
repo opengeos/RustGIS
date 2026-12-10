@@ -252,8 +252,17 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         grid.as_ref().filter(|g| g.labels).map_or(GridEdges { top: false, bottom: false, left: false, right: false }, |g| g.edges);
     // Reserve space for the drawn labels, including the larger slide type, not just the margins.
     let strip_scale = grid.as_ref().map_or(k, |g| text_k * (g.label_size / grid_pt));
-    let room_side = if labelled.left || labelled.right { LABEL_ROOM_SIDE * strip_scale } else { 0.0 };
-    let room_end = if labelled.top || labelled.bottom { LABEL_ROOM_END * strip_scale } else { 0.0 };
+    let strip_side = if labelled.left || labelled.right { LABEL_ROOM_SIDE * strip_scale } else { 0.0 };
+    let strip_end = if labelled.top || labelled.bottom { LABEL_ROOM_END * strip_scale } else { 0.0 };
+    // Labels outside the frame (#3847) take their room from the page round it, not from the map
+    // inside: the frame gives up a ring as wide as the strip those labels would take, on the edges
+    // they are on, and the extent fits the whole of what is left.
+    let outside = grid.as_ref().is_some_and(Grid::labels_outside);
+    if outside && edge {
+        return Err("grid takes no \"labelPosition\": \"outside\" on an edge sheet, whose map runs to the page's edges".into());
+    }
+    let (room_side, room_end) = if outside { (0.0, 0.0) } else { (strip_side, strip_end) };
+    let (ring_side, ring_end) = if outside { (strip_side, strip_end) } else { (0.0, 0.0) };
     let reference = reference.unwrap_or_else(|| language.reference(step.is_some()).map(Into::into).to_vec());
     let step_said = step.map_or_else(
         || "—".to_string(),
@@ -1049,7 +1058,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             let area = (sheet && !slide && matches!(style, Style::Panel | Style::Editorial))
                 .then(|| aspect(&plane))
                 .flatten()
-                .map(|a| (((lw - 2.0 * room_side).max(1.0) * a + 2.0 * room_end) * 1.15).max(40.0 * k));
+                .map(|a| (((lw - 2.0 * (room_side + ring_side)).max(1.0) * a + 2.0 * (room_end + ring_end)) * 1.15).max(40.0 * k));
             // The least a sheet is cut to, with 1·k to spare (a pass may land 0.5 mm short): its
             // column's texts down to the locator and 30·k for it and the legend (which the panel's
             // check asks for), or the 40·k the map's frame needs. A shorter frame fails the next
@@ -1073,7 +1082,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             _ if freed > 0.0 => {
                 // The height the frame must grow to for its legend: none when the column holds it.
                 let short = laid.3.filter(|_| legend.is_some() || colorbar).and_then(|c| {
-                    let inner = inner_frame((lw, lh), (room_side, room_end));
+                    let inner = inner_frame((lw, lh), (room_side + ring_side, room_end + ring_end));
                     let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, inner)
                         .map(|(center, fitted)| (center, fixed_scale.unwrap_or(fitted)))?;
                     // Read on a copy: the session's map is only changed after the last refusal.
@@ -1122,6 +1131,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // on it; its panels take the rest.
     let ((fx, fy, fw, fh), cells) =
         if mosaic { mosaic_cells((fx, fy, fw, fh), panels.len(), 3.0 * k) } else { ((fx, fy, fw, fh), Vec::new()) };
+    // The frame gives up the ring its outside labels are written in, on each edge they are on.
+    let (fx, fy, fw, fh) = {
+        let (l, r) = (if labelled.left { ring_side } else { 0.0 }, if labelled.right { ring_side } else { 0.0 });
+        let (t, b) = (if labelled.top { ring_end } else { 0.0 }, if labelled.bottom { ring_end } else { 0.0 });
+        (fx + l, fy + t, fw - l - r, fh - t - b)
+    };
     // The extent fits within the grid's label strips (drawn inside the frame along its labelled
     // edges), on both sides so it stays centred, and its labels cover none of it.
     let (strip_w, strip_h) = (2.0 * room_side, 2.0 * room_end);
