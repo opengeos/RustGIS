@@ -412,7 +412,7 @@ fn box_is_in_a_dialog(salt: &str) -> bool {
 
 /// Whether the box `salt` is in a menu, which closes when the window opens: nothing draws the box
 /// then, so the window applies the system chosen itself (see [`apply_from_menu`]).
-fn box_is_in_a_menu(salt: &str) -> bool {
+pub(crate) fn box_is_in_a_menu(salt: &str) -> bool {
     menu_box_use(salt).is_some()
 }
 
