@@ -2788,7 +2788,7 @@ pub(crate) struct ReadNotice {
 }
 
 impl ReadNotice {
-    fn loss(code: LossCode, text: NoticeText) -> Self {
+    pub(crate) fn loss(code: LossCode, text: NoticeText) -> Self {
         ReadNotice { text, loss: Some(code) }
     }
 

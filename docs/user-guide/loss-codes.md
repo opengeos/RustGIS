@@ -132,9 +132,11 @@ A supplied height could not be read and was replaced with zero. This differs fro
 
 A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.
 
-**Where you see it:** exporting to a Shapefile (no .prj file) or to CSV; exporting layers on another body than the Earth; reading Zarr stores.
+**Where you see it:** exporting to a Shapefile (no .prj file) or to CSV; exporting layers on another body than the Earth; reading Zarr stores; a GeoLibre **Reproject Vector** output that can't be held in the system asked for.
 
 **What to do:** On reading, give the coordinate system in a form RustGIS reads ("crs" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name.
+
+A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: its coordinates are already longitude/latitude, and it is placed right. Leave it in WGS 84 rather than use Define Projection, which would read those degrees as the asked system's units and move it. To have it in another system RustGIS knows, export it with `share.exportLayer` and that `crs`, to a format that keeps a system (GeoPackage, Shapefile), which converts it.
 
 ### `dropped.epoch` { #dropped.epoch }
 
@@ -301,6 +303,14 @@ Something that refers to an item that isn't there, such as a layout element or m
 
 **What to do:** Correct the file so it holds the item referred to, or add what was left out again.
 
+### `dropped.symbol-layers` { #dropped.symbol-layers }
+
+Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones.
+
+**Where you see it:** importing a QGIS project or style (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it.
+
 ### `dropped.preset-setting` { #dropped.preset-setting }
 
 A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.
@@ -411,6 +421,14 @@ A map frame's graticule was drawn at a wider step than asked, because its step w
 
 **What to do:** Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.
 
+### `changed.overlay-grid` { #changed.overlay-grid }
+
+Polygons were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border shared with a feature the tool left whole may no longer match.
+
+**Where you see it:** Clip, for an output polygon feature (the part of one a mask cut, or the union of one of several polygons) whose own vertices it could not put back: doing so would have left it invalid, or the feature's coordinates could not be indexed.
+
+**What to do:** Where shared borders must match, snap the output to the input layer's vertices, or check its borders with a topology tool.
+
 ### `changed.position` { #changed.position }
 
 Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.
@@ -472,6 +490,14 @@ The map drew a sample of the features in view.
 Some points of a clustered or displaced layer were drawn alone at their own place, because a view groups only as many points as memory allows.
 
 **What to do:** Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped.
+
+### `approximated.levels` { #approximated.levels }
+
+Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, levels of polygon fills not kept, a lone marker drawn at level 0), so where features overlap, one feature's lower marks may cover another's upper ones.
+
+**Where you see it:** drawing a map or exporting it with **Draw strokes in levels** or **Draw marks in levels** on (`layer.strokeLevels`), for a layer read in place from its file, displaced points with marks, or more features than memory lets wait; and importing a QGIS project or style with symbol levels (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest.
 
 ### `approximated.resolution` { #approximated.resolution }
 
