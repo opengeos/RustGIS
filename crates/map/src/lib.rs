@@ -271,8 +271,8 @@ pub struct Layer {
     /// What No Fill hid, while it is on: Restore Fill puts back what wasn't changed since.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_hidden_fills")]
     pub hidden_fills: Option<HiddenFills>,
-    /// Draws the stacked strokes in levels (symbol levels): every feature's strokes of one
-    /// [`LineStroke::level`] before any of the next, so road casings join under the cores
+    /// Draws the layer in levels (symbol levels): every feature's strokes, or every point's marks,
+    /// of one [`LineStroke::level`] before any of the next, so road casings join under the cores
     /// instead of cutting across them where lines meet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stroke_levels: bool,
@@ -2247,7 +2247,7 @@ impl Layer {
     /// Extent in longitude/latitude.
     pub fn extent(&self) -> Extent {
         match (&self.raster, &self.source) {
-            (Some(r), _) => r.data.as_ref().map(|d| d.extent()).unwrap_or(Extent::EMPTY),
+            (Some(r), _) => r.drawing_grid().map(|d| d.extent()).unwrap_or(Extent::EMPTY),
             // A streamed layer's whole extent, not just the part read.
             (None, Some(s)) => s.info().map(|i| i.extent).filter(|e| !e.is_empty()).unwrap_or_else(|| self.dataset.lonlat_extent()),
             (None, None) => self.extent_cache.get(&self.dataset, self.geometry_rev),
