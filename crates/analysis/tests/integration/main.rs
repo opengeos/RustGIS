@@ -4,6 +4,7 @@ mod check_geometry;
 mod geometry_conversions;
 mod join_field;
 mod merge;
+mod overlay_systems;
 mod polar;
 mod repair_geometry;
 mod spatial_join_merge;

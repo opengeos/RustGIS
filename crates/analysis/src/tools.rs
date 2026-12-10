@@ -2525,6 +2525,7 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
         }
     }
     let n = out.features.len();
+    keep_source_crs(&mut out, ds, clip_ds);
     let mut r = result(out, format!("Clip: {n} features kept"))?;
     if without > 0 {
         r.losses.push(rustgis_data::loss::LossMessage {
