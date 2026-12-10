@@ -429,11 +429,17 @@ fn world() -> Session {
 /// drawn either side of midnight would differ (#4020).
 fn map_layout(s: &mut Session) {
     s.run("layout.new", &json!({"template": "map"})).unwrap();
+    let mut dropped = 0;
     for e in &mut s.project.layouts.last_mut().unwrap().elements {
         if let rustgis_map::layout::ElementKind::Text { text, .. } = &mut e.kind {
-            *text = text.replace(" · {date}", "");
+            if text.contains(" · {date}") {
+                *text = text.replace(" · {date}", "");
+                dropped += 1;
+            }
         }
     }
+    // A changed credit would leave `{date}` in and bring the midnight flake back unnoticed.
+    assert_eq!(dropped, 1, "the `map` template's credit no longer ends ` · {{date}}`");
 }
 
 /// `name` in the temporary folder, in full: an agent's relative path is refused while the
