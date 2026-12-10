@@ -296,6 +296,12 @@ pub(super) fn long_commands(boundaries: bool) {
         let data = base64::engine::general_purpose::STANDARD.encode(cloud);
         read(&s, "layer.addDataBytes", &json!({"fileName": "survey.las", "data": data, "crs": "EPSG:3857"}));
     }
+    // An ASCII grid's text, read ahead as its bytes are.
+    read(
+        &s,
+        "layer.addDataText",
+        &json!({"fileName": "grid.asc", "text": "ncols 2\nnrows 1\nxllcorner 500000\nyllcorner 4500000\ncellsize 10\n1 2\n", "crs": "EPSG:32630"}),
+    );
     // Past the first few thousand features, the GeoJSON scan looks at Cancel again.
     let many: Vec<Value> = (0..4097)
         .map(|i| json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0 + f64::from(i) * 1e-4, 45.0]}}))
@@ -371,6 +377,10 @@ pub(super) fn long_commands(boundaries: bool) {
         read(&s, "layer.addDataBytes", &json!({"fileName": "t.parquet", "data": data}));
     }
     read(&s, "table.statistics", &json!({"layer": "Cities", "field": "pop_max"}));
+    // Scoped to the view, so it marks its rows (with progress) before it tallies them.
+    read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name", "statistic": "sum", "field": "pop_max", "scope": "view"}));
+    // The whole layer, with no rows to mark: it looks at Cancel as it tallies them.
+    read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name"}));
     read(&s, "data.similar", &json!({"layer": "Cities", "row": 0, "fields": ["pop_max"], "count": 2}));
     // The topology worker evaluates the primary query before its geometric check.
     {
