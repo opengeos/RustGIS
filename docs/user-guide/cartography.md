@@ -1386,7 +1386,8 @@ undo step; a drag that starts anywhere else pans the map as usual, and a move th
 (see above, or a drop where the map shows no place) is said in the status bar and leaves the shape.
 A shape on a hidden layer, or in a row the map doesn't draw (a filter, the time, the view clipping
 distance), isn't grabbed. On the globe the preview slides the shape across the screen; it lands where
-the move puts it, which can differ in size and outline. A graphics layer that isn't **Selectable**
+the move puts it, which can differ in size and outline. A shape partly behind the globe is grabbed and
+previewed by its visible places joined by straight edges. A graphics layer that isn't **Selectable**
 keeps its texts and shapes from being picked, moved or edited. Closing the
 pane keeps the text selected; double-clicking it or right-clicking it › **Edit Text…** opens the
 pane again. Text sizes go from 2 to 400 points, on the map as on a layout page.

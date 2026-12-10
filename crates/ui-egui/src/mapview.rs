@@ -2685,6 +2685,8 @@ pub(crate) fn lonlat_to_screen(app: &RustGisApp, rect: Rect, c: Coord) -> Option
 /// it closes: the rings of a polygon, the parts of a line, the places of a point. A place the map
 /// doesn't show (behind the globe) is left out; a shape with a place that can't be given in
 /// longitude/latitude is left out whole (not grabbed, no preview), as the move would be refused.
+/// On the globe the visible places of a shape partly behind it are joined by straight edges, so the
+/// grab and the preview have a chord where the shape's own edge goes behind the horizon.
 fn shape_on_screen(
     app: &RustGisApp,
     rect: Rect,
