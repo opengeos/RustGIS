@@ -1376,12 +1376,11 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                 Some((put, Some(placed))) => (Some(put), placed),
                 Some((_, None)) => (None, at),
                 None => {
-                    // The note on this count is about moved labels, which this isn't.
-                    let counted = (astray.get(), unplaced.get());
+                    // put_at counts a place it takes through WGS 84 or can't give; one with no
+                    // longitude/latitude never reaches it.
                     let wanted = site.and_then(|site| site.at);
                     let placed = wanted.filter(|c| c.is_finite()).and_then(|c| put_at([c.x, c.y]));
-                    astray.set(counted.0);
-                    unplaced.set(counted.1 + usize::from(wanted.is_some() && placed.is_none()));
+                    unplaced.set(unplaced.get() + usize::from(wanted.is_some_and(|c| !c.is_finite())));
                     not_placed += usize::from(site.is_none() && !along_line && !paused);
                     (None, placed.unwrap_or(at))
                 }
@@ -1443,7 +1442,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     });
     let astray_note = (astray.get() > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} moved label(s) the map's own conversion doesn't reach put through WGS 84, which may be some decimetres from where they were drawn",
+            "{name}: {n} label(s) the map's own conversion doesn't reach put through WGS 84, which may be some decimetres from where they were drawn",
             [("name", ds.name.clone().into()), ("n", astray.get().to_string().into())],
         )
     });
