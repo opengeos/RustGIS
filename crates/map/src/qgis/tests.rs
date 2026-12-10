@@ -5259,6 +5259,28 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     let s = read_style(&capped, "Fields", &mut report).unwrap();
     assert!(!noted(&report), "{:?}", report.notes);
     assert_eq!(s.fill_outline_level, Some(None));
+    // Outlines at two levels in one symbol (5, then 1): drawn once, at the last one's, said.
+    let mut report = Report::default();
+    let s = read_style(&qml("fill", &format!("{}{}{}", fill_at(2), line_at(5), line_at(1))), "Fields", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("in one symbol") && n.loss.is_some()), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
+    // Set by an expression: a lone fill kept at its level takes the symbol's colour; a hidden
+    // outline an expression colours keeps its level, under the fill.
+    let by = |name: &str, layer: String| {
+        layer.replace(
+            "</Option></layer>",
+            &format!(
+                r#"</Option><data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties"><Option type="Map" name="{name}"><Option value="true" type="bool" name="active"/><Option value="'red'" type="QString" name="expression"/><Option value="3" type="int" name="type"/></Option></Option><Option value="collection" type="QString" name="type"/></Option></data_defined_properties></layer>"#
+            ),
+        )
+    };
+    let s = read_style(&qml("fill", &by("fillColor", fill_at(2))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_layers.clone().unwrap_or_default().iter().map(|f| (f.level, f.color)).collect::<Vec<_>>(), [(Some(2), None)]);
+    let hidden = line_at(1).replace("0,0,0,255", "0,0,0,0");
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(2), hidden)), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_outline_level, Some(None));
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(2), by("outlineColor", hidden))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
     // Fills with no pass are at 0, as QGIS reads them: drawn together, not one over the other.
     let s =
         read_style(&qml("fill", &hatch.replace(" pass=\"1\"", "").replace(" pass=\"2\"", "")), "Fields", &mut Report::default()).unwrap();

@@ -7299,12 +7299,13 @@ fn render_frame_attempt(
                         // (a dense layer seen whole is mostly these, and a path each is slow). Not
                         // stacked strokes: a splat would draw them unshifted, in one colour. Stacked
                         // fills show as the colour they make together at that size. Nor a polygon
-                        // drawn in levels: its fill and outline go down with their levels.
+                        // waiting to be drawn in levels: its fill and outline go down with their
+                        // levels (one past the room drawn now is splatted here).
                         let splat_sym = if fills.is_empty() { sym } else { Symbol { fill: pattern_fill::tint(fills, sym.fill), ..sym } };
                         if globe.is_none()
                             && !layer.graphics
                             && strokes.is_empty()
-                            && !(fill_levels && matches!(g, Geometry::Polygon(_)))
+                            && !(fill_levels && matches!(g, Geometry::Polygon(_)) && stacked.len() < level_room)
                             && let Some(e) = extents.get(row)
                             && (ctx.splat(dest, e, g, &splat_sym)
                                 || (!gpu && direct && fills.is_empty() && ctx.small_polygon(dest, e, g, &sym)))
@@ -7411,7 +7412,11 @@ fn render_frame_attempt(
                             } else {
                                 let here: Vec<rustgis_map::fills::FillLayer> =
                                     fills.iter().enumerate().filter(|(i, fl)| fl.level_at(*i) == level).map(|(_, fl)| *fl).collect();
-                                if !here.is_empty() && !splat(ctx, dest, &Symbol { fill: pattern_fill::tint(&here, sym.fill), ..bare }) {
+                                // (Pictures keep their path: a tint has no colour of theirs.)
+                                let pictures = rustgis_map::fills::fills_have_pictures(&here, |_| true);
+                                if !here.is_empty()
+                                    && (pictures || !splat(ctx, dest, &Symbol { fill: pattern_fill::tint(&here, sym.fill), ..bare }))
+                                {
                                     ctx.filled(dest, polys, &bare, &here);
                                 }
                             }
@@ -19939,6 +19944,27 @@ mod tests {
         let r = render(&mut small, &view).unwrap();
         let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
         assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck, red over blue: {specks:?}");
+        // With room for one to wait, the other, drawn at once, is still blended in.
+        let mut two = Map::new("Map");
+        two.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("specks", GeometryType::Polygon, vec![]);
+        for dx in [-0.05, 0.05] {
+            let ring =
+                vec![Coord::new(dx - t, -t), Coord::new(dx + t, -t), Coord::new(dx + t, t), Coord::new(dx - t, t), Coord::new(dx - t, -t)];
+            d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        }
+        let both = two.add_dataset(d);
+        let l = two.layer_mut(both).unwrap();
+        l.renderer = rustgis_map::Renderer::Single(symbol);
+        l.stroke_levels = true;
+        l.fill_layers = small.layer(tiny).unwrap().fill_layers.clone();
+        LEVEL_LIMIT.with(|c| c.set(Some(1)));
+        let r = render(&mut two, &view);
+        LEVEL_LIMIT.with(|c| c.set(None));
+        let r = r.unwrap();
+        let sides =
+            |left: bool| (0..20u32).any(|y| (0..20u32).any(|x| (x < 10) == left && r.pixmap.pixel(x, y).is_some_and(|p| p.green() < 255)));
+        assert!(sides(true) && sides(false), "both specks shown");
     }
 
     #[test]

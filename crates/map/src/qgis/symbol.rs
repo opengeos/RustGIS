@@ -160,6 +160,22 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
         _ => marker(&layers, reference, turned && rotation.is_none(), levels, layer, report),
     };
     out.rotation = rotation;
+    if sym.attribute("type") == Some("fill") {
+        // A fill kept alone for its symbol level, whose colour an expression sets: it takes the
+        // symbol's colour, as the plain fill it stands for does.
+        if by.fill.is_some()
+            && let [only] = out.fills.as_mut_slice()
+            && only.pattern == FillPattern::Solid
+            && only.color == Some(out.symbol.fill)
+        {
+            only.color = None;
+        }
+        // An outline keeps its level where it shows, or where an expression may show it.
+        let s = &out.symbol;
+        if !((s.stroke.a() > 0 || by.stroke.is_some()) && (s.stroke_width > 0.0 || by.stroke_width.is_some())) {
+            out.outline_level = None;
+        }
+    }
     let data_colours = by.fill.is_some() || by.stroke.is_some() || by.stroke_width.is_some();
     // A lone marker a mark only to keep its symbol level, whose colours an expression sets: the
     // symbol itself at level 0 (said), which takes them as a plain marker does.
@@ -412,7 +428,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                     }
                 });
                 if prop(p, "outline_style") != Some("no") {
-                    outline_pass = pass;
+                    outline_at(&mut outline_pass, pass, layer, report);
                     if dashed(prop(p, "outline_style")) {
                         report.approximated(layer, "dashed polygon outlines, drawn solid");
                     }
@@ -422,7 +438,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
             }
             "SimpleLine" => {
                 if prop(p, "line_style") != Some("no") {
-                    outline_pass = pass;
+                    outline_at(&mut outline_pass, pass, layer, report);
                     if dashed(prop(p, "line_style")) || prop(p, "use_custom_dash") == Some("1") {
                         report.approximated(layer, "dashed polygon outlines, drawn solid");
                     }
@@ -541,9 +557,25 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
     // Its outline's level, beside its top fill's (level 0 with no stacked fills): the renderer
     // decides, over all its classes, whether outlines are drawn with their top fills.
     let top = stack.iter().enumerate().map(|(i, f)| f.level_at(i)).max().unwrap_or(0);
-    let outline_level =
-        (levels && symbol.stroke.a() > 0 && symbol.stroke_width > 0.0).then(|| Outline { pass: outline_pass.unwrap_or(top), top });
+    // (Whether it shows, an expression's colour or width included, `read` decides.)
+    let outline_level = levels.then(|| Outline { pass: outline_pass.unwrap_or(top), top });
     Converted { symbol, strokes: Vec::new(), rotation: None, by: SymbolBy::default(), fills: stack, outline_level }
+}
+
+/// A polygon outline drawn at `pass` (in levels), over any before it: RustGIS draws one outline,
+/// the last, so one before it at another level is said.
+fn outline_at(outline_pass: &mut Option<u8>, pass: Option<u8>, layer: &str, report: &mut Report) {
+    if let (Some(had), Some(now)) = (*outline_pass, pass)
+        && had != now
+    {
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            rustgis_data::loss::LossCode::ApproximatedLevels,
+            "polygon outlines at different symbol levels in one symbol: drawn once, at the last one's level",
+        );
+    }
+    *outline_pass = pass;
 }
 
 /// A gradient fill's (or a shapeburst fill's, `burst`) first colour and the rest of it: its two

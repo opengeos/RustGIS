@@ -305,7 +305,7 @@ pub(crate) fn fills_editor(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tok
                             },
                         ];
                         for option in options {
-                            let option = FillLayer { color: f.color, ..option };
+                            let option = FillLayer { color: f.color, level: f.level, ..option };
                             if ui.selectable_label(kind(&option) == kind(&f), tl!(kind(&option))).clicked() && kind(&option) != kind(&f) {
                                 set(app, option);
                             }
