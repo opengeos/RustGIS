@@ -1091,7 +1091,8 @@ mod folder {
         File(Recovery),
     }
 
-    type Pending = Arc<Mutex<Option<Snapshot>>>;
+    /// The waiting checkpoint and the interface language current when it was last replaced.
+    type Pending = Arc<Mutex<Option<(Snapshot, Lang)>>>;
 
     /// What the background thread is asked to do, in order.
     enum Job {
@@ -1146,11 +1147,11 @@ mod folder {
             if let Some(slot) = &self.latest {
                 let mut next = slot.lock().unwrap_or_else(|e| e.into_inner());
                 if next.is_some() {
-                    *next = Some(snapshot);
+                    *next = Some((snapshot, crate::i18n::current()));
                     return;
                 }
             }
-            let slot = Arc::new(Mutex::new(Some(snapshot)));
+            let slot = Arc::new(Mutex::new(Some((snapshot, crate::i18n::current()))));
             self.latest = Some(slot.clone());
             self.enqueue(Job::Checkpoint(slot));
         }
@@ -1505,7 +1506,7 @@ mod folder {
         // That snapshot includes them. Entries queued behind it still need to be appended.
         let mut before_base = Vec::new();
         let mut next = rx.recv().ok();
-        let mut skipped: Option<(Box<Project>, Recovery)> = None;
+        let mut skipped: Option<(Box<Project>, Recovery, Lang)> = None;
         // Recovered copies that couldn't become this run's copy: removed once a newer copy is
         // written or the copy is cleared (until then, a crash leaves them to be offered again).
         let mut leftover: Vec<PathBuf> = Vec::new();
@@ -1527,7 +1528,7 @@ mod folder {
                     Job::Write(..) if skipped.is_none() => {
                         copy_finished();
                         if let Job::Write(project, about) = job {
-                            skipped = Some((project, about));
+                            skipped = Some((project, about, language));
                         }
                         next = Some((later, later_language));
                         continue;
@@ -1555,7 +1556,13 @@ mod folder {
                     let (landed, newest) = match write(*project, about) {
                         Ok(written) => (Some(written), true),
                         Err(e) => {
-                            let fallback = earlier.map(|(project, about)| write(*project, about));
+                            // The held copy is written in the language it was queued in.
+                            let fallback = earlier.map(|(project, about, earlier_language)| {
+                                crate::i18n::set_current(earlier_language);
+                                let written = write(*project, about);
+                                crate::i18n::set_current(language);
+                                written
+                            });
                             if let Some(Err(again)) = &fallback {
                                 log::warn!("autosave: the copy before it failed too: {again}");
                             }
@@ -1595,7 +1602,8 @@ mod folder {
                 }
                 Job::Checkpoint(slot) => {
                     let snapshot = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    if let Some((project, about)) = snapshot {
+                    if let Some(((project, about), checkpoint_language)) = snapshot {
+                        crate::i18n::set_current(checkpoint_language);
                         match write(*project, &about) {
                             Ok(()) => leftover.drain(..).for_each(|p| remove_copy(dir, &p)),
                             Err(e) => fail(e),
@@ -2133,6 +2141,46 @@ mod folder {
             assert_eq!(*SAID.lock().unwrap_or_else(|e| e.into_inner()), ["de", "en"]);
         }
 
+        /// The languages the failing writer was called in, with the copy's name, in order.
+        static TRIED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+        /// A writer that records the language its thread speaks and fails the copy named "new".
+        fn new_fails_in_its_language(_: &std::path::Path, project: Project, _: &Recovery) -> Result<(), String> {
+            TRIED.lock().unwrap_or_else(|e| e.into_inner()).push((project.name.clone(), crate::i18n::current().code().to_string()));
+            if project.name == "new" { Err("no room".into()) } else { Ok(()) }
+        }
+
+        /// A copy held back for a newer one is written in its own language when the newer fails.
+        #[test]
+        fn a_held_copy_is_written_in_the_language_it_was_queued_in() {
+            let (tx, rx) = channel();
+            let german = Lang::from_code("de").unwrap();
+            tx.send((Job::Write(Box::new(Project::new("old")), Recovery::default()), german)).unwrap();
+            tx.send((Job::Write(Box::new(Project::new("new")), Recovery::default()), Lang::EN)).unwrap();
+            drop(tx);
+            let error = Mutex::new(None);
+            let dir = tempfile::tempdir().unwrap();
+            TRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            work_with(dir.path(), &rx, &error, &Arc::default(), &Default::default(), new_fails_in_its_language);
+            let tried = TRIED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            assert_eq!(tried, [("new".to_string(), "en".to_string()), ("old".to_string(), "de".to_string())]);
+        }
+
+        /// A waiting phone checkpoint that is replaced takes the language of the one replacing it.
+        #[test]
+        fn a_replaced_checkpoint_takes_the_current_language() {
+            let (jobs, rx) = channel();
+            let mut queue = Queue { jobs, latest: None, gap: false };
+            crate::i18n::set_current(Lang::from_code("de").unwrap());
+            queue.checkpoint((Box::new(Project::new("first")), Recovery::default()));
+            crate::i18n::set_current(Lang::EN);
+            queue.checkpoint((Box::new(Project::new("second")), Recovery::default()));
+            let (Job::Checkpoint(slot), _) = rx.try_recv().unwrap() else { panic!("expected a checkpoint") };
+            let ((project, _), language) = slot.lock().unwrap().take().unwrap();
+            assert_eq!((project.name.as_str(), language.code()), ("second", "en"));
+            assert!(rx.try_recv().is_err(), "the second checkpoint replaced the first");
+        }
+
         /// Writes copies as the store does, except a project named "boom", whose copy panics.
         fn boom_panics(dir: &std::path::Path, project: Project, about: &Recovery) -> Result<(), String> {
             if project.name == "boom" {
@@ -2204,7 +2252,7 @@ mod folder {
             let checkpoint = |name| (Box::new(Project::new(name)), Recovery::default());
             let take = || {
                 let (Job::Checkpoint(slot), _) = rx.try_recv().unwrap() else { panic!("expected a checkpoint") };
-                slot.lock().unwrap().take().map(|(project, _)| project.name)
+                slot.lock().unwrap().take().map(|((project, _), _)| project.name)
             };
 
             queue.checkpoint(checkpoint("first"));
