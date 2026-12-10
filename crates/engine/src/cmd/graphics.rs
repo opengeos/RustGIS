@@ -803,6 +803,8 @@ impl MoveMap {
     }
 
     /// Every vertex gone by the drag, or why the shape can't be.
+    /// Tests: `an_ordinary_move_works_on_another_world_projection`,
+    /// `a_result_on_the_edge_of_a_world_drawn_once_is_refused`.
     fn shifted(&self, shape: &rustgis_data::Geometry, by: (f64, f64)) -> Result<rustgis_data::Geometry, String> {
         self.one_copy(shape)?;
         let worst = std::cell::Cell::new(None::<Off>);
