@@ -140,9 +140,11 @@ A supplied height could not be read and was replaced with zero. This differs fro
 
 A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.
 
-**Where you see it:** exporting to a Shapefile (no .prj file) or to CSV; exporting layers on another body than the Earth; reading Zarr stores.
+**Where you see it:** exporting to a Shapefile (no .prj file) or to CSV; exporting layers on another body than the Earth; reading Zarr stores; a GeoLibre **Reproject Vector** output that can't be held in the system asked for.
 
 **What to do:** On reading, give the coordinate system in a form RustGIS reads ("crs" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name.
+
+A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: its coordinates are already longitude/latitude, and it is placed right. Leave it in WGS 84 rather than use Define Projection, which would read those degrees as the asked system's units and move it. To have it in another system RustGIS knows, export it with `share.exportLayer` and that `crs`, to a format that keeps a system (GeoPackage, Shapefile), which converts it.
 
 ### `dropped.epoch` { #dropped.epoch }
 
@@ -250,6 +252,18 @@ before any export, without a code.
 
 **What to do:** Move or resize the element so it lies inside the page, or make the page larger.
 
+### `dropped.pdf-appearance` { #dropped.pdf-appearance }
+
+The PDF renderer could not draw some content, a mask or an annotation, so it was left blank or left out.
+
+**What to do:** Check the affected page against the original PDF.
+
+### `dropped.placement` { #dropped.placement }
+
+A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.
+
+**What to do:** Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport.
+
 ### `dropped.anchored` { #dropped.anchored }
 
 A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.
@@ -308,6 +322,14 @@ Something that refers to an item that isn't there, such as a layout element or m
 **Where you see it:** opening a project or importing a layout file.
 
 **What to do:** Correct the file so it holds the item referred to, or add what was left out again.
+
+### `dropped.symbol-layers` { #dropped.symbol-layers }
+
+Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones.
+
+**Where you see it:** importing a QGIS project or style (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it.
 
 ### `dropped.preset-setting` { #dropped.preset-setting }
 
@@ -419,6 +441,14 @@ A map frame's graticule was drawn at a wider step than asked, because its step w
 
 **What to do:** Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.
 
+### `changed.overlay-grid` { #changed.overlay-grid }
+
+Polygons were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border shared with a feature the tool left whole may no longer match.
+
+**Where you see it:** Clip, for an output polygon feature (the part of one a mask cut, or the union of one of several polygons) whose own vertices it could not put back: doing so would have left it invalid, or the feature's coordinates could not be indexed.
+
+**What to do:** Where shared borders must match, snap the output to the input layer's vertices, or check its borders with a topology tool.
+
 ### `changed.position` { #changed.position }
 
 Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.
@@ -461,6 +491,14 @@ Curves, circles, rotated boxes or edges that follow the Earth's curve were read,
 
 **What to do:** Keep the source file where exact curves matter: RustGIS draws curves as straight segments.
 
+### `approximated.multipatch` { #approximated.multipatch }
+
+A multipatch was drawn flat instead of as its 3D faces: as its footprint, with its lowest and highest Z in fields, or as the outline of its points where its faces could not be merged or none of them was seen from above.
+
+**Where you see it:** reading File Geodatabase data with 3D multipatch features.
+
+**What to do:** Keep the source file where the 3D faces matter: RustGIS draws a multipatch as its footprint or the outline of its points.
+
 ### `approximated.overview` { #approximated.overview }
 
 A raster's overview values were used instead of full-resolution samples.
@@ -481,6 +519,14 @@ Some points of a clustered or displaced layer were drawn alone at their own plac
 
 **What to do:** Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped.
 
+### `approximated.levels` { #approximated.levels }
+
+Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, levels of polygon fills not kept, a lone marker drawn at level 0), so where features overlap, one feature's lower marks may cover another's upper ones.
+
+**Where you see it:** drawing a map or exporting it with **Draw strokes in levels** or **Draw marks in levels** on (`layer.strokeLevels`), for a layer read in place from its file, displaced points with marks, or more features than memory lets wait; and importing a QGIS project or style with symbol levels (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest.
+
 ### `approximated.resolution` { #approximated.resolution }
 
 A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).
@@ -496,6 +542,12 @@ A web style draws part of a layer's symbology differently from the map, such as 
 **Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values.
 
 **What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again.
+
+### `approximated.pdf-font` { #approximated.pdf-font }
+
+PDF text may be drawn with a substitute font, or not drawn, because a font the page chooses can't be read or isn't in the file.
+
+**What to do:** Embed the original fonts in the PDF before importing it, and where an embedded font can't be read, regenerate the PDF with a readable copy of it.
 
 ## Assumed
 
@@ -542,3 +594,11 @@ A DXF entity was placed using a fallback extrusion direction because the supplie
 **Where you see it:** importing DXF circles or arcs with an unreadable extrusion Z. The extrusion direction determines how the circle or arc is placed; it is not the entity's elevation.
 
 **What to do:** Correct the extrusion direction in the source drawing and import it again.
+
+### `assumed.no-query` { #assumed.no-query }
+
+A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.
+
+**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Validate Topology, Route, Neighborhood, Simulate Points and the AlphaEarth similarity's reference layer, when a layer's saved query names a field it no longer has or does not parse.
+
+**What to do:** Fix or clear the layer's definition query (Data › Definition Query).

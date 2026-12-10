@@ -424,12 +424,16 @@ Each layer keeps its look:
   file of their own, relative to the project's folder or, in a style, to the style's; an SVG in its
   layer's fill, outline and outline width where it takes them, as `param(fill)`), on points
   (anchored where QGIS anchors them) and along lines; a marker symbol of several layers, or one
-  shifted, turned or anchored off its centre, as a point's marks; a marker angle taken from a
+  shifted, turned or anchored off its centre, as a point's marks (their rendering passes as their
+  levels in symbol levels; a lone marker at a pass above 0 kept as a mark, so it keeps its
+  level, unless an expression sets its colours and it turns as the layer's markers do: then it
+  is the plain marker, at level 0, and the import says so); a marker angle taken from a
   field (`"field"` or `- "field"`) as the layer's rotation field; a fill symbol of several layers
   as stacked fills, its brush patterns (horizontal, vertical, diagonal, cross) and line pattern
   fills as hatch lines, point pattern fills as markers on their grid, gradient and shapeburst
   fills with their colours or colour ramp, and the fills not drawn yet (dense brushes, SVG, raster
-  and random fills as a tint of their colour).
+  and random fills as a tint of their colour). A polygon layer's stacked fills in symbol levels
+  are drawn a feature at a time, noted.
 - **Layer settings**: opacity, blending, visibility range, filter (subset string), and the
   reference scale.
 - **Diagrams**: pie charts as pie [diagrams](cartography.md#diagrams), their slices in QGIS's order and
@@ -896,6 +900,14 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 - **Profile**: elevation profiles along clicked points or selected lines, auto-completed to the
   raster's edge, or across a line (a cross section), with gain, loss and a chart.
 - **Infographics** (Home tab) summarise what's in view: counts, totals and top categories.
+  **Chart this layer…** on a layer's card makes a bar chart of that layer: a bar per value of a
+  field, counting its features or taking the sum, mean, minimum or maximum of a numeric field,
+  over the **Whole layer** or only the features **In view**. A chart shows up to ten bars, the
+  largest first; with more values than that, the tenth is one **Other** bar for the rest. A chart
+  belongs to its map: it stays in the pane's Charts section while that map moves, hides while
+  another map is shown, and goes when its own close button removes it or another project opens;
+  **Edit chart** changes one. They aren't saved with the project (`info.chart` reads one
+  chart's bars).
 - **Offline**: Download Map takes the data in view into an offline area; open it to edit, then
   Sync sends changed, new and deleted features back and refreshes it. A feature changed in the
   map since the last sync and also edited or deleted offline takes the offline version, with a

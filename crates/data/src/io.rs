@@ -332,6 +332,7 @@ pub fn sniff_extension(bytes: &[u8]) -> Option<&'static str> {
         _ if start.starts_with('<') && crate::citygml::looks_like_citygml(bytes) => "gml",
         _ if start.starts_with('<') && text.contains("<kml") => "kml",
         _ if start.starts_with('<') && text.contains("<gpx") => "gpx",
+        _ if crate::raster::ascii::looks_like(start) => "asc",
         // Text whose first two lines a separator splits alike, and no control characters.
         _ if !start.starts_with('<') && split_alike && !head.iter().any(|&b| b < 9 || (b > 13 && b < 32)) => "csv",
         _ => return None,
@@ -1306,6 +1307,9 @@ fn write_path_as(
     leaving_out: bool,
     compare: bool,
 ) -> Result<(PathWritten, Option<rustgis_geom::Extent>)> {
+    // Every format's writer, a Shapefile's parts and a GeoPackage's database too, writes beside
+    // or at `path`: checked once here as well as by the atomic writes (#4005).
+    crate::open_guard::check(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if crs != Crs::LonLat && PROJECTED_FORMATS.contains(&ext.as_str()) {
         check_projected(&ext, crs)?;
@@ -1906,6 +1910,8 @@ pub fn write_atomic_with<T, E: From<std::io::Error>>(
     path: &Path,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
+    // A destination a run's admission let through is checked again as it is written (#4005).
+    crate::open_guard::check(path)?;
     let path = link_target(path)?;
     atomic_write_at(path, write)
 }
@@ -2009,6 +2015,7 @@ pub fn replace_atomic_with<T, E: From<std::io::Error>>(
 /// [`StagedWrite::commit`] installs them. Dropping the result discards the staged file.
 pub fn stage_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<StagedWrite> {
     use std::io::Write;
+    crate::open_guard::check(path)?;
     stage_at(link_target(path)?, 8 << 10, |w| w.write_all(bytes)).map(|(staged, ())| staged)
 }
 
@@ -2018,6 +2025,7 @@ pub fn stage_streamed<T, E: From<std::io::Error>>(
     path: &Path,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<(StagedWrite, T), E> {
+    crate::open_guard::check(path)?;
     // A streamed write (a raster's tiles) goes through a buffer of a megabyte.
     stage_at(link_target(path)?, 1 << 20, write)
 }
@@ -2032,6 +2040,7 @@ pub fn stage_streamed_new<T, E: From<std::io::Error>>(
     folder: Option<&Path>,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<(StagedWrite, T), E> {
+    crate::open_guard::check(path)?;
     std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut held = Reserved { path: Some(path.to_path_buf()), folder: folder.map(Path::to_path_buf) };
     let (mut staged, value) = stage_at(path.to_path_buf(), 1 << 20, write)?;
@@ -4733,6 +4742,24 @@ pub fn delimited_text<'a>(file_name: &str, bytes: &'a [u8]) -> Result<(std::borr
     // would become "ï»¿" at the start of the first header.
     let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes));
     Ok((text, Some(format!("{file_name} isn't UTF-8 text: it was read as Windows-1252 (Latin-1)"))))
+}
+
+/// UTF-16 text from its bytes (big-endian when `big_endian`, without a byte-order mark), and how
+/// many characters couldn't be read: a lone surrogate, each the replacement character (U+FFFD),
+/// and an odd last byte, left out.
+pub(crate) fn utf16_text(bytes: &[u8], big_endian: bool) -> (String, usize) {
+    let (pairs, odd) = bytes.as_chunks::<2>();
+    let units = pairs.iter().map(|&p| if big_endian { u16::from_be_bytes(p) } else { u16::from_le_bytes(p) });
+    let mut bad = odd.len();
+    let text: String = char::decode_utf16(units)
+        .map(|c| {
+            c.unwrap_or_else(|_| {
+                bad += 1;
+                char::REPLACEMENT_CHARACTER
+            })
+        })
+        .collect();
+    (text, bad)
 }
 
 /// Whether a name is gzip-compressed delimited text, rather than an arbitrary gzip archive.
@@ -10591,6 +10618,31 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(ds.features.len(), 1);
         assert!(report.messages.iter().any(|m| m.contains("also holds")), "{:?}", report.messages);
+    }
+
+    #[test]
+    fn ascii_grid_formats_by_contents() {
+        for grid in [
+            "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 4500000\ncellsize 10\n1 2\n3 4\n",
+            "NCOLS\t2\nNROWS 2\nXLLCENTER 5\nYLLCENTER 5\nDX 10\nDY 20\nNODATA_VALUE -9999\n1 2\n3 4\n",
+            "ncols 2\nnrows 2\nxleftcorner 0\nyllcorner 0\ncellsize 10\n1 2\n3 4\n",
+            "ncols 2\nnrows 2\nbyteorder 1\nxllcorner 0\nyllcorner 0\ncellsize 10\n1 2\n3 4\n",
+        ] {
+            assert_eq!(sniff_extension(grid.as_bytes()), Some("asc"));
+        }
+    }
+
+    #[test]
+    fn ascii_grid_sniff_does_not_take_unrelated_or_incomplete_text() {
+        for text in [
+            "ncols,nrows,cellsize\n2,2,10\n",
+            "ncols 2\nnrows 2\n",
+            "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ndx 10\n",
+            "ncols two\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 10\n",
+            "<html>ncols 2 nrows 2 xllcorner 0 yllcorner 0 cellsize 10</html>",
+        ] {
+            assert_ne!(sniff_extension(text.as_bytes()), Some("asc"), "{text}");
+        }
     }
 
     #[test]
