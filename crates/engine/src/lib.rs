@@ -3019,6 +3019,8 @@ impl Session {
                 let committed = std::mem::replace(&mut self.project, snap);
                 self.keep_read_notes(&committed);
                 let sync_changed = self.keep_synced(&committed);
+                // Not into another project's: one opened during the command keeps its own items.
+                let remote_kept = self.opened == opened && self.keep_shared_remote(&committed);
                 (self.trusted_tasks, self.trusted_models, self.trusted_notebooks) = trust;
                 self.active_layout = open_layout;
                 self.active_layer = open_layer;
@@ -3080,6 +3082,9 @@ impl Session {
                 if sync_changed {
                     self.mark_unsaved();
                     self.warn("Source-file records were kept: rolling back a command does not undo its file writes");
+                }
+                if remote_kept {
+                    self.mark_unsaved();
                 }
                 if recorded_failure || sync_changed {
                     if self.depth == 0 && self.project.gp_history.len() > 500 {
@@ -3441,10 +3446,12 @@ impl Session {
             self.notify_text(message, true);
         }
         let (mut lost, mut held, mut failed, mut dropped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut preview_notices = Vec::new();
         let mut assumed_rgb = 0u32;
         for m in &mut self.project.maps {
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
+                rl.poll_preview_hold();
                 if let Some(e) = rl.error_unsaid() {
                     failed.push((l.name.clone(), e));
                 }
@@ -3452,9 +3459,17 @@ impl Session {
                 if !dropped_here.is_empty() {
                     dropped.push((l.name.clone(), dropped_here));
                 }
+                assumed_rgb = assumed_rgb.saturating_add(u32::from(rl.assumed_rgb_unsaid()));
+                if rl.take_landed_preview() {
+                    preview_notices.extend(cmd::raster::take_read_notices(&l.name, rl, None));
+                    continue;
+                }
+                // Its overview failed or was cancelled: what reading its header lost, said once.
+                if let Some(grid) = rl.take_dropped_preview() {
+                    lost.extend(grid.lost.iter().cloned().map(|what| (l.name.clone(), what)));
+                }
                 let (in_place, tiled) = (rl.reads_in_place(), rl.tiled);
                 lost.extend(rl.lost_unsaid().into_iter().map(|what| (l.name.clone(), what)));
-                assumed_rgb = assumed_rgb.saturating_add(u32::from(rl.assumed_rgb_unsaid()));
                 let Some(d) = rl.pixels_unsaid() else { continue };
                 if let Some(what) = in_place.then(|| in_place_overview(&d, tiled)).flatten() {
                     held.push((l.name.clone(), what));
@@ -3510,6 +3525,9 @@ impl Session {
         }
         // What a header left out, as adding the layer says it (one notice a kind, with counts).
         cmd::raster::say_losses(self, lost);
+        for notice in preview_notices {
+            self.say_read(notice);
+        }
         self.notify_counted(
             Some(rustgis_data::loss::LossCode::AssumedBandColours),
             "{n} raster layer(s) use an assumed RGB mapping. See the band choices in Symbology.",
@@ -3794,7 +3812,8 @@ impl Session {
                 codes.push(code);
             }
             for layer in &map.layers {
-                let raster = layer.raster.as_ref().and_then(|r| r.data.as_ref()).map(|r| r.crs);
+                // A preview's grid too: its overview may still be on its way.
+                let raster = layer.raster.as_ref().and_then(|r| r.drawing_grid()).map(|r| r.crs);
                 for crs in layer.dataset.crs.into_iter().chain(raster) {
                     if !systems.contains(&crs) {
                         systems.push(crs);
@@ -3956,7 +3975,7 @@ impl Session {
                 add(rustgis_map::projection::transformer_key(&def, &label), crs);
             }
             for layer in &map.layers {
-                let raster = layer.raster.as_ref().and_then(|r| r.data.as_ref()).map(|r| r.crs);
+                let raster = layer.raster.as_ref().and_then(|r| r.drawing_grid()).map(|r| r.crs);
                 for crs in layer.dataset.crs.into_iter().chain(raster) {
                     if let Some((def, _)) = definition_and_label(crs) {
                         add(def, crs);
@@ -4652,6 +4671,10 @@ impl Session {
         self.keep_headers_said(&cur);
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
+        // Only within one project: a step that opened another (a task's) swaps whole projects.
+        if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
+            self.mark_unsaved();
+        }
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.redo.push((
             cur,
@@ -4694,6 +4717,10 @@ impl Session {
         self.keep_headers_said(&cur);
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
+        // Only within one project: a step that opened another (a task's) swaps whole projects.
+        if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
+            self.mark_unsaved();
+        }
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.undo.push((
             cur,
@@ -4766,6 +4793,36 @@ impl Session {
             }
         }
         changed
+    }
+
+    /// The highest shared item id the project or a step of its Undo and Redo holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn highest_shared_id(&self) -> u32 {
+        self.undo.iter().chain(&self.redo).flat_map(|step| &step.0.shared).chain(&self.project.shared).map(|i| i.id).max().unwrap_or(0)
+    }
+
+    /// After undo, redo or a failed command's rollback swaps the project: the shared items
+    /// published to a server stay as they are in `before`, as restoring the project doesn't change
+    /// the server, and each holds the key its next publish updates by. One `share.removeItem`
+    /// took out comes back when the restored project is from before the removal, and goes when
+    /// it is from after. Returns whether the restored project took a different list, which then
+    /// needs saving.
+    fn keep_shared_remote(&mut self, before: &Project) -> bool {
+        let removed =
+            |p: &Project, i: &cmd::sharing::SharedItem| i.remote.as_ref().is_some_and(|r| p.removed_shared_keys.contains(&r.dataset_key));
+        let mut live: Vec<_> = before.shared.iter().filter(|i| i.remote.is_some() && !removed(&self.project, i)).cloned().collect();
+        let back: Vec<_> =
+            self.project.shared.iter().filter(|i| removed(before, i) && !live.iter().any(|l| l.id == i.id)).cloned().collect();
+        live.extend(back);
+        live.sort_by_key(|i| i.id);
+        if self.project.shared.iter().filter(|i| i.remote.is_some()).eq(live.iter()) {
+            return false;
+        }
+        self.project.shared.retain(|i| i.remote.is_none() && !live.iter().any(|l| l.id == i.id));
+        self.project.shared.extend(live);
+        self.project.shared.sort_by_key(|i| i.id);
+        cmd::sharing::keep_within_limit(&mut self.project.shared);
+        true
     }
 
     /// After undo or redo swaps the project: the tile layer picked in the Layers pane stays the one

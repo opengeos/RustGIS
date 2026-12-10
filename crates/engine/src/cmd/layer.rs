@@ -27,8 +27,8 @@ fn prepare_load_all(s: &mut Session, p: &Value, _: super::reads::ReadContext) ->
 pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.addData", "Add Data", "Home › Add", add_data).inputs(add_data_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-            .read_ahead("Add Data", false, |_, p, _| Ok(with_style_beside_ahead(p, add_data_ahead(p)).into()))
-            .params(r#"{"path": string, "name"?: "string; for a PDF opened as its layers, or a CityJSON or CityGML model added by itself that gives several layers, the group's (its layers keep their names; in a zip it goes to the first layer)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (read whole, its .aux.xml applied)", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT) for Shapefile coordinates (overrides .prj), LAS or LAZ coordinates (overrides the file's CRS), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools). A dated series and a data cube's file (tile layers) keep their stored values unless given true (their range then in physical units, map.setTiles switching them), and say so; embeddings keep theirs"}"#),
+            .read_ahead("Add Data", false, |s, p, _| Ok(with_style_beside_ahead(p, add_data_ahead(p, !s.in_place_wait)).into()))
+            .params(r#"{"path": "string; in the desktop and phone apps a large tiled GeoTIFF on this computer can answer before its overview is read, with \"pending\": true and null width and height, while the map draws its tiles (the command line and Python wait for it)", "name"?: "string; for a PDF opened as its layers, or a CityJSON or CityGML model added by itself that gives several layers, the group's (its layers keep their names; in a zip it goes to the first layer)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (read whole, its .aux.xml applied)", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT) for Shapefile coordinates (overrides .prj), LAS or LAZ coordinates (overrides the file's CRS), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools). A dated series and a data cube's file (tile layers) keep their stored values unless given true (their range then in physical units, map.setTiles switching them), and say so; embeddings keep theirs"}"#),
         C::new("layer.addPhotos", "Add Photos", "Home › Add", add_photos).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             r#"{"paths"?: [JPEG photo files], "folder"?: "a folder of photos (every JPEG in it)", "name"?: "the layer (default Photos; photos join it when it exists)"}"#,
         ),
@@ -236,9 +236,9 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?}"#)
         .when(need_layer),
         C::new("layer.classStyle", "Class Style", "Style › Drawing", class_style).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
-            .when(need_feature_layer)
+            .when(need_layer)
             .params(
-                r##"{"layer"?, "value"?: text|number (a Unique Values class), "create"?: bool (with field: append a missing value with an automatic colour, preserving existing classes; at most 64), "field"?: text (with create: a loaded field; Single Symbol becomes Unique Values, other renderers must already class this field), "index"?: number (a Graduated Colors class, 0 = the lowest), "other"?: true (Unique Values' <all other values>), "color"?: "#RRGGBB" (preserves polygon translucency, minimum alpha 150)|"#RRGGBBAA" (sets alpha exactly), "outline"?: "#RRGGBB"|"#RRGGBBAA", "label"?: text (the legend label; "" goes back to the value or range)}"##,
+                r##"{"layer"?, "value"?: text|number (a Unique Values or raster Colormap class), "create"?: bool (feature layers, with field: append a missing value with an automatic colour, preserving existing classes; at most 64), "field"?: text (feature layers, with create: a loaded field; Single Symbol becomes Unique Values, other renderers must already class this field), "index"?: number (a Graduated Colors or raster Classify class, 0 = the lowest), "other"?: true (feature Unique Values' <all other values>), "color"?: "#RRGGBB" (preserves polygon translucency, minimum alpha 150; opaque on rasters)|"#RRGGBBAA" (sets alpha exactly), "outline"?: "#RRGGBB"|"#RRGGBBAA" (feature layers), "label"?: text (the legend label; "" goes back to the source class name, value or range)}"##,
             ),
         C::new("layer.groupClasses", "Group Classes", "Style › Drawing", group_classes).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)
@@ -416,14 +416,14 @@ pub fn commands() -> Vec<C> {
             let on = b(p, "on").ok_or("on is true or false")?;
             let id = s.layer_id(p)?;
             let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-            if l.geometry_type() != GeometryType::Polyline || l.graphics {
-                return Err("this works on line layers".into());
+            if !matches!(l.geometry_type(), GeometryType::Polyline | GeometryType::Point) || l.graphics {
+                return Err("this works on line and point layers".into());
             }
             l.stroke_levels = on;
             Ok(json!({"on": on}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
-        .when(need_lines)
-        .params(r#"{"layer"?, "on": bool (draw every feature's stacked strokes of one level before the next, so casings join under the cores)}"#),
+        .when(need_lines_or_points)
+        .params(r#"{"layer"?, "on": bool (draw every feature's stacked strokes (a point layer's marks) of one level before the next, so casings join under the cores; a point with no marks draws its marker at level 0; a layer read in place from its file draws its levels a batch of features at a time, and displaced points their marks a point at a time, both said)}"#),
         C::new("layer.marker", "Marker", "Style › Drawing", |s, p| {
             let shape = ps(p, "shape").map(|n| Marker::ALL.into_iter().find(|m| m.label().eq_ignore_ascii_case(n)).ok_or("unknown marker shape")).transpose()?;
             let size = f(p, "size").map(|v| v.clamp(1.0, 80.0) as f32);
@@ -798,7 +798,7 @@ fn need_no_fill(s: &Session) -> Option<&'static str> {
     })
 }
 
-/// A line layer is active.
+/// A line or point layer is active.
 fn need_lines_or_points(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if matches!(l.geometry_type(), GeometryType::Polyline | GeometryType::Point) && !l.graphics => None,
@@ -811,14 +811,6 @@ fn need_points(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.geometry_type() == GeometryType::Point && !l.graphics => None,
         Some(_) => Some("this works on point layers"),
-        None => Some("select a layer in the Layers pane first"),
-    }
-}
-
-fn need_lines(s: &Session) -> Option<&'static str> {
-    match s.active_layer.and_then(|id| s.map().layer(id)) {
-        Some(l) if l.geometry_type() == GeometryType::Polyline && !l.graphics => None,
-        Some(_) => Some("this works on line layers"),
         None => Some("select a layer in the Layers pane first"),
     }
 }
@@ -3325,15 +3317,15 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
 }
 
 /// Add Data's read of the file `p` names, made before it runs ([`super::reads`]): a raster read
-/// whole or converted by GDAL, a GeoJSON read whole, delimited text, a spreadsheet or a city model
-/// (CityJSON or CityGML) or DXF drawing read into its layers, a Shapefile read whole, a large
-/// Shapefile or GeoJSON file opened in place ([`in_place_ahead`]), or a standalone dBASE table.
-/// `None` for any other file, which [`add_data`] reads as it adds it. Each is picked only where
-/// `add_data` takes that read, so a read made is never wasted; a few it makes whole are left to it
-/// (a possible CityJSON `.json` with a coordinate system or layer given, or a large GeoJSON
-/// that isn't a FeatureCollection).
+/// whole, opened as a desktop preview (`pending`, when `preview` is true) or converted by GDAL, a
+/// GeoJSON read whole, delimited text, a spreadsheet or a city model (CityJSON or CityGML) or DXF
+/// drawing read into its layers, a Shapefile read whole, a large Shapefile or GeoJSON file opened
+/// in place ([`in_place_ahead`]), or a standalone dBASE table. `None` for any other file, which
+/// [`add_data`] reads as it adds it. Each is picked only where `add_data` takes that read, so a
+/// read made is never wasted; a few it makes whole are left to it (a possible CityJSON `.json`
+/// with a coordinate system or layer given, or a large GeoJSON that isn't a FeatureCollection).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn add_data_ahead(p: &Value) -> Option<super::reads::ReadWork> {
+pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::ReadWork> {
     use super::reads::ahead;
     const NAME: &str = "Add Data";
     let encoding = dbf_encoding(p).ok()?;
@@ -3345,7 +3337,7 @@ pub(crate) fn add_data_ahead(p: &Value) -> Option<super::reads::ReadWork> {
         if let Some(work) = in_place_ahead(&q, &shp.display().to_string()) {
             return Some(work);
         }
-        return add_data_ahead(&q).map(|work| work.with_key(dbf_shapefile_key(&path)));
+        return add_data_ahead(&q, preview).map(|work| work.with_key(dbf_shapefile_key(&path)));
     }
     if let Some(work) = in_place_ahead(p, &path) {
         return Some(work);
@@ -3362,8 +3354,8 @@ pub(crate) fn add_data_ahead(p: &Value) -> Option<super::reads::ReadWork> {
             return Some(ahead(NAME, key, move || super::raster::read_pdf(&path, page.as_deref())));
         }
         let physical = scaled(p);
-        let key = super::raster::read_key(&path, page.as_deref(), scan, physical);
-        return Some(ahead(NAME, key, move || super::raster::read_raster_as(&path, page.as_deref(), scan, physical)));
+        let key = super::raster::read_key(&path, page.as_deref(), scan, physical, preview);
+        return Some(ahead(NAME, key, move || super::raster::read_raster(&path, page.as_deref(), scan, physical, preview)));
     }
     if rustgis_data::raster::zarr::is_store(Path::new(&path)) {
         return None;
@@ -3422,7 +3414,7 @@ pub(crate) fn add_data_ahead(p: &Value) -> Option<super::reads::ReadWork> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn add_data_ahead(_: &Value) -> Option<super::reads::ReadWork> {
+pub(crate) fn add_data_ahead(_: &Value, _: bool) -> Option<super::reads::ReadWork> {
     None
 }
 
@@ -10077,9 +10069,9 @@ pub(super) fn ensure_unique_class(l: &mut rustgis_map::Layer, field: &str, value
     Ok(())
 }
 
-/// `layer.classStyle`: one class's colour, outline colour and legend label (#314).
+/// `layer.classStyle`: one class's colour, outline colour and legend label (#314, #889).
 fn class_style(s: &mut Session, p: &Value) -> CmdResult {
-    let class = class_ref(p)?.ok_or("name one class: value (Unique Values), index (Graduated Colors) or other: true")?;
+    let class = class_ref(p)?.ok_or("name one class: value (Unique Values/Colormap), index (Graduated Colors/Classify) or other: true")?;
     let label = match p.get("label") {
         None => None,
         Some(Value::String(t)) => Some(t.clone()),
@@ -10098,13 +10090,37 @@ fn class_style(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::Bool(create)) => *create,
         Some(_) => return Err("create must be true or false".into()),
     };
+    let id = s.layer_id(p)?;
+    if s.map().layer(id).is_some_and(rustgis_map::Layer::is_raster) {
+        if create || p.get("field").is_some_and(|v| !v.is_null()) {
+            return Err("create and field are for feature layers, not rasters".into());
+        }
+        if style.outline.is_some() {
+            return Err("outline is for feature layers, not rasters".into());
+        }
+        if style.color.is_none() && style.label.is_none() {
+            return Err("nothing to change: give a color or a label".into());
+        }
+        let raster_class = match (&class, p.get("value")) {
+            (ClassRef::Value(_), Some(Value::Number(n))) => ClassRef::Value(
+                n.as_i64()
+                    .map(|i| i.to_string())
+                    .or_else(|| n.as_f64().filter(|x| x.is_finite()).map(rustgis_map::RasterRenderer::exact_value_key))
+                    .unwrap_or_else(|| n.to_string()),
+            ),
+            _ => class,
+        };
+        let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+        let rl = l.raster.as_mut().ok_or("not a raster layer")?;
+        let (color, label) = rl.set_class_style(&raster_class, style.color, style.label.as_deref())?;
+        return Ok(json!({"label": label, "color": color.hex()}));
+    }
     if p.get("field").is_some_and(|v| !v.is_null()) && !create {
         return Err("field requires create: true; ordinary class styling uses the renderer's existing field".into());
     }
     if style == ClassStyle::default() && !create {
         return Err("nothing to change: give a color, an outline or a label".into());
     }
-    let id = s.layer_id(p)?;
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let g = l.geometry_type();
     if create {
