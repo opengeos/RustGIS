@@ -438,7 +438,9 @@ latest release (or one named with `"release"`). Two ways:
   Some themes' tiles hold their features only when zoomed in (places from zoom 14).
 
 `overture.add` does the same (`"theme"`, `"type"`, `"bbox"` or the view, `"tiles": true` for the
-tiles):
+tiles). Read in place, an address's `address_levels` (its region and town, as JSON text), a road
+segment's and a place's `names.primary` are fields too; `"columns"` names other nested columns to
+read instead (as [`layer.addData`](data-formats.md) takes them), `[]` none:
 
 ```sh
 rustgis-cli run --cmd 'map.zoomToExtent={"extent":[7.40,46.93,7.47,46.97]}' --cmd 'overture.add={"theme":"buildings"}' --cmd 'overture.add={"theme":"transportation"}' --cmd 'share.exportMap={"path":"bern.png"}'
@@ -574,7 +576,8 @@ use the remembered token too; without them, and in the web app, a token lasts fo
 
 In the web app, searching and footprints work, and the pane takes a token too (there is no
 **Remember** box: it is kept until the page closes, never in the page's storage). The browser
-sends it as the desktop does, to the same servers and never with a connection's login, and only
+sends it to the same servers as the desktop (but, unlike the desktop, not again on a redirect to
+another server, and never with a connection's login), and only
 [Harmony](https://harmony.earthdata.nasa.gov/docs) accepts it from web pages: its subsets, such as
 a NISAR GeoTIFF of an area, are read there. Harmony answers such a request with a redirect to the
 file it made, which the browser follows without the token (it drops `Authorization` on a hop to
