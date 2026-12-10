@@ -5953,25 +5953,23 @@ fn rectangle_west(h: &egui_kittest::Harness<'_, RustGisApp>, (layer, row): (u32,
 
 /// A drag of the primary button from one screen point to another, in steps.
 fn drag_map(h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2) {
+    drag_map_with(h, from, to, egui::Modifiers::NONE);
+}
+
+/// The same, with modifier keys held.
+fn drag_map_with(h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2, modifiers: egui::Modifiers) {
+    h.input_mut().events.push(egui::Event::ModifiersChanged(modifiers));
     h.input_mut().events.push(egui::Event::PointerMoved(from));
-    h.input_mut().events.push(egui::Event::PointerButton {
-        pos: from,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: Default::default(),
-    });
+    h.input_mut().events.push(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers });
     h.step();
     for i in 1..=3 {
         h.input_mut().events.push(egui::Event::PointerMoved(from + (to - from) * (i as f32 / 3.0)));
         h.step();
     }
-    h.input_mut().events.push(egui::Event::PointerButton {
-        pos: to,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: Default::default(),
-    });
+    h.input_mut().events.push(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers });
     h.step();
+    h.step();
+    h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     h.step();
 }
 
@@ -6045,6 +6043,46 @@ fn a_selected_shape_beyond_the_view_distance_is_not_dragged() {
         let before = rectangle_west(&h, shape);
         drag_map(&mut h, at, at + egui::vec2(80.0, 0.0));
         assert_eq!(rectangle_west(&h, shape) != before, moved, "clip {clip:?}");
+    }
+}
+
+/// What may grab the selected shape, in one table: the Select tool does; Shift or Ctrl (a box, a turn)
+/// and a touch do not; the outline is grabbed from 4 px outside it and not from 14 px.
+#[test]
+fn what_grabs_the_selected_shape() {
+    use egui::Modifiers;
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    // (tool, modifiers, touch, how far outside the west edge the press is, moves)
+    let cases = [
+        ("explore", Modifiers::NONE, false, 0.0, true),
+        ("select", Modifiers::NONE, false, 0.0, true),
+        ("explore", Modifiers::SHIFT, false, 0.0, false),
+        ("explore", ctrl, false, 0.0, false),
+        ("explore", Modifiers::NONE, true, 0.0, false),
+        ("explore", Modifiers::NONE, false, 4.0, true),
+        ("explore", Modifiers::NONE, false, 14.0, false),
+    ];
+    for (tool, modifiers, touch, outside, moves) in cases {
+        let mut h = harness();
+        let (shape, _) = selected_rectangle(&mut h, true);
+        h.state_mut().run("tool.set", json!({"tool": tool})).unwrap();
+        let map = h.state().session.map();
+        let c = map.to_lonlat(map.camera.center).unwrap();
+        let edge = h.state().lonlat_to_screen(c.x - 10.0, c.y).unwrap();
+        let at = edge - egui::vec2(outside, 0.0);
+        h.run_steps(2);
+        let before = rectangle_west(&h, shape);
+        if touch {
+            h.input_mut().events.push(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(0),
+                phase: egui::TouchPhase::Start,
+                pos: at,
+                force: None,
+            });
+        }
+        drag_map_with(&mut h, at, at + egui::vec2(80.0, 0.0), modifiers);
+        assert_eq!(rectangle_west(&h, shape) != before, moves, "{tool} {modifiers:?} touch {touch} outside {outside}");
     }
 }
 

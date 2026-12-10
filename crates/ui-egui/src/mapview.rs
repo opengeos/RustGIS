@@ -2723,6 +2723,14 @@ fn ring_contains(ring: &[Pos2], p: Pos2) -> bool {
     inside
 }
 
+/// The one row selected on the map, as (layer id, row): `None` with none selected or more than one.
+/// The shape grab and the check on release read the selection through this, so they agree.
+fn only_selected(map: &rustgis_engine::map::Map) -> Option<(u32, usize)> {
+    let mut rows = map.layers.iter().flat_map(|l| l.selection.iter().map(move |r| (l.id, *r)));
+    let one = rows.next()?;
+    rows.next().is_none().then_some(one)
+}
+
 /// The selected graphic of any shape but a text (a rectangle, circle, ellipse, line, polygon,
 /// freehand, point or picture) under the screen point `p`, as (layer id, row), when it is the only
 /// thing selected: inside it, or within a few pixels of its outline. A graphics layer that isn't
@@ -2730,9 +2738,9 @@ fn ring_contains(ring: &[Pos2], p: Pos2) -> bool {
 fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<(u32, usize)> {
     use rustgis_engine::map::graphics;
     let (map, scale) = (app.session.map(), app.session.scale());
-    let mut rows = map.layers.iter().flat_map(|l| l.selection.iter().map(move |r| (l, *r)));
-    let (l, row) = rows.next()?;
-    if rows.next().is_some() || !l.graphics || !l.selectable || graphics::kind(&l.dataset, row) == "text" {
+    let (id, row) = only_selected(map)?;
+    let l = map.layer(id)?;
+    if !l.graphics || !l.selectable || graphics::kind(&l.dataset, row) == "text" {
         return None;
     }
     // Only a shape drawn as the map draws it, as for a text: not on a hidden layer, at no opacity, in a
@@ -2741,10 +2749,10 @@ fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<(u32, usize
         return None;
     }
     let parts = shape_on_screen(app, rect, &l.dataset, l.dataset.features.geometry(row)?);
-    let near = 6.0;
+    let (near, point_extra) = (6.0, 4.0);
     let on_outline = parts.iter().any(|(pts, closed)| match pts.as_slice() {
         [] => false,
-        [only] => (*only - p).length() <= near + 4.0,
+        [only] => (*only - p).length() <= near + point_extra,
         _ => {
             pts.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| distance_to_segment(p, *a, *b) <= near))
                 || (*closed && pts.first().zip(pts.last()).is_some_and(|(a, b)| distance_to_segment(p, *b, *a) <= near))
@@ -2776,6 +2784,9 @@ pub(crate) fn text_graphic_at(app: &RustGisApp, ctx: &egui::Context, rect: Rect,
 
 /// The rows of a layer the map draws at `scale`: those its filter and the time keep, less those
 /// entirely beyond the view clipping distance, by the renderer's own test.
+// A layer whose own system can't be converted to longitude/latitude has no shown conversion either
+// (`Dataset::shown_conversion` needs the same transformer), so `text_shown` and `shape_on_screen` leave
+// it out with or without a clip distance.
 fn drawn_rows_in_view(map: &rustgis_engine::map::Map, l: &rustgis_engine::map::Layer, scale: f64) -> Vec<bool> {
     let mut rows = l.drawn_rows(scale);
     if let Some(d) = map.view.clip_distance
@@ -3530,6 +3541,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
         // The selected text, grabbed by its text, moves (#516); any other drag is as before.
         let plain_grab = matches!(tool, Tool::Explore | Tool::Select) && !middle && !shift && !ctrl;
+        // A touch has no other button to pan with: a shape covering the view would hold every drag.
+        let touch = ui.input(|i| i.any_touches());
         let grabbed = plain_grab
             .then(|| text_graphic_at(app, ui.ctx(), rect, origin))
             .flatten()
@@ -3538,8 +3551,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         let label = (tool == Tool::MoveLabel && !middle).then(|| label_at(app, rect, origin)).flatten();
         // The selected shape, grabbed on it, moves (a text keeps its own grab above); any other drag is as before.
         // A plugin waiting for a box keeps the drag, as it does over a text.
-        let shape =
-            (grabbed.is_none() && plain_grab && !crate::pluginpanel::picks_box(app)).then(|| shape_graphic_at(app, rect, origin)).flatten();
+        let shape = (grabbed.is_none() && plain_grab && !touch && !crate::pluginpanel::picks_box(app))
+            .then(|| shape_graphic_at(app, rect, origin))
+            .flatten();
         let kind = if let Some((layer, row)) = grabbed {
             DragKind::Text { layer, row, origin }
         } else if let Some((layer, row)) = shape {
@@ -3674,9 +3688,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     if let Some((_, DragKind::Shape { layer, row, origin, scene })) = app.map.drag {
         // Dropped where it was when what was grabbed is no longer what is selected (an undo, another
         // map or project, a click elsewhere) or the tool is no longer one that grabs it.
-        let mut selected = app.session.map().layers.iter().flat_map(|l| l.selection.iter().map(move |r| (l.id, *r)));
-        let held = selected.next() == Some((layer, row)) && selected.next().is_none();
-        if !held
+        if only_selected(app.session.map()) != Some((layer, row))
             || scene != (app.session.opened, app.session.project.active_map)
             || !matches!(app.session.tool, Tool::Explore | Tool::Select)
         {
@@ -3687,6 +3699,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         if resp.drag_stopped() {
             app.map.drag = None;
             let places = end.and_then(|end| screen_to_lonlat(app, rect, origin).zip(screen_to_lonlat(app, rect, end)));
+            // (With no pointer position at all, a release the window never saw, there is nothing to say.)
             if places.is_none() && end.is_some() {
                 // Past the globe's edge or over a tilted map's sky there is no place to move it to.
                 app.session.notify(tl!("No place there to move the graphic to; it stays where it was."), true);
