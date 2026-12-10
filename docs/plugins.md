@@ -346,6 +346,7 @@ plugin can't declare them.
 - `"kind": "folder"` shows a **Browse** button that opens the folder picker. The folder must
   exist, whether the tool reads from it or writes into it.
 - `"mode": "save"` shows a **Save As** button. The file needn't exist, but its folder must.
+  A run is refused when the file is the open project or one a layer or table is read from.
   `extensions` filters the picker; RustGIS doesn't check a typed path against it. Here
   `default` is only the file name the picker starts with: a run that leaves the parameter empty
   gets no path.

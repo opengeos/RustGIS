@@ -1614,6 +1614,18 @@ fn map_inputs<'a>(
     params: &Value,
     tiled: Tiled,
 ) -> Result<MapInputs<'a>, String> {
+    // A plugin writes its own file, so what RustGIS's writers refuse is refused before it gets
+    // the path.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(spec) = spec {
+        for p in spec.params {
+            let save =
+                rustgis_plugins::tools::path_param(spec.id, p.name).is_some_and(|d| d.mode == rustgis_plugins::manifest::FileMode::Save);
+            if save && let Some(path) = params.get(p.name).and_then(Value::as_str) {
+                refuse_own_source(s, std::path::Path::new(path))?;
+            }
+        }
+    }
     inputs_of(Snapshot::of(s), spec, params, tiled).map(|inputs| MapInputs { waits: s.in_place_wait, ..inputs })
 }
 

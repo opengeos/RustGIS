@@ -35,4 +35,17 @@ fn a_plugin_tool_takes_a_folder_and_a_new_file_as_paths() {
     let out = command(&dir, &["run", "--plugin", "conv", "--sample", "--cmd", batch]).output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("every item of a batch"), "{said}");
+    // A file the project reads isn't one to write over: the plugin never gets its path.
+    std::fs::remove_file(plugin.join("request.json")).unwrap();
+    std::fs::write(
+        dir.0.join("kept.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#,
+    )
+    .unwrap();
+    let add = r#"layer.addData={"path":"kept.geojson"}"#;
+    let over = r#"gp.run={"tool":"plugin:conv/c","params":{"models":"models","out":"kept.geojson"}}"#;
+    let out = command(&dir, &["run", "--plugin", "conv", "--cmd", add, "--cmd", over]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("source of layer"), "{said}");
+    assert!(!plugin.join("request.json").exists());
 }
