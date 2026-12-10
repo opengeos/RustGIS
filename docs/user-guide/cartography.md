@@ -1388,7 +1388,7 @@ A shape on a hidden layer, or in a row the map doesn't draw (a filter, the time,
 distance), isn't grabbed. On the globe the preview slides the shape across the screen; it lands where
 the move puts it, which can differ in size and outline. A shape partly behind the globe is grabbed and
 previewed by its visible places joined by straight edges. A picture is drawn upright between its corners, so on the globe or a tilted map it is grabbed by its
-rotated outline and inside, which can differ from the picture. The grab reaches 6 px around an outline (10 px for a point), whatever size the shape is drawn at, so a selected shape that fills the view takes every left-button drag that starts on it: pan then with the middle button. A touch never starts the drag, so on a phone the map keeps its one-finger pan. A graphics layer that isn't **Selectable**
+rotated outline and inside, which can differ from the picture. The grab reaches 6 px around an outline (10 px for a point), whatever size the shape is drawn at, so a selected shape that fills the view takes every left-button drag that starts on it: pan then with the middle button. A touch never starts the drag, so on a phone a one-finger drag does what it did (it pans with Explore and draws a selection box with Select). A graphics layer that isn't **Selectable**
 keeps its texts and shapes from being picked, moved or edited. Closing the
 pane keeps the text selected; double-clicking it or right-clicking it › **Edit Text…** opens the
 pane again. Text sizes go from 2 to 400 points, on the map as on a layout page.
