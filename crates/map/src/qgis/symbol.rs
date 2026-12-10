@@ -393,7 +393,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
     let mut kept = fill;
     // Drawn in levels: the pass of the layer that drew its outline last, and of the last one that
     // shows (or an expression may show).
-    let (mut outline_pass, mut shown_pass) = (None, None);
+    let (mut outline_pass, mut shown_pass, mut shown) = (None, None, false);
     let shows = |l: Node, stroke: Option<Rgba>, width: f32| {
         let by = |name: &str| active_properties_in(l, "data_defined_properties").iter().any(|(n, _)| *n == name);
         (stroke.is_some_and(|c| c.a() > 0) || by("outlineColor")) && (width > 0.0 || by("outlineWidth"))
@@ -436,9 +436,16 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                     if dashed(prop(p, "outline_style")) {
                         report.approximated(layer, "dashed polygon outlines, drawn solid");
                     }
-                    stroke = prop(p, "outline_color").and_then(color).or(stroke);
-                    width = size(p, "outline_width", reference, layer, report).unwrap_or(0.26 * 96.0 / 25.4);
-                    outline_at(&mut outline_pass, &mut shown_pass, pass, shows(*l, stroke, width), layer, report);
+                    let (s, w) = (
+                        prop(p, "outline_color").and_then(color).or(stroke),
+                        size(p, "outline_width", reference, layer, report).unwrap_or(0.26 * 96.0 / 25.4),
+                    );
+                    // One that doesn't show draws nothing over one that does.
+                    let on = shows(*l, s, w);
+                    if on || !shown {
+                        (stroke, width, shown) = (s, w, on);
+                        outline_at(&mut outline_pass, &mut shown_pass, pass, on, layer, report);
+                    }
                 }
             }
             "SimpleLine" => {
@@ -446,9 +453,16 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                     if dashed(prop(p, "line_style")) || prop(p, "use_custom_dash") == Some("1") {
                         report.approximated(layer, "dashed polygon outlines, drawn solid");
                     }
-                    stroke = prop(p, "line_color").and_then(color).or(stroke);
-                    width = size(p, "line_width", reference, layer, report).unwrap_or(width);
-                    outline_at(&mut outline_pass, &mut shown_pass, pass, shows(*l, stroke, width), layer, report);
+                    let (s, w) = (
+                        prop(p, "line_color").and_then(color).or(stroke),
+                        size(p, "line_width", reference, layer, report).unwrap_or(width),
+                    );
+                    // One that doesn't show draws nothing over one that does.
+                    let on = shows(*l, s, w);
+                    if on || !shown {
+                        (stroke, width, shown) = (s, w, on);
+                        outline_at(&mut outline_pass, &mut shown_pass, pass, on, layer, report);
+                    }
                 }
             }
             class @ ("GradientFill" | "ShapeburstFill") => {

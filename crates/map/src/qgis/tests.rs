@@ -5264,6 +5264,12 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     let s = read_style(&qml("fill", &format!("{}{}{}", fill_at(2), line_at(5), line_at(1))), "Fields", &mut report).unwrap();
     assert!(report.notes.iter().any(|n| n.text.contains("in one symbol") && n.loss.is_some()), "{:?}", report.notes);
     assert_eq!(s.fill_outline_level, Some(Some(1)));
+    // A hidden outline after a shown one draws nothing over it: the shown one stays, unsaid.
+    let mut report = Report::default();
+    let hidden_at = |pass: u8| line_at(pass).replace("0,0,0,255", "0,0,0,0");
+    let s = read_style(&qml("fill", &format!("{}{}{}", fill_at(2), line_at(5), hidden_at(1))), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("in one symbol")), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(5)));
     // Outlines that don't show, at two levels: nothing said.
     let clear = |pass: u8| outlined_at(pass).replace(r#""outline_color" value="0,0,0,255""#, r#""outline_color" value="0,0,0,0""#);
     let mut report = Report::default();
