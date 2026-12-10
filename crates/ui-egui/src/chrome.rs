@@ -409,6 +409,11 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                 let room = ui.available_width() - ui.data(|d| d.get_temp::<f32>(right)).unwrap_or(0.0) - 10.0;
                 let size = vec2(room.max(0.0), ui.available_height());
                 ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    // Download controls stay in reach while the map readouts scroll past them.
+                    if !app.ui.downloads.is_empty() || reads_under_way(app) {
+                        downloads_status(app, ui, &t);
+                        sep(ui, &t);
+                    }
                     crate::widgets::floating_scrolling_row(ui, "status_readouts", |ui| readouts(app, ui, &t));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -687,16 +692,14 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         crate::readjob::status(app, ui, t);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    source_open_status(app, ui, t);
+    {
+        source_open_status(app, ui, t);
+        overview_status(app, ui, t);
+    }
     // Data cubes' summaries plugin commands left to read off the frame (#3183).
     #[cfg(not(target_arch = "wasm32"))]
     summaries_status(app, ui, t);
     crate::geocodeui::status(app, ui);
-    // Downloads and windows being read off the frame, each with its Cancel.
-    if !app.ui.downloads.is_empty() || reads_under_way(app) {
-        sep(ui, t);
-        downloads_status(app, ui, t);
-    }
 }
 
 /// How the strip of work running off the frame is drawn: in the desktop's status bar, or at a
@@ -817,7 +820,12 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || !app.session.plugin_summaries().is_empty() {
+    if app.export_job.is_some()
+        || crate::readjob::showing(app)
+        || sources_opening(app)
+        || overviews_opening(app).next().is_some()
+        || !app.session.plugin_summaries().is_empty()
+    {
         return true;
     }
     app.ui.history_jump.is_some() || !app.ui.downloads.is_empty() || reads_under_way(app)
@@ -841,11 +849,46 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
         crate::readjob::status(app, ui, &t);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    source_open_status(app, ui, &t);
+    {
+        source_open_status(app, ui, &t);
+        overview_status(app, ui, &t);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     summaries_status(app, ui, &t);
     if !app.ui.downloads.is_empty() || reads_under_way(app) {
         downloads_status(app, ui, &t);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn overviews_opening(app: &RustGisApp) -> impl Iterator<Item = &rustgis_engine::map::raster::RasterLayer> {
+    app.session.project.maps.iter().flat_map(|m| &m.layers).filter_map(|l| l.raster.as_ref()).filter(|r| r.overview_progress().is_some())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn overview_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
+    if overviews_opening(app).next().is_none() {
+        return;
+    }
+    let size = StripSize::of(app);
+    sep(ui, t);
+    ui.spinner();
+    let mut cancel = size.cancel_first(ui, true);
+    let label = ui.label(egui::RichText::new(tl!("Reading raster overviews…")).size(size.text).color(t.text_dim));
+    let (done, total) = overviews_opening(app)
+        .filter_map(|raster| raster.overview_progress())
+        .fold((0u64, 0u64), |(done, total), (d, n)| (done.saturating_add(d), total.saturating_add(n)));
+    if total > 0 {
+        label.on_hover_text(crate::i18n::fmt(
+            "{done} of {total} pieces read",
+            &[("done", &done.to_string()), ("total", &total.to_string())],
+        ));
+    }
+    cancel |= size.cancel_last(ui, true);
+    if cancel {
+        for overview in overviews_opening(app) {
+            overview.cancel_overview();
+        }
     }
 }
 
@@ -899,33 +942,34 @@ fn downloads_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 }
 
 /// One download in the status bar: what it is doing, its address (cut short, whole on hover), its
-/// progress and its Cancel. A file's whole download shows a bar once the server said its size and
-/// the megabytes read before; a window's read ("Reading…", as its start notice says) isn't
-/// counted, nor is a download in the browser.
+/// progress and its Cancel. A whole download counts bytes and a vector area read counts candidate
+/// rows. The spinner shows work while its total is unknown.
 fn download_row(ui: &mut Ui, t: &Tokens, size: StripSize, d: &crate::UnderWay, cancel: &mut Option<u64>) {
     let hint = tl!("Stop this download; nothing is added");
-    if size.cancel_first(ui, true) {
+    if size.cancel_first(ui, true) || (!size.finger && ui.small_button(tl!("Cancel")).on_hover_text(hint).clicked()) {
         *cancel = Some(d.id);
     }
     let received = d.progress.as_ref().map_or(0, |p| p.received());
     let fraction = d.progress.as_ref().and_then(|p| p.fraction());
     let doing = match (&d.progress, fraction) {
-        (None, _) => tl!("Reading…").to_string(),
+        (None, _) => match d.rows {
+            Some((done, total)) => {
+                crate::i18n::fmt("Reading… {done} / {total} rows", &[("done", &done.to_string()), ("total", &total.to_string())])
+            }
+            None => tl!("Reading…").to_string(),
+        },
         (Some(_), None) if received > 0 => {
             crate::i18n::fmt("Downloading… {mb} MB", &[("mb", &format!("{:.1}", received as f64 / 1_048_576.0))])
         }
         (Some(_), _) => tl!("Downloading…").to_string(),
     };
-    ui.label(egui::RichText::new(doing).size(size.text).color(t.text_dim));
-    let short: String =
-        if d.shown.chars().count() > 48 { format!("{}…", d.shown.chars().take(47).collect::<String>()) } else { d.shown.clone() };
-    ui.label(egui::RichText::new(short).size(size.text)).on_hover_text(&d.shown);
-    if let Some(f) = fraction {
+    ui.add(egui::Label::new(egui::RichText::new(doing).size(size.text).color(t.text_dim)).truncate());
+    if let Some(f) = fraction.or_else(|| d.rows.map(|(done, total)| done as f32 / total as f32)) {
         size.progress(ui, f);
     }
-    if !size.finger && ui.small_button(tl!("Cancel")).on_hover_text(hint).clicked() {
-        *cancel = Some(d.id);
-    }
+    let short: String =
+        if d.shown.chars().count() > 48 { format!("{}…", d.shown.chars().take(47).collect::<String>()) } else { d.shown.clone() };
+    ui.add(egui::Label::new(egui::RichText::new(short).size(size.text)).truncate()).on_hover_text(&d.shown);
 }
 
 fn sep(ui: &mut Ui, t: &Tokens) {
@@ -1171,7 +1215,17 @@ fn nudge_keys(
             k.modifiers.matches_logically(Modifiers::NONE).then_some(NUDGE_MM)
         }
     };
-    for k in take(&mut i.events, &|k| ARROWS.contains(&k.key) && step(k).is_some() && nudges(k.pane)) {
+    let pressed = take(&mut i.events, &|k| ARROWS.contains(&k.key) && step(k).is_some() && nudges(k.pane));
+    // A held arrow's repeats nudge once a frame, and not at all on a frame it was pressed, as a
+    // shortcut's repeats run.
+    let mut repeated: Vec<Key> = pressed.iter().filter(|k| !k.repeat).map(|k| k.key).collect();
+    for k in pressed {
+        if k.repeat {
+            if repeated.contains(&k.key) {
+                continue;
+            }
+            repeated.push(k.key);
+        }
         let Some(step) = step(&k) else { continue };
         let (dx, dy) = match k.key {
             Key::ArrowLeft => (-1.0, 0.0),
@@ -1238,8 +1292,12 @@ pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: 
             {
                 continue;
             }
-            if i.consume_shortcut(&KeyboardShortcut::new(b.chord.modifiers(), b.chord.key)) {
-                let id = if sketching && plain_undo(b) { SKETCH_UNDO } else { b.command.as_str() };
+            // One command for each press, as in the main window; a held key's repeats run once a
+            // frame, and not at all on a frame it was pressed.
+            let wants = |k: &KeyPress| k.key == b.chord.key && k.modifiers.matches_logically(b.chord.modifiers());
+            let pressed = crate::inuse::take_keys(app, Some(pane), &mut i.events, wants);
+            let id = if sketching && plain_undo(b) { SKETCH_UNDO } else { b.command.as_str() };
+            for _ in 0..once_a_frame(&pressed) {
                 run.push((id.to_string(), b.params.clone(), pane));
             }
         }
@@ -1255,7 +1313,7 @@ pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: 
     run_keys(app, ctx, &run);
 }
 
-/// Whether the keys are a dialog's (Save changes?, Recover unsaved work?, Command Search…):
+/// Whether the keys are a dialog's (Save changes?, Restore unsaved changes?, Command Search…):
 /// Escape answers it rather than switching tools, and Ctrl+N can't start what it asks about.
 pub(crate) fn behind_a_dialog(app: &RustGisApp, ctx: &egui::Context) -> bool {
     app.ui.command_search.is_some()
@@ -1274,6 +1332,16 @@ fn dialogs_up(app: &RustGisApp) -> u64 {
     let asked = (app.map.deleting.is_some(), app.mb.asking(), crate::saveprompt::waiting(app));
     (app.dialogs.open, asked, app.ui.command_search.is_some(), app.ui.backstage, app.session.opened).hash(&mut hasher);
     hasher.finish()
+}
+
+/// How many times a binding runs for the presses of its key taken in a frame of a window that
+/// holds only a part of the app: once for each press, or once for its repeats if it wasn't
+/// pressed on the frame, as [`shortcuts`] runs them.
+fn once_a_frame(pressed: &[KeyPress]) -> usize {
+    match pressed.iter().filter(|k| !k.repeat).count() {
+        0 => usize::from(!pressed.is_empty()),
+        presses => presses,
+    }
 }
 
 /// Whether a held key's repeat of a command that acts on what a click picks ([`follows_click`])
@@ -2719,6 +2787,80 @@ mod tests {
         h.step();
         h.run();
         assert_eq!(h.state().ui.right, Some(RightPane::Labeling), "the first row runs");
+    }
+
+    /// An arrow held in the attribute table, then the table closed: the key's repeats are no
+    /// pane's, so Command Search, opened while it is still held, keeps its row (#4048).
+    #[test]
+    fn an_arrow_held_in_a_closed_table_leaves_command_searchs_row() {
+        let mut app = RustGisApp::with_sample();
+        app.ui.right_open.clear();
+        app.ui.right = None;
+        app.session.table_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).with_max_steps(64).with_step_dt(0.25).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        crate::inuse::use_for_tests(h.state_mut(), crate::inuse::Pane::Table);
+        h.key_down(Key::ArrowDown);
+        h.run_steps(2);
+        h.state_mut().session.table_layer = None;
+        h.run_steps(2);
+        h.state_mut().ui.command_search = Some(String::new());
+        h.run_steps(3);
+        let row = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+            h.ctx.data(|d| d.get_temp::<SearchCursor>(egui::Id::unique("command_search_cursor"))).map(|c| c.row)
+        };
+        let before = row(&h);
+        // Still held: a repeat.
+        h.key_down(Key::ArrowDown);
+        h.run_steps(2);
+        assert_eq!(row(&h), before, "the repeat of a key held in the closed table");
+        h.key_up(Key::ArrowDown);
+        h.run_steps(2);
+        h.key_press(Key::ArrowDown);
+        h.run_steps(2);
+        assert_ne!(row(&h), before, "pressed again, it moves");
+    }
+
+    /// Backspace held in the attribute table, then the table closed: Command Search's text field,
+    /// focused since, isn't given its repeats; pressed again, the key is the field's.
+    #[test]
+    fn backspace_held_in_a_closed_table_leaves_command_searchs_text() {
+        let mut app = RustGisApp::with_sample();
+        app.ui.right_open.clear();
+        app.ui.right = None;
+        app.session.table_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).with_max_steps(64).with_step_dt(0.25).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        crate::inuse::use_for_tests(h.state_mut(), crate::inuse::Pane::Table);
+        h.key_down(Key::Backspace);
+        h.run_steps(2);
+        h.state_mut().session.table_layer = None;
+        h.run_steps(2);
+        h.state_mut().ui.command_search = Some("buffer".into());
+        h.run_steps(3);
+        // Still held: a repeat.
+        h.key_down(Key::Backspace);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.command_search.as_deref(), Some("buffer"), "the repeat of a key held in the closed table");
+        h.key_up(Key::Backspace);
+        h.run_steps(2);
+        h.key_press(Key::Backspace);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.command_search.as_deref(), Some("buffe"), "pressed again, it is the field's");
     }
 
     /// Ctrl (⌘) with a digit runs that row of Command Search; one past the list does nothing.

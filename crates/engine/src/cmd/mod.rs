@@ -23,6 +23,7 @@ pub mod extensions;
 pub mod field;
 pub(crate) mod field_changes;
 pub mod geocode;
+pub mod geolens;
 pub mod geolibre;
 pub mod given_paths;
 pub mod gp;
@@ -34,6 +35,7 @@ pub mod history;
 pub mod imagery;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod in_blocks;
+mod info_chart;
 pub mod items;
 pub mod labels;
 pub mod layer;
@@ -139,6 +141,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(plugins::commands());
     v.extend(extensions::commands());
     v.extend(sharing::commands());
+    v.extend(geolens::commands());
     v.extend(stac::commands());
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
@@ -421,6 +424,22 @@ pub fn bool_value(v: &Value) -> Option<bool> {
     }
 }
 
+/// The true/false keys a download request carries to how it is read: a service's features, a
+/// coverage, and an anonymous read. Each is read with [`read_flag`], and a queued request keeps
+/// them as JSON booleans, so text such as `"true"` means what `true` does all the way through.
+pub const READ_FLAGS: [&str; 3] = ["service", "coverage", "anonymous"];
+
+/// One of [`READ_FLAGS`] in `p`, as [`bool_value`] reads it: `"true"` as text counts as `true` does.
+pub fn read_flag(p: &Value, key: &str) -> bool {
+    p.get(key).and_then(bool_value) == Some(true)
+}
+
+/// Whether parameters ask for an anonymous read ([`read_flag`]). Everything that reads the key
+/// decides with this, so no path attaches a stored login to a read asked anonymously.
+pub fn asks_anonymous(p: &Value) -> bool {
+    read_flag(p, "anonymous")
+}
+
 /// A true/false parameter, as [`bool_value`] reads it. Other text (such as `"auto"`) is read as
 /// false, as before; another number, a list or an object is `None` (left as it was), as before;
 /// either way the command's notice names it (#1600). A missing or null parameter is `None`.
@@ -692,6 +711,8 @@ pub enum Unlisted {
     Unchecked(std::path::PathBuf),
     /// The call itself is refused, for this reason.
     Refused(String),
+    /// A raster's companion files weren't listed: its folder has more entries than RustGIS looks through.
+    LargeFolder(std::path::PathBuf),
 }
 
 /// Pure references selected by an executor, before it loads data or changes the session.

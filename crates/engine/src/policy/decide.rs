@@ -17,6 +17,10 @@ pub(super) enum Decision {
 pub(super) struct DecisionContext {
     #[cfg(not(target_arch = "wasm32"))]
     protected_roots: std::cell::OnceCell<Option<Vec<std::path::PathBuf>>>,
+    /// The files each node [`Self::held`] checked, and whether none was in, or linked into, a
+    /// protected root, whether or not it could list them all ([`open_guard`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    seen: std::cell::RefCell<Vec<(Vec<std::path::PathBuf>, bool)>>,
 }
 
 impl DecisionContext {
@@ -24,10 +28,39 @@ impl DecisionContext {
     fn held<'n>(&self, _node: &'n Node) -> Held<'n> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            super::protected_files::held_place(_node, &self.protected_roots)
+            let held = super::protected_files::held_place(_node, &self.protected_roots);
+            let passed = matches!(held, Held::No | Held::Unlisted(_));
+            self.seen.borrow_mut().push((super::protected_files::bound(_node), passed));
+            held
         }
         #[cfg(target_arch = "wasm32")]
         Held::No
+    }
+}
+
+/// The guard a run of `node` opens its files under (#4005): its files and the protected roots the
+/// decision in `context` checked them against at Full or Project folder access, when none was in,
+/// or linked into, one of them (all of them, or those it could list). Taken from that decision,
+/// not a second look, so a file swapped after it is still guarded. A step the user approved while
+/// that was so keeps the guard its review fixed (`approved`, [`Node::guard_opens`]), with the
+/// roots as they are now when they can be listed. `None` when the decision didn't check them, or
+/// found one in a root (which only the user's approval runs) or couldn't resolve one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_guard(
+    context: &DecisionContext,
+    scope: &Scope,
+    node: &Node,
+    approved: Option<rustgis_data::open_guard::Guard>,
+) -> Option<rustgis_data::open_guard::Guard> {
+    let files = super::protected_files::bound(node);
+    let seen = context.seen.borrow();
+    let mut looks = seen.iter().filter(|(checked, _)| *checked == files).peekable();
+    let passed = looks.peek().is_some() && looks.all(|(_, passed)| *passed);
+    match context.protected_roots.get() {
+        Some(Some(roots)) if passed || approved.is_some() => {
+            Some(rustgis_data::open_guard::Guard::new(roots.clone(), &files, way_out(&scope.kind).0))
+        }
+        _ => approved,
     }
 }
 
@@ -262,6 +295,27 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
             .find_map(|c| asking(s, scope, c, context))
             .or_else(|| (decide(s, scope, n, context).ok() != Some(Decision::Allow)).then_some(n))
     }
+    let node = asking(s, scope, root, context).unwrap_or(root);
+    let why = match verdict(s, scope, node, context) {
+        Ok((_, why)) => why,
+        Err(refused) => return refused,
+    };
+    // A save refused as named fails at every level: its reason, not a higher level, is the way out.
+    // Only a save's: its own input errors (no destination, no path, a name a project can't take)
+    // don't depend on the disk, where another resolver's error might tell this caller about a file.
+    let save = matches!(node.id(), "project.save" | "project.saveAs");
+    let why = match (why, &node.unlisted) {
+        (Why::Level(_), refused @ crate::cmd::Unlisted::Refused(_)) if save => Why::Files(Held::Unlisted(refused)),
+        (why, _) => why,
+    };
+    let way_out = way_out(&scope.kind);
+    let line = node.line.map(|line| format!("line {line}: ")).unwrap_or_default();
+    format!("{line}'{}' was not run: {}. This call can't ask for your approval", node.id(), why_text(why, way_out))
+}
+
+/// The way out a refusal names for this caller: what it may do itself, and its Full access. It
+/// names what the caller has: a standalone server's options, or the app's settings.
+fn way_out(k: &Kind) -> (&'static str, &'static str) {
     /// The principal an imported item or a plugin narrows: whose way out the refusal names.
     fn principal(k: &Kind) -> &Kind {
         match k {
@@ -269,19 +323,11 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
             other => other,
         }
     }
-    let node = asking(s, scope, root, context).unwrap_or(root);
-    let why = match verdict(s, scope, node, context) {
-        Ok((_, why)) => why,
-        Err(refused) => return refused,
-    };
-    // The way out names what this caller has: a standalone server's options, or the app's settings.
-    let way_out = match principal(&scope.kind) {
+    match principal(k) {
         Kind::Agent { users_project: false, .. } => ("run it in the RustGIS app or with rustgis-cli run", "--access full"),
         Kind::Agent { .. } => ("run it yourself in RustGIS", "Connected agent access at Full access"),
         _ => ("run it yourself in RustGIS", "the assistant's Full access"),
-    };
-    let line = node.line.map(|line| format!("line {line}: ")).unwrap_or_default();
-    format!("{line}'{}' was not run: {}. This call can't ask for your approval", node.id(), why_text(why, way_out))
+    }
 }
 
 /// The words for a [`Why`], with the caller's way out: what it may do itself, and its Full access.
@@ -310,22 +356,19 @@ fn why_text(why: Why<'_>, (yourself, full_level): (&str, &str)) -> String {
             format!("RustGIS couldn't check {} against the open project's file; save to another file, or {yourself}", path.display())
         }
         Why::Files(Held::Unlisted(Unlisted::Refused(refused))) => refused.clone(),
+        Why::Files(Held::Unlisted(Unlisted::LargeFolder(dir))) => format!(
+            "{} has too many entries for RustGIS to list a raster's companion files (world file, .aux.xml, .prj) before it runs; move the raster and its companion files to a smaller folder, or {yourself}",
+            dir.display()
+        ),
         Why::Files(Held::No | Held::Unlisted(Unlisted::Unknown | Unlisted::Style { .. })) => {
             format!("RustGIS can't list every file it would read or write before it runs; {yourself}")
         }
         Why::Files(Held::UnknownRoots) => {
             format!("RustGIS couldn't list its own settings and plugin folders to check the files against; {yourself}")
         }
-        Why::Files(Held::Protected { path, with }) => format!(
-            "{}{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {yourself}",
-            if with { "a file it reads or writes with " } else { "" },
-            path.display()
-        ),
-        Why::Files(Held::Unresolved { path, with }) => format!(
-            "RustGIS couldn't resolve {}{} to check it against its own settings, data and plugin folders; use another file, or {yourself}",
-            if with { "a file it reads or writes with " } else { "" },
-            path.display()
-        ),
+        // A file opened later is refused in the same words ([`open_guard`]).
+        Why::Files(Held::Protected { path, with }) => rustgis_data::open_guard::protected(path, with, yourself),
+        Why::Files(Held::Unresolved { path, with }) => rustgis_data::open_guard::unresolved(path, with, yourself),
     }
 }
 
@@ -440,7 +483,8 @@ mod tests {
         let unlistable_style = Unlisted::Style { path: path.into(), files: None };
         let replaces = Unlisted::Replaces(path.into());
         let unchecked = Unlisted::Unchecked(path.into());
-        let refused = Unlisted::Refused("this project hasn't been saved yet; use Save As".into());
+        let large = Unlisted::LargeFolder("C:/data".into());
+        let refused = Unlisted::Refused("this project hasn't been saved yet; use Save As (project.saveAs with a path)".into());
         let way_out = ("run it yourself", "Full access");
         let cases: Vec<(Why<'_>, &str)> = vec![
             (
@@ -458,7 +502,8 @@ mod tests {
             (Why::Files(Held::Unlisted(&unlistable_style)), "can't list every file it would read or write"),
             (Why::Files(Held::Unlisted(&replaces)), "dem.tif already exists and isn't the open project's file"),
             (Why::Files(Held::Unlisted(&unchecked)), "couldn't check C:/data/dem.tif against the open project's file"),
-            (Why::Files(Held::Unlisted(&refused)), "this project hasn't been saved yet; use Save As"),
+            (Why::Files(Held::Unlisted(&refused)), "this project hasn't been saved yet; use Save As (project.saveAs with a path)"),
+            (Why::Files(Held::Unlisted(&large)), "C:/data has too many entries for RustGIS to list a raster's companion files"),
             (Why::Files(Held::UnknownRoots), "couldn't list its own settings and plugin folders"),
             (Why::Files(Held::Protected { path, with: false }), "C:/data/dem.tif is in, or links into, RustGIS's own settings"),
             (Why::Files(Held::Protected { path, with: true }), "a file it reads or writes with C:/data/dem.tif is in, or links into"),
@@ -473,6 +518,7 @@ mod tests {
             "is in, or links into",
             "couldn't resolve",
             "can't list every file",
+            "too many entries",
         ];
         for (why, expected) in cases {
             let text = why_text(why, way_out);
@@ -482,5 +528,27 @@ mod tests {
                 assert!(!text.contains(phrase), "{why:?} also says {phrase:?}: {text}");
             }
         }
+    }
+
+    /// The guard comes from the decision's own look at the files: a folder swapped for a link into
+    /// RustGIS's own folders after the decision, but before the guard is fixed, is still refused
+    /// as the file is opened (#4005).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn decide_open_guard_comes_from_the_decisions_own_look_at_the_files() {
+        use crate::tests::open_guard::{GEOJSON, Swap, YOURSELF, assistant};
+        if crate::tests::isolate_process_test("policy::decide::tests::decide_open_guard_comes_from_the_decisions_own_look_at_the_files") {
+            return;
+        }
+        let s = Session::new(crate::Project::default());
+        let swap = Swap::fresh("decided", "roads.geojson", GEOJSON.as_bytes());
+        let scope = assistant(AssistantAccess::Full);
+        let node = s.call_node(&scope, &swap.add()).unwrap();
+        let context = DecisionContext::default();
+        assert!(decide(&s, &scope, &node, &context) == Ok(Decision::Allow), "the file is outside RustGIS's folders");
+        swap.swap();
+        let guard = open_guard(&context, &scope, &node, None).expect("the decision let the file through");
+        let error = rustgis_data::open_guard::with_guard(Some(guard), || rustgis_data::provenance::read(&swap.file)).unwrap_err();
+        assert!(error.to_string().contains(&swap.refusal(YOURSELF)), "{error}");
     }
 }

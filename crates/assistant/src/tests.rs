@@ -3832,7 +3832,7 @@ fn skills_load_on_demand() {
     use crate::skills;
     let built = skills::built_in();
     let names: Vec<&str> = built.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["thematic-map", "explore-data", "print-layout", "geoprocessing", "add-data", "share-web-map"]);
+    assert_eq!(names, ["thematic-map", "explore-data", "print-layout", "poster-map", "geoprocessing", "add-data", "share-web-map"]);
     assert!(built.iter().all(|s| !s.description.is_empty() && s.body.starts_with('#')));
     // Front matter: name and description, then the body.
     let s = skills::parse("---\nname: flood-map\ndescription: \"Map a flood: depth, extent.\"\n---\n\n# Flood map\nDo this.").unwrap();
@@ -6635,3 +6635,5 @@ fn layer_mentions_bound_the_field_list_for_wide_layers() {
     assert_eq!(fields[99], "field_99 (Text)");
     assert_eq!(layers[0]["more_fields"], "1900 more fields. Use layer.fields to list them.");
 }
+
+mod open_guard;

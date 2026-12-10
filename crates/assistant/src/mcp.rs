@@ -123,7 +123,7 @@ impl ArchiveBatch {
     }
     /// The command's reply reports changes made from the moment it actually runs, not from its
     /// admission: the queue may run user work or other reads first.
-    pub(crate) fn begin_landing(&mut self, s: &Session) {
+    pub(crate) fn begin_landing(&mut self, s: &mut Session) {
         if let Some((_, completion)) = &mut self.pending {
             completion.resume(s);
         }
@@ -179,6 +179,7 @@ impl ArchiveBatch {
                                 | "map.reloadTiles"
                                 | "map.repairTiles"
                                 | "table.statistics"
+                                | "info.chart"
                                 | "data.similar"
                                 | "topology.validate"
                                 | "edit.previewShapeConversion"
@@ -621,7 +622,9 @@ pub(crate) fn snapshot_result_checked(
     let saved = match rustgis_engine::policy::snapshot_save_path(a) {
         Some(path) => {
             scope.check_live(Effects::NONE.with(rustgis_engine::policy::Effect::Files))?;
-            std::fs::write(path, png).map_err(|e| format!("could not save the snapshot to '{path}': {e}"))?;
+            // Checked again as it is written, under its admission's guard (#4005).
+            rustgis_engine::data::io::write_atomic(std::path::Path::new(path), png)
+                .map_err(|e| format!("could not save the snapshot to '{path}': {e}"))?;
             Some(path)
         }
         None => None,
@@ -757,7 +760,7 @@ mod identify_tests {
                 panic!("spectral source read must wait")
             };
             let read = batch.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new()).unwrap();
-            batch.begin_landing(&s);
+            batch.begin_landing(&mut s);
             let result = rustgis_engine::cmd::reads::read_land(&mut s, read);
             let ArchiveStep::Done(Some(reply), _) = batch.finish(&mut s, result) else { panic!("missing spectral reply") };
             let reply: Value = serde_json::from_str(&reply).unwrap();
@@ -801,7 +804,7 @@ mod identify_tests {
         assert!(refusal.contains("refused WMS"), "{refusal}");
         s.notify("unrelated while reading", false);
         let read = batch.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new()).unwrap();
-        batch.begin_landing(&s);
+        batch.begin_landing(&mut s);
         let result = rustgis_engine::cmd::reads::read_land(&mut s, read);
         let ArchiveStep::Done(Some(reply), _) = batch.finish(&mut s, result) else { panic!("missing reply") };
         let reply: Value = serde_json::from_str(&reply).unwrap();
