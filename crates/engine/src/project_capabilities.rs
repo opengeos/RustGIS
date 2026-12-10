@@ -72,6 +72,9 @@ impl Project {
         if self.saved_open_layout().is_some() {
             required.push(super::PROJECT_OPEN_LAYOUT);
         }
+        if self.shared.iter().any(|item| item.remote.is_some()) {
+            required.push(super::SHARED_ITEM_REMOTE);
+        }
         for name in style_capabilities(&self.styles) {
             if !required.contains(&name) {
                 required.push(name);
@@ -181,6 +184,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (styles.iter().any(|s| s.renderer.any_picture(svg_picture)), "svg-markers"),
         // And its class order (#3319): an older reader would apply the style with the classes sorted.
         (styles.iter().any(|s| keeps_class_order(&s.renderer)), UNIQUE_KEEP_ORDER),
+        // And its classes switched off: an older reader would apply the style with them grouped.
+        (styles.iter().any(|s| s.renderer.has_off()), super::CLASSES_OFF),
         // And its label guide line (#2262): an older reader would apply the style without it.
         (labels().any(|c| c.guide.is_some()), "label-guide"),
         // And its obstacle weight (#3526): an older reader would apply the style without it.
@@ -508,6 +513,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-element-rotation", command_uses_element_rotation),
     ("layout-grid-halo", command_uses_grid_halo),
     ("layout-grid-labels-outside", command_puts_grid_labels_outside),
+    ("layout-grid-step-y", command_gives_grid_step_y),
     ("blank-paper", command_uses_blank_paper),
     ("blank-paper-white", command_uses_white_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
@@ -516,6 +522,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-text-size", command_uses_text_size),
     ("layout-legend-fit", command_uses_legend_fit),
     ("layout-legend-class-labels", command_uses_legend_class_labels),
+    ("layout-legend-hidden-classes", command_uses_legend_hidden_classes),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-patch-size", command_uses_legend_patch_size),
@@ -539,12 +546,17 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-obstacles", command_sets_obstacles),
     (super::HEAT_MAP, command_draws_heat_map),
     (super::POINT_CLUSTERS, command_draws_clusters),
+    (super::POINT_DISPLACEMENT, command_displaces),
+    (super::DISPLACEMENT_CENTRE_OUTLINE, command_outlines_centre),
     ("label-clearance", command_clears_labels),
     ("label-duplicates", command_removes_duplicate_labels),
     ("label-stack", command_stacks_labels),
     ("label-shrink", command_shrinks_labels),
     ("layer-raster-mask", command_masks_by_raster),
+    ("layer-shadow", command_casts_shadow),
+    ("layer-glow", command_casts_glow),
     ("tile-resampling", command_resamples_tiles),
+    ("raster-scaled", command_scales_tiles),
     ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
     ("layout-day-first-date", command_dates_day_first),
@@ -764,6 +776,26 @@ fn command_sets_layer_credit(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `layer.shadow` step, whatever it sets (a shadow or none): an older reader has no such
+/// command, so the step would fail where it runs (#3734).
+fn command_casts_shadow(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.shadow" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_shadow)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.glow` step, whatever it sets (a glow or none): an older reader has no such
+/// command, so the step would fail where it runs (#3734).
+fn command_casts_glow(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.glow" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_glow)),
+        _ => false,
+    }
+}
+
 /// A saved `layer.mask` that masks by a raster's values (#3147): an older reader refuses the
 /// object, so the step fails where it would mask.
 fn command_masks_by_raster(id: &str, params: &Value) -> bool {
@@ -837,6 +869,28 @@ fn command_resamples_tiles(id: &str, params: &Value) -> bool {
             crate::cmd::tiles::resampling(params).ok().flatten() == Some(rustgis_map::raster::Resampling::Nearest)
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_resamples_tiles)),
+        _ => false,
+    }
+}
+
+/// A tile layer switched to physical units, or added so (#3955): an older reader would refuse the
+/// key or the address, or draw the values as stored under a range in physical units.
+fn command_scales_tiles(id: &str, params: &Value) -> bool {
+    match id {
+        "map.setTiles" => params.get("scaled").and_then(crate::cmd::bool_value) == Some(true),
+        "map.addTiles" => params.get("url").and_then(Value::as_str).is_some_and(address_scaled),
+        // A dated series or a data cube's file added in physical units, by the key or its address.
+        "layer.addUrl" => {
+            let url = params.get("url").and_then(Value::as_str);
+            let tiled = params.get("cube").and_then(crate::cmd::bool_value) == Some(true)
+                || url.is_some_and(|u| crate::render::rustgis_tiles::cog::split(u).1.cube)
+                || ["start", "end", "unit", "interval", "dates"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
+                || url.is_some_and(rustgis_data::time::is_template);
+            // Embeddings are added stored whatever `scaled` says.
+            let aef = url.is_some_and(|u| crate::render::rustgis_tiles::cog::split(u).1.aef);
+            url.is_some_and(address_scaled) || (tiled && !aef && params.get("scaled").and_then(crate::cmd::bool_value) == Some(true))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_scales_tiles)),
         _ => false,
     }
 }
@@ -1077,6 +1131,26 @@ fn command_uses_legend_class_labels(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a legend with its own text for a class.
 fn legend_labels_classes(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_labels_classes()
+}
+
+/// A layout command that leaves a class out of a legend (#3735): an older reader ignores
+/// `hiddenClasses`, and a legend saved with them, listing every class. `null`, an empty list and
+/// an empty object only list them again.
+fn command_uses_legend_hidden_classes(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params
+            .get("hiddenClasses")
+            .and_then(Value::as_object)
+            .is_some_and(|layers| layers.values().filter_map(Value::as_array).any(|classes| !classes.is_empty())),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"hidden_classes\""], legend_hides_classes),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_hidden_classes)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend that leaves a class out.
+fn legend_hides_classes(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_hides_classes()
 }
 
 /// A layout command that gives a legend its own order of layers (#3279): an older reader ignores
@@ -2077,6 +2151,27 @@ fn command_uses_grid_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+fn grids_with_step_y(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.grid_has_step_y()
+}
+
+/// A layout command that gives a grid a step across (`stepY`, in a grid's own keys or a `"grid"`
+/// object): an older reader ignores or refuses it and draws one step both ways. Any value but
+/// `null` counts, 0 too, which an older reader doesn't read either.
+fn command_gives_grid_step_y(id: &str, params: &Value) -> bool {
+    let gives = |p: &Value| p.get("stepY").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            // (Even with "off": an older reader refuses an unknown key before it reads that.)
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid")) && gives(params)
+        }
+        "layout.update" | "layout.publication" => params.get("grid").is_some_and(gives),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"step_y"], grids_with_step_y),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_gives_grid_step_y)),
+        _ => false,
+    }
+}
+
 fn grids_with_labels_outside(e: &rustgis_map::layout::Element) -> bool {
     e.kind.grid_has_outside_position()
 }
@@ -2503,6 +2598,21 @@ fn raster_scaled(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.scaled && r.data.as_ref().is_none_or(|d| d.in_physical_units))
 }
 
+/// Whether a cloud-optimised GeoTIFF's tile layer draws its values in physical units (#3955), at
+/// any of its dates: an older reader would take its address's look for part of the address, and
+/// draw the file with its own look.
+fn tile_scaled(t: &rustgis_map::TileLayer) -> bool {
+    let mut addresses = std::iter::once(&t.url).chain(&t.time_url).chain(t.time_urls.iter().map(|(_, u)| u));
+    t.kind == rustgis_map::tiles::TileKind::Cog && addresses.any(|u| address_scaled(u))
+}
+
+/// A COG address whose look draws in physical units: embeddings, dequantised from their stored
+/// values, never are.
+fn address_scaled(url: &str) -> bool {
+    let look = crate::render::rustgis_tiles::cog::split(url).1;
+    look.scaled && !look.aef
+}
+
 /// Whether a raster keeps where its rows were read from (#3055): an older reader would save it
 /// again without the address, range and box.
 fn grib_rows(layer: &Layer) -> bool {
@@ -2588,6 +2698,28 @@ fn command_draws_clusters(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `layer.aggregation` that draws points displaced (#882 piece 8c): an older reader refuses
+/// the shape, so the command would fail there.
+fn command_displaces(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.aggregation" => params.get("shape").and_then(Value::as_str) == Some("displacement"),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_displaces)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.aggregation` that sets a displacement's centre outline (#882 piece 8c): an older
+/// reader ignores the key, drawing it dark grey.
+fn command_outlines_centre(id: &str, params: &Value) -> bool {
+    match id {
+        // Null too, which takes the outline away; and true, which puts it back where it was taken
+        // away, while an older reader, not knowing the key, would leave it away.
+        "layer.aggregation" => params.get("centerOutline").is_some(),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_outlines_centre)),
+        _ => false,
+    }
+}
+
 /// Whether a line layer's widths come from a field (#3684), which an older reader would keep
 /// unused. A mapping kept unused here too (a layer of graphics) draws alike in both.
 fn sizes_lines(layer: &Layer) -> bool {
@@ -2604,6 +2736,22 @@ fn heat_map(layer: &Layer) -> bool {
 /// apply (a layer that isn't of points), since an older reader would save it as bins.
 fn clusters(layer: &Layer) -> bool {
     layer.aggregation.as_ref().is_some_and(|a| a.cluster.is_some())
+}
+
+/// Whether a layer is set to be drawn displaced (#882 piece 8c), kept even where it doesn't apply,
+/// as [`clusters`] is.
+fn displaced(layer: &Layer) -> bool {
+    layer.aggregation.as_ref().is_some_and(|a| a.displacement.is_some())
+}
+
+/// Whether a layer's displacement outlines its centre otherwise than dark grey, or not at all
+/// (#882 piece 8c), kept as `displaced` keeps it.
+fn outlines_centre(layer: &Layer) -> bool {
+    layer
+        .aggregation
+        .as_ref()
+        .and_then(|a| a.displacement.as_ref())
+        .is_some_and(|d| d.centre_outline != rustgis_map::effects::Displacement::default().centre_outline)
 }
 
 fn has_lidar_crs_override(layer: &Layer) -> bool {
@@ -2628,16 +2776,23 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (heat_map(layer), super::HEAT_MAP),
         (clusters(layer), super::POINT_CLUSTERS),
+        (displaced(layer), super::POINT_DISPLACEMENT),
+        (outlines_centre(layer), super::DISPLACEMENT_CENTRE_OUTLINE),
         (layer.has_picture_markers(), "picture-markers"),
         (layer.any_picture(svg_picture), "svg-markers"),
         (zarr_window(layer), "zarr-window"),
         (grib_rows(layer), "grib-rows-source"),
         // Masked by a raster's values (#3147): an older reader would draw it whole and save it so.
         (layer.raster_mask.is_some(), "layer-raster-mask"),
+        // A drop shadow (#3734): an older reader would draw the layer without it and save it so.
+        (layer.shadow.is_some(), "layer-shadow"),
+        // An outer glow (#3734): an older reader would draw the layer without it and save it so.
+        (layer.glow.is_some(), "layer-glow"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
         (raster_scaled(layer), "raster-scaled"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
+        (layer.renderer.has_off(), super::CLASSES_OFF),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_obstacle(layer), "label-obstacles"),
@@ -2675,6 +2830,9 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
+    let mut classes_off = false;
+    let mut centre_outline = false;
+    let (mut shadow, mut glow) = (false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -2690,6 +2848,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut adapt = false;
     let mut heat = false;
     let mut clustered = false;
+    let mut displacing = false;
     let mut texture = false;
     for map in maps {
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
@@ -2746,15 +2905,20 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         widths |= map.layers.iter().any(sizes_lines);
         heat |= map.layers.iter().any(heat_map);
         clustered |= map.layers.iter().any(clusters);
+        displacing |= map.layers.iter().any(displaced);
+        centre_outline |= map.layers.iter().any(outlines_centre);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
         svg |= map.layers.iter().any(|layer| layer.any_picture(svg_picture));
         zarr |= map.layers.iter().any(zarr_window);
         rows |= map.layers.iter().any(grib_rows);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
+        shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
+        glow |= map.layers.iter().any(|layer| layer.glow.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
-        scaled |= map.layers.iter().any(raster_scaled);
+        scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
+        classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
@@ -2786,14 +2950,19 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
         (heat, super::HEAT_MAP),
         (clustered, super::POINT_CLUSTERS),
+        (displacing, super::POINT_DISPLACEMENT),
+        (centre_outline, super::DISPLACEMENT_CENTRE_OUTLINE),
         (pictures, "picture-markers"),
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
         (rows, "grib-rows-source"),
         (raster_mask, "layer-raster-mask"),
+        (shadow, "layer-shadow"),
+        (glow, "layer-glow"),
         (credit, "layer-credit"),
         (scaled, "raster-scaled"),
         (class_order, UNIQUE_KEEP_ORDER),
+        (classes_off, super::CLASSES_OFF),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (obstructing, "label-obstacles"),
@@ -2829,6 +2998,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
 fn project_needs_wkt(project: &Project) -> bool {
     let Project {
         first_layer: _,
+        removed_shared_keys: _,
         read_notices: _,
         styles_unread: _,
         halos_unread: _,
@@ -2965,6 +3135,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(turned_elements), "layout-element-rotation"),
         (elements().any(grids_with_halo), "layout-grid-halo"),
         (elements().any(grids_with_labels_outside), "layout-grid-labels-outside"),
+        (elements().any(grids_with_step_y), "layout-grid-step-y"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -2972,6 +3143,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.anchor.is_some()), "layout-element-anchor"),
         (elements().any(legends_fitting), "layout-legend-fit"),
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
+        (elements().any(legend_hides_classes), "layout-legend-hidden-classes"),
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
@@ -3517,6 +3689,9 @@ mod tests {
             "layout-grid-labels-outside" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "grid", "labelPosition": "outside"})).unwrap();
             }
+            "layout-grid-step-y" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "grid", "step": 10, "stepY": 5})).unwrap();
+            }
             "label-obstacles" if wanted => {
                 let points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
                 let id = s.map_mut().add_dataset(points);
@@ -3553,6 +3728,7 @@ mod tests {
             "layout-element-rotation",
             "layout-grid-halo",
             "layout-grid-labels-outside",
+            "layout-grid-step-y",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -3712,6 +3888,44 @@ mod tests {
         assert!(serde_json::to_value(&plain).unwrap().get("requires").is_none());
         assert!(command_resamples_tiles("map.setTiles", &json!({"index": 0, "resampling": "nearest"})));
         assert!(!command_resamples_tiles("map.setTiles", &json!({"index": 0, "resampling": "bilinear"})));
+    }
+
+    /// A data cube drawn in physical units (#3955) reads back with its look and saving names
+    /// `raster-scaled`, as a map file's header does; one drawn as stored names nothing, as a
+    /// project saved before opens. So does a saved step switching a tile layer to physical units.
+    #[test]
+    fn cog_tiles_scaled_fixture_reads_its_units() {
+        use crate::render::rustgis_tiles::cog;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/cog_tiles_scaled.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["raster-scaled"]));
+        let tile = &fixture.maps[0].tiles[0];
+        assert!(cog::split(&tile.url).1.scaled && tile.time_urls.len() == 2 && tile.time_urls.iter().all(|(_, u)| cog::split(u).1.scaled));
+        assert_eq!(map_file_requires(&fixture.maps[0]), ["raster-scaled"]);
+        let reopened = Project::from_json(&saved.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&reopened).unwrap(), saved);
+        let mut stored = fixture.clone();
+        stored.maps[0].tiles[0].url = stored.maps[0].tiles[0].url.replace("&scaled=1", "");
+        assert_eq!(serde_json::to_value(&stored).unwrap()["requires"], json!(["raster-scaled"]), "a date in physical units");
+        stored.maps[0].tiles[0].time_urls.iter_mut().for_each(|(_, u)| *u = u.replace("&scaled=1", ""));
+        assert!(serde_json::to_value(&stored).unwrap().get("requires").is_none());
+        assert!(command_scales_tiles("map.addTiles", &json!({"url": fixture.maps[0].tiles[0].url, "kind": "cog"})));
+        assert!(!command_scales_tiles("map.addTiles", &json!({"url": "https://x.org/e.tif#dequantize=aef&scaled=1", "kind": "cog"})));
+        assert!(command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif", "cube": true, "scaled": true})));
+        assert!(command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b_{date:YYYY}.tif", "scaled": "yes"})));
+        assert!(command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif#cube=1&scaled=1"})));
+        assert!(
+            command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif#cube=1", "scaled": true})),
+            "a cube by its address"
+        );
+        let aef = json!({"url": "https://x.org/e.tif#dequantize=aef&cube=1", "scaled": true});
+        assert!(!command_scales_tiles("layer.addUrl", &aef), "embeddings stay stored");
+        assert!(!command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif", "scaled": true})), "a raster");
+        assert!(!command_scales_tiles("layer.addUrl", &json!({"url": "https://x.org/b.tif", "cube": true, "scaled": false})));
+        assert!(command_scales_tiles("map.setTiles", &json!({"index": 0, "scaled": true})));
+        assert!(command_scales_tiles("map.setTiles", &json!({"index": 0, "scaled": "true"})));
+        assert!(!command_scales_tiles("map.setTiles", &json!({"index": 0, "scaled": false})));
+        assert!(!command_scales_tiles("map.setTiles", &json!({"index": 0, "scaled": null})));
     }
 
     /// A saved MGRS graticule drawn on top in a color of its own (#1042 piece 8) reads back as it
@@ -4215,6 +4429,7 @@ mod tests {
             (&["layout-text-size"], "layout.update", json!({"element": 1, "textSize": 12})),
             (&["layout-legend-fit"], "layout.update", json!({"element": 1, "fit": "adjustSize"})),
             (&["layout-legend-class-labels"], "layout.update", json!({"element": 1, "classLabels": {"a": {"x": "X"}}})),
+            (&["layout-legend-hidden-classes"], "layout.update", json!({"element": 1, "hiddenClasses": {"a": ["x"]}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
             (&["layout-legend-nested-sizes"], "layout.update", json!({"element": 1, "sizes": "nested"})),
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
@@ -4238,12 +4453,21 @@ mod tests {
             (&["label-obstacles"], "labels.placement", json!({"obstacleWeight": 9})),
             (&[crate::project::HEAT_MAP], "layer.aggregation", json!({"shape": "heatmap"})),
             (&[crate::project::POINT_CLUSTERS], "layer.aggregation", json!({"shape": "cluster"})),
+            (&[crate::project::POINT_DISPLACEMENT], "layer.aggregation", json!({"shape": "displacement"})),
+            (
+                &[crate::project::POINT_DISPLACEMENT, crate::project::DISPLACEMENT_CENTRE_OUTLINE],
+                "layer.aggregation",
+                json!({"shape": "displacement", "centerOutline": false}),
+            ),
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
             (&["label-stack"], "labels.placement", json!({"stack": true})),
             (&["label-shrink"], "labels.placement", json!({"minSize": 6})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
+            (&["raster-scaled"], "map.setTiles", json!({"index": 0, "scaled": true})),
+            (&["raster-scaled"], "layer.addUrl", json!({"url": "https://x.org/b.tif", "cube": true, "scaled": true})),
+            (&[], "map.setTiles", json!({"index": 0, "scaled": false})),
             (&["tile-style-file"], "map.addTiles", json!({"url": "/data/maps/style.json"})),
             (&["layout-page-color"], "layout.page", json!({"color": "#0B1B2B"})),
             (&["layout-day-first-date"], "layout.page", json!({"date": "dd/mm/yyyy"})),
@@ -4348,6 +4572,10 @@ mod tests {
             (&["layer-raster-mask"], "layer.mask", json!({"mask": {"raster": "Slope", "min": 25}})),
             (&[], "layer.mask", json!({"mask": "Countries"})),
             (&[], "layer.mask", json!({"mask": null})),
+            (&["layer-shadow"], "layer.shadow", json!({"dx": 2})),
+            (&["layer-shadow"], "layer.shadow", json!({"off": true})),
+            (&["layer-glow"], "layer.glow", json!({"spread": 2})),
+            (&["layer-glow"], "layer.glow", json!({"off": true})),
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
@@ -4367,6 +4595,7 @@ mod tests {
             (&["layout-element-anchor"], "layout.addElement", json!({"kind": "rectangle", "anchor": {"frame": 1, "lon": 0, "lat": 0}})),
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
+            (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
