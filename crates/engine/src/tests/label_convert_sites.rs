@@ -169,3 +169,32 @@ fn on_a_turned_map_angles_taken_from_the_placement_are_said() {
     s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
     assert!(said(&s, mark, "turned"));
 }
+
+#[test]
+fn a_layer_read_in_place_is_converted_where_its_labels_go() {
+    let dir = std::env::temp_dir().join(format!("rustgis-4178-{}-{}", std::process::id(), line!()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let point = |name: &str, lon: f64, lat: f64| json!({"type": "Feature", "properties": {"name": name}, "geometry": {"type": "Point", "coordinates": [lon, lat]}});
+    let path = dir.join("places.geojson");
+    let features = vec![point("Lima", -77.0, -12.0), point("Oslo", 10.7, 59.9), point("Hong Kong", 114.17, 22.3)];
+    std::fs::write(&path, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "places"})).unwrap();
+    assert!(s.map().layer_by_name("places").unwrap().is_streamed());
+    s.run("labels.enable", &json!({"layer": "places", "on": true})).unwrap();
+    s.run("labels.convert", &json!({"layer": "places"})).unwrap();
+    // Each label sits above its point, as placed, not on it.
+    let (w, h) = s.view_size;
+    let on_points: std::collections::HashMap<String, f32> = [("Lima", -77.0, -12.0), ("Oslo", 10.7, 59.9), ("Hong Kong", 114.17, 22.3)]
+        .into_iter()
+        .map(|(n, lon, lat)| {
+            let m = s.map().to_map(rustgis_geom::Coord::new(lon, lat)).unwrap();
+            (n.to_string(), s.map().camera.to_screen(m, w, h).1 as f32)
+        })
+        .collect();
+    let converted = points(&s, "places Annotation");
+    assert_eq!(converted.len(), 3);
+    for (name, (_, y)) in converted {
+        assert!(y < on_points[&name] - 2.0, "{name}: {y} vs {}", on_points[&name]);
+    }
+}

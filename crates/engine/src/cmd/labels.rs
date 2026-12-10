@@ -1185,8 +1185,8 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
 /// those of the view, and says the rows it couldn't read; it stays read in place. The app reads
 /// them ahead on a thread of its own, as for Load All Features, whatever asks for the conversion
 /// there; a script or the command line reads them where the command runs. The conversion itself
-/// runs on the app's thread: it adds the annotation layer and turns the layer's labels off in one
-/// undoable step, a pass over features already in memory.
+/// runs on the app's thread, as it adds the annotation layer and turns the layer's labels off in
+/// one undoable step. It places the labels first, drawing one frame of a copy of the map.
 fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let scale = s.map().scale();
@@ -1231,7 +1231,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     // Labels the view didn't place, left at their feature's label point.
     let mut not_placed = 0usize;
     // Angles read off a turned map, right only while it is turned so.
-    let mut on_screen = 0usize;
+    let mut screen_angles = 0usize;
     let rows = l.visible_rows();
     let matcher = LabelMatcher::new(&l.labels, &l.dataset, Some(scale));
     let mut out_fields = vec![Field::new("TEXT", FieldType::Text)];
@@ -1389,7 +1389,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                 let angle = match (by_expr(), site.and_then(|site| site.angle)) {
                     (Some(e), Some(a)) if ((e - a + 90.0).rem_euclid(180.0) - 90.0).abs() < 0.01 => Some(e),
                     (e, a) => {
-                        on_screen += usize::from(s.map().camera.bearing != 0.0 && a.is_some_and(|a| a != 0.0));
+                        screen_angles += usize::from(s.map().camera.bearing != 0.0 && a.is_some_and(|a| a != 0.0));
                         a.or(e)
                     }
                 };
@@ -1473,10 +1473,10 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
             [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
         )
     });
-    let on_screen_note = (on_screen > 0).then(|| {
+    let on_screen_note = (screen_angles > 0).then(|| {
         NoticeText::format(
             "{name}: the map is turned, so {n} angle(s) taken from where labels were placed are as seen on the screen, and are off when it is turned otherwise",
-            [("name", ds.name.clone().into()), ("n", on_screen.to_string().into())],
+            [("name", ds.name.clone().into()), ("n", screen_angles.to_string().into())],
         )
     });
     let mut labels = l.labels.clone();
