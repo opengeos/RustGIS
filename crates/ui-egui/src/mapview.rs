@@ -865,7 +865,9 @@ impl MapView {
     }
 
     /// What a change made to the project by something else (a relay, a plugin, a script) ends: a
-    /// label or a shape being dragged, which were grabbed in what it may have changed.
+    /// label or a shape being dragged, which were grabbed in what it may have changed. (Those
+    /// reach the project only on the desktop.)
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn cancel_edit_drags(&mut self) {
         self.cancel_label_drag();
         self.cancel_shape_drag();
@@ -6433,6 +6435,7 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 mod tests {
     /// Something else changing the project (a relay, a plugin, a script) ends a shape being dragged,
     /// which was grabbed in what it may have changed; another kind of drag is left alone.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_change_made_by_something_else_ends_a_held_shape() {
         let shape = DragKind::Shape { layer: 1, row: 0, from: Coord::new(0.0, 0.0), scene: (1, 1) };
