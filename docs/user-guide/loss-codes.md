@@ -136,6 +136,8 @@ A coordinate system's name or definition could not be written with the data, so 
 
 **What to do:** On reading, give the coordinate system in a form RustGIS reads ("crs" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name.
 
+A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: its coordinates are already longitude/latitude, and it is placed right. Leave it in WGS 84 rather than use Define Projection, which would read those degrees as the asked system's units and move it. To have it in another system RustGIS knows, export it with `share.exportLayer` and that `crs`, to a format that keeps a system (GeoPackage, Shapefile), which converts it.
+
 ### `dropped.epoch` { #dropped.epoch }
 
 The date the coordinates are valid at (the coordinate epoch) was not kept, so positions are read as if the coordinate system did not change over time.
