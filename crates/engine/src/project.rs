@@ -107,6 +107,7 @@ pub const CAPABILITIES: &[&str] = &[
     "graticule-on-top",
     "graticule-color",
     "raster-shared-files",
+    "ascii-grid-crs",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -213,6 +214,7 @@ pub const CAPABILITIES: &[&str] = &[
     POINT_DISPLACEMENT,
     DISPLACEMENT_CENTRE_OUTLINE,
     SHARED_ITEM_REMOTE,
+    "raster-class-style",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
