@@ -7,6 +7,8 @@ use crate::{Project, Session, sample};
 mod city_model_group;
 #[path = "tests/drop_shadow.rs"]
 mod drop_shadow;
+#[path = "tests/parquet_columns.rs"]
+mod parquet_columns;
 #[path = "tests/raster_palette.rs"]
 mod raster_palette;
 
@@ -56,6 +58,8 @@ mod unplaced_edits;
 mod unplaced_gp;
 #[path = "tests/unplaced_out.rs"]
 mod unplaced_out;
+#[path = "tests/unplaced_read_coded.rs"]
+mod unplaced_read_coded;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/wfs_cut_answers.rs"]
 mod wfs_cut_answers;
@@ -185,6 +189,8 @@ mod layout_sections;
 
 #[path = "tests/layout_anchor.rs"]
 mod layout_anchor;
+#[path = "tests/layout_line_length.rs"]
+mod layout_line_length;
 #[path = "tests/layout_rotation.rs"]
 mod layout_rotation;
 
@@ -45130,9 +45136,10 @@ fn catalog_files(s: &mut Session, urls: &[String]) -> crate::CmdResult {
         s.registry.commands.push(
             crate::CommandSpec::new("test.catalogFiles", "Local catalog files", "Test", |s, p| {
                 let urls = p["urls"].as_array().unwrap().iter().map(|url| url.as_str().unwrap().to_string()).collect::<Vec<_>>();
-                crate::cmd::catalogs::add_files(s, "building", &urls)
+                let columns = crate::cmd::layer::chosen_columns(p).unwrap().unwrap_or_default();
+                crate::cmd::catalogs::add_files(s, "building", &urls, &columns)
             })
-            .params(r#"{"urls": [text]}"#)
+            .params(r#"{"urls": [text], "columns"?: [text]}"#)
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
             .roles(&[]),
         );
