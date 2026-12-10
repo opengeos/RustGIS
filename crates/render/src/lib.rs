@@ -7417,23 +7417,16 @@ fn render_frame_attempt(
                             } else {
                                 let here: Vec<rustgis_map::fills::FillLayer> =
                                     fills.iter().enumerate().filter(|(i, fl)| fl.level_at(*i) == level).map(|(_, fl)| *fl).collect();
-                                // Pictures keep their path (a tint has no colour of theirs); the
-                                // level's other fills are still blended in under a pixel, where
-                                // none of them lies over a picture.
+                                // Bottom first, in runs: pictures keep their path (a tint has no
+                                // colour of theirs); a run of other fills is blended in under a
+                                // pixel as the colour it makes.
                                 let picture = |fl: &rustgis_map::fills::FillLayer| {
                                     rustgis_map::fills::fills_have_pictures(std::slice::from_ref(fl), |_| true)
                                 };
-                                let (pictures, rest): (Vec<_>, Vec<_>) = here.iter().copied().partition(|fl| picture(fl));
-                                let in_order = !here.iter().skip_while(|fl| !picture(fl)).any(|fl| !picture(fl));
-                                if in_order
-                                    && !rest.is_empty()
-                                    && splat(ctx, dest, &Symbol { fill: pattern_fill::tint(&rest, sym.fill), ..bare })
-                                {
-                                    if !pictures.is_empty() {
-                                        ctx.filled(dest, polys, &bare, &pictures);
+                                for run in here.chunk_by(|a, b| picture(a) == picture(b)) {
+                                    if picture(&run[0]) || !splat(ctx, dest, &Symbol { fill: pattern_fill::tint(run, sym.fill), ..bare }) {
+                                        ctx.filled(dest, polys, &bare, run);
                                     }
-                                } else if !here.is_empty() {
-                                    ctx.filled(dest, polys, &bare, &here);
                                 }
                             }
                             let rim = Symbol { fill: Rgba::new(0, 0, 0, 0), ..sym };
@@ -20003,6 +19996,11 @@ mod tests {
         let r = render(&mut small, &view).unwrap();
         let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
         assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck of red: {specks:?}");
+        // And with the picture under the solid.
+        small.layer_mut(tiny).unwrap().fill_layers.reverse();
+        let r = render(&mut small, &view).unwrap();
+        let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
+        assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck of red over the picture: {specks:?}");
     }
 
     #[test]

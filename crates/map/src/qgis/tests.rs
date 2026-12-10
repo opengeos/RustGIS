@@ -5270,6 +5270,19 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     let s = read_style(&qml("fill", &format!("{}{}{}", fill_at(2), line_at(5), hidden_at(1))), "Fields", &mut report).unwrap();
     assert!(!report.notes.iter().any(|n| n.text.contains("in one symbol")), "{:?}", report.notes);
     assert_eq!(s.fill_outline_level, Some(Some(5)));
+    // A casing and a core at one pass, or without levels: the core alone drawn, said; the same
+    // outline twice says nothing.
+    let core = |pass: u8| line_at(pass).replace("0,0,0,255", "255,0,0,255");
+    for qml in
+        [qml("fill", &format!("{}{}{}", fill_at(0), line_at(0), core(0))), qml_levels("fill", &format!("{}{}", line_at(0), core(0)), 0)]
+    {
+        let mut report = Report::default();
+        read_style(&qml, "Fields", &mut report).unwrap();
+        assert!(report.notes.iter().any(|n| n.text.contains("drawn as the last one")), "{:?}", report.notes);
+    }
+    let mut report = Report::default();
+    read_style(&qml("fill", &format!("{}{}{}", fill_at(0), line_at(0), line_at(0))), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("drawn as the last one")), "{:?}", report.notes);
     // Outlines that don't show, at two levels: nothing said.
     let clear = |pass: u8| outlined_at(pass).replace(r#""outline_color" value="0,0,0,255""#, r#""outline_color" value="0,0,0,0""#);
     let mut report = Report::default();

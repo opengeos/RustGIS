@@ -443,8 +443,13 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                     // One that doesn't show draws nothing over one that does.
                     let on = shows(*l, s, w);
                     if on || !shown {
-                        (stroke, width, shown) = (s, w, on);
-                        outline_at(&mut outline_pass, &mut shown_pass, pass, on, layer, report);
+                        if on && shown {
+                            outline_over(shown_pass, pass, (stroke, width), (s, w), layer, report);
+                        }
+                        (stroke, width, shown, outline_pass) = (s, w, on, pass);
+                        if on {
+                            shown_pass = pass;
+                        }
                     }
                 }
             }
@@ -460,8 +465,13 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                     // One that doesn't show draws nothing over one that does.
                     let on = shows(*l, s, w);
                     if on || !shown {
-                        (stroke, width, shown) = (s, w, on);
-                        outline_at(&mut outline_pass, &mut shown_pass, pass, on, layer, report);
+                        if on && shown {
+                            outline_over(shown_pass, pass, (stroke, width), (s, w), layer, report);
+                        }
+                        (stroke, width, shown, outline_pass) = (s, w, on, pass);
+                        if on {
+                            shown_pass = pass;
+                        }
                     }
                 }
             }
@@ -581,15 +591,18 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
     Converted { symbol, strokes: Vec::new(), rotation: None, by: SymbolBy::default(), fills: stack, outline_level }
 }
 
-/// A polygon outline drawn at `pass` (in levels), over any before it: RustGIS draws one outline,
-/// the last, so one before it that `shows` at another level is said.
-fn outline_at(outline_pass: &mut Option<u8>, shown_pass: &mut Option<u8>, pass: Option<u8>, shows: bool, layer: &str, report: &mut Report) {
-    *outline_pass = pass;
-    if !shows {
-        return;
-    }
-    if let (Some(had), Some(now)) = (*shown_pass, pass)
-        && had != now
+/// A shown polygon outline (at `pass` in levels, its colour and width `now`) over one shown
+/// before it (`had`): RustGIS draws one outline, the last, so a different one under it is said.
+fn outline_over(
+    had_pass: Option<u8>,
+    pass: Option<u8>,
+    had: (Option<Rgba>, f32),
+    now: (Option<Rgba>, f32),
+    layer: &str,
+    report: &mut Report,
+) {
+    if let (Some(a), Some(b)) = (had_pass, pass)
+        && a != b
     {
         report.lost(
             layer,
@@ -597,8 +610,9 @@ fn outline_at(outline_pass: &mut Option<u8>, shown_pass: &mut Option<u8>, pass: 
             rustgis_data::loss::LossCode::ApproximatedLevels,
             "polygon outlines at different symbol levels in one symbol: drawn once, at the last one's level",
         );
+    } else if had != now {
+        report.approximated(layer, "polygon outlines of several symbol layers in one symbol, drawn as the last one");
     }
-    *shown_pass = pass;
 }
 
 /// A gradient fill's (or a shapeburst fill's, `burst`) first colour and the rest of it: its two
