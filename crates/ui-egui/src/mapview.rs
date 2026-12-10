@@ -3666,14 +3666,14 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             .filter(|hit| crate::graphicformat::selected(app) == Some(*hit));
         // With the Move Label tool, a layer's label grabbed by its text moves; elsewhere the map pans.
         // While a flat restyle frame is settling on the worker, a pointer press on a still-displayed
-        // label waits for the new frame rather than turning the label drag into a pan; drags on
-        // empty map still pan immediately.
+        // movable label drops the drag rather than turning it into a pan; drags on empty map or
+        // source-less labels still pan immediately.
         let label_pending = cfg!(not(target_arch = "wasm32"))
             && tool == Tool::MoveLabel
             && !middle
             && app.map.tilt_settle.busy()
             && app.map.key.is_some_and(|k| k.rev != app.session.revision)
-            && label_at_displayed(app, rect, origin, |_| true).is_some();
+            && label_at_displayed(app, rect, origin, |l| l.collide.source.is_some()).is_some();
         let label = (tool == Tool::MoveLabel && !middle && !label_pending).then(|| label_at(app, rect, origin)).flatten();
         // The selected shape, grabbed on it, moves (a text keeps its own grab above); any other drag is as before.
         // A plugin waiting for a box keeps the drag (a text is grabbed all the same).
@@ -6051,6 +6051,14 @@ fn shown_layers(session: &rustgis_engine::Session) -> u64 {
         for f in &l.display_filters {
             (&f.name, &f.where_, f.min_scale.map(f64::to_bits), f.max_scale.map(f64::to_bits)).hash(&mut h);
         }
+        l.time.as_ref().map(|t| (&t.field, t.window.map(|(a, b)| (a.to_bits(), b.to_bits())))).hash(&mut h);
+        if let Some(r) = &l.raster {
+            let m = &r.style.mask;
+            (m.values.len(), m.min.map(f64::to_bits), m.max.map(f64::to_bits), m.inside).hash(&mut h);
+            for v in &m.values {
+                v.to_bits().hash(&mut h);
+            }
+        }
     }
     for g in &map.groups {
         (g.id, g.visible, g.min_scale.map(f64::to_bits), g.max_scale.map(f64::to_bits), &g.children, g.parent).hash(&mut h);
@@ -6078,7 +6086,7 @@ fn settles_off_frame(drawing_raster_tiles: bool, frame_to_move: bool, shown: Opt
         k.size == key.size
             && k.sources == key.sources
             && ((k.rev == key.rev && (drawing_raster_tiles || (frame_to_move && (k.cam != key.cam || k.draft))))
-                || (frame_to_move && k.cam == key.cam && k.shown == key.shown && later(key.rev, k.rev)))
+                || (frame_to_move && k.shown == key.shown && later(key.rev, k.rev)))
     })
 }
 
