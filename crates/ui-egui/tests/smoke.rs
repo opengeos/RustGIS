@@ -6217,6 +6217,35 @@ fn a_shape_drag_does_not_outlive_a_tool_change() {
     assert_eq!(rectangle_west(&h, shape), before);
 }
 
+/// Undoing while a shape is held lets it go: the geometry history put back is not what was grabbed.
+#[test]
+fn a_shape_drag_does_not_outlive_an_undo() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let before = rectangle_west(&h, shape);
+    drag_map(&mut h, centre, centre + egui::vec2(60.0, 0.0));
+    let (moved, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    assert!(moved != before, "the first move happened");
+    let lat = {
+        let map = h.state().session.map();
+        map.to_lonlat(map.camera.center).unwrap().y
+    };
+    let at = h.state().lonlat_to_screen(moved + 10.0, lat).unwrap();
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.input_mut().events.push(button(at, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(at + egui::vec2(50.0, 0.0)));
+    h.step();
+    assert!(h.state().session.map().camera.center == camera, "the second press grabbed the shape");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.input_mut().events.push(button(at + egui::vec2(50.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before, "the undone move stays undone");
+}
+
 /// A move the engine refuses is said once, by the run, not again by the drag.
 #[test]
 fn a_shape_move_the_engine_refuses_is_said_once() {

@@ -812,9 +812,10 @@ impl MapView {
         self.sketch_class = None;
         self.sketch_done = false;
         self.sketch_full_said = false;
-        if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::SelectLasso | DragKind::SelectRadius | DragKind::Shape { .. })) {
+        if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::SelectLasso | DragKind::SelectRadius)) {
             self.drag = None;
         }
+        self.cancel_shape_drag();
         self.selection_gesture = None;
         self.radius_preview = None;
         self.cancel_vertex_drag();
@@ -858,6 +859,13 @@ impl MapView {
     pub(crate) fn label_position_for_tests(&self, text: &str) -> Option<Pos2> {
         let label = self.labels.iter().find(|label| label.text == text)?;
         Some(self.view_rect?.0.min + vec2(label.x, label.y))
+    }
+
+    /// Drops a shape being dragged, leaving it where it is.
+    pub(crate) fn cancel_shape_drag(&mut self) {
+        if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::Shape { .. })) {
+            self.drag = None;
+        }
     }
 
     /// Cancels a vertex preview and its pending release together, leaving other map gestures
