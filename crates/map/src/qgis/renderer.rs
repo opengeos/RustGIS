@@ -29,11 +29,26 @@ pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report)
     // Symbol levels reach lines' strokes and points' marks; a polygon's fill symbols are drawn
     // feature by feature still, which differs only where their layers (in one symbol or across
     // classes) are at more than one pass (0 where they have none, as QGIS reads it).
+    // Only symbols something draws count: not one only switched-off classes or rules refer to.
+    let refs = |on: bool| -> std::collections::BTreeSet<&str> {
+        r.descendants()
+            .filter(|n| matches!(n.tag_name().name(), "category" | "range" | "rule"))
+            // A category or range switched off, or a rule inactive (itself or a rule above it).
+            .filter(|n| {
+                let drawn = n.attribute("render") != Some("false")
+                    && !n.ancestors().any(|a| a.has_tag_name("rule") && a.attribute("active") == Some("0"));
+                drawn == on
+            })
+            .filter_map(|n| n.attribute("symbol"))
+            .collect()
+    };
+    let (drawn, off) = (refs(true), refs(false));
     let passes: std::collections::BTreeSet<u32> = r
         .descendants()
         // The renderer's own symbols (not one nested in a layer, as a geometry generator's).
         .filter(|n| n.has_tag_name("symbol") && n.attribute("type") == Some("fill"))
         .filter(|n| n.parent().is_some_and(|p| p.has_tag_name("symbols")))
+        .filter(|n| n.attribute("name").is_none_or(|name| drawn.contains(name) || !off.contains(name)))
         .flat_map(|s| s.children().filter(|l| l.has_tag_name("layer") && l.attribute("enabled") != Some("0")))
         .map(|l| l.attribute("pass").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0))
         .collect();
@@ -62,8 +77,12 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     if let Some(s) = reference {
         style.reference_scale = Some((s * QGIS_SCALE).clamp(1.0, 1e9));
     }
-    if r.attribute("symbollevels") == Some("1") {
-        style.stroke_levels = Some(true);
+    match r.attribute("symbollevels") {
+        Some("1") => style.stroke_levels = Some(true),
+        // Off, said so: a style applied to a layer drawn in levels turns them off. On wins over
+        // off between a wrapping renderer (read first) and the one it wraps.
+        Some("0") if style.stroke_levels.is_none() => style.stroke_levels = Some(false),
+        _ => {}
     }
     // Marker layers' passes as levels: the outer renderer's switch (a point cluster or
     // displacement renderer's) reaches the one it wraps.

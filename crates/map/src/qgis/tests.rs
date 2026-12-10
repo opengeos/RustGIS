@@ -4966,6 +4966,43 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
         "{:?}",
         report.notes
     );
+    // A class switched off draws nothing: its fill at another pass is not noted.
+    let fill_at = |pass: u8| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1" pass="{pass}"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="outline_style" value="no"/></Option></layer>"#
+        )
+    };
+    let categorized = |second_on: &str| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories><category value="a" symbol="0" render="true" label="a"/><category value="b" symbol="1" render="{second_on}" label="b"/></categories><symbols><symbol type="fill" name="0" alpha="1">{}</symbol><symbol type="fill" name="1" alpha="1">{}</symbol></symbols></renderer-v2></qgis>"#,
+            fill_at(0),
+            fill_at(1)
+        )
+    };
+    let noted = |r: &Report| r.notes.iter().any(|n| n.text.contains("symbol levels of polygon fills"));
+    let mut report = Report::default();
+    read_style(&categorized("false"), "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&categorized("true"), "Fields", &mut report).unwrap();
+    assert!(noted(&report), "{:?}", report.notes);
+    // So does a rule inactive, or under an inactive rule.
+    let ruled = |active: &str| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="RuleRenderer" symbollevels="1"><rules key="r"><rule key="a" symbol="0"/><rule key="p" active="{active}"><rule key="b" symbol="1"/></rule></rules><symbols><symbol type="fill" name="0" alpha="1">{}</symbol><symbol type="fill" name="1" alpha="1">{}</symbol></symbols></renderer-v2></qgis>"#,
+            fill_at(0),
+            fill_at(1)
+        )
+    };
+    let mut report = Report::default();
+    read_style(&ruled("0"), "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&ruled("1"), "Fields", &mut report).unwrap();
+    assert!(noted(&report), "{:?}", report.notes);
+    // Symbol levels switched off, said so: a style applied to a layer in levels turns them off.
+    let s = read_style(&qml_levels("marker", &marker(0, "0,0,0,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
+    assert_eq!(s.stroke_levels, Some(false));
     // Without symbol levels: nothing said.
     let mut report = Report::default();
     read_style(&qml_levels("fill", &hatch, 0), "Fields", &mut report).unwrap();
