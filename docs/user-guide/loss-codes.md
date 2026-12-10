@@ -56,6 +56,14 @@ A column was left out because its type cannot be held, its name repeats an earli
 
 **What to do:** Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Give repeated columns distinct names. Export additional geometry columns as separate layers before importing them.
 
+### `dropped.shape-measure` { #dropped.shape-measure }
+
+A File Geodatabase's area or length field (such as Shape_Area or Shape_Length) was left out. The geodatabase keeps these fields for each shape as stored, and RustGIS doesn't keep them in step, so after a clip or an edit they would describe the old shape.
+
+**Where you see it:** reading a File Geodatabase polygon or line feature class.
+
+**What to do:** Use Calculate Geometry to add areas and lengths for the shapes as they are.
+
 ### `dropped.copyright` { #dropped.copyright }
 
 Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.
@@ -156,9 +164,9 @@ Whole features, rows or items were left out because they could not be read, are 
 
 ### `dropped.geometry` { #dropped.geometry }
 
-A feature's geometry could not be read or written. The feature was kept without its place, or the place was left out.
+A feature's geometry could not be read or written, or its place can't be given in longitude and latitude. The feature was kept without its place, the place was left out, or the place was kept as the file holds it and doesn't draw.
 
-**Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging or Kernel Density.
+**Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging or Kernel Density; reading data in a coordinate system that cannot give some of its places in longitude and latitude (a File Geodatabase, GML, DXF, LandXML, MapInfo, Shapefile, GeoJSON, LiDAR, CityGML, CityJSON or feature service layer, or any other layer read whole), or Reproject Vector's output.
 
 **What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
 
@@ -243,6 +251,18 @@ said here. Placing, moving or resizing an element, or changing the page's size, 
 before any export, without a code.
 
 **What to do:** Move or resize the element so it lies inside the page, or make the page larger.
+
+### `dropped.pdf-appearance` { #dropped.pdf-appearance }
+
+The PDF renderer could not draw some content, a mask or an annotation, so it was left blank or left out.
+
+**What to do:** Check the affected page against the original PDF.
+
+### `dropped.placement` { #dropped.placement }
+
+A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.
+
+**What to do:** Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport.
 
 ### `dropped.anchored` { #dropped.anchored }
 
@@ -471,6 +491,14 @@ Curves, circles, rotated boxes or edges that follow the Earth's curve were read,
 
 **What to do:** Keep the source file where exact curves matter: RustGIS draws curves as straight segments.
 
+### `approximated.multipatch` { #approximated.multipatch }
+
+A multipatch was drawn flat instead of as its 3D faces: as its footprint, with its lowest and highest Z in fields, or as the outline of its points where its faces could not be merged or none of them was seen from above.
+
+**Where you see it:** reading File Geodatabase data with 3D multipatch features.
+
+**What to do:** Keep the source file where the 3D faces matter: RustGIS draws a multipatch as its footprint or the outline of its points.
+
 ### `approximated.overview` { #approximated.overview }
 
 A raster's overview values were used instead of full-resolution samples.
@@ -514,6 +542,12 @@ A web style draws part of a layer's symbology differently from the map, such as 
 **Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values.
 
 **What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again.
+
+### `approximated.pdf-font` { #approximated.pdf-font }
+
+PDF text may be drawn with a substitute font, or not drawn, because a font the page chooses can't be read or isn't in the file.
+
+**What to do:** Embed the original fonts in the PDF before importing it, and where an embedded font can't be read, regenerate the PDF with a readable copy of it.
 
 ## Assumed
 
@@ -560,3 +594,11 @@ A DXF entity was placed using a fallback extrusion direction because the supplie
 **Where you see it:** importing DXF circles or arcs with an unreadable extrusion Z. The extrusion direction determines how the circle or arc is placed; it is not the entity's elevation.
 
 **What to do:** Correct the extrusion direction in the source drawing and import it again.
+
+### `assumed.no-query` { #assumed.no-query }
+
+A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.
+
+**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Validate Topology, Route, Neighborhood, Simulate Points and the AlphaEarth similarity's reference layer, when a layer's saved query names a field it no longer has or does not parse.
+
+**What to do:** Fix or clear the layer's definition query (Data › Definition Query).

@@ -977,12 +977,19 @@ same boolean overlay as Clip, and put back a cut polygon's own vertices in the s
 a step of the overlay's grid (a step, for a feature of several polygons): the border a cut polygon
 shares with a neighbour the tool leaves whole is usually still the neighbour's, vertex for vertex.
 Where a part borders a polygon the tool writes too, it gets that polygon's vertices back as well,
-within a step: Update's input polygon those of the update polygons that cut it, and Union's or
-Symmetrical Difference's overlay polygon, outside the input, those of the input polygons that
-overlap it. Where they can't be put back, the part is written as the overlay gave it, and the tool
-says of how many input (or overlay) features it wrote such a part (`changed.overlay-grid`). Union
-and Symmetrical Difference write an overlay polygon of one part that no input polygon overlaps as
-the layer has it, as Clip writes a feature it keeps whole.
+within a step: Update's input polygon those of the update polygons that cut it, Union's or
+Symmetrical Difference's those of the overlay polygons that cut it, and their overlay polygon,
+outside the input, those of the input polygons that overlap it; so an input polygon's parts and an
+overlay polygon's meet where those vertices are. The borders can still differ in places: where a
+mask's edge crosses the feature's, the crossing is as the overlay put it, on each part's own grid,
+and a vertex near it can come back on one side and not the other; and where both layers have
+vertices of their own along an edge between vertices they share, a part gets one layer's: Update's
+rest of an input polygon the update polygon's, which it writes whole, and Union's and Symmetrical
+Difference's parts their own. Where borders must match exactly, check them with a topology tool. A
+part whose vertices can't be put back is written as the overlay gave it, and the tool says, in one
+notice, of how many input (and overlay) features it wrote such a part (`changed.overlay-grid`).
+Union and Symmetrical Difference write an overlay polygon of one part that no input polygon
+overlaps as the layer has it, as Clip writes a feature it keeps whole.
 
 Clip, Erase, Intersect, Identity and Split cut lines with the same overlay: every line a mask or
 overlay polygon meets goes through it, even one wholly inside, and gets its own vertices back in the
