@@ -2727,7 +2727,7 @@ fn ring_contains(ring: &[Pos2], p: Pos2) -> bool {
 /// freehand, point or picture) under the screen point `p`, as (layer id, row), when it is the only
 /// thing selected: inside it, or within a few pixels of its outline. A graphics layer that isn't
 /// selectable (`layer.selectable`) isn't grabbed, as for a text.
-pub(crate) fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<(u32, usize)> {
+fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<(u32, usize)> {
     use rustgis_engine::map::graphics;
     let (map, scale) = (app.session.map(), app.session.scale());
     let mut rows = map.layers.iter().flat_map(|l| l.selection.iter().map(move |r| (l, *r)));
@@ -2737,11 +2737,7 @@ pub(crate) fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<
     }
     // Only a shape drawn as the map draws it, as for a text: not on a hidden layer, at no opacity, in a
     // row a filter or the time hides, or beyond the view clipping distance.
-    if !map.draws_at(l, scale) || map.layer_opacity(l) <= 0.0 || l.drawn_rows(scale).get(row) != Some(&true) {
-        return None;
-    }
-    let clip = map.view.clip_distance.and_then(|d| Some((map.to_lonlat(map.camera.center)?, d)));
-    if !within_view_distance(clip, &l.dataset.lonlat_conversion().ok()?, l.dataset.features.geometry(row)?) {
+    if !map.draws_at(l, scale) || map.layer_opacity(l) <= 0.0 || drawn_rows_in_view(map, l, scale).get(row) != Some(&true) {
         return None;
     }
     let parts = shape_on_screen(app, rect, &l.dataset, l.dataset.features.geometry(row)?);
@@ -2768,17 +2764,9 @@ pub(crate) fn text_graphic_at(app: &RustGisApp, ctx: &egui::Context, rect: Rect,
     let tokens = graphics::TokenValues::of(map, scale);
     // Only what is drawn, as render_frame draws it: the first layer on top, and in a layer the
     // last row. Fully transparent layers and rows beyond the view clipping distance are not drawn.
-    let clip = map.view.clip_distance.and_then(|d| Some((map.to_lonlat(map.camera.center)?, d)));
     map.layers.iter().filter(|l| l.graphics && l.selectable && map.draws_at(l, scale) && map.layer_opacity(l) > 0.0).find_map(|l| {
-        let drawn = l.drawn_rows(scale);
-        // Boxes in longitude/latitude, as the view distance is measured there: none when the
-        // layer's coordinates can't be converted, as none of it is drawn then.
-        let to_lonlat = l.dataset.lonlat_conversion().ok()?;
+        let drawn = drawn_rows_in_view(map, l, scale);
         (0..l.dataset.features.len()).rev().filter(|r| drawn.get(*r) == Some(&true)).find_map(|row| {
-            let g = l.dataset.features.geometry(row)?;
-            if !within_view_distance(clip, &to_lonlat, g) {
-                return None;
-            }
             let (at, job) = text_shown(app, rect, &tokens, l, row)?;
             let size = ctx.fonts_mut(|f| f.layout_job(job).size());
             Rect::from_center_size(at, size).expand(3.0).contains(p).then_some((l.id, row))
@@ -2786,29 +2774,16 @@ pub(crate) fn text_graphic_at(app: &RustGisApp, ctx: &egui::Context, rect: Rect,
     })
 }
 
-/// Whether a graphic's geometry is within the view clipping distance `clip` (the view's centre in
-/// longitude/latitude and the distance), as the renderer tests it: always, with no distance set.
-fn within_view_distance(
-    clip: Option<(Coord, f64)>,
-    to_lonlat: &rustgis_engine::data::raster::Reprojection,
-    g: &rustgis_engine::data::Geometry,
-) -> bool {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "View Clipping's draw distance: picks only what the renderer draws, by its test (`within_view_distance`)"
-    )]
-    let within = || {
-        let (centre, d) = clip?;
-        // No extent (an empty geometry, or one whose conversion isn't a number): nothing of it is
-        // drawn, and clamping to its extent would panic.
-        let e = to_lonlat.feature_extent(&g.extent());
-        if e.is_empty() {
-            return Some(false);
-        }
-        let near = Coord::new(centre.x.clamp(e.min_x, e.max_x), centre.y.clamp(e.min_y, e.max_y));
-        Some(rustgis_engine::geom::haversine_m(centre, near) <= d)
-    };
-    within().unwrap_or(true)
+/// The rows of a layer the map draws at `scale`: those its filter and the time keep, less those
+/// entirely beyond the view clipping distance, by the renderer's own test.
+fn drawn_rows_in_view(map: &rustgis_engine::map::Map, l: &rustgis_engine::map::Layer, scale: f64) -> Vec<bool> {
+    let mut rows = l.drawn_rows(scale);
+    if let Some(d) = map.view.clip_distance
+        && let Some(centre) = map.to_lonlat(map.camera.center)
+    {
+        rustgis_engine::map::within_view_distance(&mut rows, &l.dataset, centre, d);
+    }
+    rows
 }
 
 /// A text graphic as the map shows it: the screen point its block is centred on, and its text
