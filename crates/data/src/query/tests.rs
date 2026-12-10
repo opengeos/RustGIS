@@ -1045,9 +1045,12 @@ fn text_equality_ignores_the_case_of_letters_past_ascii() {
     // The rows the order puts neither before nor after the text.
     assert_eq!(select("name BETWEEN 'são paulo' AND 'são paulo'", &d).unwrap(), vec![0]);
     assert_eq!(select("name LIKE 'são paulo'", &d).unwrap(), vec![0]);
-    // A final capital sigma lowers to σ here as in the middle of a word, not to ς.
+    // A final sigma matches in either form: σ as in the middle of a word, or the usual ς.
     assert_eq!(select("name = 'οδοσ'", &d).unwrap(), vec![4]);
     assert_eq!(select("name BETWEEN 'οδοσ' AND 'οδοσ'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name = 'οδος'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name IN ('οδος')", &d).unwrap(), vec![4]);
+    assert_eq!(select("name BETWEEN 'οδος' AND 'οδος'", &d).unwrap(), vec![4]);
     // Different letters stay different.
     assert_eq!(select("name = 'Sao Paulo'", &d).unwrap(), Vec::<usize>::new());
 }

@@ -1701,13 +1701,13 @@ fn eq(a: &Value, b: &Value) -> bool {
 }
 
 /// Two texts equal ignoring the case of every letter, not only A to Z (`'MÜNCHEN' = 'München'`),
-/// as `<` and `>` order texts by their lower case. Each letter is lowered on its own, so a final
-/// `Σ` lowers to `σ` as in the middle of a word, and no text is allocated.
+/// as `<` and `>` order texts by their lower case. Each letter is folded on its own
+/// ([`crate::value::fold_case`]), so `ΟΔΟΣ`, `οδοσ` and `οδος` are equal, and no text is allocated.
 fn same_text(x: &str, y: &str) -> bool {
     if x.is_ascii() && y.is_ascii() {
         x.eq_ignore_ascii_case(y)
     } else {
-        x.chars().flat_map(char::to_lowercase).eq(y.chars().flat_map(char::to_lowercase))
+        x.chars().flat_map(crate::value::fold_case).eq(y.chars().flat_map(crate::value::fold_case))
     }
 }
 

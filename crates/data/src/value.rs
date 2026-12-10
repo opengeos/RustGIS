@@ -404,19 +404,24 @@ impl PartialOrd for Value {
                 (Value::Null, Value::Null) => Some(Ordering::Equal),
                 (Value::Null, _) => Some(Ordering::Less),
                 (_, Value::Null) => Some(Ordering::Greater),
-                // Each letter lowered on its own, as `cmp_values` and text `=` do: a final `Σ`
-                // then lowers to `σ`, not `ς`.
+                // Each letter folded on its own (`fold_case`), as `cmp_values` and text `=` do.
                 _ => {
                     let (a, b) = (self.to_string(), other.to_string());
-                    Some(a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase)))
+                    Some(a.chars().flat_map(fold_case).cmp(b.chars().flat_map(fold_case)))
                 }
             },
         }
     }
 }
 
+/// A character as texts compare it ignoring letter case: lowered on its own, not with the rest of
+/// its word, and a final `ς` taken as `σ`, so `ΟΔΟΣ`, `οδοσ` and `οδος` all compare equal.
+pub fn fold_case(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().map(|l| if l == 'ς' { 'σ' } else { l })
+}
+
 /// Orders any two values: nulls, then numbers (true and false as 1 and 0) by value, then dates and
-/// date-times by instant (and then by their text), then text by its lower case and then by
+/// date-times by instant (and then by their text), then text by its lower case ([`fold_case`]) and then by
 /// character code. Numbers equal in value are ordered by kind (1 before 1.0). This is a total
 /// order, whatever mix of kinds a field holds (text that reads as a number is still text), so an
 /// order made with it never depends on how the values came. [`PartialOrd`] isn't one: it reads
@@ -442,9 +447,7 @@ pub fn cmp_values(x: &Value, y: &Value) -> std::cmp::Ordering {
         (Value::Date(_) | Value::DateTime(_), _) => {
             x.temporal_key().cmp(&y.temporal_key()).then_with(|| if x == y { Ordering::Equal } else { x.to_string().cmp(&y.to_string()) })
         }
-        (Value::Text(a), Value::Text(b)) => {
-            a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase)).then_with(|| a.cmp(b))
-        }
+        (Value::Text(a), Value::Text(b)) => a.chars().flat_map(fold_case).cmp(b.chars().flat_map(fold_case)).then_with(|| a.cmp(b)),
         (Value::Null, Value::Null) => Ordering::Equal,
         _ => cmp_number(x, y).then_with(|| kind(x).cmp(&kind(y))),
     })
@@ -767,6 +770,17 @@ pub fn sort_class_values(values: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Texts order ignoring letter case with a final sigma in either form: `ΟΔΟΣ` folds to the same
+    /// letters as `οδοσ` and `οδος`, and only then do character codes break the tie.
+    #[test]
+    fn texts_order_a_final_sigma_like_a_middle_one() {
+        use std::cmp::Ordering;
+        let (upper, final_sigma) = (Value::Text("ΟΔΟΣ".into()), Value::Text("οδος".into()));
+        assert_eq!(upper.partial_cmp(&final_sigma), Some(Ordering::Equal));
+        assert_eq!(upper.partial_cmp(&Value::Text("οδοσ".into())), Some(Ordering::Equal));
+        assert_eq!(cmp_values(&upper, &final_sigma), Ordering::Less);
+    }
 
     /// Whole numbers order exactly against whole numbers and against decimals, so values equal to
     /// one another stay equal to the same things: a sort by this order never sees a contradiction.
