@@ -148,7 +148,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON `"features"` member.
 
-**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB or point-cloud (LAS and LAZ) files, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density.
+**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -308,6 +308,20 @@ A relief preset held settings this version doesn't apply from a preset (a newer 
 **Where you see it:** applying a Shaded Relief preset (`raster.reliefPreset`), or removing one (`raster.saveReliefPreset` `"remove"`).
 
 **What to do:** Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.
+
+### `dropped.legend-setting` { #dropped.legend-setting }
+
+A legend dropped what it held for a layer, such as its label, its class labels or the classes it
+leaves out, because the layer was renamed to a name another layer already has, and a legend holds
+them by layer name.
+
+**Where you see it:** renaming a layer (`layer.rename`, or `map.setTiles` giving a web layer a
+new name) to the name of another layer on the same map, when a legend gives the renamed layer its
+own label or class labels, or leaves some of its classes out. The legend then treats the renamed
+layer as it treats the other layer of that name.
+
+**What to do:** Rename the layer to a name no other layer has, then set the label, class labels or
+hidden classes on the legend again.
 
 ## Changed
 
@@ -493,7 +507,7 @@ data.
 
 The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).
 
-**Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, PostGIS or SQL Server data, Zarr stores and point-cloud files.
+**Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, PostGIS or SQL Server data, Zarr stores, GrADS grids and point-cloud files.
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
 

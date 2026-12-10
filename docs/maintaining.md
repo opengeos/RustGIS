@@ -154,6 +154,8 @@ applied, stored as `scaled`, which an older reader would read as stored and save
 GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),
 `shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0, or
 set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
+`shared-item-remote` (a shared item published to a server, such as a GeoLens dataset, whose
+`remote` holds the dataset key every publish of it sends, which an older reader would save without),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -513,6 +515,13 @@ layer's labels and saving the legend again without its own (#3187). Saved `layou
 `layout.update` commands whose `classLabels` give a text require it too; `null`, a blank text and
 an empty object need nothing. A saved `layout.import` whose `text` has such a legend requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend that leaves a class out (`hidden_classes` on a legend element) require
+`layout-legend-hidden-classes`, so an older reader refuses them instead of listing every class
+and saving the legend again without them (#3735). Saved `layout.addElement` and `layout.update`
+commands whose `hiddenClasses` name a class require it too; `null`, an empty list and an empty
+object need nothing. A saved `layout.import` whose `text` has such a legend requires it as well,
+and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that has a subtitle (`subtitle` on a legend element) require
 `layout-legend-subtitle`, so an older reader refuses them instead of drawing no subtitle and

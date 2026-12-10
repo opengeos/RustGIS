@@ -148,6 +148,9 @@ mod remembered_database_packets;
 #[path = "tests/service_logins.rs"]
 mod service_logins;
 
+#[path = "tests/geolens_publish.rs"]
+mod geolens_publish;
+
 #[path = "tests/scopes_and_redaction.rs"]
 mod scopes_and_redaction;
 
@@ -160,6 +163,8 @@ mod tiled_files;
 
 #[path = "tests/elevation_tiles.rs"]
 mod elevation_tiles;
+#[path = "tests/grads.rs"]
+mod grads;
 
 #[path = "tests/layout_files.rs"]
 mod layout_files;
@@ -228,6 +233,9 @@ mod tile_json_zoom;
 
 #[path = "tests/layout_legend_class_labels.rs"]
 mod layout_legend_class_labels;
+
+#[path = "tests/layout_legend_hidden_classes.rs"]
+mod layout_legend_hidden_classes;
 
 #[path = "tests/layout_legend_counts.rs"]
 mod layout_legend_counts;
@@ -393,6 +401,7 @@ fn plugin_store_turn() -> std::sync::MutexGuard<'static, ()> {
 }
 
 static NO_CLASS_LABELS: rustgis_map::layout::ClassLabels = rustgis_map::layout::ClassLabels::NONE;
+static NO_HIDDEN_CLASSES: rustgis_map::layout::HiddenClasses = rustgis_map::layout::HiddenClasses::NONE;
 
 fn world() -> Session {
     isolate_plugins();
@@ -16597,6 +16606,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         column_breaks: &[],
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts: false,
         one_row: false,
         patch: (16.0, 9.0),
@@ -16671,6 +16681,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -16731,6 +16742,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -16818,6 +16830,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -16891,6 +16904,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -44227,6 +44241,70 @@ fn connection_xyz_kind_is_saved_detected_and_checked() {
 }
 
 #[test]
+fn connection_xyz_decodes_percent_encoded_placeholders_with_a_notice() {
+    use crate::connections::XYZ_ADDRESS;
+    let mut s = Session::new(Project::default());
+
+    // Encoded OSM template for kind xyz → stored decoded, one factual notice, not marked stripped.
+    let mark = s.notice_mark();
+    let encoded = "https://tile.openstreetmap.org/%7Bz%7D/%7Bx%7D/%7By%7D.png";
+    let added = s.run("connection.new", &json!({"kind": "xyz", "address": encoded, "name": "OSM"})).unwrap();
+    assert_eq!(added["kind"], "xyz");
+    assert_eq!(added["address"], "https://tile.openstreetmap.org/{z}/{x}/{y}.png");
+    assert!(added.get("stripped").is_none());
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(!notices[0].error);
+    assert_eq!(notices[0].text, "'OSM': read %7Bz%7D/%7Bx%7D/%7By%7D in the address as {z}/{x}/{y}");
+
+    // Query string percent-encoding is preserved when decoding braces.
+    let mark = s.notice_mark();
+    let with_query = "https://tiles.example/%7bz%7d/%7bx%7d/%7by%7d.png?style=a%2Bb";
+    let kept = s.run("connection.new", &json!({"kind": "xyz", "address": with_query, "name": "Styled"})).unwrap();
+    assert_eq!(kept["address"], "https://tiles.example/{z}/{x}/{y}.png?style=a%2Bb");
+    assert_eq!(s.notices_since(mark).len(), 1);
+
+    // Auto-detected `service` kind with encoded XYZ placeholders becomes `xyz` with decoded address.
+    let mark = s.notice_mark();
+    let detected =
+        s.run("connection.new", &json!({"kind": "service", "address": "https://relief.example/%7Bz%7D/%7Bx%7D/%7B-y%7D.jpg"})).unwrap();
+    assert_eq!(detected["kind"], "xyz");
+    assert_eq!(detected["address"], "https://relief.example/{z}/{x}/{-y}.jpg");
+    assert_eq!(s.notices_since(mark).len(), 1);
+
+    // Clean template → no notice.
+    let mark = s.notice_mark();
+    s.run("connection.new", &json!({"kind": "xyz", "address": "https://clean.example/{z}/{x}/{y}.png"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+
+    // Mixed literal `{z}` and `%7B`, or incomplete encoded template → refused with XYZ_ADDRESS and no decode notice.
+    for bad in ["https://tiles.example/{z}/%7Bx%7D/%7By%7D.png", "https://tiles.example/%7Bz%7D/%7Bx%7D.png"] {
+        let mark = s.notice_mark();
+        assert_eq!(s.run("connection.new", &json!({"kind": "xyz", "address": bad})).unwrap_err(), XYZ_ADDRESS, "{bad}");
+        assert!(s.notices_since(mark).iter().all(|n| n.error), "{:?}", s.notices_since(mark));
+    }
+
+    // Non-xyz connection leaves `%7B…%7D` untouched with no notice.
+    let mark = s.notice_mark();
+    let wms_url = "https://maps.example/wms?tag=%7Bz%7D";
+    let wms = s.run("connection.new", &json!({"kind": "wms", "address": wms_url})).unwrap();
+    assert_eq!(wms["address"], wms_url);
+    assert!(s.notices_since(mark).is_empty());
+
+    // Editing an xyz connection with encoded braces also decodes and notifies once.
+    let mark = s.notice_mark();
+    let edited = s.run("connection.edit", &json!({"id": added["id"], "address": "https://aerial.example/%7Bq%7D.jpg"})).unwrap();
+    assert_eq!(edited["address"], "https://aerial.example/{q}.jpg");
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].text, "'OSM': read %7Bq%7D in the address as {q}");
+
+    // Unsaved `connection.test` probe expands an encoded xyz template cleanly.
+    let probed = s.run("connection.test", &json!({"kind": "xyz", "address": encoded, "probe": true})).unwrap();
+    assert_eq!(probed["fetch"], "https://tile.openstreetmap.org/0/0/0.png");
+}
+
+#[test]
 fn connection_xyz_browses_to_its_tiles_and_adds_them_with_its_login() {
     let mut s = Session::new(Project::default());
     let url = "https://keyed.example/{z}/{x}/{y}.png";
@@ -45335,9 +45413,11 @@ fn params_name_every_key_a_command_reads() {
         ("gp.zonalStats", "input"),
         ("gp.zonalStats", "target"),
         ("profile.alongSelected", "row"),
-        // The scan sees `exports::write_here`'s shared read of `path`, which `source.publish`
-        // never reaches: `takes_path` there guards it.
+        // The scan sees `exports::write_here`'s shared read of `path`, which these exports never
+        // reach: `takes_path` there guards it.
         ("source.publish", "path"),
+        ("share.analyzeGeoLens", "path"),
+        ("share.publishGeoLens", "path"),
         ("sources.remove", "name"),
         ("sources.remove", "extra"),
     ];
@@ -53493,7 +53573,10 @@ fn legends_label_layers() {
     // Its label is dropped, and said once for the four legends that had it (this one and the
     // three layouts imported above); following a rename or a removal is not.
     assert_eq!(lost(&s, mark), 1);
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("'Hidrografia', renamed 'Cities', lost its label in 4 legend(s)")));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("'Hidrografia', renamed 'Cities', lost its label in 4 legend(s)")
+        && n.loss == Some(rustgis_data::loss::LossCode::DroppedLegendSetting)
+            // A template the interface translates, the names kept as they are.
+            && matches!(&n.localized, Some(crate::notice_text::NoticeText::Format { key, .. }) if key.contains("renamed '{new}'"))));
     assert!(labels(&s, id).is_empty());
     // A WMS or WMTS layer is labelled by name too.
     let wms = json!({"url": "https://maps.example.org/wms/{bbox-epsg-3857}", "name": "Soils", "overlay": true, "legend": "https://maps.example.org/legend.png"});
