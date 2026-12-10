@@ -34,10 +34,17 @@ pub(super) struct Converted {
     /// A fill symbol's stacked fills, bottom first: empty when its one fill is a colour (the
     /// symbol's own), as before patterns were read.
     pub fills: Vec<FillLayer>,
-    /// A fill symbol's outline, drawn in levels: `Some(None)` drawn with its top fill, over it,
-    /// `Some(Some(level))` at a level of its own; `None` for a symbol with no outline, or not a
+    /// A fill symbol's outline, drawn in levels; `None` for a symbol with no outline, or not a
     /// fill's.
-    pub outline_level: Option<Option<u8>>,
+    pub outline_level: Option<Outline>,
+}
+
+/// A fill symbol's outline in levels: the pass it is drawn at, and its top fill's (level 0 with no
+/// stacked fills). At its top fill's pass it is drawn with that fill, over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outline {
+    pub pass: u8,
+    pub top: u8,
 }
 
 impl Converted {
@@ -375,7 +382,8 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
             kept = fill;
         }
         // Its level (QGIS's pass), in levels only: its fills take it.
-        let pass = if levels { pass_of(*l, true, layer, report) } else { None };
+        // (A layer with no pass is at 0, as QGIS reads it.)
+        let pass = levels.then(|| pass_of(*l, true, layer, report).unwrap_or(0));
         let before = stack.len();
         match l.attribute("class").unwrap_or_default() {
             "SimpleFill" => {
@@ -530,10 +538,11 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
     }
     let symbol =
         Symbol { fill: fill.unwrap_or(none), stroke: stroke.unwrap_or(none), stroke_width: width, size: 0.0, marker: Marker::Circle };
-    // Its outline's level: with its top fill (level 0 with no stacked fills) where its pass is
-    // that one's, else its own.
+    // Its outline's level, beside its top fill's (level 0 with no stacked fills): the renderer
+    // decides, over all its classes, whether outlines are drawn with their top fills.
     let top = stack.iter().enumerate().map(|(i, f)| f.level_at(i)).max().unwrap_or(0);
-    let outline_level = (levels && symbol.stroke.a() > 0 && symbol.stroke_width > 0.0).then(|| outline_pass.filter(|p| *p != top));
+    let outline_level =
+        (levels && symbol.stroke.a() > 0 && symbol.stroke_width > 0.0).then(|| Outline { pass: outline_pass.unwrap_or(top), top });
     Converted { symbol, strokes: Vec::new(), rotation: None, by: SymbolBy::default(), fills: stack, outline_level }
 }
 

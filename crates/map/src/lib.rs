@@ -1458,10 +1458,14 @@ impl Layer {
     }
 
     /// Whether it keeps a level for its fills of its own: a fill's ([`fills::FillLayer::level`],
-    /// the layer's or a class's) or its outlines' ([`Layer::fill_outline_level`]).
+    /// the layer's or a class's, or one No Fill hid) or its outlines' ([`Layer::fill_outline_level`]).
     pub fn keeps_fill_levels(&self) -> bool {
         let set = |fl: &[fills::FillLayer]| fl.iter().any(|f| f.level.is_some());
-        self.fill_outline_level.is_some() || set(&self.fill_layers) || self.renderer.any_class_fills(set)
+        self.fill_outline_level.is_some()
+            || set(&self.fill_layers)
+            || self.renderer.any_class_fills(set)
+            // What No Fill hid is saved too.
+            || self.hidden_fills.as_ref().is_some_and(|h| set(&h.fills) || h.class_fills.iter().any(|(_, fl)| set(fl)))
     }
 
     /// Whether some feature may be drawn with stacked fills ([`Layer::fills`]).

@@ -785,14 +785,15 @@ fn sets_fill_level(fills: &[rustgis_map::fills::FillLayer]) -> bool {
 }
 
 /// A saved step giving a fill a level (`layer.fillLayers`) or a polygon layer's outlines one
-/// (`layer.strokeLevels`'s `outlineLevel`): an older reader would refuse the step or drop the
-/// level, so the project would draw otherwise where it runs.
+/// (`layer.strokeLevels`'s `outlineLevel`, even `null`: an older reader takes no step without `on`):
+/// an older reader would refuse the step or drop the level, so the project would draw otherwise
+/// where it runs.
 fn command_sets_fill_levels(id: &str, params: &Value) -> bool {
     match id {
         "layer.fillLayers" => {
             params.get("fills").and_then(Value::as_array).is_some_and(|l| l.iter().any(|f| f.get("level").is_some_and(|v| !v.is_null())))
         }
-        "layer.strokeLevels" => params.get("outlineLevel").is_some_and(|v| !v.is_null()),
+        "layer.strokeLevels" => params.get("outlineLevel").is_some(),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_fill_levels)),
         _ => false,
     }
@@ -4614,8 +4615,8 @@ mod tests {
             (&[], "layer.fillLayers", json!({"layer": "Lakes", "fills": [{"color": "#336699", "level": null}]})),
             (&[crate::project::FILL_LEVELS], "layer.strokeLevels", json!({"layer": "Lakes", "outlineLevel": 1})),
             (&[], "layer.strokeLevels", json!({"layer": "Lakes", "on": true})),
-            // null puts the outlines back with the fills, as an older reader draws them.
-            (&[], "layer.strokeLevels", json!({"layer": "Lakes", "outlineLevel": null})),
+            // null puts the outlines back with the fills, but in a step an older reader refuses.
+            (&[crate::project::FILL_LEVELS], "layer.strokeLevels", json!({"layer": "Lakes", "outlineLevel": null})),
             (&["layer-shadow"], "layer.shadow", json!({"dx": 2})),
             (&["layer-shadow"], "layer.shadow", json!({"off": true})),
             (&["layer-glow"], "layer.glow", json!({"spread": 2})),

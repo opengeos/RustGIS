@@ -219,3 +219,22 @@ fn classes_switched_off_read_back_and_are_required() {
     fixture.styles.push(style);
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["point-clusters", "classes-switched-off"]));
 }
+
+/// Fills in levels and an outline level (#882 piece 16b) read back as saved and are required by
+/// name, so an older reader refuses the project rather than drawing them feature by feature and
+/// saving it without them. Taken off, the project requires nothing more.
+#[test]
+fn fill_levels_read_back_and_are_required() {
+    let text = include_str!("../../../../schema/fixtures/fill_levels.rgis");
+    let mut fixture = Project::from_json(text).unwrap();
+    assert!(fixture.take_read_notices(&crate::project::ALL_PARTS).is_empty());
+    let layer = &fixture.maps[0].layers[0];
+    assert!(layer.stroke_levels && layer.draws_fill_levels());
+    assert_eq!(layer.fill_layers.iter().enumerate().map(|(i, f)| f.level_at(i)).collect::<Vec<_>>(), [0, 2]);
+    assert_eq!(layer.fill_outline_level, Some(1));
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!([crate::project::FILL_LEVELS]));
+    let layer = &mut fixture.maps[0].layers[0];
+    layer.fill_outline_level = None;
+    layer.fill_layers[1].level = None;
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(null));
+}

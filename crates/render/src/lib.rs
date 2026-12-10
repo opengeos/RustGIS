@@ -7381,31 +7381,43 @@ fn render_frame_attempt(
                     turns.sort_unstable();
                     turns.dedup();
                     let mut one: Vec<LineStroke> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
+                    // Vertices drawn since the stop was last looked at: a turn may be a whole
+                    // coastline.
+                    let mut since_look = 0usize;
                     for (n, (level, f)) in turns.into_iter().enumerate() {
                         // A stopped frame goes no further here either (see `cancel`).
-                        if n % cancel::EVERY == 0 && n > 0 && cancel::requested() {
+                        if (n % cancel::EVERY == 0 && n > 0 || since_look >= cancel::EVERY_VERTICES) && cancel::requested() {
                             break;
                         }
+                        if since_look >= cancel::EVERY_VERTICES {
+                            since_look = 0;
+                        }
                         let Some((g, turn, row, capped)) = stacked.get_mut(f) else { continue };
-                        // A polygon's fills at this level, then its outline if it is at it.
+                        since_look += rustgis_map::lod::vertices(g);
+                        // A polygon's fills at this level, then its outline if it is at it; one
+                        // under a pixel across as the coverage each would have (see `splat`).
                         if let Geometry::Polygon(polys) = g {
+                            let e = extents.get(*row).copied().unwrap_or_else(|| g.extent());
+                            let splat =
+                                |ctx: &Ctx, dest: &mut Canvas, s: &Symbol| globe.is_none() && !layer.graphics && ctx.splat(dest, &e, g, s);
                             let (sym, _, fills) =
                                 if has_fills { styler.style_and_fills(*row) } else { (styler.style(*row).0, &[] as &[_], &[] as &[_]) };
                             let (_, outline) = polygon_levels(fills, layer.fill_outline_level);
                             let bare = Symbol { stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..sym };
                             if fills.is_empty() {
-                                if level == 0 {
+                                if level == 0 && !splat(ctx, dest, &bare) {
                                     ctx.feature(dest, g, &bare);
                                 }
                             } else {
                                 let here: Vec<rustgis_map::fills::FillLayer> =
                                     fills.iter().enumerate().filter(|(i, fl)| fl.level_at(*i) == level).map(|(_, fl)| *fl).collect();
-                                if !here.is_empty() {
+                                if !here.is_empty() && !splat(ctx, dest, &Symbol { fill: pattern_fill::tint(&here, sym.fill), ..bare }) {
                                     ctx.filled(dest, polys, &bare, &here);
                                 }
                             }
-                            if level == outline && sym.stroke.a() > 0 {
-                                ctx.feature(dest, g, &Symbol { fill: Rgba::new(0, 0, 0, 0), ..sym });
+                            let rim = Symbol { fill: Rgba::new(0, 0, 0, 0), ..sym };
+                            if level == outline && sym.stroke.a() > 0 && !splat(ctx, dest, &rim) {
+                                ctx.feature(dest, g, &rim);
                             }
                             continue;
                         }
@@ -19917,6 +19929,16 @@ mod tests {
         let r = render(&mut small, &view).unwrap();
         let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
         assert!(!specks.is_empty() && specks.iter().all(|(r, g, b)| r > g && g == b), "a speck of red: {specks:?}");
+        // Drawn in levels with two fills, each level's fill still blended in at its level.
+        let l = small.layer_mut(tiny).unwrap();
+        l.stroke_levels = true;
+        l.fill_layers = vec![
+            FillLayer { level: None, color: Some(Rgba::rgb(0, 0, 255)), pattern: FillPattern::Solid },
+            FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid },
+        ];
+        let r = render(&mut small, &view).unwrap();
+        let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
+        assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck, red over blue: {specks:?}");
     }
 
     #[test]

@@ -5233,6 +5233,36 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     let s = read_style(&categorized("false"), "Fields", &mut report).unwrap();
     assert!(!noted(&report), "{:?}", report.notes);
     assert_eq!(s.fill_outline_level, Some(Some(1)));
+    // A class with its outline at its own top fill's pass (5) beside one at a level of its own
+    // (3, over a fill at 0): all at the highest, 5, not the other class's 3.
+    let two = |a: String, b: String| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories><category value="a" symbol="0" render="true" label="a"/><category value="b" symbol="1" render="true" label="b"/></categories><symbols><symbol type="fill" name="0" alpha="1">{a}</symbol><symbol type="fill" name="1" alpha="1">{b}</symbol></symbols></renderer-v2></qgis>"#
+        )
+    };
+    let mut report = Report::default();
+    let s =
+        read_style(&two(format!("{}{}", fill_at(5), line_at(5)), format!("{}{}", fill_at(0), line_at(3))), "Fields", &mut report).unwrap();
+    assert!(noted(&report), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(5)));
+    // Categories past the classes kept aren't read: one there with its outline at a level of its
+    // own sets none.
+    let kept: String = (0..super::renderer::MAX_CLASSES).map(|i| format!(r#"<category value="v{i}" symbol="0" render="true"/>"#)).collect();
+    let capped = format!(
+        r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories>{kept}<category value="past" symbol="1" render="true"/></categories><symbols><symbol type="fill" name="0" alpha="1">{}{}</symbol><symbol type="fill" name="1" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+        fill_at(0),
+        line_at(0),
+        fill_at(0),
+        line_at(7)
+    );
+    let mut report = Report::default();
+    let s = read_style(&capped, "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(None));
+    // Fills with no pass are at 0, as QGIS reads them: drawn together, not one over the other.
+    let s =
+        read_style(&qml("fill", &hatch.replace(" pass=\"1\"", "").replace(" pass=\"2\"", "")), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(fill_levels(&s), vec![Some(0), Some(0)]);
     // Symbol levels switched off, said so: a style applied to a layer in levels turns them off.
     let s = read_style(&qml_levels("marker", &marker(0, "0,0,0,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
     assert_eq!(s.stroke_levels, Some(false));

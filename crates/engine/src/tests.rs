@@ -73601,6 +73601,11 @@ fn stroke_levels_reach_point_and_polygon_layers() {
     assert_eq!(s.map().layer_by_name("Countries").unwrap().fill_outline_level, None);
     s.run("edit.undo", &Value::Null).unwrap();
     check(&s);
+    // No Fill keeps the levelled fills it hides, so the project still needs the capability.
+    s.run("layer.strokeLevels", &json!({"layer": "Countries", "outlineLevel": null})).unwrap();
+    s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+    assert!(s.map().layer_by_name("Countries").unwrap().hidden_fills.is_some());
+    assert!(s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
     while s.undo_depth() > depth {
         s.run("edit.undo", &Value::Null).unwrap();
     }

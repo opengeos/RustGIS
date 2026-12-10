@@ -272,6 +272,9 @@ pub struct Style {
     /// A polygon layer's outline level, drawn in levels (`Some(None)`: each outline with its
     /// feature's top fill).
     pub fill_outline_level: Option<Option<u8>>,
+    /// The outlines of the fill symbols its renderer keeps, as it keeps them (turned into
+    /// `fill_outline_level` once the renderer is read).
+    pub outlines: Vec<symbol::Outline>,
     /// Point markers turned by a field (`Some(None)`: not turned).
     pub marker_rotation: Option<Option<MarkerRotation>>,
     /// Its data-defined size, colours, outline width and angle, as expressions (`Some` of an
