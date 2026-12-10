@@ -972,6 +972,19 @@ field), empty ones included. Selections in both layers are honoured.
 gp.run={"tool":"split","params":{"input":"roads","split":"districts","field":"name"}}
 ```
 
+Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split cut polygons with the
+same boolean overlay as Clip, and put back a cut polygon's own vertices in the same way, within half
+a step of the overlay's grid (a step, for a feature of several polygons): the border a cut polygon
+shares with a neighbour the tool leaves whole is usually still the neighbour's, vertex for vertex.
+Where a part borders a polygon the tool writes too, it gets that polygon's vertices back as well,
+within a step: Update's input polygon those of the update polygons that cut it, and Union's or
+Symmetrical Difference's overlay polygon, outside the input, those of the input polygons that
+overlap it. Where they can't be put back, the part is written as the overlay gave it, and the tool
+says of how many input (or overlay) features it wrote such a part (`changed.overlay-grid`). Union
+and Symmetrical Difference write an overlay polygon of one part that no input polygon overlaps as
+the layer has it, as Clip writes a feature it keeps whole. A line's vertices are still rounded to
+the overlay's grid where it is cut.
+
 Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split leave out a
 feature of the clip, erase, overlay, update or split layer with no polygon, and say how many: one
 without geometry, a point or line in the polygon layer (as Minimum Bounding Geometry's flat hulls
