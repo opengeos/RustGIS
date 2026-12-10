@@ -8114,6 +8114,27 @@ fn dbf_number(v: &Value, ty: FieldType, d: usize, width: usize) -> Option<f64> {
     Some(if ty == FieldType::Integer { x.round() } else { x })
 }
 
+/// The text a float (`F`) column `width` wide with `d` decimals holds `v`, of a field of type `ty`,
+/// in when its fixed-point text can't hold it exactly: exponent notation, as ArcGIS writes these
+/// columns (`2.50000000000e+08` in `F(19,11)`, #4163). `None` when the fixed-point text holds it,
+/// or neither does, or `v` is a whole number past 2^53, which its text would hold only rounded.
+fn dbf_float_exponent(v: &Value, ty: FieldType, d: usize, width: usize) -> Option<String> {
+    if matches!(v, Value::Int(i) if i.unsigned_abs() > 1 << 53) {
+        return None;
+    }
+    let x = v.as_f64().filter(|x| ty == FieldType::Double && x.is_finite())?;
+    let fixed = format!("{x:.d$}");
+    if fixed.len() <= width && fixed.parse::<f64>().ok() == Some(x) {
+        return None;
+    }
+    // Rust writes `2.5e8`; a `.dbf` number's exponent has its sign and at least two digits.
+    let text = format!("{x:.d$e}");
+    let (mantissa, exponent) = text.split_once('e')?;
+    let exponent: i32 = exponent.parse().ok()?;
+    let text = format!("{mantissa}e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.unsigned_abs());
+    (text.len() <= width && text.parse::<f64>().ok() == Some(x)).then_some(text)
+}
+
 /// The day a `.dbf` date field holds for `v`: a date, a date-time at midnight without a zone, or
 /// text that is one. Anything else is left empty.
 fn dbf_date(v: &Value) -> Option<crate::date::Date> {
@@ -9247,7 +9268,7 @@ fn kept_column(ds: &Dataset, k: usize, name: &str, style: &DbfStyle, new: Spec) 
             dbf_number(v, field.ty, d, usize::from(was.len)).is_some_and(|x| {
                 let text = format!("{x:.d$}");
                 text.len() <= usize::from(was.len) && text.parse::<f64>().ok() == v.as_f64()
-            })
+            }) || ty == b'F' && dbf_float_exponent(v, field.ty, d, usize::from(was.len)).is_some()
         }),
         (FieldType::Boolean, b'L') | (FieldType::Date, b'D') => true,
         (FieldType::Text | FieldType::DateTime, b'C') => values().all(|v| encoded_len(v) <= usize::from(was.len)),
@@ -9310,6 +9331,9 @@ fn shapefile_parts_within(
     let (mut shp, mut shx, mut dbf) = (limit.watched_buffer(&shp_room), limit.watched_buffer(&shx_room), limit.buffer());
     let mut left_out = 0;
     let mut written = 0;
+    // The record, field and text of each number a kept float column holds only in exponent
+    // notation, which `dbase` doesn't write: put in its cell once the table is written.
+    let mut exponents = Vec::new();
     {
         let mut shapes = shapefile::ShapeWriter::with_shx(&mut shp, &mut shx);
         let mut table = table.build_with_dest(&mut dbf);
@@ -9333,6 +9357,10 @@ fn shapefile_parts_within(
             if write_shape(&mut shapes, f.geometry(), ds.geometry_type, multi_points)? {
                 let record = shapefile_record(f, &ds.fields, &names, &specs, style);
                 table.write_record(&record).map_err(shapefile_error)?;
+                for (k, (field, spec)) in ds.fields.iter().zip(&specs).enumerate().filter(|(_, (_, spec))| spec.ty == b'F') {
+                    let (d, width) = (usize::from(spec.decimals), usize::from(spec.len));
+                    exponents.extend(dbf_float_exponent(f.value(k), field.ty, d, width).map(|text| (written, k, text)));
+                }
                 written += 1;
             } else {
                 left_out += 1;
@@ -9355,6 +9383,29 @@ fn shapefile_parts_within(
                 && let Some(b) = dbf.get_mut(32 + k * 32 + 11)
             {
                 *b = b'F';
+            }
+        }
+    }
+    if !exponents.is_empty() {
+        // Each cell right-aligned, as numbers are: after the header, each record's deletion flag
+        // and the columns before it.
+        let le16 =
+            |at: usize| dbf.get(at..at + 2).and_then(|b| <[u8; 2]>::try_from(b).ok()).map_or(0, |b| usize::from(u16::from_le_bytes(b)));
+        let (header, stride) = (le16(8), le16(10));
+        let starts: Vec<usize> = specs
+            .iter()
+            .scan(1usize, |at, spec| {
+                let start = *at;
+                *at += usize::from(spec.len);
+                Some(start)
+            })
+            .collect();
+        for (record, k, text) in exponents {
+            let (Some(start), Some(spec)) = (starts.get(k), specs.get(k)) else { continue };
+            let width = usize::from(spec.len);
+            let at = header + record * stride + start;
+            if let Some(cell) = dbf.get_mut(at..at + width) {
+                cell.copy_from_slice(format!("{text:>width$}").as_bytes());
             }
         }
     }
