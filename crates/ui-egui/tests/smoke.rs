@@ -6219,7 +6219,7 @@ fn a_shape_drag_does_not_outlive_a_tool_change() {
     h.step();
     h.step();
     assert_eq!(rectangle_west(&h, shape), before);
-    assert_eq!(h.state().session.map().camera.center, camera, "the press didn't grab the shape: the drag panned the map");
+    assert_eq!(h.state().session.map().camera.center, camera, "the press grabbed the shape (a drag that missed would have panned)");
 }
 
 /// Undoing while a shape is held lets it go: the geometry history put back is not what was grabbed.
@@ -6313,7 +6313,7 @@ fn release_primary(h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2
 }
 
 /// What the grab needs is checked while the shape is held, not only when it is grabbed: a layer
-/// hidden, made unselectable or filtered meanwhile leaves the shape where it was.
+/// hidden, made transparent or made unselectable meanwhile leaves the shape where it was.
 #[test]
 fn a_shape_held_while_the_map_stops_drawing_or_letting_it_be_picked_stays() {
     use rustgis_ui_egui::rustgis_engine::map::Layer;
@@ -6390,25 +6390,121 @@ fn a_middle_button_drag_on_the_selected_shape_pans_the_map() {
     assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
 }
 
+/// On a projection that draws the world once, a shape across its edge is not drawn as one ring, so it
+/// isn't grabbed as one: a drag far from both of its drawn pieces pans the map.
+#[test]
+fn a_shape_across_the_edge_of_a_world_drawn_once_is_not_grabbed_far_from_where_it_is_drawn() {
+    let mut h = harness();
+    h.step();
+    h.state_mut().run("map.projection", json!({"type": "ESRI:54030"})).unwrap();
+    let r = h.state_mut().run("graphics.add", json!({"shape": "rectangle", "points": [[178.0, 10.0], [182.0, 14.0]]})).unwrap();
+    let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+    h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
+    h.state_mut().run("map.zoomToExtent", json!({"extent": [-179, -60, 179, 80]})).unwrap();
+    h.run_steps(3);
+    let far = h.state().lonlat_to_screen(0.0, 12.0).unwrap();
+    let (before, camera, mark) = (rectangle_west(&h, at), h.state().session.map().camera.center, h.state().session.notice_mark());
+    drag_map(&mut h, far, far + egui::vec2(60.0, 0.0));
+    assert_eq!(rectangle_west(&h, at), before);
+    assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
+    assert!(h.state().session.notices_since(mark).iter().all(|n| !n.error), "no refusal: nothing was grabbed");
+}
+
+/// A graphic of `shape` at the given longitudes and latitudes (relative to the map's middle), selected.
+fn selected_graphic(h: &mut egui_kittest::Harness<'_, RustGisApp>, shape: &str, around: &[(f64, f64)]) -> (u32, usize) {
+    h.step();
+    let map = h.state().session.map();
+    let c = map.to_lonlat(map.camera.center).unwrap();
+    let points: Vec<_> = around.iter().map(|(x, y)| json!([c.x + x, c.y + y])).collect();
+    let r = h.state_mut().run("graphics.add", json!({"shape": shape, "points": points})).unwrap();
+    let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
+    h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
+    h.run_steps(2);
+    at
+}
+
+/// A point is grabbed within 10 px, wider than a line's 6 px, and not beyond.
+#[test]
+fn a_selected_point_is_grabbed_within_ten_pixels_and_not_beyond() {
+    for (away, moves) in [(8.0, true), (13.0, false)] {
+        let mut h = harness();
+        let at = selected_graphic(&mut h, "point", &[(0.0, 0.0)]);
+        let map = h.state().session.map();
+        let c = map.to_lonlat(map.camera.center).unwrap();
+        let on = h.state().lonlat_to_screen(c.x, c.y).unwrap();
+        let (before, camera) = (point_x(&h, at), h.state().session.map().camera.center);
+        let press = on + egui::vec2(away, 0.0);
+        drag_map(&mut h, press, press + egui::vec2(80.0, 0.0));
+        assert_eq!(point_x(&h, at) != before, moves, "{away} px away");
+        assert_eq!(
+            h.state().session.map().camera.center != camera,
+            !moves,
+            "{away} px away: the map {}",
+            if moves { "stays" } else { "pans" }
+        );
+    }
+}
+
+/// The longitude of the point graphic.
+fn point_x(h: &egui_kittest::Harness<'_, RustGisApp>, (layer, row): (u32, usize)) -> f64 {
+    use rustgis_ui_egui::rustgis_engine::data::Geometry;
+    match h.state().session.map().layer(layer).unwrap().dataset.features.geometry(row) {
+        Some(Geometry::Point(c)) => c.x,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A line is grabbed on itself only: a press in the bend of a V, away from both arms, pans the map.
+#[test]
+fn a_selected_line_is_grabbed_on_itself_and_not_between_its_arms() {
+    use rustgis_ui_egui::rustgis_engine::data::Geometry;
+    let x_of = |h: &egui_kittest::Harness<'_, RustGisApp>, (layer, row): (u32, usize)| match h
+        .state()
+        .session
+        .map()
+        .layer(layer)
+        .unwrap()
+        .dataset
+        .features
+        .geometry(row)
+    {
+        Some(Geometry::Line(p)) => p[0][0].x,
+        other => panic!("{other:?}"),
+    };
+    // (where to press, relative to the middle; whether it grabs)
+    for ((px, py), moves) in [((-5.0, 0.0), true), ((0.0, 6.0), false)] {
+        let mut h = harness();
+        let at = selected_graphic(&mut h, "line", &[(-10.0, 6.0), (0.0, -6.0), (10.0, 6.0)]);
+        let map = h.state().session.map();
+        let c = map.to_lonlat(map.camera.center).unwrap();
+        let press = h.state().lonlat_to_screen(c.x + px, c.y + py).unwrap();
+        let (before, camera) = (x_of(&h, at), h.state().session.map().camera.center);
+        drag_map(&mut h, press, press + egui::vec2(60.0, 0.0));
+        assert_eq!(x_of(&h, at) != before, moves, "press at {px},{py}");
+        assert_eq!(h.state().session.map().camera.center != camera, !moves, "press at {px},{py}");
+    }
+}
+
 /// A move the engine refuses is said once, by the run, not again by the drag.
 #[test]
 fn a_shape_move_the_engine_refuses_is_said_once() {
     let mut h = harness();
     h.step();
-    // A graphic stored across the edge of a world drawn once: any move of it is refused.
+    // On a world drawn once, a shape carried across its edge is refused.
     h.state_mut().run("map.projection", json!({"type": "ESRI:54030"})).unwrap();
-    let r = h.state_mut().run("graphics.add", json!({"shape": "rectangle", "points": [[178.0, 10.0], [182.0, 14.0]]})).unwrap();
+    let r = h.state_mut().run("graphics.add", json!({"shape": "rectangle", "points": [[150.0, 10.0], [170.0, 14.0]]})).unwrap();
     let at = (r["layer"].as_u64().unwrap() as u32, r["row"].as_u64().unwrap() as usize);
     h.state_mut().session.map_mut().layer_mut(at.0).unwrap().selection = vec![at.1];
-    h.state_mut().run("map.zoomToExtent", json!({"extent": [170, 5, 180, 20]})).unwrap();
+    h.state_mut().run("map.zoomToExtent", json!({"extent": [140, 5, 180, 20]})).unwrap();
     h.run_steps(3);
-    let grab = h.state().lonlat_to_screen(179.0, 12.0).unwrap();
+    let grab = h.state().lonlat_to_screen(160.0, 12.0).unwrap();
+    let drop = h.state().lonlat_to_screen(179.0, 12.0).unwrap();
     let (before, mark) = (rectangle_west(&h, at), h.state().session.notice_mark());
-    drag_map(&mut h, grab, grab + egui::vec2(-30.0, 0.0));
+    drag_map(&mut h, grab, drop);
     let errors: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).collect();
     assert_eq!(rectangle_west(&h, at), before, "the refused move leaves the shape");
     assert_eq!(errors.len(), 1, "said once: {errors:?}");
-    assert!(errors[0].text.contains("draws the world once"), "by the engine's refusal: {errors:?}");
+    assert!(errors[0].text.contains("where the map doesn't show it"), "by the engine's refusal: {errors:?}");
 }
 
 /// The text of the one text graphic selected, if that is what is selected.

@@ -62,8 +62,9 @@ enum DragKind {
     /// Moving the selected shape (any graphic but a text), grabbed on it: its layer id and row, and
     /// the place pressed. It ends on the primary button's release, which moves the shape; it is
     /// dropped, moving nothing, when what was grabbed changes (see the drag in `interact`: the
-    /// selection, the map or project, the tool, what the map draws, Esc, another button's
-    /// release, the window losing focus, the project edited by something else, the map not shown).
+    /// selection, the map or project, the tool, what the map draws, an undo or redo, the place
+    /// pressed turning off the map, Esc, another button's release, the window losing focus, egui
+    /// losing the drag, the project edited by something else, the map not shown).
     Shape {
         layer: u32,
         row: usize,
@@ -2712,7 +2713,8 @@ pub(crate) fn lonlat_to_screen(app: &RustGisApp, rect: Rect, c: Coord) -> Option
 /// The parts of a graphic's shape as the map shows them on the screen, each its points and whether
 /// it closes: the rings of a polygon, the parts of a line, the places of a point. A place the map
 /// doesn't show (behind the globe) is left out; a shape with a place that can't be given in
-/// longitude/latitude is left out whole (not grabbed, no preview), as the move would be refused.
+/// longitude/latitude is left out whole (not grabbed, no preview), as the move would be refused;
+/// so is one across the edge of a world a projection draws once.
 /// On the globe the places of any shape are joined by straight edges between its vertices, where the
 /// map bends a long edge along the globe, so the grab and the preview have a chord there, and one
 /// where a shape's own edge goes behind the horizon.
@@ -2727,6 +2729,24 @@ fn shape_on_screen(
     let Some(g) = ds.shown_conversion().ok().and_then(|to| Dataset::converted_to_lonlat(&to, g)) else {
         return Vec::new();
     };
+    // On a projection that draws the world once the map draws a shape across its edge in two pieces; as
+    // one ring it would be grabbed and previewed in a band across the world, and the engine refuses
+    // any move of it: left out whole.
+    if let rustgis_engine::map::projection::Flat::Custom(p) = app.session.map().flat()
+        && let Some(edge) = p.edge()
+    {
+        let lo = edge.lon - 360.0;
+        let outside = |cs: &[Coord]| cs.iter().any(|c| !(-1e-13..=1.0 + 1e-13).contains(&((c.x - lo) / 360.0)));
+        let crosses = match &*g {
+            Geometry::Point(c) => outside(std::slice::from_ref(c)),
+            Geometry::MultiPoint(v) => outside(v),
+            Geometry::Line(parts) => parts.iter().any(|p| outside(p)),
+            Geometry::Polygon(polygons) => polygons.iter().flatten().any(|ring| outside(ring)),
+        };
+        if crosses {
+            return Vec::new();
+        }
+    }
     let on = |cs: &[Coord]| -> Vec<Pos2> { cs.iter().filter_map(|c| lonlat_to_screen(app, rect, *c)).collect() };
     match &*g {
         Geometry::Point(c) => vec![(on(std::slice::from_ref(c)), false)],
@@ -3739,6 +3759,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             || !matches!(app.session.tool, Tool::Explore | Tool::Select)
             || grabbable_shape(app, layer, row).is_none()
             || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused)
+            // egui no longer has the drag (the map's widget changed, or the interact above returned for a
+            // tool that took over): nothing will ever tell this one it ended.
+            || !(resp.dragged() || resp.drag_stopped())
         {
             app.map.drag = None;
             return;
@@ -6441,6 +6464,23 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_point_is_inside_a_ring_by_the_even_odd_rule_and_a_segment_has_a_distance() {
+        let square = [pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(10.0, 10.0), pos2(0.0, 10.0)];
+        assert!(ring_contains(&square, pos2(5.0, 5.0)));
+        assert!(!ring_contains(&square, pos2(15.0, 5.0)));
+        // A point level with a horizontal edge is not counted twice.
+        assert!(!ring_contains(&square, pos2(-1.0, 10.0)));
+        // A hole: the inner ring takes the point out again (the parity `shape_graphic_at` counts).
+        let hole = [pos2(3.0, 3.0), pos2(7.0, 3.0), pos2(7.0, 7.0), pos2(3.0, 7.0)];
+        let rings = [&square[..], &hole[..]];
+        let inside = |p| rings.iter().filter(|r| ring_contains(r, p)).count() % 2 == 1;
+        assert!(inside(pos2(1.0, 1.0)) && !inside(pos2(5.0, 5.0)));
+        assert_eq!(distance_to_segment(pos2(3.0, 4.0), pos2(0.0, 0.0), pos2(0.0, 0.0)), 5.0);
+        assert_eq!(distance_to_segment(pos2(5.0, 3.0), pos2(0.0, 0.0), pos2(10.0, 0.0)), 3.0);
+        assert_eq!(distance_to_segment(pos2(-4.0, 3.0), pos2(0.0, 0.0), pos2(10.0, 0.0)), 5.0);
+    }
 
     /// Something else changing the project (a relay, a plugin, a script) ends a shape or a text being
     /// dragged, which was grabbed in what it may have changed; another kind of drag is left alone.
