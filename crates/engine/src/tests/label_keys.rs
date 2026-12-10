@@ -7,7 +7,8 @@ fn frame(s: &mut Session) -> rustgis_render::Rendered {
     rustgis_render::render_offscreen(s.map_mut(), &view).expect("a frame")
 }
 
-/// Every keyed label is its own feature's: the class's label field gives its text.
+/// Every keyed label is its own feature's: its text is the label field's value for that feature.
+/// The sample's labels are all of the Default class (class 0, the only one its layers have).
 fn assert_paired(s: &Session, frame: &rustgis_render::Rendered) -> usize {
     let keyed: Vec<_> = frame.keyed_labels().collect();
     for (key, label) in &keyed {
@@ -18,6 +19,7 @@ fn assert_paired(s: &Session, frame: &rustgis_render::Rendered) -> usize {
             .rows()
             .position(|f| f.id() == key.1)
             .unwrap_or_else(|| panic!("{}: its feature is one of the layer's", label.text));
+        assert_eq!(key.2, 0, "{}: the Default class", label.text);
         let field = layer.dataset.field_index(&layer.labels.default.field).expect("the label field");
         assert_eq!(label.text, layer.dataset.value(row, field).to_string(), "{}: the text is its feature's", label.text);
     }
@@ -34,9 +36,11 @@ fn a_rendered_frame_names_the_feature_of_each_placed_label() {
 #[test]
 fn graphics_text_has_no_key_and_the_others_keep_theirs() {
     let mut s = world();
+    let first = frame(&mut s);
+    let unkeyed = first.labels.len() - assert_paired(&s, &first);
     s.run("graphics.add", &json!({"shape": "text", "points": [[0, 0]], "text": "A note"})).unwrap();
     let frame = frame(&mut s);
     let keyed = assert_paired(&s, &frame);
     assert!(keyed > 0);
-    assert_eq!(frame.labels.len(), keyed + 1, "the text graphic is placed, with no key");
+    assert_eq!(frame.labels.len() - keyed, unkeyed + 1, "the text graphic is placed, with no key");
 }
