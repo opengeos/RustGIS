@@ -6043,6 +6043,7 @@ fn shown_layers(session: &rustgis_engine::Session) -> u64 {
             l.replacement_revision(),
             &l.definition_query,
             &l.mask,
+            &l.selection,
         )
             .hash(&mut h);
         l.aggregation
@@ -6085,8 +6086,8 @@ fn later(a: u64, b: u64) -> bool {
 /// Whether a flat map's next exact frame is drawn off the UI thread ([`paint_map`]): a move of the
 /// view over a frame it can stand in for, tiles of a raster read in place arriving, or a same-view
 /// style/appearance change that leaves what is drawn unchanged. A change that alters what is drawn
-/// (visibility, order, priority, scale range, filters, masks, geometry, resize, streamed reads) is
-/// drawn at once.
+/// (visibility, order, priority, scale range, filters, masks, selection, geometry, resize, streamed
+/// reads) is drawn at once.
 fn settles_off_frame(drawing_raster_tiles: bool, frame_to_move: bool, shown: Option<Key>, key: Key) -> bool {
     shown.is_some_and(|k| {
         k.size == key.size
@@ -6099,7 +6100,7 @@ fn settles_off_frame(drawing_raster_tiles: bool, frame_to_move: bool, shown: Opt
 /// Whether a change to the map's contents keeps the frame on screen (`shown`) until the exact
 /// frame for `key` arrives, instead of a coarse preview of the whole map: the view and the layers
 /// shown are the same (a layer's colour, transparency, symbology or labels changed, or its
-/// features were edited) and its frames are quick to draw (`render_ms`). A preview of a tiled
+/// attributes were edited) and its frames are quick to draw (`render_ms`). A preview of a tiled
 /// map drew the basemap coarsely too, so dragging a layer's colour or transparency slider made
 /// the whole map flicker between blurry and sharp.
 fn keeps_frame(shown: Option<Key>, key: Key, render_ms: u64) -> bool {
@@ -8903,6 +8904,12 @@ mod tests {
         h.state_mut().map.tilt_settle.wait_for_result().expect("latest restyle finished");
         h.step();
         assert_eq!(h.state().map.key.map(|k| (k.rev, k.draft)), Some((second, false)));
+
+        // Selection changes also draw at once so the highlight appears immediately.
+        h.state_mut().run("select.rows", json!({"layer": "Cities", "rows": [0]})).expect("select");
+        h.step();
+        assert_eq!(h.state().map.key.map(|k| k.rev), Some(h.state().session.revision));
+        assert!(!h.state().map.tilt_settle.busy());
 
         // Visibility changes still draw at once so the hidden layer disappears immediately.
         h.state_mut().run("layer.visibility", json!({"layer": "Countries", "visible": false})).expect("hide");
