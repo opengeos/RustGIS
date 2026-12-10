@@ -3805,6 +3805,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         if only_selected(app.session.map()) != Some((layer, row))
             || scene != (app.session.opened, app.session.map().instance_id())
             || !matches!(app.session.tool, Tool::Explore | Tool::Select)
+            // A plugin that began waiting for a box meanwhile takes the drag, as at the press.
+            || crate::pluginpanel::picks_box(app)
             || grabbable_shape(app, layer, row).is_none()
             || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused)
             // egui no longer has the drag (the map's widget changed, or the interact above returned for a

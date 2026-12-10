@@ -6495,7 +6495,7 @@ fn a_line_with_a_place_behind_the_globe_is_not_grabbed_along_a_chord_across_the_
         let mut h = harness();
         h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
         h.run_steps(2);
-        let at = selected_graphic(&mut h, "line", &[(-40.0, -20.0), (170.0, 0.0), (-40.0, 20.0)]);
+        selected_graphic(&mut h, "line", &[(-40.0, -20.0), (170.0, 0.0), (-40.0, 20.0)]);
         let map = h.state().session.map();
         let c = map.to_lonlat(map.camera.center).unwrap();
         let first = h.state().lonlat_to_screen(c.x - 40.0, c.y - 20.0).expect("the first place is shown");
@@ -6505,7 +6505,6 @@ fn a_line_with_a_place_behind_the_globe_is_not_grabbed_along_a_chord_across_the_
         let press = if half_way { first + (last - first) * 0.5 } else { first };
         let camera = h.state().session.map().camera.center;
         drag_map(&mut h, press, press + egui::vec2(20.0, 0.0));
-        let _ = at;
         assert_eq!(
             h.state().session.map().camera.center == camera,
             grabs,
