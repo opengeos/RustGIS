@@ -186,6 +186,7 @@ fn a_layer_read_in_place_is_converted_where_its_labels_go() {
     s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "places"})).unwrap();
     assert!(s.map().layer_by_name("places").unwrap().is_streamed());
     s.run("labels.enable", &json!({"layer": "places", "on": true})).unwrap();
+    let mark = s.notice_mark();
     s.run("labels.convert", &json!({"layer": "places"})).unwrap();
     // Each label sits above its point, as placed, not on it.
     let (w, h) = s.view_size;
@@ -197,7 +198,7 @@ fn a_layer_read_in_place_is_converted_where_its_labels_go() {
         })
         .collect();
     // All placed: nothing to say about it.
-    assert!(!said(&s, 0, "weren't placed"));
+    assert!(!said(&s, mark, "weren't placed"));
     let converted = points(&s, "places Annotation");
     assert_eq!(converted.len(), 3);
     for (name, (_, y)) in converted {
@@ -240,4 +241,18 @@ fn on_a_turned_map_a_curved_labels_point_is_drawn_at_the_placed_angle() {
         }
     }
     assert!(turned > 0, "some are turned");
+}
+
+#[test]
+fn a_lock_without_the_layers_labels_does_not_keep_them_from_being_placed() {
+    let mut s = world();
+    let before = placed(&s, "Cities");
+    // Locked while this layer's labels were off: the lock holds none of them.
+    s.map_mut().label_lock = Some(Vec::new());
+    s.map_mut().label_display.locked = true;
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(assert_on_labels(&s, &before, "Cities Annotation") > 0);
+    assert_eq!(s.map().label_lock, Some(Vec::new()), "the map's lock is left as it was");
+    assert!(said(&s, mark, "placed at 1:"));
 }

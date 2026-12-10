@@ -2871,7 +2871,9 @@ fn a_moved_label_the_layers_system_cant_hold_is_said() {
         let mark = s.notice_mark();
         let made = s.run("labels.convert", &json!({"layer": "Wells"})).unwrap();
         let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert_eq!(notices.iter().any(|n| n.contains("can't be placed in")), said, "{to:?}: {notices:?}");
+        assert_eq!(notices.iter().any(|n| n.contains("whose place can't be given in")), said, "{to:?}: {notices:?}");
+        let lost = s.notices_since(mark).iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ChangedPosition));
+        assert_eq!(lost, said, "a loss exactly when said");
         let a = s.map().layer(made["layer"].as_u64().unwrap() as u32).unwrap();
         assert_eq!(a.dataset.coord_crs(), polar);
         if said {
@@ -2967,23 +2969,5 @@ fn a_covering_layers_conversion_is_said() {
         fell_back[0].split(|c: char| !c.is_alphanumeric()).filter(|w| *w == "Cover").count(),
         1,
         "the covering layer named once: {fell_back:?}"
-    );
-}
-
-/// A label put where the layer's own system has no place for it goes to its label point, and is
-/// said as a loss (#4178).
-#[test]
-fn converting_a_label_its_system_cant_hold_says_a_changed_position() {
-    let mut s = session(UTM);
-    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Wells").unwrap();
-    let first = layer.dataset.features.rows().next().unwrap().id();
-    layer.labels.default.field = "n".into();
-    layer.labels.default.move_label(first, Some([99.0, 0.0]));
-    let mark = s.notice_mark();
-    s.run("labels.convert", &json!({"layer": "Wells"})).unwrap();
-    let said = s.notices_since(mark);
-    assert!(
-        said.iter().any(|n| n.text.contains("can't be placed in") && n.loss == Some(rustgis_data::loss::LossCode::ChangedPosition)),
-        "{said:?}"
     );
 }

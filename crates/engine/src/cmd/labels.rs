@@ -1136,6 +1136,12 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
     let copy = map.layer_mut(l.id).ok_or("no such layer")?;
     *copy = l.clone();
     copy.labels.enabled = true;
+    // Locked while this layer's labels were off, the lock holds none and would place none.
+    if map.label_lock.as_ref().is_some_and(|lock| lock.iter().all(|(k, _)| k.0 != l.id)) {
+        map.label_lock = None;
+        map.label_lock_line_anchors.clear();
+        map.label_display.locked = false;
+    }
     let (width, height) = s.view_size;
     let camera = map.camera;
     let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera, sky: false };
@@ -1443,7 +1449,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     });
     let unplaced_note = (unplaced.get() > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} label(s) that can't be placed in {system} became annotation at their feature's label point",
+            "{name}: {n} label(s) whose place can't be given in {system} became annotation at their feature's label point",
             [("name", ds.name.clone().into()), ("n", unplaced.get().to_string().into()), ("system", system.0.label().into())],
         )
     });
