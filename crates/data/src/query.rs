@@ -1701,9 +1701,14 @@ fn eq(a: &Value, b: &Value) -> bool {
 }
 
 /// Two texts equal ignoring the case of every letter, not only A to Z (`'MÜNCHEN' = 'München'`),
-/// as `<` and `>` order texts by their lower case; ASCII texts without allocating.
+/// as `<` and `>` order texts by their lower case. Each letter is lowered on its own, so a final
+/// `Σ` lowers to `σ` as in the middle of a word, and no text is allocated.
 fn same_text(x: &str, y: &str) -> bool {
-    if x.is_ascii() && y.is_ascii() { x.eq_ignore_ascii_case(y) } else { x.to_lowercase() == y.to_lowercase() }
+    if x.is_ascii() && y.is_ascii() {
+        x.eq_ignore_ascii_case(y)
+    } else {
+        x.chars().flat_map(char::to_lowercase).eq(y.chars().flat_map(char::to_lowercase))
+    }
 }
 
 /// A comparison of two values: unknown when either is null.

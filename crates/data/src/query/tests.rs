@@ -1035,16 +1035,19 @@ fn text_equality_and_like_preserve_unicode_and_numeric_semantics() {
 #[test]
 fn text_equality_ignores_the_case_of_letters_past_ascii() {
     let mut d = Dataset::new("places", GeometryType::None, vec![Field::new("name", FieldType::Text)]);
-    for n in ["SÃO PAULO", "München", "Île-de-France", "Paris"] {
+    for n in ["SÃO PAULO", "München", "Île-de-France", "Paris", "ΟΔΟΣ"] {
         d.push(None, vec![Value::Text(n.into())]);
     }
     assert_eq!(select("name = 'São Paulo'", &d).unwrap(), vec![0]);
     assert_eq!(select("name = 'MÜNCHEN'", &d).unwrap(), vec![1]);
     assert_eq!(select("name IN ('île-de-france', 'paris')", &d).unwrap(), vec![2, 3]);
-    assert_eq!(select("name <> 'são paulo'", &d).unwrap(), vec![1, 2, 3]);
+    assert_eq!(select("name <> 'são paulo'", &d).unwrap(), vec![1, 2, 3, 4]);
     // The rows the order puts neither before nor after the text.
     assert_eq!(select("name BETWEEN 'são paulo' AND 'são paulo'", &d).unwrap(), vec![0]);
     assert_eq!(select("name LIKE 'são paulo'", &d).unwrap(), vec![0]);
+    // A final capital sigma lowers to σ here as in the middle of a word, not to ς.
+    assert_eq!(select("name = 'οδοσ'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name BETWEEN 'οδοσ' AND 'οδοσ'", &d).unwrap(), vec![4]);
     // Different letters stay different.
     assert_eq!(select("name = 'Sao Paulo'", &d).unwrap(), Vec::<usize>::new());
 }

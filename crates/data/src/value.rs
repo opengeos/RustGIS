@@ -404,7 +404,12 @@ impl PartialOrd for Value {
                 (Value::Null, Value::Null) => Some(Ordering::Equal),
                 (Value::Null, _) => Some(Ordering::Less),
                 (_, Value::Null) => Some(Ordering::Greater),
-                _ => Some(self.to_string().to_lowercase().cmp(&other.to_string().to_lowercase())),
+                // Each letter lowered on its own, as `cmp_values` and text `=` do: a final `Σ`
+                // then lowers to `σ`, not `ς`.
+                _ => {
+                    let (a, b) = (self.to_string(), other.to_string());
+                    Some(a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase)))
+                }
             },
         }
     }
