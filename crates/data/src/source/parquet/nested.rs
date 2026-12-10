@@ -158,7 +158,7 @@ impl Nested {
                 crate::progress::check()?;
             }
             let value = if rows.def(self.root.first)? < self.root.def {
-                rows.skip(&self.root)?;
+                rows.skip(&self.root, self.root.def)?;
                 Value::Null
             } else {
                 let mut text = String::new();
@@ -357,10 +357,11 @@ impl Rows<'_> {
     }
 
     /// Passes over a value that isn't there, or a list without elements: one level of each leaf.
-    fn skip(&mut self, node: &Node) -> Result<()> {
+    /// Every leaf's level must be below `below` too: a leaf whose value is there would be lost.
+    fn skip(&mut self, node: &Node, below: i16) -> Result<()> {
         let name = self.name;
         for i in node.first..node.first + node.count {
-            let leaf = self.leaves.get_mut(i).filter(|l| l.at < l.levels.defs.len());
+            let leaf = self.leaves.get_mut(i).filter(|l| l.levels.defs.get(l.at).is_some_and(|&d| d < below));
             let Some(leaf) = leaf else { return Err(broken(name)) };
             leaf.at += 1;
         }
@@ -382,7 +383,7 @@ impl Rows<'_> {
 
     fn write(&mut self, node: &Node, out: &mut String) -> Result<()> {
         if self.def(node.first)? < node.def {
-            self.skip(node)?;
+            self.skip(node, node.def)?;
             out.push_str("null");
             return Ok(());
         }
@@ -404,7 +405,7 @@ impl Rows<'_> {
             Shape::List { def, rep, element, map } => {
                 out.push(if *map { '{' } else { '[' });
                 if self.def(node.first)? < *def {
-                    self.skip(node)?;
+                    self.skip(node, *def)?;
                 } else {
                     loop {
                         match (&element.shape, *map) {
@@ -823,7 +824,7 @@ mod tests {
     /// (`[{"values":[1,2]}]`), a map without values (`{"en":null}`, then `{}`), text that isn't
     /// UTF-8 (`bad`), a MAP whose entry group is a list (`m`, read as the list `[[1,2]]`) and a
     /// map with a null key (`nk`), a struct holding a decimal (`dec`) and a list of text in DELTA
-    /// pages (`dl`).
+    /// pages (`dl`), and a struct that its first field says is null while its second holds 7 (`s`).
     fn legacy_file(bare: &[Vec<i32>]) -> Vec<u8> {
         use ::parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
         let message = "message schema { required binary geometry; \
@@ -836,7 +837,8 @@ mod tests {
             optional group m (MAP) { repeated group key_value (LIST) { repeated int32 element; } } \
             optional group nk (MAP) { repeated group key_value { optional binary key (UTF8); } } \
             optional group dec { optional int32 d (DECIMAL(5,2)); } \
-            optional group dl (LIST) { repeated binary array (UTF8); } }";
+            optional group dl (LIST) { repeated binary array (UTF8); } \
+            optional group s { optional int32 a; optional int32 b; } }";
         let schema = Arc::new(::parquet::schema::parser::parse_message_type(message).unwrap());
         let geo = r#"{"version":"1.0.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#;
         let props = ::parquet::file::properties::WriterProperties::builder()
@@ -888,6 +890,8 @@ mod tests {
         first_row!(ByteArrayType, Vec::<ByteArray>::new(), [2], [0], 0);
         first_row!(Int32Type, [1234], [2], [0], 0);
         first_row!(ByteArrayType, [ByteArray::from("x")], [2], [0], 0);
+        first_row!(Int32Type, Vec::<i32>::new(), [0], [0], 0);
+        first_row!(Int32Type, [7], [2], [0], 0);
         rg.close().unwrap();
         w.close().unwrap();
         out
@@ -915,12 +919,15 @@ mod tests {
     }
 
     #[test]
-    fn text_that_isnt_utf8_and_null_map_keys_are_refused() {
+    fn text_that_isnt_utf8_null_map_keys_and_values_under_a_null_are_refused() {
         let read = |p| ParquetSource::open_bytes(legacy_file(&[vec![1], vec![]]), "t").unwrap().with_columns(&[p]).read(&ALL);
         let err = read("bad").unwrap_err().to_string();
         assert!(err.contains("column 'bad' holds text that isn't UTF-8"), "{err}");
         let err = read("nk").unwrap_err().to_string();
         assert!(err.contains("column 'nk' has a map key that is null"), "{err}");
+        // `s.a` says `s` is null where `s.b` holds 7: refused, not read as null.
+        let err = read("s").unwrap_err().to_string();
+        assert!(err.contains("the levels of column 's' don't fit together"), "{err}");
     }
 
     #[test]
