@@ -1712,8 +1712,18 @@ Add a GeoTIFF or an ASCII grid with **Add Data**, by dropping it on the window, 
 by picking it. Local ASCII grids can be up to 1 GiB; ASCII-grid uploads are limited to 256 MiB in the web app.
 A TIFF or PNG without coordinates opens as a scan to place with **Georeference**; see
 [Supported Data Formats](data-formats.md). An ASCII grid takes its coordinate system from a `.prj`
-file next to it (as a Shapefile does); otherwise, and always for uploads, it must be in
-longitude/latitude degrees, and is read as WGS 84 with a notice. On the desktop, a GDAL `.aux.xml` file next to a raster (`dem.tif.aux.xml`
+file next to it (as a Shapefile does), or from the `crs` parameter of `layer.addData`,
+`layer.addDataBytes` or `layer.addUrl`. An explicit `crs` takes precedence over a `.prj` and is
+kept when the project reopens. Without either, coordinates must fit longitude/latitude degrees
+and are read as WGS 84 with a notice; coordinates outside those degrees are refused. ASCII-grid URLs can
+omit a file extension: the header identifies the format. For example:
+
+```bash
+rustgis-cli run --cmd 'layer.addUrl={"url":"https://example.org/coverage","crs":"EPSG:2180"}'
+```
+
+Desktop file, upload and download reads use the background read queue and can be cancelled.
+On the desktop, a GDAL `.aux.xml` file next to a raster (`dem.tif.aux.xml`
 or `dem.aux.xml`) names its bands from their descriptions, gives the no-data value when the file
 has none, and supplies the band statistics when only an overview of the raster is read. Its
 category names (GDAL's `SetCategoryNames`, one per value) label the classes in the legend of a
@@ -1813,10 +1823,25 @@ In the browser, ETag is visible only if the server exposes it with
 `Access-Control-Expose-Headers`; a hidden header is treated as absent. Use a versioned or
 immutable object address when the server cannot expose a validator.
 
-On the desktop, a tiled GeoTIFF on this computer too large to hold, with overviews, is read in
-place too: the map draws the part in view at the level it needs. Commands that make a raster from
-it read the file again as they run. **Clip** by an extent reads only the part under the extent,
-at the file's full resolution when that part fits. **Indices**, **Raster Functions** (band math,
+On the desktop, a large tiled GeoTIFF with usable overviews opens in place. The map draws tiles
+from the part in view while the overview loads in the background. Cancel in the status bar stops
+the overview read. The map can still draw source tiles within its cache budget.
+
+In the desktop and phone apps, `layer.addData` can return before the overview is ready, with
+`"pending": true` and null `width` and `height`. This applies to every caller in those apps: the
+Add Data dialog, the Assistant, MCP clients attached to the app and plugins. The command line,
+Python and standalone MCP wait and return the completed size. Identify reports a pending
+overview when it can locate the point in the raster. Run Identify again once the overview is
+ready to get the full-resolution values. After Cancel or an overview read failure, use
+**Reload Data** on a linked local raster—or add the remote address again for a remote COG—before
+running Identify or a spectral query on that layer. Reloading a linked local raster waits for its
+overview to finish before drawing the layer again.
+
+Commands that make a raster from a GeoTIFF read in place require the layer's overview to be ready
+before they reread the file as they run: wait for a pending overview to finish, or after Cancel or
+an overview read failure reload a linked local raster (or add a remote COG address again) first.
+**Clip** by an extent reads only the part under the extent, at the file's full resolution
+when that part fits. **Indices**, **Raster Functions** (band math,
 NDVI, remap, threshold, slope, aspect and hillshade, those over a cell's neighbours reading each
 block with the cells around it), the **Function Editor** with those steps, and **Classification
 Tools** (each class's mean summed from the rows of the file under the training polygons, as

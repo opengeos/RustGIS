@@ -1279,6 +1279,7 @@
           "graticule-on-top",
           "graticule-color",
           "raster-shared-files",
+          "ascii-grid-crs",
           "layout-element-ink",
           "layout-element-wrap",
           "layout-text-block",
@@ -1383,7 +1384,8 @@
           "layout-element-anchor",
           "point-displacement",
           "displacement-centre-outline",
-          "shared-item-remote"
+          "shared-item-remote",
+          "raster-class-style"
         ],
         "type": "string"
       },
@@ -1474,6 +1476,7 @@
     "graticule-on-top",
     "graticule-color",
     "raster-shared-files",
+    "ascii-grid-crs",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -1578,7 +1581,8 @@
     "layout-element-anchor",
     "point-displacement",
     "displacement-centre-outline",
-    "shared-item-remote"
+    "shared-item-remote",
+    "raster-class-style"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

@@ -29,9 +29,29 @@ pub const MAX_UPLOAD_BYTES: usize = MAX_BROWSER_UPLOAD_BYTES;
 
 pub(crate) const JPEG2000_WEB_LIMITATION: &str = "JPEG 2000 opens in the desktop app, through GDAL; the web app reads GeoTIFFs";
 
+pub(crate) const OVERVIEW_PENDING: &str = "the raster overview is still being read";
+
+/// A raster layer's pixels, or why it has none, each said the same way wherever pixels are read:
+/// its overview still being read (a preview's or a web address's), the read that failed (its
+/// overview cancelled), or none loaded; no raster layer at all is what `missing` says.
+pub(crate) fn pixels_of(layer: Option<&RasterLayer>, name: &str, missing: impl FnOnce() -> String) -> Result<Arc<Raster>, String> {
+    let Some(rl) = layer else { return Err(missing()) };
+    if let Some(data) = &rl.data {
+        return Ok(data.clone());
+    }
+    Err(if rl.overview_reading() {
+        format!("{name}: {OVERVIEW_PENDING}")
+    } else if let Some(error) = &rl.error {
+        format!("{name}: {error}")
+    } else {
+        format!("{name}: the raster's pixels are not loaded")
+    })
+}
+
 pub(crate) fn need_raster(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.raster.as_ref().is_some_and(|r| r.data.is_some()) => None,
+        Some(l) if l.raster.as_ref().is_some_and(|r| r.overview_reading()) => Some(OVERVIEW_PENDING),
         Some(l) if l.is_raster() => Some("the raster's data couldn't be read"),
         _ => Some("select a raster layer in the Layers pane first"),
     }
@@ -228,6 +248,9 @@ pub(crate) fn curve_file(s: &Session, p: &Value) -> Result<(String, Vec<u8>), St
 /// (`tiles`) while another layer is active, or the one picked in the Layers pane. Which, and
 /// why none, is said by the export itself once tile layers are there.
 fn need_exportable(s: &Session) -> Option<&'static str> {
+    if s.active_layer.and_then(|id| s.map().layer(id)).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.overview_reading()) {
+        return None;
+    }
     need_raster(s).filter(|_| s.map().tiles.is_empty())
 }
 
@@ -246,7 +269,13 @@ fn get(s: &Session, p: &Value) -> Result<(u32, Arc<Raster>), String> {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
     let rl = l.raster.as_ref().ok_or_else(|| format!("{} isn't a raster layer", l.name))?;
-    let data = rl.data.clone().ok_or_else(|| format!("{}: the raster's data couldn't be read", l.name))?;
+    let data = rl.data.clone().ok_or_else(|| {
+        if rl.overview_reading() {
+            format!("{}: {OVERVIEW_PENDING}", l.name)
+        } else {
+            format!("{}: the raster's data couldn't be read", l.name)
+        }
+    })?;
     Ok((id, data))
 }
 
@@ -570,8 +599,10 @@ fn add_raster_with_reason(
         v["note"] = json!(note);
     }
     // Callers that only read the result (the MCP server, scripts) learn about the overview too.
-    if let (Some(o), Some((fw, fh))) = (v.as_object_mut(), overview) {
-        o.insert("overviewOf".into(), json!([fw, fh]));
+    if let Some(o) = v.as_object_mut() {
+        if let Some((fw, fh)) = overview {
+            o.insert("overviewOf".into(), json!([fw, fh]));
+        }
         if let Some(reason) = reason {
             o.insert("inPlaceReason".into(), json!(Session::redacted(&reason.english()).into_string()));
         }
@@ -581,7 +612,20 @@ fn add_raster_with_reason(
 
 /// Discloses a newly read layer's losses once, whether added, reloaded or repaired.
 pub(super) fn read_notices(s: &mut Session, name: &str, layer: &mut RasterLayer, reason: Option<&crate::notice_text::NoticeText>) {
+    for notice in take_read_notices(name, layer, reason) {
+        s.say_read(notice);
+    }
+}
+
+pub(crate) fn take_read_notices(
+    name: &str,
+    layer: &mut RasterLayer,
+    reason: Option<&crate::notice_text::NoticeText>,
+) -> Vec<crate::project::ReadNotice> {
     use crate::notice_text::NoticeText;
+    use crate::project::ReadNotice;
+    use rustgis_data::loss::LossCode;
+    let mut notices = Vec::new();
     let lost = layer.lost_unsaid();
     let pixels = layer.pixels_unsaid();
     if let Some(r) = pixels.as_deref()
@@ -602,32 +646,41 @@ pub(super) fn read_notices(s: &mut Session, name: &str, layer: &mut RasterLayer,
         } else {
             overview
         };
-        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, overview);
+        notices.push(ReadNotice::loss(LossCode::ApproximatedOverview, overview));
     }
-    for loss in lost {
-        s.say(loss.prefixed(name));
+    if pixels.as_deref().is_some_and(|r| r.overview.is_none())
+        && let Some(reason) = reason
+    {
+        notices.push(
+            NoticeText::format(
+                "{name}: opened with the standard raster reader because {reason}",
+                [("name", name.to_string().into()), ("reason", reason.clone())],
+            )
+            .into(),
+        );
     }
+    notices.extend(lost.into_iter().map(|note| ReadNotice { loss: note.loss, text: note.prefixed(name).text.into() }));
     if let Some(r) = pixels.as_deref() {
         if let Some(held) = layer.reads_in_place().then(|| crate::in_place_overview(r, layer.tiled)).flatten() {
-            s.notify(format!("{name}: {held}"), false);
+            notices.push(format!("{name}: {held}").into());
         }
         if let Some(count) = rounded_count(r) {
             let held = "pixels are held as 32-bit floats, exact for whole numbers up to 16,777,216 and to about 7 significant digits";
             // Read in place, the count is of the overview held; the finer levels the map and an
             // export draw round their own values too, not counted.
             if layer.reads_in_place() {
-                s.notify(
+                notices.push(
                     format!(
                         "{name}: {count} rounded in its {} × {} overview as it was read: {held}, so the map and an export, which read finer levels too, show rounded values there and in more places",
                         r.width, r.height
-                    ),
-                    false,
+                    )
+                    .into(),
                 );
             } else {
                 // Read whole, the count is of every value rounded.
-                s.say(rustgis_data::loss::Note::loss(
-                    rustgis_data::loss::LossCode::ChangedRounded,
-                    format!("{name}: {count} rounded as the file was read: {held}, so an export writes the rounded values"),
+                notices.push(ReadNotice::loss(
+                    LossCode::ChangedRounded,
+                    format!("{name}: {count} rounded as the file was read: {held}, so an export writes the rounded values").into(),
                 ));
             }
         }
@@ -655,9 +708,10 @@ pub(super) fn read_notices(s: &mut Session, name: &str, layer: &mut RasterLayer,
                     some.join(", ")
                 )
             };
-            s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedRounded, text));
+            notices.push(ReadNotice::loss(LossCode::ChangedRounded, text.into()));
         }
     }
+    notices
 }
 
 /// How many of a raster's values changed when read as 32-bit floats, as notices say it: "3 values
@@ -816,6 +870,9 @@ pub(crate) fn loss_lines(losses: Vec<(String, rustgis_data::loss::Note)>) -> Vec
 
 /// Opens a raster file by path; `ignored` is said with what reading it lost (options given that
 /// don't apply to it).
+/// Sessions that wait for in-place reads return the completed size. An interactive session can
+/// return `pending: true` and null sizes while the layer's overview is still being read.
+/// `crs` is the coordinate system an ASCII grid is read with ([`ascii_crs`]).
 pub fn add_path(
     s: &mut Session,
     path: &str,
@@ -824,27 +881,31 @@ pub fn add_path(
     scan: bool,
     ignored: Option<String>,
     scaled: bool,
+    crs: Option<&str>,
 ) -> CmdResult {
-    let read = match super::reads::take::<RasterRead>(s, &read_key(path, page, scan, scaled)) {
+    let preview = !s.in_place_wait;
+    let read = match super::reads::take::<RasterRead>(s, &read_key(path, page, scan, scaled, preview, crs)) {
         Some(r) => r,
-        None => read_raster_as(path, page, scan, scaled),
+        None => read_raster(path, page, scan, scaled, preview, crs),
     };
-    add_path_read(s, path, name, page, scan, ignored, read, scaled)
+    add_path_read(s, path, name, (page, scan, crs), ignored, read, scaled)
 }
 
-/// [`add_path`], with the file read.
+/// Adds the prepared pixels with the same page, scan and CRS choices they were read with.
 fn add_path_read(
     s: &mut Session,
     path: &str,
     name: Option<&str>,
-    page: Option<&str>,
-    scan: bool,
+    (page, scan, crs): (Option<&str>, bool, Option<&str>),
     ignored: Option<String>,
     read: RasterRead,
     scaled: bool,
 ) -> CmdResult {
     let ReadRaster { raster: mut r, admission } = read?;
-    r.lost.extend(ignored);
+    #[cfg(not(target_arch = "wasm32"))]
+    let preview = matches!(&admission, RasterAdmission::Preview(_));
+    // On the drawing grid too: a preview whose overview never lands says the grid's losses.
+    r.lost.extend(ignored.clone());
     if scan {
         r = r.into_scan().map_err(|e| format!("{path}: {e}"))?;
     }
@@ -856,10 +917,10 @@ fn add_path_read(
     let (mut rl, reason) = match admission {
         RasterAdmission::Held(reason) => (RasterLayer::from_path(r, full).with_scaled(scaled), reason),
         #[cfg(not(target_arch = "wasm32"))]
-        RasterAdmission::Tiled(header) => {
+        RasterAdmission::Tiled(header) | RasterAdmission::Preview(header) => {
             use crate::render::rustgis_tiles::cog;
-            // The worker already verified the decoded overview against the file revision.
-            // Landing must only consult the cache, in case a later read retired that header.
+            // The worker verified the header against the file revision. Landing only consults
+            // the cache, in case a later read retired the header.
             if !cog::info_landed(&full).is_some_and(|current| Arc::ptr_eq(&current, &header)) {
                 let message = crate::notice_text::NoticeText::format(
                     "{path}: the verified TIFF header is no longer current. Add the file again",
@@ -869,12 +930,52 @@ fn add_path_read(
                 s.notify_text(message, true);
                 return Err(error);
             }
+            if preview {
+                let overview = r.overview;
+                let bands = r.band_count();
+                let file = full.clone();
+                let grid = r.clone();
+                let rl = RasterLayer::opening_tiled(full, r, scaled, move |done| {
+                    cog::raster::local_overview_for_header(
+                        file.clone(),
+                        header,
+                        move |result| {
+                            let (mut raster, fallback) =
+                                result.map(|raster| (raster, false)).or_else(|error| fallback_after_preview(&file, &grid, error))?;
+                            raster.name.clone_from(&grid.name);
+                            raster.lost.extend(ignored);
+                            Ok((raster, fallback))
+                        },
+                        done,
+                    );
+                });
+                let mut result = add_file_raster(s, &name, rl, None, None)?;
+                result["width"] = Value::Null;
+                result["height"] = Value::Null;
+                result["bands"] = json!(bands);
+                result["overviewOf"] = json!(overview);
+                result["pending"] = json!(true);
+                return Ok(result);
+            }
             (RasterLayer::tiled_file(r, full).with_scaled(scaled), None)
         }
     };
     // A PDF's page, kept so the project opens the same page again.
     rl.subdataset = page.map(str::to_string);
+    rl.crs = crs.map(str::to_string);
     add_file_raster(s, &name, rl, None, reason)
+}
+
+/// The explicit CRS of an ASCII import. Other formats retain their existing option handling.
+pub fn ascii_crs<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    if !raster::is_ascii_name(name) {
+        return Ok(None);
+    }
+    match p.get("crs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.trim()).filter(|c| !c.is_empty())),
+        Some(_) => Err("crs must be coordinate-system text (such as EPSG:32630) or null".into()),
+    }
 }
 
 /// Whether `layer.addData` opens the PDF at `path` as its PDF layers (#3442): a page placed by its
@@ -904,13 +1005,13 @@ pub(crate) fn read_pdf(path: &str, page: Option<&str>) -> PdfRead {
     let picture =
         layers.as_mut().ok().and_then(|l| l.picture.take()).map(|raster| Ok(ReadRaster { raster, admission: RasterAdmission::Held(None) }));
     let drawn = cancelled || layers.as_ref().is_ok_and(|l| !l.layers.is_empty());
-    let picture = picture.or_else(|| (!drawn).then(|| read_raster_as(path, page, false, false)));
+    let picture = picture.or_else(|| (!drawn).then(|| read_raster_as(path, page, false, false, None)));
     (layers, picture)
 }
 
 /// The key [`read_pdf`]'s read ahead is kept by.
 pub(crate) fn pdf_key(path: &str, page: Option<&str>) -> String {
-    format!("pdf-layers:{}", read_key(path, page, false, false))
+    format!("pdf-layers:{}", read_key(path, page, false, false, false, None))
 }
 
 /// Opens the PDF at `path` (its `page`) as a group of its PDF layers, or as one picture when it
@@ -926,7 +1027,7 @@ pub(crate) fn add_pdf(s: &mut Session, path: &str, name: Option<&str>, page: Opt
         picture.raster.lost.extend(lost);
         picture
     });
-    add_path_read(s, path, name, page, false, ignored, picture, false)
+    add_path_read(s, path, name, (page, false, None), ignored, picture, false)
 }
 
 /// Where a PDF's layers are read again from: its file, or its contents (an upload or a download)
@@ -1024,7 +1125,7 @@ pub(crate) fn pdf_page(path: &str, p: &Value) -> Result<Option<String>, String> 
 }
 
 /// Whether a whole file downloaded from `url` is read off the frame before it is added
-/// (`layer.addDownload` with `p`): a PDF page, GRIB raster, Parquet file or point cloud.
+/// (`layer.addDownload` with `p`): a PDF page, GRIB raster, ASCII grid, Parquet file or point cloud.
 /// Returns its file name, page, whether it is placed by its coordinates, and whether to read
 /// a PDF page as its layers (#3442).
 /// `None` for anything else, or a page that can't be read here, which `layer.addDownload` reads
@@ -1037,9 +1138,9 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
     if !plain {
         return None;
     }
-    let name = super::layer::url_file_name(url, bytes)
-        .ok()
-        .filter(|n| (raster::PDF_PAGES && raster::is_pdf_name(n)) || raster::grib::is_grib_name(n) || reads_rows(n))?;
+    let name = super::layer::url_file_name(url, bytes).ok().filter(|n| {
+        (raster::PDF_PAGES && raster::is_pdf_name(n)) || raster::grib::is_grib_name(n) || raster::is_ascii_name(n) || reads_rows(n)
+    })?;
     let page = pdf_page(&name, p).ok()?;
     let scan = wants_scan(p, &name).ok()?;
     let layers = wants_pdf_layers(&name, p, page.as_deref(), scan).ok()?;
@@ -1079,7 +1180,7 @@ pub fn read_download_rows(name: &str, bytes: std::sync::Arc<Vec<u8>>, p: &Value)
 }
 
 /// Draws a downloaded PDF's page (as its PDF layers when `layers`), or reads a downloaded GRIB
-/// file, off the frame ([`download_page`]), for [`crate::Session::download_landed_page`]: from
+/// file or ASCII grid, off the frame ([`download_page`]), for [`crate::Session::download_landed_page`]: from
 /// bytes its retry or landing state already shares, without copying a PDF.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_download_shared_page(
@@ -1088,11 +1189,12 @@ pub fn read_download_shared_page(
     page: Option<&str>,
     place: bool,
     layers: bool,
+    crs: Option<&str>,
 ) -> Result<DownloadRead, String> {
     if layers {
         return read_shared_pdf(name, bytes, page);
     }
-    raster::read_shared_page(name, bytes, page, place).map(DownloadRead::Page).map_err(|e| format!("{name}: {e}"))
+    raster::read_shared_page_with_crs(name, bytes, page, place, crs).map(DownloadRead::Page).map_err(|e| format!("{name}: {e}"))
 }
 
 /// A PDF's contents named `name` read as [`read_pdf`] reads its file: its page's PDF layers, or
@@ -1119,32 +1221,54 @@ pub(crate) fn read_shared_pdf(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: 
 
 /// The raster at `path` (a PDF's `page`), read whole, or for a large tiled GeoTIFF on this
 /// computer its overview, read in place. A scan is read as the file holds it, without a
-/// world file (#2075). The fallback carries the admission reason if it holds an overview.
-/// A changed source stops admission. When both reads fail, the error includes what stopped
-/// the in-place overview read.
+/// world file (#2075), and `crs` is the CRS an ASCII grid is read with. The fallback carries the
+/// admission reason if it holds an overview. A changed source stops admission. When both reads
+/// fail, the error includes what stopped the in-place overview read.
 /// When `scaled`, the raster read (whole, or the overview of one read in place) has its bands'
 /// scales and offsets applied as it is read ([`rustgis_map::raster::physical_units`]), here, off
 /// the window where the read is.
-pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool, scaled: bool) -> RasterRead {
+pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool, scaled: bool, crs: Option<&str>) -> RasterRead {
+    read_raster(path, page, scan, scaled, false, crs)
+}
+
+pub(crate) fn read_raster(path: &str, page: Option<&str>, scan: bool, scaled: bool, preview: bool, crs: Option<&str>) -> RasterRead {
+    #[cfg(target_arch = "wasm32")]
+    let _ = preview;
     #[cfg(not(target_arch = "wasm32"))]
     let refusal = if !scan && page.is_none() {
         use crate::render::rustgis_tiles::cog;
         let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
         match tiled_admission(&full) {
-            Ok(info) => match cog::raster::local_overview_blocking(&full, info.clone()) {
-                Ok(mut raster) => {
-                    raster.name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
-                    rustgis_map::raster::physical_units(&mut raster, scaled);
-                    return Ok(ReadRaster { raster, admission: RasterAdmission::Tiled(info) });
+            Ok(info) if preview => match cog::raster::display_grid(&full, &info, scaled) {
+                Ok(mut grid) => {
+                    grid.name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
+                    return Ok(ReadRaster { raster: grid, admission: RasterAdmission::Preview(info) });
                 }
                 Err(error) => {
                     rustgis_data::progress::check().map_err(|error| error.to_string())?;
                     if cog::local_revision_changed(&error) {
                         return Err(error);
                     }
-                    Some(AdmissionRefusal::OverviewRead(error))
+                    Some(AdmissionRefusal::PreviewGrid(error))
                 }
             },
+            Ok(info) => {
+                let name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+                match cog::raster::local_overview_blocking(&full, info.clone()) {
+                    Ok(mut raster) => {
+                        raster.name = name.to_string();
+                        rustgis_map::raster::physical_units(&mut raster, scaled);
+                        return Ok(ReadRaster { raster, admission: RasterAdmission::Tiled(info) });
+                    }
+                    Err(error) => {
+                        rustgis_data::progress::check().map_err(|error| error.to_string())?;
+                        if cog::local_revision_changed(&error) {
+                            return Err(error);
+                        }
+                        Some(AdmissionRefusal::OverviewRead(error))
+                    }
+                }
+            }
             Err(AdmissionRefusal::NotLocalTiff) => None,
             Err(AdmissionRefusal::Header(error)) if cog::local_revision_changed(&error) => return Err(error),
             Err(refusal) => Some(refusal),
@@ -1154,26 +1278,46 @@ pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool, scaled:
     };
 
     let p = Path::new(path);
-    let read = if scan { raster::read_path_unplaced(p, page, None) } else { raster::read_path_with(p, page, None) };
+    let read = if scan { raster::read_path_unplaced(p, page, crs) } else { raster::read_path_with(p, page, crs) };
     match read {
         Ok(mut raster) => {
             rustgis_map::raster::physical_units(&mut raster, scaled);
             #[cfg(not(target_arch = "wasm32"))]
-            let reason = refusal.filter(|_| raster.overview.is_some()).map(AdmissionRefusal::message);
+            let reason = refusal
+                .filter(|refusal| raster.overview.is_some() || matches!(refusal, AdmissionRefusal::PreviewGrid(_)))
+                .map(AdmissionRefusal::message);
             #[cfg(target_arch = "wasm32")]
             let reason = None;
             Ok(ReadRaster { raster, admission: RasterAdmission::Held(reason) })
         }
         Err(error) => {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(overview @ AdmissionRefusal::OverviewRead(_)) = refusal
+            if let Some(refusal @ (AdmissionRefusal::OverviewRead(_) | AdmissionRefusal::PreviewGrid(_))) = refusal
                 && !matches!(error, rustgis_data::DataError::Cancelled)
             {
-                return Err(format!("{path}: {error}\n{}", overview.message().english()));
+                return Err(format!("{path}: {error}\n{}", refusal.message().english()));
             }
             Err(format!("{path}: {error}"))
         }
     }
+}
+
+/// The same fallback that Add Data tries for an unusable overview, tied to the revision which
+/// supplied the preview. Cancel and a file replacement end this opening without reading again.
+#[cfg(not(target_arch = "wasm32"))]
+fn fallback_after_preview(path: &str, grid: &Raster, error: String) -> Result<(Raster, bool), String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    if crate::render::rustgis_tiles::cog::local_revision_changed(&error) {
+        return Err(error);
+    }
+    let file = Path::new(path);
+    if raster::world::beside(file).is_some() {
+        return Err(format!("{path}: a world file appeared while reading the raster. Use Reload Data"));
+    }
+    let reason = AdmissionRefusal::OverviewRead(error).message().english();
+    let mut raster = raster::read_displayed_tiff(file, grid).map_err(|error| format!("{path}: {error}\n{reason}"))?;
+    raster.lost.push(reason);
+    Ok((raster, true))
 }
 
 /// The most samples a raster file is held whole with: [`raster::max_samples`], or under test what
@@ -1206,6 +1350,9 @@ enum RasterAdmission {
     /// The same header the worker used to decode and verify the local overview.
     #[cfg(not(target_arch = "wasm32"))]
     Tiled(Arc<crate::render::rustgis_tiles::cog::Info>),
+    /// The admitted header, with no pixels held yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    Preview(Arc<crate::render::rustgis_tiles::cog::Info>),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1220,6 +1367,7 @@ enum AdmissionRefusal {
     HeaderNotice(String),
     OverviewLimit(crate::render::rustgis_tiles::cog::raster::OverviewRefusal),
     OverviewRead(String),
+    PreviewGrid(String),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1258,6 +1406,9 @@ impl AdmissionRefusal {
             ),
             Self::OverviewRead(error) => {
                 NoticeText::format("its in-place overview could not be read ({detail})", [("detail", error.into())])
+            }
+            Self::PreviewGrid(error) => {
+                NoticeText::format("its in-place preview could not be prepared ({detail})", [("detail", error.into())])
             }
         }
     }
@@ -1321,14 +1472,24 @@ fn local_layout_admission(info: &crate::render::rustgis_tiles::cog::Info) -> Res
 
 /// The key [`add_path`]'s read of `path` (a PDF's `page`) is taken by (see [`super::reads`]): a
 /// scan's read, without the world file, isn't another's, nor is another page's.
-pub(crate) fn read_key(path: &str, page: Option<&str>, scan: bool, scaled: bool) -> String {
+pub(crate) fn read_key(path: &str, page: Option<&str>, scan: bool, scaled: bool, preview: bool, crs: Option<&str>) -> String {
+    if let Some(crs) = crs {
+        return format!("raster-crs:{}", json!([path, page, scan, scaled, preview, crs]));
+    }
     let path = match page {
         Some(page) => format!("{path}#page={page}"),
         None => path.to_string(),
     };
     // A read with its values as stored isn't one in physical units.
     let path = if scaled { path } else { format!("{path}#stored") };
-    if scan { format!("raster-scan:{path}") } else { format!("raster:{path}") }
+    let kind = if scan {
+        "raster-scan"
+    } else if preview {
+        "raster-preview"
+    } else {
+        "raster"
+    };
+    format!("{kind}:{path}")
 }
 
 /// A raster GDAL converts and the conversion it read.
@@ -1416,10 +1577,25 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     let encoding = super::layer::dbf_encoding(p)?;
     let raw_name = ps(p, "fileName").ok_or("fileName is required")?;
     let name = bytes_file_name(raw_name).ok_or("fileName is required")?.to_string();
+    ascii_crs(p, &name)?;
     let data = ps(p, "data").ok_or("data is required")?;
     // Base64 is 4 characters per 3 bytes; refuse files past the upload limit before decoding.
     if decoded_len(data) > LIMIT {
         return Err(rustgis_data::io::file_size_error(&name, LIMIT as u64));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if raster::is_ascii_name(&name)
+        && let Some(read) = super::reads::take::<AsciiBytes>(s, &ascii_bytes_key(&name, ps(p, "crs")))
+    {
+        let (bytes, raster) = read?;
+        return add_named_bytes_read(
+            s,
+            p,
+            name,
+            bytes,
+            b(p, "zoom"),
+            ByteRead { drawn: Some(DownloadRead::Page(raster)), encoding: encoding.as_deref(), ..Default::default() },
+        );
     }
     // A Parquet file or point cloud the desktop app read ahead: its bytes, opening and rows.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1445,6 +1621,14 @@ fn decoded_len(data: &str) -> usize {
 #[cfg(not(target_arch = "wasm32"))]
 type SourceBytes = Result<(Arc<Vec<u8>>, Result<super::layer::OpenedRead, String>), String>;
 
+#[cfg(not(target_arch = "wasm32"))]
+type AsciiBytes = Result<(Vec<u8>, Raster), String>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ascii_bytes_key(name: &str, crs: Option<&str>) -> String {
+    format!("ascii-bytes:{}", json!([name, crs.map(str::trim).filter(|c| !c.is_empty())]))
+}
+
 /// The key of `layer.addDataBytes`'s read of `name` made ahead (see [`super::reads`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn bytes_key(name: &str, p: &Value) -> String {
@@ -1454,7 +1638,7 @@ fn bytes_key(name: &str, p: &Value) -> String {
     format!("bytes:{name}")
 }
 
-/// `layer.addDataBytes`'s read of a Parquet file or point cloud, made ahead on a thread of its own in the desktop
+/// `layer.addDataBytes`'s read of an ASCII grid, Parquet file or point cloud, made ahead on a thread of its own in the desktop
 /// app (#3539): its contents decoded and opened, and read whole when they are a standalone table
 /// or a GeoParquet the command loads rather than reads in place. Other files, files past the
 /// upload limit and a "fields" that isn't a list are left to the command, which reads or refuses
@@ -1463,7 +1647,23 @@ fn bytes_key(name: &str, p: &Value) -> String {
 pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     let name = bytes_file_name(ps(p, "fileName")?)?.to_string();
     let data = ps(p, "data")?;
-    if !reads_bytes_ahead(p) || decoded_len(data) > MAX_UPLOAD_BYTES {
+    if raster::is_ascii_name(&name)
+        && decoded_len(data) <= MAX_UPLOAD_BYTES
+        && wants_scan(p, &name).is_ok()
+        && super::layer::fields_given(p).is_none()
+    {
+        let (data, crs) = (data.to_string(), ascii_crs(p, &name).ok()?.map(str::to_string));
+        let key = ascii_bytes_key(&name, crs.as_deref());
+        return Some(super::reads::ahead("Add Data", key, move || -> AsciiBytes {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?;
+            drop(data);
+            let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+            Ok((bytes, raster))
+        }));
+    }
+    // An ASCII grid the branch above left (one given "fields") is read where the command runs.
+    if !reads_bytes_ahead(p) || raster::is_ascii_name(&name) || decoded_len(data) > MAX_UPLOAD_BYTES {
         return None;
     }
     let fields = super::layer::chosen_fields(p).ok()?;
@@ -1499,18 +1699,73 @@ fn open_cloud(
 }
 
 /// Whether the desktop app sends `layer.addDataBytes` with `p` to its read queue: a Parquet
-/// file or point cloud, unless the command refuses them at once (a scan). The queue reads them ahead
+/// file, ASCII grid or point cloud, unless the command refuses them at once (a scan). The queue reads them ahead
 /// ([`add_bytes_ahead`]) unless they pass the upload limit or "fields" isn't a list, which the
 /// command then refuses as it runs.
 pub fn reads_bytes_ahead(p: &Value) -> bool {
     ps(p, "fileName").and_then(bytes_file_name).is_some_and(|name| {
-        (super::layer::is_parquet_name(name) || rustgis_data::lidar::is_lidar_name(name)) && wants_scan(p, name).is_ok()
+        (super::layer::is_parquet_name(name) || rustgis_data::lidar::is_lidar_name(name) || raster::is_ascii_name(name))
+            && wants_scan(p, name).is_ok()
     })
 }
 
 /// Without threads, `layer.addDataBytes` reads where it runs.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn add_bytes_ahead(_: &Value) -> Option<super::reads::ReadWork> {
+    None
+}
+
+/// Refuses an ASCII grid's text of `len` bytes past the upload limit `layer.addDataBytes` applies
+/// (256 MiB in the browser, 512 MiB on the desktop), before it is read: the text route is capped as
+/// its bytes are.
+pub(crate) fn ascii_text_fits(name: &str, len: usize) -> Result<(), String> {
+    if len > MAX_UPLOAD_BYTES {
+        return Err(rustgis_data::io::file_size_error(name, MAX_UPLOAD_BYTES as u64));
+    }
+    Ok(())
+}
+
+/// The key of `layer.addDataText`'s read of an ASCII grid made ahead (see [`super::reads`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ascii_text_key(name: &str, crs: Option<&str>) -> String {
+    format!("ascii-text:{}", json!([name, crs.map(str::trim).filter(|c| !c.is_empty())]))
+}
+
+/// The ASCII grid `layer.addDataText` reads ahead with `p`, taken where the command runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn take_ascii_text(s: &mut Session, p: &Value, name: &str) -> Option<Result<(Vec<u8>, Raster), String>> {
+    super::reads::take::<AsciiBytes>(s, &ascii_text_key(name, ps(p, "crs")))
+}
+
+/// Whether the desktop app sends `layer.addDataText` with `p` to its read queue: an ASCII grid's
+/// text, whose read grows with it. Other text is read where the command runs.
+pub fn reads_text_ahead(p: &Value) -> bool {
+    ps(p, "fileName").and_then(bytes_file_name).is_some_and(raster::is_ascii_name) && ps(p, "text").is_some()
+}
+
+/// `layer.addDataText`'s read of an ASCII grid, made ahead on a thread of its own in the desktop
+/// app with Cancel, as an uploaded grid's is ([`add_bytes_ahead`]). A crs that isn't text is left
+/// to the command, which refuses it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_text_ahead(p: &Value) -> Option<super::reads::ReadWork> {
+    // Past the upload limit, the command refuses it as it runs, with nothing read.
+    if !reads_text_ahead(p) || ps(p, "text").is_some_and(|t| ascii_text_fits("", t.len()).is_err()) {
+        return None;
+    }
+    let name = bytes_file_name(ps(p, "fileName")?)?.to_string();
+    let crs = ascii_crs(p, &name).ok()?.map(str::to_string);
+    let text = ps(p, "text")?.to_string();
+    let key = ascii_text_key(&name, crs.as_deref());
+    Some(super::reads::ahead("Add Data", key, move || -> AsciiBytes {
+        let bytes = text.into_bytes();
+        let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+        Ok((bytes, raster))
+    }))
+}
+
+/// Without threads, `layer.addDataText` reads where it runs.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn add_text_ahead(_: &Value) -> Option<super::reads::ReadWork> {
     None
 }
 
@@ -1662,6 +1917,7 @@ pub(crate) fn add_named_bytes_read(
         return Err(JPEG2000_WEB_LIMITATION.into());
     }
     if raster::is_raster_name(&name) {
+        let crs = ascii_crs(p, &name)?;
         let bytes = std::sync::Arc::new(bytes);
         // A PDF's page, kept so the project reads the same page from its copy again.
         let page = pdf_page(&name, p)?;
@@ -1691,7 +1947,8 @@ pub(crate) fn add_named_bytes_read(
                     rustgis_data::raster::geotiff::read_asked_in(std::io::Cursor::new(bytes.as_slice()), stem, asked)
                         .map_err(|e| format!("{name}: {e}"))?
                 }
-                None => raster::read_shared_page(&name, bytes.clone(), page.as_deref(), !scan).map_err(|e| format!("{name}: {e}"))?,
+                None => raster::read_shared_page_with_crs(&name, bytes.clone(), page.as_deref(), !scan, crs)
+                    .map_err(|e| format!("{name}: {e}"))?,
             },
         };
         r.lost.extend(ignored);
@@ -1706,6 +1963,7 @@ pub(crate) fn add_named_bytes_read(
         let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
         let mut rl = RasterLayer::from_shared(r, name, bytes).with_scaled(scaled);
         rl.subdataset = page;
+        rl.crs = crs.map(str::to_string);
         return add_file_raster(s, &title, rl, zoom, None);
     }
     // An MBTiles archive: held in memory and drawn as a tile layer.
@@ -1835,20 +2093,67 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                 if method == ClassMethod::Manual {
                     return Err("manual breaks are for Graduated Colors; a raster's classes are worked out".into());
                 }
-                let ramp = ramp.or(cur_ramp.filter(|r| !r.is_qualitative())).unwrap_or(Ramp::Ember);
-                classify_masked(r, bi, classes, method, ramp, &rl.style.mask)
+                // Left out, a Classify keeps its own ramp, even a qualitative one, so applying it
+                // again on the same breaks keeps the colours set by hand.
+                let keep_ramp = matches!(rl.style.renderer, RasterRenderer::Classify { .. }).then(|| cur_ramp.clone()).flatten();
+                let ramp = ramp.or(keep_ramp).or(cur_ramp.filter(|r| !r.is_qualitative())).unwrap_or(Ramp::Ember);
+                let mut next = classify_masked(r, bi, classes, method, ramp, &rl.style.mask);
+                if let (
+                    RasterRenderer::Classify {
+                        band: ob, breaks: obr, ramp: or, class_labels: old_labels, class_colors: old_colors, ..
+                    },
+                    RasterRenderer::Classify { band: nb, breaks: nbr, ramp: nr, class_labels, class_colors, .. },
+                ) = (&rl.style.renderer, &mut next)
+                    && ob == nb
+                    && obr == nbr
+                {
+                    *class_labels = old_labels.iter().filter(|&(k, _)| *k < nbr.len()).map(|(&k, v)| (k, v.clone())).collect();
+                    if or == nr {
+                        *class_colors = old_colors.iter().filter(|&(k, _)| *k < nbr.len()).map(|(&k, &v)| (k, v)).collect();
+                    }
+                }
+                next
             }
             "unique" | "uniquevalues" => {
                 if r.bands.get(bi).and_then(|b| b.stats.categories.as_ref()).is_none() {
                     return Err("Unique Values needs whole-number pixels with at most 256 distinct values".into());
                 }
-                unique_values(r, bi, ramp.unwrap_or(Ramp::Harbour))
+                let keep_ramp = matches!(rl.style.renderer, RasterRenderer::UniqueValues { .. }).then_some(cur_ramp).flatten();
+                let mut next = unique_values(r, bi, ramp.or(keep_ramp).unwrap_or(Ramp::Harbour));
+                if let (
+                    RasterRenderer::UniqueValues { band: ob, ramp: or, values: old_values, class_labels: old_labels },
+                    RasterRenderer::UniqueValues { band: nb, ramp: nr, values, class_labels },
+                ) = (&rl.style.renderer, &mut next)
+                    && ob == nb
+                {
+                    let old_colors: std::collections::HashMap<String, rustgis_map::Rgba> = if or == nr {
+                        old_values.iter().map(|(v, c)| (RasterRenderer::exact_value_key(*v), *c)).collect()
+                    } else {
+                        std::collections::HashMap::new()
+                    };
+                    for (v, c) in values.iter_mut() {
+                        let key = RasterRenderer::exact_value_key(*v);
+                        if let Some(&old_c) = old_colors.get(&key) {
+                            *c = old_c;
+                        }
+                        if let Some(label) = old_labels.get(&key) {
+                            class_labels.insert(key, label.clone());
+                        }
+                    }
+                }
+                next
             }
             "colormap" => {
-                if !matches!(r.color, raster::ColorHint::Palette(_)) {
+                let raster::ColorHint::Palette(palette) = &r.color else {
                     return Err("the raster has no colour table".into());
+                };
+                match &rl.style.renderer {
+                    RasterRenderer::Colormap { class_labels, class_colors } => RasterRenderer::Colormap {
+                        class_labels: class_labels.iter().filter(|&(k, _)| *k < palette.len()).map(|(&k, v)| (k, v.clone())).collect(),
+                        class_colors: class_colors.iter().filter(|&(k, _)| *k < palette.len()).map(|(&k, &v)| (k, v)).collect(),
+                    },
+                    _ => RasterRenderer::colormap(),
                 }
-                RasterRenderer::Colormap
             }
             "shadedrelief" | "hillshade" => {
                 // Left out, a Shaded Relief keeps its own shadows (and their softness), sky, fill
@@ -1940,7 +2245,10 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
             }
             other => return Err(format!("unknown raster symbology '{other}'")),
         };
-        if matches!(rl.style.renderer, RasterRenderer::Colormap | RasterRenderer::UniqueValues { .. } | RasterRenderer::Classify { .. }) {
+        if matches!(
+            rl.style.renderer,
+            RasterRenderer::Colormap { .. } | RasterRenderer::UniqueValues { .. } | RasterRenderer::Classify { .. }
+        ) {
             rl.style.stretch = Stretch::None;
         } else if rl.style.stretch == Stretch::None && r.data_type != "UInt8" {
             rl.style.stretch = Stretch::default();
@@ -2564,11 +2872,18 @@ fn mask(s: &mut Session, p: &Value) -> CmdResult {
         }
         // Class breaks worked out from the pixels shown are worked out again; breaks edited by
         // hand are kept.
-        if let RasterRenderer::Classify { band, method, ramp, breaks, classes } = &rl.style.renderer {
+        if let RasterRenderer::Classify { band, method, ramp, breaks, classes, class_labels, class_colors } = &rl.style.renderer {
             let n = if *classes > 0 { *classes } else { breaks.len().max(1) };
             let auto = classify_masked(r, *band, n, *method, ramp.clone(), &rl.style.mask);
             if matches!(&auto, RasterRenderer::Classify { breaks: b, .. } if b == breaks) {
-                rl.style.renderer = classify_masked(r, *band, n, *method, ramp.clone(), &m);
+                let mut next = classify_masked(r, *band, n, *method, ramp.clone(), &m);
+                if let RasterRenderer::Classify { breaks: nb, class_labels: nl, class_colors: nc, .. } = &mut next
+                    && nb == breaks
+                {
+                    *nl = class_labels.clone();
+                    *nc = class_colors.clone();
+                }
+                rl.style.renderer = next;
             }
         }
         rl.style.mask = m;
@@ -2697,9 +3012,29 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     }
     // No layer named or active, nor a tile layer picked: what to pick.
     if matches!(p.get("layer"), None | Some(Value::Null))
-        && let Some(why) = need_raster(s)
+        && let Some(why) = need_exportable(s)
     {
         return Err(why.replace("a raster layer", "a raster or tile layer"));
+    }
+    // An overview still being read, a preview's or a web address's, is waited for on the worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(layer) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).and_then(|l| l.raster.as_ref())
+        && layer.overview_reading()
+    {
+        // A preview's grid knows its bands now; a web address's are known once its overview lands.
+        let given = layer.drawing_grid().map(|grid| band(p, "band", grid)).transpose()?;
+        let params = p.clone();
+        let cog = b(p, "cog") == Some(true);
+        let download = s.download_room()?;
+        let mut layer = layer.clone();
+        return Ok(Box::new(move || {
+            let raster = layer.wait_for_overview()?;
+            let bi = match given {
+                Some(bi) => bi,
+                None => band(&params, "band", &raster)?,
+            };
+            export_pixels(&raster, bi.unwrap_or(0), cog, &path, download)
+        }));
     }
     let (id, r) = get(s, p)?;
     let bi = band(p, "band", &r)?.unwrap_or(0);
@@ -2714,19 +3049,28 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             Ok(super::exports::Wrote { download: held, ..wrote })
         }));
     }
-    if let Some(room) = download {
-        return Ok(Box::new(move || {
-            let (bytes, cog) = if cog {
-                let (bytes, info) = room.encode(&path, |limit| raster::cogwrite::write_with_info_within(&r, bi, limit))?;
-                (bytes, Some(info))
-            } else {
-                (room.encode(&path, |limit| raster::geotiff::write_within(&r, bi, limit))?, None)
-            };
-            let wrote = wrote_geotiff(&r, bi, &path, cog, "give \"band\" for another")?;
-            Ok(super::exports::Wrote { download: Some(Arc::new(bytes)), ..wrote })
-        }));
+    Ok(Box::new(move || export_pixels(&r, bi, cog, &path, download)))
+}
+
+fn export_pixels(
+    r: &Raster,
+    bi: usize,
+    cog: bool,
+    path: &str,
+    room: Option<super::exports::Room>,
+) -> Result<super::exports::Wrote, String> {
+    if let Some(room) = room {
+        let (bytes, cog) = if cog {
+            let (bytes, info) = room.encode(path, |limit| raster::cogwrite::write_with_info_within(r, bi, limit))?;
+            (bytes, Some(info))
+        } else {
+            (room.encode(path, |limit| raster::geotiff::write_within(r, bi, limit))?, None)
+        };
+        let wrote = wrote_geotiff(r, bi, path, cog, "give \"band\" for another")?;
+        Ok(super::exports::Wrote { download: Some(Arc::new(bytes)), ..wrote })
+    } else {
+        write_geotiff(r, bi, cog, path)
     }
-    Ok(Box::new(move || write_geotiff(&r, bi, cog, &path)))
 }
 
 /// The file layer `id` embeds, when a plain export of `r`'s band `bi` (or its colour bands) would
@@ -2901,6 +3245,23 @@ pub fn identify(s: &Session, lon: f64, lat: f64) -> Option<Value> {
     pixels_at(s, lon, lat, |_| true, true).into_iter().next().map(|(_, v)| v)
 }
 
+/// Whether an identify point is within a raster's grid. An opening COG may have a cached
+/// header before it has an overview. Identify can use that geometry without starting a read.
+pub(super) fn covers_point(layer: &rustgis_map::Layer, point: rustgis_geom::Coord) -> bool {
+    use crate::render::rustgis_tiles::cog;
+    let Some(raster) = layer.raster.as_ref() else { return false };
+    if let Some(grid) = raster.drawing_grid() {
+        return grid.pixel_at(point).is_some();
+    }
+    // The grid the map draws it with, kept on the layer once its header landed (made here if the
+    // map hasn't drawn it yet), found by the address the map reads it by. This reads only what is
+    // cached, so a command run anonymously finds it too; its pixel reads stay anonymous.
+    let Some(address) = crate::render::in_place_address(layer).filter(|_| raster.is_reading()) else { return false };
+    raster
+        .header_grid(|| cog::info_landed(&address).and_then(|info| cog::raster::display_grid(&address, &info, raster.scaled).ok()))
+        .is_some_and(|grid| grid.pixel_at(point).is_some())
+}
+
 /// The pixel values under a longitude/latitude point of each visible raster `keep` takes that has
 /// a value there, with the raster's index in the map's layers, the one drawn on top first (the
 /// map's drawing order, a higher depth priority above whatever the order); with `first`, the
@@ -2916,11 +3277,23 @@ pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::La
         rustgis_map::Drawn::Tile(_) => None,
     });
     let pixels = drawn.filter(|(_, l)| l.is_raster() && keep(l) && map.draws_at(l, scale)).filter_map(|(i, l)| {
-        let r = l.raster.as_ref()?.data.as_ref()?;
-        let (col, row) = r.pixel_at(c)?;
-        if l.raster.as_ref().is_some_and(|r| r.reads_in_place()) {
-            return Some((i, json!({"layer": l.name, "layerId": l.id, "raster": true, "pixelState": "pending"})));
+        let layer = l.raster.as_ref()?;
+        if layer.reads_in_place() {
+            if !covers_point(l, c) {
+                return None;
+            }
+            let mut pixel = json!({"layer": l.name, "layerId": l.id, "raster": true, "pixelState": "pending"});
+            if layer.is_reading() {
+                pixel["overviewPending"] = json!(true);
+            } else if layer.data.is_none() {
+                let reason = layer.error.as_deref().unwrap_or("the raster overview is unavailable. Use Reload Data");
+                pixel["pixelState"] = json!("failed");
+                pixel["pixelError"] = json!(reason);
+            }
+            return Some((i, pixel));
         }
+        let r = layer.data.as_ref()?;
+        let (col, row) = r.pixel_at(c)?;
         let vals: Vec<Option<f32>> = r
             .bands
             .iter()
@@ -2942,6 +3315,35 @@ pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::La
         Some((i, json!({"layer": l.name, "layerId": l.id, "raster": true, "attributes": attrs})))
     });
     if first { pixels.take(1).collect() } else { pixels.collect() }
+}
+
+/// Notices for visible in-place rasters whose overview failed or is unavailable before any header
+/// landed (so their extent is unknown and Identify cannot tell whether the point falls inside
+/// them). `above` lets topmost mode skip layers drawn below an already-found hit.
+pub(super) fn extent_unknown_notices(
+    s: &Session,
+    keep: impl Fn(&rustgis_map::Layer) -> bool,
+    above: impl Fn(usize) -> bool,
+) -> Vec<String> {
+    let scale = s.scale();
+    let map = s.map();
+    map.draw_order()
+        .into_iter()
+        .filter_map(|d| match d {
+            rustgis_map::Drawn::Layer(i) => Some((i, map.layers.get(i)?)),
+            rustgis_map::Drawn::Tile(_) => None,
+        })
+        .filter(|(i, l)| l.is_raster() && keep(l) && map.draws_at(l, scale) && above(*i))
+        .filter_map(|(_, l)| {
+            let layer = l.raster.as_ref()?;
+            if layer.reads_in_place() && layer.data.is_none() && !layer.is_reading() && layer.drawing_grid().is_none() {
+                let reason = layer.error.as_deref().unwrap_or("its overview is unavailable");
+                Some(format!("{}: {reason}; its extent is unknown, so Identify skipped it", l.name))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Binds the primary raster and optional actual like raster without copying pixel data.
@@ -3121,6 +3523,269 @@ mod tests {
         assert_eq!(stored.counts(), raster::ScaleCounts::default());
     }
 
+    /// Holds a preview's whole-overview worker at its first look at Cancel until the test sends
+    /// on the channel ([`Pause::new`]), so the test acts while the overview is still being read.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Pause {
+        caller: std::thread::ThreadId,
+        ready: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Pause {
+        /// The probe to install around the read, and the sender that releases the worker.
+        fn new() -> (Arc<Pause>, std::sync::mpsc::Sender<()>) {
+            let (release, ready) = std::sync::mpsc::channel();
+            (Arc::new(Pause { caller: std::thread::current().id(), ready: std::sync::Mutex::new(Some(ready)) }), release)
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    impl rustgis_data::progress::Probe for Pause {
+        fn cancelled(&self) -> bool {
+            if std::thread::current().id() == self.caller {
+                return false;
+            }
+            let ready = self.ready.lock().unwrap().take();
+            // test-wait: the test releases the hold once it has acted.
+            ready.is_some_and(|ready| ready.recv_timeout(std::time::Duration::from_secs(30)).is_err())
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_preview_draws_before_the_overview_and_refuses_value_reads() {
+        use crate::cmd::reads;
+        use crate::render::rustgis_tiles::cog;
+
+        let path = std::env::temp_dir().join(format!("rustgis-open-preview-{}.tif", std::process::id()));
+        let name = path.to_str().unwrap();
+        std::fs::write(&path, raster::cog::example(32, 16)).unwrap();
+        let mut s = Session::new(crate::Project::default());
+        s.in_place_wait = false;
+        let p = json!({"path": name, "qgisStyle": false});
+        let work = reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+        let control = rustgis_analysis::control::Control::stoppable();
+        let read = HELD_WHOLE.with(|limit| {
+            let before = limit.replace(Some(1));
+            let read = work.run(&control);
+            limit.set(before);
+            read.unwrap()
+        });
+        // Keep the whole-overview worker paused while the real map renderer fetches tiles.
+        let (probe, release) = Pause::new();
+        let guard = rustgis_data::progress::install(Some(probe));
+        let answer = reads::read_land(&mut s, read).unwrap();
+        drop(guard);
+        assert_eq!(answer["pending"], true);
+        let id = answer["layer"].as_u64().unwrap() as u32;
+        let l = s.map().layer(id).unwrap();
+        let rl = l.raster.as_ref().unwrap();
+        let layer_name = l.name.clone();
+        assert!(rl.is_reading());
+        assert!(rl.data.is_none());
+        let bounds = l.extent();
+        assert!(!bounds.is_empty());
+        let (lon, lat) = ((bounds.min_x + bounds.max_x) / 2.0, (bounds.min_y + bounds.max_y) / 2.0);
+        let point = json!({"lon": lon, "lat": lat, "mode": "topmost"});
+        let pending = s.run("identify", &point).unwrap();
+        assert_eq!(pending["pixelState"], "pending");
+        assert_eq!(pending["overviewPending"], true);
+        assert!(pending.get("attributes").is_none());
+        let spectral = s.run("raster.spectral", &json!({"layer": id, "lon": lon, "lat": lat})).unwrap_err();
+        assert!(spectral.contains(OVERVIEW_PENDING), "{spectral}");
+        let batch = s.run("gp.batch", &json!({"tool": "checkDem", "inputs": [layer_name]})).unwrap_err();
+        assert!(batch.contains(OVERVIEW_PENDING), "{batch}");
+        s.map_mut().editing.settings.elevation = rustgis_map::design::Elevation::Surface(layer_name);
+        let edit = s.run("edit.addPoint", &json!({"x": lon, "y": lat, "newLayer": true})).unwrap_err();
+        assert!(edit.contains(OVERVIEW_PENDING), "{edit}");
+        assert_preview_tiles(&mut s);
+        let rl = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+        assert!(rl.data.is_none());
+        release.send(()).unwrap();
+        let held = rl.wait_for_overview().unwrap();
+        assert_eq!((held.width, held.height), (32, 32));
+        assert_eq!(held.extent(), bounds);
+        let full = cog::point_from_file_blocking(name.to_string(), rustgis_geom::Coord::new(lon, lat)).unwrap().unwrap();
+        let result = s.run("identify", &point).unwrap();
+        assert_eq!(result["pixelState"], "value");
+        assert_eq!(result["attributes"]["Band 1"], json!(pixel_text(full.values[0].unwrap())));
+        s.run("edit.undo", &Value::Null).unwrap();
+        assert!(s.map().layer(id).is_none());
+        for wait in [false, true] {
+            s.in_place_wait = wait;
+            let answer = HELD_WHOLE.with(|limit| {
+                let before = limit.replace(Some(1));
+                let answer = s.run("layer.addData", &p);
+                limit.set(before);
+                answer.unwrap()
+            });
+            if wait {
+                assert_eq!((answer["width"].as_u64(), answer["height"].as_u64()), (Some(32), Some(32)));
+                assert!(answer.get("pending").is_none());
+            } else {
+                assert_eq!(answer["pending"], true);
+                assert!(answer["width"].is_null() && answer["height"].is_null());
+                let id = answer["layer"].as_u64().unwrap() as u32;
+                s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().wait_for_overview().unwrap();
+            }
+            s.run("edit.undo", &Value::Null).unwrap();
+        }
+        cog::forget_local_file(name);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_preview_tiles(s: &mut Session) {
+        let view = crate::render::View { width: 160.0, height: 160.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+        assert_preview_pixels(s, &view, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_preview_pixels(s: &mut Session, view: &crate::render::View, at: Option<(u32, u32)>) {
+        use crate::render::rustgis_tiles::cache;
+        let mut empty = s.map().clone();
+        empty.layers.clear();
+        let blank = crate::render::render(&mut empty, view).unwrap();
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let generation = cache::generation();
+            let frame = crate::render::render(s.map_mut(), view).unwrap();
+            let draws = match at {
+                Some((x, y)) => frame.pixmap.pixel(x, y) != blank.pixmap.pixel(x, y),
+                None => frame.pixmap.data() != blank.pixmap.data(),
+            };
+            if draws {
+                break;
+            }
+            assert!(frame.tile_errors.is_empty() && web_time::Instant::now() < deadline, "{:?}", frame.tile_errors);
+            // test-wait: tile fetches wake the cache generation; the timeout bounds the retry.
+            cache::wait_for_news(generation, std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_preview_keeps_drawing_tiles_after_overview_cancel_or_failure() {
+        use crate::render::rustgis_tiles::cog;
+
+        for (cancel, expected) in [(true, "overview was cancelled"), (false, "test overview error")] {
+            let path = std::env::temp_dir().join(format!("rustgis-preview-{cancel}-{}.tif", std::process::id()));
+            let name = path.to_str().unwrap();
+            // With 32 × 32 visible tiles, the corner is outside the opening's central crop.
+            let spec = raster::cog::Example { size: if cancel { 512 } else { 32 }, tile: 16, no_overviews: true, ..Default::default() };
+            std::fs::write(&path, raster::cog::example_with(&spec)).unwrap();
+            let info = cog::info_blocking(name).unwrap();
+            let grid = cog::raster::display_grid(name, &info, true).unwrap();
+            let bounds = grid.extent();
+            let c = bounds.center();
+            let mut finish = None;
+            let layer = RasterLayer::opening_tiled(name.to_string(), grid, true, |done| finish = Some(done));
+            let mut s = Session::new(crate::Project::default());
+            s.view_size = (640.0, 640.0);
+            let added = add_file_raster(&mut s, "preview", layer, Some(true), None).unwrap();
+            let id = added["layer"].as_u64().unwrap() as u32;
+            let view = crate::render::View { width: 640.0, height: 640.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+            assert_preview_pixels(&mut s, &view, None);
+            if cancel {
+                s.map().layer(id).unwrap().raster.as_ref().unwrap().cancel_overview();
+            }
+            finish.unwrap()(Err("test overview error".into()));
+            s.notice_landed_rasters();
+            let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+            assert!(rl.data.is_none() && !rl.is_reading() && rl.overview_progress().is_none());
+            assert!(rl.error.as_deref().unwrap().contains(expected));
+            let result = s.run("identify", &json!({"lon":c.x,"lat":c.y,"mode":"topmost","defer":true})).unwrap();
+            assert_eq!(result["pixelState"], "failed");
+            assert!(result["pixelError"].as_str().unwrap().contains(expected));
+            let corner = rustgis_geom::Coord::new(bounds.min_x + bounds.width() * 0.08, bounds.max_y - bounds.height() * 0.08);
+            let (x, y) = view.camera.to_screen(s.map().to_map(corner).unwrap(), view.width, view.height);
+            assert_preview_pixels(&mut s, &view, cancel.then_some((x as u32, y as u32)));
+            cog::forget_local_file(name);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// A remote COG whose overview failed before any header landed has no extent for Identify to
+    /// test, so Identify emits a notice explaining why it skipped the layer instead of staying silent.
+    #[test]
+    fn identify_notifies_when_remote_cog_failed_without_extent() {
+        let mut s = Session::new(crate::Project::default());
+        let mut layer = RasterLayer::unread_in_place("https://failed-cog.invalid/dem.tif");
+        layer.error = Some("remote overview failed".into());
+        assert!(layer.data.is_none() && !layer.is_reading() && layer.drawing_grid().is_none());
+        s.map_mut().add_raster("remote", layer);
+        let result = s.run("identify", &json!({"lon": 0.0, "lat": 0.0, "mode": "topmost", "defer": true})).unwrap();
+        assert!(result.is_null(), "{result}");
+        assert!(
+            s.notices
+                .iter()
+                .any(|n| n.text.contains("remote") && n.text.contains("remote overview failed") && n.text.contains("extent is unknown")),
+            "{:?}",
+            s.notices
+        );
+    }
+
+    /// A preview whose overview is cancelled says what reading its header lost (here a sidecar's
+    /// transform over the file's own, coded) and the scale it applied, once; one whose overview
+    /// lands says them once too.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancelled_preview_says_its_header_losses_once() {
+        use crate::cmd::reads;
+        use crate::render::rustgis_tiles::cog;
+        use rustgis_data::loss::LossCode;
+
+        let path = std::env::temp_dir().join(format!("rustgis-preview-loss-{}.tif", std::process::id()));
+        let name = path.to_str().unwrap();
+        let sidecar = raster::pam::sidecar_paths(&path).remove(0);
+        std::fs::write(&path, raster::cog::example(32, 16)).unwrap();
+        let pam = r#"<PAMDataset><GeoTransform>10, 0.01, 0, 46, 0, -0.01</GeoTransform><PAMRasterBand band="1"><Scale>2</Scale></PAMRasterBand></PAMDataset>"#;
+        std::fs::write(&sidecar, pam).unwrap();
+        let mut s = Session::new(crate::Project::default());
+        s.in_place_wait = false;
+        let p = json!({"path": name, "qgisStyle": false, "scaled": true});
+        for cancel in [true, false] {
+            let work = reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+            let read = HELD_WHOLE.with(|limit| {
+                let before = limit.replace(Some(1));
+                let read = work.run(&rustgis_analysis::control::Control::stoppable());
+                limit.set(before);
+                read.unwrap()
+            });
+            let mark = s.notice_mark();
+            // The worker waits until Cancel is pressed, so the overview can't land first.
+            let (probe, release) = Pause::new();
+            let guard = rustgis_data::progress::install(Some(probe));
+            let answer = reads::read_land(&mut s, read).unwrap();
+            drop(guard);
+            assert_eq!(answer["pending"], true);
+            let id = answer["layer"].as_u64().unwrap() as u32;
+            let rl = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+            assert!(rl.is_reading());
+            if cancel {
+                rl.cancel_overview();
+            }
+            release.send(()).unwrap();
+            if cancel {
+                let error = rl.wait_for_overview().unwrap_err();
+                assert!(error.contains("cancelled"), "{error}");
+            } else {
+                rl.wait_for_overview().unwrap();
+            }
+            s.notice_landed_rasters();
+            s.notice_landed_rasters();
+            let replaced = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedGeoreference)).count();
+            assert_eq!(replaced, 1, "cancelled {cancel}: {:?}", s.notices_since(mark));
+            let scaled = s.notices_since(mark).iter().filter(|n| n.text.contains("band 1 scaled by 2")).count();
+            assert_eq!(scaled, 1, "cancelled {cancel}: {:?}", s.notices_since(mark));
+            s.run("edit.undo", &Value::Null).unwrap();
+        }
+        cog::forget_local_file(name);
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn adding_pam_geotiff_twice_shares_a_snapshot_until_the_sidecar_changes() {
@@ -3147,17 +3812,17 @@ mod tests {
                 assert!(layer.reads_in_place());
                 assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Height");
             }
-            let pending = read_raster_as(name, None, false, true).unwrap();
+            let pending = read_raster_as(name, None, false, true, None).unwrap();
             let RasterAdmission::Tiled(pending_header) = &pending.admission else { panic!("expected the in-place header") };
             let kept = cog::info_landed(name).unwrap();
             assert!(Arc::ptr_eq(pending_header, &kept), "adding a second layer must retain the shared header");
             write_pam("Revised elevation");
-            let next = read_raster_as(name, None, false, true).unwrap();
+            let next = read_raster_as(name, None, false, true, None).unwrap();
             assert_eq!(next.raster.bands[0].name, "Revised elevation");
             assert!(kept.version().check().is_err());
-            assert!(add_path_read(&mut session, name, None, None, false, None, Ok(pending), true).is_err());
+            assert!(add_path_read(&mut session, name, None, (None, false, None), None, Ok(pending), true).is_err());
             assert_eq!(session.map().layers.len(), 2, "a stale read-ahead result must not add a layer");
-            add_path_read(&mut session, name, None, None, false, None, Ok(next), true).unwrap();
+            add_path_read(&mut session, name, None, (None, false, None), None, Ok(next), true).unwrap();
             assert_eq!(session.map().layers.len(), 3);
             let reopened = session.map_mut().layer_mut(first).unwrap().raster.as_mut().unwrap();
             reopened.reload().unwrap();
@@ -3190,7 +3855,7 @@ mod tests {
         let name = path.to_str().unwrap();
         let result = HELD_WHOLE.with(|limit| {
             let before = limit.replace(Some(1));
-            let read = read_raster_as(name, None, false, false);
+            let read = read_raster_as(name, None, false, false, None);
             limit.set(before);
             read
         });
@@ -3223,7 +3888,7 @@ mod tests {
             let mark = session.notice_mark();
             let has_reason = reason.is_some();
             let read = ReadRaster { raster: raster.clone(), admission: RasterAdmission::Held(reason) };
-            let result = add_path_read(&mut session, "height.tif", None, None, false, None, Ok(read), false).unwrap();
+            let result = add_path_read(&mut session, "height.tif", None, (None, false, None), None, Ok(read), false).unwrap();
             let notices = session.notices_since(mark);
             assert_eq!(notices.len(), 1, "{notices:?}");
             let notice = &notices[0];
@@ -3261,7 +3926,7 @@ mod tests {
             let mut session = Session::new(crate::Project::default());
             let mark = session.notice_mark();
             let read = ReadRaster { raster, admission: RasterAdmission::Held(None) };
-            add_path_read(&mut session, "aeti.tif", None, None, false, None, Ok(read), false).unwrap();
+            add_path_read(&mut session, "aeti.tif", None, (None, false, None), None, Ok(read), false).unwrap();
             let rounded: Vec<_> = session.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::ChangedRounded)).collect();
             assert_eq!(rounded.len(), usize::from(marked), "{rounded:?}");
             assert!(rounded.iter().all(|n| n.text.contains("some values of band(s) 1 rounded")), "{rounded:?}");

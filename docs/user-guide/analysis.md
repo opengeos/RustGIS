@@ -861,6 +861,10 @@ Geostatistical Wizard refuses an extent past them however it was set (one saved 
 project, for example), asking to set it again. A layer whose coordinates don't match its system,
 such as metres read as degrees, can give one too, and its points land in the wrong place wherever
 they are converted: fix its system with Define Projection, then set the environment's extent again.
+In a raster made in degrees, IDW Interpolation, Ordinary Kriging and the Wizard also refuse points
+past a latitude of ±90 or a longitude of ±360, whether an extent is given or the grid is to be made
+around the points. The error counts them and names Define Projection, to give
+the layer the system its coordinates are in; when only some points are wrong, fix those.
 
 **Ordinary Kriging** (`kriging`) estimates both a value and its uncertainty. Set `input` and a
 numeric `field`, then choose a `model`: **Spherical** (default), **Exponential** or **Gaussian**.
@@ -881,6 +885,25 @@ boundary; they are kept unchanged. Check these features before using the result 
 index, where a tiny sliver can make an apparently empty page. A genuine small piece of a very
 large input can also trigger this notice. Pieces at or above the ratio give no sliver notice,
 and empty intersections are still left out.
+
+Clip writes polygon features with their own vertices where it can, so that a border a clipped
+feature shares with a neighbour the clip leaves whole is usually still the neighbour's, vertex for
+vertex. A feature it keeps whole (wholly inside a mask and clear of its edges, valid, and of up to
+10,000 vertices) is written as the layer has it, its rings only closed and wound as the overlay winds
+them; one of several polygons, which are unioned first, gets its vertices back as below. A feature a clip edge crosses is cut by the boolean
+overlay, which rounds coordinates to a fine grid (about a billionth of the size of the feature and
+its masks together) and leaves out vertices in the middle of straight edges; Clip puts back each of
+the feature's vertices the overlay moved by no more than half a step of that grid (a step, for a
+feature of several polygons) and, next to those, the ones it left out along the edges it kept. A
+vertex put back on a mask's edge can be up to that half step outside the mask, as far as the
+overlay's own rounding moves one (a step, for a feature of several polygons). The new vertices, where a clip edge crosses the feature, are where
+the overlay put them (unless one is within half a step of one of the feature's own), and a straight
+stretch between two of them doesn't get back the vertices left out of it. Where the clip crosses
+both neighbours, the vertex where it crosses their border is worked out for each one and can differ
+between them by up to a step of the grid. An output feature that putting the vertices back would
+leave with a vertex twice in a ring, a ring's area gone or turned over, or (for an output feature of
+up to 10,000 vertices in all its parts) anything else Check Geometry would find, is written as the
+overlay gave it, and Clip says how many output features were (`changed.overlay-grid`).
 
 **Erase** (`erase`) removes from `input` features (points, lines or polygons) their parts inside
 the `erase` polygons. An erase polygon's edge counts as inside it, as for Clip, so a point on the
@@ -1692,6 +1715,13 @@ list syntax, and check the tool's own help for what a weight field left blank me
 - Raster inputs are passed as their own files; vector layers (or their selection) are written
   in the first raster input's coordinate system, or, with no raster input, the UTM zone around
   the data. The latter uses metres; data spanning more than 40° of longitude stays in degrees.
+- The runner writes vector outputs as GeoJSON, usually in WGS 84 longitude/latitude.
+  **Reproject Vector**'s output is then held in the system you asked for (its EPSG code, or an ESRI
+  code EPSG lacks, as the coordinate system boxes read a number), so it exports in that system by
+  default, with a `.prj` that says it. Where RustGIS doesn't know the code, or a place can't be
+  held in it (Web Mercator past 85.05°), the layer stays in longitude/latitude, and a
+  [`dropped.crs-name`](loss-codes.md#dropped.crs-name) notice says so; export it with a `crs` to
+  write it in another system.
 - Tools that take several layers (a composite's bands, a mosaic's tiles) list them in order:
   **Add** picks a layer, and ▲ ▼ change its place (the order of the bands, for a composite). From
   the command line, name them separated by `;`: `"inputs":"red;green;blue"`. In the desktop app

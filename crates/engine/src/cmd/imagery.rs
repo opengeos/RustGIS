@@ -143,7 +143,8 @@ pub fn commands() -> Vec<C> {
 fn raster_named(input: &impl super::InputSource, n: &str) -> Result<Arc<Raster>, String> {
     let context = input.input_context();
     let s = &context;
-    s.map().layer_by_name(n).and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).ok_or_else(|| format!("no raster layer '{n}'"))
+    let layer = s.map().layer_by_name(n).and_then(|l| l.raster.as_ref());
+    super::raster::pixels_of(layer, n, || format!("no raster layer '{n}'"))
 }
 
 pub(crate) fn raster(s: &Session, p: &Value) -> Result<Arc<Raster>, String> {
@@ -1771,6 +1772,7 @@ pub(crate) fn supervised_work(s: &Session, p: &Value) -> Result<super::workflows
                 band: 0,
                 ramp: ramp.clone(),
                 values: taken.into_iter().take(n).enumerate().map(|(i, v)| (v, ramp.pick(i, n))).collect(),
+                class_labels: Default::default(),
             };
             let made = super::workflows::also(made, Box::new(move |s: &mut Session, _: &mut Value| unread.say(s)));
             Ok(made.with_extra(json!({"classes": legend})))
