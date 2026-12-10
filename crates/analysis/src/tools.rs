@@ -2771,9 +2771,9 @@ fn overlay_scratch(
             } else {
                 0
             };
-            // A cut polygon gets its own vertices back (#4158), and those of the zones `written`
-            // writes too (Union's, Symmetrical Difference's and Update's), from a copy of them all,
-            // as the layer has them.
+            // A cut polygon or line gets its own vertices back (#4158), and a polygon those of the
+            // zones `written` writes too (Union's, Symmetrical Difference's and Update's), from a
+            // copy of them all, as the layer has them.
             let others = written.map_or(0, |w| {
                 hits.iter().filter_map(|&i| w.features.geometry(zones.get(i)?.row)).fold(0usize, |n, g| n.saturating_add(coord_bytes(g)))
             });
@@ -3352,13 +3352,13 @@ impl Overlay {
 
 /// A feature cut by overlay zones: its part in each zone it overlaps, with the zone's index, in
 /// zone order; and, when `outside` is set, its part outside them all. Parts that only touch are
-/// left out. A feature no zone overlaps is its own part outside, coordinates untouched; one that
-/// is cut comes out rebuilt, its overlapping parts unioned (see [`dissolved`]), a polygon's own
-/// vertices put back ([`cut_part`]) in the parts outside and, when `inside` is set, the parts in
-/// zones (without it, those are only found, as the overlay gives them); and those of the zones
-/// that cut each part when `written`, the layer they come from, writes them too ([`with_zones`]),
-/// so the parts meet that layer's where its vertices are. Each part says whether it is as the
-/// overlay gave it instead.
+/// left out. A feature no zone overlaps is its own part outside, coordinates untouched; one that is
+/// cut comes out rebuilt, its overlapping parts unioned (see [`dissolved`]), a polygon's or a
+/// line's own vertices put back ([`cut_part`]) in the parts outside and, when `inside` is set, the
+/// parts in zones (without it, those are only found, as the overlay gives them); and those of the
+/// zones that cut each part when `written`, the layer they come from, writes them too
+/// ([`with_zones`]), so the parts meet that layer's where its vertices are. Each part says whether
+/// it is as the overlay gave it instead.
 fn cut(
     g: &Geometry,
     zones: &[Zone],
@@ -3408,9 +3408,10 @@ fn meeting(g: &Geometry, ext: &Extent, zones: &[Zone], (index, at_poles): (&Exte
 /// something; `outside` makes none, so it tests each zone with a predicate. `whole` is the feature
 /// as [`dissolved`] gives it. With no zone, the feature as it is, coordinates untouched; with one,
 /// cut by that zone itself (a union would move its edges by a rounding error, and a line along one
-/// could come out on both sides of it); with several, by their union. A cut polygon gets its own
-/// vertices back ([`cut_part`]), `own`'s: the feature's, with those of the zones that cut it when
-/// the tool writes them too ([`with_zones`]); and whether it is instead as the overlay gave it.
+/// could come out on both sides of it); with several, by their union. A cut polygon or line gets
+/// its own vertices back ([`cut_part`]), `own`'s: the feature's, with those of the zones that cut
+/// it when the tool writes them too ([`with_zones`]); and whether it is instead as the overlay gave
+/// it.
 fn rest_outside(g: &Geometry, whole: &Geometry, hit: &[&Zone], own: &Geometry) -> Option<(Geometry, bool)> {
     match hit {
         [] => Some((g.clone(), false)),
@@ -3441,12 +3442,12 @@ fn polygon_zone_hits<'a>(near: Vec<&'a Zone>, whole: &geo::Geometry<f64>, polygo
     }
 }
 
-/// A feature's part outside every zone, as [`part`] gives it, for tools that keep only that
-/// (Erase, Update): it is cut once, by the zones that cut it (that zone itself, so its edges stay
-/// exactly where they are, or their union), without [`cut`]'s part in each zone. Only zones whose
-/// extent meets the feature's are tested. A feature no zone cuts is kept as it is, coordinates
-/// untouched: a polygon that at most touches them, a line or point that doesn't meet them. A cut
-/// polygon gets its own vertices back, and the zones' when `written` writes them whole
+/// A feature's part outside every zone, as [`part`] gives it, for tools that keep only that (Erase,
+/// Update): it is cut once, by the zones that cut it (that zone itself, so its edges stay exactly
+/// where they are, or their union), without [`cut`]'s part in each zone. Only zones whose extent
+/// meets the feature's are tested. A feature no zone cuts is kept as it is, coordinates untouched:
+/// a polygon that at most touches them, a line or point that doesn't meet them. A cut polygon or
+/// line gets its own vertices back, and a polygon the zones' when `written` writes them whole
 /// ([`rest_outside`]), and says whether it is instead as the overlay gave it.
 fn outside(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles), written: Option<&Dataset>) -> Option<(Geometry, bool)> {
     if polygon_not_finite(g) {
@@ -18030,8 +18031,8 @@ mod tests {
         assert!(at.iter().all(|&v| v == corner), "{at:?}");
     }
 
-    /// The overlay tools and Split charge a thread for putting a cut polygon's vertices back, as Clip
-    /// does, and only for a polygon; Update for its update polygons' vertices too.
+    /// The overlay tools and Split charge a thread for putting a cut polygon's or line's vertices
+    /// back, as Clip does, and not for a point; Update for its update polygons' vertices too.
     #[test]
     fn overlay_tools_charge_putting_vertices_back_to_polygons() {
         assert_eq!(putting_back_bytes(0), 0);
