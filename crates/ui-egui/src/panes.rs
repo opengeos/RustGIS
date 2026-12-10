@@ -112,9 +112,15 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         });
         app.ui.pane_rects[1] = Some(pane.response.rect);
     }
-    // Here rather than in the Symbology and Labeling panes, so a drag still finishes if the pane
-    // closes meanwhile; and after the panes, so a change the picker reports as the pointer is let
-    // go joins the drag instead of running a command of its own.
+    finish_drags(app, ui);
+}
+
+/// Ends the colour and label-size drags whose pointer is let go. Here rather than in the Symbology
+/// and Labeling panes, so a drag still finishes if the pane closes meanwhile; and after the panes,
+/// so a change the picker reports as the pointer is let go joins the drag instead of running a
+/// command of its own. A pane in a system window of its own calls this after it too (#4084): each
+/// drag is ended with the input of the window it began in.
+pub(crate) fn finish_drags(app: &mut RustGisApp, ui: &Ui) {
     finish_class_color_drag(app, ui);
     crate::labelpane::finish_color_drag(app, ui);
     crate::ribbon::finish_label_size_drag(app, ui);
@@ -5883,15 +5889,16 @@ struct ClassColorDrag {
     layer: u32,
     params: Value,
     before: Renderer,
+    /// The window the drag is in, whose input says when it is let go (#4084).
+    viewport: egui::ViewportId,
 }
 
 fn finish_class_color_drag(app: &mut RustGisApp, ui: &Ui) {
-    // Still dragging: the pointer is down and the window has focus (a release outside a window
-    // that lost focus may never arrive).
-    if ui.input(|i| i.pointer.primary_down() && i.focused) {
+    let key = egui::Id::unique(CLASS_COLOR_DRAG);
+    let Some(viewport) = ui.data(|d| d.get_temp::<ClassColorDrag>(key)).map(|d| d.viewport) else { return };
+    if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
-    let key = egui::Id::unique(CLASS_COLOR_DRAG);
     let Some(drag) = ui.data_mut(|d| {
         let drag = d.get_temp::<ClassColorDrag>(key);
         d.remove::<ClassColorDrag>(key);
@@ -6123,7 +6130,8 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                                     layer.renderer.set_class_style(class_ref, &ClassStyle { color: Some(color), ..Default::default() }, g);
                             }
                             app.session.revision = app.session.revision.wrapping_add(1);
-                            ui.data_mut(|d| d.insert_temp(key, ClassColorDrag { layer: l.id, params, before }));
+                            let viewport = ui.ctx().viewport_id();
+                            ui.data_mut(|d| d.insert_temp(key, ClassColorDrag { layer: l.id, params, before, viewport }));
                         } else {
                             run_class_style(app, params);
                         }

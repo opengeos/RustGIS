@@ -6141,6 +6141,8 @@ struct LabelSizeDrag {
     before: f32,
     // Keep the widget's precision for command recording; layer storage is f32.
     size: f64,
+    /// The window the drag is in, whose input says when it is let go (#4084).
+    viewport: egui::ViewportId,
 }
 
 /// Retains the starting size, layer and class while applying each frame's preview.
@@ -6155,7 +6157,8 @@ fn label_size_drag(app: &mut RustGisApp, ui: &Ui, layer: &rustgis_engine::map::L
         }
         None => c.it.size,
     };
-    ui.data_mut(|d| d.insert_temp(key, LabelSizeDrag { layer: layer.id, class: c.name.map(String::from), before, size }));
+    let viewport = ui.ctx().viewport_id();
+    ui.data_mut(|d| d.insert_temp(key, LabelSizeDrag { layer: layer.id, class: c.name.map(String::from), before, size, viewport }));
     if let Some(k) = app.session.map_mut().layer_mut(layer.id).and_then(|l| crate::labelpane::class_mut(&mut l.labels, c.name)) {
         k.size = size as f32;
     }
@@ -6164,10 +6167,12 @@ fn label_size_drag(app: &mut RustGisApp, ui: &Ui, layer: &rustgis_engine::map::L
 
 /// Called after the panes even if selection is cleared or the ribbon is hidden mid-gesture.
 pub(crate) fn finish_label_size_drag(app: &mut RustGisApp, ui: &Ui) {
-    if ui.input(|i| i.pointer.primary_down() && i.focused) {
+    let key = egui::Id::unique("ribbon_label_size_drag");
+    let Some(viewport) = ui.data(|d| d.get_temp::<LabelSizeDrag>(key)).map(|d| d.viewport) else { return };
+    if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
-    if let Some(drag) = ui.data_mut(|d| d.remove_temp::<LabelSizeDrag>(egui::Id::unique("ribbon_label_size_drag"))) {
+    if let Some(drag) = ui.data_mut(|d| d.remove_temp::<LabelSizeDrag>(key)) {
         apply_label_size_drag(app, drag);
     }
 }
