@@ -5434,7 +5434,8 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let why = left_out.why();
     let (crs, crs_note) = raster_crs_in(ds, inp.work_crs(), inp.project_crs(), p, "IDW Interpolation")?;
     let (pts, beyond_note) = points_from(inp.work_crs(), crs, pts)?;
-    points_held_in_degrees(crs, &pts, &ds.name)?;
+    // Refused, it says what was left out too, as the error for too few points does.
+    points_held_in_degrees(crs, &pts, &ds.name).map_err(|e| with_note(with_note(e, beyond_note.as_deref()), why.as_deref()))?;
     // Too few points to go on: the error says what was left out of them.
     if pts.len() < 2 {
         return Err(with_note(
@@ -5627,7 +5628,8 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     let why = left_out.why();
     let (crs, crs_note) = raster_crs_in(ds, inp.work_crs(), inp.project_crs(), p, "Ordinary Kriging")?;
     let (raw_pts, beyond_note) = points_from(inp.work_crs(), crs, raw_pts)?;
-    points_held_in_degrees(crs, &raw_pts, &ds.name)?;
+    // Refused, it says what was left out too, as the error for too few points does.
+    points_held_in_degrees(crs, &raw_pts, &ds.name).map_err(|e| with_note(with_note(e, beyond_note.as_deref()), why.as_deref()))?;
     // Points at the same place as one, so the kriging matrix isn't singular.
     let pts = merge_coincident(raw_pts)?;
     if pts.len() < 2 {
@@ -13469,6 +13471,12 @@ mod tests {
             layer("past", Some(Crs::LonLat), &[(-47.0, -20.0, 1.0), (-42.0, 90.5, 2.0), (-45.0, -18.0, 3.0), (-42.0, -17.0, 4.0)]),
             layer("edges", Some(Crs::LonLat), &[(0.0, -90.0, 1.0), (360.0, 90.0, 2.0), (180.0, 0.0, 3.0)]),
             // Past in longitude only, either way, and past the south pole.
+            // The issue's points with a feature whose value isn't a number.
+            ("mixed".to_string(), {
+                let (_, mut ds) = layer("mixed", Some(Crs::LonLat), &metres);
+                ds.push(Some(Geometry::Point(Coord::new(5_400_000.0, 7_500_000.0))), vec![Value::Null]);
+                ds
+            }),
             layer(
                 "sides",
                 Some(Crs::LonLat),
@@ -13496,6 +13504,10 @@ mod tests {
             assert_eq!(crate::run(tool, &m, &p).err(), Some(refusal(1, 4, "past")), "{tool}: past");
             let p = serde_json::json!({"input": "sides", "field": "v", "pixelSize": 1});
             assert_eq!(crate::run(tool, &m, &p).err(), Some(refusal(3, 6, "sides")), "{tool}: sides");
+            // What else was left out is said with it, as for too few points.
+            let p = serde_json::json!({"input": "mixed", "field": "v", "pixelSize": 10000});
+            let want = format!("{} (1 whose value isn't a number left out)", refusal(3, 3, "mixed"));
+            assert_eq!(crate::run(tool, &m, &p).err(), Some(want), "{tool}: mixed");
             // Points in degrees still make their grid around them, with nothing said.
             let p = serde_json::json!({"input": "edges", "field": "v", "pixelSize": 10});
             let r = crate::run(tool, &m, &p).unwrap_or_else(|e| panic!("{tool}: edges: {e}"));
