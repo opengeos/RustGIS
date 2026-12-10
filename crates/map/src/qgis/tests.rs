@@ -4875,6 +4875,21 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     let s = read_style(&qml("marker", &many), "Towns", &mut report).unwrap();
     let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
     assert_eq!((sym.fill, sym.size < 10.0), (Rgba::new(0, 0, 0, 255), true), "{sym:?}");
+    // Nor do its data-defined settings: its angle from a field turns none of the kept marks,
+    // where the same angle on a kept layer turns them.
+    let angled = |pass: u8| {
+        marker(pass, "255,0,0,255", 9.0).replace(
+            "</Option></layer>",
+            r#"</Option><data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties"><Option type="Map" name="angle"><Option value="true" type="bool" name="active"/><Option value="&quot;rot&quot;" type="QString" name="expression"/><Option value="3" type="int" name="type"/></Option></Option><Option value="collection" type="QString" name="type"/></Option></data_defined_properties></layer>"#,
+        )
+    };
+    let below = |n: usize| (0..n).map(|i| marker(i as u8, "0,0,0,255", 2.0)).collect::<String>();
+    let turned = |s: &Style| matches!(s.marker_rotation, Some(Some(_))) || s.symbol_by.as_ref().is_some_and(|b| b.angle.is_some());
+    let max = crate::symbology::MAX_STROKES;
+    let t = read_style(&qml("marker", &format!("{}{}", below(max), angled(16))), "Towns", &mut Report::default()).unwrap();
+    assert!(!turned(&t), "{:?} {:?}", t.marker_rotation, t.symbol_by);
+    let t = read_style(&qml("marker", &format!("{}{}", below(max - 1), angled(15))), "Towns", &mut Report::default()).unwrap();
+    assert!(turned(&t), "{:?} {:?}", t.marker_rotation, t.symbol_by);
     let kept: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
     // The bottom ones, as QGIS draws them first.
     assert_eq!(kept, (0..crate::symbology::MAX_STROKES as u8).map(Some).collect::<Vec<_>>());

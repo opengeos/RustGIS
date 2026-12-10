@@ -69,7 +69,7 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
     let alpha = sym.attribute("alpha").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
     let fade = |c: Rgba| c.with_alpha((f32::from(c.a()) * alpha).round() as u8);
     let unit = sym.attribute("outputUnit");
-    let layers: Vec<(Node, Props)> = sym
+    let mut layers: Vec<(Node, Props)> = sym
         .children()
         .filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"))
         .take(64)
@@ -78,6 +78,17 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
     // A marker symbol's angle from a field turns the layer's markers; its size, colours, outline
     // width and other angles become expressions; other data-defined settings are noted.
     let is_marker = !matches!(sym.attribute("type"), Some("fill") | Some("line"));
+    // A marker keeps its bottom MAX_STROKES layers (a layer it can't draw takes its place among
+    // them): the rest set nothing, neither its look nor its data-defined settings.
+    if is_marker && layers.len() > MAX_STROKES {
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            format!("marker symbol layers past the first {MAX_STROKES} ({} left out)", layers.len() - MAX_STROKES),
+        );
+        layers.truncate(MAX_STROKES);
+    }
     let mut rotation = None;
     let mut by = SymbolBy::default();
     // The size (in points) of the layer whose size expression was taken.
@@ -906,17 +917,7 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
     let mut symbol = hidden();
     // Each layer as a mark, bottom first: drawn as marks when one alone (the symbol) can't say it.
     let mut marks: Vec<LineStroke> = Vec::new();
-    for (k, (l, p)) in layers.iter().enumerate() {
-        // The bottom MAX_STROKES are kept, before any of the rest sets the symbol's look.
-        if marks.len() == MAX_STROKES {
-            report.lost(
-                layer,
-                NoteKind::Skipped,
-                rustgis_data::loss::LossCode::DroppedSymbolLayers,
-                format!("marker symbol layers past the first {MAX_STROKES} ({} left out)", layers.len() - k),
-            );
-            break;
-        }
+    for (l, p) in layers {
         let class = l.attribute("class").unwrap_or_default();
         let fill = prop(p, "color").and_then(color);
         let outline = prop(p, "outline_color").and_then(color);
