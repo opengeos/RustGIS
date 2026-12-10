@@ -6071,7 +6071,7 @@ fn what_grabs_the_selected_shape() {
         let edge = h.state().lonlat_to_screen(c.x - 10.0, c.y).unwrap();
         let at = edge - egui::vec2(outside, 0.0);
         h.run_steps(2);
-        let before = rectangle_west(&h, shape);
+        let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
         if touch {
             h.input_mut().events.push(egui::Event::Touch {
                 device_id: egui::TouchDeviceId(0),
@@ -6082,7 +6082,12 @@ fn what_grabs_the_selected_shape() {
             });
         }
         drag_map_with(&mut h, at, at + egui::vec2(80.0, 0.0), modifiers);
-        assert_eq!(rectangle_west(&h, shape) != before, moves, "{tool} {modifiers:?} touch {touch} outside {outside}");
+        let case = format!("{tool} {modifiers:?} touch {touch} outside {outside}");
+        assert_eq!(rectangle_west(&h, shape) != before, moves, "{case}");
+        // What isn't grabbed pans the map, as a plain drag does (a Shift box and a Ctrl turn don't).
+        if !moves && modifiers == Modifiers::NONE {
+            assert_ne!(h.state().session.map().camera.center, camera, "{case}: the map panned");
+        }
     }
 }
 
