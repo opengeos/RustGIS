@@ -1627,8 +1627,15 @@ fn map_inputs<'a>(
                 .filter_map(|p| params.get(p.name).and_then(Value::as_str))
                 .map(std::path::Path::new)
         };
+        let mut written = Vec::new();
         for path in named(FileMode::Save) {
             refuse_own_source(s, path)?;
+            if let Ok(path) = resolved(path) {
+                if written.contains(&path) {
+                    return Err("two parameters name the same file to write; choose a different output file".into());
+                }
+                written.push(path);
+            }
             let same = |read: &std::path::Path| resolved(read).is_ok_and(|read| resolved(path).is_ok_and(|path| path == read));
             if named(FileMode::Path).any(same) {
                 return Err("destination is a file the run reads; choose a different output file".into());

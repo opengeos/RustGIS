@@ -16,7 +16,8 @@ fn a_plugin_tool_takes_a_folder_and_a_new_file_as_paths() {
             {"name": "input", "label": "Input", "kind": "layer"},
             {"name": "models", "label": "Models", "kind": "folder", "required": true},
             {"name": "source", "label": "Source", "kind": "file", "mode": "path"},
-            {"name": "out", "label": "Out", "kind": "file", "mode": "save", "required": true}]}]}"#,
+            {"name": "out", "label": "Out", "kind": "file", "mode": "save", "required": true},
+            {"name": "report", "label": "Report", "kind": "file", "mode": "save"}]}]}"#,
     )
     .unwrap();
     // Keeps the request RustGIS wrote, and answers with no layers.
@@ -54,5 +55,11 @@ fn a_plugin_tool_takes_a_folder_and_a_new_file_as_paths() {
     let out = command(&dir, &["run", "--plugin", "conv", "--cmd", same]).output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("the run reads"), "{said}");
+    assert!(!plugin.join("request.json").exists());
+    // Nor two files to write at one path: the second would replace the first.
+    let twice = r#"gp.run={"tool":"plugin:conv/c","params":{"models":"models","out":"new.txt","report":"./new.txt"}}"#;
+    let out = command(&dir, &["run", "--plugin", "conv", "--cmd", twice]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("same file to write"), "{said}");
     assert!(!plugin.join("request.json").exists());
 }
