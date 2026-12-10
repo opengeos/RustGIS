@@ -1,0 +1,126 @@
+//! Convert To Annotation puts each point where the label was placed (#4178).
+
+use super::*;
+use rustgis_data::Geometry;
+
+/// Each placed label (centre of its text) in the command's view, with its text.
+fn placed(s: &Session, layer: &str) -> Vec<(String, (f32, f32))> {
+    let mut map = s.map().detached();
+    let id = map.layer_by_name(layer).unwrap().id;
+    map.layer_mut(id).unwrap().labels.enabled = true;
+    let (width, height) = s.view_size;
+    let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera: map.camera, sky: false };
+    let frame = rustgis_render::render_offscreen(&mut map, &view).expect("a frame");
+    frame.keyed_labels().filter(|(k, _)| k.0 == id).map(|(_, l)| (l.text.clone(), (l.center_x(), l.y))).collect()
+}
+
+/// The annotation's points on the command's view, by their text.
+fn points(s: &Session, layer: &str) -> Vec<(String, (f32, f32))> {
+    let map = s.map();
+    let ds = &map.layer_by_name(layer).unwrap().dataset;
+    let (w, h) = s.view_size;
+    let text = ds.field_index("TEXT").unwrap();
+    ds.features
+        .rows()
+        .enumerate()
+        .map(|(row, f)| {
+            let Some(Geometry::Point(c)) = f.geometry() else { panic!("a point") };
+            let (x, y) = map.camera.to_screen(map.to_map(*c).expect("on the map"), w, h);
+            (ds.value(row, text).to_string(), (x as f32, y as f32))
+        })
+        .collect()
+}
+
+fn near(a: (f32, f32), b: (f32, f32)) -> bool {
+    (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5
+}
+
+/// How many labels were placed; each must have its annotation point.
+fn assert_on_labels(s: &Session, placed: &[(String, (f32, f32))], annotation: &str) -> usize {
+    let points = points(s, annotation);
+    for (text, want) in placed {
+        assert!(points.iter().any(|(t, at)| t == text && near(*at, *want)), "{text}: no point at its label, {want:?}");
+    }
+    placed.len()
+}
+
+fn said(s: &Session, mark: u64, what: &str) -> bool {
+    s.notices_since(mark).iter().any(|n| n.text.contains(what))
+}
+
+#[test]
+fn points_are_put_where_the_labels_were_placed() {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Cities", "otherPositions": true, "callout": true})).unwrap();
+    let before = placed(&s, "Cities");
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(assert_on_labels(&s, &before, "Cities Annotation") > 0);
+    assert!(said(&s, mark, "placed at 1:"), "the scale is said");
+}
+
+#[test]
+fn a_label_not_placed_stays_at_its_label_point_and_is_said() {
+    let mut s = world();
+    let before = placed(&s, "Cities");
+    let total = s.map().layer_by_name("Cities").unwrap().dataset.features.len();
+    assert!(before.len() < total, "the sample leaves some cities unlabelled in this view");
+    let mark = s.notice_mark();
+    let out = s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert_eq!(out["annotations"], total);
+    assert!(said(&s, mark, "weren't placed"));
+}
+
+#[test]
+fn a_label_moved_by_hand_stays_where_it_was_put() {
+    let mut s = world();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let ds = &s.map().layer(id).unwrap().dataset;
+    let first = ds.features.rows().next().unwrap().id();
+    let name = ds.value(0, ds.field_index(&s.map().layer(id).unwrap().labels.default.field).unwrap()).to_string();
+    s.map_mut().layer_mut(id).unwrap().labels.default.move_label(first, Some([10.0, 20.0]));
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let at = points(&s, "Cities Annotation").into_iter().find(|(t, _)| *t == name).unwrap().1;
+    let (w, h) = s.view_size;
+    let (x, y) = s.map().camera.to_screen(s.map().to_map(rustgis_geom::Coord::new(10.0, 20.0)).unwrap(), w, h);
+    assert!(near(at, (x as f32, y as f32)));
+}
+
+#[test]
+fn paused_labels_convert_at_label_points() {
+    let mut s = world();
+    s.map_mut().label_display.paused = true;
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(said(&s, mark, "paused"));
+}
+
+#[test]
+fn a_tilted_view_is_refused() {
+    let mut s = world();
+    s.map_mut().camera.pitch = 30.0;
+    let e = s.run("labels.convert", &json!({"layer": "Cities"})).unwrap_err();
+    assert!(e.contains("tilted"), "{e}");
+    assert!(s.map().layer_by_name("Cities Annotation").is_none());
+}
+
+#[test]
+fn a_placed_angle_is_kept() {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Countries", "position": "curved"})).unwrap();
+    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
+    let a = s.map().layer_by_name("Countries Annotation").unwrap();
+    assert!(a.labels.default.by.angle.is_some());
+    let i = a.dataset.field_index("ANGLE").unwrap();
+    assert!((0..a.dataset.features.len()).any(|row| !a.dataset.value(row, i).is_null()));
+}
+
+#[test]
+fn each_class_takes_its_own_labels_places() {
+    let mut s = world();
+    s.run("labels.class.add", &json!({"layer": "Cities", "name": "Big", "where": "pop_max > 5000000"})).unwrap();
+    s.run("labels.placement", &json!({"layer": "Cities", "class": "Big", "position": "below"})).unwrap();
+    let before = placed(&s, "Cities");
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(assert_on_labels(&s, &before, "Cities Annotation") > 0);
+}
