@@ -2784,12 +2784,14 @@ pub(crate) fn text_graphic_at(app: &RustGisApp, ctx: &egui::Context, rect: Rect,
 }
 
 /// The rows of a layer the map draws at `scale`: those its filter and the time keep, less those
-/// entirely beyond the view clipping distance, by the renderer's own test.
-// A layer whose own system can't be converted to longitude/latitude has no shown conversion either
-// (`Dataset::shown_conversion` needs the same transformer), so `text_shown` and `shape_on_screen` leave
-// it out with or without a clip distance.
+/// entirely beyond the view clipping distance, by the renderer's own test. None of a layer whose
+/// coordinates can't be given in longitude/latitude, as `Layer::projected_in` draws none.
 fn drawn_rows_in_view(map: &rustgis_engine::map::Map, l: &rustgis_engine::map::Layer, scale: f64) -> Vec<bool> {
     let mut rows = l.drawn_rows(scale);
+    if l.dataset.lonlat_conversion().is_err() {
+        rows.fill(false);
+        return rows;
+    }
     if let Some(d) = map.view.clip_distance
         && let Some(centre) = map.to_lonlat(map.camera.center)
     {
