@@ -1161,18 +1161,23 @@ fn binary_and_extra_geometry_fields_are_said_and_left_out() {
 
 /// A feature class's area and length fields, which the geodatabase keeps for each shape as stored
 /// (#4170), are left out with one coded notice per layer: the ones its `GDB_Items` definition
-/// names, else a Double `Shape_Area` or `Shape_Length` on a polygon or line class it doesn't
-/// define. A point class's, and a field of that name a definition doesn't name, are kept.
+/// names, else a Double `Shape_Area` or `Shape_Length` on a polygon or line class with no
+/// definition. A point class's, and a field of that name a definition doesn't name, are kept.
 #[test]
 fn shape_area_and_length_are_left_out_and_said() {
     let shape = || F::Shape { z: false, wkt: LONLAT };
     let defined = |area: &str, length: &str| {
         format!("<DEFeatureClassInfo><AreaFieldName>{area}</AreaFieldName><LengthFieldName>{length}</LengthFieldName></DEFeatureClassInfo>")
     };
-    let items: Vec<Vec<V>> = [("Zones", defined("Shape_Area", "Shape_Length")), ("Parcels", defined("Area_Geo", ""))]
-        .into_iter()
-        .map(|(name, definition)| vec![V::Text(Some(name)), V::Text(Some(definition.leak()))])
-        .collect();
+    // Lakes' definition names neither field: a polygon class written without them.
+    let lakes = "<DEFeatureClassInfo><ShapeType>esriGeometryPolygon</ShapeType></DEFeatureClassInfo>".to_string();
+    // Another item of Zones' name that names neither field (a domain, say) doesn't hide its fields.
+    let domain = "<GPCodedValueDomain2><DomainName>zones</DomainName></GPCodedValueDomain2>".to_string();
+    let items: Vec<Vec<V>> =
+        [("zones", domain), ("Zones", defined("Shape_Area", "Shape_Length")), ("Parcels", defined("Area_Geo", "")), ("Lakes", lakes)]
+            .into_iter()
+            .map(|(name, definition)| vec![V::Text(Some(name)), V::Text(Some(definition.leak()))])
+            .collect();
     let mut line = polygon(&[(0.0, 0.0), (1.0, 1.0)]);
     line[0] = 3;
     let files = geodatabase(vec![
@@ -1192,6 +1197,10 @@ fn shape_area_and_length_are_left_out_and_said() {
                 &[F::Oid, shape(), F::Double("Shape_Area"), F::Double("Area_Geo")],
                 &[vec![V::Blob(polygon(&square(0.0, 0.0, 1.0))), V::Double(Some(12.5)), V::Double(Some(4.0e6))]],
             ),
+        ),
+        (
+            "Lakes",
+            table(4, &[F::Oid, shape(), F::Double("Shape_Area")], &[vec![V::Blob(polygon(&square(0.0, 0.0, 1.0))), V::Double(Some(7.0))]]),
         ),
         (
             "Wells",
@@ -1227,6 +1236,10 @@ fn shape_area_and_length_are_left_out_and_said() {
     assert_eq!(fields("Parcels"), ["OBJECTID", "Shape_Area"]);
     assert_eq!(layer("Parcels").0.features.iter().next().unwrap().attrs, [Value::Int(1), Value::Float(12.5)]);
     assert!(said("Parcels").is_some_and(|n| n.starts_with("Parcels: Area_Geo was left out: it describes")), "{:?}", said("Parcels"));
+    // A definition that names neither field answers too: the default names are only for a class
+    // with no definition, so the user's `Shape_Area` is kept.
+    assert_eq!(fields("Lakes"), ["OBJECTID", "Shape_Area"]);
+    assert_eq!(said("Lakes"), None);
     // A point class has no area or length to keep in step.
     assert_eq!(fields("Wells"), ["OBJECTID", "Shape_Area", "Shape_Length"]);
     assert_eq!(said("Wells"), None);

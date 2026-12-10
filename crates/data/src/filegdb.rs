@@ -168,7 +168,12 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
         let defined = || items.iter().filter(|i| i.name.eq_ignore_ascii_case(&table_name));
         let mut codes = defined().filter_map(|i| i.wkid);
         let wkid = codes.next().filter(|&c| codes.all(|d| d == c));
-        match read_table(&table_name, &t, &x, wkid, defined().find_map(|i| i.measures.as_deref())) {
+        // Every field its definitions name (none when they name none), or `None` with no definition.
+        let measures: Option<Vec<String>> = defined().map(|i| i.measures.clone()).reduce(|mut a, b| {
+            a.extend(b);
+            a
+        });
+        match read_table(&table_name, &t, &x, wkid, measures.as_deref()) {
             Ok(Some(read)) => out.layers.push(read),
             Ok(None) => {}
             Err(e) => out.unread.push((table_name, e.to_string())),
@@ -197,8 +202,8 @@ struct Item {
     /// which names some projections differently.
     wkid: Option<u32>,
     /// The fields a feature class keeps its shapes' areas and lengths in (`AreaFieldName`,
-    /// `LengthFieldName`; none for a point class), or `None` when its definition has neither tag.
-    measures: Option<Vec<String>>,
+    /// `LengthFieldName`): none for a point class, or for a definition that names neither.
+    measures: Vec<String>,
 }
 
 /// Each item `GDB_Items` defines.
@@ -216,12 +221,8 @@ fn items(t: &[u8], x: &[u8]) -> Vec<Item> {
             let Some(Value::Text(name)) = values.get(name_at).map(|v| v.value.clone()) else { return None };
             let Some(Value::Text(def)) = values.get(def_at).map(|v| &v.value) else { return None };
             let code = |tag: &str| text(def, tag)?.parse::<u32>().ok();
-            let tags = ["AreaFieldName", "LengthFieldName"];
-            // `<AreaFieldName></AreaFieldName>` or `<AreaFieldName/>`: a class with no such field.
-            let measures = tags
-                .iter()
-                .any(|tag| def.contains(&format!("<{tag}")))
-                .then(|| tags.iter().filter_map(|tag| text(def, tag)).filter(|n| !n.is_empty()).collect());
+            // `<AreaFieldName></AreaFieldName>`, `<AreaFieldName/>` or no tag: a class with no such field.
+            let measures = ["AreaFieldName", "LengthFieldName"].iter().filter_map(|tag| text(def, tag)).filter(|n| !n.is_empty()).collect();
             Some(Item { name, wkid: code("LatestWKID").or_else(|| code("WKID")), measures })
         })
         .collect()
@@ -339,7 +340,8 @@ pub(crate) fn arcgis_codes(reference: &serde_json::Value) -> impl Iterator<Item 
 
 /// One table as a dataset: `None` for a table with no rows and no fields worth showing. `wkid` is
 /// its coordinate system's code, when the item definitions give one; `measures` the fields its
-/// definition names for its shapes' areas and lengths, when it has a definition that names them.
+/// definition names for its shapes' areas and lengths (none when it names none), or `None` when
+/// the table has no definition.
 /// Reads a table and its row index, keeping typed attributes and reporting invalid or rounded dates.
 fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>, measures: Option<&[String]>) -> Result<Option<(Dataset, ReadReport)>> {
     let table = Table::parse(t)?;
@@ -364,7 +366,7 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>, measures: Optio
     let mut left_out: Vec<(String, String)> = Vec::new();
     // A polygon or line class's area and length (#4170), which the geodatabase keeps for each
     // shape as stored and RustGIS would leave as they were once a shape changes: the fields its
-    // definition names, else Doubles of the default names.
+    // definition names, or, for a table with no definition, Doubles of the default names.
     let measured = |n: &str| match measures {
         Some(names) => names.iter().any(|m| m.eq_ignore_ascii_case(n)),
         None => ["Shape_Area", "Shape_Length"].iter().any(|m| m.eq_ignore_ascii_case(n)),
