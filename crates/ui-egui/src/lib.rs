@@ -4675,7 +4675,7 @@ impl RustGisApp {
             crate::vertexedit::choose(self, None);
             // A shape held while history is undone is no longer the one that was grabbed (an undo run by a
             // relay, a plugin or a script ends it where those run: `cancel_edit_drags`).
-            self.map.cancel_shape_drag();
+            self.map.cancel_graphic_drags();
             if let Some(before) = steps_before
                 && task_steps(self).is_none_or(|now| now != before)
             {

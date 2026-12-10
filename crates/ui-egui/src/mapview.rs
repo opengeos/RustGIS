@@ -818,7 +818,7 @@ impl MapView {
         if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::SelectLasso | DragKind::SelectRadius)) {
             self.drag = None;
         }
-        self.cancel_shape_drag();
+        self.cancel_graphic_drags();
         self.selection_gesture = None;
         self.radius_preview = None;
         self.cancel_vertex_drag();
@@ -870,12 +870,14 @@ impl MapView {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn cancel_edit_drags(&mut self) {
         self.cancel_label_drag();
-        self.cancel_shape_drag();
+        self.cancel_graphic_drags();
     }
 
-    /// Drops a shape being dragged, leaving it where it is.
-    pub(crate) fn cancel_shape_drag(&mut self) {
-        if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::Shape { .. })) {
+    /// Drops a shape or a text being dragged, leaving it where it is: what was grabbed is a row of
+    /// a layer, which what ends it here (a history step, the tool, the map not shown, something
+    /// else editing the project) may have changed.
+    pub(crate) fn cancel_graphic_drags(&mut self) {
+        if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::Shape { .. } | DragKind::Text { .. })) {
             self.drag = None;
         }
     }
@@ -1046,18 +1048,18 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     crate::vertexedit::say_unplaced(app);
     // A shape held while the map isn't shown never sees its release: it is let go.
     if app.mb.shown() {
-        app.map.cancel_shape_drag();
+        app.map.cancel_graphic_drags();
         crate::modeldesigner::show(app, ui);
         return;
     }
     // A layout in a window of its own leaves the view to the map.
     if app.session.active_layout.is_some() && !crate::layoutview::detached(app) {
-        app.map.cancel_shape_drag();
+        app.map.cancel_graphic_drags();
         crate::layoutview::show(app, ui);
         return;
     }
     if app.ws.catalog_view {
-        app.map.cancel_shape_drag();
+        app.map.cancel_graphic_drags();
         egui::Frame::NONE.inner_margin(egui::Margin::same(16)).show(ui, |ui| crate::workspacepanes::catalog_view(app, ui, &t));
         return;
     }
@@ -6433,16 +6435,19 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 
 #[cfg(test)]
 mod tests {
-    /// Something else changing the project (a relay, a plugin, a script) ends a shape being dragged,
-    /// which was grabbed in what it may have changed; another kind of drag is left alone.
+    /// Something else changing the project (a relay, a plugin, a script) ends a shape or a text being
+    /// dragged, which was grabbed in what it may have changed; another kind of drag is left alone.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_change_made_by_something_else_ends_a_held_shape() {
+    fn a_change_made_by_something_else_ends_a_held_shape_or_text() {
         let shape = DragKind::Shape { layer: 1, row: 0, from: Coord::new(0.0, 0.0), scene: (1, 1) };
-        let mut mv = MapView { drag: Some((Pos2::ZERO, shape)), ..MapView::default() };
-        mv.cancel_edit_drags();
-        assert!(mv.drag.is_none());
-        mv.drag = Some((Pos2::ZERO, DragKind::Pan));
+        let text = DragKind::Text { layer: 1, row: 0, origin: Pos2::ZERO };
+        for held in [shape, text] {
+            let mut mv = MapView { drag: Some((Pos2::ZERO, held)), ..MapView::default() };
+            mv.cancel_edit_drags();
+            assert!(mv.drag.is_none());
+        }
+        let mut mv = MapView { drag: Some((Pos2::ZERO, DragKind::Pan)), ..MapView::default() };
         mv.cancel_edit_drags();
         assert!(mv.drag.is_some(), "another drag is not this one's to end");
     }
