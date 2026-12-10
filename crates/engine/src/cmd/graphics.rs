@@ -708,7 +708,7 @@ fn drag_ends(m: &Value) -> Result<(Coord, Coord), String> {
 
 const SEAM: &str = "this map draws the world once: a move across its edge, or from a place already past it, is refused";
 
-/// Why a shape can't be moved. A shape with both gets the later one's message.
+/// Why a shape can't be moved. A shape with both gets the seam's message.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Off {
     /// A vertex is, or would go, where the map doesn't show.
