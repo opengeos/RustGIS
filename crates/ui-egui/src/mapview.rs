@@ -1446,8 +1446,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         // A frame the worker couldn't draw (it panicked, or the system refused its thread) is
         // drawn on the UI thread, as before: a refused thread costs smoothness, not the frame.
         && !app.map.tilt_settle.failed(key);
-    // A change to a flat map's contents that leaves the same layers shown (a layer's colour
-    // or transparency, its labels, an edit) keeps the frame on screen, labels and all, until the
+    // A change to a flat map's appearance that leaves what is drawn unchanged (a layer's colour,
+    // transparency, symbology, or labels) keeps the frame on screen, labels and all, until the
     // exact frame arrives (#1051).
     let restyled = (tiled_flat || flat_settle)
         && (app.map.texture.is_some() || app.map.gpu_frame.is_some())
@@ -6032,7 +6032,25 @@ fn shown_layers(session: &rustgis_engine::Session) -> u64 {
         .hash(&mut h);
     (map.graticule_on_top, map.graticule_color).hash(&mut h);
     for l in &map.layers {
-        (l.id, l.visible, l.priority, l.min_scale.map(f64::to_bits), l.max_scale.map(f64::to_bits), l.geometry_rev).hash(&mut h);
+        (
+            l.id,
+            l.visible,
+            l.priority,
+            l.min_scale.map(f64::to_bits),
+            l.max_scale.map(f64::to_bits),
+            l.geometry_rev,
+            &l.definition_query,
+            &l.mask,
+        )
+            .hash(&mut h);
+        l.raster_mask
+            .as_ref()
+            .map(|m| (&m.raster, m.min.map(f64::to_bits), m.max.map(f64::to_bits), m.inside, m.feather.to_bits()))
+            .hash(&mut h);
+        l.display_filters.len().hash(&mut h);
+        for f in &l.display_filters {
+            (&f.name, &f.where_, f.min_scale.map(f64::to_bits), f.max_scale.map(f64::to_bits)).hash(&mut h);
+        }
     }
     for g in &map.groups {
         (g.id, g.visible, &g.children, g.parent).hash(&mut h);
@@ -6052,8 +6070,9 @@ fn later(a: u64, b: u64) -> bool {
 
 /// Whether a flat map's next exact frame is drawn off the UI thread ([`paint_map`]): a move of the
 /// view over a frame it can stand in for, tiles of a raster read in place arriving, or a same-view
-/// change to the map's contents. A change that alters what is shown (a layer hidden, moved, or
-/// re-prioritised, a resize, streamed reads) is drawn at once.
+/// style/appearance change that leaves what is drawn unchanged. A change that alters what is drawn
+/// (visibility, order, priority, scale range, filters, masks, geometry, resize, streamed reads) is
+/// drawn at once.
 fn settles_off_frame(drawing_raster_tiles: bool, frame_to_move: bool, shown: Option<Key>, key: Key) -> bool {
     shown.is_some_and(|k| {
         k.size == key.size
