@@ -34,6 +34,9 @@ pub struct Dialog {
     pub id: String,
     pub name: String,
     pub text: String,
+    /// The saved entry last loaded from the Saved list, as stored: added unchanged, it is reused, not
+    /// written again (so a newer formula another window saved under that name isn't put back).
+    pub picked: Option<(String, String)>,
 }
 
 /// The saved formulas, name → formula, read from the preference once and kept. A preference that is
@@ -230,11 +233,14 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
                             for (name, f) in list {
                                 if ui.selectable_label(d.name == *name, name).on_hover_text(f).clicked() {
                                     (d.name, d.text) = (name.clone(), f.clone());
+                                    d.picked = Some((name.clone(), f.clone()));
                                 }
                             }
                         });
                         // Only the saved formula the fields show: a typed name alone deletes nothing.
-                        let known = list.iter().find(|(n, f)| *n == d.name.trim() && f == d.text.trim());
+                        // As stored (a hand-edited entry may have spaces around it), or as the fields trim it.
+                        let known =
+                            list.iter().find(|(n, f)| (*n == d.name && *f == d.text) || (*n == d.name.trim() && f == d.text.trim()));
                         if ui
                             .add_enabled(known.is_some(), egui::Button::new(tl!("Delete")))
                             .on_hover_text(tl!("Forget this saved formula"))
@@ -287,6 +293,8 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     if added {
         let (name, text) = (d.name.trim().to_string(), d.text.trim().to_string());
+        // A saved formula added as it was loaded is reused: nothing to remember again.
+        let reused = d.picked.as_ref().is_some_and(|(n, f)| *n == d.name && *f == d.text);
         // A run that can't start keeps the dialog and what is typed in it.
         let item = app.ui.stac.items.get(d.item).cloned();
         if item.is_some_and(|item| add(app, &item, &name, &text)) {
@@ -295,7 +303,7 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
                 list.push((name.clone(), text.clone()));
                 list.sort();
             };
-            if let Err(e) = change(app, &put) {
+            if let Some(e) = (!reused).then(|| change(app, &put).err()).flatten() {
                 // A notice, not the pane's line: the dialog closes and Workflows opens, and the run goes on either way.
                 app.session.notify(i18n::fmt("The index was started, but the formula was not remembered: {why}", &[("why", &e)]), true);
             }

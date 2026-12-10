@@ -177,7 +177,16 @@ fn surfaces() -> Vec<Surface> {
             if let Some(item) = stac::item_from_json(&feature, None) {
                 app.ui.stac.chosen = vec![item.pick(None).map(|a| a.key.clone()).unwrap_or_default()];
                 app.ui.stac.items = vec![item];
-                app.ui.stac.formula = Some(crate::stacformula::Dialog { item: 0, id: "scene".into(), ..Default::default() });
+                // A saved formula, shown in the fields, so the Saved list and an enabled Delete are drawn too.
+                let saved = ("Green ratio".to_string(), "green / red".to_string());
+                app.ui.stac.formulas = Some(Ok(vec![saved.clone()]));
+                app.ui.stac.formula = Some(crate::stacformula::Dialog {
+                    item: 0,
+                    id: "scene".into(),
+                    name: saved.0.clone(),
+                    text: saved.1.clone(),
+                    picked: Some(saved),
+                });
             }
         }),
     );

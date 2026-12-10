@@ -392,7 +392,13 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
                 }
             }
             let num: String = chars.get(start..i).unwrap_or(&[]).iter().collect();
-            let value = num.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("'{num}' isn't a number"))?;
+            // A number too small for f64 (`1e-400`) parses to 0: refused, not taken as 0 without a word.
+            let nonzero = num.chars().take_while(|c| !matches!(c, 'e' | 'E')).any(|c| matches!(c, '1'..='9'));
+            let value = num
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (*v != 0.0 || !nonzero))
+                .ok_or_else(|| format!("'{num}' isn't a number"))?;
             out.push(Token::Num(value));
         } else if c.is_ascii_alphabetic() || c == '_' {
             let start = i;
@@ -981,6 +987,8 @@ mod tests {
         assert!(said("nir *").contains("ends too soon"));
         assert!(said("1.2.3 * nir").contains("isn't a number"));
         assert!(said("1e999 * nir").contains("isn't a number"));
+        assert!(said("nir + 1e-400").contains("isn't a number"), "an underflow is not 0 without a word");
+        assert_eq!(formula("0e-400 + 0.0 * nir").unwrap().expression, "0 + 0 * b1");
         assert!(said(&format!("{}nir{}", "(".repeat(60), ")".repeat(60))).contains("nest too deeply"));
         assert!(said(&"nir+".repeat(400)).contains("longer than 1000"));
         // 963 characters, within the limit: the separating spaces of the band math aren't counted.
