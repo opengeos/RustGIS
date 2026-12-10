@@ -887,14 +887,14 @@ feature shares with a neighbour the clip leaves whole is usually still the neigh
 vertex. A feature a clip edge crosses is cut by the boolean overlay, which rounds coordinates to a
 fine grid (about a billionth of the size of the feature and its masks together) and leaves out
 vertices in the middle of straight edges; Clip puts back each of the feature's vertices the overlay
-moved by no more than a step of that grid and, next to those, the ones it left out along the edges
+moved by no more than half a step of that grid (a step, for a feature of several polygons) and, next to those, the ones it left out along the edges
 it kept. The new vertices, where a clip edge crosses the feature, are where the overlay put them
 (unless one is within half a step of one of the feature's own), and a straight stretch between two
 of them doesn't get back the vertices left out of it. Where the clip crosses both neighbours, the
 vertex where it crosses their border is worked out for each one and can differ between them by up
 to a step of the grid. A part that putting the vertices back would leave with a vertex twice in a
 ring, a ring's area gone or turned over, or (for a part of up to 10,000 vertices) anything else
-Check Geometry would find, is written as the overlay gave it, and Clip says how many were.
+Check Geometry would find, is written as the overlay gave it, and Clip says how many were (`changed.overlay-grid`).
 
 **Erase** (`erase`) removes from `input` features (points, lines or polygons) their parts inside
 the `erase` polygons. An erase polygon's edge counts as inside it, as for Clip, so a point on the
