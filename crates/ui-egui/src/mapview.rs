@@ -810,7 +810,8 @@ impl MapView {
         self.render_ms
     }
 
-    /// Drops unfinished map sketches, selection shapes and node previews without committing them.
+    /// Drops unfinished map sketches, selection shapes, node previews and a shape or text being
+    /// dragged without committing them.
     pub fn cancel_sketch(&mut self) {
         self.sketch.clear();
         self.sketch_class = None;
@@ -866,7 +867,7 @@ impl MapView {
     }
 
     /// What a change made to the project by something else (a relay, a plugin, a script) ends: a
-    /// label or a shape being dragged, which were grabbed in what it may have changed. (Those
+    /// label, a text or a shape being dragged, which were grabbed in what it may have changed. (Those
     /// reach the project only on the desktop.)
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn cancel_edit_drags(&mut self) {
@@ -875,8 +876,8 @@ impl MapView {
     }
 
     /// Drops a shape or a text being dragged, leaving it where it is: what was grabbed is a row of
-    /// a layer, which what ends it here (a history step, the tool, the map not shown, something
-    /// else editing the project) may have changed.
+    /// a layer, and what ends the drag here (a history step, the tool, the map not shown, something
+    /// else editing the project) may have changed that row.
     pub(crate) fn cancel_graphic_drags(&mut self) {
         if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::Shape { .. } | DragKind::Text { .. })) {
             self.drag = None;
@@ -2776,6 +2777,8 @@ fn ring_contains(ring: &[Pos2], p: Pos2) -> bool {
 }
 
 /// The one row selected on the map, as (layer id, row): `None` with none selected or more than one.
+/// Every layer counts, hidden or not a graphics layer too: a selection kept there is still a
+/// selection, and the guide says «with nothing else selected on the map».
 /// The shape grab and the check on release read the selection through this, so they agree.
 fn only_selected(map: &rustgis_engine::map::Map) -> Option<(u32, usize)> {
     let mut rows = map.layers.iter().flat_map(|l| l.selection.iter().map(move |r| (l.id, *r)));
