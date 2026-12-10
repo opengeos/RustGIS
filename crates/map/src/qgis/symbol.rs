@@ -733,7 +733,16 @@ fn along(l: Node, p: &[(String, String)], hash: bool, reference: Option<f64>, la
     let fade = |c: Rgba| c.with_alpha((f32::from(c.a()) * alpha).round() as u8);
     let unit = sym.attribute("outputUnit");
     let mut out = Vec::new();
-    for sub in sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).take(MAX_STROKES) {
+    let subs = || sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"));
+    if subs().nth(MAX_STROKES).is_some() {
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            format!("marker line symbol layers past the first {MAX_STROKES}"),
+        );
+    }
+    for sub in subs().take(MAX_STROKES) {
         if data_defined_on(sub) {
             report.skipped(layer, "data-defined symbol settings (from fields or expressions)");
         }
@@ -898,6 +907,16 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
     // Each layer as a mark, bottom first: drawn as marks when one alone (the symbol) can't say it.
     let mut marks: Vec<LineStroke> = Vec::new();
     for (l, p) in layers {
+        // The bottom MAX_STROKES are kept, before any of the rest sets the symbol's look.
+        if marks.len() == MAX_STROKES {
+            report.lost(
+                layer,
+                NoteKind::Skipped,
+                rustgis_data::loss::LossCode::DroppedSymbolLayers,
+                format!("marker symbol layers past the first {MAX_STROKES}"),
+            );
+            break;
+        }
         let class = l.attribute("class").unwrap_or_default();
         let fill = prop(p, "color").and_then(color);
         let outline = prop(p, "outline_color").and_then(color);
@@ -986,15 +1005,6 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
         && marks
             .iter()
             .all(|m| m.offset == 0.0 && m.level.unwrap_or(0) == 0 && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0));
-    if marks.len() > MAX_STROKES {
-        report.lost(
-            layer,
-            NoteKind::Skipped,
-            rustgis_data::loss::LossCode::DroppedSymbolLayers,
-            format!("marker symbol layers past the first {MAX_STROKES}"),
-        );
-        marks.truncate(MAX_STROKES);
-    }
     let strokes = if alone { Vec::new() } else { marks.into_iter().map(LineStroke::clamped).collect() };
     Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new() }
 }

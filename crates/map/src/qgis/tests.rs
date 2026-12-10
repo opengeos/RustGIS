@@ -4866,9 +4866,15 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     assert_eq!((s.stroke_levels, levels), (Some(true), vec![Some(0), Some(1)]));
     assert!(!report.notes.iter().any(|n| n.text.contains("levels")), "{:?}", report.notes);
     // More marker layers than a layer holds strokes: the first MAX_STROKES kept, the rest said.
-    let many: String = (0..=crate::symbology::MAX_STROKES).map(|i| marker(i as u8, "0,0,0,255", 2.0)).collect();
+    // The one past the limit, red and larger (9 mm, 34 points against 7.6), sets nothing of the
+    // symbol either.
+    let many: String = (0..=crate::symbology::MAX_STROKES)
+        .map(|i| if i < crate::symbology::MAX_STROKES { marker(i as u8, "0,0,0,255", 2.0) } else { marker(i as u8, "255,0,0,255", 9.0) })
+        .collect();
     let mut report = Report::default();
     let s = read_style(&qml("marker", &many), "Towns", &mut report).unwrap();
+    let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!((sym.fill, sym.size < 10.0), (Rgba::new(0, 0, 0, 255), true), "{sym:?}");
     let kept: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
     // The bottom ones, as QGIS draws them first.
     assert_eq!(kept, (0..crate::symbology::MAX_STROKES as u8).map(Some).collect::<Vec<_>>());
@@ -4974,6 +4980,29 @@ fn symbol_layers_past_a_layers_limit_are_said_with_their_code() {
     let mut report = Report::default();
     read_style(&qml("line", &lines(crate::symbology::MAX_STROKES)), "Roads", &mut report).unwrap();
     assert_eq!(coded(&report), 0, "{:?}", report.notes);
+    // A marker line's own symbol: its layers past 16 said too.
+    let sub = |i: usize| {
+        format!(
+            r#"<layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" value="circle"/><Option name="color" value="{i},0,0,255"/></Option></layer>"#
+        )
+    };
+    let marker_line = |n: usize| {
+        format!(
+            r#"<layer class="MarkerLine" enabled="1"><Option type="Map"><Option name="interval" value="3"/></Option><symbol type="marker" name="@0@0" alpha="1">{}</symbol></layer>"#,
+            (0..n).map(sub).collect::<String>()
+        )
+    };
+    let past = |r: &Report| {
+        r.notes.iter().any(|n| {
+            n.text.contains("marker line symbol layers past the first") && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)
+        })
+    };
+    let mut report = Report::default();
+    read_style(&qml("line", &marker_line(crate::symbology::MAX_STROKES + 1)), "Roads", &mut report).unwrap();
+    assert!(past(&report), "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&qml("line", &marker_line(crate::symbology::MAX_STROKES)), "Roads", &mut report).unwrap();
+    assert!(!past(&report), "{:?}", report.notes);
     let fill = |i: usize| {
         format!(
             r#"<layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="color" value="0,{i},0,255"/><Option name="style" value="horizontal"/><Option name="outline_style" value="no"/></Option></layer>"#
