@@ -1544,8 +1544,11 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(note) = unplaced_note {
         s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note);
     }
-    for note in [Some(placed_note), not_placed_note, flattened_note, repeated_note, astray_note].into_iter().flatten() {
+    for note in [Some(placed_note), not_placed_note, flattened_note, repeated_note].into_iter().flatten() {
         s.notify_text(note, false);
+    }
+    if let Some(note) = astray_note {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, note);
     }
     if let Some(note) = unplaced_features_note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, note);

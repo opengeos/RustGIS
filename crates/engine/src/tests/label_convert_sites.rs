@@ -105,17 +105,6 @@ fn a_tilted_view_is_refused() {
 }
 
 #[test]
-fn a_placed_angle_is_kept() {
-    let mut s = world();
-    s.run("labels.placement", &json!({"layer": "Countries", "position": "curved"})).unwrap();
-    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
-    let a = s.map().layer_by_name("Countries Annotation").unwrap();
-    assert!(a.labels.default.by.angle.is_some());
-    let i = a.dataset.field_index("ANGLE").unwrap();
-    assert!((0..a.dataset.features.len()).any(|row| !a.dataset.value(row, i).is_null()));
-}
-
-#[test]
 fn each_class_takes_its_own_labels_places() {
     let mut s = world();
     s.run("labels.class.add", &json!({"layer": "Cities", "name": "Big", "where": "pop_max > 5000000"})).unwrap();
@@ -208,10 +197,17 @@ fn a_layer_read_in_place_is_converted_where_its_labels_go() {
 }
 
 #[test]
-fn on_a_turned_map_a_curved_labels_point_is_drawn_at_the_placed_angle() {
+fn a_curved_labels_point_is_drawn_at_the_placed_angle() {
+    // North up and turned: the field is the map's angle, not the screen's.
+    for bearing in [0.0, 40.0] {
+        curved_angles_are_kept(bearing);
+    }
+}
+
+fn curved_angles_are_kept(bearing: f64) {
     let mut s = world();
     s.run("labels.placement", &json!({"layer": "Countries", "position": "curved"})).unwrap();
-    s.map_mut().camera.bearing = 40.0;
+    s.map_mut().camera.bearing = bearing;
     // Each label's angle as drawn, in degrees: a curved one's at its middle.
     let angles = |s: &Session, layer: &str| -> Vec<(String, f32)> {
         let mut map = s.map().detached();
