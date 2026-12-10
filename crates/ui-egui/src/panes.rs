@@ -4857,6 +4857,30 @@ fn run_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
+/// The name Save As starts with: what's typed, else the plugin's suggestion.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_name(typed: Option<&String>, default: Option<&str>, exts: &[&str]) -> String {
+    // A pick leaves the whole path in the box; the dialog takes only a name.
+    let typed = typed.and_then(|v| std::path::Path::new(v.trim()).file_name()).and_then(|n| n.to_str());
+    typed.map(str::to_string).unwrap_or_else(|| match default {
+        Some(name) => name.to_string(),
+        None => exts.first().map_or_else(|| "output".to_string(), |e| format!("output.{e}")),
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn save_as_starts_with_a_file_name() {
+    let typed = |t: &str| save_name(Some(&t.to_string()), Some("result.gpkg"), &["gpkg"]);
+    // A box a pick filled holds the whole path; the dialog takes a name.
+    let picked = std::env::temp_dir().join("out.gpkg").display().to_string();
+    assert_eq!(typed(&picked), "out.gpkg");
+    assert_eq!(typed("mine.gpkg"), "mine.gpkg");
+    assert_eq!(typed("  "), "result.gpkg");
+    assert_eq!(save_name(None, None, &["gpkg"]), "output.gpkg");
+    assert_eq!(save_name(None, None, &[]), "output");
+}
+
 /// Picks what a tool's path parameter names: its path on the desktop, and in the browser, which
 /// has no paths, the file itself (it arrives in [`received_file`]). A plugin's folder or file to
 /// write opens the folder or Save As picker; only process plugins have those, so desktop only.
@@ -4868,13 +4892,7 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
             crate::dialogs::pick_folder()
         } else {
             let exts: Vec<&str> = d.extensions.iter().map(String::as_str).collect();
-            // What's typed, else the plugin's suggestion.
-            let name = app.gp.values.get(param).filter(|v| !v.trim().is_empty()).cloned().unwrap_or_else(|| {
-                match d.default.as_ref().and_then(Value::as_str) {
-                    Some(name) => name.to_string(),
-                    None => exts.first().map_or_else(|| "output".to_string(), |e| format!("output.{e}")),
-                }
-            });
+            let name = save_name(app.gp.values.get(param), d.default.as_ref().and_then(Value::as_str), &exts);
             crate::dialogs::pick_save(&name, &exts, label)
         };
         if let Some(path) = picked {
