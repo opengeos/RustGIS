@@ -52,7 +52,8 @@ pub(crate) fn saved(app: &mut RustGisApp) -> Result<Vec<(String, String)>, Strin
 /// The saved formulas in a preference's text (none when there is none).
 #[cfg(not(target_arch = "wasm32"))]
 fn read(pref: Option<&str>) -> Result<Vec<(String, String)>, String> {
-    let Some(text) = pref else { return Ok(Vec::new()) };
+    // Empty is none, as `assistant::pref` reads it, so both ways of reading the list agree.
+    let Some(text) = pref.filter(|t| !t.is_empty()) else { return Ok(Vec::new()) };
     let value: serde_json::Value = serde_json::from_str(text).map_err(|_| unread())?;
     let map = value.as_object().ok_or_else(unread)?;
     map.iter().map(|(name, f)| f.as_str().map(|f| (name.clone(), f.to_string())).ok_or_else(unread)).collect()
@@ -339,6 +340,7 @@ mod tests {
     #[test]
     fn the_saved_formulas_are_read_and_a_preference_that_cant_be_is_said_and_kept() {
         assert_eq!(read(None).unwrap(), []);
+        assert_eq!(read(Some("")).unwrap(), [], "empty is none");
         assert_eq!(read(Some(r#"{"Green ratio": "green / red"}"#)).unwrap(), [("Green ratio".to_string(), "green / red".to_string())]);
         // Damaged, or a newer RustGIS's shape: an error, so nothing is written over it.
         for text in ["not json", "[1]", r#"{"a": {"formula": "nir"}}"#] {
