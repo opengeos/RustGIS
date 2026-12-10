@@ -262,7 +262,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         return Err("grid takes no \"labelPosition\": \"outside\" on an edge sheet, whose map runs to the page's edges".into());
     }
     let (room_side, room_end) = if outside { (0.0, 0.0) } else { (strip_side, strip_end) };
-    let (ring_side, ring_end) = if outside { (strip_side, strip_end) } else { (0.0, 0.0) };
+    let long = |g: &Grid| g.kind == GridKind::Measured && g.label_orientation == Orientation::Horizontal;
+    let widen = if grid.as_ref().is_some_and(long) { LABEL_ROOM_SIDE_MEASURED / LABEL_ROOM_SIDE } else { 1.0 };
+    let (ring_side, ring_end) = if outside { (strip_side * widen, strip_end) } else { (0.0, 0.0) };
     let ring = |on: bool, room: f64| if on { room } else { 0.0 };
     let (ring_l, ring_r) = (ring(labelled.left, ring_side), ring(labelled.right, ring_side));
     let (ring_t, ring_b) = (ring(labelled.top, ring_end), ring(labelled.bottom, ring_end));
