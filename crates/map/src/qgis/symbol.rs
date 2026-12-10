@@ -611,7 +611,12 @@ fn outline_over(
             "polygon outlines at different symbol levels in one symbol: drawn once, at the last one's level",
         );
     } else if had != now {
-        report.approximated(layer, "polygon outlines of several symbol layers in one symbol, drawn as the last one");
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            "polygon outlines of several symbol layers in one symbol, drawn as the last one",
+        );
     }
 }
 

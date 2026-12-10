@@ -5278,7 +5278,14 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     {
         let mut report = Report::default();
         read_style(&qml, "Fields", &mut report).unwrap();
-        assert!(report.notes.iter().any(|n| n.text.contains("drawn as the last one")), "{:?}", report.notes);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.text.contains("drawn as the last one") && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)),
+            "{:?}",
+            report.notes
+        );
     }
     let mut report = Report::default();
     read_style(&qml("fill", &format!("{}{}{}", fill_at(0), line_at(0), line_at(0))), "Fields", &mut report).unwrap();
