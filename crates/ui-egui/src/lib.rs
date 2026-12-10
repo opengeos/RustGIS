@@ -8559,9 +8559,11 @@ impl RustGisApp {
                     let ctx = ctx.clone();
                     bridge.set_wake(Box::new(move || ctx.request_repaint()));
                 }
-                // A script may replace the features a label move is for: it ends the move.
+                // A script may replace the features a label move or a shape drag is for: one that changed
+                // the project ends them; one that only read leaves them alone.
+                let state = self.session.state();
                 let ran = panes::without_class_color_preview(self, true, |app| bridge.poll(&mut app.session));
-                if ran.is_some() {
+                if ran.is_some() && self.session.state() != state {
                     self.map.cancel_edit_drags();
                 }
                 match ran {
