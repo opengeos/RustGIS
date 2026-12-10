@@ -202,6 +202,21 @@ pub(crate) struct Alone {
     pub tiles: TileOutput,
 }
 
+/// The layers above a changed layer (`from..len`), drawn onto a transparent picture on their own,
+/// with the label candidates, obstacles, fixed labels and tile output they gathered. Composited
+/// over the frame once the layers below `from` finish when every layer in `from..len` still looks
+/// the same, so editing a low layer skips redrawing the layers above it.
+#[derive(Clone)]
+pub(crate) struct Over {
+    /// The first place in the drawing order included in `pixels`.
+    pub from: usize,
+    pub pixels: std::sync::Arc<Pixmap>,
+    pub candidates: Vec<Candidate>,
+    pub obstacles: Vec<Obstacle>,
+    pub fixed: Vec<PlacedLabel>,
+    pub tiles: TileOutput,
+}
+
 /// The looks of a frame's layers, bottom first in drawing order, by id and place in the map's list
 /// (which labels take their priority from); `None` for one with no look.
 pub(crate) type Looks = Vec<((u32, usize), Option<LayerLook>)>;
@@ -221,6 +236,8 @@ struct Kept {
     checkpoint: Checkpoint,
     /// The layer at `at` alone.
     alone: Option<Alone>,
+    /// The layers above `at` (`over.from..looks.len()`), drawn onto a transparent picture.
+    over: Option<Over>,
 }
 
 impl Kept {
@@ -240,6 +257,7 @@ impl Kept {
             .sum::<u64>();
         let own = self.checkpoint.pixels.as_ref().filter(|p| seen.insert(std::sync::Arc::as_ptr(p) as usize)).map_or(0, |p| size(p));
         let alone_px = alone.filter(|a| seen.insert(std::sync::Arc::as_ptr(&a.pixels) as usize)).map_or(0, |a| size(&a.pixels));
+        let over_px = self.over.as_ref().filter(|o| seen.insert(std::sync::Arc::as_ptr(&o.pixels) as usize)).map_or(0, |o| size(&o.pixels));
         let cmds = self.checkpoint.gpu.iter().flat_map(|g| &g.cmds);
         let mut scene = 0u64;
         for c in cmds {
@@ -255,7 +273,7 @@ impl Kept {
                 _ => {}
             }
         }
-        own + alone_px + sprites + scene
+        own + alone_px + over_px + sprites + scene
     }
 
     /// The bytes of meshes a GPU scene's commands hold, as allocated.
@@ -290,6 +308,8 @@ thread_local! {
     static STARTED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Whether the last frame planned had a layer alone to composite.
     static RECOMBINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the last frame planned had an upper-run picture to composite.
+    static RECOMBINED_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The layers whose label candidates frames took from a kept frame.
     static REUSED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -319,6 +339,12 @@ pub(crate) struct Plan {
     pub recombine: Option<Alone>,
     /// The place in the drawing order of the layer to keep alone, when it is drawn so.
     pub alone_at: Option<usize>,
+    /// The layers from `over.from..` already drawn onto a transparent picture, to composite once
+    /// the layers below `over.from` finish instead of redrawing them.
+    pub recombine_over: Option<Over>,
+    /// The first place in the drawing order to draw onto a fresh transparent picture so the next
+    /// frame can composite it as [`Over`].
+    pub capture_over_from: Option<usize>,
     /// Whether a frame of the same view was kept: only then does it keep its label candidates,
     /// which a frame of another view, as while panning, has no use for.
     pub same_view: bool,
@@ -369,6 +395,21 @@ fn first_change(then: &Looks, now: &Looks) -> usize {
         .unwrap_or(then.len().min(now.len()))
 }
 
+/// The highest place in the drawing order where `now` doesn't look as `then` did; `None` when
+/// every layer matches, or `Some(now.len())` when the layer count changed.
+fn last_change(then: &Looks, now: &Looks) -> Option<usize> {
+    if then.len() != now.len() {
+        return Some(now.len());
+    }
+    then.iter().zip(now).rposition(|((a, la), (b, lb))| {
+        a != b
+            || match (la, lb) {
+                (Some(la), Some(lb)) => la.change(lb) != Change::Same,
+                _ => true,
+            }
+    })
+}
+
 /// Whether a frame of `w` × `h` pixels can keep pictures: [`plan`] refuses one past the budget,
 /// so a frame checks first rather than take the looks of its layers for nothing.
 pub(crate) fn fits(w: u32, h: u32) -> bool {
@@ -390,21 +431,25 @@ fn alone_at(looks: &Looks, at: usize, pixels: u64) -> Option<usize> {
 }
 
 /// How to draw `frame` with layers `looks` of `pixels` pixels: from a kept picture when one still
-/// shows its bottom layers, and where to keep this one. The kept picture is taken out meanwhile;
-/// [`keep`] puts the frame's back.
-pub(crate) fn plan(frame: Frame, looks: Looks, pixels: u64) -> Plan {
-    let plan = plan_with(frame, looks, pixels);
+/// shows its bottom layers, and where to keep this one. `over_from_ok` is the earliest layer index
+/// from which all remaining layers (and tile layers over them) use normal blend and have a look
+/// (`looks.len()` on the GPU). The kept picture is taken out meanwhile; [`keep`] puts the frame's
+/// back.
+pub(crate) fn plan(frame: Frame, looks: Looks, pixels: u64, over_from_ok: usize) -> Plan {
+    let plan = plan_with(frame, looks, pixels, over_from_ok);
     #[cfg(test)]
     STARTED.set(Some(plan.start));
     #[cfg(test)]
     RECOMBINED.set(plan.recombine.is_some());
+    #[cfg(test)]
+    RECOMBINED_OVER.set(plan.recombine_over.is_some());
     #[cfg(test)]
     REUSED.take();
     plan
 }
 
 /// [`plan`].
-fn plan_with(frame: Frame, looks: Looks, pixels: u64) -> Plan {
+fn plan_with(frame: Frame, looks: Looks, pixels: u64, over_from_ok: usize) -> Plan {
     if pixels.saturating_mul(KEPT as u64) > MAX_PIXELS {
         return Plan {
             start: 0,
@@ -412,6 +457,8 @@ fn plan_with(frame: Frame, looks: Looks, pixels: u64) -> Plan {
             capture_at: None,
             recombine: None,
             alone_at: None,
+            recombine_over: None,
+            capture_over_from: None,
             same_view: false,
             labels: Vec::new(),
             frame,
@@ -435,6 +482,8 @@ fn plan_with(frame: Frame, looks: Looks, pixels: u64) -> Plan {
             capture_at: Some(0),
             recombine: None,
             alone_at,
+            recombine_over: None,
+            capture_over_from: None,
             same_view: false,
             labels: Vec::new(),
             frame,
@@ -442,30 +491,63 @@ fn plan_with(frame: Frame, looks: Looks, pixels: u64) -> Plan {
         };
     };
     let changed = first_change(&k.looks, &looks);
+    let last = last_change(&k.looks, &looks);
     let labels = standing_labels(k.labels, &k.looks, &looks);
-    if k.at <= changed {
+    let (start, restored, capture_at, recombine, alone_at) = if k.at <= changed {
         let capture_at = (changed > k.at && changed < looks.len()).then_some(changed);
         let recombine = k.alone.filter(|_| matches!(change_at(&k.looks, &looks, k.at), Change::Same | Change::Transparency));
         let alone_at = alone_at(&looks, capture_at.unwrap_or(k.at), pixels);
-        Plan { start: k.at, restored: Some(k.checkpoint), capture_at, recombine, alone_at, same_view: true, labels, frame, looks }
+        (k.at, Some(k.checkpoint), capture_at, recombine, alone_at)
     } else {
         let alone_at = alone_at(&looks, changed, pixels);
-        Plan { start: 0, restored: None, capture_at: Some(changed), recombine: None, alone_at, same_view: true, labels, frame, looks }
+        (0, None, Some(changed), None, alone_at)
+    };
+    let recombine_over = k.over.filter(|o| {
+        o.from >= over_from_ok && o.from > start && o.from < looks.len() && k.looks.len() == looks.len() && last.is_none_or(|l| l < o.from)
+    });
+    // Capture the layers above the last changed layer so repeated edits to a low or middle layer
+    // skip redrawing everything above it.
+    let target_over = last.and_then(|l| l.checked_add(1)).filter(|&from| {
+        from < looks.len()
+            && from >= over_from_ok
+            && from > start
+            && pixels.saturating_mul(2) <= MAX_PIXELS
+            && recombine_over.as_ref().is_none_or(|o| o.from > from)
+    });
+    Plan {
+        start,
+        restored,
+        capture_at,
+        recombine,
+        alone_at,
+        recombine_over,
+        capture_over_from: target_over,
+        same_view: true,
+        labels,
+        frame,
+        looks,
     }
 }
 
 /// Keeps the picture a frame drawn by `plan` ends with: `captured` when it took one, else the one
-/// it started from, with the layer over it alone: `alone` when the frame drew it so, else the one
-/// it was composited from. `drawn` holds the label candidates of the layers the frame worked them
-/// out for or took ([`Plan::take_labels`]), the others' are kept as they were. Called only for a
-/// frame drawn to the end.
-pub(crate) fn keep(plan: Plan, captured: Option<(usize, Checkpoint)>, alone: Option<(usize, Alone)>, drawn: LayerLabels) {
-    let Plan { start, restored, recombine, labels: standing, frame, looks, .. } = plan;
+/// it started from, with the layer over it alone (`alone`) and the layers above it (`over`).
+/// `drawn` holds the label candidates of the layers the frame worked them out for or took
+/// ([`Plan::take_labels`]), the others' are kept as they were. Called only for a frame drawn to
+/// the end.
+pub(crate) fn keep(
+    plan: Plan,
+    captured: Option<(usize, Checkpoint)>,
+    alone: Option<(usize, Alone)>,
+    over: Option<Over>,
+    drawn: LayerLabels,
+) {
+    let Plan { start, restored, recombine, recombine_over, labels: standing, frame, looks, .. } = plan;
     let Some((at, checkpoint)) = captured.or(restored.map(|c| (start, c))) else { return };
     let alone = match alone {
         Some((a, alone)) if a == at => Some(alone),
         _ => recombine.filter(|_| at == start),
     };
+    let over = over.or(recombine_over).filter(|o| o.from > at && o.from < looks.len());
     // Bottom first in drawing order, as many as fit.
     let mut given: LayerLabels = drawn.into_iter().chain(standing).collect();
     let mut labels: LayerLabels = Vec::new();
@@ -485,7 +567,7 @@ pub(crate) fn keep(plan: Plan, captured: Option<(usize, Checkpoint)>, alone: Opt
         if kept.len() >= KEPT {
             kept.remove(0);
         }
-        kept.push(Kept { frame, looks, labels, at, checkpoint, alone });
+        kept.push(Kept { frame, looks, labels, at, checkpoint, alone, over });
         // The meshes within theirs: the older views go first, then this one.
         while kept.iter().map(Kept::mesh_bytes).sum::<usize>() > MAX_MESH_BYTES {
             if kept.len() > 1 {
@@ -494,16 +576,20 @@ pub(crate) fn keep(plan: Plan, captured: Option<(usize, Checkpoint)>, alone: Opt
                 kept.clear();
             }
         }
-        // Within the budget: the older views' layers alone go first, then the older views, then
-        // this view's layer alone.
+        // Within the budget: the older views' extra pictures go first, then the older views, then
+        // this view's layer alone, then its upper-run picture.
         while kept.iter().map(Kept::pixels).sum::<u64>() > MAX_PIXELS + KEPT as u64 * SPRITE_PIXELS {
             let older = kept.len().saturating_sub(1);
             if let Some(k) = kept.iter_mut().take(older).find(|k| k.alone.is_some()) {
                 k.alone = None;
+            } else if let Some(k) = kept.iter_mut().take(older).find(|k| k.over.is_some()) {
+                k.over = None;
             } else if kept.len() > 1 {
                 kept.remove(0);
             } else if let Some(k) = kept.first_mut().filter(|k| k.alone.is_some()) {
                 k.alone = None;
+            } else if let Some(k) = kept.first_mut().filter(|k| k.over.is_some()) {
+                k.over = None;
             } else {
                 // A view whose picture and sprites alone are past the budget keeps nothing.
                 kept.clear();
@@ -560,11 +646,12 @@ mod tests {
     /// must be the same frame; gives where the first started drawing its layers.
     fn draw(map: &mut Map, view: &View) -> Option<usize> {
         let kept = render(map, view).expect("drawn");
-        let (started, recombined, reused) = (STARTED.get(), RECOMBINED.get(), REUSED.take());
+        let (started, recombined, recombined_over, reused) = (STARTED.get(), RECOMBINED.get(), RECOMBINED_OVER.get(), REUSED.take());
         let pictures = PICTURES.take();
         let fresh = render(map, view).expect("drawn");
         PICTURES.set(pictures);
         RECOMBINED.set(recombined);
+        RECOMBINED_OVER.set(recombined_over);
         REUSED.set(reused);
         assert!(kept.pixmap.data() == fresh.pixmap.data(), "a frame from a kept picture differs from one drawn whole");
         let texts = |r: &crate::Rendered| r.labels.iter().map(|l| (l.text.clone(), l.x.to_bits(), l.y.to_bits())).collect::<Vec<_>>();
@@ -1178,5 +1265,59 @@ mod tests {
         }
         draw(&mut map, &view);
         assert_eq!(draw(&mut map, &view), Some(0));
+    }
+
+    #[test]
+    fn restyling_a_low_layer_reuses_the_upper_run_picture() {
+        let (mut map, view, below, above) = map();
+        let restyle = |map: &mut Map, id: u32, rgb: (u8, u8, u8)| {
+            if let Some(l) = map.layer_mut(id) {
+                l.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(rgb.0, rgb.1, rgb.2), ..l.symbol(0) });
+            }
+        };
+        // Initial frame captures at 0; first restyle of `below` captures `over` for `above`.
+        assert_eq!(draw(&mut map, &view), Some(0));
+        assert!(!RECOMBINED_OVER.get());
+        restyle(&mut map, below, (200, 30, 30));
+        assert_eq!(draw(&mut map, &view), Some(0));
+        assert!(!RECOMBINED_OVER.get());
+        // Subsequent restyles of `below` composite `over` without redrawing `above`.
+        for rgb in [(30, 200, 30), (30, 30, 200)] {
+            restyle(&mut map, below, rgb);
+            let kept = render(&mut map, &view).expect("drawn");
+            assert_eq!(STARTED.get(), Some(0));
+            assert!(RECOMBINED_OVER.get(), "upper layers should be composited from the cached over picture");
+            let pictures = PICTURES.take();
+            let fresh = render(&mut map, &view).expect("drawn");
+            PICTURES.set(pictures);
+            let max_diff = kept.pixmap.data().iter().zip(fresh.pixmap.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(max_diff <= 1, "upper-run composite differed by {max_diff} (> 1 LSB)");
+            let texts = |r: &crate::Rendered| r.labels.iter().map(|l| (l.text.clone(), l.x.to_bits(), l.y.to_bits())).collect::<Vec<_>>();
+            assert_eq!(texts(&kept), texts(&fresh), "labels must match cold render");
+        }
+        // Restyling `above` invalidates `over`.
+        restyle(&mut map, above, (240, 200, 10));
+        let _ = render(&mut map, &view).expect("drawn");
+        assert!(!RECOMBINED_OVER.get(), "changing an upper layer must invalidate the over picture");
+    }
+
+    #[test]
+    fn non_normal_blend_in_upper_layer_skips_over_picture() {
+        let (mut map, view, below, above) = map();
+        if let Some(l) = map.layer_mut(above) {
+            l.blend = rustgis_map::effects::Blend::Multiply;
+        }
+        let restyle = |map: &mut Map, rgb: (u8, u8, u8)| {
+            if let Some(l) = map.layer_mut(below) {
+                l.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(rgb.0, rgb.1, rgb.2), ..l.symbol(0) });
+            }
+        };
+        assert_eq!(draw(&mut map, &view), Some(0));
+        restyle(&mut map, (200, 30, 30));
+        assert_eq!(draw(&mut map, &view), Some(0));
+        assert!(!RECOMBINED_OVER.get());
+        restyle(&mut map, (30, 200, 30));
+        assert_eq!(draw(&mut map, &view), Some(0));
+        assert!(!RECOMBINED_OVER.get(), "a non-normal blend above cannot be composited via SourceOver");
     }
 }
