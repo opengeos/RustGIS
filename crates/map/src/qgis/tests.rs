@@ -4986,6 +4986,11 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     let mut report = Report::default();
     read_style(&categorized("true"), "Fields", &mut report).unwrap();
     assert!(noted(&report), "{:?}", report.notes);
+    // Nor does a symbol no class refers to.
+    let unused = categorized("true").replace(r#"<category value="b" symbol="1" render="true" label="b"/>"#, "");
+    let mut report = Report::default();
+    read_style(&unused, "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
     // So does a rule inactive, or under an inactive rule.
     let ruled = |active: &str| {
         format!(

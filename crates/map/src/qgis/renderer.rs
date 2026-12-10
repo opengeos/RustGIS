@@ -29,7 +29,8 @@ pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report)
     // Symbol levels reach lines' strokes and points' marks; a polygon's fill symbols are drawn
     // feature by feature still, which differs only where their layers (in one symbol or across
     // classes) are at more than one pass (0 where they have none, as QGIS reads it).
-    // Only symbols something draws count: not one only switched-off classes or rules refer to.
+    // Only symbols something draws count: not one only switched-off classes or rules refer to, nor
+    // one nothing refers to.
     let refs = |on: bool| -> std::collections::BTreeSet<&str> {
         r.descendants()
             .filter(|n| matches!(n.tag_name().name(), "category" | "range" | "rule"))
@@ -48,7 +49,9 @@ pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report)
         // The renderer's own symbols (not one nested in a layer, as a geometry generator's).
         .filter(|n| n.has_tag_name("symbol") && n.attribute("type") == Some("fill"))
         .filter(|n| n.parent().is_some_and(|p| p.has_tag_name("symbols")))
-        .filter(|n| n.attribute("name").is_none_or(|name| drawn.contains(name) || !off.contains(name)))
+        // Where classes or rules refer to symbols, only those drawn count (not one no class uses);
+        // a single symbol's renderer refers to none, and its symbol counts.
+        .filter(|n| (drawn.is_empty() && off.is_empty()) || n.attribute("name").is_some_and(|name| drawn.contains(name)))
         .flat_map(|s| s.children().filter(|l| l.has_tag_name("layer") && l.attribute("enabled") != Some("0")))
         .map(|l| l.attribute("pass").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0))
         .collect();
