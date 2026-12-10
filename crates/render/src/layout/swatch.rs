@@ -368,11 +368,7 @@ pub(super) fn stacked_swatch(
     let at = |(x, y): (f32, f32)| Coord::new(f64::from(x / ppp), -f64::from(y / ppp));
     if l.geometry_type() == GeometryType::Polyline {
         // Drawn level by level, as the map draws a feature's strokes with symbol levels on.
-        let mut ordered: Vec<(usize, rustgis_map::LineStroke)> = strokes.iter().copied().enumerate().collect();
-        if l.stroke_levels {
-            ordered.sort_by_key(|(i, st)| st.level_at(*i));
-        }
-        let ordered: Vec<rustgis_map::LineStroke> = ordered.into_iter().map(|(_, st)| st).collect();
+        let ordered = in_levels(l, strokes);
         let part: Vec<Coord> = swatch_line(cell, across).into_iter().map(at).collect();
         crate::stroke_paths::Paths::default().draw(&ctx, pm, &[part], s, &ordered)
     } else {
@@ -384,7 +380,7 @@ pub(super) fn stacked_swatch(
     }
 }
 
-/// A point layer's marks in the order the map draws them: level by level with symbol levels on
+/// A layer's stacked strokes (a point layer's marks) in the order the map draws them: level by level with symbol levels on
 /// (as each level's pass draws its marks over the one before), as stored otherwise.
 pub(super) fn in_levels<'a>(
     l: &rustgis_map::Layer,
