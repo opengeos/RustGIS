@@ -6247,6 +6247,34 @@ fn a_shape_drag_does_not_outlive_an_undo() {
     assert_eq!(rectangle_west(&h, shape), before, "the undone move stays undone");
 }
 
+/// A view that turns the grabbed place away (the globe's far side) ends the drag, and says so.
+#[test]
+fn a_shape_drag_whose_place_is_turned_away_says_so_and_moves_nothing() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+    h.run_steps(2);
+    let map = h.state().session.map();
+    let c = map.to_lonlat(map.camera.center).unwrap();
+    let centre = h.state().lonlat_to_screen(c.x, c.y).unwrap_or(centre);
+    let (before, mark) = (rectangle_west(&h, shape), h.state().session.notice_mark());
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(40.0, 0.0)));
+    h.step();
+    // The far side of the globe faces us.
+    h.state_mut().session.map_mut().camera.center.x += 18_000_000.0;
+    h.run_steps(2);
+    h.input_mut().events.push(button(centre + egui::vec2(40.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert!(h.state().session.notices_since(mark).iter().any(|n| n.error), "the drop is said");
+}
+
 /// A move the engine refuses is said once, by the run, not again by the drag.
 #[test]
 fn a_shape_move_the_engine_refuses_is_said_once() {

@@ -3710,11 +3710,16 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         if only_selected(app.session.map()) != Some((layer, row))
             || scene != (app.session.opened, app.session.project.active_map)
             || !matches!(app.session.tool, Tool::Explore | Tool::Select)
-            || grab.is_none()
         {
             app.map.drag = None;
             return;
         }
+        let Some(grab) = grab else {
+            // The view turned it away (the globe's far side): a change the drag didn't ask for, so said.
+            app.map.drag = None;
+            app.session.notify(tl!("The place grabbed went off the map; the graphic stays where it was."), true);
+            return;
+        };
         let end = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
         if resp.drag_stopped() {
             app.map.drag = None;
@@ -3741,7 +3746,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 .layer(layer)
                 .and_then(|l| l.dataset.features.geometry(row).map(|g| shape_on_screen(app, rect, &l.dataset, g)))
                 .unwrap_or_default();
-            let by = end - grab.unwrap_or(end);
+            let by = end - grab;
             let painter =
                 ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("shape_drag"))).with_clip_rect(rect);
             let stroke = Stroke::new(2.0, t.accent);
