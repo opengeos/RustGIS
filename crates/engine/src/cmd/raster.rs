@@ -1978,7 +1978,10 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                 if method == ClassMethod::Manual {
                     return Err("manual breaks are for Graduated Colors; a raster's classes are worked out".into());
                 }
-                let ramp = ramp.or(cur_ramp.filter(|r| !r.is_qualitative())).unwrap_or(Ramp::Ember);
+                // Left out, a Classify keeps its own ramp, even a qualitative one, so applying it
+                // again on the same breaks keeps the colours set by hand.
+                let keep_ramp = matches!(rl.style.renderer, RasterRenderer::Classify { .. }).then(|| cur_ramp.clone()).flatten();
+                let ramp = ramp.or(keep_ramp).or(cur_ramp.filter(|r| !r.is_qualitative())).unwrap_or(Ramp::Ember);
                 let mut next = classify_masked(r, bi, classes, method, ramp, &rl.style.mask);
                 if let (
                     RasterRenderer::Classify {

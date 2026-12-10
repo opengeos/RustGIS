@@ -73503,6 +73503,14 @@ fn layer_class_style_edits_raster_classes_and_capabilities() {
     assert_eq!(rl.style.renderer.class_label_for_index(1), Some("Mid band"));
     let RasterRenderer::Classify { class_colors, .. } = &rl.style.renderer else { panic!("expected classify") };
     assert!(class_colors.is_empty(), "changing ramp clears colour overrides");
+    // Applying it again with no ramp keeps the current one, even a qualitative ramp, and so the
+    // colours set by hand.
+    s.run("raster.symbology", &json!({"layer": id, "type": "classify", "classes": 3, "ramp": Ramp::Harbour.name()})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": id, "index": 1, "color": "#AA5500", "label": "Mid band"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "type": "classify", "classes": 3})).unwrap();
+    let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    assert_eq!(rl.style.renderer.ramp(), Some(Ramp::Harbour));
+    assert_eq!(rl.style.renderer.classify_color(1), Some(Rgba::rgb(0xAA, 0x55, 0x00)));
 
     // Colormap with an index >= 10,000 works without fmt_num ("12K") mangling.
     let mut palette = vec![[0, 0, 0, 255]; 12005];

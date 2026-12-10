@@ -6148,7 +6148,8 @@ fn refresh_class_color_drag(session: &Session, drag: &mut ClassColorDrag) -> boo
     match &mut drag.before {
         ClassColorBefore::Vector { renderer, fill } => {
             let same_kind = std::mem::discriminant(&layer.renderer) == std::mem::discriminant(renderer.as_ref());
-            if same_kind && fill.is_some() && vector_class_fill(&layer.renderer, &drag.class) == *fill {
+            let same_classes = same_class_basis(&layer.renderer, renderer);
+            if same_kind && same_classes && fill.is_some() && vector_class_fill(&layer.renderer, &drag.class) == *fill {
                 **renderer = layer.renderer.clone();
                 true
             } else {
@@ -6158,6 +6159,17 @@ fn refresh_class_color_drag(session: &Session, drag: &mut ClassColorDrag) -> boo
         ClassColorBefore::Raster(before) => {
             layer.raster.as_ref().and_then(|rl| RasterClassColorBefore::capture(rl, &drag.class)).is_some_and(|now| now == *before)
         }
+    }
+}
+
+/// Whether two vector renderers sort features into classes the same way: the same field or
+/// expression for Unique Values, the same field and breaks for Graduated. A drag on a class key
+/// stays valid only while that key still names the same features.
+fn same_class_basis(now: &Renderer, before: &Renderer) -> bool {
+    match (now, before) {
+        (Renderer::Unique { field: f1, expression: e1, .. }, Renderer::Unique { field: f2, expression: e2, .. }) => f1 == f2 && e1 == e2,
+        (Renderer::Graduated { field: f1, breaks: b1, .. }, Renderer::Graduated { field: f2, breaks: b2, .. }) => f1 == f2 && b1 == b2,
+        _ => true,
     }
 }
 
@@ -6182,18 +6194,20 @@ pub(crate) fn without_class_color_preview<T>(app: &mut RustGisApp, keep_after_ch
     let Some(mut drag) = app.class_color_drag.take() else {
         return f(app);
     };
-    let rev_before = app.session.revision;
     restore_class_color_preview(&mut app.session, &drag);
     let state_before = app.session.state();
     let undo_before = app.session.undo_depth();
     let opened_before = app.session.opened;
     let map_before = app.session.map().instance_id();
     let out = f(app);
+    let rev_after = app.session.revision;
     let unchanged =
         app.session.state() == state_before && app.session.opened == opened_before && app.session.map().instance_id() == map_before;
     if unchanged {
         apply_class_color_preview(&mut app.session, &drag);
-        app.session.revision = rev_before;
+        // Keep a revision bump `f` made (a camera move changes no undoable state but must still
+        // reach crash recovery); restoring and re-applying the same preview adds none.
+        app.session.revision = rev_after;
         app.class_color_drag = Some(drag);
     } else if keep_after_change
         && app.session.opened == drag.opened
