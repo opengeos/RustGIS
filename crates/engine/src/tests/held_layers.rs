@@ -2969,3 +2969,21 @@ fn a_covering_layers_conversion_is_said() {
         "the covering layer named once: {fell_back:?}"
     );
 }
+
+/// A label put where the layer's own system has no place for it goes to its label point, and is
+/// said as a loss (#4178).
+#[test]
+fn converting_a_label_its_system_cant_hold_says_a_changed_position() {
+    let mut s = session(UTM);
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Wells").unwrap();
+    let first = layer.dataset.features.rows().next().unwrap().id();
+    layer.labels.default.field = "n".into();
+    layer.labels.default.move_label(first, Some([99.0, 0.0]));
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Wells"})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(
+        said.iter().any(|n| n.text.contains("can't be placed in") && n.loss == Some(rustgis_data::loss::LossCode::ChangedPosition)),
+        "{said:?}"
+    );
+}

@@ -1160,7 +1160,7 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
     Ok(frame
         .keyed_labels()
         .filter(|(k, _)| k.0 == l.id && k.3 == 0)
-        .filter_map(|(k, label)| {
+        .map(|(k, label)| {
             // A curved one by its middle: between its two middle characters when even.
             let n = label.glyphs.len();
             let (x, y, angle) = match (label.glyphs.get(n.saturating_sub(1) / 2), label.glyphs.get(n / 2)) {
@@ -1171,10 +1171,11 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
             let at = match &globe {
                 Some(globe) => globe.inverse(x, y),
                 None => map.to_lonlat(camera.to_map(x, y, width, height)),
-            }?;
+            }
+            .unwrap_or(Coord::new(f64::NAN, f64::NAN));
             let there = own.get(&k.1).and_then(|c| to.point(*c)).and_then(on_screen);
             let at = there.is_none_or(|(a, b)| (a - x).abs() > 0.5 || (b - y).abs() > 0.5).then_some(at);
-            Some(((k.1, k.2), Site { at, angle: angle.map(|a| (a.to_degrees() + turn).rem_euclid(360.0)) }))
+            ((k.1, k.2), Site { at, angle: angle.map(|a| (a.to_degrees() + turn).rem_euclid(360.0)) })
         })
         .collect())
 }
@@ -1191,10 +1192,10 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
 /// runs on the app's thread, as it adds the annotation layer and turns the layer's labels off in
 /// one undoable step.
 ///
-/// It places the labels first, drawing one frame of a copy of the map. That stays on the app's
-/// thread too: it places them on the map as it stands, which could change under a read on another
-/// thread, and costs one redraw of the map (some 75 ms for 20,000 points, debug). It has no
-/// Cancel within it.
+/// It places the labels first, drawing one frame of the whole map on a copy, at the command's view
+/// size and with the layer's labels on. That stays on the app's thread too: the points have to
+/// match the map the undoable step changes. Its cost grows with all the map draws, not only this
+/// layer (some 75 ms for 20,000 points, debug), and it has no Cancel within it.
 fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let scale = s.map().scale();
@@ -1369,13 +1370,13 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                 Some((put, Some(placed))) => (Some(put), placed),
                 Some((_, None)) => (None, at),
                 None => {
-                    // The notes on these counts are about moved labels, which this isn't.
+                    // The note on this count is about moved labels, which this isn't.
                     let counted = (astray.get(), unplaced.get());
-                    let placed = site.and_then(|site| site.at).and_then(|c| put_at([c.x, c.y]));
+                    let wanted = site.and_then(|site| site.at);
+                    let placed = wanted.filter(|c| c.is_finite()).and_then(|c| put_at([c.x, c.y]));
                     astray.set(counted.0);
-                    unplaced.set(counted.1);
-                    let lost = site.is_none_or(|site| site.at.is_some() && placed.is_none());
-                    not_placed += usize::from(lost && !along_line && !paused);
+                    unplaced.set(counted.1 + usize::from(wanted.is_some() && placed.is_none()));
+                    not_placed += usize::from(site.is_none() && !along_line && !paused);
                     (None, placed.unwrap_or(at))
                 }
             };
@@ -1442,7 +1443,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     });
     let unplaced_note = (unplaced.get() > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} moved label(s) that can't be placed in {system} became annotation at their feature's label point",
+            "{name}: {n} label(s) that can't be placed in {system} became annotation at their feature's label point",
             [("name", ds.name.clone().into()), ("n", unplaced.get().to_string().into()), ("system", system.0.label().into())],
         )
     });
@@ -1472,7 +1473,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     };
     let not_placed_note = (not_placed > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range, with no room or with a place that can't be projected) and are at their feature's label point",
+            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range or with no room) and are at their feature's label point",
             [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
         )
     });
@@ -1535,7 +1536,10 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(note) = cut_note {
         s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
     }
-    for note in [Some(placed_note), not_placed_note, flattened_note, repeated_note, astray_note, unplaced_note].into_iter().flatten() {
+    if let Some(note) = unplaced_note {
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note);
+    }
+    for note in [Some(placed_note), not_placed_note, flattened_note, repeated_note, astray_note].into_iter().flatten() {
         s.notify_text(note, false);
     }
     if let Some(note) = unplaced_features_note {
