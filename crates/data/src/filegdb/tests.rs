@@ -38,6 +38,8 @@ enum F {
     Int(&'static str),
     /// A 64-bit floating point field.
     Double(&'static str),
+    /// A 32-bit floating point field.
+    Single(&'static str),
     Date(&'static str, u8),
     Shape {
         z: bool,
@@ -54,6 +56,7 @@ enum V {
     Text(Option<&'static str>),
     Int(Option<i32>),
     Double(Option<f64>),
+    Single(Option<f32>),
     Blob(Vec<u8>),
     Date(Option<(f64, Option<i16>)>),
 }
@@ -117,6 +120,10 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
                 name(&mut f, n);
                 f.extend([3, 8, 5, 0]);
             }
+            F::Single(n) => {
+                name(&mut f, n);
+                f.extend([2, 4, 5, 0]);
+            }
             F::Date(n, kind) => {
                 name(&mut f, n);
                 f.extend([*kind, 8, 5, 0]);
@@ -141,7 +148,7 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
         let mut body = Vec::new();
         for (bit, v) in row.iter().enumerate() {
             match v {
-                V::Text(None) | V::Int(None) | V::Double(None) | V::Date(None) => {
+                V::Text(None) | V::Int(None) | V::Double(None) | V::Single(None) | V::Date(None) => {
                     if let Some(b) = nulls.get_mut(bit / 8) {
                         *b |= 1 << (bit % 8);
                     }
@@ -152,6 +159,7 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
                 }
                 V::Int(Some(i)) => body.extend(i.to_le_bytes()),
                 V::Double(Some(d)) => body.extend(d.to_le_bytes()),
+                V::Single(Some(d)) => body.extend(d.to_le_bytes()),
                 V::Date(Some((days, offset))) => {
                     body.extend(days.to_le_bytes());
                     if let Some(o) = offset {
@@ -1161,8 +1169,8 @@ fn binary_and_extra_geometry_fields_are_said_and_left_out() {
 
 /// A feature class's area and length fields, which the geodatabase keeps for each shape as stored
 /// (#4170), are left out with one coded notice per layer: the ones its `GDB_Items` definition
-/// names, else a Double `Shape_Area` or `Shape_Length` on a polygon or line class with no
-/// definition. A point class's, and a field of that name a definition doesn't name, are kept.
+/// names, else a 64-bit Double `Shape_Area` or `Shape_Length` on a polygon or line class with no
+/// feature class definition. A point class's, and a field of that name a definition doesn't name, are kept.
 #[test]
 fn shape_area_and_length_are_left_out_and_said() {
     let shape = || F::Shape { z: false, wkt: LONLAT };
@@ -1170,14 +1178,21 @@ fn shape_area_and_length_are_left_out_and_said() {
         format!("<DEFeatureClassInfo><AreaFieldName>{area}</AreaFieldName><LengthFieldName>{length}</LengthFieldName></DEFeatureClassInfo>")
     };
     // Lakes' definition names neither field: a polygon class written without them.
-    let lakes = "<DEFeatureClassInfo><ShapeType>esriGeometryPolygon</ShapeType></DEFeatureClassInfo>".to_string();
-    // Another item of Zones' name that names neither field (a domain, say) doesn't hide its fields.
-    let domain = "<GPCodedValueDomain2><DomainName>zones</DomainName></GPCodedValueDomain2>".to_string();
-    let items: Vec<Vec<V>> =
-        [("zones", domain), ("Zones", defined("Shape_Area", "Shape_Length")), ("Parcels", defined("Area_Geo", "")), ("Lakes", lakes)]
-            .into_iter()
-            .map(|(name, definition)| vec![V::Text(Some(name)), V::Text(Some(definition.leak()))])
-            .collect();
+    // Its root is written as GDAL writes it.
+    let lakes = r#"<typens:DEFeatureClassInfo xsi:type="typens:DEFeatureClassInfo"><ShapeType>esriGeometryPolygon</ShapeType></typens:DEFeatureClassInfo>"#.to_string();
+    // A domain of Zones' or Roads' name isn't their definition: it neither hides Zones' fields
+    // nor stands for Roads' missing definition.
+    let domain = |name: &str| format!("<GPCodedValueDomain2><DomainName>{name}</DomainName></GPCodedValueDomain2>");
+    let items: Vec<Vec<V>> = [
+        ("zones", domain("zones")),
+        ("Roads", domain("Roads")),
+        ("Zones", defined("Shape_Area", "Shape_Length")),
+        ("Parcels", defined("Area_Geo", "")),
+        ("Lakes", lakes),
+    ]
+    .into_iter()
+    .map(|(name, definition)| vec![V::Text(Some(name)), V::Text(Some(definition.leak()))])
+    .collect();
     let mut line = polygon(&[(0.0, 0.0), (1.0, 1.0)]);
     line[0] = 3;
     let files = geodatabase(vec![
@@ -1214,8 +1229,8 @@ fn shape_area_and_length_are_left_out_and_said() {
             "Roads",
             table(
                 3,
-                &[F::Oid, shape(), F::Int("Shape_Area"), F::Double("Shape_Length")],
-                &[vec![V::Blob(line), V::Int(Some(3)), V::Double(Some(1.4))]],
+                &[F::Oid, shape(), F::Single("Shape_Area"), F::Double("Shape_Length")],
+                &[vec![V::Blob(line), V::Single(Some(3.5)), V::Double(Some(1.4))]],
             ),
         ),
     ]);
@@ -1243,7 +1258,9 @@ fn shape_area_and_length_are_left_out_and_said() {
     // A point class has no area or length to keep in step.
     assert_eq!(fields("Wells"), ["OBJECTID", "Shape_Area", "Shape_Length"]);
     assert_eq!(said("Wells"), None);
-    // Without a definition, only a Double of the default names is taken for one.
+    // Without a definition, only a 64-bit Double of the default names is taken for one: a 32-bit
+    // `Shape_Area` is the user's, and a domain of Roads' name isn't its definition.
     assert_eq!(fields("Roads"), ["OBJECTID", "Shape_Area"]);
+    assert_eq!(layer("Roads").0.features.iter().next().unwrap().attrs, [Value::Int(1), Value::Float(3.5)]);
     assert!(said("Roads").is_some_and(|n| n.starts_with("Roads: Shape_Length was left out")), "{:?}", said("Roads"));
 }
