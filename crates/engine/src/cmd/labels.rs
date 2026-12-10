@@ -1230,6 +1230,8 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let sites = if paused { Default::default() } else { placed_sites(s, l)? };
     // Labels the view didn't place, left at their feature's label point.
     let mut not_placed = 0usize;
+    // Angles read off a turned map, right only while it is turned so.
+    let mut on_screen = 0usize;
     let rows = l.visible_rows();
     let matcher = LabelMatcher::new(&l.labels, &l.dataset, Some(scale));
     let mut out_fields = vec![Field::new("TEXT", FieldType::Text)];
@@ -1386,7 +1388,10 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                 // The expression's own number where it draws the same (kept upright, half a turn).
                 let angle = match (by_expr(), site.and_then(|site| site.angle)) {
                     (Some(e), Some(a)) if ((e - a + 90.0).rem_euclid(180.0) - 90.0).abs() < 0.01 => Some(e),
-                    (e, a) => a.or(e),
+                    (e, a) => {
+                        on_screen += usize::from(s.map().camera.bearing != 0.0 && a.is_some_and(|a| a != 0.0));
+                        a.or(e)
+                    }
                 };
                 attrs.push(number(angle));
             }
@@ -1468,6 +1473,12 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
             [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
         )
     });
+    let on_screen_note = (on_screen > 0).then(|| {
+        NoticeText::format(
+            "{name}: the map is turned, so {n} angle(s) taken from where labels were placed are as seen on the screen, and are off when it is turned otherwise",
+            [("name", ds.name.clone().into()), ("n", on_screen.to_string().into())],
+        )
+    });
     let mut labels = l.labels.clone();
     labels.enabled = true;
     // The classes that count, as for the layer's own labels.
@@ -1527,7 +1538,10 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(note) = cut_note {
         s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
     }
-    for note in [Some(placed_note), not_placed_note, flattened_note, repeated_note, astray_note, unplaced_note].into_iter().flatten() {
+    for note in [Some(placed_note), not_placed_note, on_screen_note, flattened_note, repeated_note, astray_note, unplaced_note]
+        .into_iter()
+        .flatten()
+    {
         s.notify_text(note, false);
     }
     if let Some(note) = unplaced_features_note {

@@ -157,3 +157,15 @@ fn the_annotation_draws_its_labels_where_they_were_despite_an_offset() {
         .collect();
     assert!(moved.is_empty(), "{moved:?}");
 }
+
+#[test]
+fn on_a_turned_map_angles_taken_from_the_placement_are_said() {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Countries", "position": "curved"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(!said(&s, mark, "turned"), "north up");
+    s.map_mut().camera.bearing = 30.0;
+    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
+    assert!(said(&s, mark, "turned"));
+}
