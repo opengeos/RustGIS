@@ -2261,7 +2261,8 @@ struct OwnVertices<'a> {
 
 impl<'a> OwnVertices<'a> {
     /// `None` for a feature that isn't a polygon or a line, has a coordinate that isn't finite in
-    /// the plane (a line's, once broken at those), or more rings or vertices than a `u32` counts.
+    /// the plane (a line's, once broken at those), or more rings or vertices than a `u32` counts. A
+    /// line's runs without two distinct vertices, which add nothing to the overlay, are left out.
     fn new(own: &'a Geometry, within: f64) -> Option<Self> {
         let open = |r: &'a Vec<Coord>| -> &'a [Coord] {
             match r.as_slice() {
@@ -2271,7 +2272,10 @@ impl<'a> OwnVertices<'a> {
         };
         let (rings, closed): (Vec<&[Coord]>, bool) = match own {
             Geometry::Polygon(polys) => (polys.iter().flatten().map(open).collect(), true),
-            Geometry::Line(parts) => (parts.iter().flat_map(|p| p.split(crate::convert::not_finite)).collect(), false),
+            Geometry::Line(parts) => {
+                let runs = parts.iter().flat_map(|p| p.split(crate::convert::not_finite));
+                (runs.filter(|r| r.windows(2).any(|w| w.first() != w.last())).collect(), false)
+            }
             _ => return None,
         };
         let mut by_column = Vec::new();
@@ -18124,12 +18128,14 @@ mod tests {
     /// written as the overlay gave it, and the tool says how many lines were, with Clip's loss
     /// code: a mask whose edge crosses a diagonal line a grid step from where it starts, just under
     /// half a step from the grid's corner, so both ends of the stretch inside would be put back on
-    /// that start.
+    /// that start. A part of one vertex, or of one vertex twice, which the overlay leaves out,
+    /// isn't one to put back: at the grid's corner, it gave the stretch a start of its own (#4240's
+    /// review).
     #[test]
     fn line_tools_say_how_many_lines_they_wrote_as_the_overlay_gave_them() {
         let s = 2f64.powi(-20);
         let a = 0.495 * s;
-        let line = Geometry::Line(vec![vec![Coord::new(a, a), Coord::new(512.0, 512.0)]]);
+        let diagonal = vec![Coord::new(a, a), Coord::new(512.0, 512.0)];
         let rect = Geometry::Polygon(vec![vec![vec![
             Coord::new(-512.0, -512.0),
             Coord::new(s, -512.0),
@@ -18138,19 +18144,23 @@ mod tests {
             Coord::new(-512.0, -512.0),
         ]]]);
         let _plane = crate::convert::install(crate::convert::run_plane_for(Crs::WebMercator));
-        let mut input = Dataset::new("input", GeometryType::Polyline, vec![]);
-        input.push(Some(line), vec![]);
-        let mut masks = Dataset::new("mask", GeometryType::Polygon, vec![]);
-        masks.push(Some(rect), vec![]);
-        let m = Map(HashMap::from([("input".into(), input), ("mask".into(), masks)]));
-        let clip = clip_on(&m, &serde_json::json!({"input": "input", "clip": "mask"}), Some(1), None).unwrap();
-        let intersect = overlay_on(&m, &serde_json::json!({"input": "input", "overlay": "mask"}), Overlay::Intersect, Some(1)).unwrap();
-        for (tool, r) in [("Clip", clip), ("Intersect", intersect)] {
-            let [loss] = r.losses.as_slice() else { panic!("{tool}: {:?}", r.losses) };
-            assert_eq!(loss.code, rustgis_data::loss::LossCode::ChangedOverlayGrid);
-            let lead = format!("{tool}: 1 line feature(s) of 'input' were written as the boolean overlay");
-            assert!(loss.text.starts_with(&lead), "{:?}", r.losses);
-            assert_eq!(layer(r).features.geometry(0).cloned(), Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(s, s)]])));
+        let at_corner = Coord::new(0.0, 0.0);
+        for line in [vec![diagonal.clone()], vec![diagonal.clone(), vec![at_corner]], vec![diagonal.clone(), vec![at_corner; 2]]] {
+            let mut input = Dataset::new("input", GeometryType::Polyline, vec![]);
+            input.push(Some(Geometry::Line(line)), vec![]);
+            let mut masks = Dataset::new("mask", GeometryType::Polygon, vec![]);
+            masks.push(Some(rect.clone()), vec![]);
+            let m = Map(HashMap::from([("input".into(), input), ("mask".into(), masks)]));
+            let clip = clip_on(&m, &serde_json::json!({"input": "input", "clip": "mask"}), Some(1), None).unwrap();
+            let intersect = overlay_on(&m, &serde_json::json!({"input": "input", "overlay": "mask"}), Overlay::Intersect, Some(1)).unwrap();
+            for (tool, r) in [("Clip", clip), ("Intersect", intersect)] {
+                let [loss] = r.losses.as_slice() else { panic!("{tool}: {:?}", r.losses) };
+                assert_eq!(loss.code, rustgis_data::loss::LossCode::ChangedOverlayGrid);
+                let lead = format!("{tool}: 1 line feature(s) of 'input' were written as the boolean overlay");
+                assert!(loss.text.starts_with(&lead), "{:?}", r.losses);
+                let overlaid = Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(s, s)]]);
+                assert_eq!(layer(r).features.geometry(0).cloned(), Some(overlaid));
+            }
         }
     }
 
