@@ -4867,7 +4867,7 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
         let picked = if d.kind == "folder" {
             crate::dialogs::pick_folder()
         } else {
-            let mut exts: Vec<&str> = d.extensions.iter().map(String::as_str).collect();
+            let exts: Vec<&str> = d.extensions.iter().map(String::as_str).collect();
             // What's typed, else the plugin's suggestion.
             let name = app.gp.values.get(param).filter(|v| !v.trim().is_empty()).cloned().unwrap_or_else(|| {
                 match d.default.as_ref().and_then(Value::as_str) {
@@ -4875,9 +4875,6 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
                     None => exts.first().map_or_else(|| "output".to_string(), |e| format!("output.{e}")),
                 }
             });
-            if exts.is_empty() {
-                exts.push("*");
-            }
             crate::dialogs::pick_save(&name, &exts, label)
         };
         if let Some(path) = picked {

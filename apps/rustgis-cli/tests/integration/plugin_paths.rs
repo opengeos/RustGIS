@@ -13,6 +13,7 @@ fn a_plugin_tool_takes_a_folder_and_a_new_file_as_paths() {
         plugin.join("plugin.json"),
         r#"{"id": "conv", "name": "Conv", "version": "1.0.0", "description": "test", "runtime": "process",
             "run": ["sh", "run.sh"], "permissions": ["files"], "tools": [{"id": "c", "name": "Convert", "params": [
+            {"name": "input", "label": "Input", "kind": "layer"},
             {"name": "models", "label": "Models", "kind": "folder", "required": true},
             {"name": "out", "label": "Out", "kind": "file", "mode": "save", "required": true}]}]}"#,
     )
@@ -29,4 +30,9 @@ fn a_plugin_tool_takes_a_folder_and_a_new_file_as_paths() {
         assert!(given.is_absolute() && given.ends_with(file) && !given.starts_with(&plugin), "{request}");
     }
     assert!(!dir.0.join("result.gpkg").exists());
+    // A batch would hand every input the same file to write, each over the last.
+    let batch = r#"gp.batch={"tool":"plugin:conv/c","inputs":["Cities","Countries"],"params":{"models":"models","out":"result.gpkg"}}"#;
+    let out = command(&dir, &["run", "--plugin", "conv", "--sample", "--cmd", batch]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("writes a file"), "{said}");
 }

@@ -3087,6 +3087,12 @@ pub fn run_batch_with(s: &mut Session, p: &Value, control: &std::sync::Arc<rustg
     if writes_files(spec) {
         return Err(format!("tool '{tool_id}' writes a file, not a layer; gp.batch runs tools that add layers"));
     }
+    // A plugin's file to write is one place for every item, each writing over the last.
+    let saves =
+        |name| rustgis_plugins::tools::path_param(spec.id, name).is_some_and(|p| p.mode == rustgis_plugins::manifest::FileMode::Save);
+    if spec.params.iter().any(|p| saves(p.name)) {
+        return Err(format!("tool '{tool_id}' writes a file, which every item of a batch would write over; run it once for each input"));
+    }
 
     let pattern_camel = ps(p, "outputPattern");
     let pattern_snake = ps(p, "output_pattern");

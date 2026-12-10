@@ -3303,7 +3303,10 @@ pub fn pick_folder() -> Option<String> {
 /// Asks where to save, suggesting file `name`, with the system's dialog; `None` when cancelled.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 pub fn pick_save(name: &str, exts: &[&str], label: &str) -> Option<String> {
-    crate::filedialog::FileDialog::new().set_file_name(name).add_filter(label, exts).save_file().map(|p| p.display().to_string())
+    let dialog = crate::filedialog::FileDialog::new().set_file_name(name);
+    // No extensions, no filter: a `*` would be taken for one on Windows and macOS.
+    let dialog = if exts.is_empty() { dialog } else { dialog.add_filter(label, exts) };
+    dialog.save_file().map(|p| p.display().to_string())
 }
 
 // Unit tests can't answer the system's file dialogs: a picker answers what the test put in

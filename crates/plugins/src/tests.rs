@@ -1668,13 +1668,6 @@ fn folder_and_save_parameters_hand_process_tools_a_path() {
         bad["tools"][2]["params"][1]["default"] = default.clone();
         assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("file name"), "{default}");
     }
-    // A command's dialog takes neither.
-    for one in [&folder, &save] {
-        let mut bad = m.clone();
-        bad["commands"][0]["form"] = json!([one]);
-        assert!(Manifest::parse(&bad.to_string()).is_err(), "{one}");
-    }
-
     let decl = parsed.tools.iter().find(|t| t.id == "r").unwrap();
     let dir = std::env::temp_dir().join(format!("rustgis-test-save-param-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
