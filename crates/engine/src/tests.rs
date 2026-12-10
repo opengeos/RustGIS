@@ -7262,8 +7262,15 @@ fn style_import_says_an_over_long_label_expression_from_each_kind_of_file() {
     let mut project = serde_json::to_value(&s.project).unwrap();
     let at = project["maps"][0]["layers"].as_array().unwrap().iter().position(|l| l["name"] == "Lakes").unwrap();
     project["maps"][0]["layers"][at]["labels"]["by"] = json!({"text": long});
+    // A raster with an over-long expression rides along in the project and the group: its labels
+    // aren't imported, so it adds nothing to the count.
+    let r = with_raster();
+    let mut raster = serde_json::to_value(r.map().layers.first().unwrap()).unwrap();
+    raster["labels"]["by"] = json!({"text": long});
+    raster["id"] = json!(9999);
+    project["maps"][0]["layers"].as_array_mut().unwrap().push(raster.clone());
     let group = json!({"format": 2, "requires": ["layer-group"],
-        "groups": [{"id": 1, "name": "G", "children": [lakes["id"].clone()]}], "layers": [lakes.clone()]});
+        "groups": [{"id": 1, "name": "G", "children": [lakes["id"].clone(), 9999]}], "layers": [lakes.clone(), raster.clone()]});
     let said = |text: &str| {
         let mut t = Session::new(Project::default());
         let mark = t.notice_mark();
@@ -7284,9 +7291,6 @@ fn style_import_says_an_over_long_label_expression_from_each_kind_of_file() {
     }
     let (ran, notes) = said(&clean.to_string());
     assert!(ran.is_ok() && notes.is_empty(), "{ran:?} {notes:?}");
-    let r = with_raster();
-    let mut raster = serde_json::to_value(r.map().layers.first().unwrap()).unwrap();
-    raster["labels"]["by"] = json!({"text": long});
     let (ran, notes) = said(&raster.to_string());
     assert!(ran.is_err_and(|e| e.contains("no feature layers")) && notes.is_empty(), "{notes:?}");
 }
@@ -12442,11 +12446,13 @@ fn opening_says_an_over_long_expression_in_a_positional_label_by() {
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].text.contains("1 label expression(s) longer than 10000 characters dropped"), "{said:?}");
-    // A six-element array doesn't read as a class; it must not stop the project opening, and the
-    // audit leaves its whole class to the reader.
-    project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null, "extra", "more"]);
+    // A six-element array doesn't read as a class: it must not stop the project opening, and each
+    // over-long expression the reader drops with it is counted, wherever it stands.
+    project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null, "extra", long]);
     let s = Session::new(Project::from_json(&project.to_string()).unwrap());
-    assert!(!s.notices.iter().any(|n| n.text.contains("label expression")));
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert!(said.len() == 1 && said[0].text.contains("2 label expression(s)"), "{said:?}");
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
 }
 
 /// How much of its line a fitted label is spread over (#2265): `stretch` on the text symbol,
