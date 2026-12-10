@@ -857,8 +857,8 @@ fn download_layer_with(
         _ => None,
     };
     let mut previous: Option<address::Origin> = None;
-    // How many features were read when the last fetch past the description read before the
-    // features ran out of the command's wait (#4169): a read that ends there was cut short by it.
+    // The features read when a fetch made after the layer's description ran out of the command's
+    // wait (#4169): a read that ends there was cut short by it.
     let mut timed_out = None;
     let (downloaded, note) = loop {
         let pages = match step {
@@ -949,21 +949,22 @@ thread_local! {
 
 /// Whether a fetch's error `e` is a timeout: the wait run out before it was asked for
 /// ([`PAGES_TIMED_OUT`](rustgis_data::diagnostics::fetch_reason::PAGES_TIMED_OUT), "the pages
-/// timed out"), or its answer not in time. A refusal (an HTTP status, the address it may be
-/// prefixed with set aside, or an address refused for where it reaches) isn't one, whatever its
-/// text says.
+/// timed out"), or its answer not in time (the transport's "timeout: global", an I/O "timed
+/// out"). A refusal (an HTTP status, the address it may be prefixed with set aside, or an address
+/// refused for where it reaches) isn't one, whatever its text says, nor is another failure whose
+/// address has "timeout" in it.
 #[cfg(not(target_arch = "wasm32"))]
 fn timed_out_error(e: &str) -> bool {
     refusal_status(e).is_none()
         && !crate::render::rustgis_tiles::address::is_refusal(e)
-        && (e.contains("timeout") || e.contains("timed out"))
+        && (e.contains("timeout: ") || e.contains("timed out"))
 }
 
 /// Why the features of a layer whose reading the wait cut short, after `read` features, aren't
 /// used (#4169).
 #[cfg(not(target_arch = "wasm32"))]
 fn cut_by_wait(read: usize) -> String {
-    let wait = cache::BLOCKING_TIMEOUT.as_secs();
+    let wait = command_wait().as_secs();
     let when = if read > 0 { format!("after {read} were read") } else { "before they were all read".into() };
     format!(
         "its features timed out {when}, within the {wait} seconds a command waits for them, so none are used (Home › Add › Add Data › From Service reads a large layer in the background)"
@@ -2546,6 +2547,9 @@ mod tests {
         for refused in ["http status: 504: Gateway timeout", "https://x.org/wfs: http status: 504: Gateway timeout"] {
             assert_eq!(super::slow_whole_layer(refused.into(), false, true), refused);
         }
+        // Nor is another failure whose address says "timeout".
+        let unreachable = "https://timeout.example.org/wfs: connection refused";
+        assert_eq!(super::slow_whole_layer(unreachable.into(), false, true), unreachable);
     }
 
     /// An ArcGIS feature layer of 6 squares, 2 a page, whose pages after the first answer `slow`
@@ -2632,7 +2636,7 @@ mod tests {
         let url = serve_slow_squares(wait * 4);
         let e = s.run("service.add", &json!({"url": url, "layer": "squares", "text": doc})).unwrap_err();
         let said = concat!(
-            "its features timed out after 2 were read, within the 60 seconds a command waits for them, so none are used ",
+            "its features timed out after 2 were read, within the 2 seconds a command waits for them, so none are used ",
             "(Home › Add › Add Data › From Service reads a large layer in the background); or ask for the features in an area only, ",
             "with \"bbox\": [west, south, east, north] or \"view\", or for only those a \"where\" clause matches (SQL in the layer's field names)"
         );
@@ -2649,7 +2653,8 @@ mod tests {
     /// features read counted (#4169); one whose next page is refused keeps them, with its notice,
     /// as before. (A `next` page has no shorter wait of its own: its fetch has all that's left.)
     /// A next link that only says `resulttype=hits` is still a feature page; a next address
-    /// refused, before its fetch or by it, isn't a timeout, though its text says "timeout".
+    /// refused, before its fetch or by it, isn't a timeout, though its text says "timeout", nor
+    /// is a fetch that fails otherwise with "timeout" in its address.
     #[test]
     fn a_next_page_the_wait_ends_is_refused_and_a_refused_one_keeps_the_read() {
         use crate::render::rustgis_tiles::{address::Origin, cache::Fetched};
@@ -2666,6 +2671,7 @@ mod tests {
             (next, "http status: 500", false),
             (local, "fetched", false),
             (resolved, resolved_refusal, false),
+            (resolved, "https://ogc.example.invalid/timeout/items?offset=1: connection refused", false),
         ] {
             let mut s = Session::new(crate::Project::default());
             let mut asked = Vec::new();
