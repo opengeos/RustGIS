@@ -1392,7 +1392,9 @@ distance changes nothing. A move that would put a part of the graphic where the 
 would leave it past 540° of longitude, what a graphic is kept within (where a whole turn is the
 same place, the graphic is first brought back by whole turns). On a world drawn once a move is also
 refused when it would leave a place on the edge of that world, or for a graphic that lies in more
-than one copy of it; a graphic that starts on the edge can still be moved inward. Select a graphic of any shape but a text, with nothing else selected on the map, and with the
+than one copy of it; a graphic that starts on the edge can still be moved inward.
+
+Select a graphic of any shape but a text, with nothing else selected on the map, and with the
 Explore or Select tool drag it by the shape to move it: a preview shows where it will land, and it
 is one undo step. It is grabbed inside it (a closed shape) or on its outline, within 6 px (10 px for
 a point), whatever size it is drawn at; a line or a point is grabbed only on itself. A drag that
