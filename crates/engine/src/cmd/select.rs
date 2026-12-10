@@ -20,7 +20,7 @@ pub fn commands() -> Vec<C> {
         C::new("select.byAttributes", "Select By Attributes", "Home › Selection", by_attributes).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .when(need_layers)
-            .params(r#"{"layer"?, "where": sql, "mode"?: "new"|"add"|"remove"|"subset"} → {selected: the layer's features selected once the mode is applied, matched: the drawn features the clause matched, which the mode added, removed or kept}"#),
+            .params(r#"{"layer"?, "where": sql, "mode"?: "new"|"add"|"remove"|"subset"} → {selected: the layer's features selected once the mode is applied, matched: the drawn features the clause matched (the rows the mode is applied to)}"#),
         C::new("select.byRect", "Select (rectangle)", "Home › Selection", by_rect).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"minLon", "minLat", "maxLon", "maxLat", "mode"?: "new"|"add"|"remove"}"#),
@@ -183,12 +183,21 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     // display filters hide the rest (#1995).
     let layer = s.map().layer(id).ok_or("no layer")?;
     let drawn = layer.drawn_rows(s.scale());
-    let (rows, hidden): (Vec<usize>, Vec<usize>) =
-        rustgis_data::query::select(w, &layer.dataset)?.into_iter().partition(|r| drawn.get(*r).is_none_or(|d| *d));
+    // Split in place, so only the hidden matches get a list of their own.
+    let mut rows = rustgis_data::query::select(w, &layer.dataset)?;
+    let mut hidden = Vec::new();
+    rows.retain(|r| {
+        let shown = drawn.get(*r).is_none_or(|d| *d);
+        if !shown {
+            hidden.push(*r);
+        }
+        shown
+    });
     let applied = rows.len();
     set(s, id, rows, mode(p));
     // The selection the mode leaves, not the rows it was applied to: after Add, Remove or Subset
-    // they differ (#4165). A feature selected before it was hidden stays selected, and counts.
+    // they differ (#4165). The mode's operand is the drawn matches only, so a feature selected
+    // before it was hidden is kept by Add and Remove (and counted) and dropped by Subset.
     let layer = s.map().layer(id).ok_or("no layer")?;
     let selected = layer.selection.len();
     // Hidden matches the selection holds (Add or Remove leave one selected before it was hidden)
@@ -896,9 +905,10 @@ mod tests {
         }
     }
 
-    /// A feature the definition query hides after it was selected stays selected and is counted;
-    /// the "aren't drawn" notice counts only the hidden matches left unselected. Another layer's
-    /// selection is cleared by New, left alone by the other modes, and never counted.
+    /// A feature the definition query hides after it was selected stays selected through Add and
+    /// Remove and is counted, and Subset drops it (it isn't among the drawn matches); the "aren't
+    /// drawn" notice counts only the hidden matches left unselected. Another layer's selection is
+    /// cleared by New, left alone by the other modes, and never counted.
     #[test]
     fn select_by_attributes_counts_hidden_features_and_this_layer_only() {
         let (mut s, id) = numbered();
