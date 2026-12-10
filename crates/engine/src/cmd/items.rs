@@ -594,7 +594,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // What they name is held within this before anything they name is read: a map file's before
     // its maps are added, a project's as it is read.
     let reach = s.file_reach(p);
-    let (maps, named): (Vec<Map>, _) = match serde_json::from_str::<Map>(&text) {
+    let (maps, named): (Vec<Map>, _) = match rustgis_map::fills::counted_if_read(|| serde_json::from_str::<Map>(&text)) {
         Ok(mut m) => {
             if crate::project::ensure_map_imports_complete(&m).is_err() {
                 super::connections::restore_active(s);
@@ -768,7 +768,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
     crate::project::check_format(&text, "layer file, map file or project")?;
     let layers: Vec<Layer> = if super::group_file::holds_group(&text) {
         super::group_file::layers_for_styles(s, &text)?
-    } else if let Ok(l) = serde_json::from_str::<Layer>(&text) {
+    } else if let Ok(l) = rustgis_map::fills::counted_if_read(|| serde_json::from_str::<Layer>(&text)) {
         for notice in crate::project::label_losses::layer_notices(&text, &l, false) {
             s.notify(notice, false);
         }
@@ -776,7 +776,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
             s.notify_text(notice, false);
         }
         vec![l]
-    } else if let Ok(m) = serde_json::from_str::<Map>(&text) {
+    } else if let Ok(m) = rustgis_map::fills::counted_if_read(|| serde_json::from_str::<Map>(&text)) {
         for notice in crate::project::label_losses::map_notices(&text, &m, false) {
             s.notify(notice, false);
         }

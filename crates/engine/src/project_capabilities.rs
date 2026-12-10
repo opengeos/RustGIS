@@ -270,6 +270,11 @@ enum Opened {
 ///   [`group_file_requires`], [`map_file_requires`]), or a project's as above, each tried in the
 ///   order its command tries them.
 fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
+    // Only looked at: a command that reads it says its fill levels then, once.
+    rustgis_map::fills::uncounted(|| opened_capabilities_uncounted(kind, text, depth, reads))
+}
+
+fn opened_capabilities_uncounted(kind: Opened, text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
     match kind {
         Opened::Project => Project::from_peer_raw(text).map(|project| project.required_capabilities_at(depth, reads)).unwrap_or_default(),
         // The whole file stands for `model.new`'s params: `check_file` refuses one holding both a
@@ -320,7 +325,11 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
 /// neither. A damaged group file, which the commands refuse, requires nothing.
 fn layer_text_requires(text: &str) -> Option<Vec<&'static str>> {
     if crate::cmd::group_file::holds_group(text) {
-        return Some(crate::cmd::group_file::layers_in(text).map(|layers| group_file_requires(&layers)).unwrap_or_default());
+        return Some(
+            rustgis_map::fills::uncounted(|| crate::cmd::group_file::layers_in(text))
+                .map(|layers| group_file_requires(&layers))
+                .unwrap_or_default(),
+        );
     }
     serde_json::from_str::<Layer>(text).ok().map(|layer| layer_file_requires(&layer))
 }

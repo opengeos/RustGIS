@@ -45,8 +45,52 @@ pub struct FillLayer {
     /// When the layer draws in levels (`Layer::stroke_levels`), the level this fill draws at:
     /// every feature's fills of one level go down before any of the next. `None` is its place in
     /// the stack, the bottom one 0.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_level")]
     pub level: Option<u8>,
+}
+
+thread_local! {
+    /// How many fill levels [`de_level`] read as other than saved, since [`take_levels_adjusted`]
+    /// last asked: a field's reader can't say so itself, so the file's reader does.
+    static LEVELS_ADJUSTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many fill levels were read as other than saved (held to 0–255, or none) since last asked.
+pub fn take_levels_adjusted() -> usize {
+    LEVELS_ADJUSTED.take()
+}
+
+/// `read`, whose adjusted fill levels it says itself (or doesn't need said: a check reading a
+/// file the command reads again), counted apart from the levels counted around it.
+pub fn uncounted<T>(read: impl FnOnce() -> T) -> T {
+    let kept = LEVELS_ADJUSTED.take();
+    let out = read();
+    LEVELS_ADJUSTED.set(kept);
+    out
+}
+
+/// `read`'s adjusted fill levels counted only when it reads: an attempt that fails (a file tried
+/// as one kind, then another) counts none.
+pub fn counted_if_read<T, E>(read: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let (out, n) = uncounted(|| {
+        let out = read();
+        (out, LEVELS_ADJUSTED.take())
+    });
+    if out.is_ok() {
+        LEVELS_ADJUSTED.set(LEVELS_ADJUSTED.get() + n);
+    }
+    out
+}
+
+/// A fill's level read leniently, so a crafted one doesn't drop the fill: a number rounded and
+/// held to 0–255, anything else none; each one changed counted for [`take_levels_adjusted`].
+fn de_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let level = v.as_f64().filter(|v| v.is_finite()).map(|v| v.round().clamp(0.0, 255.0) as u8);
+    if !v.is_null() && level.is_none_or(|l| v.as_f64() != Some(f64::from(l))) {
+        LEVELS_ADJUSTED.set(LEVELS_ADJUSTED.get() + 1);
+    }
+    Ok(level)
 }
 
 /// Whether any of `fills` draws an image as its dots' marker that `f` holds true for.
@@ -480,6 +524,14 @@ mod tests {
         assert_eq!(displacement, [0.0, 499.0], "within a cell");
         assert_eq!(fills_of(serde_json::json!((0..20).map(|_| serde_json::json!({})).collect::<Vec<_>>())).len(), MAX_FILLS);
         assert!(fills_of(serde_json::json!("solid")).is_empty());
+        // A level out of range is held within it; one that isn't a number is none: the fill stays.
+        take_levels_adjusted();
+        let levels =
+            fills_of(serde_json::json!([{"level": 300}, {"level": -2}, {"level": 2.6}, {"level": "top"}, {"level": null}, {"level": 7}]));
+        assert_eq!(levels.iter().map(|f| f.level).collect::<Vec<_>>(), [Some(255), Some(0), Some(3), None, None, Some(7)]);
+        // Each changed is counted (not a null, nor one read as saved).
+        assert_eq!(take_levels_adjusted(), 4);
+        assert_eq!(take_levels_adjusted(), 0);
         // What draws: a colour that shows, and a pattern of some size.
         let feature = Rgba::rgb(200, 100, 0);
         assert!(FillLayer::default().draws(feature));

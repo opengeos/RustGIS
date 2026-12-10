@@ -460,7 +460,13 @@ impl Session {
     /// in to. Reset advances generation, clears item trust, history, pending work and active
     /// connections; old approvals and continuations must bind to that generation.
     pub fn open_peer_text(&mut self, peer: Peer, text: &str) -> Result<Report, String> {
-        let (mut report, retained_db_keys) = self.with_scope(crate::policy::Scope::peer(), |s| s.open_peer_text_scoped(peer, text))??;
+        // Its fill levels read as other than saved, said once it is open.
+        let (opened, levels) = rustgis_map::fills::uncounted(|| {
+            let opened = self.with_scope(crate::policy::Scope::peer(), |s| s.open_peer_text_scoped(peer, text));
+            (opened, rustgis_map::fills::take_levels_adjusted())
+        });
+        let (mut report, retained_db_keys) = opened??;
+        self.say_levels_read(levels);
         if peer == Peer::Bridge {
             // Only unchanged database sources explicitly retained by the Bridge exchange may
             // re-acquire their remembered login; Peer::Embedder and any newly introduced or

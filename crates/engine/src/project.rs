@@ -2236,6 +2236,8 @@ impl Project {
         // left out, as before, and now said: counted, a few named (#2639).
         let mut unknown = UnknownKeys::default();
         let mut de = serde_json::Deserializer::from_str(text);
+        // (Its fill levels read as other than saved are said by whoever read it: the command
+        // (`Session::say_levels_adjusted`), a recovery or a peer's open.)
         let mut p: Project = serde_ignored::deserialize(&mut de, |path| unknown.add(&path.to_string())).map_err(refused)?;
         de.end().map_err(refused)?;
         let mut area_ids = std::collections::HashSet::new();

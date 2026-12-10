@@ -237,4 +237,62 @@ fn fill_levels_read_back_and_are_required() {
     layer.fill_outline_level = None;
     layer.fill_layers[1].level = None;
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(null));
+    // A hand-edited level out of range keeps its fill, held within range, and is said once by
+    // the command that read it: opening the project, or taking its styles; one in range says nothing.
+    let path = std::env::temp_dir().join(format!("rustgis-fill-levels-{}.rgis", std::process::id()));
+    for (level, said) in [("300", true), ("2", false)] {
+        std::fs::write(&path, text.replace(r#""level":2"#, &format!(r#""level":{level}"#))).unwrap();
+        for (id, params) in
+            [("project.open", json!({"path": path.display().to_string()})), ("style.import", json!({"path": path.display().to_string()}))]
+        {
+            let mut s = Session::new(Project::default());
+            let mark = s.notice_mark();
+            s.run(id, &params).unwrap();
+            let levels: Vec<_> = s
+                .notices_since(mark)
+                .iter()
+                .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedLevels))
+                .map(|n| n.text.clone())
+                .collect();
+            assert_eq!(levels.len(), usize::from(said), "{id}: {levels:?}");
+            assert!(levels.iter().all(|t| t.starts_with("1 fill level(s)")), "{id}: {levels:?}");
+            if id == "project.open" && said {
+                assert_eq!(s.project.maps[0].layers[0].fill_layers[1].level, Some(255));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    // Read outside a command, by a peer or a recovery: said too, once; nothing for one in range.
+    for (level, said) in [("300", true), ("2", false)] {
+        let edited = text.replace(r#""level":2"#, &format!(r#""level":{level}"#));
+        let levels = |s: &Session, mark| {
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedLevels)).count()
+        };
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        s.open_peer_text(crate::peer::Peer::Embedder, &edited).unwrap();
+        assert_eq!(levels(&s, mark), usize::from(said), "peer, level {level}");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let s = crate::cmd::project::recovery_base(&edited, false).unwrap();
+            assert_eq!(levels(&s, 0), usize::from(said), "recovery, level {level}");
+        }
+    }
+    // A layer file with one: the layer added with it held within range, said once; one in range
+    // says nothing.
+    let mut layer = serde_json::to_value(&fixture.maps[0].layers[0]).unwrap();
+    for (level, said) in [(json!(300), true), (json!(2), false)] {
+        layer["fill_layers"][1]["level"] = level;
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        s.run("layer.addLayerFile", &json!({"text": layer.to_string()})).unwrap();
+        let levels: Vec<_> = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedLevels))
+            .map(|n| n.text.clone())
+            .collect();
+        assert_eq!(levels.len(), usize::from(said), "{levels:?}");
+        assert!(levels.iter().all(|t| t.starts_with("1 fill level(s)")), "{levels:?}");
+    }
 }
