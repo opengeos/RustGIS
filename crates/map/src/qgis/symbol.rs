@@ -480,7 +480,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
             layer,
             NoteKind::Skipped,
             rustgis_data::loss::LossCode::DroppedSymbolLayers,
-            format!("fills past the first {}", crate::fills::MAX_FILLS),
+            format!("fills past the first {} ({} left out)", crate::fills::MAX_FILLS, stack.len() - crate::fills::MAX_FILLS),
         );
         stack.truncate(crate::fills::MAX_FILLS);
     }
@@ -682,7 +682,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
             layer,
             NoteKind::Skipped,
             rustgis_data::loss::LossCode::DroppedSymbolLayers,
-            format!("line strokes past the first {MAX_STROKES}"),
+            format!("line strokes past the first {MAX_STROKES} ({} left out)", strokes.len() - MAX_STROKES),
         );
         strokes.truncate(MAX_STROKES);
     }
@@ -739,7 +739,7 @@ fn along(l: Node, p: &[(String, String)], hash: bool, reference: Option<f64>, la
             layer,
             NoteKind::Skipped,
             rustgis_data::loss::LossCode::DroppedSymbolLayers,
-            format!("marker line symbol layers past the first {MAX_STROKES}"),
+            format!("marker line symbol layers past the first {MAX_STROKES} ({} left out)", subs().count() - MAX_STROKES),
         );
     }
     for sub in subs().take(MAX_STROKES) {
@@ -906,14 +906,14 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
     let mut symbol = hidden();
     // Each layer as a mark, bottom first: drawn as marks when one alone (the symbol) can't say it.
     let mut marks: Vec<LineStroke> = Vec::new();
-    for (l, p) in layers {
+    for (k, (l, p)) in layers.iter().enumerate() {
         // The bottom MAX_STROKES are kept, before any of the rest sets the symbol's look.
         if marks.len() == MAX_STROKES {
             report.lost(
                 layer,
                 NoteKind::Skipped,
                 rustgis_data::loss::LossCode::DroppedSymbolLayers,
-                format!("marker symbol layers past the first {MAX_STROKES}"),
+                format!("marker symbol layers past the first {MAX_STROKES} ({} left out)", layers.len() - k),
             );
             break;
         }

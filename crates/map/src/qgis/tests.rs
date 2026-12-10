@@ -4879,11 +4879,8 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     // The bottom ones, as QGIS draws them first.
     assert_eq!(kept, (0..crate::symbology::MAX_STROKES as u8).map(Some).collect::<Vec<_>>());
     assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.text.contains("marker symbol layers past the first")
-                && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)),
+        report.notes.iter().any(|n| n.text.contains("marker symbol layers past the first 16 (1 left out)")
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)),
         "{:?}",
         report.notes
     );
@@ -4994,7 +4991,8 @@ fn symbol_layers_past_a_layers_limit_are_said_with_their_code() {
     };
     let past = |r: &Report| {
         r.notes.iter().any(|n| {
-            n.text.contains("marker line symbol layers past the first") && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)
+            n.text.contains("marker line symbol layers past the first 16 (1 left out)")
+                && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)
         })
     };
     let mut report = Report::default();
