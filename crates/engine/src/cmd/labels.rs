@@ -1478,7 +1478,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     };
     let not_placed_note = (not_placed > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range or with no room) and are at their feature's label point",
+            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range, with no room or past the 20,000 labels a view considers) and are at their feature's label point",
             [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
         )
     });
