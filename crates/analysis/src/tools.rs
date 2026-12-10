@@ -3370,7 +3370,23 @@ fn outside(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles), writte
         let points = matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_));
         near.into_iter().filter(|z| (points && meet_at_a_pole(poles(&ext), poles(&z.ext))) || z.poly.intersects(&geo_g)).collect()
     };
-    rest_outside(g, &whole, &hit, &with_zones(g, &hit, written))
+    rest_outside(g, &whole, &hit, &zones_first(g, &hit, written))
+}
+
+/// [`with_zones`] with the zones' polygons first, for Update, which writes them whole: where the
+/// feature's rest has an edge along one of theirs and both have vertices of their own in the middle
+/// of it, [`OwnVertices::left_out`] tries their ring first, so the rest gets their vertices, as
+/// they're written (#4158). Nothing else the tool writes has the feature's own there.
+fn zones_first<'a>(g: &'a Geometry, hit: &[&Zone], written: Option<&'a Dataset>) -> std::borrow::Cow<'a, Geometry> {
+    let own = if let Geometry::Polygon(polys) = g { polys.len() } else { 0 };
+    match with_zones(g, hit, written) {
+        std::borrow::Cow::Owned(Geometry::Polygon(mut polys)) => {
+            let own = own.min(polys.len());
+            polys.rotate_left(own);
+            std::borrow::Cow::Owned(Geometry::Polygon(polys))
+        }
+        kept => kept,
+    }
 }
 
 /// `g` with the polygons of the zones `hit` after it ([`with_others`]), as `written`, the layer
@@ -17802,6 +17818,32 @@ mod tests {
         // The triangle's part in the zone, then the zone's rest.
         assert!(has_mid(union.features.geometry(0)), "{:?}", union.features.geometry(0));
         assert!(has_mid(union.features.geometry(1)), "{:?}", union.features.geometry(1));
+    }
+
+    /// Update's rest of an input polygon whose edge an update polygon's runs along, each with a
+    /// vertex of its own in the middle of it, gets the update polygon's, which Update writes whole
+    /// (#4158): it got its own ring's, a T-junction against the update polygon. Review round 4's
+    /// rings, off the overlay's grid in a projected system's own plane.
+    #[test]
+    fn update_rest_takes_the_update_polygons_vertices_along_an_edge_both_run_along() {
+        let c = |x: f64, y: f64| Coord::new(0.3 + 10.0 * x, 0.3 + 10.0 * y);
+        let ring = |pts: &[(f64, f64)]| Geometry::Polygon(vec![vec![pts.iter().chain(pts.first()).map(|&(x, y)| c(x, y)).collect()]]);
+        let input = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 2.0), (10.0, 5.0), (10.0, 10.0), (0.0, 10.0)]);
+        let update = ring(&[(10.0, 0.0), (20.0, 0.0), (20.0, 15.0), (5.0, 15.0), (5.0, 5.0), (10.0, 5.0), (10.0, 3.0)]);
+        let _plane = crate::convert::install(crate::convert::run_plane_for(Crs::WebMercator));
+        let layer_of = |name: &str, g: Geometry| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(g), vec![]);
+            (name.to_string(), ds)
+        };
+        let m = Map(HashMap::from([layer_of("input", input), layer_of("update", update)]));
+        let r = update_on(&m, &serde_json::json!({"input": "input", "update": "update"}), Some(1)).unwrap();
+        assert!(r.losses.is_empty(), "{:?}", r.losses);
+        let out = layer(r);
+        let Some(Geometry::Polygon(rest)) = out.features.geometry(0) else { panic!("{:?}", out.features.geometry(0)) };
+        let on_edge: Vec<Coord> = rest.iter().flatten().flatten().copied().filter(|v| v.x == c(10.0, 0.0).x).collect();
+        assert!(on_edge.contains(&c(10.0, 3.0)), "{rest:?}");
+        assert!(!on_edge.contains(&c(10.0, 2.0)), "{rest:?}");
     }
 
     /// A part whose vertices can't all be put back is written as the overlay gave it, and the tool
