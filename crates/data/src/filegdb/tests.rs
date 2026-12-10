@@ -36,6 +36,8 @@ enum F {
     Oid,
     Text(&'static str),
     Int(&'static str),
+    /// A 64-bit floating point field.
+    Double(&'static str),
     Date(&'static str, u8),
     Shape {
         z: bool,
@@ -51,6 +53,7 @@ enum F {
 enum V {
     Text(Option<&'static str>),
     Int(Option<i32>),
+    Double(Option<f64>),
     Blob(Vec<u8>),
     Date(Option<(f64, Option<i16>)>),
 }
@@ -110,6 +113,10 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
                 name(&mut f, n);
                 f.extend([1, 4, 5, 0]);
             }
+            F::Double(n) => {
+                name(&mut f, n);
+                f.extend([3, 8, 5, 0]);
+            }
             F::Date(n, kind) => {
                 name(&mut f, n);
                 f.extend([*kind, 8, 5, 0]);
@@ -134,7 +141,7 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
         let mut body = Vec::new();
         for (bit, v) in row.iter().enumerate() {
             match v {
-                V::Text(None) | V::Int(None) | V::Date(None) => {
+                V::Text(None) | V::Int(None) | V::Double(None) | V::Date(None) => {
                     if let Some(b) = nulls.get_mut(bit / 8) {
                         *b |= 1 << (bit % 8);
                     }
@@ -144,6 +151,7 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
                     body.extend(s.as_bytes());
                 }
                 V::Int(Some(i)) => body.extend(i.to_le_bytes()),
+                V::Double(Some(d)) => body.extend(d.to_le_bytes()),
                 V::Date(Some((days, offset))) => {
                     body.extend(days.to_le_bytes());
                     if let Some(o) = offset {
@@ -975,7 +983,7 @@ fn filegdb_temporal_fields_keep_days_offsets_and_null_notices() {
             vec![V::Date(Some((f64::NAN, None))), V::Date(None), V::Date(None), V::Date(None)],
         ],
     );
-    let (ds, report) = read_table("dates", &t, &x, None).unwrap().unwrap();
+    let (ds, report) = read_table("dates", &t, &x, None, None).unwrap().unwrap();
     assert_eq!(
         ds.fields.iter().map(|f| f.ty).collect::<Vec<_>>(),
         [FieldType::Date, FieldType::DateTime, FieldType::DateTime, FieldType::Text]
@@ -993,7 +1001,7 @@ fn filegdb_temporal_fields_keep_days_offsets_and_null_notices() {
     let midnight = 20_001.0_f64;
     for (serial, valid) in [(midnight, true), (midnight.next_down(), false), (45_000.0 + 0.123_456_789 / 86_400.0, false)] {
         let (t, x) = table(0, &[F::Date("day", 14)], &[vec![V::Date(Some((serial, None)))]]);
-        let (ds, report) = read_table("dates", &t, &x, None).unwrap().unwrap();
+        let (ds, report) = read_table("dates", &t, &x, None, None).unwrap().unwrap();
         assert_eq!(ds.value(0, 0).is_null(), !valid, "{serial}: {:?}", ds.value(0, 0));
         assert_eq!(report.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedValue)), !valid, "{report:?}");
         assert!(report.rounded_dates.is_none(), "{report:?}");
@@ -1011,7 +1019,7 @@ fn filegdb_temporal_fields_keep_days_offsets_and_null_notices() {
         (45_000.0 + 0.123_456_789 / 86_400.0, true),
     ] {
         let (t, x) = table(0, &[F::Date("moment", 5)], &[vec![V::Date(Some((serial, None)))]]);
-        let (_, report) = read_table("dates", &t, &x, None).unwrap().unwrap();
+        let (_, report) = read_table("dates", &t, &x, None, None).unwrap().unwrap();
         let notices: Vec<_> = report.messages.iter().filter(|n| n.contains("rounded to the microsecond")).collect();
         assert_eq!(notices.len(), usize::from(rounded), "{serial}: {report:?}");
         assert_eq!(report.rounded_dates.is_some(), rounded, "{serial}");
@@ -1033,7 +1041,7 @@ fn duplicate_row_offsets_are_refused() {
     x[20..24].copy_from_slice(&first_offset);
     let err = row_offsets(&x).unwrap_err().to_string();
     assert!(err.contains("duplicate row offset"), "{err}");
-    assert!(read_table("dup", &t, &x, None).is_err());
+    assert!(read_table("dup", &t, &x, None, None).is_err());
 }
 
 #[test]
@@ -1063,7 +1071,7 @@ fn non_finite_coordinates_are_rejected() {
     let scale_bytes = 1000.0f64.to_le_bytes();
     let pos = t.windows(8).position(|w| w == scale_bytes).expect("xy_scale in shape field header");
     t[pos..pos + 8].copy_from_slice(&1e-308f64.to_le_bytes());
-    let (lossy_ds, lossy_report) = read_table("nonfinite", &t, &x, None).unwrap().unwrap();
+    let (lossy_ds, lossy_report) = read_table("nonfinite", &t, &x, None, None).unwrap().unwrap();
     assert_eq!(lossy_ds.features.len(), 1);
     assert!(lossy_ds.features[0].geometry.is_none());
     assert_eq!(lossy_report.skipped, 1);
@@ -1076,7 +1084,7 @@ fn non_finite_coordinates_are_rejected() {
     );
 
     let (clean_t, clean_x) = table(1, &[F::Oid, F::Shape { z: false, wkt: "" }], &[vec![V::Blob(pt)]]);
-    let (clean_ds, clean_report) = read_table("clean", &clean_t, &clean_x, None).unwrap().unwrap();
+    let (clean_ds, clean_report) = read_table("clean", &clean_t, &clean_x, None, None).unwrap().unwrap();
     assert_eq!(clean_ds.features.len(), 1);
     assert!(clean_ds.features[0].geometry.is_some());
     assert_eq!(clean_report.skipped, 0);
@@ -1149,4 +1157,80 @@ fn binary_and_extra_geometry_fields_are_said_and_left_out() {
             "south: 1 column of a type RustGIS has no field for was left out: scan (binary)"
         ]
     );
+}
+
+/// A feature class's area and length fields, which the geodatabase keeps for each shape as stored
+/// (#4170), are left out with one coded notice per layer: the ones its `GDB_Items` definition
+/// names, else a Double `Shape_Area` or `Shape_Length` on a polygon or line class it doesn't
+/// define. A point class's, and a field of that name a definition doesn't name, are kept.
+#[test]
+fn shape_area_and_length_are_left_out_and_said() {
+    let shape = || F::Shape { z: false, wkt: LONLAT };
+    let defined = |area: &str, length: &str| {
+        format!("<DEFeatureClassInfo><AreaFieldName>{area}</AreaFieldName><LengthFieldName>{length}</LengthFieldName></DEFeatureClassInfo>")
+    };
+    let items: Vec<Vec<V>> = [("Zones", defined("Shape_Area", "Shape_Length")), ("Parcels", defined("Area_Geo", ""))]
+        .into_iter()
+        .map(|(name, definition)| vec![V::Text(Some(name)), V::Text(Some(definition.leak()))])
+        .collect();
+    let mut line = polygon(&[(0.0, 0.0), (1.0, 1.0)]);
+    line[0] = 3;
+    let files = geodatabase(vec![
+        ("GDB_Items", table(0, &[F::Oid, F::Text("Name"), F::Text("Definition")], &items)),
+        (
+            "Zones",
+            table(
+                4,
+                &[F::Oid, shape(), F::Text("name"), F::Double("Shape_Area"), F::Double("Shape_Length")],
+                &[vec![V::Blob(polygon(&square(0.0, 0.0, 1.0))), V::Text(Some("west")), V::Double(Some(4.0e6)), V::Double(Some(8000.0))]],
+            ),
+        ),
+        (
+            "Parcels",
+            table(
+                4,
+                &[F::Oid, shape(), F::Double("Shape_Area"), F::Double("Area_Geo")],
+                &[vec![V::Blob(polygon(&square(0.0, 0.0, 1.0))), V::Double(Some(12.5)), V::Double(Some(4.0e6))]],
+            ),
+        ),
+        (
+            "Wells",
+            table(
+                1,
+                &[F::Oid, shape(), F::Double("Shape_Area"), F::Double("Shape_Length")],
+                &[vec![V::Text(None), V::Double(Some(1.0)), V::Double(Some(2.0))]],
+            ),
+        ),
+        (
+            "Roads",
+            table(
+                3,
+                &[F::Oid, shape(), F::Int("Shape_Area"), F::Double("Shape_Length")],
+                &[vec![V::Blob(line), V::Int(Some(3)), V::Double(Some(1.4))]],
+            ),
+        ),
+    ]);
+    let layers = read_files(&files).unwrap();
+    let layer = |name: &str| layers.iter().find(|(ds, _)| ds.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let fields = |name: &str| layer(name).0.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    let said = |name: &str| {
+        let notes: Vec<_> = layer(name).1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedShapeMeasure)).collect();
+        assert!(notes.len() <= 1, "{name}: {notes:?}");
+        notes.first().map(|n| n.text.clone())
+    };
+    assert_eq!(fields("Zones"), ["OBJECTID", "name"]);
+    assert_eq!(layer("Zones").0.features.iter().next().unwrap().attrs, [Value::Int(1), Value::Text("west".into())]);
+    let zones = said("Zones").expect("Zones: the fields left out are said");
+    assert!(zones.starts_with("Zones: Shape_Area and Shape_Length were left out"), "{zones}");
+    assert!(zones.contains("describe the source geometry") && zones.contains("Calculate Geometry"), "{zones}");
+    // Its definition names another area field: a field the user named `Shape_Area` is theirs.
+    assert_eq!(fields("Parcels"), ["OBJECTID", "Shape_Area"]);
+    assert_eq!(layer("Parcels").0.features.iter().next().unwrap().attrs, [Value::Int(1), Value::Float(12.5)]);
+    assert!(said("Parcels").is_some_and(|n| n.starts_with("Parcels: Area_Geo was left out: it describes")), "{:?}", said("Parcels"));
+    // A point class has no area or length to keep in step.
+    assert_eq!(fields("Wells"), ["OBJECTID", "Shape_Area", "Shape_Length"]);
+    assert_eq!(said("Wells"), None);
+    // Without a definition, only a Double of the default names is taken for one.
+    assert_eq!(fields("Roads"), ["OBJECTID", "Shape_Area"]);
+    assert!(said("Roads").is_some_and(|n| n.starts_with("Roads: Shape_Length was left out")), "{:?}", said("Roads"));
 }
