@@ -7250,8 +7250,8 @@ fn style_import_from_a_group_file_says_a_guide_it_cant_follow() {
 }
 
 /// Import Styles says an over-long label expression it drops from a project, a group file and a
-/// layer file alike, each a counted loss with its code; a clean layer file and a raster's labels,
-/// which aren't imported, say nothing.
+/// layer file alike, each a counted loss with its code; a clean layer file says nothing, and so
+/// does a raster's file, refused as holding no feature layer to take styles from.
 #[test]
 fn style_import_says_an_over_long_label_expression_from_each_kind_of_file() {
     let long = "x".repeat(rustgis_data::query::MAX_LEN + 1);
@@ -7267,20 +7267,28 @@ fn style_import_says_an_over_long_label_expression_from_each_kind_of_file() {
     let said = |text: &str| {
         let mut t = Session::new(Project::default());
         let mark = t.notice_mark();
-        let _ = t.run("style.import", &json!({"text": text}));
-        t.notices_since(mark).iter().filter(|n| n.text.contains("label expression")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>()
+        let ran = t.run("style.import", &json!({"text": text})).map(|_| ());
+        let notes = t
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.text.contains("label expression"))
+            .map(|n| (n.text.clone(), n.loss()))
+            .collect::<Vec<_>>();
+        (ran, notes)
     };
     for (what, text) in [("project", project.to_string()), ("group file", group.to_string()), ("layer file", lakes.to_string())] {
-        let notes = said(&text);
+        let (ran, notes) = said(&text);
+        assert!(ran.is_ok(), "{what}: {ran:?}");
         assert!(notes.len() == 1 && notes[0].0.contains("1 label expression(s)"), "{what}: {notes:?}");
         assert_eq!(notes[0].1, Some(rustgis_data::loss::LossCode::DroppedOverLimit), "{what}");
     }
-    assert!(said(&clean.to_string()).is_empty());
+    let (ran, notes) = said(&clean.to_string());
+    assert!(ran.is_ok() && notes.is_empty(), "{ran:?} {notes:?}");
     let r = with_raster();
     let mut raster = serde_json::to_value(r.map().layers.first().unwrap()).unwrap();
     raster["labels"]["by"] = json!({"text": long});
-    let notes = said(&raster.to_string());
-    assert!(notes.is_empty(), "{notes:?}");
+    let (ran, notes) = said(&raster.to_string());
+    assert!(ran.is_err_and(|e| e.contains("no feature layers")) && notes.is_empty(), "{notes:?}");
 }
 
 /// Import Styles matches each layer of a map file once: two layers that share an id in a
