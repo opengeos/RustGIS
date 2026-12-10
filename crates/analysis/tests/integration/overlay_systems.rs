@@ -1,6 +1,7 @@
 //! An overlay's output keeps its input's coordinate system for export (#4168): Clip does as Erase,
 //! Intersect and Split do, for polygons, lines and points, and says an input or a mask read
-//! incompletely, as they do.
+//! incompletely, as they do. Every overlay's output also keeps the Z or M values lost on reading,
+//! so an export says they are missing.
 use rustgis_analysis::{Inputs, Output, OutputLayer, ToolResult};
 use rustgis_data::raster::Crs;
 use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
@@ -66,7 +67,7 @@ fn layers(r: ToolResult) -> Vec<Dataset> {
 fn run(m: &Map, tool: &str, input: &str) -> Vec<Dataset> {
     let mask = match tool {
         "erase" => "erase",
-        "intersect" => "overlay",
+        "intersect" | "identity" | "union" | "symmetricalDifference" => "overlay",
         other => other,
     };
     let params = serde_json::json!({"input": input, (mask): "area"});
@@ -93,5 +94,24 @@ fn clip_keeps_its_inputs_system_as_the_other_overlays_do() {
             assert!(run(&m, tool, "fields").iter().all(|out| out.crs_incomplete), "{tool}, with {incomplete} read incompletely");
         }
         m.0.get_mut(incomplete).unwrap().crs_incomplete = false;
+    }
+}
+
+#[test]
+fn overlays_keep_the_z_and_m_values_their_input_lost_on_reading() {
+    // Fields whose Z values were dropped on reading: every overlay's output says so, and so does
+    // its export. A mask's loss carries over only where its own geometry goes into the output.
+    let mut m = honduras();
+    for (lost, mask_lost) in [(true, false), (false, true)] {
+        m.0.get_mut("fields").unwrap().zm_dropped = lost;
+        m.0.get_mut("area").unwrap().zm_dropped = mask_lost;
+        for tool in ["clip", "erase", "intersect", "identity", "union", "symmetricalDifference", "update", "split"] {
+            let copies_mask = matches!(tool, "union" | "symmetricalDifference" | "update");
+            let said = lost || (mask_lost && copies_mask);
+            for out in run(&m, tool, "fields") {
+                assert_eq!(out.zm_dropped, said, "{tool}, with the mask's lost: {mask_lost}");
+                assert_eq!(rustgis_data::zm_export_note([&out], "out.shp").is_some(), said, "{tool}: the export's note");
+            }
+        }
     }
 }
