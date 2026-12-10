@@ -164,9 +164,9 @@ Whole features, rows or items were left out because they could not be read, are 
 
 ### `dropped.geometry` { #dropped.geometry }
 
-A feature's geometry could not be read or written. The feature was kept without its place, or the place was left out.
+A feature's geometry could not be read or written, or its place can't be given in longitude and latitude. The feature was kept without its place, the place was left out, or the place was kept as the file holds it and doesn't draw.
 
-**Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging or Kernel Density.
+**Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging or Kernel Density; reading data in a coordinate system that cannot give some of its places in longitude and latitude (a File Geodatabase, GML, DXF, LandXML, MapInfo, Shapefile, GeoJSON, LiDAR, CityGML, CityJSON or feature service layer, or any other layer read whole), or Reproject Vector's output.
 
 **What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
 
@@ -445,7 +445,7 @@ A map frame's graticule was drawn at a wider step than asked, because its step w
 
 Polygons were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border shared with a feature the tool left whole may no longer match.
 
-**Where you see it:** Clip, for an output polygon feature (the part of one a mask cut, or the union of one of several polygons) whose own vertices it could not put back: doing so would have left it invalid, or the feature's coordinates could not be indexed.
+**Where you see it:** Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split, for an output polygon feature (the part of one the tool cut, or the union of one of several polygons) whose own vertices it could not put back: doing so would have left it invalid, or the feature's coordinates could not be indexed.
 
 **What to do:** Where shared borders must match, snap the output to the input layer's vertices, or check its borders with a topology tool.
 
