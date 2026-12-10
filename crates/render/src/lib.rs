@@ -5871,7 +5871,7 @@ fn render_frame_attempt(
     let mut cpu_dirty = false;
     // The features symbol levels may hold waiting: memory read once a frame, when a layer first
     // asks, so every layer and batch of the frame sees one figure.
-    let level_room = std::cell::OnceCell::new();
+    let level_room_cell = std::cell::OnceCell::new();
     // The GPU scene's mesh vertices so far, against its budget: a layer may take more than its
     // own limit only from what is left (`mesh::layer_room`).
     let scene_budget = if backend.is_gpu() { mesh::scene_vertices() } else { 0 };
@@ -7176,7 +7176,7 @@ fn render_frame_attempt(
                     let mut turns: Vec<(u8, usize)> = Vec::new();
                     let mut its: Vec<u8> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
                     // As many as the memory left holds wait; the rest draw a feature at a time, said.
-                    let level_room = if levels { *level_room.get_or_init(levels_room) } else { 0 };
+                    let level_room = if levels { *level_room_cell.get_or_init(levels_room) } else { 0 };
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     for (row, g) in drawn.iter().enumerate() {
@@ -7320,7 +7320,10 @@ fn render_frame_attempt(
                         };
                         (sym, marks)
                     };
-                    // A frame stopped while they waited draws none of their levels.
+                    // A frame stopped while they waited draws none of their levels. The sort
+                    // itself checks no Cancel: it sorts at most `MAX_STROKES` turns for each
+                    // feature the frame's room holds waiting (`levels_room`), with Cancel checked
+                    // just before it and every `cancel::EVERY` turns after.
                     if cancel::requested() {
                         turns.clear();
                     }
