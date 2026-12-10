@@ -6031,6 +6031,7 @@ fn shown_layers(session: &rustgis_engine::Session) -> u64 {
     )
         .hash(&mut h);
     (map.graticule_on_top, map.graticule_color).hash(&mut h);
+    map.swipe.map(|(id, x)| (id, x.to_bits())).hash(&mut h);
     for l in &map.layers {
         (
             l.id,
@@ -6039,9 +6040,14 @@ fn shown_layers(session: &rustgis_engine::Session) -> u64 {
             l.min_scale.map(f64::to_bits),
             l.max_scale.map(f64::to_bits),
             l.geometry_rev,
+            l.replacement_revision(),
             &l.definition_query,
             &l.mask,
         )
+            .hash(&mut h);
+        l.aggregation
+            .as_ref()
+            .map(|a| (a.hexagons, a.size.to_bits(), a.heat.is_some(), a.cluster.is_some(), a.displacement.is_some()))
             .hash(&mut h);
         l.raster_mask
             .as_ref()
