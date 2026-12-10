@@ -811,6 +811,7 @@ impl Layout {
                     scale,
                     shape,
                     grid,
+                    grids,
                     sections,
                     bearing,
                     pitch,
@@ -845,43 +846,53 @@ impl Layout {
                             *shape = FrameShape::Rectangle;
                         }
                     }
-                    if let Some(g) = grid {
-                        // A graticule's step in degrees, a measured grid's in its system's units.
-                        let step = finite_or(g.step, 0.0);
-                        g.step = match g.kind {
-                            GridKind::Graticule => step.clamp(0.0, MAX_GRATICULE_STEP),
-                            GridKind::Measured if step <= 0.0 => 0.0,
-                            GridKind::Measured => step.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
-                        };
-                        // The step across too; one that isn't a positive number is the first's again.
-                        g.step_y = g.step_y.filter(|y| y.is_finite() && *y > 0.0).map(|y| match g.kind {
-                            GridKind::Graticule => y.clamp(0.0, MAX_GRATICULE_STEP),
-                            GridKind::Measured => y.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
-                        });
-                        g.tick_length = finite_or(g.tick_length, tick_length()).clamp(0.0, MAX_TICK_MM);
-                        if g.label_position == LabelPosition::Unread {
-                            g.label_position = LabelPosition::Inside;
-                            label_positions_unread = label_positions_unread.saturating_add(1);
-                            // (Counted and said on its own: not an adjusted element too.)
-                            if let ElementKind::MapFrame { grid: Some(b), .. } = &mut before.kind {
+                    // A file with `grids` alone (only a hand-edited one): its first is `grid`, so
+                    // what is required of several is required of two.
+                    if grid.is_none() && !grids.is_empty() {
+                        *grid = Some(grids.remove(0));
+                    }
+                    // `before` holds the same grids, in the same places.
+                    if let ElementKind::MapFrame { grid: first, grids: rest, .. } = &mut before.kind {
+                        if first.is_none() && !rest.is_empty() {
+                            *first = Some(rest.remove(0));
+                        }
+                        for (g, b) in grid.iter_mut().chain(grids).zip(first.iter_mut().chain(rest)) {
+                            // A graticule's step in degrees, a measured grid's in its system's units.
+                            let step = finite_or(g.step, 0.0);
+                            g.step = match g.kind {
+                                GridKind::Graticule => step.clamp(0.0, MAX_GRATICULE_STEP),
+                                GridKind::Measured if step <= 0.0 => 0.0,
+                                GridKind::Measured => step.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
+                            };
+                            // The step across too; one that isn't a positive number is the first's again.
+                            g.step_y = g.step_y.filter(|y| y.is_finite() && *y > 0.0).map(|y| match g.kind {
+                                GridKind::Graticule => y.clamp(0.0, MAX_GRATICULE_STEP),
+                                GridKind::Measured => y.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
+                            });
+                            g.tick_length = finite_or(g.tick_length, tick_length()).clamp(0.0, MAX_TICK_MM);
+                            if g.label_position == LabelPosition::Unread {
+                                g.label_position = LabelPosition::Inside;
+                                label_positions_unread = label_positions_unread.saturating_add(1);
+                                // (Counted and said on its own: not an adjusted element too.)
                                 b.label_position = LabelPosition::Inside;
                             }
-                        }
-                        // MGRS labels name a WGS 84 UTM zone's squares, on a measured grid: on a
-                        // graticule, or with another system named (only a hand-edited file has
-                        // either), they are left off, and counted on their own.
-                        let named_other = g.crs.as_deref().is_some_and(|c| !c.trim().is_empty() && utm_zone_of(c).is_none());
-                        if g.mgrs && (g.kind != GridKind::Measured || named_other) {
-                            g.mgrs = false;
-                            mgrs_off = mgrs_off.saturating_add(1);
-                            // (Counted by `mgrs_off` and said in its own notice, so `before` matches:
-                            // not an adjusted element too.)
-                            if let ElementKind::MapFrame { grid: Some(b), .. } = &mut before.kind {
+                            // MGRS labels name a WGS 84 UTM zone's squares, on a measured grid: on a
+                            // graticule, or with another system named (only a hand-edited file has
+                            // either), they are left off, and counted on their own.
+                            let named_other = g.crs.as_deref().is_some_and(|c| !c.trim().is_empty() && utm_zone_of(c).is_none());
+                            if g.mgrs && (g.kind != GridKind::Measured || named_other) {
+                                g.mgrs = false;
+                                mgrs_off = mgrs_off.saturating_add(1);
+                                // (Counted by `mgrs_off` and said in its own notice, so `before` matches:
+                                // not an adjusted element too.)
                                 b.mgrs = false;
                             }
+                            g.width = finite_or(g.width, grid_width()).clamp(0.0, MAX_GRID_WIDTH);
+                            g.label_size = layout_text_in_range(g.label_size, GRID_LABEL_PT);
+                            halos_unread = halos_unread.saturating_add(usize::from(std::mem::take(&mut g.halo.damaged)));
+                            // (Counted and said as a halo: not an adjusted element too.)
+                            b.halo.damaged = false;
                         }
-                        g.width = finite_or(g.width, grid_width()).clamp(0.0, MAX_GRID_WIDTH);
-                        g.label_size = layout_text_in_range(g.label_size, GRID_LABEL_PT);
                     }
                     cut |= Section::clamp_all(sections);
                 }

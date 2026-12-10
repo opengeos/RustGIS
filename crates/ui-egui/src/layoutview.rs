@@ -924,7 +924,9 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
             (Field::Own("title"), ElementKind::Chart { title, .. }) => title.clone(),
             (Field::Own("unitLabel"), ElementKind::ScaleBar { unit_label, .. }) => Some(unit_label.clone().unwrap_or_default()),
             (Field::Label { layer, class }, kind @ ElementKind::Legend { .. }) => Some(format::legend_text(kind, layer, class.as_deref())),
-            (Field::Own("crs"), ElementKind::MapFrame { grid: Some(g), .. }) => Some(g.crs.clone().unwrap_or_default()),
+            (field, kind) if format::grid_place(field).is_some() => {
+                kind.grid_list().nth(format::grid_place(field)?).map(|g| g.crs.clone().unwrap_or_default())
+            }
             (field, ElementKind::MapFrame { sections, .. }) => {
                 format::section_place(field).and_then(|i| sections.get(i)).map(|s| s.name.clone())
             }
@@ -935,7 +937,7 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
         let Some(current) = current else { continue };
         let Some(text) = app.layout.typing.remove(&key) else { continue };
         // The CRS box sends its text trimmed, so an untouched box sends nothing.
-        let text = if matches!(field, Field::Own("crs")) { text.trim().to_string() } else { text };
+        let text = if format::grid_place(field).is_some() { text.trim().to_string() } else { text };
         if let Some(text) = format::send(app, &key, &current, text) {
             let mut p = format::field_change(&key.2, &current, text);
             p["layout"] = json!(key.0);

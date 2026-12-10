@@ -221,6 +221,10 @@ pub(crate) fn nice_step(span: f64, smallest: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].iter().map(|k| k * p).find(|s| *s >= rough).unwrap_or(10.0 * p)
 }
 
+/// The stretches of each edge the labels of a frame's grids already take (edge, from, to, in
+/// pixels), inside the frame and outside it: a later grid's label that would touch one is left out.
+pub(super) type Taken = [Vec<(Edge, f32, f32)>; 2];
+
 /// A grid over a frame as [`plan_grid`] works it out, before any of it is drawn: its lines, its
 /// MGRS square names and the edge labels kept, so the frame can leave out the map labels that
 /// would fall under them (#3359) before [`GridPlan::paint`] draws them.
@@ -279,13 +283,16 @@ impl GridPlan {
         covered.into_iter().map(|[l, t, r, b]| [l - reach, t - reach, r + reach, b + reach]).collect()
     }
 
-    /// Draws on `pm` the lines, the MGRS square names and the labels inside the frame, in that
-    /// order.
-    pub(super) fn paint(&self, pm: &mut Canvas) {
+    /// Draws on `pm` the lines.
+    pub(super) fn paint_lines(&self, pm: &mut Canvas) {
         if let Some(p) = &self.path {
             let stroke = Stroke { width: self.line_width.max(0.0) * self.ppp, ..Stroke::default() };
             pm.stroke_path(p, &paint(self.line_color, 1.0), &stroke, Transform::identity(), None);
         }
+    }
+
+    /// Draws on `pm` the MGRS square names and the labels inside the frame, in that order.
+    pub(super) fn paint_text(&self, pm: &mut Canvas) {
         for pass in self.passes() {
             for (s, x, y) in &self.squares {
                 grid_text(pm, s, (x * self.ppp, y * self.ppp), self.mgrs_px, true, pass);
@@ -398,15 +405,16 @@ fn grid_text(pm: &mut Canvas, s: &str, (cx, cy): (f32, f32), px: f32, bold: bool
 #[cfg(test)]
 pub(super) fn draw_grid(pm: &mut Canvas, map: &Map, view: &View, g: &Grid, comma: bool) -> Vec<(Edge, [f32; 4])> {
     let size = (pm.width() as f32, pm.height() as f32);
-    plan_grid(size, map, view, g, comma).map_or_else(Vec::new, |plan| {
-        plan.paint(pm);
+    plan_grid(size, map, view, g, comma, &mut Taken::default()).map_or_else(Vec::new, |plan| {
+        plan.paint_lines(pm);
+        plan.paint_text(pm);
         plan.boxes()
     })
 }
 
 /// [`draw_grid`] worked out for a frame `size` pixels, nothing drawn yet: `None` where the frame
 /// shows no place on the Earth or a measured grid has no coordinate system to draw in.
-pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comma: bool) -> Option<GridPlan> {
+pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comma: bool, taken: &mut Taken) -> Option<GridPlan> {
     let ppp = view.pixels_per_point as f32;
     // Its labels' size against the default (#2581): their room from the edge and between them,
     // and MGRS squares' names, follow in proportion, a point at the default being `unit` pixels.
@@ -549,7 +557,7 @@ pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comm
             }
     };
     let mut planned = Vec::new();
-    for (edge, at, s) in kept_labels(labels, (pw, ph), (along, across), label_px, unit) {
+    for (edge, at, s) in kept_labels(labels, (pw, ph), (along, across), label_px, unit, &mut taken[usize::from(outside)]) {
         let tw = text::measure(&s, label_px / 1.33, false);
         // Its centre, and half its size across and down (its halo and descenders included: the
         // halo [`text::text_at`] draws reaches `halo` past the letters along the text).
@@ -679,10 +687,10 @@ pub(super) fn kept_labels(
     (along, across): (impl Fn(Edge, &str) -> f32, impl Fn(Edge, &str) -> f32),
     label_h: f32,
     unit: f32,
+    taken: &mut Vec<(Edge, f32, f32)>,
 ) -> Vec<(Edge, f32, String)> {
     let own_edge = |edge: Edge, lon: bool| matches!(edge, Edge::Top | Edge::Bottom) == lon;
     labels.sort_by_key(|(edge, _, _, lon)| !own_edge(*edge, *lon));
-    let mut taken: Vec<(Edge, f32, f32)> = Vec::new();
     let mut kept = Vec::new();
     for (edge, at, s, lon) in labels {
         let length = along(edge, &s);

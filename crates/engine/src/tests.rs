@@ -381,6 +381,10 @@ mod layout_grid_step_y;
 #[path = "tests/layout_extent_fill.rs"]
 mod layout_extent_fill;
 
+/// Several grids on a map frame (#4019).
+#[path = "tests/layout_multi_grid.rs"]
+mod layout_multi_grid;
+
 /// A layout grid's labels outside its map frame (#3847).
 #[path = "tests/layout_grid_labels_outside.rs"]
 mod layout_grid_labels_outside;
