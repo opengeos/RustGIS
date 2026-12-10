@@ -555,6 +555,6 @@ A DXF entity was placed using a fallback extrusion direction because the supplie
 
 A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.
 
-**Where you see it:** a chart in the Infographics pane (Chart a Layer), Validate Topology, Route, Neighborhood and Simulate Points, when a layer's saved query names a field it no longer has or does not parse.
+**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Validate Topology, Route, Neighborhood, Simulate Points and the AlphaEarth similarity's reference layer, when a layer's saved query names a field it no longer has or does not parse.
 
 **What to do:** Fix or clear the layer's definition query (Data › Definition Query).

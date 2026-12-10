@@ -1830,6 +1830,8 @@ fn tools_read_the_features_a_definition_query_keeps() {
         assert_eq!(query_notices.len(), usize::from(!text.is_empty()), "{query_notices:?}");
         if !text.is_empty() {
             assert!(query_notices[0].text.contains("no_such_field"), "{query_notices:?}");
+            // Read without the query: a loss, so --strict, Python and MCP see it.
+            assert_eq!(query_notices[0].loss(), Some(rustgis_data::loss::LossCode::AssumedNoQuery), "{query_notices:?}");
         }
     }
 
