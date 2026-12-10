@@ -87,7 +87,7 @@ fn a_label_moved_by_hand_stays_where_it_was_put() {
 }
 
 #[test]
-fn paused_labels_convert_at_label_points() {
+fn paused_labels_are_said_when_converting() {
     let mut s = world();
     s.map_mut().label_display.paused = true;
     let mark = s.notice_mark();
@@ -121,6 +121,39 @@ fn each_class_takes_its_own_labels_places() {
     s.run("labels.class.add", &json!({"layer": "Cities", "name": "Big", "where": "pop_max > 5000000"})).unwrap();
     s.run("labels.placement", &json!({"layer": "Cities", "class": "Big", "position": "below"})).unwrap();
     let before = placed(&s, "Cities");
+    // Those of Big, the first class.
+    let (width, height) = s.view_size;
+    let mut map = s.map().detached();
+    let id = map.layer_by_name("Cities").unwrap().id;
+    map.layer_mut(id).unwrap().labels.enabled = true;
+    let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera: map.camera, sky: false };
+    let frame = rustgis_render::render_offscreen(&mut map, &view).expect("a frame");
+    let of_big: Vec<(f32, f32)> = frame.keyed_labels().filter(|(k, _)| k.0 == id && k.2 == 0).map(|(_, l)| (l.center_x(), l.y)).collect();
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     assert!(assert_on_labels(&s, &before, "Cities Annotation") > 0);
+    // Each point is at a label of its own class.
+    let ds = &s.map().layer_by_name("Cities Annotation").unwrap().dataset;
+    let class = ds.field_index("CLASS").unwrap();
+    let big: Vec<(f32, f32)> = points(&s, "Cities Annotation")
+        .into_iter()
+        .enumerate()
+        .filter(|(row, _)| ds.value(*row, class).to_string() == "Big")
+        .map(|(_, p)| p.1)
+        .collect();
+    assert!(!of_big.is_empty() && of_big.iter().all(|a| big.iter().any(|b| near(*a, *b))));
+}
+
+#[test]
+fn the_annotation_draws_its_labels_where_they_were_despite_an_offset() {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Cities", "offset": [12, -8]})).unwrap();
+    let before = placed(&s, "Cities");
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let after = placed(&s, "Cities Annotation");
+    // Collisions may leave some out of either, but none drawn in both has moved.
+    let moved: Vec<_> = after
+        .iter()
+        .filter(|(t, to)| before.iter().any(|(u, _)| t == u) && !before.iter().any(|(u, at)| t == u && near(*at, *to)))
+        .collect();
+    assert!(moved.is_empty(), "{moved:?}");
 }

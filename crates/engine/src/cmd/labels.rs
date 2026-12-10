@@ -1130,7 +1130,7 @@ struct Site {
 
 /// Where the map, as it stands and in a view the size of the command's, puts each of layer `l`'s
 /// labels, by feature id and class: drawn off screen on a copy of the map holding `l` (the whole
-/// of a layer read in place), its labels on. A repeated label gives its first.
+/// of a layer read in place), its labels on. A repeated label gives the one at its line's middle.
 fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections::HashMap<(u64, usize), Site>, String> {
     let mut map = s.map().detached();
     let copy = map.layer_mut(l.id).ok_or("no such layer")?;
@@ -1159,10 +1159,11 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
         .keyed_labels()
         .filter(|(k, _)| k.0 == l.id && k.3 == 0)
         .filter_map(|(k, label)| {
-            // A curved one by its middle character.
-            let (x, y, angle) = match label.glyphs.get(label.glyphs.len() / 2) {
-                Some(g) => (label.x + g.dx, label.y + g.dy, Some(g.angle)),
-                None => (label.center_x(), label.y, label.angle),
+            // A curved one by its middle: between its two middle characters when even.
+            let n = label.glyphs.len();
+            let (x, y, angle) = match (label.glyphs.get(n.saturating_sub(1) / 2), label.glyphs.get(n / 2)) {
+                (Some(a), Some(b)) => (label.x + (a.dx + b.dx) / 2.0, label.y + (a.dy + b.dy) / 2.0, Some(b.angle)),
+                _ => (label.center_x(), label.y, label.angle),
             };
             let (x, y) = (f64::from(x), f64::from(y));
             let at = match &globe {
@@ -1193,7 +1194,8 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     if !has_label_text(s.map().layer(id).ok_or("no such layer")?, scale) {
         return Err("the layer has no label field".into());
     }
-    if s.map().camera.pitch != 0.0 {
+    let paused = s.map().label_display.paused;
+    if s.map().camera.pitch != 0.0 && !paused {
         return Err("the view is tilted; look straight down to convert labels, as they're placed as the map shows them".into());
     }
     // Its features, all of them: a copy of a layer read in place holds those of its whole source.
@@ -1225,7 +1227,6 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         return Err("the layer has no label field".into());
     }
     let classes = !l.labels.classes.is_empty();
-    let paused = s.map().label_display.paused;
     let sites = if paused { Default::default() } else { placed_sites(s, l)? };
     // Labels the view didn't place, left at their feature's label point.
     let mut not_placed = 0usize;
@@ -1365,7 +1366,8 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                     let placed = site.and_then(|site| site.at).and_then(|c| put_at([c.x, c.y]));
                     astray.set(counted.0);
                     unplaced.set(counted.1);
-                    not_placed += usize::from(site.is_none() && !along_line && !paused);
+                    let lost = site.is_none_or(|site| site.at.is_some() && placed.is_none());
+                    not_placed += usize::from(lost && !along_line && !paused);
                     (None, placed.unwrap_or(at))
                 }
             };
@@ -1381,7 +1383,12 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
             if by_angle {
                 let turns = class.by.angle.is_some() && !along_line;
                 let by_expr = || e.filter(|_| turns).and_then(|e| e.angle(&l.dataset, row));
-                attrs.push(number(site.and_then(|site| site.angle).or_else(by_expr)));
+                // The expression's own number where it draws the same (kept upright, half a turn).
+                let angle = match (by_expr(), site.and_then(|site| site.angle)) {
+                    (Some(e), Some(a)) if ((e - a + 90.0).rem_euclid(180.0) - 90.0).abs() < 0.01 => Some(e),
+                    (e, a) => a.or(e),
+                };
+                attrs.push(number(angle));
             }
             ds.push(Some(Geometry::Point(at)), attrs);
             let flat = moved_to.is_none() && along_line;
@@ -1457,7 +1464,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     };
     let not_placed_note = (not_placed > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} label(s) weren't placed in that view and are at their feature's label point",
+            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range or with no room) and are at their feature's label point",
             [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
         )
     });
@@ -1473,6 +1480,10 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         // And on one line.
         c.stack = false;
         c.min_size = None;
+        // The places read already include it. Paused, none were read, so it stays.
+        if !paused {
+            c.offset = [0.0; 2];
+        }
         // Not along a line any more, so its distance from one goes too (#1187).
         c.line_offset = 0.0;
         // The annotations' ids aren't the features': each moved label is already at its place.
