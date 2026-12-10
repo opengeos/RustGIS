@@ -263,6 +263,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     }
     let (room_side, room_end) = if outside { (0.0, 0.0) } else { (strip_side, strip_end) };
     let (ring_side, ring_end) = if outside { (strip_side, strip_end) } else { (0.0, 0.0) };
+    let ring = |on: bool, room: f64| if on { room } else { 0.0 };
+    let (ring_l, ring_r) = (ring(labelled.left, ring_side), ring(labelled.right, ring_side));
+    let (ring_t, ring_b) = (ring(labelled.top, ring_end), ring(labelled.bottom, ring_end));
     let reference = reference.unwrap_or_else(|| language.reference(step.is_some()).map(Into::into).to_vec());
     let step_said = step.map_or_else(
         || "—".to_string(),
@@ -1058,7 +1061,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             let area = (sheet && !slide && matches!(style, Style::Panel | Style::Editorial))
                 .then(|| aspect(&plane))
                 .flatten()
-                .map(|a| (((lw - 2.0 * (room_side + ring_side)).max(1.0) * a + 2.0 * (room_end + ring_end)) * 1.15).max(40.0 * k));
+                .map(|a| (((lw - 2.0 * room_side - ring_l - ring_r).max(1.0) * a + 2.0 * room_end + ring_t + ring_b) * 1.15).max(40.0 * k));
             // The least a sheet is cut to, with 1·k to spare (a pass may land 0.5 mm short): its
             // column's texts down to the locator and 30·k for it and the legend (which the panel's
             // check asks for), or the 40·k the map's frame needs. A shorter frame fails the next
@@ -1082,7 +1085,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             _ if freed > 0.0 => {
                 // The height the frame must grow to for its legend: none when the column holds it.
                 let short = laid.3.filter(|_| legend.is_some() || colorbar).and_then(|c| {
-                    let inner = inner_frame((lw, lh), (room_side + ring_side, room_end + ring_end));
+                    let inner = inner_frame((lw - ring_l - ring_r, lh - ring_t - ring_b), (room_side, room_end));
                     let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, inner)
                         .map(|(center, fitted)| (center, fixed_scale.unwrap_or(fitted)))?;
                     // Read on a copy: the session's map is only changed after the last refusal.
@@ -1132,11 +1135,13 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let ((fx, fy, fw, fh), cells) =
         if mosaic { mosaic_cells((fx, fy, fw, fh), panels.len(), 3.0 * k) } else { ((fx, fy, fw, fh), Vec::new()) };
     // The frame gives up the ring its outside labels are written in, on each edge they are on.
-    let (fx, fy, fw, fh) = {
-        let (l, r) = (if labelled.left { ring_side } else { 0.0 }, if labelled.right { ring_side } else { 0.0 });
-        let (t, b) = (if labelled.top { ring_end } else { 0.0 }, if labelled.bottom { ring_end } else { 0.0 });
-        (fx + l, fy + t, fw - l - r, fh - t - b)
-    };
+    // Like the strips inside, it takes no more than half the frame.
+    if ring_l + ring_r > fw / 2.0 || ring_t + ring_b > fh / 2.0 {
+        return Err(
+            "grid \"labelSize\" leaves no room for the map: labels this large outside the frame would take more than half of it".into()
+        );
+    }
+    let (fx, fy, fw, fh) = (fx + ring_l, fy + ring_t, fw - ring_l - ring_r, fh - ring_t - ring_b);
     // The extent fits within the grid's label strips (drawn inside the frame along its labelled
     // edges), on both sides so it stays centred, and its labels cover none of it.
     let (strip_w, strip_h) = (2.0 * room_side, 2.0 * room_end);
@@ -2050,7 +2055,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // unveiled map; the map under them stays unveiled, which is said too.
     if let Some((x, y, w, h)) = veiled {
         warnings.push(
-            "what the map draws outside the extent is veiled to make room for the legend (except the strips under the graticule's labels), and the surrounds are grouped there: \"veil\": false leaves it unveiled"
+            "what the map draws outside the extent is veiled to make room for the legend (except any strips under the graticule's labels), and the surrounds are grouped there: \"veil\": false leaves it unveiled"
                 .into(),
         );
         let (x0, y0) = (x.max(area.0), y.max(area.1));

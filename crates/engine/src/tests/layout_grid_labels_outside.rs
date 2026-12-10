@@ -129,7 +129,7 @@ fn a_damaged_label_position_opens_inside_and_is_counted() {
     }
 }
 
-/// The frame's box of a publication given `parts`, and the project's `requires`.
+/// A publication given `parts`, and its map frame's box.
 fn published(parts: Value) -> (Session, (f64, f64, f64, f64)) {
     let mut s = world();
     let mut p = json!({"profile": "a4-portrait", "extent": [-30.0, -30.0, -20.0, -22.0]});
@@ -155,7 +155,7 @@ fn a_publication_gives_its_frame_a_ring_for_labels_outside_on_the_edges_labelled
 }
 
 #[test]
-fn a_publication_with_its_labels_outside_leaves_the_surrounds_clear_of_a_strip_inside() {
+fn a_publication_with_its_labels_outside_keeps_no_strip_inside_the_frame() {
     let room = |s: &Session| {
         let find = |n: &str| s.project.layouts[0].elements.iter().find(|e| e.name == n).map(|e| (e.x, e.w)).unwrap();
         let (frame, arrow) = (find("Map Frame"), find("North Arrow"));
@@ -171,6 +171,14 @@ fn a_publication_figure_keeps_its_labels_outside_on_the_page() {
     let (_, (ox, oy, ow, oh)) = published(json!({"profile": "figure-1col", "grid": {"labelPosition": "outside"}}));
     // A figure labels its left and bottom edges: the frame leaves the page's edge there only.
     assert!(ox > x && oy == y && (ox + ow - (x + w)).abs() < 1e-6 && oh < h, "{ox} {oy} {ow} {oh}");
+}
+
+#[test]
+fn a_publication_refuses_outside_labels_so_large_they_leave_no_frame() {
+    let mut s = world();
+    let params =
+        json!({"profile": "a4-portrait", "extent": [-30.0, -30.0, -20.0, -22.0], "grid": {"labelPosition": "outside", "labelSize": 100}});
+    refused(&mut s, "layout.publication", params, "labelSize");
 }
 
 #[test]
@@ -192,6 +200,8 @@ fn a_saved_command_that_puts_labels_outside_requires_it() {
         ("layout.addElement", json!({"kind": "grid", "labelPosition": "outside", "off": "yes"}), false),
         ("layout.update", json!({"element": 1, "grid": {"labelPosition": "outside"}}), true),
         ("layout.update", json!({"element": 1, "grid": {"step": 5}}), false),
+        ("layout.publication", json!({"grid": {"labelPosition": "outside"}}), true),
+        ("layout.publication", json!({"grid": {"labelPosition": "inside"}}), false),
         ("script.run", json!({"script": "layout.addElement {\"kind\": \"grid\", \"labelPosition\": \"outside\"}"}), true),
     ] {
         let mut document = serde_json::to_value(Project::default()).unwrap();
