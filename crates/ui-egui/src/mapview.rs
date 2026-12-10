@@ -3565,7 +3565,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         // With the Move Label tool, a layer's label grabbed by its text moves; elsewhere the map pans.
         let label = (tool == Tool::MoveLabel && !middle).then(|| label_at(app, rect, origin)).flatten();
         // The selected shape, grabbed on it, moves (a text keeps its own grab above); any other drag is as before.
-        // A plugin waiting for a box keeps the drag, as it does over a text.
+        // A plugin waiting for a box keeps the drag (a text is grabbed all the same).
         let shape = (grabbed.is_none() && plain_grab && !touch && !crate::pluginpanel::picks_box(app))
             .then(|| shape_graphic_at(app, rect, origin))
             .flatten()

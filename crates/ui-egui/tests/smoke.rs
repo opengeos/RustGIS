@@ -6251,12 +6251,12 @@ fn a_shape_drag_does_not_outlive_an_undo() {
 #[test]
 fn a_shape_drag_whose_place_is_turned_away_says_so_and_moves_nothing() {
     let mut h = harness();
-    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (shape, _) = selected_rectangle(&mut h, true);
     h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
     h.run_steps(2);
     let map = h.state().session.map();
     let c = map.to_lonlat(map.camera.center).unwrap();
-    let centre = h.state().lonlat_to_screen(c.x, c.y).unwrap_or(centre);
+    let centre = h.state().lonlat_to_screen(c.x, c.y).unwrap();
     let (before, mark) = (rectangle_west(&h, shape), h.state().session.notice_mark());
     let button =
         |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
