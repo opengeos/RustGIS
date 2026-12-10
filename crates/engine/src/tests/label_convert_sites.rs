@@ -196,10 +196,48 @@ fn a_layer_read_in_place_is_converted_where_its_labels_go() {
             (n.to_string(), s.map().camera.to_screen(m, w, h).1 as f32)
         })
         .collect();
+    // All placed: nothing to say about it.
+    assert!(!said(&s, 0, "weren't placed"));
     let converted = points(&s, "places Annotation");
     assert_eq!(converted.len(), 3);
     for (name, (_, y)) in converted {
         assert!(y < on_points[&name] - 2.0, "{name}: {y} vs {}", on_points[&name]);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn on_a_turned_map_a_curved_labels_point_is_drawn_at_the_placed_angle() {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Countries", "position": "curved"})).unwrap();
+    s.map_mut().camera.bearing = 40.0;
+    // Each label's angle as drawn, in degrees: a curved one's at its middle.
+    let angles = |s: &Session, layer: &str| -> Vec<(String, f32)> {
+        let mut map = s.map().detached();
+        let id = map.layer_by_name(layer).unwrap().id;
+        map.layer_mut(id).unwrap().labels.enabled = true;
+        let (width, height) = s.view_size;
+        let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera: map.camera, sky: false };
+        let frame = rustgis_render::render_offscreen(&mut map, &view).expect("a frame");
+        frame
+            .keyed_labels()
+            .filter(|(k, _)| k.0 == id)
+            .map(|(_, l)| {
+                let a = l.glyphs.get(l.glyphs.len() / 2).map_or(l.angle.unwrap_or(0.0), |g| g.angle);
+                (l.text.clone(), a.to_degrees())
+            })
+            .collect()
+    };
+    let before = angles(&s, "Countries");
+    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
+    let mut turned = 0;
+    for (text, a) in angles(&s, "Countries Annotation") {
+        // Straight now, so held upright it may read from the other end.
+        let off = before.iter().filter(|(t, _)| *t == text).map(|(_, b)| ((a - b + 90.0).rem_euclid(180.0) - 90.0).abs());
+        if let Some(off) = off.min_by(f32::total_cmp) {
+            assert!(off < 0.5, "{text}: {off} degrees off");
+            turned += usize::from(a.abs() > 5.0);
+        }
+    }
+    assert!(turned > 0, "some are turned");
 }

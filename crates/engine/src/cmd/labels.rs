@@ -1180,7 +1180,8 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
 }
 
 /// Converts a layer's labels into an annotation layer: one point per label, where the map places
-/// it in the view (at the label point when it isn't placed there, and along lines), carrying the label text and drawn with the same text symbol. Each class labelling a feature
+/// it in the view (at the label point when it isn't placed there, and along lines), carrying
+/// the label text and drawn with the same text symbol. Each class labelling a feature
 /// gives it a point (a hidden class none); with classes besides Default, a CLASS field keeps
 /// which, and the annotation has the same classes, each picking its points by it. The layer's
 /// own labels turn off. A layer read in place converts all of its source's features, not just
@@ -1188,8 +1189,12 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
 /// them ahead on a thread of its own, as for Load All Features, whatever asks for the conversion
 /// there; a script or the command line reads them where the command runs. The conversion itself
 /// runs on the app's thread, as it adds the annotation layer and turns the layer's labels off in
-/// one undoable step. It places the labels first, drawing one frame of a copy of the map there too, as that reads
-/// the map as it stands; no Cancel check within it (some 75 ms for 20,000 points, debug).
+/// one undoable step.
+///
+/// It places the labels first, drawing one frame of a copy of the map. That stays on the app's
+/// thread too: it places them on the map as it stands, which could change under a read on another
+/// thread, and costs one redraw of the map (some 75 ms for 20,000 points, debug). It has no
+/// Cancel within it.
 fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let scale = s.map().scale();
