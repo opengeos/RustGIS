@@ -4935,6 +4935,30 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     let mut report = Report::default();
     read_style(&qml("marker", &layers), "Towns", &mut report).unwrap();
     assert!(!report.notes.iter().any(|n| n.text.contains("past 255")), "{:?}", report.notes);
+    // A line stroke's level past 255 is said the same way, and drawn at 255.
+    let stroke_at = |pass: u32| {
+        format!(
+            r#"<layer class="SimpleLine" enabled="1" pass="{pass}"><Option type="Map"><Option name="line_color" value="0,0,0,255"/><Option name="line_width" value="1"/></Option></layer>"#
+        )
+    };
+    let line_qml = |levels: u8| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol" symbollevels="{levels}"><symbols><symbol type="line" name="0" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+            stroke_at(0),
+            stroke_at(300)
+        )
+    };
+    let mut report = Report::default();
+    let s = read_style(&line_qml(1), "Roads", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("past 255") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)));
+    let levels: Vec<_> = s.line_strokes.unwrap_or_default().iter().map(|k| k.level).collect();
+    assert_eq!(levels, vec![Some(0), Some(255)]);
+    let mut report = Report::default();
+    let s = read_style(&line_qml(0), "Roads", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("past 255")), "{:?}", report.notes);
+    // Without levels, none is kept for it, as before.
+    let levels: Vec<_> = s.line_strokes.unwrap_or_default().iter().map(|k| k.level).collect();
+    assert_eq!(levels, vec![Some(0), None]);
     // A lone marker at pass 2: a mark at level 2, not the plain symbol (at level 0).
     let s = read_style(&qml("marker", &marker(2, "0,0,255,255", 3.0)), "Towns", &mut Report::default()).unwrap();
     let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();

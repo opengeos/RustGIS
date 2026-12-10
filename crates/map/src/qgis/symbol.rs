@@ -145,7 +145,7 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
     }
     let mut out = match sym.attribute("type") {
         Some("fill") => fill(&layers, reference, layer, report),
-        Some("line") => line(&layers, reference, layer, report),
+        Some("line") => line(&layers, reference, levels, layer, report),
         _ => marker(&layers, reference, turned && rotation.is_none(), levels, layer, report),
     };
     out.rotation = rotation;
@@ -665,7 +665,25 @@ pub(super) fn read_gradient_stops(stops: &str, most: usize) -> GradientStops {
     read
 }
 
-fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &mut Report) -> Converted {
+/// A symbol layer's level (QGIS's pass), where it gives one QGIS reads as a number; past the last
+/// level, the last, said so, where the layer is drawn in levels (none kept where it isn't).
+fn pass_of(l: Node, levels: bool, layer: &str, report: &mut Report) -> Option<u8> {
+    let read = l.attribute("pass")?.trim().parse::<u32>().ok()?;
+    if !levels && read > u32::from(u8::MAX) {
+        return None;
+    }
+    if read > u32::from(u8::MAX) {
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            rustgis_data::loss::LossCode::ApproximatedLevels,
+            "symbol levels past 255: drawn at level 255, together, so their order among themselves is lost",
+        );
+    }
+    Some(read.min(u32::from(u8::MAX)) as u8)
+}
+
+fn line(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &str, report: &mut Report) -> Converted {
     let mut strokes = Vec::new();
     for (l, p) in layers {
         match l.attribute("class").unwrap_or_default() {
@@ -675,7 +693,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
                 if style == "no" || c.a() == 0 {
                     continue;
                 }
-                let pass = l.attribute("pass").and_then(|v| v.trim().parse::<u8>().ok());
+                let pass = pass_of(*l, levels, layer, report);
                 let width = size(p, "line_width", reference, layer, report).unwrap_or(0.26 * 96.0 / 25.4);
                 strokes.push(
                     LineStroke {
@@ -700,7 +718,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
                     .clamped(),
                 );
             }
-            class @ ("MarkerLine" | "HashLine") => strokes.extend(along(*l, p, class == "HashLine", reference, layer, report)),
+            class @ ("MarkerLine" | "HashLine") => strokes.extend(along(*l, p, class == "HashLine", reference, levels, layer, report)),
             "ArrowLine" => report.skipped(layer, "arrow lines"),
             other => report.skipped(layer, format!("{other} line symbol layers")),
         }
@@ -728,7 +746,15 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
 
 /// A marker line (`hash` false) or hashed line as strokes of markers or hash marks along the line:
 /// one for each layer of the symbol it places, bottom first, all at its places.
-fn along(l: Node, p: &[(String, String)], hash: bool, reference: Option<f64>, layer: &str, report: &mut Report) -> Vec<LineStroke> {
+fn along(
+    l: Node,
+    p: &[(String, String)],
+    hash: bool,
+    reference: Option<f64>,
+    levels: bool,
+    layer: &str,
+    report: &mut Report,
+) -> Vec<LineStroke> {
     let num = |k: &str| prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
     let at = placements(p, layer, report);
     if at.is_empty() {
@@ -755,7 +781,7 @@ fn along(l: Node, p: &[(String, String)], hash: bool, reference: Option<f64>, la
         ..LineMarkers::default()
     };
     let across = offset(p, "offset", reference, layer, report).unwrap_or(0.0);
-    let pass = l.attribute("pass").and_then(|v| v.trim().parse::<u8>().ok());
+    let pass = pass_of(l, levels, layer, report);
     let Some(sym) = l.children().find(|c| c.has_tag_name("symbol")) else { return Vec::new() };
     let alpha = sym.attribute("alpha").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
     let fade = |c: Rgba| c.with_alpha((f32::from(c.a()) * alpha).round() as u8);
@@ -976,18 +1002,7 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
         let drawn_outline = outline.filter(|_| prop(p, "outline_style") != Some("no") && width > 0.0);
         // Its symbol level, for a layer drawn in levels (QGIS's pass: 0 where it has none, or none
         // QGIS reads as a number; past the last level, the last).
-        let pass = levels.then(|| {
-            let read = l.attribute("pass").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
-            if read > u32::from(u8::MAX) {
-                report.lost(
-                    layer,
-                    NoteKind::Approximated,
-                    rustgis_data::loss::LossCode::ApproximatedLevels,
-                    "symbol levels past 255: drawn at level 255, together, so their order among themselves is lost",
-                );
-            }
-            read.min(u32::from(u8::MAX)) as u8
-        });
+        let pass = levels.then(|| pass_of(*l, true, layer, report).unwrap_or(0));
         marks.push(LineStroke {
             color: Some(fill),
             width: Some(width),
