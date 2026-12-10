@@ -59,17 +59,20 @@ enum DragKind {
         row: usize,
         origin: Pos2,
     },
-    /// Moving the selected shape (a rectangle, circle, ellipse, line, polygon, freehand or point
-    /// graphic), grabbed on it: its layer id and row, and where the press was. Held by the drag
-    /// itself, so it ends with it, however it ends.
+    /// Moving the selected shape (any graphic but a text), grabbed on it: its layer id and row, and
+    /// the place pressed. It ends on the primary button's release, which moves the shape; it is
+    /// dropped, moving nothing, when what was grabbed changes (see the drag in `interact`: the
+    /// selection, the map or project, the tool, what the map draws, Esc, another button's
+    /// release, the window losing focus, the project edited by something else, the map not shown).
     Shape {
         layer: u32,
         row: usize,
         /// The place on the map that was grabbed: the press follows it when the view moves under
         /// the drag (the arrow keys), and the move starts from it.
         from: Coord,
-        /// The project and the map it was grabbed in: another one shown drops the drag.
-        scene: (u64, usize),
+        /// The project and the map it was grabbed in (by their identity): another one shown drops
+        /// the drag.
+        scene: (u64, u64),
     },
     /// Moving a layer's label with the Move Label tool: where the press was. The label, and what
     /// it labels, are in `MapView::moving_label`.
@@ -861,6 +864,13 @@ impl MapView {
         Some(self.view_rect?.0.min + vec2(label.x, label.y))
     }
 
+    /// What a change made to the project by something else (a relay, a plugin, a script) ends: a
+    /// label or a shape being dragged, which were grabbed in what it may have changed.
+    pub(crate) fn cancel_edit_drags(&mut self) {
+        self.cancel_label_drag();
+        self.cancel_shape_drag();
+    }
+
     /// Drops a shape being dragged, leaving it where it is.
     pub(crate) fn cancel_shape_drag(&mut self) {
         if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::Shape { .. })) {
@@ -1032,16 +1042,20 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     app.ui.in_use.drawn(crate::inuse::Pane::View, ui.layer_id(), ui.available_rect_before_wrap());
     crate::vertexedit::cancel_stale_drag(app);
     crate::vertexedit::say_unplaced(app);
+    // A shape held while the map isn't shown never sees its release: it is let go.
     if app.mb.shown() {
+        app.map.cancel_shape_drag();
         crate::modeldesigner::show(app, ui);
         return;
     }
     // A layout in a window of its own leaves the view to the map.
     if app.session.active_layout.is_some() && !crate::layoutview::detached(app) {
+        app.map.cancel_shape_drag();
         crate::layoutview::show(app, ui);
         return;
     }
     if app.ws.catalog_view {
+        app.map.cancel_shape_drag();
         egui::Frame::NONE.inner_margin(egui::Margin::same(16)).show(ui, |ui| crate::workspacepanes::catalog_view(app, ui, &t));
         return;
     }
@@ -2695,8 +2709,9 @@ pub(crate) fn lonlat_to_screen(app: &RustGisApp, rect: Rect, c: Coord) -> Option
 /// it closes: the rings of a polygon, the parts of a line, the places of a point. A place the map
 /// doesn't show (behind the globe) is left out; a shape with a place that can't be given in
 /// longitude/latitude is left out whole (not grabbed, no preview), as the move would be refused.
-/// On the globe the visible places of a shape partly behind it are joined by straight edges, so the
-/// grab and the preview have a chord where the shape's own edge goes behind the horizon.
+/// On the globe the places of any shape are joined by straight edges between its vertices, where the
+/// map bends a long edge along the globe, so the grab and the preview have a chord there, and one
+/// where a shape's own edge goes behind the horizon.
 fn shape_on_screen(
     app: &RustGisApp,
     rect: Rect,
@@ -2744,23 +2759,26 @@ fn only_selected(map: &rustgis_engine::map::Map) -> Option<(u32, usize)> {
     rows.next().is_none().then_some(one)
 }
 
-/// The selected graphic of any shape but a text (a rectangle, circle, ellipse, line, polygon,
-/// freehand, point or picture) under the screen point `p`, as (layer id, row), when it is the only
-/// thing selected: inside it, or within a few pixels of its outline. A graphics layer that isn't
-/// selectable (`layer.selectable`) isn't grabbed, as for a text.
-fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<(u32, usize)> {
+/// The layer of the graphic at (`id`, `row`) when it is one the map lets be grabbed and moved: a
+/// graphic of any shape but a text, on a layer that is selectable, that the map draws as it draws
+/// it (not hidden, not at no opacity, not in a row a filter or the time hides, not beyond the view
+/// clipping distance), as for a text.
+fn grabbable_shape(app: &RustGisApp, id: u32, row: usize) -> Option<&rustgis_engine::map::Layer> {
     use rustgis_engine::map::graphics;
     let (map, scale) = (app.session.map(), app.session.scale());
-    let (id, row) = only_selected(map)?;
     let l = map.layer(id)?;
     if !l.graphics || !l.selectable || graphics::kind(&l.dataset, row) == "text" {
         return None;
     }
-    // Only a shape drawn as the map draws it, as for a text: not on a hidden layer, at no opacity, in a
-    // row a filter or the time hides, or beyond the view clipping distance.
-    if !map.draws_at(l, scale) || map.layer_opacity(l) <= 0.0 || drawn_rows_in_view(map, l, scale).get(row) != Some(&true) {
-        return None;
-    }
+    (map.draws_at(l, scale) && map.layer_opacity(l) > 0.0 && drawn_rows_in_view(map, l, scale).get(row) == Some(&true)).then_some(l)
+}
+
+/// The selected graphic of any shape but a text under the screen point `p`, as (layer id, row),
+/// when it is the only row selected on the map and `grabbable_shape`: inside it (a closed shape
+/// only), or within a few pixels of its outline or place.
+fn shape_graphic_at(app: &RustGisApp, rect: Rect, p: Pos2) -> Option<(u32, usize)> {
+    let (id, row) = only_selected(app.session.map())?;
+    let l = grabbable_shape(app, id, row)?;
     let parts = shape_on_screen(app, rect, &l.dataset, l.dataset.features.geometry(row)?);
     let (near, point_extra) = (6.0, 4.0);
     let on_outline = parts.iter().any(|(pts, closed)| match pts.as_slice() {
@@ -3573,7 +3591,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         let kind = if let Some((layer, row)) = grabbed {
             DragKind::Text { layer, row, origin }
         } else if let Some((layer, row, from)) = shape {
-            DragKind::Shape { layer, row, from, scene: (app.session.opened, app.session.project.active_map) }
+            DragKind::Shape { layer, row, from, scene: (app.session.opened, app.session.map().instance_id()) }
         } else if let Some(l) = label
             && let Some((layer, feature, class)) = l.collide.source
             && let Some(class) = label_class_name(app, layer, class)
@@ -3702,18 +3720,23 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // there, as one undo step, on release. A move the engine refuses (a place the map doesn't show)
     // is said.
     if let Some((_, DragKind::Shape { layer, row, from, scene })) = app.map.drag {
-        // Dropped where it was when what was grabbed is no longer what is selected (an undo, another
-        // map or project, a click elsewhere) or the tool is no longer one that grabs it.
-        // Where the grab is now on the screen: the view may have moved under the drag (the arrow
-        // keys), and the grab with it; off the screen (round the globe) it is let go.
-        let grab = lonlat_to_screen(app, rect, from);
+        // Dropped where it was when what was grabbed is no longer what the map lets be grabbed:
+        // another selection, map or project, a tool that doesn't grab it, a layer hidden or made
+        // unselectable or a row no longer drawn (a filter, the time, the view clipping distance);
+        // or when the gesture is over without a release of the primary button: Esc, the window
+        // losing focus.
         if only_selected(app.session.map()) != Some((layer, row))
-            || scene != (app.session.opened, app.session.project.active_map)
+            || scene != (app.session.opened, app.session.map().instance_id())
             || !matches!(app.session.tool, Tool::Explore | Tool::Select)
+            || grabbable_shape(app, layer, row).is_none()
+            || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused)
         {
             app.map.drag = None;
             return;
         }
+        // Where the grab is now on the screen: the view may have moved under the drag (the arrow
+        // keys), and the grab with it. Behind the globe, or out of a tilted view's reach, it is let go.
+        let grab = lonlat_to_screen(app, rect, from);
         let Some(grab) = grab else {
             // The view turned it away (the globe's far side): a change the drag didn't ask for, so said.
             app.map.drag = None;
@@ -3723,6 +3746,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         let end = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
         if resp.drag_stopped() {
             app.map.drag = None;
+            // The drag also ends when another button is let go first: nothing is moved then.
+            if !resp.drag_stopped_by(egui::PointerButton::Primary) {
+                return;
+            }
             let places = end.and_then(|end| screen_to_lonlat(app, rect, end)).map(|to| (from, to));
             // (With no pointer position at all, a release the window never saw, there is nothing to say.)
             if places.is_none() && end.is_some() {
@@ -6404,6 +6431,19 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 
 #[cfg(test)]
 mod tests {
+    /// Something else changing the project (a relay, a plugin, a script) ends a shape being dragged,
+    /// which was grabbed in what it may have changed; another kind of drag is left alone.
+    #[test]
+    fn a_change_made_by_something_else_ends_a_held_shape() {
+        let shape = DragKind::Shape { layer: 1, row: 0, from: Coord::new(0.0, 0.0), scene: (1, 1) };
+        let mut mv = MapView { drag: Some((Pos2::ZERO, shape)), ..MapView::default() };
+        mv.cancel_edit_drags();
+        assert!(mv.drag.is_none());
+        mv.drag = Some((Pos2::ZERO, DragKind::Pan));
+        mv.cancel_edit_drags();
+        assert!(mv.drag.is_some(), "another drag is not this one's to end");
+    }
+
     use super::*;
 
     #[test]

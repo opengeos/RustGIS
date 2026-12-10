@@ -5921,8 +5921,8 @@ fn a_selected_text_is_dragged_on_the_map() {
     assert_eq!(h.state().session.undo_label(), Some("Edit Graphic"));
 }
 
-/// A rectangle graphic around the middle of the map, selected: its layer and row, and the screen
-/// point of its centre.
+/// A rectangle graphic around the middle of the map, selected when `select` (else with nothing
+/// selected in its layer): its layer and row, and the screen point of its centre.
 fn selected_rectangle(h: &mut egui_kittest::Harness<'_, RustGisApp>, select: bool) -> ((u32, usize), egui::Pos2) {
     h.step();
     let map = h.state().session.map();
@@ -6118,7 +6118,8 @@ fn a_shape_dropped_off_the_globe_says_so_and_stays() {
     let (before, mark) = (rectangle_west(&h, shape), h.state().session.notice_mark());
     drag_map(&mut h, centre, centre + egui::vec2(600.0, -330.0));
     assert_eq!(rectangle_west(&h, shape), before);
-    assert!(h.state().session.notices_since(mark).iter().any(|n| n.error), "the refused drop is said");
+    let said: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.clone()).collect();
+    assert_eq!(said, ["No place there to move the graphic to; it stays where it was."], "said once, by its own branch");
 }
 
 /// What the drag holds is checked on release: with the selection changed meanwhile, nothing moves.
@@ -6135,6 +6136,7 @@ fn a_shape_drag_whose_selection_changed_moves_nothing() {
     h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(80.0, 0.0)));
     h.step();
     h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing, "the shape is held");
     h.state_mut().session.map_mut().layer_mut(shape.0).unwrap().selection.clear();
     h.step();
     h.input_mut().events.push(button(centre + egui::vec2(80.0, 0.0), false));
@@ -6158,6 +6160,7 @@ fn a_shape_drag_whose_project_changed_moves_nothing() {
     h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(80.0, 0.0)));
     h.step();
     h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing, "the shape is held");
     h.state_mut().session.opened += 1;
     h.step();
     h.input_mut().events.push(button(centre + egui::vec2(80.0, 0.0), false));
@@ -6209,6 +6212,7 @@ fn a_shape_drag_does_not_outlive_a_tool_change() {
     h.step();
     h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(80.0, 0.0)));
     h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing, "the shape is held");
     h.state_mut().run("tool.set", json!({"tool": "measure"})).unwrap();
     h.state_mut().run("tool.set", json!({"tool": "explore"})).unwrap();
     h.input_mut().events.push(button(centre + egui::vec2(80.0, 0.0), false));
@@ -6239,6 +6243,7 @@ fn a_shape_drag_does_not_outlive_an_undo() {
     h.step();
     h.input_mut().events.push(egui::Event::PointerMoved(at + egui::vec2(50.0, 0.0)));
     h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing, "the shape is held");
     assert_eq!(h.state().session.map().camera.center, camera, "the second press grabbed the shape");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     h.input_mut().events.push(button(at + egui::vec2(50.0, 0.0), false));
@@ -6272,7 +6277,117 @@ fn a_shape_drag_whose_place_is_turned_away_says_so_and_moves_nothing() {
     h.step();
     h.step();
     assert_eq!(rectangle_west(&h, shape), before);
-    assert!(h.state().session.notices_since(mark).iter().any(|n| n.error), "the drop is said");
+    let said: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.clone()).collect();
+    assert_eq!(said, ["The place grabbed went off the map; the graphic stays where it was."], "said once, by its own branch");
+}
+
+/// Presses on the selected shape and moves 60 px, the button held; the shape's preview is up (the
+/// grabbing cursor), which only a shape drag sets. Returns the point the pointer is at.
+fn hold_shape(h: &mut egui_kittest::Harness<'_, RustGisApp>, centre: egui::Pos2) -> egui::Pos2 {
+    let at = centre + egui::vec2(60.0, 0.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: centre,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing, "the shape is held");
+    at
+}
+
+/// The primary button let go at `at`.
+fn release_primary(h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2) {
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    h.step();
+    h.step();
+}
+
+/// What the grab needs is checked while the shape is held, not only when it is grabbed: a layer
+/// hidden, made unselectable or filtered meanwhile leaves the shape where it was.
+#[test]
+fn a_shape_held_while_the_map_stops_drawing_or_letting_it_be_picked_stays() {
+    use rustgis_ui_egui::rustgis_engine::map::Layer;
+    let changes: [fn(&mut Layer); 3] = [|l| l.visible = false, |l| l.transparency = 100.0, |l| l.selectable = false];
+    for change in changes {
+        let mut h = harness();
+        let (shape, centre) = selected_rectangle(&mut h, true);
+        let before = rectangle_west(&h, shape);
+        let at = hold_shape(&mut h, centre);
+        change(h.state_mut().session.map_mut().layer_mut(shape.0).unwrap());
+        h.run_steps(2);
+        release_primary(&mut h, at);
+        assert_eq!(rectangle_west(&h, shape), before);
+    }
+}
+
+/// A drag also ends, for egui, when another button is let go first: nothing is moved by that.
+#[test]
+fn letting_go_of_another_button_first_does_not_move_the_held_shape() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let before = rectangle_west(&h, shape);
+    let at = hold_shape(&mut h, centre);
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        h.step();
+    }
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before, "nothing moved while the primary button is still down");
+    release_primary(&mut h, at);
+    assert_eq!(rectangle_west(&h, shape), before);
+}
+
+/// The window losing focus with the button held ends the drag, moving nothing: the release may
+/// never be seen.
+#[test]
+fn a_shape_held_while_the_window_loses_focus_stays() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let before = rectangle_west(&h, shape);
+    let at = hold_shape(&mut h, centre);
+    h.input_mut().focused = false;
+    h.step();
+    h.input_mut().focused = true;
+    h.step();
+    release_primary(&mut h, at);
+    assert_eq!(rectangle_west(&h, shape), before);
+}
+
+/// The middle button pans the map even from a selected shape: the guide's way round a shape that fills the view.
+#[test]
+fn a_middle_button_drag_on_the_selected_shape_pans_the_map() {
+    let mut h = harness();
+    let (shape, centre) = selected_rectangle(&mut h, true);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
+    let button =
+        |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(centre));
+    h.input_mut().events.push(button(centre, true));
+    h.step();
+    for i in 1..=3 {
+        h.input_mut().events.push(egui::Event::PointerMoved(centre + egui::vec2(25.0 * i as f32, 0.0)));
+        h.step();
+    }
+    h.input_mut().events.push(button(centre + egui::vec2(75.0, 0.0), false));
+    h.step();
+    h.step();
+    assert_eq!(rectangle_west(&h, shape), before);
+    assert_ne!(h.state().session.map().camera.center, camera, "the map panned");
 }
 
 /// A move the engine refuses is said once, by the run, not again by the drag.
@@ -6293,6 +6408,7 @@ fn a_shape_move_the_engine_refuses_is_said_once() {
     let errors: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).collect();
     assert_eq!(rectangle_west(&h, at), before, "the refused move leaves the shape");
     assert_eq!(errors.len(), 1, "said once: {errors:?}");
+    assert!(errors[0].text.contains("draws the world once"), "by the engine's refusal: {errors:?}");
 }
 
 /// The text of the one text graphic selected, if that is what is selected.

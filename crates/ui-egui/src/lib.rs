@@ -4646,7 +4646,8 @@ impl RustGisApp {
         layoutview::follow_project(self);
         if r.is_ok() && matches!(id, "edit.undo" | "edit.redo") {
             crate::vertexedit::choose(self, None);
-            // A shape held while history is undone is no longer the one that was grabbed.
+            // A shape held while history is undone is no longer the one that was grabbed (an undo run by a
+            // relay, a plugin or a script ends it where those run: `cancel_edit_drags`).
             self.map.cancel_shape_drag();
             if let Some(before) = steps_before
                 && task_steps(self).is_none_or(|now| now != before)
@@ -8501,7 +8502,7 @@ impl RustGisApp {
                 let state = self.session.state();
                 relay.poll(&mut self.session);
                 if self.session.state() != state {
-                    self.map.cancel_label_drag();
+                    self.map.cancel_edit_drags();
                 }
                 if let Some(ahead) = relay.take_archive_read() {
                     readjob::admitted(self, ahead, relay);
@@ -8516,7 +8517,7 @@ impl RustGisApp {
             }
             let state = self.session.state();
             if self.session.poll_plugin_sessions() > 0 && self.session.state() != state {
-                self.map.cancel_label_drag();
+                self.map.cancel_edit_drags();
             }
             // A program that exits without a last line (something it left running holds its output
             // open) wakes nothing: while one runs, the app looks at least once a second.
@@ -8532,7 +8533,7 @@ impl RustGisApp {
                 // A script may replace the features a label move is for: it ends the move.
                 let ran = bridge.poll(&mut self.session);
                 if ran.is_some() {
-                    self.map.cancel_label_drag();
+                    self.map.cancel_edit_drags();
                 }
                 match ran {
                     Some(o) if o.success => self.session.notify(tl!("File bridge: the script ran").to_string(), false),
