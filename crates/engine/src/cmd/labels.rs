@@ -1155,6 +1155,8 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
         Some(globe) => globe.forward(lonlat),
         None => map.to_map(lonlat).map(|m| camera.to_screen(m, width, height)),
     };
+    // A label's angle is the screen's; the map's turns with it. The globe's is drawn as it is.
+    let turn = if globe.is_some() { 0.0 } else { camera.bearing as f32 };
     Ok(frame
         .keyed_labels()
         .filter(|(k, _)| k.0 == l.id && k.3 == 0)
@@ -1172,7 +1174,7 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
             }?;
             let there = own.get(&k.1).and_then(|c| to.point(*c)).and_then(on_screen);
             let at = there.is_none_or(|(a, b)| (a - x).abs() > 0.5 || (b - y).abs() > 0.5).then_some(at);
-            Some(((k.1, k.2), Site { at, angle: angle.map(|a| a.to_degrees().rem_euclid(360.0)) }))
+            Some(((k.1, k.2), Site { at, angle: angle.map(|a| (a.to_degrees() + turn).rem_euclid(360.0)) }))
         })
         .collect())
 }
@@ -1231,8 +1233,6 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let sites = if paused { Default::default() } else { placed_sites(s, l)? };
     // Labels the view didn't place, left at their feature's label point.
     let mut not_placed = 0usize;
-    // Angles read off a turned map, right only while it is turned so.
-    let mut screen_angles = 0usize;
     let rows = l.visible_rows();
     let matcher = LabelMatcher::new(&l.labels, &l.dataset, Some(scale));
     let mut out_fields = vec![Field::new("TEXT", FieldType::Text)];
@@ -1389,10 +1389,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                 // The expression's own number where it draws the same (kept upright, half a turn).
                 let angle = match (by_expr(), site.and_then(|site| site.angle)) {
                     (Some(e), Some(a)) if ((e - a + 90.0).rem_euclid(180.0) - 90.0).abs() < 0.01 => Some(e),
-                    (e, a) => {
-                        screen_angles += usize::from(s.map().camera.bearing != 0.0 && a.is_some_and(|a| a != 0.0));
-                        a.or(e)
-                    }
+                    (e, a) => a.or(e),
                 };
                 attrs.push(number(angle));
             }
@@ -1474,12 +1471,6 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
             [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
         )
     });
-    let on_screen_note = (screen_angles > 0).then(|| {
-        NoticeText::format(
-            "{name}: the map is turned, so {n} angle(s) taken from where labels were placed are as seen on the screen, and are off when it is turned otherwise",
-            [("name", ds.name.clone().into()), ("n", screen_angles.to_string().into())],
-        )
-    });
     let mut labels = l.labels.clone();
     labels.enabled = true;
     // The classes that count, as for the layer's own labels.
@@ -1539,10 +1530,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(note) = cut_note {
         s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
     }
-    for note in [Some(placed_note), not_placed_note, on_screen_note, flattened_note, repeated_note, astray_note, unplaced_note]
-        .into_iter()
-        .flatten()
-    {
+    for note in [Some(placed_note), not_placed_note, flattened_note, repeated_note, astray_note, unplaced_note].into_iter().flatten() {
         s.notify_text(note, false);
     }
     if let Some(note) = unplaced_features_note {

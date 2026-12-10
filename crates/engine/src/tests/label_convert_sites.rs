@@ -160,15 +160,18 @@ fn the_annotation_draws_its_labels_where_they_were_despite_an_offset() {
 }
 
 #[test]
-fn on_a_turned_map_angles_taken_from_the_placement_are_said() {
+fn on_a_turned_map_angles_stay_the_maps() {
     let mut s = world();
-    s.run("labels.placement", &json!({"layer": "Countries", "position": "curved"})).unwrap();
-    let mark = s.notice_mark();
+    s.run("labels.by", &json!({"layer": "Cities", "angle": "30"})).unwrap();
+    s.map_mut().camera.bearing = 40.0;
+    let before = placed(&s, "Cities");
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
-    assert!(!said(&s, mark, "turned"), "north up");
-    s.map_mut().camera.bearing = 30.0;
-    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
-    assert!(said(&s, mark, "turned"));
+    let a = s.map().layer_by_name("Cities Annotation").unwrap();
+    let i = a.dataset.field_index("ANGLE").unwrap();
+    for row in 0..a.dataset.features.len() {
+        assert_eq!(a.dataset.value(row, i).as_f64(), Some(30.0), "row {row}");
+    }
+    assert!(assert_on_labels(&s, &before, "Cities Annotation") > 0);
 }
 
 #[test]
