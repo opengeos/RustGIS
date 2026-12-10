@@ -6435,6 +6435,8 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// Something else changing the project (a relay, a plugin, a script) ends a shape or a text being
     /// dragged, which was grabbed in what it may have changed; another kind of drag is left alone.
     #[cfg(not(target_arch = "wasm32"))]
@@ -6451,8 +6453,6 @@ mod tests {
         mv.cancel_edit_drags();
         assert!(mv.drag.is_some(), "another drag is not this one's to end");
     }
-
-    use super::*;
 
     #[test]
     fn the_split_map_uses_display_detail_and_refreshes_when_it_changes() {

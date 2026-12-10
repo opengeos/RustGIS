@@ -4673,9 +4673,10 @@ impl RustGisApp {
         layoutview::follow_project(self);
         if r.is_ok() && matches!(id, "edit.undo" | "edit.redo") {
             crate::vertexedit::choose(self, None);
-            // A shape held while history is undone is no longer the one that was grabbed (an undo run by a
-            // relay, a plugin or a script ends it where those run: `cancel_edit_drags`).
+            // What is held while history is undone (a shape, a text, a label) is no longer what was
+            // grabbed. (An undo run by a relay, a plugin or a script ends it where those run.)
             self.map.cancel_graphic_drags();
+            self.map.cancel_label_drag();
             if let Some(before) = steps_before
                 && task_steps(self).is_none_or(|now| now != before)
             {
