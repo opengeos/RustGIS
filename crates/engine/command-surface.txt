@@ -185,6 +185,7 @@ imagery.mesh layer path? step?
 imagery.mosaic name ran?
 imagery.workspace kind name? images crs? cellSize? method?
 imagery.workspaceOptions name crs? cellSize? method?
+info.chart layer? group statistic? field? scope? bars?
 info.commands
 info.databaseTables database password?
 info.diagnostics
@@ -543,6 +544,7 @@ service.groupPlan url? type? name? group? layer? sourceOnly? text? documents? co
 service.import url type? name? text? documents? responses? connection? anonymous?
 service.layers url type? text? documents? connection? filter? anonymous?
 service.refresh group? layer? text? documents? responses? connection? anonymous?
+share.analyzeGeoLens layer? connection item? asNew?
 share.dataStore name? path? remove?
 share.export3d layer? path heightField? height? zScale?
 share.exportLayer layer? path crs? mode? tableName?
@@ -553,6 +555,8 @@ share.geodataService map? path?
 share.jobs
 share.linkChart relationship? path?
 share.locator layer? fields? path?
+share.publishGeoLens layer? connection item? update? accept?
+share.removeItem item
 share.replaceWebLayer item? layer?
 share.saveWebLinkChart item? relationship?
 share.saveWebMap item? map?

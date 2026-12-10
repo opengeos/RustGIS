@@ -20,7 +20,7 @@ pub fn commands() -> Vec<C> {
         C::new("select.byAttributes", "Select By Attributes", "Home › Selection", by_attributes).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .when(need_layers)
-            .params(r#"{"layer"?, "where": sql, "mode"?: "new"|"add"|"remove"|"subset"}"#),
+            .params(r#"{"layer"?, "where": sql, "mode"?: "new"|"add"|"remove"|"subset"} → {selected: the layer's features selected once the mode is applied, matched: the drawn features the clause matched (the rows the mode is applied to)}"#),
         C::new("select.byRect", "Select (rectangle)", "Home › Selection", by_rect).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"minLon", "minLat", "maxLon", "maxLat", "mode"?: "new"|"add"|"remove"}"#),
@@ -98,7 +98,7 @@ pub fn commands() -> Vec<C> {
         C::new("identify", "Identify", "Home › Inspect", identify).inputs(identify_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view()
             .read_ahead("Read Full-resolution Pixels", true, prepare_identify)
             .params(
-            r#"{"lon", "lat", "tolerancePx"?, "defer"?: bool (default false: wait for level-zero values of all bands of in-place rasters; pixelState is value, no-data or failed, rounded counts bands rounded to f32; true returns pending candidates without numbers or file reads, for an admitted asynchronous identify read), "mode"?: "topmost"|"visible"|"selectable"|"selectedInContents"|"none" (the map's pop-up mode when omitted; the mode picks the layers, and every feature under the point in them, up to 100, is in "results"; topmost and visible take each raster's pixel there too (with "raster": true), ranked with the features by the drawing order, so a raster drawn over a polygon answers for it (a pixel found alone answers without "results"), while selectable and selectedInContents give the topmost raster's pixel only when no feature is found; topmost and visible take vector tile layers' features too, with "tileLayer" and "sourceLayer", from the tiles drawn there: one not loaded yet is asked for, and its features come on a later identify; and they list in "featureInfo" the WMS layers drawn there to ask, each {tileLayer, url} (its GetFeatureInfo request) or {tileLayer, capabilities} (its service's, when the layer doesn't know its request): identify.featureInfo reads what they answer; selectedInContents does both for the tile layer picked in the Layers pane (map.selectTiles) alone, whichever it is, a basemap or MapLibre style too)}"#,
+            r#"{"lon", "lat", "tolerancePx"?, "defer"?: bool (default false: wait for level-zero values of all bands of in-place rasters; pixelState is value, no-data or failed, and rounded counts bands rounded to f32; if the overview is still loading, pixelState is pending and overviewPending is true, with no pixel read; true returns candidates without numbers or file reads, for an admitted asynchronous identify read), "mode"?: "topmost"|"visible"|"selectable"|"selectedInContents"|"none" (the map's pop-up mode when omitted; the mode picks the layers, and every feature under the point in them, up to 100, is in "results"; topmost and visible take each raster's pixel there too (with "raster": true), ranked with the features by the drawing order, so a raster drawn over a polygon answers for it (a pixel found alone answers without "results"), while selectable and selectedInContents give the topmost raster's pixel only when no feature is found; topmost and visible take vector tile layers' features too, with "tileLayer" and "sourceLayer", from the tiles drawn there: one not loaded yet is asked for, and its features come on a later identify; and they list in "featureInfo" the WMS layers drawn there to ask, each {tileLayer, url} (its GetFeatureInfo request) or {tileLayer, capabilities} (its service's, when the layer doesn't know its request): identify.featureInfo reads what they answer; selectedInContents does both for the tile layer picked in the Layers pane (map.selectTiles) alone, whichever it is, a basemap or MapLibre style too)}"#,
         ),
         C::new("map.popupMode", "Pop-up Mode", "Home › Navigate", popup_mode).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"mode": "topmost"|"visible"|"selectable"|"selectedInContents"|"none"}"#),
@@ -183,23 +183,38 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     // display filters hide the rest (#1995).
     let layer = s.map().layer(id).ok_or("no layer")?;
     let drawn = layer.drawn_rows(s.scale());
+    // Split in place, so only the hidden matches get a list of their own.
     let mut rows = rustgis_data::query::select(w, &layer.dataset)?;
-    let matched = rows.len();
-    rows.retain(|r| drawn.get(*r).is_none_or(|d| *d));
-    let n = rows.len();
+    let mut hidden = Vec::new();
+    rows.retain(|r| {
+        let shown = drawn.get(*r).is_none_or(|d| *d);
+        if !shown {
+            hidden.push(*r);
+        }
+        shown
+    });
+    let applied = rows.len();
     set(s, id, rows, mode(p));
+    // The selection the mode leaves, not the rows it was applied to: after Add, Remove or Subset
+    // they differ (#4165). The mode's operand is the drawn matches only, so a feature selected
+    // before it was hidden is kept by Add and Remove (and counted) and dropped by Subset.
+    let layer = s.map().layer(id).ok_or("no layer")?;
+    let selected = layer.selection.len();
+    // Hidden matches the selection holds (Add or Remove leave one selected before it was hidden)
+    // aren't counted as "aren't selected".
+    let unselected = hidden.iter().filter(|r| layer.selection.binary_search(r).is_err()).count();
     // Templates, so a translated interface says them in its language (the CLI keeps English).
-    s.notify_text(NoticeText::format("{n} features selected", [("n", n.to_string().into())]), false);
-    if matched > n {
+    s.notify_text(NoticeText::format("{n} features selected", [("n", selected.to_string().into())]), false);
+    if unselected > 0 {
         s.notify_text(
             NoticeText::format(
                 "{n} more features match but aren't drawn (the layer's definition query, time window or display filters hide them), and aren't selected",
-                [("n", (matched - n).to_string().into())],
+                [("n", unselected.to_string().into())],
             ),
             false,
         );
     }
-    Ok(json!({"selected": n}))
+    Ok(json!({"selected": selected, "matched": applied}))
 }
 
 fn by_rect(s: &mut Session, p: &Value) -> CmdResult {
@@ -509,10 +524,7 @@ fn identify_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
     Ok(super::Inputs::layers(
         map.layers
             .iter()
-            .filter(|l| {
-                map.draws_at(l, s.scale())
-                    && (!l.is_raster() || l.raster.as_ref().and_then(|r| r.data.as_ref()).is_some_and(|r| r.pixel_at(point).is_some()))
-            })
+            .filter(|l| map.draws_at(l, s.scale()) && (!l.is_raster() || super::raster::covers_point(l, point)))
             .map(|l| (map, l)),
     ))
 }
@@ -643,6 +655,11 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     };
     // Said whichever layer is reported: a WMS layer whose request reaches past it is never asked.
     let refused = if web { info::refused(s, lon, lat, picked) } else { None };
+    let mut raster_notices = if matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
+        super::raster::extent_unknown_notices(s, keep, |i| !first_layer || place(rustgis_map::Drawn::Layer(i)) < top.unwrap_or(usize::MAX))
+    } else {
+        Vec::new()
+    };
     let out = (|| -> CmdResult {
         let mut out = match results.first().cloned() {
             Some(first) => first,
@@ -655,12 +672,22 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
                 return Ok(Value::Null);
             }
             // (Topmost and Visible found no pixel either: no raster has one there.)
-            None => match if matches!(mode, PopupMode::Topmost | PopupMode::Visible) { None } else { super::raster::identify(s, lon, lat) }
-            {
-                Some(pixel) => pixel,
-                None if asks.is_empty() => return Ok(Value::Null),
-                None => json!({}),
-            },
+            None => {
+                let hit = if matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
+                    None
+                } else {
+                    let found = super::raster::pixels_at(s, lon, lat, |_| true, true).into_iter().next();
+                    let top_raster = found.as_ref().map_or(usize::MAX, |(i, _)| place(rustgis_map::Drawn::Layer(*i)));
+                    raster_notices =
+                        super::raster::extent_unknown_notices(s, |_| true, |i| place(rustgis_map::Drawn::Layer(i)) < top_raster);
+                    found.map(|(_, pixel)| pixel)
+                };
+                match hit {
+                    Some(pixel) => pixel,
+                    None if asks.is_empty() => return Ok(Value::Null),
+                    None => json!({}),
+                }
+            }
         };
         if let Value::Object(o) = &mut out {
             // A raster's pixel found alone answers as before, without a list.
@@ -675,6 +702,9 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     })();
     // A WMS layer whose request reaches past it isn't asked, and says so.
     if let Some(notice) = refused {
+        s.notify(notice, false);
+    }
+    for notice in raster_notices {
         s.notify(notice, false);
     }
     out
@@ -829,6 +859,85 @@ mod tests {
 
     fn selected(s: &Session, id: u32) -> Vec<usize> {
         s.map().layer(id).unwrap().selection.clone()
+    }
+
+    /// The issue's four points, `n` from 1 to 4.
+    fn numbered() -> (Session, u32) {
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for n in 1..=4 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(n - 1), 0.0))), vec![DataValue::Int(i64::from(n))]);
+        }
+        let id = s.map_mut().add_dataset(ds);
+        (s, id)
+    }
+
+    /// Runs Select By Attributes, giving its result and the "features selected" notices it gave.
+    fn by_attributes_says(s: &mut Session, where_: &str, mode: &str) -> (Value, Vec<String>) {
+        let mark = s.notice_mark();
+        let result = s.run("select.byAttributes", &json!({"layer": "points", "where": where_, "mode": mode})).unwrap();
+        let said = s.notices_since(mark).iter().filter(|n| n.text.contains("selected")).map(|n| n.text.clone()).collect();
+        (result, said)
+    }
+
+    /// Add, Remove and Subset say how many features are selected once the mode is applied, not
+    /// how many rows the clause matched (#4165); New, where the two are the same, is unchanged.
+    #[test]
+    fn select_by_attributes_counts_the_selection_each_mode_leaves() {
+        let (mut s, id) = numbered();
+        let steps = [
+            ("n <= 3", "new", json!({"selected": 3, "matched": 3}), "3 features selected", vec![0, 1, 2]),
+            ("n = 1", "remove", json!({"selected": 2, "matched": 1}), "2 features selected", vec![1, 2]),
+            ("n = 4", "add", json!({"selected": 3, "matched": 1}), "3 features selected", vec![1, 2, 3]),
+            ("n >= 1", "subset", json!({"selected": 3, "matched": 4}), "3 features selected", vec![1, 2, 3]),
+            ("n >= 3", "subset", json!({"selected": 2, "matched": 2}), "2 features selected", vec![2, 3]),
+            // Adding rows already selected leaves the count as it was.
+            ("n = 3", "add", json!({"selected": 2, "matched": 1}), "2 features selected", vec![2, 3]),
+            // Removing what isn't selected, too.
+            ("n = 1", "remove", json!({"selected": 2, "matched": 1}), "2 features selected", vec![2, 3]),
+            ("n > 2", "remove", json!({"selected": 0, "matched": 2}), "0 features selected", vec![]),
+        ];
+        for (where_, mode, result, notice, rows) in steps {
+            let (got, said) = by_attributes_says(&mut s, where_, mode);
+            assert_eq!(got, result, "{mode} {where_}");
+            assert_eq!(said, vec![notice.to_string()], "{mode} {where_}");
+            assert_eq!(selected(&s, id), rows, "{mode} {where_}");
+        }
+    }
+
+    /// A feature the definition query hides after it was selected stays selected through Add and
+    /// Remove and is counted, and Subset drops it (it isn't among the drawn matches); the "aren't
+    /// drawn" notice counts only the hidden matches left unselected. Another layer's selection is
+    /// cleared by New, left alone by the other modes, and never counted.
+    #[test]
+    fn select_by_attributes_counts_hidden_features_and_this_layer_only() {
+        let (mut s, id) = numbered();
+        let mut other = Dataset::new("other", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        other.push(Some(Geometry::Point(Coord::new(9.0, 9.0))), vec![DataValue::Int(1)]);
+        let other = s.map_mut().add_dataset(other);
+        let hidden = "1 more features match but aren't drawn (the layer's definition query, time window or display filters hide them), and aren't selected";
+        let steps = [
+            // All four selected, then n = 4 hidden by the query.
+            ("n <= 4", "new", None, json!({"selected": 4, "matched": 4}), vec!["4 features selected"], vec![0, 1, 2, 3]),
+            ("n >= 3", "remove", Some("n < 4"), json!({"selected": 3, "matched": 1}), vec!["3 features selected"], vec![0, 1, 3]),
+            ("n >= 4", "add", None, json!({"selected": 3, "matched": 0}), vec!["3 features selected"], vec![0, 1, 3]),
+            ("n >= 1", "subset", None, json!({"selected": 2, "matched": 3}), vec!["2 features selected", hidden], vec![0, 1]),
+            ("n >= 3", "add", None, json!({"selected": 3, "matched": 1}), vec!["3 features selected", hidden], vec![0, 1, 2]),
+            ("n = 4", "new", None, json!({"selected": 0, "matched": 0}), vec!["0 features selected", hidden], vec![]),
+        ];
+        for (where_, mode, query, result, notices, rows) in steps {
+            if let Some(query) = query {
+                s.run("layer.definitionQuery", &json!({"layer": "points", "where": query})).unwrap();
+            }
+            // Another layer's selection, which only New clears.
+            s.run("select.rows", &json!({"layer": "other", "rows": [0], "mode": "add"})).unwrap();
+            let (got, said) = by_attributes_says(&mut s, where_, mode);
+            assert_eq!(got, result, "{mode} {where_}");
+            assert_eq!(said, notices, "{mode} {where_}");
+            assert_eq!(selected(&s, id), rows, "{mode} {where_}");
+            let other_after: Vec<usize> = if mode == "new" { vec![] } else { vec![0] };
+            assert_eq!(selected(&s, other), other_after, "{mode} {where_}");
+        }
     }
 
     #[test]

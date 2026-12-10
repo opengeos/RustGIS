@@ -23,6 +23,7 @@ pub mod extensions;
 pub mod field;
 pub(crate) mod field_changes;
 pub mod geocode;
+pub mod geolens;
 pub mod geolibre;
 pub mod given_paths;
 pub mod gp;
@@ -34,6 +35,7 @@ pub mod history;
 pub mod imagery;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod in_blocks;
+mod info_chart;
 pub mod items;
 pub mod labels;
 pub mod layer;
@@ -139,6 +141,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(plugins::commands());
     v.extend(extensions::commands());
     v.extend(sharing::commands());
+    v.extend(geolens::commands());
     v.extend(stac::commands());
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());

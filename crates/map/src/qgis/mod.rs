@@ -212,8 +212,9 @@ impl Report {
         self.note(layer, NoteKind::Skipped, text);
     }
 
-    /// Notes a loss of the layer's data (not of how it is drawn) with its code, which a notice
-    /// and `--strict` go by. A coded note never merges with a plain one.
+    /// Notes a loss with its code, which a notice and `--strict` go by: of the layer's data, or of
+    /// how it is drawn where a code says it (`approximated.levels`). A coded note never merges
+    /// with a plain one.
     pub fn lost(&mut self, layer: &str, kind: NoteKind, code: LossCode, text: impl Into<String>) {
         self.note_coded(layer, kind, Some(code), text.into());
     }
@@ -951,7 +952,7 @@ impl Style {
     /// hasn't), or `None` when it fits or there is none.
     pub fn raster_misfit(&self, r: &crate::raster::RasterLayer) -> Option<String> {
         let st = self.raster.as_ref()?;
-        let count = r.data.as_ref()?.band_count();
+        let count = r.drawing_grid()?.band_count();
         let band = st.renderer.bands().into_iter().find(|b| *b >= count)?;
         Some(format!("its raster colouring, which reads band {} of a raster with {count}", band + 1))
     }

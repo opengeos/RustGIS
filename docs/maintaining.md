@@ -154,6 +154,8 @@ applied, stored as `scaled`, which an older reader would read as stored and save
 GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),
 `shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0, or
 set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
+`shared-item-remote` (a shared item published to a server, such as a GeoLens dataset, whose
+`remote` holds the dataset key every publish of it sends, which an older reader would save without),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -212,6 +214,14 @@ Projects, map files and layer files with a window of a Zarr variable that follow
 (`layer.addZarr` with `"time": true` and `"cells"` or `"bbox"`) require `zarr-window`, so an older
 reader refuses them instead of reading the whole map at each step. A saved `layer.addZarr` command
 with both needs nothing: an older RustGIS refuses it when it runs.
+
+ASCII-grid layers with a nonempty explicit `crs` require `ascii-grid-crs` (#2285). Older readers
+ignore that override and may assume degrees or fail to reopen the grid. The field already exists;
+the requirement covers both path-backed grids and embedded `.asc` bytes, including layer files.
+Saved `layer.addData`/`layer.addDataBytes` commands naming an ASCII grid and supplying a CRS need
+it too. A `layer.addUrl` with a CRS needs it when its name identifies ASCII or its contents are
+sniffed (no recognised suffix, or ambiguous `.json`), since a service can return a grid. Scripts inherit the
+requirements of their commands. A grid without an explicit CRS keeps its old requirements.
 
 Projects, map files and layer files with the rows of a box of a GRIB record (`layer.addUrl` with
 `"bytes"` and `"bbox"`, #3055) require `grib-rows-source`: the layer keeps the record's address,

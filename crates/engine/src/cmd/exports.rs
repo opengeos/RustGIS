@@ -91,6 +91,47 @@ pub fn runs_in_background(command: &str) -> Option<(&'static str, &'static str)>
     background_export(command).map(|(id, name, _)| (id, name))
 }
 
+/// The parameter naming the file a command or tool writes, and that file as given (#4005): its
+/// admission binds it, so the writers check it again as they write it ([`rustgis_data::open_guard`]),
+/// whether or not the command can list every other file it reads. A tool that makes a file writes
+/// it at its `output` ([`super::gp::writes_files`]). `None` for anything else, and for a tool that
+/// writes its file under its own name.
+pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Option<(&'static str, &'a str)> {
+    /// The commands that write their file at `path`.
+    const AT_PATH: &[&str] = &[
+        "share.exportRaster",
+        "share.exportMap",
+        "share.exportLayer",
+        "share.exportTable",
+        "share.export3d",
+        "layout.export",
+        "report.export",
+        "presentation.export",
+        "project.saveTemplate",
+        "project.package",
+        "map.save",
+        "map.package",
+        "gp.package",
+        "layer.save",
+        "offline.package",
+        "data.convert",
+        "map.exportOrbit",
+        "map.exportBlock",
+        "time.export",
+    ];
+    let key = match tool {
+        Some(spec) if super::gp::writes_files(spec) => "output",
+        Some(_) => return None,
+        None if id == "layout.publication" => "coverage",
+        None if AT_PATH.contains(&id) => "path",
+        None => return None,
+    };
+    // Bound as its writer writes it: `path` as given, `output` and `coverage` trimmed.
+    let given = params.get(key)?.as_str()?;
+    let path = if key == "path" { given } else { given.trim() };
+    (!given.trim().is_empty()).then_some((key, path))
+}
+
 /// Puts an export's finished file where it goes: written at `path`, or, when it is downloaded
 /// (`download`, [`Session::downloads_files`]), given back for [`Wrote::download`]. The bytes are
 /// never copied: a file a layer holds is shared with the download.
@@ -921,15 +962,19 @@ impl ExportRun {
         owner.check()?;
         let current = owner.clone();
         let still = std::sync::Arc::new(move || current.check().is_ok());
+        // Its file is written on this thread, under the open guard its admission fixed (#4005).
+        let guard = owner.open_guard();
         // A bug in a writer must not take the app down.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rustgis_data::raster::crs::on_worker(|| {
-                crate::render::rustgis_tiles::cache::with_still(still, || {
-                    if uses_fonts(command) {
-                        rustgis_render::fonts::with_blocking_cjk_scan(|| written_under(name, control, work))
-                    } else {
-                        written_under(name, control, work)
-                    }
+            rustgis_data::open_guard::with_guard(guard, || {
+                rustgis_data::raster::crs::on_worker(|| {
+                    crate::render::rustgis_tiles::cache::with_still(still, || {
+                        if uses_fonts(command) {
+                            rustgis_render::fonts::with_blocking_cjk_scan(|| written_under(name, control, work))
+                        } else {
+                            written_under(name, control, work)
+                        }
+                    })
                 })
             })
         }))
