@@ -4947,3 +4947,44 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
     read_style(&qml_levels("fill", &hatch, 0), "Fields", &mut report).unwrap();
     assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
 }
+
+/// A line symbol with more strokes, or a fill symbol with more fills, than a layer holds keeps
+/// the bottom ones and says the rest with `dropped.symbol-layers`; one at the limit says nothing.
+#[test]
+fn symbol_layers_past_a_layers_limit_are_said_with_their_code() {
+    let qml = |kind: &str, layers: &str| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol"><symbols><symbol type="{kind}" name="0" alpha="1">{layers}</symbol></symbols></renderer-v2></qgis>"#
+        )
+    };
+    let coded = |r: &Report| {
+        r.notes.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)).map(|n| n.count).sum::<usize>()
+    };
+    let line = |i: usize| {
+        format!(
+            r#"<layer class="SimpleLine" enabled="1"><prop k="line_color" v="{i},0,0,255"/><prop k="line_width" v="{}"/></layer>"#,
+            20 - i
+        )
+    };
+    let lines = |n: usize| (0..n).map(line).collect::<String>();
+    let mut report = Report::default();
+    let s = read_style(&qml("line", &lines(crate::symbology::MAX_STROKES + 1)), "Roads", &mut report).unwrap();
+    assert_eq!(s.line_strokes.unwrap_or_default().len(), crate::symbology::MAX_STROKES);
+    assert_eq!(coded(&report), 1, "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&qml("line", &lines(crate::symbology::MAX_STROKES)), "Roads", &mut report).unwrap();
+    assert_eq!(coded(&report), 0, "{:?}", report.notes);
+    let fill = |i: usize| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="color" value="0,{i},0,255"/><Option name="style" value="horizontal"/><Option name="outline_style" value="no"/></Option></layer>"#
+        )
+    };
+    let fills = |n: usize| (0..n).map(fill).collect::<String>();
+    let mut report = Report::default();
+    let s = read_style(&qml("fill", &fills(crate::fills::MAX_FILLS + 1)), "Fields", &mut report).unwrap();
+    assert_eq!(s.fill_layers.unwrap_or_default().len(), crate::fills::MAX_FILLS);
+    assert_eq!(coded(&report), 1, "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&qml("fill", &fills(crate::fills::MAX_FILLS)), "Fields", &mut report).unwrap();
+    assert_eq!(coded(&report), 0, "{:?}", report.notes);
+}
