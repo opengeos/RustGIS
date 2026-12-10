@@ -1466,7 +1466,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     }
     // Labels belong to the rendered contents. When visibility or data change, old labels
     // must disappear with their layers while a preview stands in for the exact frame.
-    if app.map.key.is_none_or(|k| k.rev != key.rev) && !keep_frame {
+    if app.map.key.is_none_or(|k| k.rev != key.rev) && !(keep_frame || flat_settle) {
         app.map.labels.clear();
         app.map.label_lonlat.clear();
         app.map.label_map.clear();
@@ -3659,7 +3659,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             .flatten()
             .filter(|hit| crate::graphicformat::selected(app) == Some(*hit));
         // With the Move Label tool, a layer's label grabbed by its text moves; elsewhere the map pans.
-        let label = (tool == Tool::MoveLabel && !middle).then(|| label_at(app, rect, origin)).flatten();
+        // While a restyle frame is still pending on the worker, label hit-testing cannot use the
+        // older revision; wait for the new frame rather than turning a label drag into a pan.
+        let label_pending = tool == Tool::MoveLabel && !middle && app.map.key.is_some_and(|k| k.rev != app.session.revision);
+        let label = (tool == Tool::MoveLabel && !middle && !label_pending).then(|| label_at(app, rect, origin)).flatten();
         // The selected shape, grabbed on it, moves (a text keeps its own grab above); any other drag is as before.
         // A plugin waiting for a box keeps the drag (a text is grabbed all the same).
         let shape = (grabbed.is_none() && plain_grab && !touch && !crate::pluginpanel::picks_box(app))
@@ -3700,7 +3703,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 _ => DragKind::Pan,
             }
         };
-        app.map.drag = Some((p, kind));
+        if !label_pending {
+            app.map.drag = Some((p, kind));
+        }
         app.map.popup = None;
         if kind == DragKind::Sketch {
             app.map.cancel_sketch();
@@ -6015,7 +6020,7 @@ fn shown_layers(session: &rustgis_engine::Session) -> u64 {
         .hash(&mut h);
     (map.graticule_on_top, map.graticule_color).hash(&mut h);
     for l in &map.layers {
-        (l.id, l.visible).hash(&mut h);
+        (l.id, l.visible, l.priority).hash(&mut h);
     }
     for g in &map.groups {
         (g.id, g.visible, &g.children, g.parent).hash(&mut h);
@@ -6034,8 +6039,9 @@ fn later(a: u64, b: u64) -> bool {
 }
 
 /// Whether a flat map's next exact frame is drawn off the UI thread ([`paint_map`]): a move of the
-/// view over a frame it can stand in for, or tiles of a raster read in place arriving. A change to
-/// the map itself (`rev`, size, streamed reads) is drawn at once either way.
+/// view over a frame it can stand in for, tiles of a raster read in place arriving, or a same-view
+/// change to the map's contents. A change that alters what is shown (a layer hidden, moved, or
+/// re-prioritised, a resize, streamed reads) is drawn at once.
 fn settles_off_frame(drawing_raster_tiles: bool, frame_to_move: bool, shown: Option<Key>, key: Key) -> bool {
     shown.is_some_and(|k| {
         k.size == key.size
