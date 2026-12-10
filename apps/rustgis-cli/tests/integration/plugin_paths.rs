@@ -1,8 +1,10 @@
 //! A process plugin's folder and `save` parameters take plain paths on the command line (#3382).
 
+// The plugin is a shell script.
+#![cfg(unix)]
+
 use crate::{TempDir, command};
 
-#[cfg(unix)]
 #[test]
 fn a_plugin_tool_takes_a_folder_and_a_new_file_as_paths() {
     let dir = TempDir::new("plugin-paths");

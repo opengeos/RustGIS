@@ -10502,6 +10502,11 @@ pub(crate) mod tests {
     #[test]
     fn a_plugin_tool_picks_a_folder_and_a_file_to_write() {
         use egui_kittest::kittest::Queryable;
+        // The plugin is loaded for the whole process: in its own, so that a test counting the
+        // tools doesn't see it come in between reads.
+        if crate::isolate_account_test("panes::tests::a_plugin_tool_picks_a_folder_and_a_file_to_write") {
+            return;
+        }
         use rustgis_engine::plugins;
         let dir = tempfile::tempdir().unwrap();
         let mut m: Value = serde_json::from_str(&plugins::testing::process_manifest("pick-paths", &["files"], &["prog".into()])).unwrap();
