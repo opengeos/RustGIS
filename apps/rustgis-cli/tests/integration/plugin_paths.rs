@@ -1,0 +1,32 @@
+//! A process plugin's folder and `save` parameters take plain paths on the command line (#3382).
+
+use crate::{TempDir, command};
+
+#[cfg(unix)]
+#[test]
+fn a_plugin_tool_takes_a_folder_and_a_new_file_as_paths() {
+    let dir = TempDir::new("plugin-paths");
+    let plugin = dir.0.join("conv");
+    std::fs::create_dir_all(dir.0.join("models")).unwrap();
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.json"),
+        r#"{"id": "conv", "name": "Conv", "version": "1.0.0", "description": "test", "runtime": "process",
+            "run": ["sh", "run.sh"], "permissions": ["files"], "tools": [{"id": "c", "name": "Convert", "params": [
+            {"name": "models", "label": "Models", "kind": "folder", "required": true},
+            {"name": "out", "label": "Out", "kind": "file", "mode": "save", "required": true}]}]}"#,
+    )
+    .unwrap();
+    // Keeps the request RustGIS wrote, and answers with no layers.
+    std::fs::write(plugin.join("run.sh"), "read -r line\nprintf '%s' \"$line\" > request.json\necho '{\"ok\":{\"layers\":[]}}'\n").unwrap();
+    let cmd = r#"gp.run={"tool":"plugin:conv/c","params":{"models":"models","out":"result.gpkg"}}"#;
+    let out = command(&dir, &["run", "--plugin", "conv", "--cmd", cmd]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let request: serde_json::Value = serde_json::from_slice(&std::fs::read(plugin.join("request.json")).unwrap()).unwrap();
+    // Full paths from the folder the run was started in, not the plugin's; nothing created.
+    for (name, file) in [("models", "models"), ("out", "result.gpkg")] {
+        let given = std::path::Path::new(request["params"][name].as_str().unwrap());
+        assert!(given.is_absolute() && given.ends_with(file) && !given.starts_with(&plugin), "{request}");
+    }
+    assert!(!dir.0.join("result.gpkg").exists());
+}

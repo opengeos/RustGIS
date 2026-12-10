@@ -3295,7 +3295,7 @@ pub fn pick_open(exts: &[&str], label: &str) -> Option<String> {
     dialog.add_filter("All files", &["*"]).pick_file().map(|p| p.display().to_string())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
 pub fn pick_folder() -> Option<String> {
     crate::filedialog::FileDialog::new().pick_folder().map(|p| p.display().to_string())
 }
@@ -3316,6 +3316,12 @@ thread_local! {
 /// In a unit test: the path the test put in [`PICKED`], or cancelled.
 #[cfg(all(not(target_arch = "wasm32"), test))]
 pub fn pick_open(_: &[&str], _: &str) -> Option<String> {
+    PICKED.with(|p| p.borrow_mut().take())
+}
+
+/// In a unit test: the path the test put in [`PICKED`], or cancelled.
+#[cfg(all(not(target_arch = "wasm32"), test))]
+pub fn pick_folder() -> Option<String> {
     PICKED.with(|p| p.borrow_mut().take())
 }
 
