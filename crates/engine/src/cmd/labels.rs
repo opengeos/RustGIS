@@ -1186,7 +1186,8 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
 /// them ahead on a thread of its own, as for Load All Features, whatever asks for the conversion
 /// there; a script or the command line reads them where the command runs. The conversion itself
 /// runs on the app's thread, as it adds the annotation layer and turns the layer's labels off in
-/// one undoable step. It places the labels first, drawing one frame of a copy of the map.
+/// one undoable step. It places the labels first, drawing one frame of a copy of the map there too, as that reads
+/// the map as it stands; no Cancel check within it (some 75 ms for 20,000 points, debug).
 fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let scale = s.map().scale();
@@ -1469,7 +1470,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     };
     let not_placed_note = (not_placed > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range or with no room) and are at their feature's label point",
+            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range, with no room or with a place that can't be projected) and are at their feature's label point",
             [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
         )
     });

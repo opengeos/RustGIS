@@ -155,6 +155,7 @@ fn the_annotation_draws_its_labels_where_they_were_despite_an_offset() {
         .iter()
         .filter(|(t, to)| before.iter().any(|(u, _)| t == u) && !before.iter().any(|(u, at)| t == u && near(*at, *to)))
         .collect();
+    assert!(!after.is_empty(), "the annotation draws its labels");
     assert!(moved.is_empty(), "{moved:?}");
 }
 
@@ -197,4 +198,5 @@ fn a_layer_read_in_place_is_converted_where_its_labels_go() {
     for (name, (_, y)) in converted {
         assert!(y < on_points[&name] - 2.0, "{name}: {y} vs {}", on_points[&name]);
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
