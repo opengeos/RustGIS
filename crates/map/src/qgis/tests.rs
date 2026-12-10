@@ -4873,6 +4873,12 @@ fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
         .collect();
     let mut report = Report::default();
     let s = read_style(&qml("marker", &many), "Towns", &mut report).unwrap();
+    {
+        let seventy: String = (0..70).map(|i| marker((i % 200) as u8, "0,0,0,255", 2.0)).collect();
+        let mut report = Report::default();
+        read_style(&qml("marker", &seventy), "Towns", &mut report).unwrap();
+        assert!(report.notes.iter().any(|n| n.text.contains("marker symbol layers past the first 16 (54 left out)")), "{:?}", report.notes);
+    }
     let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
     assert_eq!((sym.fill, sym.size < 10.0), (Rgba::new(0, 0, 0, 255), true), "{sym:?}");
     // Nor do its data-defined settings: its angle from a field turns none of the kept marks,
@@ -4980,8 +4986,9 @@ fn symbol_layers_past_a_layers_limit_are_said_with_their_code() {
     };
     let line = |i: usize| {
         format!(
-            r#"<layer class="SimpleLine" enabled="1"><prop k="line_color" v="{i},0,0,255"/><prop k="line_width" v="{}"/></layer>"#,
-            20 - i
+            r#"<layer class="SimpleLine" enabled="1"><prop k="line_color" v="{},0,0,255"/><prop k="line_width" v="{}"/></layer>"#,
+            i % 250,
+            1 + i % 20
         )
     };
     let lines = |n: usize| (0..n).map(line).collect::<String>();
@@ -4992,6 +4999,10 @@ fn symbol_layers_past_a_layers_limit_are_said_with_their_code() {
     let mut report = Report::default();
     read_style(&qml("line", &lines(crate::symbology::MAX_STROKES)), "Roads", &mut report).unwrap();
     assert_eq!(coded(&report), 0, "{:?}", report.notes);
+    // Every layer counts, past the 64 a symbol reads too.
+    let mut report = Report::default();
+    read_style(&qml("line", &lines(70)), "Roads", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("line symbol layers past the first 64 (6 left out)")), "{:?}", report.notes);
     // A marker line's own symbol: its layers past 16 said too.
     let sub = |i: usize| {
         format!(

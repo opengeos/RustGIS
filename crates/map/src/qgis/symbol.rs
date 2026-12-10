@@ -54,7 +54,8 @@ pub(super) fn hidden() -> Symbol {
 pub(super) fn turns_by_field(sym: Node) -> bool {
     sym.attribute("type") == Some("marker")
         && std::iter::once(sym)
-            .chain(sym.children().filter(|c| c.has_tag_name("layer")).take(64))
+            // The layers `read` keeps: a marker's bottom MAX_STROKES enabled ones.
+            .chain(sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).take(MAX_STROKES))
             .any(|n| active_properties(n).into_iter().any(|(name, p)| name == "angle" && field_angle(p).is_some()))
 }
 
@@ -69,26 +70,34 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
     let alpha = sym.attribute("alpha").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
     let fade = |c: Rgba| c.with_alpha((f32::from(c.a()) * alpha).round() as u8);
     let unit = sym.attribute("outputUnit");
-    let mut layers: Vec<(Node, Props)> = sym
-        .children()
-        .filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"))
-        .take(64)
-        .map(|l| (l, settings(l, unit)))
-        .collect();
     // A marker symbol's angle from a field turns the layer's markers; its size, colours, outline
     // width and other angles become expressions; other data-defined settings are noted.
     let is_marker = !matches!(sym.attribute("type"), Some("fill") | Some("line"));
+    let enabled = || sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"));
     // A marker keeps its bottom MAX_STROKES layers (a layer it can't draw takes its place among
-    // them): the rest set nothing, neither its look nor its data-defined settings.
-    if is_marker && layers.len() > MAX_STROKES {
+    // them): the rest set nothing, neither its look nor its data-defined settings. A line or fill
+    // symbol reads its bottom 64, then keeps as many strokes or fills as a layer holds.
+    let keep = if is_marker { MAX_STROKES } else { 64 };
+    let total = enabled().count();
+    if total > keep {
         report.lost(
             layer,
             NoteKind::Skipped,
             rustgis_data::loss::LossCode::DroppedSymbolLayers,
-            format!("marker symbol layers past the first {MAX_STROKES} ({} left out)", layers.len() - MAX_STROKES),
+            format!(
+                "{} symbol layers past the first {keep} ({} left out)",
+                if is_marker {
+                    "marker"
+                } else if sym.attribute("type") == Some("line") {
+                    "line"
+                } else {
+                    "fill"
+                },
+                total - keep
+            ),
         );
-        layers.truncate(MAX_STROKES);
     }
+    let layers: Vec<(Node, Props)> = enabled().take(keep).map(|l| (l, settings(l, unit))).collect();
     let mut rotation = None;
     let mut by = SymbolBy::default();
     // The size (in points) of the layer whose size expression was taken.
