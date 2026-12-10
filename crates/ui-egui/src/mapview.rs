@@ -2429,6 +2429,12 @@ fn label_at_where(app: &RustGisApp, rect: Rect, p: Pos2, keep: impl Fn(&PlacedLa
     if app.map.key.is_none_or(|key| key.rev != app.session.revision || key.sources != rustgis_engine::map::source::generation()) {
         return None;
     }
+    label_at_displayed(app, rect, p, keep)
+}
+
+/// The topmost displayed label under the pointer that `keep` accepts, regardless of whether a
+/// newer revision is currently settling on a worker.
+fn label_at_displayed(app: &RustGisApp, rect: Rect, p: Pos2, keep: impl Fn(&PlacedLabel) -> bool) -> Option<PlacedLabel> {
     let cam = app.session.map().camera;
     let placed = app.map.label_camera;
     // A flat map moving draws the labels placed last with its frame: shifted, and spread apart
@@ -3659,9 +3665,15 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             .flatten()
             .filter(|hit| crate::graphicformat::selected(app) == Some(*hit));
         // With the Move Label tool, a layer's label grabbed by its text moves; elsewhere the map pans.
-        // While a restyle frame is still pending on the worker, label hit-testing cannot use the
-        // older revision; wait for the new frame rather than turning a label drag into a pan.
-        let label_pending = tool == Tool::MoveLabel && !middle && app.map.key.is_some_and(|k| k.rev != app.session.revision);
+        // While a flat restyle frame is settling on the worker, a pointer press on a still-displayed
+        // label waits for the new frame rather than turning the label drag into a pan; drags on
+        // empty map still pan immediately.
+        let label_pending = cfg!(not(target_arch = "wasm32"))
+            && tool == Tool::MoveLabel
+            && !middle
+            && app.map.tilt_settle.busy()
+            && app.map.key.is_some_and(|k| k.rev != app.session.revision)
+            && label_at_displayed(app, rect, origin, |_| true).is_some();
         let label = (tool == Tool::MoveLabel && !middle && !label_pending).then(|| label_at(app, rect, origin)).flatten();
         // The selected shape, grabbed on it, moves (a text keeps its own grab above); any other drag is as before.
         // A plugin waiting for a box keeps the drag (a text is grabbed all the same).
@@ -6020,7 +6032,7 @@ fn shown_layers(session: &rustgis_engine::Session) -> u64 {
         .hash(&mut h);
     (map.graticule_on_top, map.graticule_color).hash(&mut h);
     for l in &map.layers {
-        (l.id, l.visible, l.priority).hash(&mut h);
+        (l.id, l.visible, l.priority, l.min_scale.map(f64::to_bits), l.max_scale.map(f64::to_bits), l.geometry_rev).hash(&mut h);
     }
     for g in &map.groups {
         (g.id, g.visible, &g.children, g.parent).hash(&mut h);
