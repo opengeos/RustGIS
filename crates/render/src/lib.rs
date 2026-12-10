@@ -5900,7 +5900,7 @@ fn render_frame_attempt(
         obstacles: usize,
         fixed: usize,
         bursts: f32,
-        sprites: usize,
+        reused_sprites: usize,
     }
     let capture_over_from = cached.as_ref().and_then(|p| p.capture_over_from);
     let mut saved_pm: Option<Canvas> = None;
@@ -6308,14 +6308,14 @@ fn render_frame_attempt(
                 obstacles: label_obstacles.len(),
                 fixed: fixed_labels.len(),
                 bursts: ctx.bursts.get(),
-                sprites: ctx.sprites.borrow().len(),
+                reused_sprites: 0,
             });
         }
         // Reuse a cached upper-run picture when every layer from `at` up still looks the same and
         // the lower run left enough sprite and obstacle headroom for the upper run to match a cold draw.
         if let Some(over) = cached.as_ref().and_then(|p| p.recombine_over.as_ref()).filter(|o| {
             o.from == at
-                && ctx.sprites.borrow().len().saturating_add(o.sprites_added) < MAX_SPRITES
+                && ctx.sprites.borrow().len().saturating_add(o.sprites_used) < MAX_SPRITES
                 && obstacles_before.saturating_add(label_obstacles.len()).saturating_add(o.obstacles.len()) < obstacle_check_from()
         }) {
             pm.draw_pixmap(0, 0, (*over.pixels).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
@@ -6323,6 +6323,9 @@ fn render_frame_attempt(
             label_obstacles.extend(over.obstacles.iter().cloned());
             fixed_labels.extend(over.fixed.iter().cloned());
             tile_out.add(over.tiles.clone());
+            if let Some(mark) = &mut over_mark {
+                mark.reused_sprites = mark.reused_sprites.saturating_add(over.sprites_used);
+            }
             below = None;
             break;
         }
@@ -9431,7 +9434,7 @@ fn render_frame_attempt(
         if let Some(mark) = over_mark
             && complete(&over_tiles)
             && ctx.bursts.get() == mark.bursts
-            && sprites_now < MAX_SPRITES
+            && sprites_now.saturating_add(mark.reused_sprites) < MAX_SPRITES
             && obstacles_before.saturating_add(label_obstacles.len()) < obstacle_check_from()
         {
             let cands = label_candidates.get(mark.candidates..).unwrap_or_default();
@@ -9440,7 +9443,7 @@ fn render_frame_attempt(
                 captured_over = Some(frame_cache::Over {
                     from: mark.from,
                     pixels: std::sync::Arc::new(pm.into_pixmap()),
-                    sprites_added: sprites_now.saturating_sub(mark.sprites),
+                    sprites_used: sprites_now.saturating_add(mark.reused_sprites),
                     candidates: cands.to_vec(),
                     obstacles: obs.to_vec(),
                     fixed: fixed_labels.get(mark.fixed..).unwrap_or_default().to_vec(),

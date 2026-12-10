@@ -7,8 +7,8 @@
 //! What it was drawn from is kept beside it as looks ([`rustgis_map::look`]): the map's, each
 //! layer's, and the frame's own (view, expression environment, tile and source generations).
 //! A frame starts from the checkpoint when everything it holds still looks the same, which makes
-//! it the same frame, pixel for pixel, as drawing it all again: the layers below draw first in
-//! either case, from the same state.
+//! it the same frame, pixel for pixel, as drawing it all again (for [`Checkpoint`] and [`Alone`]):
+//! the layers below draw first in either case, from the same state.
 //!
 //! The layer the checkpoint stands under is the one being changed, as a slider drags: when it is
 //! drawn on its own and composited (see-through or blended), its picture alone is kept too, as an
@@ -42,8 +42,8 @@
 //! picture when every layer in that upper run (and any tile layer slotted over it) uses normal
 //! blend, has a look, and does not saturate the marker-sprite, shapeburst, obstacle or label-byte
 //! budgets. Subsequent edits to the same or a lower layer composite [`Over`] over the redrawn
-//! lower layers instead of redrawing the upper run; compositing premultiplied 8-bit layers can
-//! differ by at most 1 LSB on overlapping semi-transparent edges.
+//! lower layers instead of redrawing the upper run; compositing premultiplied 8-bit layers as a
+//! group can differ slightly in 8-bit rounding on overlapping semi-transparent edges.
 
 use rustgis_data::query::Env;
 use rustgis_map::look::{Change, LayerLook, MapLook};
@@ -218,8 +218,9 @@ pub(crate) struct Over {
     /// The first place in the drawing order included in `pixels`.
     pub from: usize,
     pub pixels: std::sync::Arc<Pixmap>,
-    /// How many marker sprites the upper run added to the frame's sprite cache.
-    pub sprites_added: usize,
+    /// Conservative upper bound on the marker sprite keys this upper run depends on (all sprite
+    /// keys in the cache after the upper run, plus any from an inner reused [`Over`]).
+    pub sprites_used: usize,
     pub candidates: Vec<Candidate>,
     pub obstacles: Vec<Obstacle>,
     pub fixed: Vec<PlacedLabel>,
@@ -1286,6 +1287,10 @@ mod tests {
     #[test]
     fn restyling_a_low_layer_reuses_the_upper_run_picture() {
         let (mut map, view, below, above) = map();
+        if let Some(l) = map.layer_mut(above) {
+            l.labels.enabled = true;
+            l.labels.default.field = "name".into();
+        }
         let restyle = |map: &mut Map, id: u32, rgb: (u8, u8, u8)| {
             if let Some(l) = map.layer_mut(id) {
                 l.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(rgb.0, rgb.1, rgb.2), ..l.symbol(0) });
