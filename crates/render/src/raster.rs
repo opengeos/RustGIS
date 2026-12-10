@@ -480,7 +480,7 @@ pub(crate) fn draw_preview(
         let mut ready = false;
         for (x, y) in tiles().filter(first).chain(tiles().filter(|xy| !first(xy))) {
             if crate::cancel::requested() {
-                return Ok(false);
+                return Err(rustgis_data::DataError::Cancelled.to_string());
             }
             if !ready && !first(&(x, y)) {
                 break;

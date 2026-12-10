@@ -1271,7 +1271,8 @@ impl RasterLayer {
 
     fn land_read(&mut self, result: Result<OpenedRaster, String>) {
         if self.overview_progress.take().is_some_and(|p| p.cancelled.load(Ordering::Relaxed)) {
-            self.fail("Reading the raster overview was cancelled. Use Reload Data to read it again.");
+            let recovery = if self.in_place { "Add the remote address again" } else { "Use Reload Data" };
+            self.fail(format!("Reading the raster overview was cancelled. {recovery} to read it again."));
             return;
         }
         let result = result.map(|(raster, fallback)| {
