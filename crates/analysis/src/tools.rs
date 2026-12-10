@@ -2002,13 +2002,12 @@ fn in_plane(mp: &MultiPolygon<f64>) -> Geometry {
     Geometry::Polygon(mp.0.iter().map(|p| std::iter::once(p.exterior()).chain(p.interiors()).map(ring).collect()).collect())
 }
 
-/// Clip's part and whether its total polygon area is less than one millionth of the input's:
-/// a possible boundary sliver, kept unchanged. Measure both in the overlay plane while they
-/// are already projected, once per feature, without projecting the result back again to measure
-/// it. The input's overlapping polygon parts must first be dissolved, as for [`part`]: `g` is
-/// the feature so dissolved, `own` the feature as it is in the layer, whose vertices a polygon's
-/// part gets back where the overlay moved them ([`with_own_vertices`]); and whether it couldn't,
-/// so the part is as the overlay gave it.
+/// Clip's part of a feature; whether its polygon area is less than one millionth of the feature's,
+/// a possible boundary sliver, kept unchanged (both measured in the overlay plane, the part as it is
+/// written); and whether that is as the overlay gave it, the feature's vertices not put back. The
+/// feature's overlapping polygons must first be dissolved, as for [`part`]: `g` is the feature so
+/// dissolved, `own` the feature as the layer has it, whose vertices a polygon's part gets back
+/// where the overlay moved them ([`with_own_vertices`]).
 fn clip_part(g: &Geometry, own: &Geometry, mask: &MultiPolygon<f64>) -> Option<(Geometry, bool, bool)> {
     use geo::Area;
     if let Some(whole) = to_multipolygon(g) {
@@ -2016,10 +2015,13 @@ fn clip_part(g: &Geometry, own: &Geometry, mask: &MultiPolygon<f64>) -> Option<(
         if piece.0.is_empty() {
             return None;
         }
-        let sliver = piece.unsigned_area() < whole.unsigned_area() * 1e-6;
         let step = rustgis_data::overlay::grid_step(whole.coords_iter().chain(mask.coords_iter()).map(|c| (c.x, c.y)));
         let (part, rounded) = with_own_vertices(&piece, own, step);
-        part.map(|g| (g, sliver, rounded))
+        part.map(|g| {
+            let area = if rounded { piece.unsigned_area() } else { plane_area(&g) };
+            let sliver = area < whole.unsigned_area() * 1e-6;
+            (g, sliver, rounded)
+        })
     } else {
         part(g, mask, true).map(|g| (g, false, false))
     }
@@ -2047,7 +2049,9 @@ fn with_own_vertices(piece: &MultiPolygon<f64>, own: &Geometry, step: Option<f64
 }
 
 /// What a tool says of the `n` polygon features of `layer` it wrote as the boolean overlay gave them,
-/// without their own vertices put back ([`with_own_vertices`]).
+/// without their own vertices put back ([`with_own_vertices`]): its part of one a mask cuts, or the
+/// union of one of several polygons kept whole. A feature of one polygon kept whole is written as the
+/// layer has it, and never counted.
 fn overlay_rounded(tool: &str, n: usize, layer: &str) -> rustgis_data::loss::LossMessage {
     rustgis_data::loss::LossMessage {
         code: rustgis_data::loss::LossCode::ChangedOverlayGrid,
@@ -2057,10 +2061,63 @@ fn overlay_rounded(tool: &str, n: usize, layer: &str) -> rustgis_data::loss::Los
     }
 }
 
+/// A Clip thread's work in progress for the largest feature's coordinates (`largest` bytes, and
+/// `largest_polygon` for a polygon) and `candidates` masks it may meet, as [`clip_on`] says. Only a
+/// polygon's part gets its vertices put back, so a layer with none is charged as before (#4122).
+fn clip_feature_work(largest: usize, largest_polygon: usize, candidates: usize) -> usize {
+    let putting_back = match largest_polygon {
+        0 => 0,
+        n => n.saturating_mul(6).saturating_add(n / 2).saturating_add(KEEP_WHOLE_COORDS.saturating_mul(136)),
+    };
+    largest.saturating_mul(2).saturating_add(putting_back).saturating_add(candidates.saturating_mul(std::mem::size_of::<usize>()))
+}
+
 /// The step of the grid the overlay would round a polygon feature to on its own, in the run's plane.
 fn own_grid_step(g: &Geometry) -> Option<f64> {
     let Geometry::Polygon(polys) = g else { return None };
     rustgis_data::overlay::grid_step(polys.iter().flatten().flatten().map(|&c| crate::convert::to_plane(c)).map(|c| (c.x, c.y)))
+}
+
+/// A polygon feature's rings as the layer has them, each closed, the outer ones wound
+/// counter-clockwise and the holes clockwise in the run's plane, as [`Direction::Default`] winds
+/// them there: a ring nearly straight in degrees can turn the other way once latitude is stretched.
+fn wound(polys: &[Vec<Vec<Coord>>]) -> Geometry {
+    let ring = |k: usize, r: &Vec<Coord>| {
+        let mut r = r.clone();
+        if let Some(&first) = r.first()
+            && r.last() != Some(&first)
+        {
+            r.push(first);
+        }
+        if (twice_area_of(&r) > 0.0) != (k == 0) {
+            r.reverse();
+        }
+        r
+    };
+    Geometry::Polygon(polys.iter().map(|rings| rings.iter().enumerate().map(|(k, r)| ring(k, r)).collect()).collect())
+}
+
+/// Twice a closed ring's signed area in the run's plane, from its first vertex.
+fn twice_area_of(ring: &[Coord]) -> f64 {
+    let p = |c: &Coord| crate::convert::to_plane(*c);
+    let Some(o) = ring.first().map(p) else { return 0.0 };
+    ring.windows(2).map(|w| (p(&w[0]), p(&w[1]))).map(|(a, b)| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)).sum()
+}
+
+/// A polygon geometry's area in the run's plane, its holes taken out, without a copy of it there.
+fn plane_area(g: &Geometry) -> f64 {
+    let Geometry::Polygon(polys) = g else { return 0.0 };
+    let ring = |r: &Vec<Coord>| {
+        let mut pts = r.iter().map(|&c| crate::convert::to_plane(c));
+        let Some(o) = pts.next() else { return 0.0 };
+        let (mut sum, mut a) = (0.0, o);
+        for b in pts.chain(std::iter::once(o)) {
+            sum += (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y);
+            a = b;
+        }
+        sum.abs() / 2.0
+    };
+    polys.iter().flat_map(|rings| rings.iter().enumerate().map(|(k, r)| if k == 0 { ring(r) } else { -ring(r) })).sum()
 }
 
 /// An end of an edge of the overlay's part: its place in the run's plane, and the feature's vertex
@@ -2138,6 +2195,10 @@ impl<'a> OwnVertices<'a> {
             let from = self.by_column.partition_point(|v| place(v).is_lt() || (place(v).is_eq() && v.1 < c.y - s));
             for &(vx, vy, r, i) in self.by_column.get(from..)?.iter().take_while(|v| place(v).is_eq() && v.1 <= c.y + s) {
                 let d = (vx - c.x).hypot(vy - c.y);
+                if d == 0.0 {
+                    // None is nearer, and the first found wins a tie.
+                    return Some((r as usize, i as usize));
+                }
                 if (vx - c.x).abs() <= s && best.is_none_or(|(b, ..)| d < b) {
                     best = Some((d, r, i));
                 }
@@ -2410,11 +2471,11 @@ fn place_against(whole: &MultiPolygon<f64>, ext: &Extent, mask: &MultiPolygon<f6
 /// Clip each input feature to the union of only the selected clip polygons whose projected
 /// extents meet it. Union candidates together so overlapping masks never duplicate output.
 /// A polygon feature with no mask edge in its box is not sent to the overlay: one inside a mask, if it is valid,
-/// is kept as it is (wound as the overlay winds a polygon, in its own coordinates, a vertex
-/// repeated in a row written once), and the masks it is outside take nothing from it, so only
-/// those whose edges may cross it are unioned and overlaid (see [`place_against`]). An overlaid
-/// polygon feature's part gets back the feature's own vertices the overlay moved by no more than a
-/// step of its grid, and next to those the ones it left out along the edges it kept
+/// is kept as it is (as the layer has it, wound as the overlay winds a polygon; one of several
+/// polygons as their union, with their vertices put back), and the masks it is outside take nothing
+/// from it, so only those whose edges may cross it are unioned and overlaid (see [`place_against`]).
+/// An overlaid polygon feature's part gets back the feature's own vertices the overlay moved by no
+/// more than half a step of its grid, and next to those the ones it left out along the edges it kept
 /// ([`OwnVertices`]), so the borders it shares with features the masks don't cross are usually
 /// still theirs (#4122); [`OwnVertices::put_back`] says when they aren't.
 /// Cancel is looked at, and progress counted, mask by mask and feature by feature; one mask's
@@ -2697,8 +2758,8 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
         _ => near.iter().filter_map(|&i| mask_bytes.get(i)).fold(0usize, |a, &b| a.saturating_add(b)),
     };
     // A thread's work in progress: a feature, dissolved if it has several polygons, in the plane,
-    // and its clipped part, then written out with the feature's vertices put back (up to twice its
-    // coordinates, as vertices left out are put back in); the feature's vertices to put back
+    // and its clipped part; for a polygon, the part written out with the feature's vertices put back
+    // (up to twice its coordinates, as vertices left out are put back in), the feature's vertices to put back
     // ([`OwnVertices`], 24 bytes a vertex, one and a half times a coordinate's 16) and a sorted copy of
     // a ring of the written part to check it ([`OwnVertices::still_a_ring`], up to twice too), and
     // the validity check of a part of up to [`KEEP_WHOLE_COORDS`] coordinates (about 104 bytes each,
@@ -2707,12 +2768,14 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     // of the masks it meets. A part also holds the mask's vertices inside the feature, so it can
     // have more than the feature's, beyond what this counts.
     let candidates = masks.len().max(index.references);
-    let largest_feature = largest(ds, &input_rows);
-    let feature_work = largest_feature
-        .saturating_mul(8)
-        .saturating_add(largest_feature / 2)
-        .saturating_add(KEEP_WHOLE_COORDS.saturating_mul(136))
-        .saturating_add(candidates.saturating_mul(std::mem::size_of::<usize>()));
+    let largest_polygon = input_rows
+        .iter()
+        .filter_map(|&r| ds.features.geometry(r))
+        .filter(|g| matches!(g, Geometry::Polygon(_)))
+        .map(coord_bytes)
+        .max()
+        .unwrap_or(0);
+    let feature_work = clip_feature_work(largest(ds, &input_rows), largest_polygon, candidates);
     // As many threads as there could be, if no feature met several masks: they size the batches.
     let most_threads = threads_for(input_rows.len(), feature_work.saturating_add(largest_mask)).max(1);
     // Each feature is looked at twice: for the size of the masks it meets together, then to
@@ -2779,10 +2842,15 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
                                 }) =>
                             {
                                 cache.big = None;
-                                // In its own coordinates, not taken to the plane and back, which can
-                                // move one by a bit, so it shares its borders exactly (#4122). Where
-                                // that can't be, it is as the round trip (and, for several polygons,
-                                // their union) gives it, and counted.
+                                // As the layer has it, not taken to the plane and back, which can move
+                                // a coordinate by a bit, so it shares its borders exactly (#4122). A
+                                // feature of several polygons was unioned: its vertices are put back
+                                // where the union moved them, or it is as the union gives it, and counted.
+                                if let Geometry::Polygon(polys) = g
+                                    && let [_] = polys.as_slice()
+                                {
+                                    return Ok(Some((wound(polys), false, false)));
+                                }
                                 let (kept, rounded) = with_own_vertices(&whole.orient(Direction::Default), g, own_grid_step(g));
                                 return Ok(kept.map(|g| (g, false, rounded)));
                             }
@@ -17175,6 +17243,109 @@ mod tests {
         );
     }
 
+    /// Clip charges a thread for putting a polygon's vertices back only when the layer has a polygon
+    /// feature: a layer of lines is sized as it was before.
+    #[test]
+    fn clip_charges_putting_vertices_back_only_to_polygons() {
+        assert_eq!(clip_feature_work(1600, 0, 3), 1600 * 2 + 3 * 8);
+        assert_eq!(clip_feature_work(1600, 800, 3), 1600 * 2 + 800 * 6 + 400 + KEEP_WHOLE_COORDS * 136 + 3 * 8);
+    }
+
+    /// Clips `input` by `mask` in a projected system's own plane, as for layers held in one.
+    fn clip_projected(input: Geometry, mask: Geometry) -> ToolResult {
+        let _plane = crate::convert::install(crate::convert::run_plane_for(Crs::WebMercator));
+        let layer = |name: &str, g: Geometry| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(g), vec![]);
+            (name.to_string(), ds)
+        };
+        let m = Map(HashMap::from([layer("input", input), layer("mask", mask)]));
+        clip_on(&m, &serde_json::json!({"input": "input", "clip": "mask"}), Some(1), None).unwrap()
+    }
+
+    /// A feature Clip keeps whole is written as the layer has it, wound as the overlay winds a
+    /// polygon, and nothing is said: here a clockwise triangle whose apex is a quarter of a grid step
+    /// off its long side, which no vertex of it may be put back on twice.
+    #[test]
+    fn clip_writes_a_feature_it_keeps_whole_as_the_layer_has_it() {
+        let c = Coord::new;
+        let apex = c(512.0, 2f64.powi(-22));
+        let triangle = Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), apex, c(1024.0, 0.0), c(0.0, 0.0)]]]);
+        let r = clip_projected(triangle, sq(-100.0, -100.0, 1300.0));
+        assert!(r.losses.is_empty(), "{:?}", r.losses);
+        let got = layer(r).features.geometry(0).cloned();
+        assert_eq!(got, Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(1024.0, 0.0), apex, c(0.0, 0.0)]]])));
+        // Wound in the run's plane, where the overlay winds a polygon: this ring is clockwise in
+        // degrees and counter-clockwise there, as latitude stretches northward, so it stays as it is.
+        let north = Geometry::Polygon(vec![vec![vec![c(0.0, 80.0), c(1.0, 81.0), c(2.0, 81.99), c(0.0, 80.0)]]]);
+        let mut input = Dataset::new("input", GeometryType::Polygon, vec![]);
+        input.push(Some(north.clone()), vec![]);
+        let mut masks = Dataset::new("mask", GeometryType::Polygon, vec![]);
+        masks.push(Some(sq(-5.0, 70.0, 15.0)), vec![]);
+        let m = Map(HashMap::from([("input".into(), input), ("mask".into(), masks)]));
+        let r = clip_on(&m, &serde_json::json!({"input": "input", "clip": "mask"}), Some(1), None).unwrap();
+        assert!(r.losses.is_empty(), "{:?}", r.losses);
+        assert_eq!(layer(r).features.geometry(0).cloned(), Some(north));
+    }
+
+    /// A part is told for a sliver by the area Clip writes: here the overlay's part is a little more
+    /// than a millionth of the feature's, and a quarter of a grid step less once its west side is
+    /// put back where the feature has it.
+    #[test]
+    fn clip_tells_a_sliver_by_the_part_it_writes() {
+        let s = 2f64.powi(-20);
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x0, y0),
+                Coord::new(x1, y0),
+                Coord::new(x1, y1),
+                Coord::new(x0, y1),
+                Coord::new(x0, y0),
+            ]]])
+        };
+        let r = clip_projected(rect(s / 4.0, 0.0, 512.0, 512.0), rect(-512.0, -1.0, 537.0 * s, 513.0));
+        assert!(r.losses.is_empty(), "{:?}", r.losses);
+        assert_eq!(
+            r.messages,
+            [
+                "Clip: 1 features kept",
+                "Clip: 1 output feature(s) have less than one millionth of their input feature's area in the overlay plane; they may be slivers along the clip boundary (kept unchanged)",
+            ]
+        );
+        let Some(Geometry::Polygon(got)) = layer(r).features.geometry(0).cloned() else { panic!("a polygon") };
+        assert!(got.iter().flatten().flatten().any(|p| p.x == s / 4.0), "{got:?}");
+    }
+
+    /// A part whose vertices can't all be put back is written as the overlay gave it, and Clip says
+    /// how many were, with its loss code: a mask that cuts a corner a grid step across off a feature
+    /// whose corner is just under half a step from the grid's, so that all three of the overlay's
+    /// vertices would be put back on it.
+    #[test]
+    fn clip_says_how_many_parts_it_wrote_as_the_overlay_gave_them() {
+        let s = 2f64.powi(-20);
+        let (a, c) = (0.495 * s, 1.2 * s);
+        let feature = sq(a, a, 512.0 - a);
+        let corner = Geometry::Polygon(vec![vec![vec![
+            Coord::new(-512.0 - c, -512.0 - c),
+            Coord::new(512.0 + c, -512.0),
+            Coord::new(-512.0, 512.0 + c),
+            Coord::new(-512.0 - c, -512.0 - c),
+        ]]]);
+        let r = clip_projected(feature, corner);
+        assert_eq!(r.losses.len(), 1, "{:?}", r.losses);
+        assert_eq!(r.losses[0].code, rustgis_data::loss::LossCode::ChangedOverlayGrid);
+        assert!(
+            r.losses[0].text.starts_with("Clip: 1 polygon feature(s) of 'input' were written as the boolean overlay"),
+            "{:?}",
+            r.losses
+        );
+        let Some(Geometry::Polygon(got)) = layer(r).features.geometry(0).cloned() else { panic!("a polygon") };
+        let mut got: Vec<(f64, f64)> = got.iter().flatten().flatten().map(|p| (p.x, p.y)).collect();
+        got.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        got.dedup();
+        assert_eq!(got, [(0.0, 0.0), (0.0, s), (s, 0.0)]);
+    }
+
     /// A sliver of an overlap along a diagonal is kept and said; a diagonal only shared is no overlap.
     /// Count kept features once, across workers, without changing their geometry; an ordinary
     /// partial clip needs no notice.
@@ -17198,8 +17369,14 @@ mod tests {
         // The old part path keeps this sliver: exactly-zero checks miss it. Keep its coordinates
         // bit for bit on any number of threads, and count the two output features rather than
         // dropped boundary contacts. Each is the overlay's or, where the overlay moved one of the
-        // tract's by a grid step at most, the tract's own (#4122).
-        let expected = clip_part(&tract, &tract, &mask).unwrap().0;
+        // tract's by half a grid step at most, the tract's own (#4122): its south corner.
+        let expected = poly(&[
+            (-89.69000000202465, 35.059999999985884),
+            (-89.70000000099849, 35.050000001007305),
+            (x, y),
+            (-89.69000000037978, 35.0599999995371),
+            (-89.69000000202465, 35.059999999985884),
+        ]);
         let overlay = part(&tract, &mask, true).unwrap();
         let coords = |g: &Geometry| match g {
             Geometry::Polygon(p) => p.iter().flatten().flatten().copied().collect::<Vec<Coord>>(),
