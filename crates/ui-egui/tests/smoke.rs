@@ -6201,7 +6201,7 @@ fn a_shape_drag_follows_the_place_grabbed_when_the_view_moves() {
 fn a_shape_drag_does_not_outlive_a_tool_change() {
     let mut h = harness();
     let (shape, centre) = selected_rectangle(&mut h, true);
-    let before = rectangle_west(&h, shape);
+    let (before, camera) = (rectangle_west(&h, shape), h.state().session.map().camera.center);
     let button =
         |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     h.input_mut().events.push(egui::Event::PointerMoved(centre));
@@ -6215,6 +6215,7 @@ fn a_shape_drag_does_not_outlive_a_tool_change() {
     h.step();
     h.step();
     assert_eq!(rectangle_west(&h, shape), before);
+    assert_eq!(h.state().session.map().camera.center, camera, "the press didn't grab the shape: the drag panned the map");
 }
 
 /// Undoing while a shape is held lets it go: the geometry history put back is not what was grabbed.
