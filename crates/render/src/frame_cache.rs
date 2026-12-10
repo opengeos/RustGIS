@@ -37,6 +37,13 @@
 //! again over a restored picture, or in a frame of the same view drawn whole, that looks the same
 //! or only its transparency changed takes the candidates it gave last time instead of working them
 //! out again. Labels are still placed over all layers, since one layer's labels can hide another's.
+//!
+//! For CPU frames, the layers above a changed layer (`from..len`) may also be kept as an [`Over`]
+//! picture when every layer in that upper run (and any tile layer slotted over it) uses normal
+//! blend, has a look, and does not saturate the marker-sprite, shapeburst, obstacle or label-byte
+//! budgets. Subsequent edits to the same or a lower layer composite [`Over`] over the redrawn
+//! lower layers instead of redrawing the upper run; compositing premultiplied 8-bit layers can
+//! differ by at most 1 LSB on overlapping semi-transparent edges.
 
 use rustgis_data::query::Env;
 use rustgis_map::look::{Change, LayerLook, MapLook};
@@ -211,10 +218,19 @@ pub(crate) struct Over {
     /// The first place in the drawing order included in `pixels`.
     pub from: usize,
     pub pixels: std::sync::Arc<Pixmap>,
+    /// How many marker sprites the upper run added to the frame's sprite cache.
+    pub sprites_added: usize,
     pub candidates: Vec<Candidate>,
     pub obstacles: Vec<Obstacle>,
     pub fixed: Vec<PlacedLabel>,
     pub tiles: TileOutput,
+}
+
+impl Over {
+    /// Bytes held by this upper run's label candidates and obstacles.
+    pub(crate) fn label_bytes(&self) -> usize {
+        Gathered::bytes(&self.candidates, &self.obstacles)
+    }
 }
 
 /// The looks of a frame's layers, bottom first in drawing order, by id and place in the map's list
@@ -547,11 +563,11 @@ pub(crate) fn keep(
         Some((a, alone)) if a == at => Some(alone),
         _ => recombine.filter(|_| at == start),
     };
-    let over = over.or(recombine_over).filter(|o| o.from > at && o.from < looks.len());
-    // Bottom first in drawing order, as many as fit.
+    let over = over.or(recombine_over).filter(|o| o.from > at && o.from < looks.len() && o.label_bytes() <= MAX_LABEL_BYTES);
+    // Bottom first in drawing order, as many as fit within `MAX_LABEL_BYTES` (shared with `over`).
     let mut given: LayerLabels = drawn.into_iter().chain(standing).collect();
     let mut labels: LayerLabels = Vec::new();
-    let mut bytes = 0;
+    let mut bytes = over.as_ref().map_or(0, Over::label_bytes);
     for (key, _) in &looks {
         if let Some((i, b)) = given.iter().position(|(k, _)| k == key).and_then(|i| {
             let g = &given.get(i)?.1;

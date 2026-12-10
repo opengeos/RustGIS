@@ -5894,10 +5894,18 @@ fn render_frame_attempt(
     let mut captured_alone: Option<(usize, frame_cache::Alone)> = None;
     // The layers above a changed layer (`frame_cache::Over`), drawn onto a transparent picture and
     // composited onto `saved_pm` once the loop finishes.
+    struct OverMark {
+        from: usize,
+        candidates: usize,
+        obstacles: usize,
+        fixed: usize,
+        bursts: f32,
+        sprites: usize,
+    }
     let capture_over_from = cached.as_ref().and_then(|p| p.capture_over_from);
     let mut saved_pm: Option<Canvas> = None;
     let mut saved_tiles: Option<tiles::TileOutput> = None;
-    let mut over_mark: Option<(usize, usize, usize, usize, f32)> = None;
+    let mut over_mark: Option<OverMark> = None;
     let mut captured_over: Option<frame_cache::Over> = None;
     // A layer drawn without its drop shadow, as the pictures it needs couldn't be had: the frame
     // isn't kept, so the next one draws the layer again, with its shadow once they can be. Nor is
@@ -6294,10 +6302,22 @@ fn render_frame_attempt(
         {
             saved_pm = Some(std::mem::replace(&mut pm, fresh));
             saved_tiles = Some(std::mem::take(&mut tile_out));
-            over_mark = Some((at, label_candidates.len(), label_obstacles.len(), fixed_labels.len(), ctx.bursts.get()));
+            over_mark = Some(OverMark {
+                from: at,
+                candidates: label_candidates.len(),
+                obstacles: label_obstacles.len(),
+                fixed: fixed_labels.len(),
+                bursts: ctx.bursts.get(),
+                sprites: ctx.sprites.borrow().len(),
+            });
         }
-        // Reuse a cached upper-run picture when every layer from `at` up still looks the same.
-        if let Some(over) = cached.as_ref().and_then(|p| p.recombine_over.as_ref()).filter(|o| o.from == at) {
+        // Reuse a cached upper-run picture when every layer from `at` up still looks the same and
+        // the lower run left enough sprite and obstacle headroom for the upper run to match a cold draw.
+        if let Some(over) = cached.as_ref().and_then(|p| p.recombine_over.as_ref()).filter(|o| {
+            o.from == at
+                && ctx.sprites.borrow().len().saturating_add(o.sprites_added) < MAX_SPRITES
+                && obstacles_before.saturating_add(label_obstacles.len()).saturating_add(o.obstacles.len()) < obstacle_check_from()
+        }) {
             pm.draw_pixmap(0, 0, (*over.pixels).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
             label_candidates.extend(over.candidates.iter().cloned());
             label_obstacles.extend(over.obstacles.iter().cloned());
@@ -9407,18 +9427,26 @@ fn render_frame_attempt(
         main_pm.draw_pixmap(0, 0, pm.pixmap().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         let over_tiles = std::mem::replace(&mut tile_out, saved_tiles.take().unwrap_or_default());
         tile_out.add(over_tiles.clone());
-        if let Some((from, c0, o0, f0, bursts0)) = over_mark
+        let sprites_now = ctx.sprites.borrow().len();
+        if let Some(mark) = over_mark
             && complete(&over_tiles)
-            && ctx.bursts.get() == bursts0
+            && ctx.bursts.get() == mark.bursts
+            && sprites_now < MAX_SPRITES
+            && obstacles_before.saturating_add(label_obstacles.len()) < obstacle_check_from()
         {
-            captured_over = Some(frame_cache::Over {
-                from,
-                pixels: std::sync::Arc::new(pm.into_pixmap()),
-                candidates: label_candidates.get(c0..).unwrap_or_default().to_vec(),
-                obstacles: label_obstacles.get(o0..).unwrap_or_default().to_vec(),
-                fixed: fixed_labels.get(f0..).unwrap_or_default().to_vec(),
-                tiles: over_tiles,
-            });
+            let cands = label_candidates.get(mark.candidates..).unwrap_or_default();
+            let obs = label_obstacles.get(mark.obstacles..).unwrap_or_default();
+            if Gathered::bytes(cands, obs) <= frame_cache::MAX_LABEL_BYTES {
+                captured_over = Some(frame_cache::Over {
+                    from: mark.from,
+                    pixels: std::sync::Arc::new(pm.into_pixmap()),
+                    sprites_added: sprites_now.saturating_sub(mark.sprites),
+                    candidates: cands.to_vec(),
+                    obstacles: obs.to_vec(),
+                    fixed: fixed_labels.get(mark.fixed..).unwrap_or_default().to_vec(),
+                    tiles: over_tiles,
+                });
+            }
         }
         pm = main_pm;
     }
