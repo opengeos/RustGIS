@@ -360,7 +360,14 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
     // legend shows (a pattern's as a tint of it).
     let mut stack: Vec<FillLayer> = Vec::new();
     let num = |p: &Props, k: &str| prop(p, k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
+    // The fill colour as the fills kept left it: fills past the first MAX_FILLS set none of it (a
+    // layer that crosses the cap keeps its first fills but not its colour, unless no layer before
+    // it set one). Outlines aren't fills, so every layer's outline still counts.
+    let mut kept = fill;
     for (l, p) in layers {
+        if stack.len() <= crate::fills::MAX_FILLS {
+            kept = fill;
+        }
         match l.attribute("class").unwrap_or_default() {
             "SimpleFill" => {
                 let c = prop(p, "color").and_then(color).unwrap_or(none);
@@ -503,6 +510,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
             format!("fills past the first {} ({} left out)", crate::fills::MAX_FILLS, stack.len() - crate::fills::MAX_FILLS),
         );
         stack.truncate(crate::fills::MAX_FILLS);
+        fill = kept.or(fill);
     }
     let symbol =
         Symbol { fill: fill.unwrap_or(none), stroke: stroke.unwrap_or(none), stroke_width: width, size: 0.0, marker: Marker::Circle };

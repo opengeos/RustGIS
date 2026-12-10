@@ -5077,6 +5077,19 @@ fn symbol_layers_past_a_layers_limit_are_said_with_their_code() {
     let fills = |n: usize| (0..n).map(fill).collect::<String>();
     let mut report = Report::default();
     let s = read_style(&qml("fill", &fills(crate::fills::MAX_FILLS + 1)), "Fields", &mut report).unwrap();
+    // The one left out sets nothing of the symbol's colour: it is that of the eight kept.
+    let look = |s: &Style| match &s.renderer {
+        Some(Renderer::Single(sym)) => (sym.fill, sym.stroke, sym.stroke_width),
+        other => panic!("{other:?}"),
+    };
+    let eight = read_style(&qml("fill", &fills(crate::fills::MAX_FILLS)), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(look(&s), look(&eight));
+    // An outline past them still counts: outlines aren't fills.
+    let outline = r#"<layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="style" value="no"/><Option name="outline_color" value="0,0,255,255"/><Option name="outline_width" value="0.5"/></Option></layer>"#;
+    let outlined =
+        read_style(&qml("fill", &format!("{}{outline}", fills(crate::fills::MAX_FILLS + 1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(look(&outlined).0, look(&eight).0);
+    assert_eq!(look(&outlined).1, Rgba::new(0, 0, 255, 255));
     assert_eq!(s.fill_layers.unwrap_or_default().len(), crate::fills::MAX_FILLS);
     assert_eq!(coded(&report), 1, "{:?}", report.notes);
     let mut report = Report::default();
