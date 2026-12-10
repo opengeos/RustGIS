@@ -443,13 +443,22 @@ impl ClassLosses {
 /// The raw and retained feature layers Import Styles takes, matched by id (and by name when a
 /// hand-written file has none): normalization may reorder layers and names need not be unique.
 fn pairs_for_styles<'a>(raw: &'a [Layer], retained: &'a [rustgis_map::Layer]) -> Vec<(&'a Layer, &'a rustgis_map::Layer)> {
+    let mut used: Vec<usize> = Vec::new();
     retained
         .iter()
         .filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None)
         .filter_map(|l| {
-            let by_id = raw.iter().find(|r| r.id.as_ref().and_then(serde_json::Value::as_u64) == Some(u64::from(l.id)));
-            let raw = by_id.or_else(|| raw.iter().find(|r| r.name == l.name))?;
-            Some((raw, l))
+            // Each raw layer is taken once: a hand-edited file may repeat an id, so the id with
+            // the name comes first, then the id alone, then the name alone.
+            let id = |r: &Layer| r.id.as_ref().and_then(serde_json::Value::as_u64) == Some(u64::from(l.id));
+            let free = |i: &usize| !used.contains(i);
+            let found = (0..raw.len())
+                .filter(free)
+                .find(|&i| raw.get(i).is_some_and(|r| id(r) && r.name == l.name))
+                .or_else(|| (0..raw.len()).filter(free).find(|&i| raw.get(i).is_some_and(id)))
+                .or_else(|| (0..raw.len()).filter(free).find(|&i| raw.get(i).is_some_and(|r| r.name == l.name)))?;
+            used.push(found);
+            Some((raw.get(found)?, l))
         })
         .collect()
 }
@@ -860,7 +869,10 @@ pub(super) fn notices_for_maps(
         let retained = pairs.iter().map(|(_, l)| &l.labels);
         let mut notices = count(raw, retained, &project.name, "the imported styles");
         let labelled = project.maps.iter().flat_map(|m| {
-            m.layers.iter().filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None).map(move |l| (m, l))
+            m.layers
+                .iter()
+                .filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None)
+                .map(move |l| (m.layers.as_slice(), l))
         });
         notices.extend(as_notices(unfollowed_guides_of(labelled)));
         return Ok(notices);
@@ -903,7 +915,7 @@ pub(crate) fn map_notices(text: &str, map: &rustgis_map::Map, diagrams: bool, st
     if styles_only {
         let pairs = pairs_for_styles(&raw.layers, &map.layers);
         let mut notices = count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), &map.name, "the map file");
-        notices.extend(as_notices(unfollowed_guides_of(pairs.iter().map(|(_, l)| (map, *l)))));
+        notices.extend(as_notices(unfollowed_guides_of(pairs.iter().map(|(_, l)| (map.layers.as_slice(), *l)))));
         return only(notices, false);
     }
     let mut notices = count(raw.layers.iter(), map.layers.iter().map(|l| &l.labels), &map.name, "the map file");
@@ -922,16 +934,17 @@ pub(crate) fn map_notices(text: &str, map: &rustgis_map::Map, diagrams: bool, st
 /// (matched by place, not by value), or on a perpendicular label (square to its line where one is
 /// near).
 fn unfollowed_guides<'a>(maps: impl Iterator<Item = &'a rustgis_map::Map>) -> Vec<(ReadPart, String)> {
-    unfollowed_guides_of(maps.flat_map(|m| m.layers.iter().map(move |l| (m, l))))
+    unfollowed_guides_of(maps.flat_map(|m| m.layers.iter().map(move |l| (m.layers.as_slice(), l))))
 }
 
-/// [`unfollowed_guides`] for the layers `labelled`, each with the map it is in.
-fn unfollowed_guides_of<'a>(labelled: impl Iterator<Item = (&'a rustgis_map::Map, &'a rustgis_map::Layer)>) -> Vec<(ReadPart, String)> {
+/// [`unfollowed_guides`] for the layers `labelled`, each with the layers of the map (or group
+/// file) it is in, among which its guides are looked for.
+fn unfollowed_guides_of<'a>(labelled: impl Iterator<Item = (&'a [rustgis_map::Layer], &'a rustgis_map::Layer)>) -> Vec<(ReadPart, String)> {
     use rustgis_data::GeometryType;
     let (mut streamed, mut missing, mut fields, mut square) = (Vec::new(), Vec::new(), Vec::new(), 0usize);
-    for (map, labelled) in labelled {
+    for (layers, labelled) in labelled {
         for (c, g) in labelled.labels.in_order().filter_map(|c| Some((c, c.guide.as_ref()?))) {
-            match map.layer_by_name(&g.layer) {
+            match layers.iter().find(|l| l.name.eq_ignore_ascii_case(&g.layer)) {
                 Some(l) if l.source.is_some() => streamed.push(&g.layer),
                 Some(l) if l.has_geometry(GeometryType::Polyline) => {
                     if let Some(f) = g.field.as_ref().filter(|f| [l, labelled].iter().any(|l| l.dataset.field_index(f).is_none())) {
@@ -977,7 +990,7 @@ fn unfollowed_guides_of<'a>(labelled: impl Iterator<Item = (&'a rustgis_map::Map
 /// What the label guides of the layers `ids`, just added to `map` from a layer file holding a
 /// group (#2870), can't follow there, as a map file's are audited.
 pub(crate) fn added_guide_notices(map: &rustgis_map::Map, ids: &[u32]) -> Vec<String> {
-    let labelled = ids.iter().filter_map(|id| map.layer(*id)).map(|l| (map, l));
+    let labelled = ids.iter().filter_map(|id| map.layer(*id)).map(|l| (map.layers.as_slice(), l));
     unfollowed_guides_of(labelled).into_iter().map(|(_, m)| m).collect()
 }
 
@@ -995,7 +1008,9 @@ pub(crate) fn group_file_notices(
     };
     if styles_only {
         let pairs = pairs_for_styles(&raw.layers, layers);
-        return only(count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), name, "the layer file"), false);
+        let mut notices = count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), name, "the layer file");
+        notices.extend(as_notices(unfollowed_guides_of(pairs.iter().map(|(_, l)| (layers, *l)))));
+        return only(notices, false);
     }
     let mut notices = count(raw.layers.iter(), layers.iter().map(|l| &l.labels), name, "the layer file");
     if diagrams {

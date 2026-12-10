@@ -7218,6 +7218,55 @@ fn style_import_says_a_guide_it_cant_follow() {
     assert!(notes.len() == 1 && notes[0].contains("'Nowhere'"), "{notes:?}");
 }
 
+/// Import Styles from a layer file holding a group says a guide it can't follow there, as from a
+/// map file or a project; a guide to a line layer in the group is quiet.
+#[test]
+fn style_import_from_a_group_file_says_a_guide_it_cant_follow() {
+    let s = world();
+    let lakes = s.map().layers.iter().find(|l| l.name == "Lakes").unwrap().clone();
+    let rivers = s.map().layers.iter().find(|l| l.name == "Rivers").unwrap().clone();
+    let group = |guide: &str| {
+        let mut l = lakes.clone();
+        l.labels.default.guide = Some(crate::map::LabelGuide { layer: guide.into(), field: None });
+        let children = [l.id, rivers.id];
+        json!({"format": 2, "requires": ["layer-group"], "groups": [{"id": 1, "name": "G", "children": children}], "layers": [l, rivers]})
+            .to_string()
+    };
+    let said = |text: &str| {
+        let mut t = Session::new(Project::default());
+        let mark = t.notice_mark();
+        t.run("style.import", &json!({"text": text})).unwrap();
+        let said: Vec<String> = t.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        said.into_iter().filter(|n| n.contains("label guide")).collect::<Vec<_>>()
+    };
+    let notes = said(&group("Nowhere"));
+    assert!(notes.len() == 1 && notes[0].contains("'Nowhere'"), "{notes:?}");
+    let notes = said(&group("Rivers"));
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// Import Styles matches each layer of a map file once: two layers that share an id in a
+/// hand-edited file are each audited, so an over-long expression on the second is said.
+#[test]
+fn style_import_audits_each_of_two_layers_sharing_an_id() {
+    let s = world();
+    let mut map: Value = serde_json::to_value(s.map()).unwrap();
+    let layers = map["layers"].as_array_mut().unwrap();
+    let mut first = layers.iter().find(|l| l["name"] == "Lakes").unwrap().clone();
+    let mut second = first.clone();
+    first["name"] = json!("A");
+    second["name"] = json!("B");
+    second["labels"]["by"] = json!({"text": "x".repeat(rustgis_data::query::MAX_LEN + 1)});
+    *layers = vec![first, second];
+    let mut t = Session::new(Project::default());
+    let mark = t.notice_mark();
+    t.run("style.import", &json!({"text": map.to_string()})).unwrap();
+    let said: Vec<_> = t.notices_since(mark).iter().filter(|n| n.text.contains("label expression")).cloned().collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("1 label expression(s)"), "{said:?}");
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
+}
+
 #[test]
 fn rivers_are_labelled_along_their_lines_in_italics() {
     let mut s = world();
