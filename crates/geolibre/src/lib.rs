@@ -1346,12 +1346,15 @@ fn load(
                     Ok(n) => non_finite = n,
                     Err(e) => read = Err(e),
                 }
-                // Read again, it is what it now reads as, but for a reader's error: the first one
-                // says where the file was broken as the tool wrote it. Read after a byte-order mark,
-                // which the reader refuses, as the first time; the mark stays in the file.
+                // Read again, it is what it now reads as, but for a reader's error that isn't the
+                // file's size: the first one says where the file was broken as the tool wrote it. A
+                // file refused as too large is said (each `null` is a byte longer than `NaN` or
+                // `inf`, which can take a file past the limit), as is a Cancel. Read after a
+                // byte-order mark, which the reader refuses, as the first time; the mark stays in the
+                // file.
                 if non_finite > 0 {
                     match rustgis_data::io::read_bytes(file_name, file.get(mark..).unwrap_or_default()) {
-                        Err(e) if !matches!(e, rustgis_data::DataError::Cancelled) => {}
+                        Err(rustgis_data::DataError::Format(e)) if rustgis_data::io::file_size_error_args(&e).is_none() => {}
                         again => read = again,
                     }
                 }

@@ -1277,7 +1277,7 @@ fn table_outputs_their_tool_cant_write_as_csv_are_staged_as_geojson() {
         let given = run.argv("/work");
         assert!(given.contains(&format!("--{name}=/work/{name}.geojson")), "{id}.{name}: {given:?}");
         // The file staged comes back as a table, with nothing said.
-        let r = finish(&run, &[(format!("{name}.geojson"), rows.to_vec())], &[], None);
+        let r = finish(&run, &mut [(format!("{name}.geojson"), rows.to_vec())], &[], None);
         let tables = match &r.output {
             Output::Layers(l) => {
                 l.iter().filter_map(|l| if let OutputLayer::Table(t) = l { Some(t.features.len()) } else { None }).collect()
@@ -1562,6 +1562,16 @@ fn a_tool_output_with_nan_values_is_read_with_them_as_null() {
     let r = rustgis_data::io::with_max_bytes(limit, || finish(&job, &mut [("output.geojson".into(), big)], &[], None));
     assert!(values(&r).is_empty() && r.losses.is_empty(), "{:?} {:?}", r.output, r.losses);
     assert!(r.messages.iter().any(|m| m.contains("too large")), "{:?}", r.messages);
+    // One at the limit is read, but the byte `null` adds to its `NaN` takes it past: that is said,
+    // not the first read's error at the `NaN`.
+    let small = String::from_utf8(nan_polygons("NaN")).unwrap();
+    let pad = "x".repeat((1 << 20) - small.len() - r#""note":"","#.len());
+    let full = small.replacen(r#""FID":1,"#, &format!(r#""FID":1,"note":"{pad}","#), 1).into_bytes();
+    assert_eq!(full.len(), 1 << 20);
+    let r = rustgis_data::io::with_max_bytes(limit, || finish(&job, &mut [("output.geojson".into(), full)], &[], None));
+    assert!(values(&r).is_empty() && r.losses.is_empty(), "{:?} {:?}", r.output, r.losses);
+    assert!(r.messages.iter().any(|m| m.contains("too large")), "{:?}", r.messages);
+    assert!(!r.messages.iter().any(|m| m.contains("expected value")), "{:?}", r.messages);
     let mut cut = nan_polygons("NaN");
     cut.truncate(cut.len() - 5);
     let r = finish(&job, &mut [("output.geojson".into(), cut)], &[], None);
