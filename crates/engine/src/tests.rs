@@ -3017,7 +3017,7 @@ fn fill_layers_stack_and_survive_save_and_undo() {
     assert_eq!(s.undo_depth(), depth + 1, "one undo step");
     let got = |s: &Session| s.map().layer_by_name("Countries").unwrap().fill_layers.clone();
     let f = got(&s);
-    assert_eq!(f[0], FillLayer { color: Some(Rgba::rgb(0xE8, 0xF0, 0xD0)), pattern: FillPattern::Solid });
+    assert_eq!(f[0], FillLayer { level: None, color: Some(Rgba::rgb(0xE8, 0xF0, 0xD0)), pattern: FillPattern::Solid });
     assert_eq!(f[1].pattern, FillPattern::Hatch { angle: 45.0, spacing: 6.0, width: 0.75, offset: 0.0 });
     let FillPattern::Dots { marker, spacing, outline, .. } = f[2].pattern else { panic!("{f:?}") };
     assert_eq!((marker, spacing, outline, f[2].color), (rustgis_map::Marker::Square, [8.0, 6.0], Some(Rgba::rgb(0, 0, 0)), None));
@@ -6901,7 +6901,8 @@ fn strokes_draw_in_levels() {
         ("layer.lineStrokes", json!({"layer": "Rivers", "strokes": [{"level": 1.5}]})),
         ("layer.lineStrokes", json!({"layer": "Rivers", "strokes": [{"level": "top"}]})),
         ("layer.strokeLevels", json!({"layer": "Rivers"})),
-        ("layer.strokeLevels", json!({"layer": "Countries", "on": true})),
+        // An outline level is a polygon layer's.
+        ("layer.strokeLevels", json!({"layer": "Rivers", "outlineLevel": 1})),
     ] {
         assert!(s.run(id, &bad).is_err(), "{id} {bad}");
     }
@@ -13640,6 +13641,7 @@ fn opening_projects_reports_moved_label_and_callout_adjustments() {
         renderer: project.maps[0].layers[0].renderer.clone(),
         labels: project.maps[0].layers[0].labels.clone(),
         transparency: 0.0,
+        levels_unread: 0,
     });
     project.offline_areas.push(crate::project::OfflineArea {
         id: String::new(),
@@ -15848,6 +15850,7 @@ fn a_kept_class_order_requires_a_reader_that_keeps_it() {
         renderer: s.map().layer_by_name("Countries").unwrap().renderer.clone(),
         labels: s.map().layer_by_name("Countries").unwrap().labels.clone(),
         transparency: 0.0,
+        levels_unread: 0,
     };
     s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).unwrap();
     assert_eq!(requires(&mut s), None);
@@ -36711,6 +36714,54 @@ fn rasters_made_from_rounded_ones_keep_the_rounded_note() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A resample's factor is a whole number from 2 to 64: one given outside that, or with a fraction,
+/// or not a number, is refused and makes no layer, not resampled by 2 or 64 without a word
+/// (#4238). An omitted or null factor is 2; a whole number as a float or as text is taken.
+#[test]
+fn a_resample_factor_that_is_not_a_whole_number_from_2_to_64_is_refused() {
+    use base64::Engine;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_000_000.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let cells = vec![(0..10_000).map(|i| i as f32).collect()];
+    let r = Raster::new("grid", 100, 100, cells, gt, Crs::from_epsg(32633).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(geotiff::write(&r, 0).unwrap());
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataBytes", &json!({"fileName": "grid.tif", "data": data})).unwrap();
+    let layers = s.map().layers.len();
+    let e = s.run("raster.process", &json!({"layer": "grid", "operation": "resample", "factor": 1.25})).unwrap_err();
+    assert_eq!(e, "factor 1.25: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize");
+    let refused = [json!(1.25), json!(2.5), json!(1), json!(0.5), json!(-3), json!(0), json!(65), json!(100), json!(1e20)];
+    let not_numbers = [json!("abc"), json!("2.5"), json!(""), json!("inf"), json!("NaN"), json!(true), json!([4]), json!({"k": 4})];
+    for factor in refused.into_iter().chain(not_numbers) {
+        let e = s.run("raster.process", &json!({"layer": "grid", "operation": "resample", "factor": factor})).unwrap_err();
+        let want =
+            format!("factor {factor}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize");
+        assert_eq!(e, want);
+        assert_eq!(s.map().layers.len(), layers, "factor {factor}: no layer made");
+    }
+    let size = |s: &Session, name: &str| {
+        let r = s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+        (r.width, r.height, r.transform.pixel_width)
+    };
+    let taken = [
+        (None, (50, 50, 2.0)),
+        (Some(Value::Null), (50, 50, 2.0)),
+        (Some(json!(2)), (50, 50, 2.0)),
+        (Some(json!(3.0)), (33, 33, 3.0)),
+        (Some(json!(" 3 ")), (33, 33, 3.0)),
+        (Some(json!(64)), (1, 1, 64.0)),
+    ];
+    for (i, (factor, want)) in taken.into_iter().enumerate() {
+        let name = format!("r{i}");
+        let mut p = json!({"layer": "grid", "operation": "resample", "name": name});
+        if let Some(f) = &factor {
+            p["factor"] = f.clone();
+        }
+        s.run("raster.process", &p).unwrap_or_else(|e| panic!("factor {factor:?}: {e}"));
+        assert_eq!(size(&s, &name), want, "factor {factor:?}");
+    }
 }
 
 /// A raster derived from a multiband grey one (resampled, clipped, pixel-edited) keeps every band
@@ -67168,16 +67219,34 @@ fn the_thread_setting_is_reserved() {
 /// as soon as the work starts ([`rustgis_analysis::control::Control::cancelled_once_started`]),
 /// so no timing is involved: a run that never looks finishes and is caught by its count of looks.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn long_commands_stop_when_cancelled_while_they_run() {
-    cancellation::long_commands(false);
+const CANCEL_SHARDS: usize = 4;
+
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! cancel_shard_tests {
+    ($($idx:literal => ($first:ident, $each:ident)),+ $(,)?) => {
+        $(
+            #[cfg(not(target_arch = "wasm32"))]
+            #[test]
+            fn $first() {
+                cancellation::long_commands(false, $idx, CANCEL_SHARDS);
+            }
+
+            /// Cancel at every existing work check, then verify the session, files and immediate retry.
+            #[cfg(not(target_arch = "wasm32"))]
+            #[test]
+            fn $each() {
+                cancellation::long_commands(true, $idx, CANCEL_SHARDS);
+            }
+        )+
+    };
 }
 
-/// Cancel at every existing work check, then verify the session, files and immediate retry.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn cancelling_at_each_check_leaves_nothing_behind() {
-    cancellation::long_commands(true);
+cancel_shard_tests! {
+    0 => (long_commands_stop_when_cancelled_while_they_run_0, cancelling_at_each_check_leaves_nothing_behind_0),
+    1 => (long_commands_stop_when_cancelled_while_they_run_1, cancelling_at_each_check_leaves_nothing_behind_1),
+    2 => (long_commands_stop_when_cancelled_while_they_run_2, cancelling_at_each_check_leaves_nothing_behind_2),
+    3 => (long_commands_stop_when_cancelled_while_they_run_3, cancelling_at_each_check_leaves_nothing_behind_3),
 }
 
 /// A GeoLibre step of a model is worked out on the copy and taken by the run here, as a built-in
@@ -73773,14 +73842,61 @@ fn layer_class_style_edits_raster_classes_and_capabilities() {
     assert_eq!(rprl.style.renderer.colormap_color(12000, Rgba::rgb(0, 0, 0)), Rgba::rgb(0, 255, 136));
 }
 
-/// `layer.strokeLevels` on a point layer draws its marks in levels (#882 piece 16); a polygon
-/// layer is refused, its fills not yet drawn so.
+/// `layer.strokeLevels` on a point layer draws its marks in levels (#882 piece 16), and on a
+/// polygon layer its fills, its outlines at a level of their own (16b): kept, saved with the
+/// capability that says so, and undone.
 #[test]
-fn stroke_levels_reach_point_layers() {
+fn stroke_levels_reach_point_and_polygon_layers() {
     let mut s = world();
     s.run("layer.strokeLevels", &json!({"layer": "Cities", "on": true})).unwrap();
     assert!(s.map().layer_by_name("Cities").unwrap().stroke_levels);
-    let err = s.run("layer.strokeLevels", &json!({"layer": "Countries", "on": true})).unwrap_err();
-    assert!(err.to_string().contains("line and point layers"), "{err}");
-    assert!(!s.map().layer_by_name("Countries").unwrap().stroke_levels);
+    // Levels on and fills stacked at their places: nothing an older reader would lose.
+    s.run("layer.strokeLevels", &json!({"layer": "Countries", "on": true})).unwrap();
+    let fills = json!([{"color": "#EEEEEE"}, {"color": "#336699", "pattern": "hatch"}]);
+    s.run("layer.fillLayers", &json!({"layer": "Countries", "fills": fills})).unwrap();
+    assert!(!s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
+    let depth = s.undo_depth();
+    let fills = json!([{"color": "#EEEEEE"}, {"color": "#336699", "pattern": "hatch", "level": 3}]);
+    s.run("layer.fillLayers", &json!({"layer": "Countries", "fills": fills})).unwrap();
+    let answer = s.run("layer.strokeLevels", &json!({"layer": "Countries", "outlineLevel": 2})).unwrap();
+    assert_eq!(answer, json!({"on": true, "outlineLevel": 2}));
+    let check = |s: &Session| {
+        let l = s.map().layer_by_name("Countries").unwrap();
+        assert!(l.stroke_levels);
+        assert_eq!((l.fill_layers[0].level_at(0), l.fill_layers[1].level), (0, Some(3)));
+        assert_eq!(l.fill_outline_level, Some(2));
+    };
+    check(&s);
+    assert!(s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
+    let dir = std::env::temp_dir().join(format!("rustgis-fill-levels-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("levels.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains(crate::project::FILL_LEVELS));
+    let mut t = Session::new(Project::default());
+    t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    check(&t);
+    t.run("share.exportMap", &json!({"path": dir.join("map.png").display().to_string(), "width": 320, "height": 200})).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    // Refused, changing nothing: a level past 255 or not a whole number.
+    let refused = s.undo_depth();
+    for bad in [json!({"layer": "Countries", "outlineLevel": 256}), json!({"layer": "Countries", "outlineLevel": "top"})] {
+        assert!(s.run("layer.strokeLevels", &bad).is_err(), "{bad}");
+    }
+    assert!(s.run("layer.fillLayers", &json!({"layer": "Countries", "fills": [{"level": 1.5}]})).is_err());
+    assert_eq!(s.undo_depth(), refused);
+    // null puts the outlines back with the fills.
+    s.run("layer.strokeLevels", &json!({"layer": "Countries", "outlineLevel": null})).unwrap();
+    assert_eq!(s.map().layer_by_name("Countries").unwrap().fill_outline_level, None);
+    s.run("edit.undo", &Value::Null).unwrap();
+    check(&s);
+    // No Fill keeps the levelled fills it hides, so the project still needs the capability.
+    s.run("layer.strokeLevels", &json!({"layer": "Countries", "outlineLevel": null})).unwrap();
+    s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+    assert!(s.map().layer_by_name("Countries").unwrap().hidden_fills.is_some());
+    assert!(s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
+    while s.undo_depth() > depth {
+        s.run("edit.undo", &Value::Null).unwrap();
+    }
+    assert!(!s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
 }
