@@ -531,6 +531,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Zonal Statistics | `zonalStats` | Analysis › Raster |
 | Tabulate Area | `tabulateArea` | Analysis › Raster |
 | Check DEM | `checkDem` | Analysis › Terrain |
+| Flowpath Characteristics | `flowpathCharacteristics` | Analysis › Terrain |
 | Texture Shading | `textureShading` | Analysis › Terrain |
 | Kernel Density | `kernelDensity` | Analysis › Density |
 
@@ -828,7 +829,11 @@ gp.run={"tool":"pointsAlongLines","params":{"input":"Rivers","distance":500,"uni
 **IDW Interpolation** works like the QGIS tool of the same name: every point weighs on every
 cell by 1/distanceᴾ, where P is the distance coefficient (2 by default). Lines and polygons
 contribute their vertices. Leave the extent empty to use the input's, or give it as
-`xmin,ymin,xmax,ymax`. `pixelSize` sets the cell size; when omitted it starts at 300 cells
+`xmin,ymin,xmax,ymax`, or as the name of a vector or raster layer on the map to make the raster
+over that layer's extent, as ArcGIS's Processing Extent does (Kriging too). The whole layer is
+used, not its selection or definition query; a layer held in another system has its box followed
+into the raster's, which can make it a little larger, and a layer read from its source as the map
+needs it is refused, since only the rows read so far are held. `pixelSize` sets the cell size; when omitted it starts at 300 cells
 across the extent and coarsens for large inputs. The result is a Float32 GeoTIFF layer. Features
 with no geometry, or whose field isn't a finite number, and coordinates that aren't finite numbers,
 are left out and said, once for each kind with its count (`dropped.feature`, `dropped.geometry`);
@@ -871,7 +876,7 @@ numeric `field`, then choose a `model`: **Spherical** (default), **Exponential**
 `neighbours` defaults to 12 (minimum 2, capped at 32). Optional `nugget`, `sill` and `range`
 override the defaults: zero nugget, the sample variance (1 for near-constant values), and a
 third of the extent's diagonal. `range`, `extent` and `pixelSize` are in the units of `crs`, or
-in degrees without it (see above). Points at the same location are averaged; multipoints
+in degrees without it (see above); an `extent` naming a layer is taken into them, as for IDW. Points at the same location are averaged; multipoints
 contribute their points, while lines and polygons contribute their bounding-box centres. At least
 two distinct locations with numeric values are needed. Features with no geometry or no numeric
 value, and coordinates that aren't finite numbers, are left out and said, as for IDW
@@ -1059,6 +1064,12 @@ that target (one at most for Largest overlap and Closest), and prefix joined fie
 (change `prefix` to override it). `keepAll` defaults to **Keep all**, leaving unmatched joined
 values null; choose **Keep only matching** to drop those targets. Selections in both layers are
 honoured.
+
+`fields` lists the join fields to add, in the order given, such as `["name"]` or `"name"` for
+one; left out or empty, every join field is added. When fields are listed, a field with a merge
+rule must be one of them. With an empty `prefix`, a joined field named like a target field gets a
+suffix (`scalerank_2`), so listing only the fields you need can also avoid those. In the Tools
+pane, use **Add field** under **Fields to Add**.
 
 In a one-to-one join, `merge` combines the values of all the matches instead of taking the
 first: a list such as `[{"field": "units", "rule": "sum"}, {"field": "name", "rule": "join",
@@ -1750,6 +1761,12 @@ list syntax, and check the tool's own help for what a weight field left blank me
   held in it (Web Mercator past 85.05°), the layer stays in longitude/latitude, and a
   [`dropped.crs-name`](loss-codes.md#dropped.crs-name) notice says so; export it with a `crs` to
   write it in another system.
+- **Assign Projection Vector** is refused on a map layer: the layer reaches it in the working
+  system above, not in its own coordinates, so it would label the wrong numbers and move the
+  layer. Use [Define Projection](data-formats.md#define-projection) (`layer.defineProjection`),
+  which keeps the layer's own numbers and gives them the system. A file named by its path is
+  passed as it is, and runs as before. **Assign Projection Raster** runs as usual: a raster is
+  passed in its own system.
 - Tools that take several layers (a composite's bands, a mosaic's tiles) list them in order:
   **Add** picks a layer, and ▲ ▼ change its place (the order of the bands, for a composite). From
   the command line, name them separated by `;`: `"inputs":"red;green;blue"`. In the desktop app
@@ -2720,6 +2737,38 @@ counted. On a 1-second SRTM tile of the Quadrilátero Ferrífero, 82% of the ste
 of where SRTM and the Copernicus 30 m model differ by more than 10 m, and 88% of the spikes and
 pits; the clean ANADEM terrain model of the Serra do Brigadeiro has 16 steps per million cells, and
 no spikes or pits. On the desktop it runs in the background with progress and Cancel.
+
+## Flowpath characteristics
+
+**Flowpath Characteristics** (`flowpathCharacteristics`) measures the 10-85 and centroidal flowpaths of
+a layer of longest flowpaths, as HEC-HMS's Basin Characteristics defines them, from an elevation
+model. In the GeoLibre suite, fill the model's depressions (Fill Depressions), then run Longest
+Flowpath to make the lines. Give this tool that line layer (`flowpath`), the filled model (`input`,
+and its `band`) and, for the centroidal flowpath, the basins as polygons (`basins`).
+
+It writes a line layer with up to three rows for each flowpath, with `source` (the flowpath's row,
+from 1), `kind`, `LENGTH` in metres, `UP_ELEV` and `DN_ELEV` (the heights at the upstream and
+downstream ends of the row) and `AVG_SLOPE`, the fall over the length in percent. The rows are
+`longest` (the whole flowpath), `10-85` (from 10% to 85% of its length, measured from the outlet)
+and, with `basins`, `centroidal` (from the outlet to the point on the flowpath nearest the centroid
+of the basin that holds the flowpath's midpoint). The names and units follow the Python in
+[#3084](https://github.com/opengeos/RustGIS/issues/3084).
+
+Each flowpath is turned to run from its outlet, its end with the lower height, and measured along
+the line on the WGS 84 ellipsoid, so a length in metres doesn't depend on the line's or the model's
+coordinate system (a length measured in a projected plane differs by the projection's scale).
+Heights are those of the cell under each vertex, read as metres and interpolated along the line
+between vertices; the model is not resampled. The basin's centroid is taken in longitude and
+latitude, which is close for a basin well under a few degrees wide, and the nearest point on the
+flowpath is found on the ellipsoid, along each segment's geodesic.
+
+What can't be measured is left out and counted: a feature that isn't one line of two or more
+points, one wider than 180° of longitude, with no length, with fewer than two points on the model,
+or as high at both ends; a segment whose height is off the model or no-data; a flowpath in no
+basin, in a basin wider than 180° of longitude, or whose nearest point to the centroid is the outlet. A basin with no geometry, or with a coordinate that isn't a number, is left out and counted; heights read from an overview of the model, or interpolated at a row's end across no-data cells, are said as approximations. The tool says when a segment doesn't
+fall toward its outlet (a model whose depressions aren't filled), and refuses when nothing could be
+measured. Only the selected features are measured when some are selected. On the desktop it runs in
+the background with progress and Cancel.
 
 ## Texture shading
 

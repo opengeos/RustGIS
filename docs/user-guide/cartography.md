@@ -540,6 +540,21 @@ A gradient's `from` and `to` are places in the feature's box (`[across, down]`, 
 globe, patterns keep to the screen rather than the map as it turns). A layout legend draws
 them in the polygon's swatch, and the Layers and Symbology panes in its patch.
 
+Polygons draw in levels too: **Draw fills in levels** draws every feature's fills of one level
+before any of the next, so a fill at a higher level lies over every neighbour's lower ones, as
+QGIS's symbol levels draw them. A fill's level is its place in the stack (the bottom one 0) unless
+it is given one in its **Level** row. The outline is drawn with each feature's top fill, over it,
+unless **Outline level** gives it a level of its own: at level 1 over fills at 0, every polygon's
+outline lies over every neighbour's fill, so shared edges and overlapping polygons keep their
+outlines whole. A polygon with no stacked fills draws its fill at level 0. As for lines and
+points, a frame holds as many features waiting for their levels as the memory left allows. By
+command (`"level"` on a fill; `"outlineLevel"`, `null` for with the fills):
+
+```text
+layer.fillLayers={"layer":"Parcels","fills":[{"color":"#F2EBD9","level":0},{"color":"#8A6E4B","pattern":"hatch","angle":45,"level":2}]}
+layer.strokeLevels={"layer":"Parcels","on":true,"outlineLevel":1}
+```
+
 **Hatch only flagged polygons.** Use an overlay to hatch unreliable estimates while keeping
 the choropleth's colours visible.
 
@@ -1013,6 +1028,15 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Convert** (Labeling › Map Labeling, or Layers › right-click › **Convert To Annotation**) turns a
   layer's labels into an annotation layer: one point per label, carrying its
   text in a `TEXT` field, which you can then edit, move or delete like any other features.
+  Each point is where the map places the label in the current view (its other places and
+  callouts included, and its angle in `ANGLE`; one curved along a guide line is drawn straight
+  there), and the conversion says the scale. A label the
+  view doesn't place stays at its feature's label point; a label moved by hand stays where it was
+  put. A tilted view can't be converted from unless labels are paused.
+  While labels are paused, and with more features and vertices in the map's vector layers than the
+  free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
+  one not moved by hand is at its feature's label point, with its class's offset and guide,
+  and the conversion says so.
   The annotation layer is held in the labelled layer's system; for a layer in
   longitude/latitude, Web Mercator or another system in degrees, in the project's coordinate
   system when it has one (not a geocentric one). In a projected system a label's point is found in its own coordinates, where a map in that system draws it; a moved label that
