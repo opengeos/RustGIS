@@ -1696,11 +1696,41 @@ mod tests {
         let unswiped = render(&mut map, &view).expect("unswiped");
         map.swipe = Some((below, 0.5));
         draw(&mut map, &view);
+        assert_eq!(REUSED_LAYERS.get(), 0);
         let swiped = render(&mut map, &view).expect("swiped");
         assert_ne!(swiped.pixmap.data(), unswiped.pixmap.data());
         if let Some(l) = map.layer_mut(above) {
             l.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(200, 40, 40), ..l.symbol(0) });
         }
         draw(&mut map, &view);
+        assert_eq!(REUSED_LAYERS.get(), 0, "swiped map must not reuse unmasked layer pictures");
+    }
+
+    #[test]
+    fn direct_drawn_transparency_change_matches_cold_draw() {
+        let (mut map, view, _below, _above) = map();
+        let mut mid = Dataset::new("mid_polys", GeometryType::Polygon, Vec::new());
+        let p = |x0, y0, x1, y1| {
+            let a = rustgis_geom::lonlat_to_merc(Coord::new(x0, y0));
+            let b = rustgis_geom::lonlat_to_merc(Coord::new(x1, y0));
+            let c = rustgis_geom::lonlat_to_merc(Coord::new(x1, y1));
+            let d = rustgis_geom::lonlat_to_merc(Coord::new(x0, y1));
+            Geometry::Polygon(vec![vec![vec![a, b, c, d, a]]])
+        };
+        // Two overlapping polygons on the same direct-drawn layer: cold draw at 0.5 alpha
+        // composites each polygon separately (0.75 where they overlap), not as a flattened layer.
+        mid.push(Some(p(-0.04, -0.04, 0.02, 0.04)), Vec::new());
+        mid.push(Some(p(-0.02, -0.04, 0.04, 0.04)), Vec::new());
+        let mid_id = map.add_dataset(mid);
+        if let Some(l) = map.layer_mut(mid_id) {
+            l.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(200, 40, 40), ..l.symbol(0) });
+        }
+        assert_eq!(draw(&mut map, &view), Some(0));
+        if let Some(l) = map.layer_mut(mid_id) {
+            l.transparency = 0.5;
+        }
+        // `draw` asserts exact pixel parity against a cold render.
+        assert_eq!(draw(&mut map, &view), Some(0));
+        assert_eq!(REUSED_LAYERS.get(), 2, "only the two unchanged layers are reused; direct-drawn transparency redraws");
     }
 }

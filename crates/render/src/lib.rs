@@ -5927,7 +5927,6 @@ fn render_frame_attempt(
         key: (u32, usize),
         look: rustgis_map::look::LayerLook,
         main_pm: Canvas,
-        opaque: bool,
         opacity: f32,
         group_opacity: u32,
         opaque_pixels: Option<std::sync::Arc<Pixmap>>,
@@ -6335,7 +6334,7 @@ fn render_frame_attempt(
                         layer_pic_bytes = layer_pic_bytes.saturating_add(b);
                         let (pixels, opaque) = match mark.opaque_pixels {
                             Some(px) => (px, true),
-                            None => (std::sync::Arc::new(layer_pm.into_pixmap()), mark.opaque),
+                            None => (std::sync::Arc::new(layer_pm.into_pixmap()), false),
                         };
                         let sprites = if used_keys.is_empty() {
                             Default::default()
@@ -6534,13 +6533,11 @@ fn render_frame_attempt(
         {
             let main_pm = std::mem::replace(&mut pm, fresh);
             let opacity = (layer.opacity() * g_op).clamp(0.0, 1.0);
-            let opaque = opacity >= 1.0 && layer.selection.is_empty() && !layer.graphics && layer.extrusion.is_none();
             SPRITES_USED.with_borrow_mut(|u| *u = Some(Default::default()));
             active_layer_pic = Some(LayerPicMark {
                 key,
                 look,
                 main_pm,
-                opaque,
                 opacity,
                 group_opacity: g_op.to_bits(),
                 opaque_pixels: None,
