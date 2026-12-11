@@ -94,23 +94,26 @@ fn refused_tilted(s: &Session) -> bool {
     s.map().camera.pitch != 0.0 && !s.map().label_display.paused
 }
 
-/// What drawing the frame that places labels holds for each feature, at its peak (measured
-/// for points, debug), and how many features are placed on any computer.
-const PLACE_BYTES: u64 = 750;
-const PLACE_FLOOR: usize = 100_000;
+/// What drawing the frame that places labels holds at its peak, a feature and a vertex (measured
+/// with polygons, the dearest, debug), and what is drawn on any computer.
+const PLACE_FEATURE_BYTES: usize = 1200;
+const PLACE_VERTEX_BYTES: usize = 24;
+const PLACE_FLOOR: usize = 128 << 20;
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static PLACE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether the frame placing layer `l`'s labels would draw more features than there is memory for.
+/// Whether the frame placing layer `l`'s labels would hold more than there is memory for.
 fn too_many_to_place(s: &Session, l: &rustgis_map::Layer) -> bool {
-    let limit = rustgis_data::memory::planned(PLACE_FLOOR, usize::MAX, PLACE_BYTES);
+    let limit = rustgis_data::memory::planned(PLACE_FLOOR, usize::MAX, 1);
     #[cfg(test)]
     let limit = PLACE_LIMIT.get().unwrap_or(limit);
     let others = s.map().layers.iter().filter(|o| o.id != l.id && o.visible && o.raster.is_none());
-    l.dataset.features.len() + others.map(|o| o.dataset.features.len()).sum::<usize>() > limit
+    let drawn = others.chain([l]).flat_map(|o| o.dataset.features.rows());
+    let bytes = drawn.map(|f| PLACE_FEATURE_BYTES + f.geometry().map_or(0, |g| g.coord_count()) * PLACE_VERTEX_BYTES);
+    bytes.fold(0, usize::saturating_add) > limit
 }
 
 fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
@@ -1234,8 +1237,8 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
 ///
 /// It places the labels first, drawing one frame of the map's vector layers on a copy (no rasters
 /// or tiles), at the command's view size and with the layer's labels on, unless they hold more
-/// features than there is memory to draw, when each label is left at its feature's label point. That stays on the app's thread too: the points have to
-/// match the map the undoable step changes. Its cost grows with all those layers, not only this
+/// than there is memory to draw, when each label is left at its feature's label point. That stays
+/// on the app's thread too: the points have to match the map the undoable step changes. Its cost grows with all those layers, not only this
 /// one (some 75 ms for 20,000 points, debug), and it has no Cancel within it.
 fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
@@ -1585,7 +1588,12 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(note) = unplaced_note {
         s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note);
     }
-    for note in [Some(placed_note), not_placed_note, flattened_note, repeated_note].into_iter().flatten() {
+    if too_many {
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, placed_note);
+    } else {
+        s.notify_text(placed_note, false);
+    }
+    for note in [not_placed_note, flattened_note, repeated_note].into_iter().flatten() {
         s.notify_text(note, false);
     }
     if let Some(note) = astray_note {

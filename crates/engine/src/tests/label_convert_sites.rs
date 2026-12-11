@@ -44,6 +44,10 @@ fn assert_on_labels(s: &Session, placed: &[(String, (f32, f32))], annotation: &s
     placed.len()
 }
 
+fn moved_loss(s: &Session, mark: u64) -> bool {
+    s.notices_since(mark).iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedPosition))
+}
+
 fn said(s: &Session, mark: u64, what: &str) -> bool {
     s.notices_since(mark).iter().any(|n| n.text.contains(what))
 }
@@ -57,6 +61,7 @@ fn points_are_put_where_the_labels_were_placed() {
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     assert!(assert_on_labels(&s, &before, "Cities Annotation") > 0);
     assert!(said(&s, mark, "placed at 1:"), "the scale is said");
+    assert!(!moved_loss(&s, mark));
 }
 
 #[test]
@@ -366,10 +371,23 @@ fn with_more_features_than_memory_draws_labels_stay_at_their_points() {
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     crate::cmd::labels::PLACE_LIMIT.set(None);
     assert!(said(&s, mark, "too many features to place"));
+    assert!(moved_loss(&s, mark), "left away from where the map draws them");
     assert!(!said(&s, mark, "placed at 1:") && !said(&s, mark, "weren't placed"));
     let ds = |name: &str| {
         s.map().layer_by_name(name).unwrap().dataset.features.rows().map(|f| f.geometry().unwrap().label_point()).collect::<Vec<_>>()
     };
     assert_eq!(ds("Cities Annotation"), ds("Cities"));
     assert_eq!(s.map().layer_by_name("Cities Annotation").unwrap().labels.default.offset, [12.0, -8.0]);
+}
+
+#[test]
+fn vertices_count_towards_what_a_frame_may_draw() {
+    let mut s = world();
+    let features: usize = s.map().layers.iter().filter(|l| l.visible && l.raster.is_none()).map(|l| l.dataset.features.len()).sum();
+    // Room for the features alone, not for their vertices too.
+    crate::cmd::labels::PLACE_LIMIT.set(Some(features * 1200 + 1));
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    crate::cmd::labels::PLACE_LIMIT.set(None);
+    assert!(said(&s, mark, "too many features to place"));
 }
