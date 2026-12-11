@@ -246,7 +246,9 @@ impl Col {
                 })
             });
         let idx_bytes = if distinct <= DICT8_MAX { len } else { len.saturating_mul(size_of::<u16>()) };
-        if dict_bytes.saturating_add(idx_bytes) >= dense_bytes {
+        // Everything the encoded column keeps: its dictionary, indices, counts and the boxed `Dict`.
+        let counts_bytes = distinct.saturating_mul(size_of::<u16>());
+        if dict_bytes.saturating_add(idx_bytes).saturating_add(counts_bytes).saturating_add(size_of::<Dict>()) >= dense_bytes {
             return Col::dense(values);
         }
         let Ok(mut dict) = reserved::<Value>(distinct) else {
@@ -435,6 +437,14 @@ impl Col {
                         *slot = code;
                     }
                     return Some(old);
+                }
+                // Full at one byte: widen the indices to two, keeping the dictionary, rather than
+                // expanding every row.
+                if let Ok(mut wide) = reserved::<u16>(idx.len()) {
+                    wide.extend(idx.iter().map(|&c| u16::from(c)));
+                    let (dict, counts) = (std::mem::take(dict), std::mem::take(counts));
+                    self.dict = Some(Box::new(Dict::U16 { dict, counts, idx: wide }));
+                    return self.set(i, value);
                 }
                 self.make_dense().get_mut(i).map(|cell| std::mem::replace(cell, value))
             }
@@ -1367,9 +1377,10 @@ impl Table {
     pub(crate) fn column_write_bytes(&self, field: usize, mut measure: impl FnMut(crate::Piece) -> usize) -> usize {
         self.parts.iter().filter_map(|part| part.cols.get(field)).fold(self.column_edit_metadata_bytes(0), |bytes, column| {
             let piece_bytes = measure(crate::Piece::of(column));
-            // A dictionary-encoded column may promote to Dense during a write (e.g. Calculate Field).
+            // A dictionary-encoded column may promote to Dense during a write (e.g. Calculate Field),
+            // while a copy of the encoded column held by an Undo step or snapshot is still alive.
             let worst = if column.is_encoded() {
-                piece_bytes.max(column_buffer_bytes(column.len()).saturating_add(column.heap_payload_bytes(&allocation_block)))
+                piece_bytes.saturating_add(column_buffer_bytes(column.len()).saturating_add(column.heap_payload_bytes(&allocation_block)))
             } else {
                 piece_bytes
             };
@@ -1701,12 +1712,22 @@ fn move_col_prefix(left: &mut Arc<Col>, right: &mut Arc<Col>, take: usize) {
 fn try_move_dict_prefix(left: &mut Col, right: &mut Col, take: usize) -> bool {
     let (Some(ld), Some(rd)) = (left.dict.as_deref_mut(), right.dict.as_deref_mut()) else { return false };
     ld.prune_unused();
-    let (r_dict, r_prefix): (&Vec<Value>, Vec<usize>) = match rd {
-        Dict::U8 { dict, idx, .. } => (dict, idx.iter().take(take).map(|&c| usize::from(c)).collect()),
-        Dict::U16 { dict, idx, .. } => (dict, idx.iter().take(take).map(|&c| usize::from(c)).collect()),
+    // Every allocation here is fallible: on failure the caller's dense fallback runs, and neither
+    // column has changed but for dropping unused entries.
+    let Ok(mut r_prefix) = reserved::<usize>(take) else { return false };
+    let r_dict: &Vec<Value> = match rd {
+        Dict::U8 { dict, idx, .. } => {
+            r_prefix.extend(idx.iter().take(take).map(|&c| usize::from(c)));
+            dict
+        }
+        Dict::U16 { dict, idx, .. } => {
+            r_prefix.extend(idx.iter().take(take).map(|&c| usize::from(c)));
+            dict
+        }
     };
-    let mut code_map: Vec<Option<u16>> = vec![None; r_dict.len()];
-    let mut mapped: Vec<u16> = Vec::with_capacity(take);
+    let Ok(mut code_map) = reserved::<Option<u16>>(r_dict.len()) else { return false };
+    code_map.resize(r_dict.len(), None);
+    let Ok(mut mapped) = reserved::<u16>(take) else { return false };
     let mut new_entries: Vec<Value> = Vec::new();
     let (l_dict_ref, l_counts_ref): (&[Value], &[u16]) = match ld {
         Dict::U8 { dict, counts, .. } | Dict::U16 { dict, counts, .. } => (dict, counts),
@@ -1732,7 +1753,11 @@ fn try_move_dict_prefix(left: &mut Col, right: &mut Col, take: usize) -> bool {
                 return false;
             }
             let Ok(code) = u16::try_from(next) else { return false };
-            new_entries.push(v.clone());
+            if new_entries.try_reserve(1).is_err() {
+                return false;
+            }
+            let Ok(copy) = try_clone_value(v) else { return false };
+            new_entries.push(copy);
             code
         };
         if let Some(slot) = code_map.get_mut(rc) {
@@ -1741,6 +1766,28 @@ fn try_move_dict_prefix(left: &mut Col, right: &mut Col, take: usize) -> bool {
         mapped.push(code);
     }
     let total_dict = l_dict_ref.len() + new_entries.len();
+    let added = new_entries.len();
+    let room = match ld {
+        Dict::U8 { dict, counts, idx } if total_dict <= DICT8_MAX => {
+            dict.try_reserve_exact(added).is_ok() && counts.try_reserve_exact(added).is_ok() && idx.try_reserve_exact(mapped.len()).is_ok()
+        }
+        // Widened below into a new index vector, reserved there.
+        Dict::U8 { dict, counts, .. } => dict.try_reserve_exact(added).is_ok() && counts.try_reserve_exact(added).is_ok(),
+        Dict::U16 { dict, counts, idx } => {
+            dict.try_reserve_exact(added).is_ok() && counts.try_reserve_exact(added).is_ok() && idx.try_reserve_exact(mapped.len()).is_ok()
+        }
+    };
+    if !room {
+        return false;
+    }
+    let wide = match ld {
+        Dict::U8 { idx, .. } if total_dict > DICT8_MAX => {
+            let Ok(mut wide) = reserved::<u16>(idx.len().saturating_add(mapped.len())) else { return false };
+            wide.extend(idx.iter().map(|&c| u16::from(c)));
+            Some(wide)
+        }
+        _ => None,
+    };
     match ld {
         Dict::U8 { dict, counts, idx } if total_dict <= DICT8_MAX => {
             dict.extend(new_entries);
@@ -1757,7 +1804,7 @@ fn try_move_dict_prefix(left: &mut Col, right: &mut Col, take: usize) -> bool {
             let mut new_counts = std::mem::take(counts);
             new_dict.extend(new_entries);
             new_counts.resize(new_dict.len(), 0);
-            let mut new_idx: Vec<u16> = idx.iter().map(|&c| u16::from(c)).collect();
+            let mut new_idx: Vec<u16> = wide.unwrap_or_else(|| idx.iter().map(|&c| u16::from(c)).collect());
             for c in mapped {
                 if let Some(cnt) = new_counts.get_mut(usize::from(c)) {
                     *cnt = cnt.saturating_add(1);
@@ -1907,19 +1954,33 @@ fn kept_col(col: Arc<Col>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usi
             Some(Dict::U8 { dict, idx, .. }) => {
                 let mut new_idx = Vec::with_capacity(count);
                 new_idx.extend(idx.iter().enumerate().filter(|(i, _)| is_kept(*i)).map(|(_, &c)| c));
-                let mut d = Dict::U8 { dict: dict.clone(), counts: Vec::new(), idx: new_idx };
+                let dict = used_values(dict, new_idx.iter().map(|&c| usize::from(c)));
+                let mut d = Dict::U8 { dict, counts: Vec::new(), idx: new_idx };
                 d.prune_unused();
                 Col { dense: Vec::new(), dict: Some(Box::new(d)) }
             }
             Some(Dict::U16 { dict, idx, .. }) => {
                 let mut new_idx = Vec::with_capacity(count);
                 new_idx.extend(idx.iter().enumerate().filter(|(i, _)| is_kept(*i)).map(|(_, &c)| c));
-                let mut d = Dict::U16 { dict: dict.clone(), counts: Vec::new(), idx: new_idx };
+                let dict = used_values(dict, new_idx.iter().map(|&c| usize::from(c)));
+                let mut d = Dict::U16 { dict, counts: Vec::new(), idx: new_idx };
                 d.prune_unused();
                 Col { dense: Vec::new(), dict: Some(Box::new(d)) }
             }
         },
     }
+}
+
+/// A copy of `dict` holding only the entries `codes` refer to; the others are left as `Null`, for
+/// [`Dict::prune_unused`] to drop, so a value no kept row has is never copied.
+fn used_values(dict: &[Value], codes: impl Iterator<Item = usize>) -> Vec<Value> {
+    let mut used = vec![false; dict.len()];
+    for c in codes {
+        if let Some(u) = used.get_mut(c) {
+            *u = true;
+        }
+    }
+    dict.iter().zip(used).map(|(v, u)| if u { v.clone() } else { Value::Null }).collect()
 }
 
 fn kept_values<T: Clone + CellBytes>(values: Arc<Vec<T>>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> Vec<T> {
@@ -2318,12 +2379,13 @@ mod tests {
         let old = t.set_value(17, 1, Value::Text("custom".into()), &mut |_| {});
         assert_eq!(old, Some(Value::Text("2020-01-17 - 2020-06-30".into())));
         assert_eq!(t.part_of(17).and_then(|(p, i)| p.cols[1].get(i)), Some(&Value::Text("custom".into())));
-        // Setting a distinct value when Dict8 is full promotes cleanly to Dense.
+        // Setting a distinct value when Dict8 is full widens it to Dict16, keeping every row.
         let mut col = Col::from_values((0..PART).map(|i| Value::Int((i % 256) as i64)).collect());
         assert!(matches!(col.dict.as_deref(), Some(Dict::U8 { .. })));
         assert_eq!(col.set(0, Value::Int(999)), Some(Value::Int(0)));
-        assert!(col.dict.is_none());
+        assert!(matches!(col.dict.as_deref(), Some(Dict::U16 { dict, .. }) if dict.len() == DICT8_MAX + 1));
         assert_eq!(col.get(0), Some(&Value::Int(999)));
+        assert!((1..PART).all(|i| col.get(i) == Some(&Value::Int((i % 256) as i64))));
     }
 
     #[test]
