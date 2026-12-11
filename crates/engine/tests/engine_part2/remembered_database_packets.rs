@@ -242,7 +242,7 @@ fn isolated_with(name: &str, extra: &[(&str, &str)]) -> bool {
     }
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", &format!("tests::remembered_database_packets::{name}"), "--test-threads=1"])
+        .args(["--exact", &format!("remembered_database_packets::{name}"), "--test-threads=1"])
         .env("RUSTGIS_PACKET_SCENARIO", name)
         .env_remove("PGPASSWORD")
         .env_remove("PGPASSFILE")

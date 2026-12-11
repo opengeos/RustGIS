@@ -106,7 +106,7 @@ fn a_report_image_says_the_text_of_its_first_page_alone() {
 fn a_report_measures_each_layout_page_with_its_own_page_number() {
     if std::env::var_os("RUSTGIS_REPORT_PAGE_NUMBER_CHILD").is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::layout_report_text::a_report_measures_each_layout_page_with_its_own_page_number", "--nocapture"])
+            .args(["--exact", "layout_report_text::a_report_measures_each_layout_page_with_its_own_page_number", "--nocapture"])
             .env("RUSTGIS_REPORT_PAGE_NUMBER_CHILD", "1")
             .env("RUSTGIS_BUILTIN_FONTS", "1")
             .output()

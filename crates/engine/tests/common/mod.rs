@@ -18,6 +18,7 @@ pub fn isolate_plugins() {
 
 pub fn world() -> Session {
     isolate_plugins();
+    rustgis_engine::sample::keep_downloads(false);
     let mut s = Session::new(Project::default());
     s.run("project.sample", &Value::Null).unwrap();
     s
