@@ -1142,6 +1142,14 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
     let copy = map.layer_mut(l.id).ok_or("no such layer")?;
     *copy = l.clone();
     copy.labels.enabled = true;
+    // Nothing drawn here may be fetched, the command declaring no network of its own: no tiles
+    // (their labels are placed after every layer's) or rasters (no labels), and the other layers
+    // as the map holds them, not read again.
+    map.tiles.clear();
+    for other in map.layers.iter_mut().filter(|o| o.id != l.id) {
+        other.source = None;
+        other.visible &= other.raster.is_none();
+    }
     // A lock holding none of the layer's labels (taken with them off or out of view) would place none.
     if map.label_lock.as_ref().is_some_and(|lock| lock.iter().all(|(k, _)| k.0 != l.id)) {
         map.label_lock = None;

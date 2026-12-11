@@ -336,3 +336,23 @@ fn a_tilted_view_is_refused_before_a_layer_read_in_place_is_read() {
     assert!(!read.reads(), "nothing to read for a refusal");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The command declares no network of its own: placing draws nothing that would be fetched. The
+/// tiles' cache is process-wide, so this runs in an instance of its own.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn converting_asks_for_no_tiles() {
+    if isolate_process_test("tests::label_convert_sites::converting_asks_for_no_tiles") {
+        return;
+    }
+    static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    crate::render::rustgis_tiles::cache::set_fetcher(|url, done| {
+        ASKED.lock().unwrap().push(url);
+        done(Err("HTTP 404".into()));
+    });
+    let mut s = world();
+    s.map_mut().tiles.push(rustgis_map::TileLayer::new("Web", rustgis_map::TileKind::Raster, "https://tiles.test/{z}/{x}/{y}.png"));
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    crate::render::rustgis_tiles::cache::wait(std::time::Duration::from_secs(5));
+    assert_eq!(*ASKED.lock().unwrap(), Vec::<String>::new());
+}
