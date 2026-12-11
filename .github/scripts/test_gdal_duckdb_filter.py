@@ -37,6 +37,29 @@ pub fn test_runs() -> Result<bool, String> {
             self.assertIn("legacy_vector_formats_open", expr)
             self.assertNotIn("::test_runs$", expr)
 
+    def test_rejects_helper_calling_test_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            test_file = root / "crates" / "engine" / "src" / "tests.rs"
+            test_file.parent.mkdir(parents=True)
+            test_file.write_text(
+                """
+fn require_gdal() -> bool {
+    rustgis_data::source::gdal::test_runs().unwrap()
+}
+
+#[test]
+fn hidden_caller() {
+    if !require_gdal() {
+        return;
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "require_gdal"):
+                MOD.find_test_runs_functions([root / "crates" / "engine"])
+
     def test_repo_callers_are_found(self) -> None:
         repo = SCRIPT.parents[2]
         found = MOD.find_test_runs_functions(

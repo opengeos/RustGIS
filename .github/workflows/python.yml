@@ -29,8 +29,9 @@ permissions:
   contents: read
 
 # A new push to a pull request replaces its earlier run. Runs on main coalesce (1 running + 1
-# pending, never cancelling an in-progress run) instead of stacking parallel multi-platform builds.
-# Release and manual runs keep their own group so a release is never blocked or cancelled.
+# pending; an older queued run is dropped when a newer commit lands, without cancelling the
+# in-progress run) instead of stacking parallel multi-platform builds. Release and manual runs
+# keep their own group so a release is never blocked or cancelled.
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number)
