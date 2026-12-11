@@ -2360,8 +2360,6 @@ impl Session {
             let kept_before = self.undo.len() + self.redo.len();
             // What frames drew since the last command isn't this command's conversion.
             let _ = rustgis_data::raster::crs::take_converted();
-            // Nor are fill levels another reader adjusted (see `say_levels_adjusted`).
-            rustgis_map::fills::take_levels_adjusted();
             self.crs_converted_elsewhere.clear();
             let res = self.with_unread_bools(source, run);
             let mut converted = rustgis_data::raster::crs::take_approximated();
@@ -2398,7 +2396,6 @@ impl Session {
             self.say_grid_notes();
             self.say_unplaced();
             self.say_public_only_full();
-            self.say_levels_adjusted();
             // A plugin's command waiting for its fetches answers `pending` and runs again when they
             // land: logged then, once. (Another command's `pending`, a download the web app makes, is
             // logged as it is asked for: nothing runs it again.)
@@ -4179,22 +4176,6 @@ impl Session {
         }
     }
 
-    /// Fill levels the command read from a file (a project, layer, group, map or style file) that
-    /// aren't whole numbers from 0 to 255, held within range or read as none: said once, with
-    /// their count.
-    fn say_levels_adjusted(&mut self) {
-        let n = rustgis_map::fills::take_levels_adjusted();
-        self.say_levels_read(n);
-    }
-
-    /// Says `n` fill levels read as other than saved ([`Session::say_levels_adjusted`]), for a
-    /// project read outside a command (a recovery, a peer's), which takes its own count.
-    pub(crate) fn say_levels_read(&mut self, n: usize) {
-        if n > 0 {
-            self.notify_loss(rustgis_data::loss::LossCode::ApproximatedLevels, levels_adjusted_text(n));
-        }
-    }
-
     /// Reports loss from an in-memory result, with text for translated interfaces.
     pub(crate) fn notify_loss(&mut self, code: rustgis_data::loss::LossCode, text: notice_text::NoticeText) {
         self.publish_text(text, rustgis_data::diagnostics::Severity::Warning, Some(code));
@@ -5330,10 +5311,24 @@ fn take_cjk_scan_summary_for_session() -> Option<rustgis_render::fonts::CjkRootS
     rustgis_render::fonts::take_cjk_scan_summary()
 }
 
-/// The notice for `n` fill levels read as other than saved ([`rustgis_map::fills::take_levels_adjusted`]).
-pub(crate) fn levels_adjusted_text(n: usize) -> notice_text::NoticeText {
-    notice_text::NoticeText::format(
-        "{n} fill level(s) that aren't whole numbers from 0 to 255 read as the nearest one, or as the fill's place in its stack",
-        [("n", n.to_string().into())],
-    )
+/// The notice for the layers and saved styles read with fill or outline levels other than saved
+/// (`levels_unread`), naming them; `None` when none was. Said where they are kept: what a read
+/// leaves out says nothing of its levels.
+pub(crate) fn levels_unread_notice<'a>(
+    layers: impl IntoIterator<Item = &'a rustgis_map::Layer>,
+    styles: impl IntoIterator<Item = &'a project::StyleItem>,
+) -> Option<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
+    let read = layers.into_iter().map(|l| (&l.name, l.levels_unread.all)).chain(styles.into_iter().map(|s| (&s.name, s.levels_unread)));
+    let (mut n, mut names) = (0u64, Vec::new());
+    for (name, count) in read.filter(|(_, count)| *count > 0) {
+        n += u64::from(count);
+        names.push(format!("'{}'", project::short_name(name)).into());
+    }
+    (n > 0).then(|| {
+        let text = notice_text::NoticeText::format(
+            "{n} fill or outline level(s) in {names} that aren't whole numbers from 0 to 255 read as the nearest one, or as none (a fill at its place in its stack, an outline with its feature's top fill)",
+            [("n", n.to_string().into()), ("names", notice_text::NoticeText::list_capped(names))],
+        );
+        (rustgis_data::loss::LossCode::ApproximatedLevels, text)
+    })
 }

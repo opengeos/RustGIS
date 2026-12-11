@@ -196,11 +196,13 @@ impl LegendCount {
 
 /// A layer: a dataset drawn with a renderer and labels.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Layer {
     pub id: u32,
     pub name: String,
     pub visible: bool,
     pub dataset: Dataset,
+    #[serde(deserialize_with = "de_renderer_counted")]
     pub renderer: Renderer,
     pub labels: Labeling,
     /// 0 = opaque, 100 = invisible.
@@ -280,7 +282,7 @@ pub struct Layer {
     /// outline goes down with that level's fills, over them (QGIS's outline layer at a pass of its
     /// own, so outlines lie over every neighbour's fill). `None` draws each outline with its
     /// feature's top fill, over it, as with levels off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "fills::de_level")]
     pub fill_outline_level: Option<u8>,
     /// Turns each point's marker (and its marks, their offsets with them) by the angle in a
     /// field, as QGIS's data-defined symbol angle does.
@@ -428,6 +430,48 @@ pub struct Layer {
     /// Bumped whenever geometry changes so caches rebuild.
     #[serde(default)]
     pub geometry_rev: u64,
+    /// Its fill and outline levels read with other than saved, to be said where it was read
+    /// ([`fills::de_level`]); none for a layer not read from a file.
+    #[serde(skip)]
+    pub levels_unread: LevelsUnread,
+}
+
+/// How many of a layer's fill and outline levels were read as other than saved
+/// ([`fills::de_level`]): all of them, and those in its renderer, which a style taken from it keeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LevelsUnread {
+    pub all: u32,
+    pub in_renderer: u32,
+}
+
+thread_local! {
+    /// [`LevelsUnread::in_renderer`] of the layer being read, from [`de_renderer_counted`].
+    static RENDERER_LEVELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A layer's renderer, its levels read as other than saved counted apart too.
+fn de_renderer_counted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Renderer, D::Error> {
+    let (read, n) = fills::counted_within(|| Renderer::deserialize(d));
+    RENDERER_LEVELS.set(n);
+    read
+}
+
+impl Serialize for Layer {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Layer::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Layer {
+    /// Read as saved, keeping the count of its own levels read as other than saved.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (read, all) = fills::counted(|| Layer::deserialize(d));
+        let in_renderer = RENDERER_LEVELS.take();
+        let mut layer = read?;
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        layer.levels_unread = LevelsUnread { all: count(all), in_renderer: count(in_renderer) };
+        Ok(layer)
+    }
 }
 
 fn yes() -> bool {
@@ -513,6 +557,7 @@ impl Layer {
             view_memory: _,
             geometry_kinds: _,
             geometry_rev: _,
+            levels_unread: _,
         } = self;
         dataset.needs_wkt() || source.as_ref().is_some_and(source::SourceLayer::needs_wkt)
     }
@@ -801,6 +846,7 @@ impl Layer {
             row_boxes: Default::default(),
             drawn: DrawnBy::default(),
             geometry_rev: 0,
+            levels_unread: LevelsUnread::default(),
             view_memory: Default::default(),
             geometry_kinds: Default::default(),
         }
@@ -4744,6 +4790,7 @@ impl Layer {
             view_memory: _,
             geometry_kinds: _,
             geometry_rev: _,
+            levels_unread: _,
             replacement_rev: _,
             diagram: _,
         } = self;

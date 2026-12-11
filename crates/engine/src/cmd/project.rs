@@ -994,17 +994,12 @@ pub fn recovery_base(text: &str, package: bool) -> Result<Session, String> {
 /// paths from the original project folder.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn recovery_base_in(text: &str, package: bool, dir: Option<&std::path::Path>) -> Result<Session, String> {
-    let (read, levels) = rustgis_map::fills::uncounted(|| {
-        let read = Project::from_import_json_within(text, dir, crate::render::rustgis_tiles::address::Reach::Local, false);
-        (read, rustgis_map::fills::take_levels_adjusted())
-    });
-    let (project, named) = read?;
+    let (project, named) = Project::from_import_json_within(text, dir, crate::render::rustgis_tiles::address::Reach::Local, false)?;
     let mut s = Session::new(project);
     s.log.set_on(false);
     // Match Open's persisted repairs before any command takes an Undo snapshot. Keep
     // live login activation and project replacement out of the isolated replay session.
     say_project_read_notices(&mut s);
-    s.say_levels_read(levels);
     s.wait_in_place_raster_reads();
     say_opened_raster_losses(&mut s);
     repair_and_report_opened_views(&mut s, true);

@@ -13428,6 +13428,7 @@ fn opening_projects_reports_moved_label_and_callout_adjustments() {
         renderer: project.maps[0].layers[0].renderer.clone(),
         labels: project.maps[0].layers[0].labels.clone(),
         transparency: 0.0,
+        levels_unread: 0,
     });
     project.offline_areas.push(crate::project::OfflineArea {
         id: String::new(),
@@ -15636,6 +15637,7 @@ fn a_kept_class_order_requires_a_reader_that_keeps_it() {
         renderer: s.map().layer_by_name("Countries").unwrap().renderer.clone(),
         labels: s.map().layer_by_name("Countries").unwrap().labels.clone(),
         transparency: 0.0,
+        levels_unread: 0,
     };
     s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).unwrap();
     assert_eq!(requires(&mut s), None);

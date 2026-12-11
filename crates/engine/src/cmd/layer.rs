@@ -5544,6 +5544,9 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
     for notice in crate::project::picture_notices([&layer], []) {
         s.notify_text(notice, false);
     }
+    if let Some((code, text)) = crate::levels_unread_notice([&layer], []) {
+        s.notify_loss(code, text);
+    }
     // A binding in a file is no authority to use a login here.
     crate::s3_connections::clear_bindings(layer.addresses_mut());
     crate::project::clear_login_bindings(layer.addresses_mut());

@@ -50,32 +50,30 @@ pub struct FillLayer {
 }
 
 thread_local! {
-    /// How many fill levels [`de_level`] read as other than saved, since [`take_levels_adjusted`]
-    /// last asked: a field's reader can't say so itself, so the file's reader does.
+    /// How many levels [`de_level`] read as other than saved: a field's reader can't say so
+    /// itself, so the layer or style holding it takes the count ([`counted`]).
     static LEVELS_ADJUSTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many fill levels were read as other than saved (held to 0–255, or none) since last asked.
-pub fn take_levels_adjusted() -> usize {
-    LEVELS_ADJUSTED.take()
-}
-
-/// `read`, whose adjusted fill levels it says itself (or doesn't need said: a check reading a
-/// file the command reads again), counted apart from the levels counted around it.
-pub fn uncounted<T>(read: impl FnOnce() -> T) -> T {
+/// `read` and how many levels it read as other than saved, counted apart from those around it:
+/// a layer's or a style's own, which it keeps.
+pub fn counted<T>(read: impl FnOnce() -> T) -> (T, usize) {
     let kept = LEVELS_ADJUSTED.take();
     let out = read();
-    LEVELS_ADJUSTED.set(kept);
-    out
+    (out, LEVELS_ADJUSTED.replace(kept))
+}
+
+/// [`counted`], the count kept for the reader around it too: a part's own, within its whole's.
+pub fn counted_within<T>(read: impl FnOnce() -> T) -> (T, usize) {
+    let (out, n) = counted(read);
+    LEVELS_ADJUSTED.set(LEVELS_ADJUSTED.get() + n);
+    (out, n)
 }
 
 /// `read`'s adjusted fill levels counted only when it reads: an attempt that fails (a file tried
 /// as one kind, then another) counts none.
-pub fn counted_if_read<T, E>(read: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-    let (out, n) = uncounted(|| {
-        let out = read();
-        (out, LEVELS_ADJUSTED.take())
-    });
+fn counted_if_read<T, E>(read: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let (out, n) = counted(read);
     if out.is_ok() {
         LEVELS_ADJUSTED.set(LEVELS_ADJUSTED.get() + n);
     }
@@ -83,8 +81,8 @@ pub fn counted_if_read<T, E>(read: impl FnOnce() -> Result<T, E>) -> Result<T, E
 }
 
 /// A fill's level read leniently, so a crafted one doesn't drop the fill: a number rounded and
-/// held to 0–255, anything else none; each one changed counted for [`take_levels_adjusted`].
-fn de_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+/// held to 0–255, anything else none; each one changed counted for whoever reads it ([`counted`]).
+pub fn de_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     let level = v.as_f64().filter(|v| v.is_finite()).map(|v| v.round().clamp(0.0, 255.0) as u8);
     if !v.is_null() && level.is_none_or(|l| v.as_f64() != Some(f64::from(l))) {
@@ -461,7 +459,12 @@ pub fn de_fills<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<FillLayer>
 
 fn fills_of(v: serde_json::Value) -> Vec<FillLayer> {
     let serde_json::Value::Array(list) = v else { return Vec::new() };
-    list.into_iter().filter_map(|f| serde_json::from_value::<FillLayer>(f).ok()).take(MAX_FILLS).map(FillLayer::clamped).collect()
+    // (A fill left out counts none of its levels.)
+    list.into_iter()
+        .filter_map(|f| counted_if_read(|| serde_json::from_value::<FillLayer>(f)).ok())
+        .take(MAX_FILLS)
+        .map(FillLayer::clamped)
+        .collect()
 }
 
 /// A renderer's per-class fills read as [`de_fills`] reads a layer's; a class left with none is
@@ -525,13 +528,15 @@ mod tests {
         assert_eq!(fills_of(serde_json::json!((0..20).map(|_| serde_json::json!({})).collect::<Vec<_>>())).len(), MAX_FILLS);
         assert!(fills_of(serde_json::json!("solid")).is_empty());
         // A level out of range is held within it; one that isn't a number is none: the fill stays.
-        take_levels_adjusted();
-        let levels =
-            fills_of(serde_json::json!([{"level": 300}, {"level": -2}, {"level": 2.6}, {"level": "top"}, {"level": null}, {"level": 7}]));
+        let (levels, adjusted) = counted(|| {
+            fills_of(serde_json::json!([{"level": 300}, {"level": -2}, {"level": 2.6}, {"level": "top"}, {"level": null}, {"level": 7}]))
+        });
         assert_eq!(levels.iter().map(|f| f.level).collect::<Vec<_>>(), [Some(255), Some(0), Some(3), None, None, Some(7)]);
         // Each changed is counted (not a null, nor one read as saved).
-        assert_eq!(take_levels_adjusted(), 4);
-        assert_eq!(take_levels_adjusted(), 0);
+        assert_eq!(adjusted, 4);
+        // A fill left out (unreadable) counts none of its levels.
+        let (kept, adjusted) = counted(|| fills_of(serde_json::json!([{"level": 300, "pattern": "x"}, {"level": 9}])));
+        assert_eq!((kept.len(), adjusted), (1, 0), "{kept:?}");
         // What draws: a colour that shows, and a pattern of some size.
         let feature = Rgba::rgb(200, 100, 0);
         assert!(FillLayer::default().draws(feature));
