@@ -5735,13 +5735,8 @@ fn removing_a_grid_keeps_what_is_typed_for_another() {
         app,
     );
     h.run_steps(3);
-    let second = |h: &egui_kittest::Harness<'_, RustGisApp>| {
-        h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().rect().center()
-    };
-    let at = second(&h);
     h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().focus();
     h.run_steps(3);
-    assert!(h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).is_some(), "{at:?}");
     h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().type_text("EPSG:25832");
     h.run_steps(3);
     h.get_by_label("Remove Grid 1").click();
