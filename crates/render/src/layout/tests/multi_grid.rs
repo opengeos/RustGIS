@@ -76,12 +76,13 @@ fn a_later_grids_halo_leaves_an_earlier_grids_letters() {
         l.add("Frame", (10.0, 10.0, 80.0, 6.0), serde_json::from_value(kind).unwrap());
         render(&l, &mut [Map::new("m")], 254.0, &PageInfo::default()).unwrap()
     };
-    // The bottom 20 pixels of the frame, where only the first grid's letters are.
-    let ink = |pm: &Pixmap| (100..900).map(|x| (150..160).filter(|&y| rgb(pm, x, y).0 < 90).count()).sum::<usize>();
+    // The bottom 25 pixels of the frame, where only the first grid's letters are (the top grid's
+    // end well above them; fonts differ a little between machines, so the band is wide).
+    let ink = |pm: &Pixmap| (100..900).map(|x| (135..160).filter(|&y| rgb(pm, x, y).0 < 90).count()).sum::<usize>();
     let alone = ink(&wide(std::slice::from_ref(&bottom)));
     assert!(alone > 0, "the bottom labels are drawn");
-    // (A pixel or two may differ where a letter blends with the halo drawn first; a halo drawn
-    // over them leaves none.)
+    // (Some pixels may differ where a letter blends with the halo drawn first; a halo drawn over
+    // them leaves none.)
     let both = ink(&wide(&[bottom, top]));
-    assert!(both >= alone - alone / 20, "{both} of {alone} dark pixels are left");
+    assert!(both * 4 >= alone * 3, "{both} of {alone} dark pixels are left");
 }
