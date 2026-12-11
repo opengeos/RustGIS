@@ -7222,10 +7222,11 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         return Err(format!("'{}' is not a polygon layer", polys.name));
     }
     let pts = input(inp, p, "points")?;
-    // Another feature would be counted, and its whole value summed, in every zone it meets.
+    // A line or polygon feature would be counted, and its whole value summed, in every zone it
+    // meets: a layer of them is refused, and one in a point layer is left out below.
     if pts.geometry_type != GeometryType::Point {
         let shared = if pts.geometry_type == GeometryType::Polygon {
-            "; Tabulate Intersection shares polygons' values out to the zones by area"
+            "; Tabulate Intersection shares numeric fields' sums out to the zones by area"
         } else {
             ""
         };
@@ -7263,16 +7264,18 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     // grid), so that scratch bounds the threads too.
     let cand_bytes = zones.len().saturating_mul(std::mem::size_of::<usize>());
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_scratch(point_rows.len(), PARALLEL_FEATURES, cand_bytes));
+    // Line and polygon features of a point layer (one read from a file of mixed geometries): left
+    // out below.
+    let not_points = point_rows.iter().filter(|&&r| pts.features.geometry(r).is_some_and(|g| !is_points(g))).count();
     for batch in point_rows.chunks(POINT_BATCH) {
         // Each point's polygons, by their place in `zones`, in the order the index gives them.
         let met_by = crate::parallel::try_map_on(batch, threads, Vec::new, |cand_buf, _, &r| {
-            let Some(g) = pts.features.geometry(r) else { return Ok::<_, String>(Vec::new()) };
+            let Some(g) = pts.features.geometry(r).filter(|g| is_points(g)) else { return Ok::<_, String>(Vec::new()) };
             let pg = to_geo(g);
             let ext = merc_extent(&pg);
             index.candidates_into(&ext, cand_buf);
-            // A point at a pole touches a polygon reaching it, at whatever longitude (a line or
-            // polygon passed as points, meeting one only there, has no part in it).
-            let at = if matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) { poles(&g.extent()) } else { (false, false) };
+            // A point at a pole touches a polygon reaching it, at whatever longitude.
+            let at = poles(&g.extent());
             at_poles.add_to(at, cand_buf);
             // Grown fallibly, one match at a time: a point in very many overlapping polygons is an
             // error, as the polygons' lists of points below are, not an abort, and the list holds
@@ -7333,9 +7336,23 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         }
     }
     let mut messages = vec![format!("Summarize Within: {total} points counted")];
-    let (said, losses) = rounded_notice(&rounded, out.fields.get(first..).unwrap_or_default());
+    let (said, mut losses) = rounded_notice(&rounded, out.fields.get(first..).unwrap_or_default());
     messages.extend(said);
+    if not_points > 0 {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedFeature,
+            text: format!(
+                "Summarize Within: {not_points} feature(s) of '{}' left out, with their values: a line or polygon rather than a point",
+                pts.name
+            ),
+        });
+    }
     Ok(ToolResult { losses, output: Output::Layer(out), messages })
+}
+
+/// Whether a feature of Summarize Within's summary layer is a point, or several.
+fn is_points(g: &Geometry) -> bool {
+    matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_))
 }
 
 /// A lon/lat line or ring as a `geo` line string, in degrees.
@@ -15542,7 +15559,7 @@ mod tests {
         let m = Map([zones, lakes, roads, wells, census].into_iter().map(|d| (d.name.clone(), d)).collect());
         let not_points = "is not a point layer: Summarize Within counts points";
         let cases = [
-            ("zones", "lakes", format!("'lakes' {not_points}; Tabulate Intersection shares polygons' values out to the zones by area")),
+            ("zones", "lakes", format!("'lakes' {not_points}; Tabulate Intersection shares numeric fields' sums out to the zones by area")),
             ("zones", "roads", format!("'roads' {not_points}")),
             ("zones", "census", format!("'census' {not_points}")),
             ("wells", "wells", "'wells' is not a polygon layer".to_string()),
@@ -15553,9 +15570,54 @@ mod tests {
             let p = serde_json::json!({"polygons": polygons, "points": points, "statistics": [{"field": "capacity", "statistic": "SUM"}]});
             assert_eq!(count_points(&m, &p).unwrap_err(), refused, "{p}");
         }
-        // Points in polygons are counted, as before.
+        // Points in polygons are counted, as before, and nothing is said lost.
         let counted = count_points(&m, &serde_json::json!({"polygons": "zones", "points": "wells"})).unwrap();
         assert_eq!(counted.messages, ["Summarize Within: 1 points counted"]);
+        assert!(counted.losses.is_empty(), "{:?}", counted.losses);
+    }
+
+    /// A line or polygon feature in a point layer (read from a file of mixed geometries) is left
+    /// out of Summarize Within, with its values, and said, rather than counted and summed whole in
+    /// every zone it meets (#4224).
+    #[test]
+    fn count_points_leaves_out_lines_and_polygons_of_a_point_layer() {
+        let square = |x: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x, 0.0),
+                Coord::new(x + 1.0, 0.0),
+                Coord::new(x + 1.0, 1.0),
+                Coord::new(x, 1.0),
+                Coord::new(x, 0.0),
+            ]]])
+        };
+        let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![]);
+        zones.push(Some(square(0.0)), vec![]);
+        zones.push(Some(square(1.0)), vec![]);
+        let mut mixed = Dataset::new("mixed", GeometryType::Point, vec![Field::new("capacity", FieldType::Double)]);
+        mixed.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![Value::Float(10.0)]);
+        mixed.push(Some(Geometry::MultiPoint(vec![Coord::new(1.5, 0.5), Coord::new(1.6, 0.5)])), vec![Value::Float(5.0)]);
+        // Across both zones: counted, its whole 30 would have gone to each.
+        mixed.push(Some(square(0.5)), vec![Value::Float(30.0)]);
+        mixed.push(Some(Geometry::Line(vec![vec![Coord::new(0.1, 0.1), Coord::new(1.9, 0.1)]])), vec![Value::Float(7.0)]);
+        let m = Map([zones, mixed].into_iter().map(|d| (d.name.clone(), d)).collect());
+        let p = serde_json::json!({"polygons": "zones", "points": "mixed", "statistics": [{"field": "capacity", "statistic": "SUM"}]});
+        let r = count_points(&m, &p).unwrap();
+        assert_eq!(r.messages, ["Summarize Within: 2 points counted"]);
+        let lost: Vec<_> = r.losses.iter().map(|l| (l.code, l.text.as_str())).collect();
+        assert_eq!(
+            lost,
+            [(
+                rustgis_data::loss::LossCode::DroppedFeature,
+                "Summarize Within: 2 feature(s) of 'mixed' left out, with their values: a line or polygon rather than a point"
+            )]
+        );
+        let Output::Layer(out) = r.output else { panic!("a layer") };
+        let column = |name: &str| {
+            let i = out.fields.iter().position(|f| f.name == name).unwrap();
+            (0..out.features.len()).map(|row| out.features.value(row, i).clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(column("point_count"), [Value::Int(1), Value::Int(1)]);
+        assert_eq!(column("SUM_capacity"), [Value::Float(10.0), Value::Float(5.0)]);
     }
 
     /// Summarize Within, through its index, counts what testing every point against every polygon
