@@ -109,7 +109,7 @@ pub fn commands() -> Vec<C> {
             let name = given.map(String::from).unwrap_or_else(|| l.name.clone());
             let (renderer, left_out) = super::layer::renderer_with_fills(l);
             let layer = l.name.clone();
-            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency };
+            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, levels_unread: 0 };
             let (name, cut) = add_style(s, item);
             if cut {
                 s.notify(format!("New Style: the style takes the first {MAX_STYLE_NAME} characters of the layer's name"), false);
@@ -606,8 +606,8 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
             super::tiles::cog_tiles_to_rasters(&mut m);
-            for notice in crate::project::label_losses::map_notices(&text, &m, true) {
-                s.notify(notice, false);
+            for notice in crate::project::label_losses::map_notices(&text, &m, true, false) {
+                s.say_read(notice);
             }
             for (code, text) in crate::project::label_losses::effect_notices(m.layers.iter()) {
                 s.notify_loss(code, text);
@@ -615,11 +615,19 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             for notice in crate::project::picture_notices(&m.layers, []) {
                 s.notify_text(notice, false);
             }
+            if let Some((code, text)) = crate::levels_unread_notice(&m.layers, []) {
+                s.notify_loss(code, text);
+            }
+            m.layers.iter_mut().for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
             let named = crate::received::hold(m.addresses_mut(), reach);
             (vec![m], named)
         }
         Err(_) => match Project::from_import_maps_json_within(&text, dir.as_deref(), MAX_IMPORTED_MAPS, reach) {
             Ok((mut project, named)) => {
+                // Only its first maps are imported: the levels read elsewhere in it go unsaid.
+                project.styles.iter_mut().for_each(|s| s.levels_unread = 0);
+                let left = project.maps.iter_mut().skip(MAX_IMPORTED_MAPS).chain(project.offline_areas.iter_mut().map(|a| &mut a.data));
+                left.flat_map(|m| m.layers.iter_mut()).for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
                 let parts = [crate::project::ReadPart::Labels, crate::project::ReadPart::Diagrams, crate::project::ReadPart::Maps];
                 for notice in project.take_read_notices(&parts) {
                     s.say_read(notice);
@@ -759,6 +767,12 @@ fn add_file_styles(s: &mut Session, what: &str, items: Vec<StyleItem>) -> usize 
     if replaced > 0 {
         s.notify(format!("{what}: {replaced} style(s) replaced by a later one of the same name in the file"), false);
     }
+    // The levels read otherwise of the styles added, not of those left out or replaced; said once.
+    let added = |t: &StyleItem| names.contains(&t.name.to_ascii_lowercase());
+    if let Some((code, text)) = crate::levels_unread_notice([], s.project.styles.iter().filter(|t| added(t))) {
+        s.notify_loss(code, text);
+    }
+    s.project.styles.iter_mut().filter(|t| added(t)).for_each(|t| t.levels_unread = 0);
     names.len()
 }
 
@@ -769,16 +783,16 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
     let layers: Vec<Layer> = if super::group_file::holds_group(&text) {
         super::group_file::layers_for_styles(s, &text)?
     } else if let Ok(l) = serde_json::from_str::<Layer>(&text) {
-        for notice in crate::project::label_losses::layer_notices(&text, &l, false) {
-            s.notify(notice, false);
+        for notice in crate::project::label_losses::layer_notices(&text, &l, false, true) {
+            s.say_read(notice);
         }
         for notice in crate::project::picture_notices([&l], []) {
             s.notify_text(notice, false);
         }
         vec![l]
     } else if let Ok(m) = serde_json::from_str::<Map>(&text) {
-        for notice in crate::project::label_losses::map_notices(&text, &m, false) {
-            s.notify(notice, false);
+        for notice in crate::project::label_losses::map_notices(&text, &m, false, true) {
+            s.say_read(notice);
         }
         for notice in crate::project::picture_notices(&m.layers, []) {
             s.notify_text(notice, false);
@@ -788,7 +802,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         // A project parse opens sources even though this import only takes their styles: held
         // within where the file came from first ([`Session::file_reach`]).
         super::connections::clear_active();
-        let project = Project::from_import_json_within(&text, None, s.file_reach(p), false);
+        let project = Project::from_import_styles_json_within(&text, None, s.file_reach(p), false);
         super::connections::restore_active(s);
         let (mut project, named) = project.map_err(|e| not_a(e, "layer file, map file or project"))?;
         named.say(s, "the style file");
@@ -810,6 +824,8 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
             renderer: l.renderer,
             labels: l.labels,
             transparency: l.transparency,
+            // A style keeps the layer's renderer: its levels, not the layer's own fills' or outlines'.
+            levels_unread: l.levels_unread.in_renderer,
         })
         .collect();
     if items.is_empty() {

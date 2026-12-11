@@ -60,7 +60,10 @@ pub use tile_errors::{tile_error_kind, tile_error_notices};
 pub use tiles::{Live, live as live_tiles};
 
 pub use rustgis_tiles;
-pub use tiles::{draws_pictures as tile_draws_pictures, source_layers as tile_source_layers, spec as tile_spec, style_view};
+pub use tiles::{
+    draws_pictures as tile_draws_pictures, fetch_error as tile_fetch_error, source_layers as tile_source_layers, spec as tile_spec,
+    style_view,
+};
 
 /// Drops what is kept only to draw again sooner, for a system short of memory: the tile cache
 /// with everything read through it ([`rustgis_tiles::cache::clear`]), and the pictures and meshes
@@ -1059,6 +1062,29 @@ fn draw_aggregate(
     }
 }
 
+thread_local! {
+    /// Sprite keys looked up or inserted while drawing the current per-layer picture.
+    static SPRITES_USED: std::cell::RefCell<Option<std::collections::HashSet<SpriteKey>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets [`SPRITES_USED`] aside while a layer draws with a sprite cache of its own (a reference
+/// scale's or a drop shadow's [`Ctx`]): those sprites never reach the frame's cache, so a
+/// per-layer picture must not restore them into it.
+struct SpritesUntracked(Option<std::collections::HashSet<SpriteKey>>);
+
+impl SpritesUntracked {
+    fn new() -> Self {
+        Self(SPRITES_USED.with_borrow_mut(Option::take))
+    }
+}
+
+impl Drop for SpritesUntracked {
+    fn drop(&mut self) {
+        let kept = self.0.take();
+        SPRITES_USED.with_borrow_mut(|u| *u = kept);
+    }
+}
+
 struct Ctx<'a> {
     view: &'a View,
     ppp: f32,
@@ -1111,6 +1137,56 @@ pub(crate) fn line_stroke(st: &LineStroke, width: f32) -> Stroke {
     }
 }
 
+/// A polygon ring on the globe, as it is filled and as its labels read it. Hidden vertices
+/// are moved radially onto the horizon circle at their own bearing, so the hidden part of the
+/// ring runs along the limb in its true order and encloses no area; empty for a ring that is
+/// wholly hidden or has fewer than three places.
+pub(crate) fn globe_ring_vectors(g: &Globe, ring: &[Coord]) -> Vec<V3> {
+    let vs = Ctx::globe_vectors(g, ring);
+    let h = g.horizon();
+    if vs.len() < 3 || vs.iter().all(|v| v[2] <= h) {
+        return Vec::new();
+    }
+    let r = (1.0 - h * h).sqrt();
+    let limb = |v: V3| {
+        let a = v[1].atan2(v[0]);
+        [r * a.cos(), r * a.sin(), h]
+    };
+    let mut out: Vec<V3> = Vec::with_capacity(vs.len() + 8);
+    let push_limb = |out: &mut Vec<V3>, p: V3| {
+        // Follow the limb between hidden points that are far apart in bearing.
+        if let Some(last) = out.last().copied()
+            && last[2] <= h + 1e-9
+        {
+            out.extend(g.horizon_arc(last, p));
+        }
+        out.push(p);
+    };
+    let mut prev: Option<V3> = None;
+    for v in vs {
+        let vis = v[2] > h;
+        if let Some(p) = prev
+            && (p[2] > h) != vis
+        {
+            push_limb(&mut out, g.horizon_crossing(p, v));
+        }
+        if vis {
+            out.push(v)
+        } else {
+            push_limb(&mut out, limb(v))
+        }
+        prev = Some(v);
+    }
+    // A ring that ends and starts behind the horizon closes along the limb, not across it.
+    if let (Some(first), Some(last)) = (out.first().copied(), out.last().copied())
+        && first[2] <= h + 1e-9
+        && last[2] <= h + 1e-9
+    {
+        out.extend(g.horizon_arc(last, first));
+    }
+    out
+}
+
 impl Ctx<'_> {
     /// Logical screen position of a coordinate, `None` when it is behind the globe.
     fn screen(&self, c: Coord) -> Option<(f64, f64)> {
@@ -1148,59 +1224,9 @@ impl Ctx<'_> {
         out
     }
 
-    /// A polygon ring on the globe, as it is filled and as its labels read it. Hidden vertices
-    /// are moved radially onto the horizon circle at their own bearing, so the hidden part of the
-    /// ring runs along the limb in its true order and encloses no area; empty for a ring that is
-    /// wholly hidden or has fewer than three places.
-    fn globe_ring_vectors(g: &Globe, ring: &[Coord]) -> Vec<V3> {
-        let vs = Self::globe_vectors(g, ring);
-        let h = g.horizon();
-        if vs.len() < 3 || vs.iter().all(|v| v[2] <= h) {
-            return Vec::new();
-        }
-        let r = (1.0 - h * h).sqrt();
-        let limb = |v: V3| {
-            let a = v[1].atan2(v[0]);
-            [r * a.cos(), r * a.sin(), h]
-        };
-        let mut out: Vec<V3> = Vec::with_capacity(vs.len() + 8);
-        let push_limb = |out: &mut Vec<V3>, p: V3| {
-            // Follow the limb between hidden points that are far apart in bearing.
-            if let Some(last) = out.last().copied()
-                && last[2] <= h + 1e-9
-            {
-                out.extend(g.horizon_arc(last, p));
-            }
-            out.push(p);
-        };
-        let mut prev: Option<V3> = None;
-        for v in vs {
-            let vis = v[2] > h;
-            if let Some(p) = prev
-                && (p[2] > h) != vis
-            {
-                push_limb(&mut out, g.horizon_crossing(p, v));
-            }
-            if vis {
-                out.push(v)
-            } else {
-                push_limb(&mut out, limb(v))
-            }
-            prev = Some(v);
-        }
-        // A ring that ends and starts behind the horizon closes along the limb, not across it.
-        if let (Some(first), Some(last)) = (out.first().copied(), out.last().copied())
-            && first[2] <= h + 1e-9
-            && last[2] <= h + 1e-9
-        {
-            out.extend(g.horizon_arc(last, first));
-        }
-        out
-    }
-
-    /// A polygon ring's path on the globe ([`Self::globe_ring_vectors`]).
+    /// A polygon ring's path on the globe ([`globe_ring_vectors`]).
     fn globe_ring(&self, g: &Globe, pb: &mut PathBuilder, ring: &[Coord]) {
-        let out = Self::globe_ring_vectors(g, ring);
+        let out = globe_ring_vectors(g, ring);
         for (i, v) in out.iter().enumerate() {
             let (x, y) = self.vpx(g, *v);
             if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
@@ -1573,6 +1599,11 @@ impl Ctx<'_> {
             sprites.insert(key, sprite);
         }
         if let Some(Some(sprite)) = sprites.get(&key) {
+            SPRITES_USED.with_borrow_mut(|u| {
+                if let Some(set) = u.as_mut() {
+                    set.insert(key);
+                }
+            });
             if let Some(ch) = sprite.missing {
                 approximations::missing_glyphs([ch]);
             }
@@ -4179,6 +4210,7 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
             && !l.graphics
             && !l.has_strokes()
             && !l.has_fills()
+            && !l.draws_fill_levels()
             && l.marker_rotation.is_none()
             && l.symbol_by.is_empty()
             && !(l.size_by.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(l))
@@ -4647,6 +4679,15 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker], held: us
 /// What a feature waiting to be drawn in symbol levels holds at most: its entry, and a turn for
 /// each of up to [`rustgis_map::symbology::MAX_STROKES`] levels, twice over for the lists' growth.
 const LEVEL_FEATURE_BYTES: u64 = 2 * (24 + 16 * rustgis_map::symbology::MAX_STROKES as u64);
+
+/// A polygon's levels as it waits to be drawn in them: each of its stacked fills' (level 0 for
+/// its single fill, with none) and its outline's, the layer's outline level or else its top
+/// fill's, drawn over that level's fills.
+fn polygon_levels(fills: &[rustgis_map::fills::FillLayer], outline: Option<u8>) -> (impl Iterator<Item = u8> + '_, u8) {
+    let at = fills.iter().enumerate().map(|(i, f)| f.level_at(i));
+    let top = at.clone().max().unwrap_or(0);
+    (at.chain(fills.is_empty().then_some(0)), outline.unwrap_or(top))
+}
 
 /// How many features a layer's symbol levels may hold waiting, as the memory left allows: at
 /// least as many as 112 MiB holds.
@@ -5852,11 +5893,36 @@ fn render_frame_attempt(
             tile_slots: map.tile_slots(),
         };
         // By id and place in the list, which labels take their priority from.
-        let looks = order
+        let looks: frame_cache::Looks = order
             .iter()
             .filter_map(|i| Some(((map.layers.get(*i)?.id, *i), rustgis_map::look::LayerLook::of(map.layers.get(*i)?))))
             .collect();
-        frame_cache::plan(frame, looks, u64::from(w) * u64::from(h))
+        // Earliest layer index from which every remaining layer (and any tile layer over it) uses
+        // normal blend and has a look, so layers `from..` can be drawn onto a transparent picture
+        // and composited over the lower layers (`frame_cache::Over`).
+        let over_from_ok = if gpu {
+            looks.len()
+        } else {
+            let mut ok = looks.len();
+            while ok > 0 {
+                let idx = ok - 1;
+                let layer_ok = order.get(idx).and_then(|&li| map.layers.get(li)).is_some_and(|l| {
+                    l.blend == normal
+                        && !frame
+                            .tile_slots
+                            .iter()
+                            .enumerate()
+                            .any(|(ti, s)| *s == Some(l.id) && map.tiles.get(ti).is_some_and(|t| t.blend != normal))
+                }) && looks.get(idx).is_some_and(|(_, l)| l.is_some());
+                if layer_ok {
+                    ok = idx;
+                } else {
+                    break;
+                }
+            }
+            ok
+        };
+        frame_cache::plan(frame, looks, u64::from(w) * u64::from(h), over_from_ok)
     });
     let start = cached.as_ref().map_or(0, |p| p.start);
     // A frame with no kept picture to start from draws what lies under its layers.
@@ -5867,6 +5933,49 @@ fn render_frame_attempt(
     let alone_at = cached.as_ref().and_then(|p| p.alone_at);
     let mut drawn_alone: Option<(usize, std::sync::Arc<Pixmap>)> = None;
     let mut captured_alone: Option<(usize, frame_cache::Alone)> = None;
+    // The layers above a changed layer (`frame_cache::Over`), drawn onto a transparent picture and
+    // composited onto `saved_pm` once the loop finishes.
+    struct OverMark {
+        from: usize,
+        candidates: usize,
+        obstacles: usize,
+        fixed: usize,
+        bursts: f32,
+        reused_sprites: usize,
+    }
+    let capture_over_from = cached.as_ref().and_then(|p| p.capture_over_from);
+    let mut saved_pm: Option<Canvas> = None;
+    let mut saved_tiles: Option<tiles::TileOutput> = None;
+    let mut over_mark: Option<OverMark> = None;
+    let mut captured_over: Option<frame_cache::Over> = None;
+    // Per-layer CPU pictures (`frame_cache::LayerPic`): on 3+ layer normal-blend maps within the
+    // pixel budget, each layer draws onto its own transparent canvas so the first edit to any layer
+    // reuses all unchanged layers without redrawing them.
+    struct LayerPicMark {
+        key: (u32, usize),
+        look: rustgis_map::look::LayerLook,
+        main_pm: Canvas,
+        opacity: f32,
+        group_opacity: u32,
+        opaque_pixels: Option<std::sync::Arc<Pixmap>>,
+        candidates: usize,
+        obstacles: usize,
+        fixed: usize,
+        bursts: f32,
+        line_samples_before: usize,
+        approx_before: u64,
+    }
+    struct SpritesUsedGuard;
+    impl Drop for SpritesUsedGuard {
+        fn drop(&mut self) {
+            SPRITES_USED.with_borrow_mut(Option::take);
+        }
+    }
+    let _sprites_used_guard = SpritesUsedGuard;
+    let layer_pics_mode = cached.as_ref().is_some_and(|p| p.layer_pics_mode);
+    let mut active_layer_pic: Option<LayerPicMark> = None;
+    let mut captured_layer_pics: Vec<frame_cache::LayerPic> = Vec::new();
+    let mut layer_pic_bytes: usize = 0;
     // A layer drawn without its drop shadow, as the pictures it needs couldn't be had: the frame
     // isn't kept, so the next one draws the layer again, with its shadow once they can be. Nor is
     // one with a line that left marks out (#4079), or a layer drawn partly out of its symbol
@@ -6226,12 +6335,67 @@ fn render_frame_attempt(
     let mut below: Option<u32> = None;
     // A frame returning part-way leaves its layer's approximations to no one.
     let _approximating = approximations::LayerScope;
+    macro_rules! finish_layer_pic {
+        () => {
+            if let Some(mark) = active_layer_pic.take() {
+                let layer_pm = std::mem::replace(&mut pm, mark.main_pm);
+                if let Some(px) = &mark.opaque_pixels {
+                    let paint = PixmapPaint { opacity: mark.opacity, ..PixmapPaint::default() };
+                    pm.draw_pixmap(0, 0, (**px).as_ref(), &paint, Transform::identity(), None);
+                } else {
+                    pm.draw_pixmap(0, 0, layer_pm.pixmap().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                }
+                let used_keys = SPRITES_USED.with_borrow_mut(Option::take).unwrap_or_default();
+                let sprites_now = ctx.sprites.borrow().len();
+                if !shadow_left_out
+                    && approximations::event_count() == mark.approx_before
+                    && complete(&tile_out)
+                    && ctx.bursts.get() == mark.bursts
+                    && sprites_now < MAX_SPRITES
+                    && line_samples <= max_line_samples()
+                    && obstacles_before.saturating_add(label_obstacles.len()) < obstacle_check_from()
+                {
+                    let cands = label_candidates.get(mark.candidates..).unwrap_or_default();
+                    let obs = label_obstacles.get(mark.obstacles..).unwrap_or_default();
+                    let fixed = fixed_labels.get(mark.fixed..).unwrap_or_default();
+                    let b = frame_cache::LayerPic::slice_label_bytes(cands, obs, fixed);
+                    if layer_pic_bytes.saturating_add(b) <= frame_cache::MAX_LABEL_BYTES {
+                        layer_pic_bytes = layer_pic_bytes.saturating_add(b);
+                        let (pixels, opaque) = match mark.opaque_pixels {
+                            Some(px) => (px, true),
+                            None => (std::sync::Arc::new(layer_pm.into_pixmap()), false),
+                        };
+                        let sprites = if used_keys.is_empty() {
+                            Default::default()
+                        } else {
+                            let all = ctx.sprites.borrow();
+                            used_keys.into_iter().filter_map(|k| all.get(&k).map(|v| (k, v.clone()))).collect()
+                        };
+                        captured_layer_pics.push(frame_cache::LayerPic {
+                            key: mark.key,
+                            look: mark.look,
+                            pixels: Some(pixels),
+                            opaque,
+                            held: false,
+                            group_opacity: mark.group_opacity,
+                            sprites,
+                            line_samples: line_samples.saturating_sub(mark.line_samples_before),
+                            candidates: cands.to_vec(),
+                            obstacles: obs.to_vec(),
+                            fixed: fixed.to_vec(),
+                        });
+                    }
+                }
+            }
+        };
+    }
     for (at, li) in order.into_iter().enumerate() {
         // Each layer drawn is a layer of the recording (#1815); what comes between them isn't.
         pm.layer(None);
         // And what it approximates is said under its name (see `approximations`).
         shadow_left_out |= approximations::marks_capped_in_layer();
         approximations::layer(None);
+        finish_layer_pic!();
         // A frame no longer wanted stops between layers (see `cancel`).
         if cancel::requested() {
             break;
@@ -6253,6 +6417,41 @@ fn render_frame_attempt(
         }
         if let Some(id) = below.take() {
             draw_tiles!(Some(id));
+        }
+        // Start drawing the upper-run layers onto a fresh transparent canvas so future edits to a
+        // lower layer can composite them directly without redrawing (`frame_cache::Over`).
+        if capture_over_from == Some(at)
+            && saved_pm.is_none()
+            && let Some(fresh) = Canvas::new(w, h)
+        {
+            saved_pm = Some(std::mem::replace(&mut pm, fresh));
+            saved_tiles = Some(std::mem::take(&mut tile_out));
+            over_mark = Some(OverMark {
+                from: at,
+                candidates: label_candidates.len(),
+                obstacles: label_obstacles.len(),
+                fixed: fixed_labels.len(),
+                bursts: ctx.bursts.get(),
+                reused_sprites: 0,
+            });
+        }
+        // Reuse a cached upper-run picture when every layer from `at` up still looks the same and
+        // the lower run left enough sprite and obstacle headroom for the upper run to match a cold draw.
+        if let Some(over) = cached.as_ref().and_then(|p| p.recombine_over.as_ref()).filter(|o| {
+            o.from == at
+                && ctx.sprites.borrow().len().saturating_add(o.sprites_used) < MAX_SPRITES
+                && obstacles_before.saturating_add(label_obstacles.len()).saturating_add(o.obstacles.len()) < obstacle_check_from()
+        }) {
+            pm.draw_pixmap(0, 0, (*over.pixels).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            label_candidates.extend(over.candidates.iter().cloned());
+            label_obstacles.extend(over.obstacles.iter().cloned());
+            fixed_labels.extend(over.fixed.iter().cloned());
+            tile_out.add(over.tiles.clone());
+            if let Some(mark) = &mut over_mark {
+                mark.reused_sprites = mark.reused_sprites.saturating_add(over.sprites_used);
+            }
+            below = None;
+            break;
         }
         // A GPU scene's commands are kept with the picture it is drawing (none while that holds
         // nothing), when they can all be shared.
@@ -6285,6 +6484,47 @@ fn render_frame_attempt(
                 },
             ));
         }
+        if layer_pics_mode
+            && let Some(pic) = cached.as_mut().and_then(|p| p.layer_pics.get_mut(at)).and_then(Option::take).filter(|pic| {
+                let lid = map.layers.get(li).map(|l| l.id);
+                let masked = lid.is_some_and(|id| masks.iter().any(|(mid, _)| *mid == id));
+                let now_held = lid.is_some_and(|id| held.contains(&id));
+                let g_op = lid.and_then(|id| group_opacity.get(&id).copied()).unwrap_or(1.0);
+                !masked
+                    && pic.held == now_held
+                    && (pic.opaque || pic.group_opacity == g_op.to_bits())
+                    && ctx.sprites.borrow().len().saturating_add(pic.sprites.len()) < MAX_SPRITES
+                    && line_samples.saturating_add(pic.line_samples) <= max_line_samples()
+                    && obstacles_before.saturating_add(label_obstacles.len()).saturating_add(pic.obstacles.len()) < obstacle_check_from()
+            })
+        {
+            if let Some(px) = &pic.pixels {
+                let opacity = if pic.opaque {
+                    map.layers.get(li).map_or(1.0, |l| (l.opacity() * group_opacity.get(&l.id).copied().unwrap_or(1.0)).clamp(0.0, 1.0))
+                } else {
+                    1.0
+                };
+                let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
+                pm.draw_pixmap(0, 0, (**px).as_ref(), &paint, Transform::identity(), None);
+            }
+            if !pic.sprites.is_empty() {
+                let mut dst = ctx.sprites.borrow_mut();
+                for (k, v) in &pic.sprites {
+                    dst.entry(*k).or_insert_with(|| v.clone());
+                }
+            }
+            line_samples = line_samples.saturating_add(pic.line_samples);
+            label_candidates.extend(pic.candidates.iter().cloned());
+            label_obstacles.extend(pic.obstacles.iter().cloned());
+            fixed_labels.extend(pic.fixed.iter().cloned());
+            let b = pic.label_bytes();
+            if layer_pic_bytes.saturating_add(b) <= frame_cache::MAX_LABEL_BYTES {
+                layer_pic_bytes = layer_pic_bytes.saturating_add(b);
+                captured_layer_pics.push(pic);
+            }
+            below = map.layers.get(li).map(|l| l.id);
+            continue;
+        }
         below = map.layers.get(li).map(|l| l.id);
         // The water under the shore band, read only when its layer is drawn; shore tiles on
         // their way leave the frame pending, for the band to be drawn once they land.
@@ -6296,8 +6536,47 @@ fn render_frame_attempt(
                 Some((water, darkness))
             });
         let Some(layer) = map.layers.get_mut(li) else { continue };
+        let g_op = group_opacity.get(&layer.id).copied().unwrap_or(1.0);
         if !layer.visible || !layer.in_scale_range(scale) || held.contains(&layer.id) {
+            if layer_pics_mode && let Some((key, look)) = cached.as_ref().and_then(|p| p.layer_look(at)) {
+                captured_layer_pics.push(frame_cache::LayerPic {
+                    key,
+                    look,
+                    pixels: None,
+                    opaque: false,
+                    held: held.contains(&layer.id),
+                    group_opacity: g_op.to_bits(),
+                    sprites: Default::default(),
+                    line_samples: 0,
+                    candidates: Vec::new(),
+                    obstacles: Vec::new(),
+                    fixed: Vec::new(),
+                });
+            }
             continue;
+        }
+        if layer_pics_mode
+            && !masks.iter().any(|(id, _)| *id == layer.id)
+            && let Some((key, look)) = cached.as_ref().and_then(|p| p.layer_look(at))
+            && let Some(fresh) = Canvas::new(w, h)
+        {
+            let main_pm = std::mem::replace(&mut pm, fresh);
+            let opacity = (layer.opacity() * g_op).clamp(0.0, 1.0);
+            SPRITES_USED.with_borrow_mut(|u| *u = Some(Default::default()));
+            active_layer_pic = Some(LayerPicMark {
+                key,
+                look,
+                main_pm,
+                opacity,
+                group_opacity: g_op.to_bits(),
+                opaque_pixels: None,
+                candidates: label_candidates.len(),
+                obstacles: label_obstacles.len(),
+                fixed: fixed_labels.len(),
+                bursts: ctx.bursts.get(),
+                line_samples_before: line_samples,
+                approx_before: approximations::event_count(),
+            });
         }
         pm.layer_with_id(&layer_name(layer), u64::from(layer.id));
         approximations::layer(Some(&layer.name));
@@ -6494,7 +6773,10 @@ fn render_frame_attempt(
                         cpu_dirty = true;
                     }
                     if alone_at == Some(at) {
-                        drawn_alone = Some((at, target));
+                        drawn_alone = Some((at, std::sync::Arc::clone(&target)));
+                    }
+                    if let Some(mark) = &mut active_layer_pic {
+                        mark.opaque_pixels = Some(target);
                     }
                 } else {
                     draw_it(pm.pixels(), opacity);
@@ -6788,10 +7070,12 @@ fn render_frame_attempt(
         // with the map (built once for all of a streamed layer's batches): its points are wider or narrower in pixels.
         // One with a drop shadow draws its features as far past the map as their shadows reach.
         let scaled_ctx;
+        let _sprites_untracked;
         let ctx = if size_factor == 1.0 && shadow_reach == 0.0 {
             &ctx
         } else {
             // Its own sprite cache: the sprites are drawn at the scaled size.
+            _sprites_untracked = SpritesUntracked::new();
             let cull = ctx.cull.padded(0.0, shadow_reach);
             scaled_ctx = Ctx {
                 ppp: ctx.ppp * size_factor,
@@ -6995,6 +7279,8 @@ fn render_frame_attempt(
                 && !layer.graphics
                 && !layer.has_strokes()
                 && !layer.has_fills()
+                // Outlines at a level of their own go down after every fill below it.
+                && !layer.draws_fill_levels()
                 && layer.marker_rotation.is_none()
                 && layer.diagram.is_none()
                 // Symbols and classes by expression are styled per feature on the CPU.
@@ -7209,12 +7495,15 @@ fn render_frame_attempt(
                     let mut drew_any = false;
                     dest.begin_bands();
                     let mut stroke_paths = stroke_paths::Paths::default();
-                    // Symbol levels: lines with stacked strokes and points wait, and go down a level
-                    // at a time after the rest (each batch of a streamed layer on its own); a point
-                    // with no marks of its own draws its marker at level 0, as QGIS's symbol of one
-                    // layer at pass 0.
+                    // Symbol levels: lines with stacked strokes, points and polygons with stacked
+                    // fills or an outline level wait, and go down a level at a time after the rest
+                    // (each batch of a streamed layer on its own); a point with no marks of its own
+                    // draws its marker at level 0, a polygon with no stacked fills its fill, as
+                    // QGIS's symbol of one layer at pass 0.
                     let has_strokes = layer.has_strokes();
                     let levels = layer.stroke_levels && has_strokes;
+                    // (In wireframe a polygon is its outline alone.)
+                    let fill_levels = layer.draws_fill_levels() && !ctx.wireframe;
                     // Whether row's marks show, for those it left out to be said: not in a layer wholly
                     // transparent, but for a selected line's, its highlight drawing them over it.
                     let marks_show = |row: usize| opacity > 0.0 || selection.contains(&row);
@@ -7230,7 +7519,7 @@ fn render_frame_attempt(
                     let mut turns: Vec<(u8, usize)> = Vec::new();
                     let mut its: Vec<u8> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
                     // As many as the memory left holds wait; the rest draw a feature at a time, said.
-                    let level_room = if levels { *level_room_cell.get_or_init(levels_room) } else { 0 };
+                    let level_room = if levels || fill_levels { *level_room_cell.get_or_init(levels_room) } else { 0 };
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     for (row, g) in drawn.iter().enumerate() {
@@ -7308,15 +7597,23 @@ fn render_frame_attempt(
                         // A feature under a pixel across: blend its coverage into the pixels it touches
                         // (a dense layer seen whole is mostly these, and a path each is slow). Not
                         // stacked strokes: a splat would draw them unshifted, in one colour. Stacked
-                        // fills show as the colour they make together at that size.
+                        // fills show as the colour they make together at that size. Nor a polygon
+                        // waiting to be drawn in levels: its fill and outline go down with their
+                        // levels (one past the room drawn now is splatted here).
                         let splat_sym = if fills.is_empty() { sym } else { Symbol { fill: pattern_fill::tint(fills, sym.fill), ..sym } };
                         if globe.is_none()
                             && !layer.graphics
                             && strokes.is_empty()
+                            && !(fill_levels && matches!(g, Geometry::Polygon(_)) && stacked.len() < level_room)
                             && let Some(e) = extents.get(row)
                             && (ctx.splat(dest, e, g, &splat_sym)
                                 || (!gpu && direct && fills.is_empty() && ctx.small_polygon(dest, e, g, &sym)))
                         {
+                            // (A polygon here in a layer drawing fills in levels found no room to
+                            // wait: drawn now, counted as the others past the room are.)
+                            if fill_levels && matches!(g, Geometry::Polygon(_)) {
+                                levels_past.set(levels_past.get() + 1);
+                            }
                             continue;
                         }
                         // A point's marks (sized with an expression's size), or its marker turned by a
@@ -7326,19 +7623,24 @@ fn render_frame_attempt(
                             Geometry::Point(_) | Geometry::MultiPoint(_) => styler.marks(row, strokes),
                             _ => std::borrow::Cow::Borrowed(strokes),
                         };
-                        let waits = levels
-                            && match g {
-                                Geometry::Point(_) | Geometry::MultiPoint(_) => true,
-                                Geometry::Line(_) => !strokes.is_empty(),
-                                Geometry::Polygon(_) => false,
-                            };
+                        let waits = match g {
+                            Geometry::Point(_) | Geometry::MultiPoint(_) => levels,
+                            Geometry::Line(_) => levels && !strokes.is_empty(),
+                            Geometry::Polygon(_) => fill_levels,
+                        };
                         let room = stacked.len() < level_room;
                         if waits && !room {
                             levels_past.set(levels_past.get() + 1);
                         }
                         if waits && room {
                             its.clear();
-                            its.extend(marks.iter().enumerate().map(|(i, s)| s.level_at(i)));
+                            if let Geometry::Polygon(_) = g {
+                                let (fills_at, outline) = polygon_levels(fills, layer.fill_outline_level);
+                                its.extend(fills_at);
+                                its.push(outline);
+                            } else {
+                                its.extend(marks.iter().enumerate().map(|(i, s)| s.level_at(i)));
+                            }
                             its.sort_unstable();
                             its.dedup();
                             if its.is_empty() {
@@ -7353,7 +7655,7 @@ fn render_frame_attempt(
                             Geometry::MultiPoint(v) if !point_marks::plain(&marks, turn) => {
                                 v.iter().for_each(|c| ctx.marks(dest, *c, &sym, &marks, turn, None))
                             }
-                            Geometry::Line(_) if waits && room => stacked.push((g, 0.0, row, false)),
+                            Geometry::Line(_) | Geometry::Polygon(_) if waits && room => stacked.push((g, 0.0, row, false)),
                             Geometry::Line(parts) if !strokes.is_empty() => {
                                 if stroke_paths.draw(ctx, dest, parts, &sym, strokes) && marks_show(row) {
                                     approximations::marks_capped();
@@ -7384,12 +7686,54 @@ fn render_frame_attempt(
                     turns.sort_unstable();
                     turns.dedup();
                     let mut one: Vec<LineStroke> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
+                    // Vertices drawn since the stop was last looked at: a turn may be a whole
+                    // coastline.
+                    let mut since_look = 0usize;
                     for (n, (level, f)) in turns.into_iter().enumerate() {
                         // A stopped frame goes no further here either (see `cancel`).
-                        if n % cancel::EVERY == 0 && n > 0 && cancel::requested() {
+                        if (n % cancel::EVERY == 0 && n > 0 || since_look >= cancel::EVERY_VERTICES) && cancel::requested() {
                             break;
                         }
+                        if since_look >= cancel::EVERY_VERTICES {
+                            since_look = 0;
+                        }
                         let Some((g, turn, row, capped)) = stacked.get_mut(f) else { continue };
+                        since_look += rustgis_map::lod::vertices(g);
+                        // A polygon's fills at this level, then its outline if it is at it; one
+                        // under a pixel across as the coverage each would have (see `splat`).
+                        if let Geometry::Polygon(polys) = g {
+                            let e = extents.get(*row).copied().unwrap_or_else(|| g.extent());
+                            let splat =
+                                |ctx: &Ctx, dest: &mut Canvas, s: &Symbol| globe.is_none() && !layer.graphics && ctx.splat(dest, &e, g, s);
+                            let (sym, _, fills) =
+                                if has_fills { styler.style_and_fills(*row) } else { (styler.style(*row).0, &[] as &[_], &[] as &[_]) };
+                            let (_, outline) = polygon_levels(fills, layer.fill_outline_level);
+                            let bare = Symbol { stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..sym };
+                            if fills.is_empty() {
+                                if level == 0 && !splat(ctx, dest, &bare) {
+                                    ctx.feature(dest, g, &bare);
+                                }
+                            } else {
+                                let here: Vec<rustgis_map::fills::FillLayer> =
+                                    fills.iter().enumerate().filter(|(i, fl)| fl.level_at(*i) == level).map(|(_, fl)| *fl).collect();
+                                // Bottom first, in runs: pictures keep their path (a tint has no
+                                // colour of theirs); a run of other fills is blended in under a
+                                // pixel as the colour it makes.
+                                let picture = |fl: &rustgis_map::fills::FillLayer| {
+                                    rustgis_map::fills::fills_have_pictures(std::slice::from_ref(fl), |_| true)
+                                };
+                                for run in here.chunk_by(|a, b| picture(a) == picture(b)) {
+                                    if picture(&run[0]) || !splat(ctx, dest, &Symbol { fill: pattern_fill::tint(run, sym.fill), ..bare }) {
+                                        ctx.filled(dest, polys, &bare, run);
+                                    }
+                                }
+                            }
+                            let rim = Symbol { fill: Rgba::new(0, 0, 0, 0), ..sym };
+                            if level == outline && sym.stroke.a() > 0 && !splat(ctx, dest, &rim) {
+                                ctx.feature(dest, g, &rim);
+                            }
+                            continue;
+                        }
                         let (sym, strokes) = marks_of(g, *row);
                         let sym = &sym;
                         one.clear();
@@ -7517,9 +7861,21 @@ fn render_frame_attempt(
                                 drawn_alone = Some((at, picture));
                             }
                         } else {
-                            composite(&mut pm, target.pixmap());
-                            if keep_alone {
-                                drawn_alone = Some((at, std::sync::Arc::new(target.pixmap().clone())));
+                            let keep_pic =
+                                active_layer_pic.is_some() && layer.selection.is_empty() && !layer.graphics && layer.extrusion.is_none();
+                            if (keep_alone || keep_pic)
+                                && let Some(empty) = Canvas::new(1, 1)
+                            {
+                                let picture = std::sync::Arc::new(std::mem::replace(&mut target, empty).into_pixmap());
+                                composite(&mut pm, &picture);
+                                if keep_alone {
+                                    drawn_alone = Some((at, std::sync::Arc::clone(&picture)));
+                                }
+                                if keep_pic && let Some(mark) = &mut active_layer_pic {
+                                    mark.opaque_pixels = Some(picture);
+                                }
+                            } else {
+                                composite(&mut pm, target.pixmap());
                             }
                         }
                     }
@@ -9337,6 +9693,8 @@ fn render_frame_attempt(
     pm.layer(None);
     shadow_left_out |= approximations::marks_capped_in_layer();
     approximations::layer(None);
+    finish_layer_pic!();
+    let _ = layer_pic_bytes;
     // A frame stopped part-way (see `cancel`) is no frame: its tiles, labels and effects aren't
     // worth working out. Nor is one the last layer left a picture in (see `pictureless`).
     if cancel::requested() || (pictureless && (cpu_dirty || holds_picture(&cmds))) {
@@ -9351,6 +9709,33 @@ fn render_frame_attempt(
     if let Some(id) = below {
         draw_tiles!(Some(id));
     }
+    if let Some(mut main_pm) = saved_pm.take() {
+        main_pm.draw_pixmap(0, 0, pm.pixmap().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        let over_tiles = std::mem::replace(&mut tile_out, saved_tiles.take().unwrap_or_default());
+        tile_out.add(over_tiles.clone());
+        let sprites_now = ctx.sprites.borrow().len();
+        if let Some(mark) = over_mark
+            && complete(&over_tiles)
+            && ctx.bursts.get() == mark.bursts
+            && sprites_now.saturating_add(mark.reused_sprites) < MAX_SPRITES
+            && obstacles_before.saturating_add(label_obstacles.len()) < obstacle_check_from()
+        {
+            let cands = label_candidates.get(mark.candidates..).unwrap_or_default();
+            let obs = label_obstacles.get(mark.obstacles..).unwrap_or_default();
+            if Gathered::bytes(cands, obs) <= frame_cache::MAX_LABEL_BYTES {
+                captured_over = Some(frame_cache::Over {
+                    from: mark.from,
+                    pixels: std::sync::Arc::new(pm.into_pixmap()),
+                    sprites_used: sprites_now.saturating_add(mark.reused_sprites),
+                    candidates: cands.to_vec(),
+                    obstacles: obs.to_vec(),
+                    fixed: fixed_labels.get(mark.fixed..).unwrap_or_default().to_vec(),
+                    tiles: over_tiles,
+                });
+            }
+        }
+        pm = main_pm;
+    }
     if map.graticule_on_top {
         draw_graticule!();
         // The grid's lines left as a picture (Lyon refused them) spoil a turned or tilted
@@ -9361,8 +9746,10 @@ fn render_frame_attempt(
     }
     // Kept once the frame is done: not a GPU scene that the CPU draws whole instead, nor a frame
     // that left a layer's shadow out or a line's marks.
-    let keep =
-        cached.take().filter(|_| !shadow_left_out).map(|plan| move || frame_cache::keep(plan, captured, captured_alone, layer_labels));
+    let keep = cached
+        .take()
+        .filter(|_| !shadow_left_out)
+        .map(|plan| move || frame_cache::keep(plan, captured, captured_alone, captured_over, captured_layer_pics, layer_labels));
     // A band of a tilted view: the sun's glint on the terrain's water, over the water's own fill.
     if matches!(labels_to, Labels::Tilted(..) | Labels::Shared)
         && let Some(g) = TILT_GLINT.with(|g| g.borrow().clone())
@@ -15089,9 +15476,9 @@ mod tests {
         let r = render(&mut m, &view).expect("render");
         assert_eq!(r.pixmap.data().len(), 800 * 500 * 4);
         let h = fnv1a(r.pixmap.data());
-        // Point markers are stamped from sprites at quarter-pixel offsets (the cities' anti-aliased
-        // edges moved by up to an eighth of a pixel); nothing else changed this frame.
-        assert_eq!(h, 0x89e2_f6ec_5589_a46e, "golden pixmap hash changed: {h:#x}");
+        // Point markers are stamped from sprites at quarter-pixel offsets, and 3+ layer normal-blend
+        // CPU maps composite per-layer premultiplied pictures (1 LSB rounding on anti-aliased edges).
+        assert_eq!(h, 0xa61f_0fc8_d5e0_7879, "golden pixmap hash changed: {h:#x}");
     }
 
     /// #1067: a frame large enough to draw its layers in bands comes out the same, byte for byte,
@@ -17167,8 +17554,8 @@ mod tests {
         let hatch = rustgis_map::fills::FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 2.0, offset: 0.0 };
         if let Some(l) = m.layers.iter_mut().find(|l| l.name == "geo") {
             l.fill_layers = vec![
-                rustgis_map::fills::FillLayer { color: None, pattern: rustgis_map::fills::FillPattern::Solid },
-                rustgis_map::fills::FillLayer { color: Some(blue), pattern: hatch },
+                rustgis_map::fills::FillLayer { level: None, color: None, pattern: rustgis_map::fills::FillPattern::Solid },
+                rustgis_map::fills::FillLayer { level: None, color: Some(blue), pattern: hatch },
             ];
         }
         let frame = render(&mut m, &view).expect("a frame");
@@ -19570,6 +19957,7 @@ mod tests {
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
         let view = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
         let dots = |marker| FillLayer {
+            level: None,
             color: None,
             pattern: FillPattern::Dots {
                 marker,
@@ -19615,8 +20003,8 @@ mod tests {
         let plain = rgb(&before, 100, 100);
         // Hatched: red lines 6 points apart across the square's light fill, nothing outside it.
         m.layer_mut(id).unwrap().fill_layers = vec![
-            FillLayer { color: Some(Rgba::rgb(240, 240, 240)), pattern: FillPattern::Solid },
-            FillLayer { color: Some(red), pattern: FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 1.5, offset: 0.0 } },
+            FillLayer { level: None, color: Some(Rgba::rgb(240, 240, 240)), pattern: FillPattern::Solid },
+            FillLayer { level: None, color: Some(red), pattern: FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 1.5, offset: 0.0 } },
         ];
         let r = render(&mut m, &view).unwrap();
         let rows: Vec<u32> = (60..140).filter(|&y| rgb(&r, 100, y).0 > 200 && rgb(&r, 100, y).1 < 120).collect();
@@ -19650,7 +20038,7 @@ mod tests {
             displacement: [5.0, 0.0],
             offset: [0.0, 0.0],
         };
-        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: Some(blue), pattern: dots }];
+        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: Some(blue), pattern: dots }];
         let r = render(&mut m, &view).unwrap();
         let bluish = (60..140).flat_map(|y| (60..140).map(move |x| (x, y))).filter(|&(x, y)| rgb(&r, x, y) == (0, 0, 255)).count();
         assert!(bluish > 20, "dots: {bluish}");
@@ -19659,7 +20047,7 @@ mod tests {
         m.layer_mut(id).unwrap().renderer =
             rustgis_map::Renderer::unique(&m.layer(id).unwrap().dataset, &[], "kind", rustgis_map::Ramp::default(), base).unwrap();
         if let rustgis_map::Renderer::Unique { class_fills, .. } = &mut m.layer_mut(id).unwrap().renderer {
-            class_fills.insert("a".into(), vec![FillLayer { color: Some(red), pattern: FillPattern::Solid }]);
+            class_fills.insert("a".into(), vec![FillLayer { level: None, color: Some(red), pattern: FillPattern::Solid }]);
         }
         let r = render(&mut m, &view).unwrap();
         assert_eq!(rgb(&r, 100, 100), (255, 0, 0), "its class's fill");
@@ -19703,7 +20091,7 @@ mod tests {
         let (lo, hi) = (*inside.first().unwrap(), *inside.last().unwrap());
         let (mid, span) = ((lo + hi) / 2, (hi - lo) as f32);
         let set = |m: &mut Map, pattern: FillPattern| {
-            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: Some(red), pattern }];
+            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: Some(red), pattern }];
             render(m, &view).unwrap()
         };
         let redness = |r: &Rendered, x: u32, y: u32| {
@@ -19815,7 +20203,7 @@ mod tests {
         // a square near 3,000 pixels across, red at its edge and blue at its middle.
         let big = View { width: 3000.0, height: 3000.0, camera: Camera { res: 37.0, ..camera }, ..view };
         let (mut m, id) = map_of(vec![vec![ring(-0.5, -0.5, 0.5, 0.5)]]);
-        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: Some(red), pattern: burst(None, false) }];
+        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: Some(red), pattern: burst(None, false) }];
         let r = render(&mut m, &big).unwrap();
         let inside: Vec<u32> = (0..3000).filter(|&x| r.pixmap.pixel(x, 1500).is_some_and(|p| p.alpha() > 0 && (p.green() < 250))).collect();
         let (blo, bhi) = (*inside.first().unwrap(), *inside.last().unwrap());
@@ -19832,8 +20220,11 @@ mod tests {
         // place on the map as it pans: a map point the same colour before and after.
         let (mut m, id) = map_of(vec![vec![ring(-0.5, -0.5, 0.5, 0.5)]]);
         let far_out = GradientPoint::At([1.0, 0.5]);
-        m.layer_mut(id).unwrap().fill_layers =
-            vec![FillLayer { color: Some(red), pattern: gradient(GradientShape::Radial, GradientPoint::CENTROID, far_out, 0.0) }];
+        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer {
+            level: None,
+            color: Some(red),
+            pattern: gradient(GradientShape::Radial, GradientPoint::CENTROID, far_out, 0.0),
+        }];
         let near_corner = Camera { center: lonlat_to_merc(Coord::new(0.3, 0.3)), res: 25.0, ..camera };
         let a = render(&mut m, &View { camera: near_corner, ..view }).unwrap();
         let panned = Camera { center: Coord::new(near_corner.center.x + 20.0 * 25.0, near_corner.center.y), ..near_corner };
@@ -19849,7 +20240,7 @@ mod tests {
             Coord::new(0.45, 0.45),
             Coord::new(-0.45, -0.45),
         ]]]);
-        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: Some(red), pattern: burst(None, false) }];
+        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: Some(red), pattern: burst(None, false) }];
         let r = render(&mut m, &big).unwrap();
         let row: Vec<u32> = (0..3000).filter(|&x| r.pixmap.pixel(x, 1500).is_some_and(|p| p.alpha() > 0 && p.green() < 250)).collect();
         assert!(row.len() >= 5 && row.len() < 20, "the strip across the middle row: {row:?}");
@@ -19890,7 +20281,8 @@ mod tests {
         };
         let plain = ink(&mut m);
         assert!(!plain.is_empty() && plain.iter().all(|(r, b)| b >= r), "the symbol's blue: {plain:?}");
-        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }];
+        m.layer_mut(id).unwrap().fill_layers =
+            vec![FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }];
         let filled = ink(&mut m);
         assert!(!filled.is_empty() && filled.iter().all(|(r, b)| r > b), "its red fill: {filled:?}");
         // Far smaller (0.15 across), still blended in, not lost as a path of no area.
@@ -19903,11 +20295,69 @@ mod tests {
         let tiny = small.add_dataset(d);
         let l = small.layer_mut(tiny).unwrap();
         l.renderer = rustgis_map::Renderer::Single(symbol);
-        l.fill_layers = vec![FillLayer { color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }];
+        l.fill_layers = vec![FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }];
         // (A faint speck: about 2 % of a pixel's area.)
         let r = render(&mut small, &view).unwrap();
         let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
         assert!(!specks.is_empty() && specks.iter().all(|(r, g, b)| r > g && g == b), "a speck of red: {specks:?}");
+        // Drawn in levels with two fills, each level's fill still blended in at its level.
+        let l = small.layer_mut(tiny).unwrap();
+        l.stroke_levels = true;
+        l.fill_layers = vec![
+            FillLayer { level: None, color: Some(Rgba::rgb(0, 0, 255)), pattern: FillPattern::Solid },
+            FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid },
+        ];
+        let r = render(&mut small, &view).unwrap();
+        let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
+        assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck, red over blue: {specks:?}");
+        // With room for one to wait, the other, drawn at once, is still blended in.
+        let mut two = Map::new("Map");
+        two.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("specks", GeometryType::Polygon, vec![]);
+        for dx in [-0.05, 0.05] {
+            let ring =
+                vec![Coord::new(dx - t, -t), Coord::new(dx + t, -t), Coord::new(dx + t, t), Coord::new(dx - t, t), Coord::new(dx - t, -t)];
+            d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        }
+        let both = two.add_dataset(d);
+        let l = two.layer_mut(both).unwrap();
+        l.renderer = rustgis_map::Renderer::Single(symbol);
+        l.stroke_levels = true;
+        l.fill_layers = small.layer(tiny).unwrap().fill_layers.clone();
+        approximations::take();
+        LEVEL_LIMIT.with(|c| c.set(Some(1)));
+        let r = render(&mut two, &view);
+        LEVEL_LIMIT.with(|c| c.set(None));
+        let r = r.unwrap();
+        let sides =
+            |left: bool| (0..20u32).any(|y| (0..20u32).any(|x| (x < 10) == left && r.pixmap.pixel(x, y).is_some_and(|p| p.green() < 255)));
+        assert!(sides(true) && sides(false), "both specks shown");
+        // The one drawn at once is said, as any past the room is.
+        let notes = approximations::take();
+        assert!(notes.iter().any(|n| n.contains("1 of its features is drawn a feature at a time")), "{notes:?}");
+        // A picture fill at a solid fill's level keeps its path; the solid is still blended in.
+        let l = small.layer_mut(tiny).unwrap();
+        let dots = FillPattern::Dots {
+            marker: rustgis_map::Marker::Picture(rustgis_map::Picture::new(&picture_png())),
+            size: 3.0,
+            outline: None,
+            outline_width: 0.0,
+            spacing: [8.0, 8.0],
+            displacement: [0.0, 0.0],
+            offset: [0.0, 0.0],
+        };
+        l.fill_layers = vec![
+            FillLayer { level: Some(0), color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid },
+            FillLayer { level: Some(0), color: None, pattern: dots },
+        ];
+        let r = render(&mut small, &view).unwrap();
+        let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
+        assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck of red: {specks:?}");
+        // And with the picture under the solid.
+        small.layer_mut(tiny).unwrap().fill_layers.reverse();
+        let r = render(&mut small, &view).unwrap();
+        let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
+        assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck of red over the picture: {specks:?}");
     }
 
     #[test]
@@ -19927,8 +20377,11 @@ mod tests {
         let red = Rgba::rgb(255, 0, 0);
         let l = m.layer_mut(id).unwrap();
         l.reference_scale = Some(scale * 2.0);
-        l.fill_layers =
-            vec![FillLayer { color: Some(red), pattern: FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 1.5, offset: 0.0 } }];
+        l.fill_layers = vec![FillLayer {
+            level: None,
+            color: Some(red),
+            pattern: FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 1.5, offset: 0.0 },
+        }];
         let starts = |r: &Rendered| -> Vec<u32> {
             let red_at = |y: u32| r.pixmap.pixel(100, y).is_some_and(|p| p.red() > 200 && p.green() < 120);
             (68..132).filter(|&y| red_at(y) && !red_at(y - 1)).collect()
@@ -20691,6 +21144,63 @@ mod tests {
         l.line_strokes[1].level = Some(0);
         let r = render(&mut m, &view).unwrap();
         assert_eq!(colour(&r, 60), (0, 0, 0));
+    }
+
+    #[test]
+    fn an_outline_level_lays_every_outline_over_every_fill() {
+        // Two overlapping squares, grey with a black outline. Drawn a feature at a time, the second
+        // one's fill covers the first one's edge inside it; with the outlines at a level of their
+        // own over the fills, both outlines show.
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("fields", GeometryType::Polygon, vec![]);
+        let square = |x0: f64, x1: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x0, -0.5),
+                Coord::new(x1, -0.5),
+                Coord::new(x1, 0.5),
+                Coord::new(x0, 0.5),
+                Coord::new(x0, -0.5),
+            ]]])
+        };
+        d.push(Some(square(-1.0, 0.3)), vec![]);
+        d.push(Some(square(-0.3, 1.0)), vec![]);
+        let id = m.add_dataset(d);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
+        let colour = |r: &Rendered, x: u32| {
+            let p = r.pixmap.pixel(x, 100).unwrap();
+            (p.red(), p.green(), p.blue())
+        };
+        let grey = Rgba::rgb(128, 128, 128);
+        let symbol = Symbol { fill: grey, stroke: Rgba::rgb(0, 0, 0), stroke_width: 4.0, size: 0.0, marker: Marker::Circle };
+        m.layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Single(symbol);
+        // The first square's right edge, 0.3° east of the centre.
+        let edge = (100.0 + 0.3 * 111_319.49 / 1500.0_f64).round() as u32;
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!(colour(&r, edge), (128, 128, 128), "the second fill covers the first edge");
+        // Levels on alone: a polygon of one fill draws whole, as before.
+        m.layer_mut(id).unwrap().stroke_levels = true;
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!(colour(&r, edge), (128, 128, 128));
+        m.layer_mut(id).unwrap().fill_outline_level = Some(1);
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!(colour(&r, edge), (0, 0, 0), "every outline over every fill");
+        assert_eq!(colour(&r, 60), (128, 128, 128));
+        let clean = approximations::take();
+        assert!(!clean.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)), "{clean:?}");
+        // Stacked fills at levels of their own: a red fill at level 2 over every outline at 1.
+        let red = rustgis_map::fills::FillLayer { color: Some(Rgba::rgb(255, 0, 0)), level: Some(2), ..Default::default() };
+        m.layer_mut(id).unwrap().fill_layers = vec![rustgis_map::fills::FillLayer { level: Some(0), ..Default::default() }, red];
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!(colour(&r, edge), (255, 0, 0), "the second's top fill over the first's outline");
+        // With room for one waiting, the second draws whole at once, said.
+        LEVEL_LIMIT.with(|c| c.set(Some(1)));
+        let r = render(&mut m, &view);
+        LEVEL_LIMIT.with(|c| c.set(None));
+        r.unwrap();
+        let notes = approximations::take();
+        assert!(notes.iter().any(|n| n.contains("1 of its features is drawn a feature at a time")), "{notes:?}");
     }
 
     #[test]

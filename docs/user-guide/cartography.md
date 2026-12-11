@@ -540,6 +540,21 @@ A gradient's `from` and `to` are places in the feature's box (`[across, down]`, 
 globe, patterns keep to the screen rather than the map as it turns). A layout legend draws
 them in the polygon's swatch, and the Layers and Symbology panes in its patch.
 
+Polygons draw in levels too: **Draw fills in levels** draws every feature's fills of one level
+before any of the next, so a fill at a higher level lies over every neighbour's lower ones, as
+QGIS's symbol levels draw them. A fill's level is its place in the stack (the bottom one 0) unless
+it is given one in its **Level** row. The outline is drawn with each feature's top fill, over it,
+unless **Outline level** gives it a level of its own: at level 1 over fills at 0, every polygon's
+outline lies over every neighbour's fill, so shared edges and overlapping polygons keep their
+outlines whole. A polygon with no stacked fills draws its fill at level 0. As for lines and
+points, a frame holds as many features waiting for their levels as the memory left allows. By
+command (`"level"` on a fill; `"outlineLevel"`, `null` for with the fills):
+
+```text
+layer.fillLayers={"layer":"Parcels","fills":[{"color":"#F2EBD9","level":0},{"color":"#8A6E4B","pattern":"hatch","angle":45,"level":2}]}
+layer.strokeLevels={"layer":"Parcels","on":true,"outlineLevel":1}
+```
+
 **Hatch only flagged polygons.** Use an overlay to hatch unreliable estimates while keeping
 the choropleth's colours visible.
 
@@ -1013,6 +1028,15 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Convert** (Labeling › Map Labeling, or Layers › right-click › **Convert To Annotation**) turns a
   layer's labels into an annotation layer: one point per label, carrying its
   text in a `TEXT` field, which you can then edit, move or delete like any other features.
+  Each point is where the map places the label in the current view (its other places and
+  callouts included, and its angle in `ANGLE`; one curved along a guide line is drawn straight
+  there), and the conversion says the scale. A label the
+  view doesn't place stays at its feature's label point; a label moved by hand stays where it was
+  put. A tilted view can't be converted from unless labels are paused.
+  While labels are paused, and with more features and vertices in the map's vector layers than the
+  free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
+  one not moved by hand is at its feature's label point, with its class's offset and guide,
+  and the conversion says so.
   The annotation layer is held in the labelled layer's system; for a layer in
   longitude/latitude, Web Mercator or another system in degrees, in the project's coordinate
   system when it has one (not a geocentric one). In a projected system a label's point is found in its own coordinates, where a map in that system draws it; a moved label that
@@ -1392,7 +1416,30 @@ distance changes nothing. A move that would put a part of the graphic where the 
 would leave it past 540° of longitude, what a graphic is kept within (where a whole turn is the
 same place, the graphic is first brought back by whole turns). On a world drawn once a move is also
 refused when it would leave a place on the edge of that world, or for a graphic that lies in more
-than one copy of it; a graphic that starts on the edge can still be moved inward. A graphics layer
-that isn't **Selectable** keeps its texts from being picked, moved or edited. Closing the
+than one copy of it; a graphic that starts on the edge can still be moved inward.
+
+Select a graphic of any shape but a text, with nothing else selected on the map, and with the
+Explore or Select tool drag it by the shape to move it: a preview shows where it will land, and it
+is one undo step. It is grabbed inside it (a closed shape) or on its outline, within 6 px (10 px for
+a point), whatever size it is drawn at; a line or a point is grabbed only on itself. A drag that
+starts anywhere else does what it does with that tool (it pans the map with Explore and draws a
+selection box with Select), and so does a drag with Shift or Ctrl held. A selected shape that fills
+the view takes every left-button drag that starts on it: pan then with the middle button. A touch
+never starts the drag, so on a phone a one-finger drag does what it did (it pans with Explore and
+draws a selection box with Select); neither does one while a plugin waits for a box. A move the map
+can't show (see above, or a drop where the map shows no place) is said in the status bar and leaves
+the shape. A shape on a hidden layer, or in a row the map doesn't draw (a filter, the time, the view
+clipping distance), isn't grabbed, and one held while it stops being drawn or selectable is let go;
+so is one held while the selection, the tool, the map or the project changes, or the window loses
+focus, or Esc is pressed, or the place held turns behind the globe (said in the status bar). On a
+projection that draws the world once, a shape across its edge isn't grabbed. On the globe the
+preview slides the shape across the screen; it lands where the move puts it, which can differ in
+size and outline. There a shape is grabbed and previewed by its places joined by straight edges,
+where the map bends a long edge along the globe; a line or a shape with a place behind the globe is
+grabbed on the stretches of it that the map shows (no edge is made across what is hidden), and one
+of them with such a place isn't grabbed inside. A picture is grabbed where the map draws it: the
+upright rectangle between two opposite corners of its extent, as the map draws it on a turned map,
+on the globe or in another projection, whatever it lands as. A graphics layer that isn't **Selectable**
+keeps its texts and shapes from being picked, moved or edited. Closing the
 pane keeps the text selected; double-clicking it or right-clicking it › **Edit Text…** opens the
 pane again. Text sizes go from 2 to 400 points, on the map as on a layout page.

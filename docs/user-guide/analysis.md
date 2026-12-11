@@ -32,6 +32,17 @@ cyan and are highlighted in the attribute table, and the selection is synced bot
 clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
 Features**, `select.layerFromSelection`).
 
+**Standalone tables.** `select.byAttributes` also takes a standalone table (the output of Summary
+Statistics, say) by name or id: `{"table": "pts_Statistics", "where": "MEAN_v > 5"}`, or the name as
+`"layer"` when no layer has it. It takes the same clause and modes (`new`, `add`, `remove`, `subset`)
+and is undone and redone like a layer's. Tools that read the table by name or id (Summary Statistics,
+XY Table To Point, the join table of Join Field) use only its selected rows, as they do a layer's:
+with nothing selected (a query that matches no row leaves nothing selected) they read every row.
+`select.clear` clears the selection. Deleting rows of the table (`edit.delete`) moves the selection
+with the rows that stay. A table's selection is kept in memory only, so a saved project opens with
+nothing selected, and a table takes no definition query (`layer.definitionQuery` says so); the attribute table view does
+not show a table's selection yet.
+
 ### The attribute table
 
 ++ctrl+t++ (or **Home › Selection › Attributes**) docks the active layer's table under the map.
@@ -531,6 +542,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Zonal Statistics | `zonalStats` | Analysis › Raster |
 | Tabulate Area | `tabulateArea` | Analysis › Raster |
 | Check DEM | `checkDem` | Analysis › Terrain |
+| Flowpath Characteristics | `flowpathCharacteristics` | Analysis › Terrain |
 | Texture Shading | `textureShading` | Analysis › Terrain |
 | Kernel Density | `kernelDensity` | Analysis › Density |
 
@@ -828,7 +840,11 @@ gp.run={"tool":"pointsAlongLines","params":{"input":"Rivers","distance":500,"uni
 **IDW Interpolation** works like the QGIS tool of the same name: every point weighs on every
 cell by 1/distanceᴾ, where P is the distance coefficient (2 by default). Lines and polygons
 contribute their vertices. Leave the extent empty to use the input's, or give it as
-`xmin,ymin,xmax,ymax`. `pixelSize` sets the cell size; when omitted it starts at 300 cells
+`xmin,ymin,xmax,ymax`, or as the name of a vector or raster layer on the map to make the raster
+over that layer's extent, as ArcGIS's Processing Extent does (Kriging too). The whole layer is
+used, not its selection or definition query; a layer held in another system has its box followed
+into the raster's, which can make it a little larger, and a layer read from its source as the map
+needs it is refused, since only the rows read so far are held. `pixelSize` sets the cell size; when omitted it starts at 300 cells
 across the extent and coarsens for large inputs. The result is a Float32 GeoTIFF layer. Features
 with no geometry, or whose field isn't a finite number, and coordinates that aren't finite numbers,
 are left out and said, once for each kind with its count (`dropped.feature`, `dropped.geometry`);
@@ -871,7 +887,7 @@ numeric `field`, then choose a `model`: **Spherical** (default), **Exponential**
 `neighbours` defaults to 12 (minimum 2, capped at 32). Optional `nugget`, `sill` and `range`
 override the defaults: zero nugget, the sample variance (1 for near-constant values), and a
 third of the extent's diagonal. `range`, `extent` and `pixelSize` are in the units of `crs`, or
-in degrees without it (see above). Points at the same location are averaged; multipoints
+in degrees without it (see above); an `extent` naming a layer is taken into them, as for IDW. Points at the same location are averaged; multipoints
 contribute their points, while lines and polygons contribute their bounding-box centres. At least
 two distinct locations with numeric values are needed. Features with no geometry or no numeric
 value, and coordinates that aren't finite numbers, are left out and said, as for IDW
@@ -972,6 +988,34 @@ field), empty ones included. Selections in both layers are honoured.
 gp.run={"tool":"split","params":{"input":"roads","split":"districts","field":"name"}}
 ```
 
+Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split cut polygons with the
+same boolean overlay as Clip, and put back a cut polygon's own vertices in the same way, within half
+a step of the overlay's grid (a step, for a feature of several polygons): the border a cut polygon
+shares with a neighbour the tool leaves whole is usually still the neighbour's, vertex for vertex.
+Where a part borders a polygon the tool writes too, it gets that polygon's vertices back as well,
+within a step: Update's input polygon those of the update polygons that cut it, Union's or
+Symmetrical Difference's those of the overlay polygons that cut it, and their overlay polygon,
+outside the input, those of the input polygons that overlap it; so an input polygon's parts and an
+overlay polygon's meet where those vertices are. The borders can still differ in places: where a
+mask's edge crosses the feature's, the crossing is as the overlay put it, on each part's own grid,
+and a vertex near it can come back on one side and not the other; and where both layers have
+vertices of their own along an edge between vertices they share, a part gets one layer's: Update's
+rest of an input polygon the update polygon's, which it writes whole, and Union's and Symmetrical
+Difference's parts their own. Where borders must match exactly, check them with a topology tool. A
+part whose vertices can't be put back is written as the overlay gave it, and the tool says, in one
+notice, of how many input (and overlay) features it wrote such a part (`changed.overlay-grid`).
+Union and Symmetrical Difference write an overlay polygon of one part that no input polygon
+overlaps as the layer has it, as Clip writes a feature it keeps whole.
+
+Clip, Erase, Intersect, Identity and Split cut lines with the same overlay: every line a mask or
+overlay polygon meets goes through it, even one wholly inside, and gets its own vertices back in the
+same way, within half a step on each axis, so an end it shares with another line still meets it. A
+vertex put back next to a polygon's edge can be up to that far on the other side of it: outside a
+mask whose inside is kept, inside an erase or overlay polygon whose outside is kept. A line's part
+in which putting its vertices back would leave a stretch with a single vertex is written as the
+overlay gave it, all its stretches, and the tool says of how many line features it did that
+(`changed.overlay-grid`).
+
 Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split leave out a
 feature of the clip, erase, overlay, update or split layer with no polygon, and say how many: one
 without geometry, a point or line in the polygon layer (as Minimum Bounding Geometry's flat hulls
@@ -1031,6 +1075,12 @@ that target (one at most for Largest overlap and Closest), and prefix joined fie
 (change `prefix` to override it). `keepAll` defaults to **Keep all**, leaving unmatched joined
 values null; choose **Keep only matching** to drop those targets. Selections in both layers are
 honoured.
+
+`fields` lists the join fields to add, in the order given, such as `["name"]` or `"name"` for
+one; left out or empty, every join field is added. When fields are listed, a field with a merge
+rule must be one of them. With an empty `prefix`, a joined field named like a target field gets a
+suffix (`scalerank_2`), so listing only the fields you need can also avoid those. In the Tools
+pane, use **Add field** under **Fields to Add**.
 
 In a one-to-one join, `merge` combines the values of all the matches instead of taking the
 first: a list such as `[{"field": "units", "rule": "sum"}, {"field": "name", "rule": "join",
@@ -1193,7 +1243,12 @@ polygons merged; records with no value form a feature of their own. A feature wi
 geometry, or a point or line in the polygon layer) is left out, with its values, and the tool says
 how many; if none has a polygon, it is an error. **Summarize Within**
 (`countPoints`) copies the polygons and adds `point_count`, the points inside each polygon or on
-its edge; a point where polygons overlap counts in each of them.
+its edge; a point where polygons overlap counts in each of them. It takes a polygon layer and a
+point layer, and refuses others (a layer with no geometry at all is taken, and meets nothing): to
+share numeric fields' sums out to zones by area, use Tabulate Intersection. A line or polygon in
+the point layer (read from a file of mixed geometries), or a feature with no geometry, is left
+out, with its values, and the tool says how many. A zone with no geometry, or a point or line,
+holds no point: it keeps a `point_count` of 0, and the tool says how many such zones there are.
 
 Both tools take `statistics` to add summary fields: the list Summary Statistics takes, with the
 same statistics, rules for text fields, empty values and output types (above), and `separator`
@@ -1722,6 +1777,12 @@ list syntax, and check the tool's own help for what a weight field left blank me
   held in it (Web Mercator past 85.05°), the layer stays in longitude/latitude, and a
   [`dropped.crs-name`](loss-codes.md#dropped.crs-name) notice says so; export it with a `crs` to
   write it in another system.
+- **Assign Projection Vector** is refused on a map layer: the layer reaches it in the working
+  system above, not in its own coordinates, so it would label the wrong numbers and move the
+  layer. Use [Define Projection](data-formats.md#define-projection) (`layer.defineProjection`),
+  which keeps the layer's own numbers and gives them the system. A file named by its path is
+  passed as it is, and runs as before. **Assign Projection Raster** runs as usual: a raster is
+  passed in its own system.
 - Tools that take several layers (a composite's bands, a mosaic's tiles) list them in order:
   **Add** picks a layer, and ▲ ▼ change its place (the order of the bands, for a composite). From
   the command line, name them separated by `;`: `"inputs":"red;green;blue"`. In the desktop app
@@ -1771,7 +1832,7 @@ click them on the map:
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
 | Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is the cell each point falls in by default; `heights: "bilinear"` (**Ground heights › Between cells (bilinear)** in the Workflows pane) reads it between the cells' centres instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
-| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction |
+| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing |
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
 | Neighborhood Explorer | What lies within a distance of a point, with sums of numeric fields |
@@ -2692,6 +2753,38 @@ counted. On a 1-second SRTM tile of the Quadrilátero Ferrífero, 82% of the ste
 of where SRTM and the Copernicus 30 m model differ by more than 10 m, and 88% of the spikes and
 pits; the clean ANADEM terrain model of the Serra do Brigadeiro has 16 steps per million cells, and
 no spikes or pits. On the desktop it runs in the background with progress and Cancel.
+
+## Flowpath characteristics
+
+**Flowpath Characteristics** (`flowpathCharacteristics`) measures the 10-85 and centroidal flowpaths of
+a layer of longest flowpaths, as HEC-HMS's Basin Characteristics defines them, from an elevation
+model. In the GeoLibre suite, fill the model's depressions (Fill Depressions), then run Longest
+Flowpath to make the lines. Give this tool that line layer (`flowpath`), the filled model (`input`,
+and its `band`) and, for the centroidal flowpath, the basins as polygons (`basins`).
+
+It writes a line layer with up to three rows for each flowpath, with `source` (the flowpath's row,
+from 1), `kind`, `LENGTH` in metres, `UP_ELEV` and `DN_ELEV` (the heights at the upstream and
+downstream ends of the row) and `AVG_SLOPE`, the fall over the length in percent. The rows are
+`longest` (the whole flowpath), `10-85` (from 10% to 85% of its length, measured from the outlet)
+and, with `basins`, `centroidal` (from the outlet to the point on the flowpath nearest the centroid
+of the basin that holds the flowpath's midpoint). The names and units follow the Python in
+[#3084](https://github.com/opengeos/RustGIS/issues/3084).
+
+Each flowpath is turned to run from its outlet, its end with the lower height, and measured along
+the line on the WGS 84 ellipsoid, so a length in metres doesn't depend on the line's or the model's
+coordinate system (a length measured in a projected plane differs by the projection's scale).
+Heights are those of the cell under each vertex, read as metres and interpolated along the line
+between vertices; the model is not resampled. The basin's centroid is taken in longitude and
+latitude, which is close for a basin well under a few degrees wide, and the nearest point on the
+flowpath is found on the ellipsoid, along each segment's geodesic.
+
+What can't be measured is left out and counted: a feature that isn't one line of two or more
+points, one wider than 180° of longitude, with no length, with fewer than two points on the model,
+or as high at both ends; a segment whose height is off the model or no-data; a flowpath in no
+basin, in a basin wider than 180° of longitude, or whose nearest point to the centroid is the outlet. A basin with no geometry, or with a coordinate that isn't a number, is left out and counted; heights read from an overview of the model, or interpolated at a row's end across no-data cells, are said as approximations. The tool says when a segment doesn't
+fall toward its outlet (a model whose depressions aren't filled), and refuses when nothing could be
+measured. Only the selected features are measured when some are selected. On the desktop it runs in
+the background with progress and Cancel.
 
 ## Texture shading
 

@@ -2317,7 +2317,9 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
 /// the coordinate system of the `.prj` beside it. Whatever goes wrong (no `.prj`, one that can't
 /// be used, a world file that can't be read, or one that places it nowhere it can be drawn), the
 /// picture still opens as the scan it was, and a notice says why. A GeoTIFF keeps its own tags,
-/// and says so when the world file places it differently.
+/// and says so when the world file places it differently. A world file the run's guard refuses,
+/// or a `.prj` it refuses that placing the picture consults, is the error instead: the read
+/// stops, saying why ([`crate::open_guard::check`]).
 pub fn apply_world_file(path: &Path, mut r: Raster) -> Result<Raster> {
     let Some((found, read)) = world::beside(path) else { return Ok(r) };
     let name = found.file_name().map_or_else(|| found.display().to_string(), |n| n.to_string_lossy().into_owned());
@@ -2873,13 +2875,15 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
 }
 
 /// An ASCII grid at `path`, with an explicit CRS in preference to the `.prj` next to it.
-fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>, given: Option<&str>) -> Result<Raster> {
+pub(crate) fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>, given: Option<&str>) -> Result<Raster> {
     let mut set_aside = None;
     let (crs, note) = match given.map(str::trim).filter(|c| !c.is_empty()) {
         Some(system) => {
             let (crs, note) = ascii_crs(system)?;
             // A readable `.prj` naming another system is set aside for the one given: said.
             set_aside = match sidecar_crs(path) {
+                // One the run's guard refuses stops the read, a system given or not (#4005).
+                Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => return Err(DataError::Io(e)),
                 Ok((Some(prj), _)) if prj != crs => {
                     Some(format!("the .prj file's coordinate system ({}) is set aside for the one given ({})", prj.label(), crs.label()))
                 }
@@ -2981,15 +2985,21 @@ fn prj_path(path: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// The text of the `.prj` next to a file (`None` when there's none, or it's too large to be one).
+/// One the run's guard refuses is the error ([`crate::open_guard::check`]), whatever its size.
 pub fn read_prj(path: &Path) -> Result<Option<String>> {
     prj_path(path).map_or(Ok(None), |prj| Ok(read_prj_file(&prj)?))
 }
 
 /// The text of the `.prj` at `prj` (`None` when it isn't a file, or it's too large to be one).
-/// One the run's guard refuses is that error ([`crate::open_guard::check`]), not none.
+/// One the run's guard refuses is that error ([`crate::open_guard::check`]), not none, whatever its
+/// size.
 pub(crate) fn read_prj_file(prj: &Path) -> std::io::Result<Option<String>> {
     let Ok(meta) = std::fs::metadata(prj) else { return Ok(None) };
-    if !meta.is_file() || meta.len() > 1 << 20 {
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    crate::open_guard::check(prj)?;
+    if meta.len() > 1 << 20 {
         return Ok(None);
     }
     match crate::provenance::read_to_string(prj) {

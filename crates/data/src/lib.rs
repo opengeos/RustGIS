@@ -414,6 +414,9 @@ impl Piece {
     /// allocator's header and rounding); 0 once nothing holds it.
     pub fn measure(&self, block: impl Fn(usize) -> usize) -> usize {
         let Some(held) = self.held.upgrade() else { return 0 };
+        if let Some(col) = held.downcast_ref::<columns::Col>() {
+            return col.measured(&block);
+        }
         if let Some(values) = held.downcast_ref::<Vec<Value>>() {
             return measured(values, &block);
         }
@@ -787,7 +790,7 @@ impl Dataset {
     /// whole says them (#2032 C2f-4b). One pass, each place converted to be checked and none kept,
     /// looking at Cancel every 256 features; nothing while its coordinates are longitude/latitude
     /// or its system can't be converted (the map says that).
-    pub fn kept_unplaced_notes(&self) -> std::result::Result<Vec<String>, String> {
+    pub fn kept_unplaced_notes(&self) -> std::result::Result<Vec<loss::Note>, String> {
         // A count, none kept: not a missing grid's loss ([`raster::Reprojection::unnoted`]).
         let Ok(to) = self.lonlat_conversion().map(raster::Reprojection::unnoted) else { return Ok(Vec::new()) };
         if to.is_identity() {
@@ -1319,12 +1322,10 @@ impl ReadPlaces {
         }
     }
 
-    pub(crate) fn notes(&self, crs: raster::Crs) -> impl Iterator<Item = String> {
-        io::kept_unplaced_note("features", self.unplaced, self.placed == 0, crs).into_iter().chain(io::beyond_lonlat_note(
-            "features",
-            self.beyond,
-            crs,
-        ))
+    pub(crate) fn notes(&self, crs: raster::Crs) -> impl Iterator<Item = loss::Note> {
+        io::kept_unplaced_note("features", self.unplaced, self.placed == 0, crs)
+            .into_iter()
+            .chain(io::beyond_lonlat_note("features", self.beyond, crs).map(loss::Note::from))
     }
 }
 

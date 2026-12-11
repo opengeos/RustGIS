@@ -149,6 +149,8 @@ mod spectralui;
 mod splitwindow;
 mod sqlbox;
 mod sqlpane;
+#[cfg(not(target_arch = "wasm32"))]
+mod stacformula;
 mod stacui;
 mod table;
 mod textform;
@@ -4673,6 +4675,10 @@ impl RustGisApp {
         layoutview::follow_project(self);
         if r.is_ok() && matches!(id, "edit.undo" | "edit.redo") {
             crate::vertexedit::choose(self, None);
+            // What is held while history is undone (a shape, a text, a label) is no longer what was
+            // grabbed. (An undo run by a relay, a plugin or a script ends it where those run.)
+            self.map.cancel_graphic_drags();
+            self.map.cancel_label_drag();
             if let Some(before) = steps_before
                 && task_steps(self).is_none_or(|now| now != before)
             {
@@ -7343,8 +7349,11 @@ impl RustGisApp {
             }
             // How the bytes are read, as `layer.addData` takes it (a command asking by
             // address, such as a plugin's: the dialog gives none of these).
-            // "fields": a Parquet table's columns read (#3539); "scaled": a raster's values as stored.
-            for k in ["x", "y", "wkt", "crs", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields", "scaled"] {
+            // "fields": a Parquet table's columns read (#3539); "columns": a GeoParquet's nested
+            // columns (#3889); "scaled": a raster's values as stored.
+            for k in
+                ["x", "y", "wkt", "crs", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields", "columns", "scaled"]
+            {
                 if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                     q[k] = v.clone();
                 }
@@ -8526,7 +8535,7 @@ impl RustGisApp {
                 let state = self.session.state();
                 panes::without_class_color_preview(self, true, |app| relay.poll(&mut app.session));
                 if self.session.state() != state {
-                    self.map.cancel_label_drag();
+                    self.map.cancel_edit_drags();
                 }
                 if let Some(ahead) = relay.take_archive_read() {
                     readjob::admitted(self, ahead, relay);
@@ -8542,7 +8551,7 @@ impl RustGisApp {
             let state = self.session.state();
             if panes::without_class_color_preview(self, true, |app| app.session.poll_plugin_sessions()) > 0 && self.session.state() != state
             {
-                self.map.cancel_label_drag();
+                self.map.cancel_edit_drags();
             }
             // A program that exits without a last line (something it left running holds its output
             // open) wakes nothing: while one runs, the app looks at least once a second.
@@ -8555,10 +8564,12 @@ impl RustGisApp {
                     let ctx = ctx.clone();
                     bridge.set_wake(Box::new(move || ctx.request_repaint()));
                 }
-                // A script may replace the features a label move is for: it ends the move.
+                // A script may replace the features a label move or a shape drag is for: one that changed
+                // the project ends them; one that only read leaves them alone.
+                let state = self.session.state();
                 let ran = panes::without_class_color_preview(self, true, |app| bridge.poll(&mut app.session));
-                if ran.is_some() {
-                    self.map.cancel_label_drag();
+                if ran.is_some() && self.session.state() != state {
+                    self.map.cancel_edit_drags();
                 }
                 match ran {
                     Some(o) if o.success => self.session.notify(tl!("File bridge: the script ran").to_string(), false),
@@ -9082,6 +9093,9 @@ impl RustGisApp {
         // Text typed into a text graphic's field the Format pane no longer shows.
         graphicformat::save_draft(self);
         dialogs::show(self, &ctx);
+        // The Custom formula dialog of a STAC card: its own window, open while its listing is.
+        #[cfg(not(target_arch = "wasm32"))]
+        stacformula::dialog(self, &ctx);
         layerchooser::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {
             analysispane::script_details(self, &ctx);
@@ -11067,9 +11081,12 @@ mod record_tests {
         assert!(app.session.map().layer_by_name("Cancelled sheet").is_none());
         // A page drawn already when Cancel comes isn't added either.
         app.run("ui.addUrl", json!({"url": "https://cancel.invalid/late.pdf", "name": "Late sheet"})).unwrap();
+        // Held again while the page is looked at, so its thread can't draw it and have this same poll take it.
+        let reading = crate::WINDOW_TURN.lock().unwrap_or_else(|e| e.into_inner());
         held.lock().unwrap().pop().unwrap()(Ok(late));
         app.poll_data_downloads();
-        assert_eq!(app.ui.page_reads.len(), 1);
+        assert_eq!(app.ui.page_reads.len(), 1, "drawn off the frame");
+        drop(reading);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.ui.page_reads.first().is_some_and(|(_, slot, _)| slot.lock().unwrap().is_none()) {
             assert!(std::time::Instant::now() < deadline, "the page wasn't drawn");

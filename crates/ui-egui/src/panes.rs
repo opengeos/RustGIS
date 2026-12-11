@@ -112,9 +112,15 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         });
         app.ui.pane_rects[1] = Some(pane.response.rect);
     }
-    // Here rather than in the Symbology and Labeling panes, so a drag still finishes if the pane
-    // closes meanwhile; and after the panes, so a change the picker reports as the pointer is let
-    // go joins the drag instead of running a command of its own.
+    finish_drags(app, ui);
+}
+
+/// Ends the colour and label-size drags whose pointer is let go. Here rather than in the Symbology
+/// and Labeling panes, so a drag still finishes if the pane closes meanwhile; and after the panes,
+/// so a change the picker reports as the pointer is let go joins the drag instead of running a
+/// command of its own. A pane in a system window of its own calls this after it too (#4084): each
+/// drag is ended with the input of the window it began in.
+pub(crate) fn finish_drags(app: &mut RustGisApp, ui: &Ui) {
     finish_class_color_drag(app, ui);
     crate::labelpane::finish_color_drag(app, ui);
     crate::ribbon::finish_label_size_drag(app, ui);
@@ -633,6 +639,8 @@ pub struct Stack<'a> {
     pub strokes: &'a [LineStroke],
     pub fills: &'a [FillLayer],
     pub levels: bool,
+    /// A polygon layer's outline level ([`Layer::fill_outline_level`]).
+    pub outline: Option<u8>,
 }
 
 impl<'a> Stack<'a> {
@@ -646,6 +654,7 @@ impl<'a> Stack<'a> {
             strokes: if strokes.is_empty() { &l.line_strokes } else { strokes },
             fills: if fills.is_empty() { &l.fill_layers } else { fills },
             levels: l.stroke_levels,
+            outline: l.fill_outline_level,
         }
     }
 }
@@ -752,7 +761,10 @@ fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Optio
             let k = k.unwrap_or(1.0).min(half / strokes_reach(stack.strokes, s));
             strokes_preview(&p.with_clip_rect(r), (r.min.x + 2.0, r.max.x - 2.0), r.center().y, stack.strokes, s, stack.levels, k);
         }
-        GeometryType::Polygon if !stack.fills.is_empty() => crate::fill_editor::preview(p, r.shrink(2.0), stack.fills, s),
+        GeometryType::Polygon if !stack.fills.is_empty() => {
+            let (shown, under) = crate::fill_editor::in_levels(stack.fills, stack.levels, stack.outline);
+            crate::fill_editor::preview(p, r.shrink(2.0), &shown, under, s)
+        }
         GeometryType::Point => {
             // At most 14 points tall (less in a shorter patch), as far as its shape and half its
             // outline reach (a star's top point past its size). A shape is cut to the patch, as the
@@ -4638,7 +4650,11 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
             None => {
                 let mut v = cur;
+                let plugin_param = plugin_tool.then(|| rustgis_engine::plugins::tools::path_param(spec.id, p.name)).flatten();
+                let saves = matches!(p.kind, ParamKind::SaveFile { .. })
+                    || plugin_param.as_ref().is_some_and(|d| d.mode == rustgis_engine::plugins::manifest::FileMode::Save);
                 let hint = match p.kind {
+                    _ if plugin_param.as_ref().is_some_and(|d| d.kind == "folder") => tl!("folder path"),
                     ParamKind::Number => tl!("number"),
                     ParamKind::Path => tl!("file path"),
                     ParamKind::SaveFile { .. } if cfg!(target_arch = "wasm32") => tl!("File name"),
@@ -4654,8 +4670,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     // One row: the path box takes what the button leaves.
                     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
                     ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        browse =
-                            ui.button(if matches!(p.kind, ParamKind::SaveFile { .. }) { tl!("Save As") } else { tl!("Browse") }).clicked();
+                        browse = ui.button(if saves { tl!("Save As") } else { tl!("Browse") }).clicked();
                         ui.add(egui::TextEdit::singleline(&mut v).hint_text(hint).desired_width(f32::INFINITY))
                             .on_hover_text(tl!(p.label))
                             .changed()
@@ -4694,7 +4709,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             #[cfg(target_arch = "wasm32")]
             let _ = ext;
         } else {
-            browse_file(app, spec.id, param);
+            browse_file(app, spec.id, param, tl!(p.label));
         }
     }
     ui.add_space(8.0);
@@ -4854,10 +4869,52 @@ fn run_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
-/// Picks a file for a tool's file parameter: its path on the desktop, and in the browser, which
-/// has no paths, the file itself (it arrives in [`received_file`]).
-fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str) {
-    let exts = rustgis_engine::plugins::tools::file_extensions(tool, param);
+/// The name Save As starts with: what's typed, else the plugin's suggestion.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_name(typed: Option<&String>, default: Option<&str>, exts: &[&str]) -> String {
+    // A pick leaves the whole path in the box; the dialog takes only a name.
+    let typed = typed.and_then(|v| std::path::Path::new(v.trim()).file_name()).and_then(|n| n.to_str());
+    typed.map(str::to_string).unwrap_or_else(|| match default {
+        Some(name) => name.to_string(),
+        None => exts.first().map_or_else(|| "output".to_string(), |e| format!("output.{e}")),
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn save_as_starts_with_a_file_name() {
+    let typed = |t: &str| save_name(Some(&t.to_string()), Some("result.gpkg"), &["gpkg"]);
+    // A box a pick filled holds the whole path; the dialog takes a name.
+    let picked = std::env::temp_dir().join("out.gpkg").display().to_string();
+    assert_eq!(typed(&picked), "out.gpkg");
+    assert_eq!(typed("mine.gpkg"), "mine.gpkg");
+    assert_eq!(typed("  "), "result.gpkg");
+    assert_eq!(save_name(None, None, &["gpkg"]), "output.gpkg");
+    assert_eq!(save_name(None, None, &[]), "output");
+}
+
+/// Picks what a tool's path parameter names: its path on the desktop, and in the browser, which
+/// has no paths, the file itself (it arrives in [`received_file`]). A plugin's folder or file to
+/// write opens the folder or Save As picker; only process plugins have those, so desktop only.
+fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, label: &str) {
+    let decl = rustgis_engine::plugins::tools::path_param(tool, param);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(d) = decl.as_ref().filter(|d| d.kind == "folder" || d.mode == rustgis_engine::plugins::manifest::FileMode::Save) {
+        let picked = if d.kind == "folder" {
+            crate::dialogs::pick_folder()
+        } else {
+            let exts: Vec<&str> = d.extensions.iter().map(String::as_str).collect();
+            let name = save_name(app.gp.values.get(param), d.default.as_ref().and_then(Value::as_str), &exts);
+            crate::dialogs::pick_save(&name, &exts, label)
+        };
+        if let Some(path) = picked {
+            app.gp.values.insert(param, path);
+        }
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = label;
+    let exts = decl.map(|d| d.extensions).unwrap_or_default();
     if let Some(open) = &app.services.open_async {
         app.gp.pending_file = Some((tool, param));
         open(&format!("{}{}", crate::TOOL_FILE_PURPOSE, exts.join(",")));
@@ -6078,6 +6135,8 @@ pub(crate) struct ClassColorDrag {
     preview: rustgis_engine::map::Rgba,
     params: Value,
     before: ClassColorBefore,
+    /// The window the drag is in, whose input says when it is let go (#4084).
+    viewport: egui::ViewportId,
 }
 
 impl ClassColorDrag {
@@ -6225,9 +6284,8 @@ pub(crate) fn without_class_color_preview<T>(app: &mut RustGisApp, keep_after_ch
 }
 
 fn finish_class_color_drag(app: &mut RustGisApp, ui: &Ui) {
-    // Still dragging: the pointer is down and the window has focus (a release outside a window
-    // that lost focus may never arrive).
-    if ui.input(|i| i.pointer.primary_down() && i.focused) {
+    let Some(viewport) = app.class_color_drag.as_ref().map(|d| d.viewport) else { return };
+    if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
     let Some(drag) = app.class_color_drag.take() else {
@@ -6477,6 +6535,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                                 preview: color,
                                 params,
                                 before,
+                                viewport: ui.ctx().viewport_id(),
                             });
                         } else {
                             run_class_style(app, params);
@@ -8963,6 +9022,7 @@ fn raster_class_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, rl: &rustgis_
                                     preview: color,
                                     params,
                                     before,
+                                    viewport: ui.ctx().viewport_id(),
                                 });
                             } else {
                                 run_class_style(app, params);
@@ -9183,7 +9243,7 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
         }
         let input_label = ui.label(tl!("Color"));
         let mut c = egui::Color32::from_rgb(rock.color.r(), rock.color.g(), rock.color.b());
-        let resp = crate::widgets::color_button(ui, &mut c).labelled_by(input_label.id);
+        let resp = crate::widgets::opaque_color_button(ui, &mut c).labelled_by(input_label.id);
         if resp.changed() {
             crate::widgets::one_step_per_press(app, &resp);
             send(app, json!({"color": rustgis_engine::map::Rgba::rgb(c.r(), c.g(), c.b()).hex()}));
@@ -9726,6 +9786,57 @@ pub(crate) fn layout_menu(app: &mut RustGisApp, ui: &mut Ui, n: &str) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Rock is stored as opaque RGB: its real picker must not expose an alpha control whose
+    /// premultiplied channels would turn black at zero. RGB edits still use the command/Undo path.
+    #[test]
+    fn the_rock_colour_picker_is_opaque_and_rgb_edits_are_undoable() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_engine::map::Rgba;
+
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"));
+        // The pane's controls send the active layer's light (#3919).
+        app.session.active_layer = Some(id);
+        let original = Rgba::rgb(120, 130, 140);
+        app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "rock": {"color": original.hex()}})).unwrap();
+        let rock = move |app: &RustGisApp| match app.session.map().layer(id).unwrap().raster.as_ref().unwrap().style.renderer {
+            RasterRenderer::ShadedRelief { rock: Some(rock), .. } => rock,
+            ref other => panic!("expected rock relief, got {other:?}"),
+        };
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 500.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                rock_on_slopes(app, ui, id, Some(rock(app)));
+            },
+            app,
+        );
+        h.run_steps(3);
+        assert_eq!(rock(h.state()).color, original, "showing the control keeps its RGB");
+        assert_eq!(h.query_all_by_role(Role::SpinButton).count(), 2, "the two slope fields");
+        h.get_by_role(Role::ColorWell).click();
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_role(Role::SpinButton).count(), 5, "two slopes plus RGB, with no opacity field");
+        let before = h.state().session.undo_depth();
+        let (node, tree) = h.query_all_by_role(Role::SpinButton).nth(2).unwrap().accesskit_node().locate();
+        h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target_tree: tree,
+            target_node: node,
+            data: Some(ActionData::NumericValue(210.0)),
+        }));
+        h.run_steps(3);
+        let edited = Rgba::rgb(210, 130, 140);
+        assert_eq!(rock(h.state()).color, edited);
+        assert_eq!(h.state().session.undo_depth(), before + 1);
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        assert_eq!(rock(h.state()).color, original);
+        h.state_mut().run("edit.redo", Value::Null).unwrap();
+        assert_eq!(rock(h.state()).color, edited);
+    }
 
     /// A light picker sends a colour only when the colour shown changes: a hue moved on a grey (the
     /// RGB unchanged) or black picked over the darkest grey it is sent as sends nothing, so leaves
@@ -10311,6 +10422,7 @@ pub(crate) mod tests {
         }
         app.session.active_layer = app.session.map().layer_by_name("Countries").map(|l| l.id);
         let dots = |marker| FillLayer {
+            level: None,
             color: None,
             pattern: FillPattern::Dots {
                 marker,
@@ -10449,6 +10561,56 @@ pub(crate) mod tests {
         assert!(slot.is_poisoned());
         assert_eq!(take(&slot), Some(7));
         assert_eq!(take(&slot), None, "taken once");
+    }
+
+    /// A process plugin's folder and Save As parameters open their pickers; a `save` default
+    /// only names the picker's file, and a cancelled picker changes nothing (#3382).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_plugin_tool_picks_a_folder_and_a_file_to_write() {
+        use egui_kittest::kittest::Queryable;
+        // The plugin is loaded for the whole process: in its own, so that a test counting the
+        // tools doesn't see it come in between reads.
+        if crate::isolate_account_test("panes::tests::a_plugin_tool_picks_a_folder_and_a_file_to_write") {
+            return;
+        }
+        use rustgis_engine::plugins;
+        let dir = tempfile::tempdir().unwrap();
+        let mut m: Value = serde_json::from_str(&plugins::testing::process_manifest("pick-paths", &["files"], &["prog".into()])).unwrap();
+        m["tools"] = json!([{"id": "c", "name": "Convert", "params": [
+            {"name": "models", "label": "Models", "kind": "folder"},
+            {"name": "out", "label": "Out", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg"},
+        ]}]);
+        std::fs::write(dir.path().join("plugin.json"), m.to_string()).unwrap();
+        plugins::load(plugins::Package::from_dir(dir.path()).unwrap(), "test").unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.gp.open", json!({"tool": "plugin:pick-paths/c"})).unwrap();
+        assert_eq!(app.gp.values.get("out"), None, "a save default is not a value");
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 800.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let t = Tokens::get(ui.ctx());
+                geoprocessing(app, ui, &t);
+            },
+            app,
+        );
+        h.run_steps(3);
+        // Cancelled, then answered.
+        h.get_by_label("Save As").click();
+        h.run_steps(3);
+        assert_eq!(h.state().gp.values.get("out"), None);
+        for (button, name, path) in [("Browse", "models", "/models"), ("Save As", "out", "/out.gpkg")] {
+            crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.to_string()));
+            h.get_by_label(button).click();
+            h.run_steps(3);
+            assert_eq!(h.state().gp.values.get(name).map(String::as_str), Some(path));
+        }
+        plugins::unload("pick-paths");
     }
 
     /// Run starts a built-in tool on a thread of its own: the pane shows it running, with Cancel,
@@ -13455,6 +13617,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "12345", "color": "#FF0000FF"}),
             before: ClassColorBefore::Raster(before_color.clone()),
+            viewport: egui::ViewportId::ROOT,
         });
         // Run an intervening label edit mid-drag: its undo snapshot must record `orig_color`, not
         // `preview_color`, and the drag stays alive for release.
@@ -13516,6 +13679,7 @@ mod install_completion_tests {
             preview: v_preview,
             params: json!({"layer": vid, "value": "a", "color": "#00AA00FF"}),
             before: ClassColorBefore::Vector { renderer: Box::new(v_before_renderer), fill: Some(v_orig_fill) },
+            viewport: egui::ViewportId::ROOT,
         });
         h.state_mut().run("layer.classStyle", json!({"layer": vid, "value": "b", "label": "Mid-drag vector"})).unwrap();
         h.step();
@@ -13569,6 +13733,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "12345", "color": "#0000FFFF"}),
             before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
         });
         h.state_mut().session.project.active_map = 1;
         h.step();
@@ -13643,6 +13808,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "1", "color": committed_color.hex8()}),
             before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
         });
 
         let color_of_1 = |app: &RustGisApp| -> Rgba {
@@ -13751,6 +13917,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "1", "color": "#FF0000FF"}),
             before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
         });
 
         let mut h = egui_kittest::Harness::builder().with_size(vec2(200.0, 200.0)).build_ui_state(
@@ -13841,6 +14008,7 @@ mod install_completion_tests {
             preview,
             params: json!({"layer": id, "index": 0, "color": "#FF0000FF"}),
             before: ClassColorBefore::Raster(before),
+            viewport: egui::ViewportId::ROOT,
         });
         h.state_mut().run("layer.classStyle", json!({"layer": id, "index": 1, "label": "Mid"})).unwrap();
         assert!(h.state().class_color_drag.is_some(), "label-only edit on same band keeps Classify colour drag alive");
