@@ -356,3 +356,20 @@ fn converting_asks_for_no_tiles() {
     crate::render::rustgis_tiles::cache::wait(std::time::Duration::from_secs(5));
     assert_eq!(*ASKED.lock().unwrap(), Vec::<String>::new());
 }
+
+#[test]
+fn with_more_features_than_memory_draws_labels_stay_at_their_points() {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Cities", "offset": [12, -8]})).unwrap();
+    crate::cmd::labels::PLACE_LIMIT.set(Some(0));
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    crate::cmd::labels::PLACE_LIMIT.set(None);
+    assert!(said(&s, mark, "too many features to place"));
+    assert!(!said(&s, mark, "placed at 1:") && !said(&s, mark, "weren't placed"));
+    let ds = |name: &str| {
+        s.map().layer_by_name(name).unwrap().dataset.features.rows().map(|f| f.geometry().unwrap().label_point()).collect::<Vec<_>>()
+    };
+    assert_eq!(ds("Cities Annotation"), ds("Cities"));
+    assert_eq!(s.map().layer_by_name("Cities Annotation").unwrap().labels.default.offset, [12.0, -8.0]);
+}

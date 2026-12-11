@@ -94,6 +94,25 @@ fn refused_tilted(s: &Session) -> bool {
     s.map().camera.pitch != 0.0 && !s.map().label_display.paused
 }
 
+/// What drawing the frame that places labels holds for each feature, at its peak (measured
+/// for points, debug), and how many features are placed on any computer.
+const PLACE_BYTES: u64 = 750;
+const PLACE_FLOOR: usize = 100_000;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLACE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the frame placing layer `l`'s labels would draw more features than there is memory for.
+fn too_many_to_place(s: &Session, l: &rustgis_map::Layer) -> bool {
+    let limit = rustgis_data::memory::planned(PLACE_FLOOR, usize::MAX, PLACE_BYTES);
+    #[cfg(test)]
+    let limit = PLACE_LIMIT.get().unwrap_or(limit);
+    let others = s.map().layers.iter().filter(|o| o.id != l.id && o.visible && o.raster.is_none());
+    l.dataset.features.len() + others.map(|o| o.dataset.features.len()).sum::<usize>() > limit
+}
+
 fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let layer = s.map().layer(s.layer_id(p)?).ok_or("no such layer")?;
     // With no labels, or a view it refuses, the command can report that immediately.
@@ -1213,10 +1232,11 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
 /// runs on the app's thread, as it adds the annotation layer and turns the layer's labels off in
 /// one undoable step.
 ///
-/// It places the labels first, drawing one frame of the whole map on a copy, at the command's view
-/// size and with the layer's labels on. That stays on the app's thread too: the points have to
-/// match the map the undoable step changes. Its cost grows with all the map draws, not only this
-/// layer (some 75 ms for 20,000 points, debug), and it has no Cancel within it.
+/// It places the labels first, drawing one frame of the map's vector layers on a copy (no rasters
+/// or tiles), at the command's view size and with the layer's labels on, unless they hold more
+/// features than there is memory to draw, when each label is left at its feature's label point. That stays on the app's thread too: the points have to
+/// match the map the undoable step changes. Its cost grows with all those layers, not only this
+/// one (some 75 ms for 20,000 points, debug), and it has no Cancel within it.
 fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let scale = s.map().scale();
@@ -1257,7 +1277,10 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         return Err("the layer has no label field".into());
     }
     let classes = !l.labels.classes.is_empty();
-    let sites = if paused { Default::default() } else { placed_sites(s, l)? };
+    // Not placed paused, or with more to draw than there is memory for: then at label points.
+    let too_many = !paused && too_many_to_place(s, l);
+    let placing = !paused && !too_many;
+    let sites = if placing { placed_sites(s, l)? } else { Default::default() };
     // Labels the view didn't place, left at their feature's label point.
     let mut not_placed = 0usize;
     let rows = l.visible_rows();
@@ -1392,7 +1415,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                 Some((_, None)) => (None, at),
                 None => {
                     let placed = site.and_then(|site| site.at).and_then(|c| put_at([c.x, c.y]));
-                    not_placed += usize::from(site.is_none() && !along_line && !paused);
+                    not_placed += usize::from(site.is_none() && !along_line && placing);
                     (None, placed.unwrap_or(at))
                 }
             };
@@ -1476,6 +1499,11 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
             "{name}: the map's labels are paused, so each label not moved by hand is at its feature's label point and the classes keep their offset",
             [("name", ds.name.clone().into())],
         )
+    } else if too_many {
+        NoticeText::format(
+            "{name}: too many features to place their labels in the free memory, so each label not moved by hand is at its feature's label point and the classes keep their offset; filter the layers, then convert again, to place them",
+            [("name", ds.name.clone().into())],
+        )
     } else {
         NoticeText::format(
             "{name}: labels placed at 1:{scale}, as in a {w} × {h} view",
@@ -1506,7 +1534,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         c.stack = false;
         c.min_size = None;
         // The places read already include it. Paused, none were read, so it stays.
-        if !paused {
+        if placing {
             c.offset = [0.0; 2];
             // Nor curved along its guide again from there.
             c.guide = None;
