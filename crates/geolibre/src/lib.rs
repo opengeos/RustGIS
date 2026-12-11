@@ -258,13 +258,13 @@ enum Misread {
     Raster,
 }
 
-/// The runner (GeoLibre 1.8.x) guesses the type of a parameter its tool doesn't declare from the
-/// name and description, and gets these wrong (#4063, #4244): a name that is `destination` or
-/// starts with `out_` or `output_`, or a description that says "output file", makes an output
-/// file; the word "raster" in a description makes an input raster; and `composite`'s description
-/// has neither word, so it stays text. Each is corrected only while the manifest still gives that
-/// guess (`role` and `data` are its `io_role` and `data_kind`), so a runner that declares another
-/// type wins.
+/// The runner guesses the type of a parameter its tool doesn't declare from the name and
+/// description (whitebox-wasm's `infer_param_schema`), and gets these wrong. In 1.8.1's manifests
+/// (#4063), `output_mode` is an output file, `maintain_dimensions` an input raster (its description
+/// says "raster") and `composite` text. In 1.8.3's (#4244), the parameters below are output files:
+/// most are named `destination`, `out_…` or `output_…`. Each is corrected only while the manifest
+/// still gives that guess (`role` and `data` are its `io_role` and `data_kind`), so a runner that
+/// declares another type wins.
 fn misread(id: &str, name: &str, role: Option<&str>, data: Option<&str>) -> Option<Misread> {
     match (id, name, role, data) {
         ("panchromatic_sharpening", "output_mode", Some("output"), _) => Some(Misread::Choice(&["packed", "bands"])),

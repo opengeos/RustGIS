@@ -437,17 +437,22 @@ fn output_named_parameters_get_their_types() {
     let field = |m: &Value, name: &str| spec_of(m).unwrap().0.params.iter().find(|p| p.name == name).map(|p| p.kind);
     let outputs = |m: &Value| spec_of(m).unwrap().1.params.iter().filter(|p| p.role == Role::Output).count();
     for (id, name, data, kind, value, arg) in cases {
-        let param = json!({"name": name, "io_role": "output", "data_kind": data, "required": false, "schema": {"kind": "output"}});
+        // The issue reports these three as required: the field keeps the manifest's flag.
+        let required = matches!(name, "out_min" | "out_max" | "destination");
+        let param = json!({"name": name, "io_role": "output", "data_kind": data, "required": required, "schema": {"kind": "output"}});
         let guessed = manifest(id, param.clone());
         // A field of its real kind, and one output (the tool's own) instead of two.
         assert_eq!(field(&guessed, name), Some(kind), "{id}.{name}");
         assert_eq!(outputs(&guessed), 1, "{id}.{name}");
-        // The value reaches the runner, in place of a scratch file's path.
         let (spec, meta) = spec_of(&guessed).unwrap();
+        assert_eq!(spec.params.iter().find(|p| p.name == name).map(|p| p.required), Some(required), "{id}.{name}");
+        // The value reaches the runner, in place of a scratch file's path.
         let j = prepare_with(&spec, &meta, &f, &json!({ name: value })).unwrap();
         let given = j.argv("/work").into_iter().filter(|a| a.starts_with(&format!("--{name}="))).collect::<Vec<_>>();
         assert_eq!(given, [arg], "{id}.{name}");
-        assert_eq!(j.outputs.len(), 1, "{id}.{name}");
+        // The one layer takes the tool's name, with no " output" suffix for a second output.
+        let names = j.outputs.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, [label_of(id)], "{id}.{name}");
 
         // A runner that declares the parameter as text is read as it says.
         let declared = manifest(id, json!({"name": name, "data_kind": "string", "schema": {"kind": "string"}}));
