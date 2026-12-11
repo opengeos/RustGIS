@@ -676,15 +676,17 @@ fn viewshed_params(w: &Workflow, at: rustgis_engine::geom::Coord) -> Value {
     params
 }
 
-/// The resample's parameters from the pane: the factor as typed, so the app and the command line
-/// take the same value (a factor that isn't a whole number from 2 to 64 is refused, not rounded);
-/// an empty field leaves it out, for the command's 2.
+/// The resample's parameters from the pane: the factor as typed, not rounded, a whole number as an
+/// integer, so the app and the command line take the same value (one that isn't a whole number
+/// from 2 to 64 is refused); an empty field leaves it out, for the command's 2.
 fn resample_params(w: &Workflow) -> Value {
+    // The largest whole number a float holds exactly (2^53).
+    const EXACT: f64 = 9_007_199_254_740_992.0;
     let mut params = json!({"layer": w.layer, "operation": "resample"});
     if let Some(v) = typed(&w.number) {
         // A whole number goes as one, so a refusal names it as typed ("factor 1", not "1.0").
         params["factor"] = match v.as_f64() {
-            Some(x) if x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_992.0 => json!(x as i64),
+            Some(x) if x.fract() == 0.0 && x.abs() <= EXACT => json!(x as i64),
             _ => v,
         };
     }

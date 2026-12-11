@@ -193,8 +193,9 @@ pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &
         return false;
     };
     match resample {
-        // A factor the run refuses writes nothing: the run refuses it, naming it, before any work.
-        true => super::imagery::resample_factor(params).is_ok_and(|k| !holds(resample_samples(full, k, bands)) && streams(bands)),
+        // A factor the run refuses is planned as writing, so the check asks (or refuses) rather than
+        // not; the run then refuses the factor, naming it, before any work.
+        true => super::imagery::resample_factor(params).map_or(true, |k| !holds(resample_samples(full, k, bands)) && streams(bands)),
         false => written(full),
     }
 }

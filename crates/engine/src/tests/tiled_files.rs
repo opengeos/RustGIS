@@ -1335,12 +1335,13 @@ fn raster_functions_and_resamples_run_a_block_at_a_time() {
     assert!(!d.join("Fallback.rgis.data").exists());
 }
 
-/// A resample of a file too large to hold whose factor the run refuses (#4238) writes nothing,
-/// so the Assistant isn't asked for files for it: the run refuses the factor, naming it, and
-/// leaves no file. A factor of 2, whose result is too large to hold, still asks.
+/// A resample of a file too large to hold whose factor the run refuses (#4238) is planned as one
+/// that writes its result, as a factor of 2 is: the Assistant is asked for files rather than not.
+/// The run then refuses the factor, naming it, and leaves no layer and no file. A factor of 64,
+/// whose result is held, asks for nothing.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_resample_factor_the_run_refuses_asks_for_no_files() {
+fn a_resample_factor_the_run_refuses_is_planned_as_writing() {
     struct Live;
     impl crate::policy::Revocation for Live {
         fn allows(&self, _: crate::policy::Effects) -> bool {
@@ -1358,10 +1359,13 @@ fn a_resample_factor_the_run_refuses_asks_for_no_files() {
     let p = |factor: Value| json!({"layer": "checks", "operation": "resample", "factor": factor, "name": "out"});
     let review = |s: &Session, factor: Value| s.review(&scope, &crate::policy::Call::command("raster.process", p(factor)));
     assert!(matches!(review(&s, json!(2)), crate::policy::Outcome::NeedsApproval(_)), "factor 2: its result is written");
-    for factor in [json!(1.25), json!(1), json!(100)] {
-        assert!(matches!(review(&s, factor.clone()), crate::policy::Outcome::Allowed), "factor {factor}: nothing is written");
+    assert!(matches!(review(&s, json!(64)), crate::policy::Outcome::Allowed), "factor 64: its result is held");
+    for factor in [json!(1.25), json!(1), json!(100), json!("abc")] {
+        assert!(matches!(review(&s, factor.clone()), crate::policy::Outcome::NeedsApproval(_)), "factor {factor}: asked");
         let e = s.run("raster.process", &p(factor.clone())).unwrap_err();
-        assert!(e.starts_with(&format!("factor {factor}: resample takes a whole number from 2 to 64")), "{e}");
+        let want =
+            format!("factor {factor}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize");
+        assert_eq!(e, want);
         assert!(s.map().layer_by_name("out").is_none(), "factor {factor}: no layer");
     }
     assert!(!d.join("Survey.rgis.data").exists(), "no file written");
