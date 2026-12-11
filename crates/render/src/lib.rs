@@ -9112,6 +9112,11 @@ fn render_frame_attempt(
                                 remove_duplicates: class.remove_duplicates,
                                 marks_point: is_point,
                             });
+                            // P1 (prototype): a layer held in memory gives its candidates up as they are
+                            // gathered, not after the last, when nothing keeps them for a later frame.
+                            if !keeps_labels && over_mark.is_none() && matches!(labels_to, Labels::Own | Labels::Turned(_)) {
+                                compact_label_candidates(&mut label_candidates);
+                            }
                         }
                     }
                 }
