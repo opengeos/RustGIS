@@ -1125,7 +1125,7 @@ pub struct ModelStep {
 /// A saved style: a layer's symbology and labels.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(remote = "Self")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "StyleItem"))]
 pub struct StyleItem {
     pub name: String,
     pub geometry: rustgis_data::GeometryType,

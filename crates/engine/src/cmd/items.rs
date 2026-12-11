@@ -128,9 +128,6 @@ pub fn commands() -> Vec<C> {
             for notice in crate::project::picture_notices([], items.iter().map(|i| (i.name.as_str(), &i.renderer))) {
                 s.notify_text(notice, false);
             }
-            if let Some((code, text)) = crate::levels_unread_notice([], &items) {
-                s.notify_loss(code, text);
-            }
             Ok(json!({"added": add_file_styles(s, "Add Style", items)}))
         }).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .params(r#"{"path"?: "*.rgisstyle", "text"?: style file JSON, "data"?: base64 file}"#),
@@ -621,6 +618,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             if let Some((code, text)) = crate::levels_unread_notice(&m.layers, []) {
                 s.notify_loss(code, text);
             }
+            m.layers.iter_mut().for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
             let named = crate::received::hold(m.addresses_mut(), reach);
             (vec![m], named)
         }
@@ -769,6 +767,12 @@ fn add_file_styles(s: &mut Session, what: &str, items: Vec<StyleItem>) -> usize 
     if replaced > 0 {
         s.notify(format!("{what}: {replaced} style(s) replaced by a later one of the same name in the file"), false);
     }
+    // The levels read otherwise of the styles added, not of those left out or replaced; said once.
+    let added = |t: &StyleItem| names.contains(&t.name.to_ascii_lowercase());
+    if let Some((code, text)) = crate::levels_unread_notice([], s.project.styles.iter().filter(|t| added(t))) {
+        s.notify_loss(code, text);
+    }
+    s.project.styles.iter_mut().filter(|t| added(t)).for_each(|t| t.levels_unread = 0);
     names.len()
 }
 
@@ -826,9 +830,6 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         .collect();
     if items.is_empty() {
         return Err("no feature layers to take styles from".into());
-    }
-    if let Some((code, text)) = crate::levels_unread_notice([], &items) {
-        s.notify_loss(code, text);
     }
     Ok(json!({"imported": add_file_styles(s, "Import Styles", items)}))
 }

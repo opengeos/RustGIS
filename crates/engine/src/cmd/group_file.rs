@@ -69,6 +69,7 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
     let effect_notices = crate::project::label_losses::effect_notices(file.layers.iter());
     let picture_notices = crate::project::picture_notices(&file.layers, []);
     let levels_notice = crate::levels_unread_notice(&file.layers, []);
+    file.layers.iter_mut().for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
     // A binding in a file is no authority to use a login here.
     for l in &mut file.layers {
         crate::s3_connections::clear_bindings(l.addresses_mut());

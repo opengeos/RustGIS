@@ -353,6 +353,16 @@ fn fill_levels_read_otherwise_are_said_where_kept() {
         "renderer": layer["renderer"],
         "labels": layer["labels"],
     }]);
+    // A style file whose style with one is replaced by a later one of the same name: nothing.
+    let style = |renderer: &Value| json!({"name": "A", "geometry": rustgis_data::GeometryType::Polygon, "renderer": renderer, "labels": layer["labels"]});
+    let clean: Value = serde_json::from_str(&layer.to_string().replace(r#""level":300"#, r#""level":2"#)).unwrap();
+    for (styles, expected) in [(json!([style(&layer["renderer"])]), 1), (json!([style(&layer["renderer"]), style(&clean["renderer"])]), 0)]
+    {
+        let mut s = world();
+        let mark = s.notice_mark();
+        s.run("style.add", &json!({"text": styles.to_string()})).unwrap();
+        assert_eq!(said(&s, mark).len(), expected, "{styles}");
+    }
     let path = std::env::temp_dir().join(format!("rustgis-style-levels-{}.rgis", std::process::id()));
     std::fs::write(&path, project.to_string()).unwrap();
     for (id, expected) in [("project.open", 1), ("map.import", 0)] {
