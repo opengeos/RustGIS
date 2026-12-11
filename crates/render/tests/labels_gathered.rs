@@ -83,3 +83,37 @@ fn a_polygon_is_labelled_where_its_exact_shape_puts_it() {
     let (a, b) = (got.iter().find(|l| l.0 == "c0").unwrap(), got.iter().find(|l| l.0 == "c2").unwrap());
     assert!((a.2 - b.2).abs() < 0.5 && a.1 < mid.1 && mid.1 < b.1, "{got:?}");
 }
+
+#[test]
+fn an_offset_label_of_a_polygon_just_out_of_view_is_placed_on_a_dense_screen() {
+    // At two pixels a point, a label moved 170 points (reaching 226) in comes from a polygon 220 points
+    // outside the view: found by its extent before its geometry is projected (#4178).
+    let disc = |cx: f64, cy: f64, r: f64, name: &str| {
+        let n = 80_000;
+        let ring: Vec<Coord> = (0..=n)
+            .map(|k| {
+                let a = (k % n) as f64 / n as f64 * std::f64::consts::TAU;
+                Coord::new(cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect();
+        (Geometry::Polygon(vec![vec![ring]]), vec![Value::Text(name.into())])
+    };
+    let mut d = Dataset::new("g", GeometryType::Polygon, names());
+    for (cx, name) in [(5.0, "a"), (5.5, "b"), (-3.846, "edge")] {
+        let (g, v) = disc(cx, 3.0, 0.01, name);
+        d.push(Some(g), v);
+    }
+    let mut m = Map::new("t");
+    let id = m.add_dataset(d);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    l.labels.default.offset = [170.0, 0.0];
+    let camera = Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(5.0, 3.0)), 1200.0);
+    m.camera = camera;
+    let view = View { width: 1200.0, height: 800.0, pixels_per_point: 2.0, camera, sky: false };
+    let f = render_offscreen(&mut m, &view).unwrap();
+    let got: Vec<String> = f.labels.iter().map(|l| l.text.to_string()).collect();
+    assert!(got.iter().any(|t| t == "edge"), "{got:?}");
+    assert!(m.layer(id).unwrap().projected_cache().is_empty(), "taken by the per-row path");
+}

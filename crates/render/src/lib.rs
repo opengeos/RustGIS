@@ -6951,7 +6951,7 @@ fn render_frame_attempt(
             // project only their retained display vertices, leaving interaction geometry lazy.
             // A layer held in memory in longitude/latitude whose labels are the only
             // thing wanting exact positions has each projected as its label is placed, not all at once.
-            let exact_per_row = globe.is_none()
+            let labels_per_row = globe.is_none()
                 && !complete_source
                 && !display.paused
                 && layer.labels.enabled
@@ -6960,7 +6960,7 @@ fn render_frame_attempt(
                 && layer.dataset.coord_crs() == rustgis_data::raster::Crs::LonLat
                 && layer.source.is_none();
             let display_only = globe.is_none()
-                && ((!layer.labels.enabled && layer.labels.obstacle_weight == 0) || display.paused || exact_per_row)
+                && ((!layer.labels.enabled && layer.labels.obstacle_weight == 0) || display.paused || labels_per_row)
                 && layer.selection.is_empty()
                 && !layer.graphics
                 && layer.aggregation.is_none()
@@ -6969,7 +6969,7 @@ fn render_frame_attempt(
                 && layer.diagram.is_none()
                 && layer.prepare_display(&flat, thin_tol, complete_source);
             // Without a display copy the exact geometry is already what the labels read.
-            let project_per_row = exact_per_row && display_only;
+            let project_per_row = labels_per_row && display_only;
             if globe.is_some() {
                 // In longitude/latitude, which the globe draws (none for a layer held there).
                 layer.lonlat_in();
@@ -8209,6 +8209,9 @@ fn render_frame_attempt(
                     .filter(|((layer, ..), place)| *layer == lid && place.place >= 2)
                     .map(|((_, feature, ..), _)| *feature)
                     .collect();
+                // The view and the reach of an offset label past it (points, so by the pixels a point has).
+                let reach_cull = ctx.cull.padded(0.0, offset_reach * f64::from(ctx.ppp) * map_per_px);
+                let skip_far_rows = shown.is_none() && !any_moved && locked_rounds.is_empty();
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
                     if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
@@ -8218,12 +8221,7 @@ fn render_frame_attempt(
                     // label to place: skipped before its geometry is projected, as the cache path skips it
                     // by the label point. (Not when a label may be held or put there by hand, or shown in
                     // another view.)
-                    if project_per_row
-                        && shown.is_none()
-                        && !any_moved
-                        && locked_rounds.is_empty()
-                        && extents.get(row).is_some_and(|e| !ctx.cull.padded(0.0, offset_reach * map_per_px).intersects(e))
-                    {
+                    if project_per_row && skip_far_rows && extents.get(row).is_some_and(|e| !reach_cull.intersects(e)) {
                         continue;
                     }
                     let exact;
