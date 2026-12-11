@@ -860,7 +860,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   range with a notice. Clean settings give no such notice.
 - **Font**: the labels' font family, any installed on the computer (Labeling pane › Symbol
   › **Font**; type part of a name to find it), or the label font the interface uses. Bold and
-  italic take the family's own bold and italic faces where it has them. The family is saved by
+  italic take the family's own bold and italic faces where it has them, of normal width where the
+  family also has narrow or wide ones (`Arial` draws Arial, `Arial Narrow` the narrow faces). The
+  family is saved by
   its name, so a project keeps it on a computer that lacks it, drawing its labels in the label
   font there (the pane shows it as not installed), and in the browser, which reads no installed
   fonts (`labels.style={"layer": "Rivers", "font": "Liberation Serif"}`; `labels.fonts` lists the

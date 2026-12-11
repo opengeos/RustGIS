@@ -1023,6 +1023,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Serif, so a figure can match the typeface a journal or a series names (Times New Roman, Arial,
   Garamond, a condensed face for long names). Type part of a name to find one. Its bold and italic
   come from the family's own faces, as for the serif, and characters it lacks from the sans. A
+  family with faces of more than one width draws in its normal-width ones: on Windows, where
+  Arial Narrow is part of the family Arial, `Arial` draws Arial, and `Arial Narrow`, listed on
+  its own, the narrow faces. A
   named family keeps a **Fallback**, Sans-serif or Serif, for a computer that doesn't have it (a
   project opened elsewhere, the web app): there the text is drawn in the fallback, and the pane
   and the commands say so. A family that is installed but whose file can't be read (too large,
