@@ -2252,8 +2252,10 @@ fn command_gives_grid_step_y(id: &str, params: &Value) -> bool {
     }
 }
 
+/// Whether the frame holds anything in `grids`, which an older reader doesn't have: also a text
+/// whose only grid is there (`grid` absent), as the project reads it into `grid` on load.
 fn several_grids(e: &rustgis_map::layout::Element) -> bool {
-    e.kind.grid_list().nth(1).is_some()
+    matches!(&e.kind, rustgis_map::layout::ElementKind::MapFrame { grids, .. } if !grids.is_empty())
 }
 
 /// A layout command that names a grid by `index` (in a grid's own keys or a `"grid"` object): an

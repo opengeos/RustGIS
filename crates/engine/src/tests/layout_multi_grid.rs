@@ -153,9 +153,21 @@ fn a_saved_import_of_two_grids_requires_the_capability() {
     let one = serde_json::to_string(&s.project.layouts[0]).unwrap();
     add(&mut s, frame, 1, 20.0).unwrap();
     let two = serde_json::to_string(&s.project.layouts[0]).unwrap();
-    for (command, text, required) in
-        [("layout.import", &two, true), ("layout.import", &one, false), ("report.existingTemplate", &two, true)]
-    {
+    // A hand-written text whose only grid is in `grids`: an older reader has no such field.
+    let mut only_in_grids = serde_json::to_value(&s.project.layouts[0]).unwrap();
+    for e in only_in_grids["elements"].as_array_mut().unwrap() {
+        if let Some(kind) = e.pointer_mut("/kind/MapFrame") {
+            let first = kind["grid"].take();
+            kind["grids"] = json!([first]);
+        }
+    }
+    let only_in_grids = only_in_grids.to_string();
+    for (command, text, required) in [
+        ("layout.import", &two, true),
+        ("layout.import", &one, false),
+        ("report.existingTemplate", &two, true),
+        ("layout.import", &only_in_grids, true),
+    ] {
         let mut document = serde_json::to_value(Project::default()).unwrap();
         document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Grid", "command": command, "params": {"text": text}}]}]);
         let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();

@@ -454,7 +454,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Grid** adds one, and each then has its own rows and **Remove Grid**. Every grid's lines are drawn
   before any label; a later grid's edge label that would touch an earlier one's, on the same edge
   and the same side of the frame, is left out. From a command, `"index"` (0 to 3, the first without
-  it) says which grid is changed, the number of grids the frame has adding one:
+  it) says which grid is changed; an index equal to the number of grids the frame has adds one:
   `layout.addElement={"kind":"grid","index":1,"type":"measured","labelPosition":"outside"}`
   (`"off": true` removes that one, the later ones moving up, and `layout.update` with
   `"grid": false` removes them all). A publication takes one grid.
