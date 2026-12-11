@@ -36806,7 +36806,10 @@ fn stretch_values_and_band_numbers_a_raster_cant_use_are_refused() {
     let mark = s.notice_mark();
     s.run("raster.setDefaultStyle", &json!({"fromLayer": true, "layer": "rgb", "low": 5})).unwrap();
     assert_eq!(s.raster_defaults.stretch, Stretch::MinMax);
-    assert_eq!(aside(&s, mark), [r#"low left aside: it's for Percent Clip, and "stretch" wasn't given"#]);
+    assert_eq!(
+        aside(&s, mark),
+        [r#"low left aside: it's for Percent Clip, and "stretch" wasn't given: the layer's stretch is taken as it is"#]
+    );
     // The default style refuses them alike.
     let defaults = s.raster_defaults.clone();
     for (p, want) in [
@@ -36882,8 +36885,14 @@ fn stretch_values_and_band_numbers_a_raster_cant_use_are_refused() {
     s.run("raster.function", &json!({"layer": "rgb", "function": "slope", "name": "slope1"})).unwrap();
     s.run("raster.change", &json!({"before": "rgb", "after": "rgb", "band": 3})).unwrap();
     s.run("raster.function", &json!({"layer": "rgb", "function": "ndvi", "nir": "3", "red": 1})).unwrap();
-    s.run("raster.index", &json!({"layer": "rgb", "index": "ndvi", "nir": 3, "red": "2"})).unwrap();
-    assert_eq!(s.map().layers.len(), layers + 5);
+    let mark = s.notice_mark();
+    s.run("raster.index", &json!({"layer": "rgb", "index": "ndvi", "nir": 3, "red": 1, "swir": null})).unwrap();
+    assert!(aside(&s, mark).is_empty(), "every band given is read");
+    // A band the index doesn't read is left aside, and the caller told, whatever its value.
+    let mark = s.notice_mark();
+    s.run("raster.index", &json!({"layer": "rgb", "index": "ndvi", "nir": 3, "red": "2", "swir": true, "blue": 2.5})).unwrap();
+    assert_eq!(aside(&s, mark), ["blue, swir left aside: the NDVI index doesn't read them"]);
+    assert_eq!(s.map().layers.len(), layers + 6);
     let cells = |s: &Session, name: &str| {
         s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).and_then(|r| r.data.as_ref()).unwrap().bands[0].data.clone()
     };

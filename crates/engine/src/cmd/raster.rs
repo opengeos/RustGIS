@@ -371,7 +371,7 @@ fn stretch(s: &mut Session, p: &Value) -> CmdResult {
             Ok(())
         })?;
         // `like` gives that layer's stretch as fixed bounds, which take none of them.
-        notify_left_aside(s, p, Some("custom"));
+        notify_left_aside(s, p, Some("custom"), false);
         return Ok(done);
     }
     let code = ps(p, "type").ok_or("type is required")?;
@@ -431,14 +431,14 @@ fn stretch(s: &mut Session, p: &Value) -> CmdResult {
         rl.style.stretch = st;
         Ok(())
     })?;
-    notify_left_aside(s, p, Some(code));
+    notify_left_aside(s, p, Some(code), false);
     Ok(done)
 }
 
 /// Says which of `low`, `high` and `n` were given (not null) to a stretch that doesn't take them,
 /// or with no `stretch` parameter (`code` None, even when `fromLayer` gave one): they are left aside,
 /// and the caller is told (#4221).
-fn notify_left_aside(s: &mut Session, p: &Value, code: Option<&str>) {
+fn notify_left_aside(s: &mut Session, p: &Value, code: Option<&str>, from_layer: bool) {
     let st = code.and_then(|c| Stretch::from_code(c, None, None, None, Some(0.0), Some(1.0), None));
     let takes: &[&str] = match st {
         Some(Stretch::PercentClip { .. }) => &["low", "high"],
@@ -459,7 +459,11 @@ fn notify_left_aside(s: &mut Session, p: &Value, code: Option<&str>) {
     }
     let (keys, owners) = (unused.join(", "), owners.join(" and "));
     let is = if unused.len() == 1 { "it's" } else { "they're" };
-    let not = st.map_or_else(|| r#", and "stretch" wasn't given"#.to_string(), |st| format!(", not {}", st.label()));
+    let not = match st {
+        Some(st) => format!(", not {}", st.label()),
+        None if from_layer => r#", and "stretch" wasn't given: the layer's stretch is taken as it is"#.into(),
+        None => r#", and "stretch" wasn't given"#.into(),
+    };
     s.notify(format!("{keys} left aside: {is} for {owners}{not}"), false);
 }
 
@@ -561,7 +565,7 @@ fn set_default_style(s: &mut Session, p: &Value) -> CmdResult {
         d.resampling = Resampling::from_name(name).ok_or_else(|| format!("unknown resampling '{name}'"))?;
     }
     s.raster_defaults = d.sanitized();
-    notify_left_aside(s, p, ps(p, "stretch"));
+    notify_left_aside(s, p, ps(p, "stretch"), b(p, "fromLayer") == Some(true));
     Ok(default_style_json(&s.raster_defaults))
 }
 
