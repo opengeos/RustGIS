@@ -2746,11 +2746,11 @@ fn an_extent_indicator_takes_a_fill_and_drops_it() {
     h.run_steps(3);
     let fill = |app: &RustGisApp| app.session.project.layouts[li].element(inset).unwrap().kind.extent_indicators()[0].fill;
     assert_eq!(fill(h.state()), None);
-    h.get_by_label("Fill").click();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Fill").click();
     h.run_steps(3);
     let red = rustgis_engine::map::layout::INDICATOR_COLOR.0;
     assert_eq!(fill(h.state()), Some(rustgis_engine::map::Rgba([red[0], red[1], red[2], 0x40])));
-    h.get_by_label("Fill").click();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Fill").click();
     h.run_steps(3);
     assert_eq!(fill(h.state()), None, "and off again");
 }

@@ -17,7 +17,10 @@ fn drawn(fill: Option<Rgba>) -> (Pixmap, (u32, u32), (u32, u32)) {
         .map(|(lon, lat)| Some(Coord::new(lon, lat)))
         .collect();
     let mut canvas = Canvas::new(600, 400).unwrap();
-    outline_lonlat(&mut canvas, &map, &view, &ring, false, Rgba::rgb(255, 0, 0), 4.0, fill);
+    if let Some(fill) = fill {
+        fill_outline(&mut canvas, &map, &view, &ring, false, fill);
+    }
+    outline_lonlat(&mut canvas, &map, &view, &ring, false, Rgba::rgb(255, 0, 0), 4.0);
     (canvas.into_pixmap(), at(0.0, 0.0), at(-20.0, 0.0))
 }
 
@@ -57,4 +60,27 @@ fn a_translucent_fill_keeps_its_alpha() {
     let (pm, middle, _) = drawn(Some(Rgba::new(0, 0, 255, 128)));
     let a = pm.pixel(middle.0, middle.1).unwrap().alpha();
     assert!((120..=136).contains(&a), "alpha {a}");
+}
+
+/// Every fill goes under every outline: a later indicator's fill hides none drawn before it.
+#[test]
+fn a_later_fill_hides_no_earlier_outline() {
+    let mut l = Layout::new("L", 100.0, 100.0);
+    let frame = |extra: serde_json::Value| -> ElementKind {
+        let mut kind = serde_json::json!({"MapFrame": {"map": "m", "center": Coord::new(0.0, 0.0), "scale": 1e8, "border_width": 0}});
+        kind["MapFrame"].as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(kind).unwrap()
+    };
+    // Two frames to outline, the second around the first.
+    let small = l.add("Small", (0.0, 0.0, 10.0, 10.0), frame(serde_json::json!({})));
+    let big = l.add("Big", (0.0, 20.0, 30.0, 30.0), frame(serde_json::json!({})));
+    let outlines = serde_json::json!({
+        "extent_of": small, "extent_color": [255, 0, 0, 255], "extent_width": 4,
+        "more_extents": [{"of": big, "color": [255, 0, 0, 255], "width": 4, "fill": [0, 0, 255, 255]}]
+    });
+    l.add("Key", (40.0, 40.0, 50.0, 50.0), frame(outlines));
+    let pm = render(&l, &mut [Map::new("m")], 254.0, &PageInfo::default()).unwrap();
+    // The small outline's left side, 5 mm left of the middle of the 50 mm frame.
+    let (r, _, b) = rgb(&pm, 600, 650);
+    assert!(r > 200 && b < 80, "{r} {b}");
 }

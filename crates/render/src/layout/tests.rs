@@ -5506,7 +5506,7 @@ fn an_overviews_boundary_search_crosses_the_date_line_on_the_short_arc() {
                 ring.reverse();
             }
             let mut canvas = Canvas::new(600, 400).unwrap();
-            outline_lonlat(&mut canvas, &map, &view, &ring, false, Rgba::rgb(255, 0, 0), 2.0, None);
+            outline_lonlat(&mut canvas, &map, &view, &ring, false, Rgba::rgb(255, 0, 0), 2.0);
             let pm = canvas.into_pixmap();
             let red: Vec<_> = (0..400)
                 .flat_map(|y| (0..600).map(move |x| (x, y)))
@@ -5620,7 +5620,8 @@ fn a_cut_outline_is_filled_whole() {
             side((w, s), (e, s)).chain(side((e, s), (e, n))).chain(side((e, n), (w, n))).chain(side((w, n), (w, s))).collect();
         ring.push(ring[0]);
         let mut canvas = Canvas::new(800, 600).unwrap();
-        outline_lonlat(&mut canvas, map, &view, &ring, false, Rgba::rgb(255, 0, 0), 1.0, Some(Rgba::rgb(0, 0, 255)));
+        fill_outline(&mut canvas, map, &view, &ring, false, Rgba::rgb(0, 0, 255));
+        outline_lonlat(&mut canvas, map, &view, &ring, false, Rgba::rgb(255, 0, 0), 1.0);
         let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(&camera, 800.0, 600.0));
         let pm = canvas.into_pixmap();
         move |lon: f64, lat: f64| {

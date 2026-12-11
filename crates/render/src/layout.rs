@@ -901,6 +901,15 @@ fn draw_page(
                 if cut_here {
                     credit_cut(e.id, &e.name, &layout.name);
                 }
+                // Every indicator's fill goes under every outline (#4019), so none hides another's.
+                for i in e.kind.extent_indicators() {
+                    if let (Some(fill), Some(other), Some(map)) = (i.fill, frame(i.of), maps.get(mi))
+                        && let Some(om) = maps.get(other.1)
+                    {
+                        let ring = frame_outline_lonlat(om, &other.2, other.3, other.4);
+                        fill_outline(&mut frame_pm, map, &view, &ring, om.projection.is_globe(), fill);
+                    }
+                }
                 // The extent indicators, in order, a later one over an earlier one.
                 let mut numbers = Vec::new();
                 for (n, i) in e.kind.extent_indicators().into_iter().enumerate() {
@@ -910,7 +919,7 @@ fn draw_page(
                         let ring = frame_outline_lonlat(om, &other.2, other.3, other.4);
                         if let Some(map) = maps.get(mi) {
                             let from_globe = om.projection.is_globe();
-                            outline_lonlat(&mut frame_pm, map, &view, &ring, from_globe, i.color, i.width as f32, i.fill);
+                            outline_lonlat(&mut frame_pm, map, &view, &ring, from_globe, i.color, i.width as f32);
                             // Its number's place, for an outline there is (a frame showing the
                             // whole globe has none): the middle of what that frame shows.
                             let middle = om.to_lonlat(other.2.center).filter(|_| ring.iter().any(Option::is_some));

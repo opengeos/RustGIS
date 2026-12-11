@@ -677,24 +677,11 @@ fn ring_turn(mid: Option<Coord>, ring: &[Option<Coord>], from_globe: bool) -> Ri
 /// Strokes the ring `ring` (longitude, latitude) on a frame's map `width` points wide: another
 /// frame's extent, as an extent indicator shows it, broken at each `None`. `from_globe`: the ring
 /// is a frame on the globe's, its longitudes run on across ±180° rather than kept in a world.
-pub(super) fn outline_lonlat(
-    pm: &mut Canvas,
-    map: &Map,
-    view: &View,
-    ring: &[Option<Coord>],
-    from_globe: bool,
-    color: Rgba,
-    width: f32,
-    fill: Option<Rgba>,
-) {
+pub(super) fn outline_lonlat(pm: &mut Canvas, map: &Map, view: &View, ring: &[Option<Coord>], from_globe: bool, color: Rgba, width: f32) {
     let ppp = view.pixels_per_point as f32;
     // On a globe, through the globe as the frame draws it, breaking behind its horizon (#2348):
     // through the flat camera the outline lands off the area once it is away from the centre.
     let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(&view.camera, view.width, view.height));
-    // What the outline encloses, under it (#4019): a clear fill draws nothing.
-    if let Some(fill) = fill.filter(|f| f.a() > 0) {
-        fill_ring(pm, map, view, globe.as_ref(), ring, from_globe, fill);
-    }
     let placed;
     let ring = match globe {
         Some(_) => ring,
@@ -755,20 +742,17 @@ pub(super) fn outline_lonlat(
     }
 }
 
-/// Fills what the ring `ring` encloses on a frame's map, cut as the map cuts a polygon: along the
+/// Fills what the ring `ring` encloses on a frame's map (#4019), as an extent indicator's fill
+/// under its outline ([`outline_lonlat`]): a clear fill draws nothing. Cut as the map cuts a polygon: along the
 /// limb on a globe, and on a world projection at its edge, each side filled to it.
 // shortcut: a ring with a gap (a source edge with no place on the Earth) is outlined, not filled,
 // and one past a projection's domain or behind a tilted view's eye is closed straight across.
-fn fill_ring(
-    pm: &mut Canvas,
-    map: &Map,
-    view: &View,
-    globe: Option<&rustgis_map::globe::Globe>,
-    ring: &[Option<Coord>],
-    from_globe: bool,
-    fill: Rgba,
-) {
+pub(super) fn fill_outline(pm: &mut Canvas, map: &Map, view: &View, ring: &[Option<Coord>], from_globe: bool, fill: Rgba) {
     use rustgis_data::Geometry;
+    if fill.a() == 0 {
+        return;
+    }
+    let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(&view.camera, view.width, view.height));
     let Some(mut closed) = ring.iter().copied().collect::<Option<Vec<Coord>>>() else { return };
     let ppp = view.pixels_per_point;
     let mut pb = PathBuilder::new();
@@ -780,7 +764,7 @@ fn fill_ring(
         pb.close();
     };
     if let Some(g) = globe {
-        add(&mut crate::globe_ring_vectors(g, &closed).into_iter().map(|v| g.project(v)));
+        add(&mut crate::globe_ring_vectors(&g, &closed).into_iter().map(|v| g.project(v)));
     } else {
         let RingTurn { shift, around_pole, .. } = ring_turn(map.to_lonlat(view.camera.center), ring, from_globe);
         closed.iter_mut().for_each(|c| c.x += shift);
