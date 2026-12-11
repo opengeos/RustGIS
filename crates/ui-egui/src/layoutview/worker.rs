@@ -46,8 +46,9 @@ pub(super) struct Worker {
     /// `None` asks the thread to forget the pictures it has decoded.
     jobs: Option<mpsc::Sender<Option<Job>>>,
     flight: Option<Flight>,
-    /// The last drawing's copy, drawn on again while the project hasn't changed: a zoom or a
-    /// resize reads nothing anew.
+    /// The last drawing's copy, drawn on again while the project hasn't changed, so a zoom or a
+    /// resize copies nothing anew. None with a layer read in place ([`PageMaps::reads_in_place`]):
+    /// its rows are held only while a page is drawn.
     copy: Option<PageMaps>,
     /// The system refused the thread: pages are drawn on the interface's from then on.
     refused: bool,
@@ -225,8 +226,8 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
             app.layout.key = None;
         }
     }
-    // One of an earlier revision, or asked to be let go, is not drawn on again.
-    app.layout.worker.copy = copy.filter(|c| !flight.again && app.session.page_maps_current(c));
+    // One of an earlier revision, asked to be let go, or holding rows of its own is not kept.
+    app.layout.worker.copy = copy.filter(|c| !flight.again && !c.reads_in_place() && app.session.page_maps_current(c));
 }
 
 /// Once no layout page is shown (none is open, or the Model Designer covers it), lands what was

@@ -24,6 +24,12 @@ impl PageMaps {
     pub fn maps_mut(&mut self) -> &mut [Map] {
         &mut self.maps
     }
+
+    /// Whether a layer is read in place: drawing the copy reads a window of rows of its own,
+    /// which keeping the copy would hold besides the live layer's.
+    pub fn reads_in_place(&self) -> bool {
+        self.maps.iter().flat_map(|m| &m.layers).any(|l| l.source.is_some())
+    }
 }
 
 impl Session {

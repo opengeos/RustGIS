@@ -187,3 +187,15 @@ fn a_thread_that_ends_without_answering_is_said() {
     assert_eq!(said(&h, "ended unexpectedly"), 1);
     assert!(!h.state().page_drawing());
 }
+
+/// A copy kept with a layer read in place would hold its rows twice for as long as the layout is
+/// shown.
+#[test]
+fn a_copy_that_read_a_layer_in_place_is_not_kept() {
+    let (_dir, _shp, mut app) = super::super::drawn_tests::framing_a_streamed_layer();
+    app.reads_off_frame = true;
+    let mut h = view(app);
+    settle(&mut h);
+    assert!(h.state().layout.texture.is_some());
+    assert!(h.state().layout.worker.copy.is_none());
+}

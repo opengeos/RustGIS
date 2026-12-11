@@ -6,7 +6,7 @@ use rustgis_engine::data::{Coord, Dataset, Geometry, GeometryType};
 use serde_json::json;
 
 /// A directory of the test's own, removed with it.
-struct Dir(std::path::PathBuf);
+pub(super) struct Dir(std::path::PathBuf);
 
 impl Drop for Dir {
     fn drop(&mut self) {
@@ -37,7 +37,7 @@ fn failures(h: &egui_kittest::Harness<'static, RustGisApp>) -> Vec<String> {
 
 /// A layer read in place from a file of the test's own, and the app with a blank layout "Fails"
 /// open on a map frame.
-fn framing_a_streamed_layer() -> (Dir, std::path::PathBuf, RustGisApp) {
+pub(super) fn framing_a_streamed_layer() -> (Dir, std::path::PathBuf, RustGisApp) {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let dir = Dir(std::env::temp_dir().join(format!("rustgis-page-fails-{}-{nanos}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
