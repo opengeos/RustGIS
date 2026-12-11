@@ -32,6 +32,17 @@ cyan and are highlighted in the attribute table, and the selection is synced bot
 clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
 Features**, `select.layerFromSelection`).
 
+**Standalone tables.** `select.byAttributes` also takes a standalone table (the output of Summary
+Statistics, say) by name or id: `{"table": "pts_Statistics", "where": "MEAN_v > 5"}`, or the name as
+`"layer"` when no layer has it. It takes the same clause and modes (`new`, `add`, `remove`, `subset`)
+and is undone and redone like a layer's. Tools that read the table by name or id (Summary Statistics,
+XY Table To Point, the join table of Join Field) use only its selected rows, as they do a layer's:
+with nothing selected (a query that matches no row leaves nothing selected) they read every row.
+`select.clear` clears the selection. Deleting rows of the table (`edit.delete`) moves the selection
+with the rows that stay. A table's selection is kept in memory only, so a saved project opens with
+nothing selected, and a table takes no definition query (`layer.definitionQuery` says so); the attribute table view does
+not show a table's selection yet.
+
 ### The attribute table
 
 ++ctrl+t++ (or **Home › Selection › Attributes**) docks the active layer's table under the map.
@@ -1232,7 +1243,12 @@ polygons merged; records with no value form a feature of their own. A feature wi
 geometry, or a point or line in the polygon layer) is left out, with its values, and the tool says
 how many; if none has a polygon, it is an error. **Summarize Within**
 (`countPoints`) copies the polygons and adds `point_count`, the points inside each polygon or on
-its edge; a point where polygons overlap counts in each of them.
+its edge; a point where polygons overlap counts in each of them. It takes a polygon layer and a
+point layer, and refuses others (a layer with no geometry at all is taken, and meets nothing): to
+share numeric fields' sums out to zones by area, use Tabulate Intersection. A line or polygon in
+the point layer (read from a file of mixed geometries), or a feature with no geometry, is left
+out, with its values, and the tool says how many. A zone with no geometry, or a point or line,
+holds no point: it keeps a `point_count` of 0, and the tool says how many such zones there are.
 
 Both tools take `statistics` to add summary fields: the list Summary Statistics takes, with the
 same statistics, rules for text fields, empty values and output types (above), and `separator`
@@ -1823,7 +1839,7 @@ click them on the map:
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
 | Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is the cell each point falls in by default; `heights: "bilinear"` (**Ground heights › Between cells (bilinear)** in the Workflows pane) reads it between the cells' centres instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
-| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction |
+| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing |
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
 | Neighborhood Explorer | What lies within a distance of a point, with sums of numeric fields |

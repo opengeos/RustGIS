@@ -161,6 +161,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
+    "layout-extent-fill",
     "layout-legend-order",
     "layout-legend-column-breaks",
     "layout-legend-one-row",
@@ -694,6 +695,11 @@ pub struct Table {
     /// Runtime identity of these contents; snapshots retain it, wholesale replacements renew it.
     #[serde(skip)]
     instance_id: u64,
+    /// Selected rows (indices into `dataset.features`, sorted, without repeats), as a layer's
+    /// are. Not saved: a project file opens with nothing selected. Snapshots keep it, so Undo and
+    /// Redo bring it back.
+    #[serde(skip)]
+    pub selection: Vec<usize>,
 }
 
 /// A fresh runtime identity, independent of reusable project-local table ids.
@@ -706,7 +712,7 @@ fn next_table_instance() -> u64 {
 impl Table {
     /// Wraps a dataset under its project-local id with a fresh, unsaved runtime identity.
     pub fn new(id: u32, dataset: Dataset) -> Self {
-        Self { id, dataset, instance_id: next_table_instance() }
+        Self { id, dataset, instance_id: next_table_instance(), selection: Vec::new() }
     }
 
     /// Identifies these live contents across ordinary edits and undo snapshots, but not replacement.
@@ -751,6 +757,7 @@ impl From<TableFile> for Table {
         Table {
             id,
             instance_id: next_table_instance(),
+            selection: Vec::new(),
             dataset: Dataset {
                 name,
                 geometry_type,
@@ -3391,7 +3398,7 @@ impl Durable for Project {
 impl Durable for Table {
     /// Offers classified whole fields once, before any live mutation.
     fn prepare(&self, p: &mut Prepare<'_>) {
-        let Self { id: _, dataset, instance_id: _ } = self;
+        let Self { id: _, dataset, instance_id: _, selection: _ } = self;
         let Dataset {
             name: _,
             geometry_type: _,

@@ -96,6 +96,7 @@ mod plugin_summaries;
 
 #[path = "tests/heat_map.rs"]
 mod heat_map;
+mod label_convert_sites;
 mod label_keys;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
@@ -376,6 +377,10 @@ mod layout_legend_halo;
 mod layout_grid_halo;
 #[path = "tests/layout_grid_step_y.rs"]
 mod layout_grid_step_y;
+
+/// An extent indicator's fill (#4019).
+#[path = "tests/layout_extent_fill.rs"]
+mod layout_extent_fill;
 
 /// A layout grid's labels outside its map frame (#3847).
 #[path = "tests/layout_grid_labels_outside.rs"]
@@ -10774,6 +10779,92 @@ fn shaded_relief_keeps_its_rock_on_steep_slopes() {
     assert_eq!(rocks_saved(&mut s), before, "not saved once removed");
 }
 
+/// Line Of Sight reads the ground at each cell a long line crosses, as the viewshed's rays do
+/// (#4248): on the issue's 20 km line over 10 m cells, a one-cell wall halfway hides the far end
+/// from both, and nothing is said. A line as many cells long as Line Of Sight reads points, or
+/// longer, says how far apart they are; one a cell shorter doesn't.
+#[test]
+fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let mut s = world();
+    // Rows of 10 m cells in UTM 31N, the ground at 100 m and a wall 50 m high at `wall`; the
+    // places of cells on the middle row, in longitude/latitude.
+    let add = |s: &mut Session, name: &str, (w, h): (u32, u32), wall: Option<u32>| {
+        let z = (0..w * h).map(|i| if Some(i % w) == wall { 150.0 } else { 100.0 }).collect();
+        let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let r = Raster::new(name, w, h, vec![z], gt, Crs::from_epsg(32631).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+        let at = |col: u32| {
+            let c = r
+                .transformer()
+                .to_lonlat(rustgis_geom::Coord::new(500_005.0 + 10.0 * f64::from(col), 5_450_000.0 - 10.0 * f64::from(h / 2) - 5.0))
+                .unwrap();
+            json!([c.x, c.y])
+        };
+        let ends = (at(0), at(w - 1));
+        let bytes = geotiff::write(&r, 0).unwrap();
+        crate::cmd::raster::add_raster(s, name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+        ends
+    };
+    let (eye, far) = add(&mut s, "wall", (2001, 21), Some(1005));
+    let mark = s.notice_mark();
+    let los = s.run("analysis.lineOfSight", &json!({"layer": "wall", "from": eye, "to": far, "observerHeight": 60})).unwrap();
+    assert_eq!(los["visible"], false, "{}", los["visible"]);
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
+    // The viewshed from the same eye: the far end's cell (column 2,000 of the middle row) hidden.
+    let vs =
+        s.run("analysis.viewshed", &json!({"layer": "wall", "lon": eye.get(0), "lat": eye.get(1), "height": 60, "name": "vs"})).unwrap();
+    let vs = s.map().layer(vs["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    assert_eq!(vs.bands.first().unwrap().data.get(10 * 2001 + 2000), Some(&0.0));
+    // 10,000 cells: one more point than Line Of Sight reads; 9,999: as many as it reads.
+    let (eye, far) = add(&mut s, "long", (10_001, 3), None);
+    let mark = s.notice_mark();
+    let los = s.run("analysis.lineOfSight", &json!({"layer": "long", "from": eye, "to": far, "observerHeight": 1000})).unwrap();
+    assert_eq!(los["visible"], true);
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert_eq!(
+        said,
+        [(
+            "long: the line is 10000 cells long, but Line Of Sight reads the ground at no more than 10000 points along it: they are 10 m apart, so a ridge narrower than that can be missed".to_string(),
+            Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
+        )]
+    );
+    let ends = add(&mut s, "fits", (10_000, 3), None);
+    let mark = s.notice_mark();
+    s.run("analysis.lineOfSight", &json!({"layer": "fits", "from": ends.0, "to": ends.1, "observerHeight": 1000})).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
+    // Up a meridian of a Web Mercator grid of 5 km cells, from the equator to 85° N: some 3,995
+    // cells, but the grid's cells shrink on the ground toward the pole, so points spread evenly in
+    // latitude, even as many as the profile reads, are more than a cell apart there.
+    let gt = GeoTransform { origin_x: -7_500.0, origin_y: 19_975_000.0, pixel_width: 5_000.0, pixel_height: -5_000.0 };
+    let r = Raster::new("merc", 3, 3995, vec![vec![0.0; 3 * 3995]], gt, Crs::from_epsg(3857).unwrap(), None, ColorHint::Gray, "Float32")
+        .unwrap();
+    let bytes = geotiff::write(&r, 0).unwrap();
+    crate::cmd::raster::add_raster(&mut s, "merc", rustgis_map::RasterLayer::from_bytes(r, "merc.tif", bytes)).unwrap();
+    let mark = s.notice_mark();
+    s.run("analysis.lineOfSight", &json!({"layer": "merc", "from": [0.0, 0.01], "to": [0.0, 85.0], "observerHeight": 1000})).unwrap();
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert_eq!(
+        said,
+        [(
+            "merc: Line Of Sight reads the ground at no more than 10000 points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, 3995 cells long, that they are up to 2.17 cells apart in places, so a ridge narrower than that can be missed".to_string(),
+            Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
+        )]
+    );
+    // A target 90° east of UTM 31N's meridian on the equator has no place in its system (#1925):
+    // what is read there, and how, is said.
+    let mark = s.notice_mark();
+    let los = s.run("analysis.lineOfSight", &json!({"layer": "fits", "from": ends.0, "to": [93.0, 0.0], "observerHeight": 1000})).unwrap();
+    assert_eq!(los["visible"], false);
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert_eq!(
+        said,
+        [(
+            "fits: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at 400 points along the line, which can be more than a cell apart".to_string(),
+            Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
+        )]
+    );
+}
+
 /// An export draws the rock on steep slopes: a grey relief whose east half is a 63° wall turns
 /// red there with a red rock, and keeps the same pixels on the flat west half.
 #[test]
@@ -12472,8 +12563,71 @@ fn opening_says_an_over_long_expression_in_a_positional_label_by() {
     project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null, "extra", long]);
     let s = Session::new(Project::from_json(&project.to_string()).unwrap());
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
-    assert!(said.len() == 1 && said[0].text.contains("2 label expression(s)"), "{said:?}");
-    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("2 label expression(s) longer than 10000 characters dropped")), "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("2 label expression(s) in a list of more than 4 entries dropped")), "{said:?}");
+    assert!(said.iter().all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedOverLimit)), "{said:?}");
+}
+
+/// A positional `by` of more than four entries doesn't read as a class: the reader drops every
+/// expression in it, the short ones too, and opening counts them (#4053). Four entries or fewer
+/// read as written and say nothing; entries that hold no expression are no loss.
+#[test]
+fn opening_says_a_positional_label_by_of_more_than_four_entries_dropped_its_expressions() {
+    let mut s = world();
+    s.run("labels.class.add", &json!({"layer": "Cities", "name": "Big", "where": "pop_max > 5000000"})).unwrap();
+    let base: Value = serde_json::from_str(&serde_json::to_string(&s.project).unwrap()).unwrap();
+    let cities = base["maps"][0]["layers"].as_array().unwrap().iter().position(|l| l["name"] == "Cities").unwrap();
+    let said = |project: &Value| {
+        let s = Session::new(Project::from_json(&project.to_string()).unwrap());
+        s.notices.iter().filter(|n| n.text.contains("label expression")).cloned().collect::<Vec<_>>()
+    };
+    let by_default = |by: Value| {
+        let mut p = base.clone();
+        p["maps"][0]["layers"][cities]["labels"]["by"] = by;
+        p
+    };
+    let by_class = |by: Value| {
+        let mut p = base.clone();
+        p["maps"][0]["layers"][cities]["labels"]["classes"][0]["by"] = by;
+        p
+    };
+    let code = Some(rustgis_data::loss::LossCode::DroppedOverLimit);
+    // The Default class and a named class: each expression in the list is counted, wherever it stands.
+    for project in
+        [by_default(json!(["upper(name)", "12", null, "'red'", "extra"])), by_class(json!(["upper(name)", "12", null, "'red'", "extra"]))]
+    {
+        let notes = said(&project);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].text.contains("4 label expression(s) in a list of more than 4 entries dropped while opening the project"),
+            "{notes:?}"
+        );
+        assert_eq!(notes[0].loss(), code);
+    }
+    let loaded = Project::from_json(&by_default(json!(["upper(name)", "12", null, "'red'", "extra"])).to_string()).unwrap();
+    assert!(loaded.maps[0].layer_by_name("Cities").unwrap().labels.default.by.is_empty(), "the reader drops the list");
+    // Four entries read as the class and say nothing; so does the object form.
+    for fine in [json!(["a", "b", "c", "d"]), json!(["a", null, null, null]), json!({"text": "a", "angle": "45"})] {
+        let project = by_default(fine.clone());
+        assert!(said(&project).is_empty(), "{fine}: {:?}", said(&project));
+        let loaded = Project::from_json(&project.to_string()).unwrap();
+        assert_eq!(loaded.maps[0].layer_by_name("Cities").unwrap().labels.default.by.text.as_deref(), Some("a"), "{fine}");
+    }
+    // Five entries that hold no expression lose none.
+    let none = by_default(json!(["", " ", null, 3, true]));
+    assert!(said(&none).is_empty(), "{:?}", said(&none));
+    // A class the reader drops as a repeat of Default's name is said by that notice, not counted here.
+    let mut repeated = base.clone();
+    let classes = repeated["maps"][0]["layers"][cities]["labels"]["classes"].as_array_mut().unwrap();
+    let mut again = classes[0].clone();
+    again["name"] = json!("BIG");
+    again["by"] = json!(["a", "b", "c", "d", "e"]);
+    classes.push(again);
+    assert!(said(&repeated).is_empty(), "{:?}", said(&repeated));
+    // A long list opens and is counted whole.
+    let notes = said(&by_default(Value::Array((0..100_000).map(|i| json!(format!("f{i}"))).collect())));
+    assert!(notes.len() == 1 && notes[0].text.contains("100000 label expression(s) in a list of more than 4 entries"), "{notes:?}");
 }
 
 /// How much of its line a fitted label is spread over (#2265): `stretch` on the text symbol,
@@ -36714,6 +36868,54 @@ fn rasters_made_from_rounded_ones_keep_the_rounded_note() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A resample's factor is a whole number from 2 to 64: one given outside that, or with a fraction,
+/// or not a number, is refused and makes no layer, not resampled by 2 or 64 without a word
+/// (#4238). An omitted or null factor is 2; a whole number as a float or as text is taken.
+#[test]
+fn a_resample_factor_that_is_not_a_whole_number_from_2_to_64_is_refused() {
+    use base64::Engine;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_000_000.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let cells = vec![(0..10_000).map(|i| i as f32).collect()];
+    let r = Raster::new("grid", 100, 100, cells, gt, Crs::from_epsg(32633).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(geotiff::write(&r, 0).unwrap());
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataBytes", &json!({"fileName": "grid.tif", "data": data})).unwrap();
+    let layers = s.map().layers.len();
+    let e = s.run("raster.process", &json!({"layer": "grid", "operation": "resample", "factor": 1.25})).unwrap_err();
+    assert_eq!(e, "factor 1.25: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize");
+    let refused = [json!(1.25), json!(2.5), json!(1), json!(0.5), json!(-3), json!(0), json!(65), json!(100), json!(1e20)];
+    let not_numbers = [json!("abc"), json!("2.5"), json!(""), json!("inf"), json!("NaN"), json!(true), json!([4]), json!({"k": 4})];
+    for factor in refused.into_iter().chain(not_numbers) {
+        let e = s.run("raster.process", &json!({"layer": "grid", "operation": "resample", "factor": factor})).unwrap_err();
+        let want =
+            format!("factor {factor}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize");
+        assert_eq!(e, want);
+        assert_eq!(s.map().layers.len(), layers, "factor {factor}: no layer made");
+    }
+    let size = |s: &Session, name: &str| {
+        let r = s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+        (r.width, r.height, r.transform.pixel_width)
+    };
+    let taken = [
+        (None, (50, 50, 2.0)),
+        (Some(Value::Null), (50, 50, 2.0)),
+        (Some(json!(2)), (50, 50, 2.0)),
+        (Some(json!(3.0)), (33, 33, 3.0)),
+        (Some(json!(" 3 ")), (33, 33, 3.0)),
+        (Some(json!(64)), (1, 1, 64.0)),
+    ];
+    for (i, (factor, want)) in taken.into_iter().enumerate() {
+        let name = format!("r{i}");
+        let mut p = json!({"layer": "grid", "operation": "resample", "name": name});
+        if let Some(f) = &factor {
+            p["factor"] = f.clone();
+        }
+        s.run("raster.process", &p).unwrap_or_else(|e| panic!("factor {factor:?}: {e}"));
+        assert_eq!(size(&s, &name), want, "factor {factor:?}");
+    }
 }
 
 /// A raster derived from a multiband grey one (resampled, clipped, pixel-edited) keeps every band
@@ -72937,7 +73139,7 @@ fn a_qgis_style_given_with_a_files_contents_is_applied_to_its_layers() {
     let mark = s.notice_mark();
     let r = s.run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": points, "qgisStyleText": "<not-qgis/>"})).unwrap();
     assert_eq!(transparency(&s, &r), Some(0.0));
-    assert!(r["qgisStyle"]["error"].as_str().is_some_and(|e| e.contains("<qgis>")), "{r}");
+    assert!(r["qgisStyle"]["error"].as_str().is_some_and(|e| e.contains("its root element isn't qgis")), "{r}");
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("wasn't applied")));
 
     // A file that adds no layer (a table) has nothing to style: said.
@@ -73014,7 +73216,7 @@ fn a_qgis_style_beside_a_file_is_applied_when_it_is_added() {
     let mark = s.notice_mark();
     let r = s.run("layer.addData", &json!({"path": path})).unwrap();
     assert_eq!(added(&s), Some(0.0));
-    assert!(r["qgisStyle"]["error"].as_str().is_some_and(|e| e.contains("<qgis>")), "{r}");
+    assert!(r["qgisStyle"]["error"].as_str().is_some_and(|e| e.contains("its root element isn't qgis")), "{r}");
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("wasn't applied")));
 
     // A RustGIS project keeps the style its layer has there: reopened, linked or copied, the
@@ -73851,4 +74053,94 @@ fn stroke_levels_reach_point_and_polygon_layers() {
         s.run("edit.undo", &Value::Null).unwrap();
     }
     assert!(!s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
+}
+
+/// Deleting rows of a standalone table moves its selection with the rows that stay, and drops a
+/// selected row that went, whether the call runs here or lands from the table worker.
+#[test]
+fn deleting_table_rows_moves_the_selection_with_the_rows_that_stay() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    for ahead in [false, true] {
+        let mut s = world();
+        s.run("layer.addDataText", &json!({"fileName": "sites.csv", "text": "id,street\n1,a\n2,b\n3,c\n4,d\n5,e\n"})).unwrap();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        s.active_layer = None;
+        // Rows 2, 3 and 4 (ids 3, 4 and 5).
+        s.run("select.byAttributes", &json!({"table": "sites", "where": "id > 2"})).unwrap();
+        assert_eq!(s.project.tables[0].selection, [2, 3, 4]);
+        // Row 0 (before the selection) and row 3 (selected) go.
+        let delete = json!({"table": "sites", "rows": [0, [3, 3]]});
+        if ahead {
+            let read = read_ahead(&mut s, "edit.delete", &delete).unwrap().run(&Control::new()).unwrap();
+            read_land(&mut s, read).unwrap();
+        } else {
+            s.run("edit.delete", &delete).unwrap();
+        }
+        let ids: Vec<String> = (0..s.project.tables[0].features.len()).map(|r| s.project.tables[0].value(r, 0).to_string()).collect();
+        assert_eq!(ids, ["2", "3", "5"], "ahead: {ahead}");
+        // Ids 3 and 5 are still the selected ones, at their new places.
+        assert_eq!(s.project.tables[0].selection, [1, 2], "ahead: {ahead}");
+        s.run("edit.undo", &Value::Null).unwrap();
+        assert_eq!(s.project.tables[0].selection, [2, 3, 4], "ahead: {ahead}: undone");
+    }
+}
+
+/// A delete naming many runs renumbers a large selection the same way as a few: each selected row
+/// that stays moves up by the rows deleted before it, and each deleted row leaves the selection.
+#[test]
+fn deleting_many_table_row_runs_moves_a_large_selection() {
+    let mut s = world();
+    let n = 4000usize;
+    let mut text = String::from("id\n");
+    for i in 0..n {
+        text.push_str(&format!("{i}\n"));
+    }
+    s.run("layer.addDataText", &json!({"fileName": "many.csv", "text": text})).unwrap();
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    s.active_layer = None;
+    s.project.tables[0].selection = (0..n).collect();
+    // Every even row goes, as a run of its own, and the first run of three rows too.
+    let mut rows: Vec<Value> = vec![json!([0, 2])];
+    rows.extend((4..n).step_by(2).map(|r| json!([r, r])));
+    s.run("edit.delete", &json!({"table": "many", "rows": rows})).unwrap();
+    let kept: Vec<usize> = (0..n).filter(|r| !(*r <= 2 || (*r >= 4 && r % 2 == 0))).collect();
+    let ids: Vec<usize> =
+        (0..s.project.tables[0].features.len()).map(|r| s.project.tables[0].value(r, 0).to_string().parse().unwrap()).collect();
+    assert_eq!(ids, kept);
+    assert_eq!(s.project.tables[0].selection, (0..kept.len()).collect::<Vec<_>>());
+}
+
+/// A script's table tool recorded on a worker is not taken when the table's selected rows changed
+/// since: it would install the sum of the rows that were selected then.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_tool_run_ahead_on_a_table_is_not_taken_after_its_selection_changed() {
+    if isolate_process_test("tests::a_tool_run_ahead_on_a_table_is_not_taken_after_its_selection_changed") {
+        return;
+    }
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let p = json!({"name": "Total"});
+    for changed in [false, true] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addDataText", &json!({"fileName": "vals.csv", "text": "v\n1\n10\n"})).unwrap();
+        s.run(
+            "model.new",
+            &json!({"name": "Total", "steps": [
+                {"tool": "summaryStatistics", "params": {"input": "vals", "statistics": [{"field": "v", "statistic": "SUM"}]}}
+            ]}),
+        )
+        .unwrap();
+        s.run("select.byAttributes", &json!({"table": "vals", "where": "v < 5"})).unwrap();
+        let read = read_ahead(&mut s, "model.run", &p).unwrap().run(&Control::new()).unwrap();
+        if changed {
+            s.run("select.byAttributes", &json!({"table": "vals", "where": "v > 5"})).unwrap();
+        }
+        read_land(&mut s, read).unwrap_or_else(|e| panic!("changed: {changed}: {e}"));
+        assert_eq!(s.tools_taken, usize::from(!changed), "changed: {changed}");
+        let t = s.project.tables.last().unwrap();
+        let want = rustgis_data::Value::Float(if changed { 10.0 } else { 1.0 });
+        assert_eq!(t.value(0, t.field_index("SUM_v").unwrap()), &want, "changed: {changed}");
+    }
 }
