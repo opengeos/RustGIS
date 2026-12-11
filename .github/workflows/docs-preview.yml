@@ -60,7 +60,7 @@ jobs:
               changed_file="$(mktemp)"
               trap 'rm -f "$changed_file"' EXIT
               if git diff -z --no-renames --name-only "$fork_point" HEAD >"$changed_file" 2>/dev/null; then
-                if grep -zqE '^(docs/|zensical\.toml$|requirements_docs\.txt$|README\.md$|ROADMAP\.md$|CONTRIBUTING\.md$|\.github/workflows/docs-preview\.yml$)' "$changed_file"; then
+                if grep -zqE '^(docs/|overrides/|zensical\.toml$|requirements_docs\.txt$|README\.md$|ROADMAP\.md$|CONTRIBUTING\.md$|\.github/workflows/docs-preview\.yml$)' "$changed_file"; then
                   build_docs=true
                 fi
                 if grep -zqE '^(apps/rustgis-web/|crates/(ui-egui|ui-touch|render|map|tiles)/)' "$changed_file"; then

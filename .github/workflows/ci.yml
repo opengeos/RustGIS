@@ -164,6 +164,8 @@ jobs:
           wasm=false
           if [ "$PACKAGES" = --workspace ] || grep -qE '(^| )-p rustgis-web( |$)' <<<"$PACKAGES"; then
             wasm=true
+          elif [ -n "${changed_file:-}" ] && [ -f "$changed_file" ] && grep -zqE '^xtask/src/main\.rs$' "$changed_file"; then
+            wasm=true
           fi
           rows=false
           if [ "$PACKAGES" != none ]; then
