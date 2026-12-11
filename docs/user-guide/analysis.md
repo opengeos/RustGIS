@@ -1231,7 +1231,7 @@ how many; if none has a polygon, it is an error. **Summarize Within**
 its edge; a point where polygons overlap counts in each of them. It takes a polygon layer and a
 point layer, and refuses others: to share numeric fields' sums out to zones by area, use Tabulate
 Intersection. A line or polygon in the point layer (read from a file of mixed geometries) is left
-out, with its values, and said.
+out, with its values, and the tool says how many.
 
 Both tools take `statistics` to add summary fields: the list Summary Statistics takes, with the
 same statistics, rules for text fields, empty values and output types (above), and `separator`

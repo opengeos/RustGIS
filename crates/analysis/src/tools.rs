@@ -7202,7 +7202,8 @@ fn merc_extent(g: &impl geo::CoordsIter<Scalar = f64>) -> Extent {
 /// ([`crate::convert::plane`]), where the test runs: the analysis plane, which goes on past 85.05° to
 /// the poles (#1033), or a projected layer's own coordinates. The statistics
 /// asked for, of the point layer's fields, are over the same points, as `<STAT>_<field>` after
-/// `point_count`.
+/// `point_count`. A line or polygon feature of the point layer (one read from a file of mixed
+/// geometries) is left out, with its values, and the loss says how many (#4224).
 fn count_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     count_points_on(inp, p, None)
 }
@@ -7265,8 +7266,8 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     let cand_bytes = zones.len().saturating_mul(std::mem::size_of::<usize>());
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_scratch(point_rows.len(), PARALLEL_FEATURES, cand_bytes));
     // Line and polygon features of a point layer (one read from a file of mixed geometries): left
-    // out below.
-    let not_points = point_rows.iter().filter(|&&r| pts.features.geometry(r).is_some_and(|g| !is_points(g))).count();
+    // out, each meeting no polygon, and counted as the batches are taken.
+    let mut not_points = 0usize;
     for batch in point_rows.chunks(POINT_BATCH) {
         // Each point's polygons, by their place in `zones`, in the order the index gives them.
         let met_by = crate::parallel::try_map_on(batch, threads, Vec::new, |cand_buf, _, &r| {
@@ -7293,6 +7294,7 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
             Ok(met)
         })?;
         for (&r, met_zones) in batch.iter().zip(met_by) {
+            not_points += usize::from(pts.features.geometry(r).is_some_and(|g| !is_points(g)));
             let mut met = false;
             for zi in met_zones {
                 let Some((row, ..)) = zones.get(zi) else { continue };
@@ -15618,6 +15620,20 @@ mod tests {
         };
         assert_eq!(column("point_count"), [Value::Int(1), Value::Int(1)]);
         assert_eq!(column("SUM_capacity"), [Value::Float(10.0), Value::Float(5.0)]);
+        // Only the rows read are counted: with the point and the multipoint selected, nothing is
+        // left out, and the same is counted.
+        struct Picked(Map, Vec<usize>);
+        impl Inputs for Picked {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                self.0.dataset(layer)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                if layer == "mixed" { &self.1 } else { &[] }
+            }
+        }
+        let picked = count_points(&Picked(m, vec![0, 1, 1]), &p).unwrap();
+        assert_eq!(picked.messages, ["Summarize Within: 2 points counted"]);
+        assert!(picked.losses.is_empty(), "{:?}", picked.losses);
     }
 
     /// Summarize Within, through its index, counts what testing every point against every polygon
