@@ -187,10 +187,16 @@ fn a_publication_figure_does_not_cut_long_labels_outside() {
         let dir = std::env::temp_dir().join(format!("rustgis-4069-{}-{case}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _removed = Removed(dir.clone());
-        let mark = s.notice_mark();
-        s.run("layout.export", &json!({"path": dir.join("figure.png"), "dpi": 72})).unwrap();
-        let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert!(!said.iter().any(|n| n.contains("grid labels")), "{grid}: {said:?}");
+        let cut = |s: &mut Session| {
+            let mark = s.notice_mark();
+            s.run("layout.export", &json!({"path": dir.join("figure.png"), "dpi": 72})).unwrap();
+            s.notices_since(mark).iter().any(|n| n.text.contains("grid labels"))
+        };
+        assert!(!cut(&mut s), "{grid}");
+        // The same labels run off once the frame is at the page's edge: they are drawn at all.
+        let frame = s.project.layouts[0].elements.iter().find(|e| e.name == "Map Frame").unwrap().id;
+        s.run("layout.update", &json!({"element": frame, "x": 0})).unwrap();
+        assert!(cut(&mut s), "{grid}");
     }
 }
 
