@@ -7297,13 +7297,15 @@ const POINT_BATCH: usize = if cfg!(test) { 256 } else { 65_536 };
 /// Cancel is looked at, and progress counted, between points.
 fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolResult, String> {
     let polys = input(inp, p, "polygons")?;
-    if polys.geometry_type != GeometryType::Polygon {
+    // A layer with no geometry at all (an empty file, or one of null geometries) is typed `None`:
+    // taken on either side, as before, its rows meet nothing, and a point row's loss is said below.
+    if !matches!(polys.geometry_type, GeometryType::Polygon | GeometryType::None) {
         return Err(format!("'{}' is not a polygon layer", polys.name));
     }
     let pts = input(inp, p, "points")?;
     // A line or polygon feature would be counted, and its whole value summed, in every zone it
     // meets: a layer of them is refused, and one in a point layer is left out below.
-    if pts.geometry_type != GeometryType::Point {
+    if !matches!(pts.geometry_type, GeometryType::Point | GeometryType::None) {
         let shared = if pts.geometry_type == GeometryType::Polygon {
             "; Tabulate Intersection shares numeric fields' sums out to the zones by area"
         } else {
@@ -15834,16 +15836,17 @@ mod tests {
         roads.push(Some(Geometry::Line(vec![vec![Coord::new(0.1, 0.1), Coord::new(1.9, 0.1)]])), vec![]);
         let mut wells = Dataset::new("wells", GeometryType::Point, vec![]);
         wells.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![]);
+        // Layers with no geometry at all, typed `None`: one empty, one of a row with none.
         let census = Dataset::new("census", GeometryType::None, vec![]);
-        let m = Map([zones, lakes, roads, wells, census].into_iter().map(|d| (d.name.clone(), d)).collect());
+        let mut unplaced = Dataset::new("unplaced", GeometryType::None, vec![Field::new("capacity", FieldType::Double)]);
+        unplaced.push(None, vec![Value::Float(4.0)]);
+        let m = Map([zones, lakes, roads, wells, census, unplaced].into_iter().map(|d| (d.name.clone(), d)).collect());
         let not_points = "is not a point layer: Summarize Within counts points";
         let cases = [
             ("zones", "lakes", format!("'lakes' {not_points}; Tabulate Intersection shares numeric fields' sums out to the zones by area")),
             ("zones", "roads", format!("'roads' {not_points}")),
-            ("zones", "census", format!("'census' {not_points}")),
             ("wells", "wells", "'wells' is not a polygon layer".to_string()),
             ("roads", "wells", "'roads' is not a polygon layer".to_string()),
-            ("census", "wells", "'census' is not a polygon layer".to_string()),
         ];
         for (polygons, points, refused) in cases {
             let p = serde_json::json!({"polygons": polygons, "points": points, "statistics": [{"field": "capacity", "statistic": "SUM"}]});
@@ -15853,6 +15856,25 @@ mod tests {
         let counted = count_points(&m, &serde_json::json!({"polygons": "zones", "points": "wells"})).unwrap();
         assert_eq!(counted.messages, ["Summarize Within: 1 points counted"]);
         assert!(counted.losses.is_empty(), "{:?}", counted.losses);
+        // A layer with no geometry is taken on either side, as before this check: nothing in it
+        // meets anything, and a point row left out is said.
+        let run = |polygons: &str, points: &str| {
+            let p = serde_json::json!({"polygons": polygons, "points": points});
+            let r = count_points(&m, &p).unwrap();
+            let Output::Layer(out) = &r.output else { panic!("a layer") };
+            let counts: Vec<_> = (0..out.features.len()).map(|row| out.features.value(row, out.fields.len() - 1).clone()).collect();
+            (r.messages, r.losses.iter().map(|l| (l.code, l.text.clone())).collect::<Vec<_>>(), counts)
+        };
+        let none_counted = vec!["Summarize Within: 0 points counted".to_string()];
+        assert_eq!(run("zones", "census"), (none_counted.clone(), vec![], vec![Value::Int(0), Value::Int(0)]));
+        let unplaced_lost = (
+            rustgis_data::loss::LossCode::DroppedFeature,
+            "Summarize Within: 1 feature(s) of 'unplaced' left out, with their values: no geometry, or a line or polygon rather than a point"
+                .to_string(),
+        );
+        assert_eq!(run("zones", "unplaced"), (none_counted.clone(), vec![unplaced_lost], vec![Value::Int(0), Value::Int(0)]));
+        assert_eq!(run("census", "wells"), (none_counted.clone(), vec![], vec![]));
+        assert_eq!(run("unplaced", "wells"), (none_counted, vec![], vec![Value::Int(0)]));
     }
 
     /// A line or polygon feature in a point layer (read from a file of mixed geometries) is left
