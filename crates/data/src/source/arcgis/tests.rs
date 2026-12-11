@@ -335,8 +335,10 @@ fn layers_that_cant_be_read_a_view_at_a_time_are_refused_to_be_downloaded() {
         assert!(e.to_string().contains(NOT_LIVE), "{extra}: {e}");
     }
     // The query form's blank parameters ask for nothing (#4307).
-    let blank = "&resultOffset=&resultRecordCount=&objectIds=&geometry=&maxAllowableOffset=&quantizationParameters=";
+    let blank = "&resultOffset=&resultRecordCount=&objectIds=&geometry=&maxAllowableOffset=&quantizationParameters=&returnIdsOnly=false&returnCountOnly=false&returnExtentOnly=false";
     assert!(open_blocking(&format!("{query}{blank}")).is_ok());
+    // A switch turned on still asks for another answer.
+    assert!(open_blocking(&format!("{query}&returnIdsOnly=true")).is_err());
 }
 
 #[test]
