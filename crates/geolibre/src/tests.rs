@@ -1462,6 +1462,13 @@ fn a_tool_output_with_nan_values_is_read_with_them_as_null() {
     let r = finish(&job, &mut [("output.geojson".into(), marked)], &[], None);
     assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), None], "{:?}", r.messages);
     assert_eq!(r.losses, [said(1, "value")]);
+    // One broken otherwise, with nothing to replace, is kept as the tool wrote it, mark and all.
+    let mut broken = [b"\xEF\xBB\xBF".as_slice(), &nan_polygons("4")].concat();
+    broken.truncate(broken.len() - 5);
+    let mut files = [("output.geojson".to_string(), broken.clone())];
+    let r = finish(&job, &mut files, &[], None);
+    assert!(values(&r).is_empty() && r.losses.is_empty(), "{:?} {:?}", r.output, r.losses);
+    assert_eq!(files[0].1, broken);
     // In a place, the null is the reader's to refuse: it leaves that feature out and says so, and
     // the count is of the values replaced, that one too.
     let placed = String::from_utf8(nan_polygons("4")).unwrap().replacen("[[[4,0]", "[[[NaN,0]", 1);
@@ -1525,6 +1532,36 @@ fn only_bare_non_finite_values_are_read_as_null() {
     assert_eq!(fixed("[-inf-inf]"), Some(("[null-null]".into(), 2)));
     // White space around the value is kept.
     assert_eq!(fixed("{\"a\": NaN ,\n\"b\":[ inf ]}"), Some(("{\"a\": null ,\n\"b\":[ null ]}".into(), 2)));
+}
+
+/// Each pass of the rewrite is a step of the progress, its bytes counted as it goes over the file.
+#[test]
+fn a_rewrite_of_non_finite_values_counts_its_progress() {
+    /// Each step begun, with the bytes counted in it.
+    #[derive(Default)]
+    struct Steps(std::sync::Mutex<Vec<(u64, u64)>>);
+    impl rustgis_data::progress::Probe for Steps {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn begin(&self, total: u64) {
+            self.0.lock().unwrap().push((total, 0));
+        }
+        fn advance(&self, n: u64) {
+            if let Some(step) = self.0.lock().unwrap().last_mut() {
+                step.1 += n;
+            }
+        }
+    }
+    let steps = std::sync::Arc::new(Steps::default());
+    let _probe = rustgis_data::progress::install(Some(steps.clone()));
+    // Two and a half MiB: counted up to the last MiB looked at, in each pass.
+    let mut bytes = format!("[{}NaN]", "1,".repeat(5 << 18)).into_bytes();
+    let len = bytes.len() as u64;
+    assert_eq!(non_finite_as_null(&mut bytes).map_err(|e| e.to_string()), Ok(1));
+    let steps = steps.0.lock().unwrap().clone();
+    assert_eq!(steps.iter().map(|s| s.0).collect::<Vec<_>>(), [len, len]);
+    assert!(steps.iter().all(|s| (2 << 20..len).contains(&s.1)), "{steps:?}");
 }
 
 /// The rewrite looks at Cancel as it goes over the file, in both its passes.

@@ -1022,16 +1022,17 @@ fn non_finite_at(scan: &mut JsonScan, rest: &[u8]) -> Option<usize> {
 /// how many there were: 0, leaving it as it was, when there is none (or no room for the byte `null`
 /// adds to each `NaN` and `inf`). No second copy of the file is kept: the buffer grows by those
 /// bytes (which may move it once, as any growing buffer), the file is moved along by them, then
-/// written back from the start. Cancel is looked at once a MiB ([`CANCEL_EVERY`]): stopped while
-/// counting, the file is left as it was; while writing it back, it is left half-written, not to be
-/// read.
+/// written back from the start. Each pass is a step of the progress, its bytes counted once a MiB
+/// ([`CANCEL_EVERY`]), when Cancel is looked at too: stopped while counting, the file is left as it
+/// was; while writing it back, it is left half-written, not to be read.
 fn non_finite_as_null(json: &mut Vec<u8>) -> rustgis_data::Result<usize> {
-    let (mut count, mut grow, mut i, mut check) = (0, 0, 0, 0);
+    let (mut count, mut grow, mut i, mut counted) = (0, 0, 0, 0);
     let mut scan = JsonScan::default();
+    rustgis_data::progress::begin(json.len());
     while let Some(rest) = json.get(i..).filter(|r| !r.is_empty()) {
-        if i >= check {
-            rustgis_data::progress::check()?;
-            check = i + CANCEL_EVERY;
+        if i == 0 || i >= counted + CANCEL_EVERY {
+            rustgis_data::progress::step(i - counted)?;
+            counted = i;
         }
         let n = non_finite_at(&mut scan, rest);
         count += usize::from(n.is_some());
@@ -1048,12 +1049,13 @@ fn non_finite_as_null(json: &mut Vec<u8>) -> rustgis_data::Result<usize> {
     // What is written back never passes what is still to be read: each word adds at most one of
     // the `grow` bytes the file was moved along by. The text between words is written back a run
     // at a time, from `kept`.
-    let (mut read, mut kept, mut written, mut check) = (grow, grow, 0, 0);
+    let (mut read, mut kept, mut written, mut counted) = (grow, grow, 0, grow);
     let mut scan = JsonScan::default();
+    rustgis_data::progress::begin(len);
     while let Some(rest) = json.get(read..).filter(|r| !r.is_empty()) {
-        if read >= check {
-            rustgis_data::progress::check()?;
-            check = read + CANCEL_EVERY;
+        if read == grow || read >= counted + CANCEL_EVERY {
+            rustgis_data::progress::step(read - counted)?;
+            counted = read;
         }
         let Some(n) = non_finite_at(&mut scan, rest) else {
             read += 1;
@@ -1315,15 +1317,15 @@ fn load(
             if (ext == "geojson" || layer)
                 && matches!(&read, Err(rustgis_data::DataError::Format(e)) if rustgis_data::io::file_size_error_args(e).is_none())
             {
-                file.drain(..mark);
                 match non_finite_as_null(file) {
                     Ok(n) => non_finite = n,
                     Err(e) => read = Err(e),
                 }
                 // Read again, it is what it now reads as, but for a reader's error: the first one
-                // says where the file was broken as the tool wrote it.
+                // says where the file was broken as the tool wrote it. Read after a byte-order mark,
+                // which the reader refuses, as the first time; the mark stays in the file.
                 if non_finite > 0 {
-                    match rustgis_data::io::read_bytes(file_name, file) {
+                    match rustgis_data::io::read_bytes(file_name, file.get(mark..).unwrap_or_default()) {
                         Err(e) if !matches!(e, rustgis_data::DataError::Cancelled) => {}
                         again => read = again,
                     }
