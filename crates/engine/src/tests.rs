@@ -44494,3 +44494,52 @@ fn an_animation_says_when_its_frames_cant_fit_the_view() {
     assert!(said(&mut s, 1200, 720).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The desktop app connects to a PostGIS database and probes its tables on a thread of its own
+/// before `layer.addDatabase` runs: what fails there is the command's failure, said as it would
+/// be, without the password. Other databases are read where the command runs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_database_reads_postgis_ahead() {
+    use rustgis_analysis::control::Control;
+    let mut s = Session::new(Project::default());
+    let p = json!({"database": "postgresql://u:s3cret@127.0.0.1:1/gis", "password": "pw"});
+    let read = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &p).unwrap();
+    assert!(read.reads());
+    let read = read.run(&Control::new()).unwrap();
+    let ahead = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+    let here = s.run("layer.addDatabase", &p).unwrap_err();
+    assert_eq!(ahead, here);
+    assert!(ahead.starts_with("gis: ") && !ahead.contains("s3cret") && !ahead.contains(":pw"), "{ahead}");
+    assert!(s.map().layers.is_empty());
+    let mysql = json!({"database": "mysql://me@127.0.0.1:1/gis"});
+    assert!(!crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &mysql).unwrap().reads());
+}
+
+/// A live PostGIS database added through the read the desktop app makes ahead: the same layers
+/// as added where the command runs, and nothing added when it is cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with geometry tables in RUSTGIS_TEST_POSTGIS"]
+fn postgis_live_added_ahead() {
+    use rustgis_analysis::control::Control;
+    let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+    let p = json!({"database": dsn});
+    let layers = |s: &Session| s.map().layers.iter().map(|l| (l.name.clone(), l.feature_count())).collect::<Vec<_>>();
+    let mut here = Session::new(Project::default());
+    let r = here.run("layer.addDatabase", &p).unwrap();
+    let mut ahead = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut ahead, "layer.addDatabase", &p).unwrap();
+    let read = read.run(&Control::new()).unwrap();
+    let r2 = crate::cmd::reads::read_land(&mut ahead, read).unwrap();
+    assert_eq!(r["features"], r2["features"]);
+    assert!(layers(&here).len() > 1, "{:?}", layers(&here));
+    assert_eq!(layers(&here), layers(&ahead));
+    // Cancelled once it has started (at its first check, after connecting): nothing added,
+    // nothing to undo.
+    let mut cancelled = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut cancelled, "layer.addDatabase", &p).unwrap();
+    let e = read.run(&Control::cancelled_once_started()).err().unwrap_or_default();
+    assert!(e.contains("cancelled") && !e.contains("before it started"), "{e}");
+    assert!(cancelled.map().layers.is_empty() && cancelled.undo.is_empty());
+}
