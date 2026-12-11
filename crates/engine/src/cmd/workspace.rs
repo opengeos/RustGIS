@@ -179,7 +179,7 @@ pub fn commands() -> Vec<C> {
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }).inputs(map_render_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
-        .params(r#"{"path": "*.zip", "fps"?: 1..30, "width"?, "height"?: px of each frame, 64 to 1920 × 64 to 1080 (default 640 × 400; the map view at its current size, at each keyframe's centre and scale, is fitted into the frame, as share.exportMap does)}"#),
+        .params(r#"{"path": "*.zip", "fps"?: 1..30, "width"?: px, "height"?: px} (each frame 64 to 1920 × 64 to 1080, 640 × 400 by default, either side alone; the map view at its current size, at each keyframe's centre and scale, is fitted into the frame, as share.exportMap does)"#),
         // Profiles.
         C::new("profile.create", "Create Profile", "View › Profile Viewing", |s, p| {
             let pts = points(p)?;
