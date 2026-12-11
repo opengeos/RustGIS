@@ -381,3 +381,33 @@ fn a_failure_is_told_by_the_layout_it_is_of_not_the_name_it_had() {
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].contains("'Renamed'"), "{said:?}");
 }
+
+/// A view whose project is replaced in the frame that starts its drawing.
+fn view_replaced_once(app: RustGisApp) -> View {
+    let (mut fonts, mut replaced) = (false, false);
+    egui_kittest::Harness::builder().with_size(vec2(1000.0, 760.0)).with_max_steps(1).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            super::super::show(app, ui);
+            if app.page_drawing() && !replaced {
+                replaced = true;
+                app.layout.worker.panic = false;
+                app.session.opened += 1;
+            }
+        },
+        app,
+    )
+}
+
+#[test]
+fn a_bug_in_a_drawing_of_a_project_since_replaced_is_said() {
+    let mut app = app();
+    app.layout.worker.panic = true;
+    let mut h = view_replaced_once(app);
+    settle(&mut h);
+    assert_eq!(said(&h, "failed unexpectedly"), 1);
+}
