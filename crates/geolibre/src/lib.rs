@@ -955,7 +955,8 @@ fn json_not_tiff(bytes: &[u8]) -> Option<&[u8]> {
 
 /// `json` with each bare `NaN`, `inf`, `-inf`, `Infinity` or `-Infinity` value as `null`, and how
 /// many there were; `None` when there is none (or no room for the copy). Only whole words outside
-/// strings count: a name or text that says `NaN` stays.
+/// strings count: a name or text that says `NaN` stays. `null` is a byte longer than `NaN` and
+/// `inf`, so the copy is reserved for one more byte per three of the file.
 fn non_finite_as_null(json: &[u8]) -> Option<(Vec<u8>, usize)> {
     const WORDS: [&[u8]; 5] = [b"-Infinity", b"Infinity", b"-inf", b"inf", b"NaN"];
     let (mut out, mut count, mut copied) = (Vec::new(), 0, 0);
@@ -973,11 +974,13 @@ fn non_finite_as_null(json: &[u8]) -> Option<(Vec<u8>, usize)> {
         } else if b == b'"' {
             in_string = true;
         } else if let Some(word) = WORDS.iter().find(|w| {
+            let part = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'.';
             json.get(i..).is_some_and(|rest| rest.starts_with(w))
-                && !json.get(i + w.len()).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                && !i.checked_sub(1).and_then(|j| json.get(j)).is_some_and(part)
+                && !json.get(i + w.len()).is_some_and(part)
         }) {
             if count == 0 {
-                out.try_reserve(json.len()).ok()?;
+                out.try_reserve(json.len().saturating_add(json.len() / 3 + 1)).ok()?;
             }
             out.extend_from_slice(json.get(copied..i)?);
             out.extend_from_slice(b"null");
@@ -1253,7 +1256,7 @@ fn load(
                         losses.push(LossMessage {
                             code: LossCode::DroppedValue,
                             text: format!(
-                                "{layer_name}: {non_finite} {what} the tool wrote as NaN or infinite, which GeoJSON can't hold, read as empty (null)"
+                                "{layer_name}: {non_finite} {what} the tool wrote as NaN or infinite, which JSON can't hold, read as null"
                             ),
                         });
                     }

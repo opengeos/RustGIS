@@ -1351,7 +1351,7 @@ fn a_tool_output_with_nan_values_is_read_with_them_as_null() {
     let job = polygons_job("output.geojson");
     let said = |n: usize, what: &str| LossMessage {
         code: LossCode::DroppedValue,
-        text: format!("polys: {n} {what} the tool wrote as NaN or infinite, which GeoJSON can't hold, read as empty (null)"),
+        text: format!("polys: {n} {what} the tool wrote as NaN or infinite, which JSON can't hold, read as null"),
     };
     // Each word the runner writes for a value that isn't a finite number: the whole output comes
     // back, that value empty, and said once with the count.
@@ -1365,11 +1365,19 @@ fn a_tool_output_with_nan_values_is_read_with_them_as_null() {
     let two = String::from_utf8(nan_polygons("NaN")).unwrap().replace(r#""VALUE":1}"#, r#""VALUE":[inf, 1]}"#);
     let r = finish(&job, &[("output.geojson".into(), two.into_bytes())], &[], None);
     assert_eq!(r.losses, [said(2, "values")]);
-    // GeoJSON the tool wrote into the `.tif` it was given is read the same way (#2762).
-    let tif = polygons_job("output.tif");
-    let r = finish(&tif, &[("output.tif".into(), nan_polygons("NaN"))], &[], None);
-    assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), None], "{:?}", r.messages);
-    assert_eq!(r.losses, [said(1, "value")]);
+    // GeoJSON the tool wrote into the `.tif` or `.json` it was given is read the same way (#2762).
+    for file in ["output.tif", "output.json"] {
+        let r = finish(&polygons_job(file), &[(file.into(), nan_polygons("NaN"))], &[], None);
+        assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), None], "{file}: {:?}", r.messages);
+        assert_eq!(r.losses, [said(1, "value")], "{file}");
+    }
+    // In a place, the null is the reader's to refuse: it leaves that feature out and says so, and
+    // the values read as null are counted as well.
+    let placed = String::from_utf8(nan_polygons("4")).unwrap().replacen("[[[4,0]", "[[[NaN,0]", 1);
+    let r = finish(&job, &[("output.geojson".into(), placed.into_bytes())], &[], None);
+    assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0)], "{:?}", r.messages);
+    assert_eq!(r.losses.iter().map(|l| l.code).collect::<Vec<_>>(), [LossCode::DroppedFeature, LossCode::DroppedValue], "{:?}", r.losses);
+    assert_eq!(r.losses.last(), Some(&said(1, "value")));
     // A clean output says nothing; one broken otherwise still says the reader's error.
     let r = finish(&job, &[("output.geojson".into(), nan_polygons("4"))], &[], None);
     assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), Some(4.0)]);
@@ -1388,9 +1396,13 @@ fn only_bare_non_finite_values_are_read_as_null() {
     // Text that looks like a value list, or goes on past an escaped quote, is still text.
     assert_eq!(fixed(r#"{"s":"a, NaN","t":"[inf"}"#), None);
     assert_eq!(fixed(r#"{"s":"q\", NaN"}"#), None);
+    // A doubled backslash ends in the string's own end.
+    assert_eq!(fixed(r#"{"s":"a\\","v":NaN}"#), Some((r#"{"s":"a\\","v":null}"#.into(), 1)));
     // Whole words only: none of these is a bare non-finite value.
     assert_eq!(fixed(r#"{"a":"x","b":1,"c":null,"d":true}"#), None);
     assert_eq!(fixed(r#"{"a":NaNa}"#), None);
+    assert_eq!(fixed(r#"{"a":xNaN}"#), None);
+    assert_eq!(fixed(r#"{"a":1.inf}"#), None);
     assert_eq!(fixed(r#"{"a":info}"#), None);
     assert_eq!(fixed(r#"{"a":nan}"#), None);
     // White space around the value is kept.
