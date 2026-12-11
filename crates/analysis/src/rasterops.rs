@@ -754,6 +754,7 @@ const SIGHT_RADIUS_M: f64 = 6_371_000.0 * 7.0 / 6.0;
 /// points can be more than a cell apart. The points are spread evenly in longitude/latitude, as
 /// the cells are counted between the ends: on a projected grid where that line bends or its
 /// scale changes (a long line, or one near a pole in a polar system) they can be farther apart.
+/// Each point is given in the ends' own longitudes, as [`profile`] gives them.
 pub fn line_of_sight(
     r: &Raster,
     band: usize,
@@ -763,10 +764,27 @@ pub fn line_of_sight(
     hb: f64,
     samples: usize,
 ) -> Option<(bool, Vec<(f64, Coord, Option<f64>, bool)>)> {
+    // A projected grid has its places within -180..180° (a geographic one wraps its columns): ends
+    // given past 180° (a path in 0..360°) are read there, the short way, as their cells are counted.
+    let (given_a, given_b) = (a, b);
+    let fold = !r.transformer().is_geographic();
+    let (a, b) = if fold { (Coord::new(rustgis_geom::fold_lon(a.x), a.y), Coord::new(rustgis_geom::fold_lon(b.x), b.y)) } else { (a, b) };
     // With an end that has no place in the raster's system there is no ground to read there
     // either (the observer's makes this `None`; a target's is hidden): `samples` points.
     let cells = cells_along(r, a, b).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
-    let prof = profile(r, band, &[a, b], samples.max(cells.saturating_add(1)));
+    let mut prof = profile(r, band, &[a, b], samples.max(cells.saturating_add(1)));
+    // The points keep the ends' own longitudes, as a profile of the ends as given does: a leg
+    // under 180° long runs on from the first end without a jump of a turn, past 180° too.
+    if fold && (given_b.x - given_a.x).abs() <= 180.0 {
+        let mut last = given_a.x;
+        for (_, p, _) in &mut prof {
+            let turns = ((last - p.x) / 360.0).round();
+            if turns != 0.0 {
+                p.x += 360.0 * turns;
+            }
+            last = p.x;
+        }
+    }
     let (_, _, za) = *prof.first()?;
     let eye = za? + ha;
     let drop = |d: f64| d * d / (2.0 * SIGHT_RADIUS_M);
@@ -3681,6 +3699,26 @@ mod tests {
             let top = prof.get(1005).and_then(|p| p.2).unwrap_or(0.0);
             assert!((top - if wall { 150.0 } else { 100.0 }).abs() < 1e-6, "the ground at the wall: {top}");
         }
+    }
+
+    /// On a projected grid a line given past 180° (a path in 0..360°) reads its ground where it
+    /// is: flat sea round a world Web Mercator grid, seen from 1 km up, 1° across the antimeridian
+    /// from 179.5° to 180.5° (-179.5° on the grid), is in view at every point, the far end too.
+    #[test]
+    fn line_of_sight_past_180_reads_a_projected_grid_where_it_is() {
+        let half = 20_037_508.342789244;
+        let merc = GeoTransform { origin_x: -half, origin_y: 1500.0, pixel_width: 1000.0, pixel_height: -1000.0 };
+        let crs = Crs::from_epsg(3857).unwrap_or_else(|| panic!("3857"));
+        let world = Raster::new("merc", 40_076, 3, vec![vec![0.0; 120_228]], merc, crs, None, ColorHint::Gray, "Float32")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (seen, prof) = line_of_sight(&world, 0, Coord::new(179.5, 0.0), Coord::new(180.5, 0.0), 1000.0, 0.0, 400)
+            .unwrap_or_else(|| panic!("no line of sight"));
+        assert!(prof.iter().all(|p| p.2 == Some(0.0) && p.3), "{:?}", prof.iter().find(|p| p.2 != Some(0.0) || !p.3));
+        assert!(seen);
+        // 400 points the short way, given from 179.5° on to 180.5°, as the line was: no jump.
+        assert_eq!(prof.len(), 400);
+        assert!(prof.windows(2).all(|w| matches!(w, [p, q] if q.1.x > p.1.x && q.1.x - p.1.x < 0.01)), "the points jump");
+        assert_eq!((prof.first().map(|p| p.1.x), prof.last().map(|p| p.1.x)), (Some(179.5), Some(180.5)));
     }
 
     /// A line's cells are the larger of its column and row offsets, rounded up, the short way
