@@ -1151,6 +1151,99 @@ fn a_vector_output_with_no_features_is_said_and_not_added_as_a_table() {
     assert!(r.messages.iter().all(|m| !m.contains("has no features")), "{:?}", r.messages);
 }
 
+/// The table outputs #4247 reports: the runner (1.8.3) writes each as a vector file with no
+/// geometries and refuses a `.csv` path for it ("Unknown or unsupported vector format").
+const NOT_CSV: [(&str, &str); 10] = [
+    ("observer_points", "output_table"),
+    ("summary_statistics", "output"),
+    ("pivot_table", "output"),
+    ("summarize_categorical_raster", "output"),
+    ("simplify_by_circular_arcs", "output_arcs"),
+    ("dendrogram", "output"),
+    ("dissolve_route_events", "output"),
+    ("forest_based_forecast", "output"),
+    ("spatially_constrained_multivariate_clustering", "output_table"),
+    ("compute_accuracy_for_object_detection", "output"),
+];
+
+#[test]
+fn table_outputs_their_tool_cant_write_as_csv_are_staged_as_geojson() {
+    let f = Fixture::new();
+    let table =
+        |name: &str| json!({"name": name, "io_role": "output", "data_kind": "table", "required": false, "schema": {"kind": "output"}});
+    let manifest = |id: &str, outputs: Vec<Value>| {
+        let mut params =
+            vec![json!({"name": "input", "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}})];
+        params.extend(outputs);
+        json!({"id": id, "display_name": label_of(id), "category": "GIS", "params": params})
+    };
+    let argv = |m: &Value| {
+        let (spec, meta) = spec_of(m).unwrap();
+        prepare_with(&spec, &meta, &f, &json!({})).unwrap().argv("/work")
+    };
+    for (id, name) in NOT_CSV {
+        let mut outputs = vec![table(name)];
+        if name != "output" {
+            outputs.insert(0, json!({"name": "output", "io_role": "output", "data_kind": "vector", "schema": {"kind": "output"}}));
+        }
+        let given = argv(&manifest(id, outputs));
+        assert!(given.contains(&format!("--{name}=/work/{name}.geojson")), "{id}.{name}: {given:?}");
+        // Another table output of the same tool, and the same parameter of another tool, stay CSV.
+        let given = argv(&manifest(id, vec![table(name), table("other_table")]));
+        assert!(given.contains(&"--other_table=/work/other_table.csv".to_string()), "{id}: {given:?}");
+        let given = argv(&manifest("polygon_neighbors", vec![table(name)]));
+        assert_eq!(given, [format!("--{name}=/work/{name}.csv")], "{id}.{name}");
+    }
+    // Observer Points' rasters keep their extension beside the table.
+    let observers = manifest(
+        "observer_points",
+        vec![
+            json!({"name": "output", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}}),
+            json!({"name": "output_agl", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}}),
+            table("output_table"),
+        ],
+    );
+    assert_eq!(
+        argv(&observers),
+        ["--output=/work/output.tif", "--output_agl=/work/output_agl.tif", "--output_table=/work/output_table.geojson"]
+    );
+}
+
+/// A table output staged as GeoJSON comes back as a table, an empty one too, as an empty `.csv` does.
+#[test]
+fn a_table_output_read_from_geojson_is_a_table_even_when_empty() {
+    let job = |tool: &str, file: &str| Job {
+        tool: tool.into(),
+        name: label_of(tool),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![(file.into(), "T".into())],
+        crs: Crs::from_epsg(31983).unwrap(),
+        notes: Vec::new(),
+    };
+    let empty = br#"{"type":"FeatureCollection","features":[]}"#.to_vec();
+    let rows = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":null}]}"#.to_vec();
+    let table_rows = |r: &ToolResult| match &r.output {
+        Output::Layers(l) => match l.as_slice() {
+            [OutputLayer::Table(t)] => Some(t.features.len()),
+            _ => None,
+        },
+        _ => None,
+    };
+    for (id, name) in NOT_CSV {
+        let file = format!("{name}.geojson");
+        let r = finish(&job(id, &file), &[(file.clone(), rows.clone())], &[], None);
+        assert_eq!(table_rows(&r), Some(1), "{id}.{name}: {:?}", r.output);
+        let r = finish(&job(id, &file), &[(file.clone(), empty.clone())], &[], None);
+        assert_eq!(table_rows(&r), Some(0), "{id}.{name}: {:?}", r.output);
+        assert!(r.messages.is_empty() && r.losses.is_empty(), "{id}.{name}: {:?}", r.messages);
+    }
+    // A vector output with no features is still left out and said (#4091), for these tools too.
+    let r = finish(&job("simplify_by_circular_arcs", "output.geojson"), &[("output.geojson".into(), empty)], &[], None);
+    assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{:?}", r.output);
+    assert_eq!(r.messages, ["Simplify by circular arcs: the output 'T' has no features, so no layer is added"]);
+}
+
 /// A Reproject Vector run asking for `epsg`, in the working system of the issue's data (#4164).
 fn reproject_job(epsg: Value) -> Job {
     Job {

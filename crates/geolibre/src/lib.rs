@@ -687,12 +687,34 @@ fn on_disk(p: &str) -> bool {
     !cfg!(target_arch = "wasm32") && Path::new(p).exists()
 }
 
-/// The extension an output is written with.
-fn output_ext(p: &MetaParam, meta: &Meta) -> &'static str {
+/// Table outputs that tool `id` writes as a vector file with no geometries, refusing a `.csv` path
+/// ("Unknown or unsupported vector format", runner 1.8.3, #4247). They are written as GeoJSON,
+/// which comes back as a table.
+fn table_as_geojson(id: &str, name: &str) -> bool {
+    matches!(
+        (id, name),
+        ("observer_points" | "spatially_constrained_multivariate_clustering", "output_table")
+            | ("simplify_by_circular_arcs", "output_arcs")
+            | (
+                "summary_statistics"
+                    | "pivot_table"
+                    | "summarize_categorical_raster"
+                    | "dendrogram"
+                    | "dissolve_route_events"
+                    | "forest_based_forecast"
+                    | "compute_accuracy_for_object_detection",
+                "output"
+            )
+    )
+}
+
+/// The extension an output of tool `id` is written with.
+fn output_ext(id: &str, p: &MetaParam, meta: &Meta) -> &'static str {
     let has_raster_input = meta.params.iter().any(|q| q.role == Role::Input && q.data == Data::Raster);
     match p.data {
         Data::Raster => "tif",
         Data::Vector => "geojson",
+        Data::Table if table_as_geojson(id, &p.name) => "geojson",
         Data::Table => "csv",
         Data::Lidar => "las",
         Data::Text => "txt",
@@ -855,7 +877,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                 }
             }
             Role::Output => {
-                let file = format!("{}.{}", safe(&p.name), output_ext(p, meta));
+                let file = format!("{}.{}", safe(&p.name), output_ext(id, p, meta));
                 job.args.push((p.name.clone(), Arg::Files(vec![FileRef::Work(file.clone())])));
                 // Each output's own name after the one given, kept whole within the limit.
                 let suffix = if n_outputs > 1 { format!(" {}", label_of(&p.name).to_lowercase()) } else { String::new() };
@@ -1197,8 +1219,11 @@ fn load(
                     // A vector output with no features isn't a table, though none of its rows has a
                     // geometry (#4091). It isn't added as a layer either: no reader gives an empty
                     // file a geometry type, so the layer's would be a guess. Said, as having none
-                    // that could be read when the reader left out the ones it had (said above).
-                    if ds.features.is_empty() && ext != "csv" {
+                    // that could be read when the reader left out the ones it had (said above). A
+                    // table output written as GeoJSON ([`table_as_geojson`]) is a table, as a `.csv`.
+                    let stem = Path::new(original).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    let table = ext == "csv" || (ext == "geojson" && table_as_geojson(&job.tool, stem));
+                    if ds.features.is_empty() && !table {
                         let none = if report.skipped > 0 { "no features that could be read" } else { "no features" };
                         messages.push(format!("{}: the output '{layer_name}' has {none}, so no layer is added", job.name));
                         return None;
