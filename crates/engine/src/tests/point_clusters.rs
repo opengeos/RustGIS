@@ -335,9 +335,20 @@ fn fill_levels_read_otherwise_are_said_where_kept() {
     let mark = s.notice_mark();
     s.run("layer.addLayerFile", &json!({"text": layer})).unwrap();
     let levels = said(&s, mark);
-    assert!(levels.len() == 1 && levels[0].starts_with("2 fill or outline level(s) in 'Countries"), "{levels:?}");
+    // Named as added, beside the map's own Countries.
+    assert!(levels.len() == 1 && levels[0].starts_with("2 fill or outline level(s) in 'Countries (2)'"), "{levels:?}");
     let added = s.map().layers.iter().rev().find(|l| l.fill_outline_level.is_some()).unwrap();
     assert_eq!(added.fill_outline_level, Some(2));
+    // Fills No Fill hid count when they are kept, and not when what holds them doesn't read.
+    let mut clean: Value = serde_json::from_str(&layer.replace(r#""level":300"#, r#""level":2"#)).unwrap();
+    clean["fill_outline_level"] = json!(1);
+    for (partial, expected) in [(json!(false), 1), (json!("x"), 0)] {
+        clean["hidden_fills"] = json!({"fills": [{"level": 300}], "partial": partial});
+        let mut s = world();
+        let mark = s.notice_mark();
+        s.run("layer.addLayerFile", &json!({"text": clean.to_string()})).unwrap();
+        assert_eq!(said(&s, mark).len(), expected, "partial: {partial}");
+    }
     // Taken as a style: the class's alone.
     let mark = s.notice_mark();
     s.run("style.import", &json!({"text": layer})).unwrap();

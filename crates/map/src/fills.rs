@@ -72,7 +72,7 @@ pub fn counted_within<T>(read: impl FnOnce() -> T) -> (T, usize) {
 
 /// `read`'s adjusted fill levels counted only when it reads: an attempt that fails (a file tried
 /// as one kind, then another) counts none.
-fn counted_if_read<T, E>(read: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+pub(crate) fn counted_if_read<T, E>(read: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let (out, n) = counted(read);
     if out.is_ok() {
         LEVELS_ADJUSTED.set(LEVELS_ADJUSTED.get() + n);

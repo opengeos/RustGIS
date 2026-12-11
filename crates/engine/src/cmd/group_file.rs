@@ -68,8 +68,6 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
     let label_notices = crate::project::label_losses::group_file_notices(text, &file.layers, outermost(&file), true);
     let effect_notices = crate::project::label_losses::effect_notices(file.layers.iter());
     let picture_notices = crate::project::picture_notices(&file.layers, []);
-    let levels_notice = crate::levels_unread_notice(&file.layers, []);
-    file.layers.iter_mut().for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
     // A binding in a file is no authority to use a login here.
     for l in &mut file.layers {
         crate::s3_connections::clear_bindings(l.addresses_mut());
@@ -89,8 +87,14 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
     for notice in picture_notices {
         s.notify_text(notice, false);
     }
-    if let Some((code, text)) = levels_notice {
-        s.notify_loss(code, text);
+    // Named as placed (a name taken is changed), then said once.
+    if let Some(m) = s.project.maps.get_mut(mi) {
+        let added = |l: &Layer| placed.layers.contains(&l.id);
+        let notice = crate::levels_unread_notice(m.layers.iter().filter(|l| added(l)), []);
+        m.layers.iter_mut().filter(|l| added(l)).for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
+        if let Some((code, text)) = notice {
+            s.notify_loss(code, text);
+        }
     }
     named.say(s, &what);
     // Guides are followed along the map's layers, so they are audited where they went.

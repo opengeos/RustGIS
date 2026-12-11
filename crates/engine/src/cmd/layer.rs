@@ -5544,10 +5544,6 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
     for notice in crate::project::picture_notices([&layer], []) {
         s.notify_text(notice, false);
     }
-    if let Some((code, text)) = crate::levels_unread_notice([&layer], []) {
-        s.notify_loss(code, text);
-    }
-    layer.levels_unread = rustgis_map::LevelsUnread::default();
     // A binding in a file is no authority to use a login here.
     crate::s3_connections::clear_bindings(layer.addresses_mut());
     crate::project::clear_login_bindings(layer.addresses_mut());
@@ -5561,6 +5557,11 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
         i += 1;
         layer.name = format!("{base} ({i})");
     }
+    // Named as it is added.
+    if let Some((code, text)) = crate::levels_unread_notice([&layer], []) {
+        s.notify_loss(code, text);
+    }
+    layer.levels_unread = rustgis_map::LevelsUnread::default();
     let id = s.map_mut().add_layer(layer);
     settle_added(s, &[id])?;
     s.active_layer = Some(id);

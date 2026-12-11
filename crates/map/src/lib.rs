@@ -4600,9 +4600,10 @@ fn de_no_fill<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NoFill>, 
 }
 
 /// [`Layer::hidden_fills`] that don't read as this version keeps them read as none kept, rather
-/// than failing the whole project; Restore Fill then says what it couldn't put back.
+/// than failing the whole project; Restore Fill then says what it couldn't put back. Fills left
+/// out so count none of their levels.
 fn de_hidden_fills<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<HiddenFills>, D::Error> {
-    Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| serde_json::from_value(v).ok()))
+    Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| fills::counted_if_read(|| serde_json::from_value(v)).ok()))
 }
 
 /// [`HiddenFills::class_fills`] read as a layer's own fill stacks are: each stack at most
