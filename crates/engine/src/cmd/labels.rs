@@ -1503,12 +1503,12 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     });
     let placed_note = if paused {
         NoticeText::format(
-            "{name}: the map's labels are paused, so each label not moved by hand is at its feature's label point and the classes keep their offset",
+            "{name}: the map's labels are paused, so each label not moved by hand is at its feature's label point and the classes keep their offset and guide",
             [("name", ds.name.clone().into())],
         )
     } else if too_many {
         NoticeText::format(
-            "{name}: too many features to place their labels in the free memory, so each label not moved by hand is at its feature's label point and the classes keep their offset; to place them, hide other layers, or export the features you need to a new layer and convert that with the others hidden",
+            "{name}: too many features to place their labels in the free memory, so each label not moved by hand is at its feature's label point and the classes keep their offset and guide; to place them, hide other layers, or export the features you need to a new layer and convert that with the others hidden",
             [("name", ds.name.clone().into())],
         )
     } else {

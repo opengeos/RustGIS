@@ -1020,8 +1020,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   put. A tilted view can't be converted from unless labels are paused.
   While labels are paused, and with more features and vertices in the map's vector layers than the
   free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
-  one not moved by hand is at its feature's label point, with its class's offset, and the
-  conversion says so.
+  one not moved by hand is at its feature's label point, with its class's offset and guide,
+  and the conversion says so.
   The annotation layer is held in the labelled layer's system; for a layer in
   longitude/latitude, Web Mercator or another system in degrees, in the project's coordinate
   system when it has one (not a geocentric one). In a projected system a label's point is found in its own coordinates, where a map in that system draws it; a moved label that
