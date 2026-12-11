@@ -321,7 +321,8 @@ pub(super) fn say_not_drawn(app: &mut RustGisApp, (id, name): (u64, &str), error
 }
 
 /// Once no layout page is shown (none is open, or the Model Designer covers it), lands what was
-/// being drawn and lets go the copy of the maps and, once it has drawn, the thread's pictures.
+/// being drawn and lets go the copy of the maps and, once it has drawn, the thread's pictures. Project
+/// backstage hides the page too, but only lands the drawing: the copy and pictures wait for its return.
 pub(crate) fn release(app: &mut RustGisApp, ctx: &egui::Context) {
     // Project backstage hides the page too: a drawing that ends then is taken, not left unread.
     if app.ui.backstage && app.session.active_layout.is_some() {

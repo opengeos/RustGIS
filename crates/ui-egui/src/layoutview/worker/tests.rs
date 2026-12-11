@@ -411,3 +411,15 @@ fn a_bug_in_a_drawing_of_a_project_since_replaced_is_said() {
     settle(&mut h);
     assert_eq!(said(&h, "failed unexpectedly"), 1);
 }
+
+#[test]
+fn a_hidden_layer_read_in_place_lets_the_copy_be_kept() {
+    let (_dir, _shp, mut app) = super::super::drawn_tests::framing_a_streamed_layer();
+    app.reads_off_frame = true;
+    app.run("layer.visibility", json!({"visible": false})).unwrap();
+    let streamed: Vec<_> = app.session.map().layers.iter().filter(|l| l.source.is_some()).map(|l| l.visible).collect();
+    assert_eq!(streamed, [false], "the streamed layer is hidden");
+    let mut h = view(app);
+    settle(&mut h);
+    assert!(h.state().layout.worker.copy.is_some(), "nothing was read in place");
+}
