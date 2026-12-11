@@ -513,7 +513,7 @@ pub(super) fn frame_sections(
                 outline_rows(app, ui, ("indicator_props", id, of), line, None, &one);
                 // What the outline encloses, under it (#4019): off, or a colour (the outline's, a
                 // quarter solid, to begin with).
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let mut filled = i.fill.is_some();
                     let check = ui.checkbox(&mut filled, tl!("Fill"));
                     if check.changed() {

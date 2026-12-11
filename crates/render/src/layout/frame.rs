@@ -635,23 +635,27 @@ pub(super) fn ring_on_flat(map: &Map, mid: Option<Coord>, ring: &[Option<Coord>]
     use rustgis_data::Geometry;
     let RingTurn { shift, around_pole, .. } = ring_turn(mid, ring, from_globe);
     let shifted = ring.iter().map(|c| c.map(|c| Coord::new(c.x + shift, c.y)));
-    let flat = map.flat();
-    let edge = match &flat {
-        rustgis_map::projection::Flat::Custom(p) => p.edge().copied(),
-        rustgis_map::projection::Flat::Mercator => None,
-    };
-    if edge.is_none() && !around_pole {
-        return shifted.collect();
-    }
+    let Some(cut) = edge_cut(map, around_pole) else { return shifted.collect() };
     let shifted: Vec<Option<Coord>> = shifted.collect();
     let runs = shifted.split(Option::is_none).map(|r| r.iter().flatten().copied().collect()).collect();
-    let (lon0, margin) = edge.map_or((0.0, None), |e| (e.lon - 180.0, Some(e)));
-    let margin = |lat: f64| margin.map_or(0.0, |e| e.stray_at(lat));
     // A line cut is a line: the `else` is never taken.
-    let Geometry::Line(pieces) = rustgis_map::antimeridian::cut_with_margin(&Geometry::Line(runs), lon0, &margin) else {
+    let Geometry::Line(pieces) = cut(&Geometry::Line(runs)) else {
         return shifted;
     };
     pieces.into_iter().flat_map(|p| p.into_iter().map(Some).chain([None])).collect()
+}
+
+/// How a flat map cuts a ring's shape at its edge, as it cuts features (#209): `None` where it
+/// takes it whole, on Web Mercator unless the ring runs round a pole.
+fn edge_cut(map: &Map, around_pole: bool) -> Option<impl Fn(&rustgis_data::Geometry) -> rustgis_data::Geometry> {
+    let edge = match &map.flat() {
+        rustgis_map::projection::Flat::Custom(p) => p.edge().copied(),
+        rustgis_map::projection::Flat::Mercator => None,
+    };
+    (edge.is_some() || around_pole).then_some(move |g: &rustgis_data::Geometry| {
+        let (lon0, margin) = edge.map_or((0.0, None), |e| (e.lon - 180.0, Some(e)));
+        rustgis_map::antimeridian::cut_with_margin(g, lon0, &|lat| margin.map_or(0.0, |e| e.stray_at(lat)))
+    })
 }
 
 /// How [`ring_on_flat`] takes a ring: the turn of longitude it moves it by to sit by the map's
@@ -743,8 +747,9 @@ pub(super) fn outline_lonlat(pm: &mut Canvas, map: &Map, view: &View, ring: &[Op
 }
 
 /// Fills what the ring `ring` encloses on a frame's map (#4019), as an extent indicator's fill
-/// under its outline ([`outline_lonlat`]): a clear fill draws nothing. Cut as the map cuts a polygon: along the
-/// limb on a globe, and on a world projection at its edge, each side filled to it.
+/// under its outline ([`outline_lonlat`]): a clear fill draws nothing. Cut as the map cuts a
+/// polygon: along the limb on a globe, and on a world projection at its edge, each side filled to
+/// it.
 // shortcut: a ring with a gap (a source edge with no place on the Earth) is outlined, not filled,
 // and one past a projection's domain or behind a tilted view's eye is closed straight across.
 pub(super) fn fill_outline(pm: &mut Canvas, map: &Map, view: &View, ring: &[Option<Coord>], from_globe: bool, fill: Rgba) {
@@ -773,14 +778,9 @@ pub(super) fn fill_outline(pm: &mut Canvas, map: &Map, view: &View, ring: &[Opti
             let pole = if a.y < 0.0 { -90.0 } else { 90.0 };
             closed.extend([Coord::new(z.x, pole), Coord::new(a.x, pole), a]);
         }
-        let edge = match &map.flat() {
-            rustgis_map::projection::Flat::Custom(p) => p.edge().copied(),
-            rustgis_map::projection::Flat::Mercator => None,
-        };
         let mut polygon = Geometry::Polygon(vec![vec![closed]]);
-        if edge.is_some() || around_pole {
-            let (lon0, margin) = edge.map_or((0.0, None), |e| (e.lon - 180.0, Some(e)));
-            polygon = rustgis_map::antimeridian::cut_with_margin(&polygon, lon0, &|lat| margin.map_or(0.0, |e| e.stray_at(lat)));
+        if let Some(cut) = edge_cut(map, around_pole) {
+            polygon = cut(&polygon);
         }
         let Geometry::Polygon(pieces) = polygon else { return };
         for piece in pieces.iter().filter_map(|p| p.first()) {
