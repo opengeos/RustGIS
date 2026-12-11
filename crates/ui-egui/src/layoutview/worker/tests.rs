@@ -344,3 +344,12 @@ fn a_bug_in_a_drawing_the_page_edited_since_is_said() {
     assert_eq!(said(&h, "failed unexpectedly"), 1);
     assert!(h.state().layout.texture.is_some(), "the edited page is drawn after it");
 }
+
+#[test]
+fn an_archive_changed_under_a_page_that_isnt_shown_is_not_a_failure() {
+    let mut a = app();
+    super::say_not_drawn(&mut a, "Page", rustgis_engine::render::ARCHIVE_CHANGED);
+    assert_eq!(a.session.notices.iter().filter(|n| n.text.contains("couldn't be drawn")).count(), 0);
+    super::say_not_drawn(&mut a, "Page", "another failure");
+    assert_eq!(a.session.notices.iter().filter(|n| n.text.contains("couldn't be drawn")).count(), 1);
+}

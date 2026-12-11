@@ -291,8 +291,12 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
     app.layout.worker.copy = copy.filter(|c| !flight.again && !c.reads_in_place() && app.session.page_maps_current(c));
 }
 
-/// Says that the layout `name` couldn't be drawn.
+/// Says that the layout `name` couldn't be drawn, unless a reload changed an archive under it,
+/// which isn't a failure: the page is drawn again ([`page_failed`](super::page_failed)).
 pub(super) fn say_not_drawn(app: &mut RustGisApp, name: &str, error: &str) {
+    if error == rustgis_engine::render::ARCHIVE_CHANGED {
+        return;
+    }
     let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", name), ("error", error)]);
     app.session.notify(said, true);
 }
