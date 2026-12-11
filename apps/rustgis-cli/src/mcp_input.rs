@@ -22,11 +22,27 @@ const DRAIN: Duration = Duration::from_secs(5);
 const STALL: Duration = Duration::from_secs(30);
 
 fn stall_timeout() -> Duration {
-    std::env::var("RUSTGIS_MCP_STALL_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|ms| Duration::from_millis(ms.clamp(100, 30_000)))
-        .unwrap_or(STALL)
+    let Ok(raw) = std::env::var("RUSTGIS_MCP_STALL_MS") else {
+        return STALL;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(ms) => {
+            let clamped = ms.clamp(100, 30_000);
+            if clamped != ms {
+                eprintln!("rustgis-cli: RUSTGIS_MCP_STALL_MS={ms} clamped to {clamped} ms");
+            }
+            Duration::from_millis(clamped)
+        }
+        Err(_) => {
+            eprintln!("rustgis-cli: ignoring invalid RUSTGIS_MCP_STALL_MS={raw:?}; using {} s", STALL.as_secs());
+            STALL
+        }
+    }
+}
+
+fn format_timeout(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms.is_multiple_of(1000) { format!("{} s", ms / 1000) } else { format!("{ms} ms") }
 }
 
 /// The server's input and output when it must save on the way out: `read` waits for framed stdin
@@ -125,13 +141,13 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
     };
     let reply = Rc::new(RefCell::new(Some(reply)));
     let (sent, refused) = (Rc::new(Cell::new(0_usize)), Rc::new(Cell::new(0_usize)));
+    let stall = stall_timeout();
     let write = {
         let (runtime, stopped, reply, sent, refused) =
             (Rc::clone(&runtime), stopped.clone(), Rc::clone(&reply), Rc::clone(&sent), Rc::clone(&refused));
         move |line: &str| {
             let Some(sender) = reply.borrow().clone() else { return false };
             let size = u32::try_from(line.len()).unwrap_or(u32::MAX).clamp(1, BYTES_HELD);
-            let stall = stall_timeout();
             let handed = runtime.block_on(async {
                 // Built inside the runtime: its timer needs one.
                 tokio::time::timeout(stall, async {
@@ -156,7 +172,7 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
                 }
                 Err(_) => {
                     refused.set(refused.get() + 1);
-                    eprintln!("rustgis-cli: the client hasn't read a reply in {} s; stopping", stall.as_secs());
+                    eprintln!("rustgis-cli: the client hasn't read a reply in {}; stopping", format_timeout(stall));
                     false
                 }
             }

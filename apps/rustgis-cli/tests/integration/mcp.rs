@@ -204,6 +204,7 @@ fn start_server_with_env(dir: &TempDir, save: &str, envs: &[(&str, &str)]) -> Ch
     )
     .unwrap();
     let mut cmd = command(dir, &["mcp", "--data", "records.geojson", "--save", save]);
+    cmd.env_remove("RUSTGIS_MCP_STALL_MS");
     for (k, v) in envs {
         cmd.env(k, v);
     }

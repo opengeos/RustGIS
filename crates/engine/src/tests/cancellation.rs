@@ -18,6 +18,9 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     let _ = std::fs::remove_dir_all(&dir.0);
     std::fs::create_dir_all(&dir.0).unwrap();
     let out = |f: &str| dir.0.join(f).display().to_string();
+    // Every shard must reach `run_case` in the exact same order so `idx % shards` partitions the
+    // cases cleanly without overlap or gaps; shard-gated special blocks must never call `run_case`
+    // or `read`.
     let case = std::cell::Cell::new(0usize);
     let run_case = |fixture: &Session, command: &str, p: &Value, kind: Kind| {
         let idx = case.get();
@@ -408,7 +411,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     // A Zarr point series is read on a thread of its own by the Time Series pane (#2282). It isn't
     // one of the queues above (it has no read-ahead), so it is run here: a local store, swept at
     // each of its checks in the boundary mode. It changes nothing in the project.
-    if shard == 0 {
+    if shard == 1 % shards {
         // A store per mode: both run in one test process, and each removes its store when done.
         let (store, path) = zarr_store_over_time(if boundaries { "cancel-series-boundaries" } else { "cancel-series-first" });
         let p = json!({"path": path, "variable": "t", "lon": 1.0, "lat": 30.0});
