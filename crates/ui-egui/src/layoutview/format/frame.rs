@@ -385,7 +385,8 @@ fn grid_properties(
 /// field is left; empty is the map's when projected, else the UTM zone at the frame's centre.
 fn crs_row(app: &mut RustGisApp, ui: &mut Ui, g: &Grid, (li, id, n): (usize, u32, usize), set: &dyn Fn(&mut RustGisApp, Value)) {
     let input_label = ui.label(tl!("Coordinate system"));
-    let key = (li, id, Field::Own(GRID_CRS[n]));
+    // `n` is below MAX_GRIDS (the pane lists that many); the bound is explicit, not a panic.
+    let key = (li, id, Field::Own(GRID_CRS[n.min(GRID_CRS.len() - 1)]));
     let current = g.crs.clone().unwrap_or_default();
     let mut buf = draft(app, &key, &current);
     let (hint, help) = if g.mgrs {
