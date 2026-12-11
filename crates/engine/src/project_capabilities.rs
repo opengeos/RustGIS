@@ -3310,7 +3310,8 @@ pub(crate) fn style_file_within(styles: &[super::StyleItem], out: Output<'_>) ->
 }
 
 /// The styles of the style file in `text`, a bare list or one under `styles` with a header
-/// ([`style_file_within`]), once its header is checked ([`crate::project::check_format`]).
+/// ([`style_file_within`]), once its header is checked ([`crate::project::check_format`]). An
+/// object without `format` isn't one: only the list is a style file without a header.
 pub(crate) fn style_file_items(text: &str) -> Result<Vec<super::StyleItem>, String> {
     crate::project::check_format(text, "style file")?;
     let not_one = |e: serde_json::Error| format!("not a RustGIS style file: {e}");
@@ -3319,6 +3320,9 @@ pub(crate) fn style_file_items(text: &str) -> Result<Vec<super::StyleItem>, Stri
     }
     #[derive(Deserialize)]
     struct StyleFile {
+        // Required; its value is checked by `check_format`.
+        #[serde(rename = "format")]
+        _format: serde::de::IgnoredAny,
         styles: Vec<super::StyleItem>,
     }
     serde_json::from_str::<StyleFile>(text).map(|file| file.styles).map_err(not_one)
@@ -4929,6 +4933,14 @@ mod tests {
         assert!(bare.starts_with('['), "{bare}");
         assert_eq!(style_file_items(&bare).unwrap(), sorted);
         assert!(style_file_items(r#"{"format": 2}"#).unwrap_err().starts_with("not a RustGIS style file"));
+        assert!(style_file_items(r#"{"styles": []}"#).unwrap_err().starts_with("not a RustGIS style file"));
+
+        // And Add Style takes the header form, as the list.
+        let mut s = crate::Session::new(Project::default());
+        assert_eq!(s.run("style.add", &json!({"text": text})).unwrap()["added"], 1);
+        assert_eq!(s.project.styles, ordered);
+        let refused = s.run("style.add", &json!({"text": future})).unwrap_err();
+        assert!(refused.contains("from-the-future"), "{refused}");
     }
 
     /// A key hidden behind a `\u` escape is still found: the text pre-filter parses text that
