@@ -130,12 +130,13 @@ impl Col {
         if len < DICT_MIN_ROWS {
             return Col::dense(values);
         }
-        // Conservative upper bound on transient encoder scratch (raw_idx + first_at + hash table + idx).
+        // Upper bound on transient encoder scratch (raw_idx + first_at + hash table + idx). The hash
+        // table counts twice: while it grows, the old table and the new one are both alive.
         let scratch = allocation_block(len.saturating_mul(size_of::<u16>()))
             .saturating_add(allocation_block(DICT16_MAX.saturating_mul(size_of::<usize>())))
             .saturating_add(allocation_block(DICT16_MAX.saturating_mul(size_of::<Value>())))
             .saturating_add(allocation_block(len.saturating_mul(size_of::<u16>())))
-            .saturating_add(allocation_block(DICT16_MAX.saturating_mul(64)));
+            .saturating_add(allocation_block(DICT16_MAX.saturating_mul(64)).saturating_mul(2));
         if let Some(limit) = budget
             && scratch > limit
         {
@@ -427,6 +428,8 @@ impl Col {
                     }
                     return Some(old);
                 }
+                // Past the dictionary's cap the part decodes to dense: at most `PART` rows, the
+                // footprint `main` holds for every part.
                 self.make_dense().get_mut(i).map(|cell| std::mem::replace(cell, value))
             }
         }
@@ -557,6 +560,9 @@ impl Part {
         Arc::make_mut(&mut self.ids).try_reserve_exact(additional)?;
         Arc::make_mut(&mut self.geoms).try_reserve_exact(additional)?;
         for c in &mut self.cols {
+            if c.is_encoded() {
+                crate::rows_copy::allocate(c.decoded_bytes());
+            }
             Arc::make_mut(c).try_make_dense(additional)?;
         }
         Ok(())
@@ -577,6 +583,9 @@ impl Part {
         // Moving rows is a structural edit: the right part's columns are decoded first, as the
         // left's were by `try_grow`, so the move is a plain `Vec<Value>` drain.
         for c in &mut right.cols {
+            if c.is_encoded() {
+                crate::rows_copy::allocate(c.decoded_bytes());
+            }
             if Arc::make_mut(c).try_make_dense(0).is_err() {
                 return false;
             }
@@ -1246,8 +1255,14 @@ impl Table {
         self.parts.iter().filter_map(|part| part.cols.get(field)).fold(self.column_edit_metadata_bytes(0), |bytes, column| {
             let piece_bytes = measure(crate::Piece::of(column));
             // A dictionary-encoded column may promote to Dense during a write (e.g. Calculate Field),
-            // while a copy of the encoded column held by an Undo step or snapshot is still alive.
-            let worst = if column.is_encoded() { piece_bytes.saturating_add(column.decoded_bytes()) } else { piece_bytes };
+            // while a copy of the encoded column held by an Undo step or snapshot is still alive. Before
+            // it promotes, its dictionary can grow to the cap with two-byte indices, and that is alive
+            // while the dense buffer is built.
+            let grown = allocation_block(DICT16_MAX.saturating_mul(size_of::<Value>()))
+                .saturating_add(allocation_block(DICT16_MAX.saturating_mul(size_of::<u16>())))
+                .saturating_add(allocation_block(column.len().saturating_mul(size_of::<u16>())));
+            let worst =
+                if column.is_encoded() { piece_bytes.saturating_add(column.decoded_bytes()).saturating_add(grown) } else { piece_bytes };
             bytes.saturating_add(worst).saturating_add(allocation_block(size_of::<Col>() + 2 * size_of::<usize>()))
         })
     }
@@ -1617,7 +1632,11 @@ fn make_dense_mut<'a>(v: &'a mut Arc<Col>, copy: &mut dyn FnMut(usize)) -> &'a m
     if v.is_encoded() {
         let bytes = v.decoded_bytes();
         if Arc::strong_count(v) > 1 {
+            // Decoded straight from the shared column: no copy of the encoded one is made, so the
+            // decoded bytes are all it allocates.
             copy(bytes);
+            let decoded = (0..v.len()).filter_map(|i| v.get(i).cloned()).collect();
+            *v = Arc::new(Col::dense(decoded));
         } else {
             crate::rows_copy::allocate(bytes);
         }
@@ -2096,13 +2115,18 @@ mod tests {
         assert_eq!(values(&t), expected(&mut (1..DICT_MIN_ROWS * 2)));
         assert_eq!(values(&snapshot), expected(&mut (0..DICT_MIN_ROWS * 2)));
 
-        // Reserving and appending on an encoded tail decodes it.
-        let mut t = Arc::new(table(DICT_MIN_ROWS));
-        Arc::get_mut(&mut t).unwrap().truncate(DICT_MIN_ROWS - 1, &mut |_| {});
+        // Reserving and appending on a reader's encoded tail (no room left in it) decodes it.
+        let fields = [crate::Field::new("kind", crate::FieldType::Text)];
+        let mut builder = ReadBuilder::new(&fields);
+        for i in 0..DICT_MIN_ROWS {
+            builder.push_next(None, vec![text(i)], usize::MAX, || crate::DataError::Format("too large".into())).unwrap();
+        }
+        let mut t = builder.finish().table;
+        assert!(t.parts()[0].cols[0].is_encoded());
         Table::try_reserve_rows(&mut t, 1).unwrap();
-        Arc::get_mut(&mut t).unwrap().push(Feature::new(999, None, vec![text(DICT_MIN_ROWS - 1)]), &mut |_| {});
+        Arc::get_mut(&mut t).unwrap().push(Feature::new(999, None, vec![text(DICT_MIN_ROWS)]), &mut |_| {});
         assert!(!t.parts()[0].cols[0].is_encoded());
-        assert_eq!(values(&t), expected(&mut (0..DICT_MIN_ROWS)));
+        assert_eq!(values(&t), expected(&mut (0..=DICT_MIN_ROWS)));
 
         // Filtering and repacking two encoded parts gives the kept rows, dense.
         let mut packed = table(PART * 2);
