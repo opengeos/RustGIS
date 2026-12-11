@@ -7332,6 +7332,9 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
             Some((row, mp, ext, poles(&g.extent())))
         })
         .collect();
+    // Zones with no geometry, or a point or line (a polygon layer read from a file of mixed
+    // geometries): kept, with 0, and said, as the overlays say a zone that covers nothing.
+    let no_polygon = out.features.len() - zones.len();
     let index = ExtentIndex::new(zones.iter().map(|(_, _, ext, _)| *ext));
     let at_poles = AtPoles::new(zones.iter().map(|(.., at)| *at));
     let mut counts = vec![0i64; out.features.len()];
@@ -7418,6 +7421,12 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         }
     }
     let mut messages = vec![format!("Summarize Within: {total} points counted")];
+    if no_polygon > 0 {
+        messages.push(format!(
+            "Summarize Within: {no_polygon} feature(s) of '{}' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon",
+            polys.name
+        ));
+    }
     let (said, mut losses) = rounded_notice(&rounded, out.fields.get(first..).unwrap_or_default());
     messages.extend(said);
     if not_points > 0 {
@@ -15840,7 +15849,13 @@ mod tests {
         let census = Dataset::new("census", GeometryType::None, vec![]);
         let mut unplaced = Dataset::new("unplaced", GeometryType::None, vec![Field::new("capacity", FieldType::Double)]);
         unplaced.push(None, vec![Value::Float(4.0)]);
-        let m = Map([zones, lakes, roads, wells, census, unplaced].into_iter().map(|d| (d.name.clone(), d)).collect());
+        // A polygon layer read from a file of mixed geometries: a zone that is a point, or has no
+        // geometry, holds no point, and its 0 is said rather than taken for a count.
+        let mut plots = Dataset::new("plots", GeometryType::Polygon, vec![]);
+        plots.push(Some(square(0.0)), vec![]);
+        plots.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![]);
+        plots.push(None, vec![]);
+        let m = Map([zones, lakes, roads, wells, census, unplaced, plots].into_iter().map(|d| (d.name.clone(), d)).collect());
         let not_points = "is not a point layer: Summarize Within counts points";
         let cases = [
             ("zones", "lakes", format!("'lakes' {not_points}; Tabulate Intersection shares numeric fields' sums out to the zones by area")),
@@ -15874,7 +15889,15 @@ mod tests {
         );
         assert_eq!(run("zones", "unplaced"), (none_counted.clone(), vec![unplaced_lost], vec![Value::Int(0), Value::Int(0)]));
         assert_eq!(run("census", "wells"), (none_counted.clone(), vec![], vec![]));
-        assert_eq!(run("unplaced", "wells"), (none_counted, vec![], vec![Value::Int(0)]));
+        let no_polygon = |n: usize, layer: &str| {
+            format!(
+                "Summarize Within: {n} feature(s) of '{layer}' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon"
+            )
+        };
+        assert_eq!(run("unplaced", "wells"), (vec![none_counted[0].clone(), no_polygon(1, "unplaced")], vec![], vec![Value::Int(0)]));
+        let plots = run("plots", "wells");
+        assert_eq!(plots.0, ["Summarize Within: 1 points counted".to_string(), no_polygon(2, "plots")]);
+        assert_eq!(plots.2, [Value::Int(1), Value::Int(0), Value::Int(0)]);
     }
 
     /// A line or polygon feature in a point layer (read from a file of mixed geometries) is left
