@@ -1800,10 +1800,13 @@ fn assign_projection_vector_is_refused_for_define_projection() {
 #[test]
 fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
     let e = |min_x, min_y, max_x, max_y| Extent { min_x, min_y, max_x, max_y };
-    let note = |x: Extent| {
+    let staged_as = |x: Extent| {
         let crs = working_crs(&[], &[x]);
         staging_note(crs, &x, &crs.transformer().unwrap())
     };
+    let note = |x: Extent| staged_as(x).map(|n| n.text);
+    // The loss code each says with, for `--strict`, Python and MCP.
+    let code = |x: Extent| staged_as(x).map(|n| n.loss);
     let staged = "vector inputs are staged in WGS 84 / UTM zone";
     // The issue's zones and lakes, 69°E to 94°E at 22°N–23°N: zone 44N, 13° from its meridian.
     // Lengths there come out 2.22% too large and areas 4.49% (Snyder's series for the ellipsoid's
@@ -1814,8 +1817,10 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
             "{staged} 44N (EPSG:32644), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
         ))
     );
-    // The west zone alone is in its own zone, near its meridian: only the zone is said.
+    assert_eq!(code(e(69.0, 22.0, 94.0, 23.0)), Some(Some(LossCode::ApproximatedStagingScale)));
+    // The west zone alone is in its own zone, near its meridian: only the zone is said, as no loss.
     assert_eq!(note(e(69.0, 22.0, 70.0, 23.0)).as_deref(), Some(&*format!("{staged} 42N (EPSG:32642), the zone around their centre")));
+    assert_eq!(code(e(69.0, 22.0, 70.0, 23.0)), Some(None));
     // On the equator, 5.5° from the meridian (75°W) is within half a percent (0.43%); 6° isn't
     // (0.51%, areas 1.03%).
     assert_eq!(note(e(-80.5, -1.0, -75.0, 1.0)).as_deref(), Some(&*format!("{staged} 18N (EPSG:32618), the zone around their centre")));
@@ -1853,7 +1858,17 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
             "vector inputs are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees"
         )
     );
+    assert_eq!(code(e(-100.0, 0.0, -50.0, 10.0)), Some(None));
     assert_eq!(note(Extent::EMPTY), None);
+    // Latitudes past 90°, from a file that isn't longitude/latitude, can't be converted: the scale
+    // is said to be unknown, as no loss.
+    assert_eq!(
+        note(e(69.0, 91.0, 70.0, 95.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 42N (EPSG:32642), the zone around their centre; the zone's scale where the data reach farthest from its central meridian couldn't be measured, so a tool that measures on the plane may measure them too large"
+        ))
+    );
+    assert_eq!(code(e(69.0, 91.0, 70.0, 95.0)), Some(None));
 
     // A run's messages start with it, under the tool's name; with a raster input, the vector
     // inputs are staged in the raster's own system, and nothing is said.
@@ -1873,6 +1888,17 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
     };
     assert_eq!(notes(json!({"points": "pts"})), [format!("Extract Values: {staged} 17N (EPSG:32617), the zone around their centre")]);
     assert_eq!(notes(json!({"points": "pts", "raster": "dem"})), Vec::<String>::new());
+    // A second point 20° east of the first: zone 19N, 12° from its meridian at 42°N; the run's
+    // message keeps its loss code under the tool's name.
+    let mut wide = Fixture::new();
+    let Some(Geometry::Point(first)) = wide.points.features.first().and_then(|f| f.geometry.clone()) else { panic!() };
+    let east = Coord::new(first.x + 20.0, first.y);
+    wide.points.features.push_row(Feature { id: 2, geometry: Some(Geometry::Point(east)), attrs: vec![rustgis_data::Value::Int(2)] });
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"points": "pts"})).unwrap();
+    let said = prepare_with(&spec, &meta, &wide, &params).unwrap().notes;
+    let [note] = said.as_slice() else { panic!("{said:?}") };
+    assert!(note.text.starts_with(&format!("Extract Values: {staged} 19N (EPSG:32619)")), "{}", note.text);
+    assert_eq!(note.loss, Some(LossCode::ApproximatedStagingScale));
 }
 
 /// Mosaic's summary from runner 1.8.3 says it blends where its inputs overlap, but it keeps one

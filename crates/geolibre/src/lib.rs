@@ -494,8 +494,9 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent]) -> Crs {
 /// more than [`STAGING_SCALE_WARN`] too large, by how much at most (#4195). A tool measuring on the
 /// plane measures in the zone, so a feature far from its meridian is measured too large, by the
 /// zone's scale there; RustGIS can't tell which tools do. Longitude/latitude is said for data too
-/// wide for one zone; nothing for no data.
-fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<String> {
+/// wide for one zone; nothing for no data. The warning is a loss
+/// ([`LossCode::ApproximatedStagingScale`]); the rest are plain notes.
+fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<Note> {
     if e.is_empty() {
         return None;
     }
@@ -505,9 +506,9 @@ fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<String> {
         32701..=32760 => (code - 32700, 'S'),
         // The other system working_crs gives with no raster input.
         _ => {
-            return Some(
-                "vector inputs are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees".to_string(),
-            );
+            return Some(Note::plain(
+                "vector inputs are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees",
+            ));
         }
     };
     let said = format!("vector inputs are staged in WGS 84 / UTM zone {}{} (EPSG:{code}), the zone around their centre", zone.0, zone.1);
@@ -525,23 +526,30 @@ fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<String> {
     };
     let step = 1e-5;
     let (Some(a), Some(b)) = (tf.from_lonlat(Coord::new(lon - step, lat)), tf.from_lonlat(Coord::new(lon + step, lat))) else {
-        return Some(said);
+        // A place the conversion refuses, such as a latitude past 90° in a file that isn't
+        // longitude/latitude: the scale there is unknown, and said to be.
+        return Some(Note::plain(format!(
+            "{said}; the zone's scale where the data reach farthest from its central meridian couldn't be measured, so a tool that measures on the plane may measure them too large"
+        )));
     };
     let (semi_major, ecc2) = (6_378_137.0, 0.006_694_379_990_14);
     let along = semi_major / (1.0 - ecc2 * lat.to_radians().sin().powi(2)).sqrt() * lat.to_radians().cos() * (2.0 * step).to_radians();
     let k = (b.x - a.x).hypot(b.y - a.y) / along;
     if k - 1.0 <= STAGING_SCALE_WARN {
-        return Some(said);
+        return Some(Note::plain(said));
     }
     // Rounded up, as the most they come out too large.
     let percent = |f: f64| (f * 1000.0).ceil() / 10.0;
     let east = if meridian < 0.0 { 'W' } else { 'E' };
-    Some(format!(
-        "{said}; the data reach {:.1}° from its central meridian ({}°{east}), where a tool that measures on the plane measures lengths up to {:.1}% and areas up to {:.1}% too large",
-        (lon - meridian).abs(),
-        meridian.abs(),
-        percent(k - 1.0),
-        percent(k * k - 1.0)
+    Some(Note::loss(
+        LossCode::ApproximatedStagingScale,
+        format!(
+            "{said}; the data reach {:.1}° from its central meridian ({}°{east}), where a tool that measures on the plane measures lengths up to {:.1}% and areas up to {:.1}% too large",
+            (lon - meridian).abs(),
+            meridian.abs(),
+            percent(k - 1.0),
+            percent(k * k - 1.0)
+        ),
     ))
 }
 
@@ -986,7 +994,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     };
     if raster_crs.is_empty() {
         let e = vector_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
-        job.notes.extend(staging_note(crs, &e, &tf).map(|n| Note::plain(format!("{}: {n}", spec.name))));
+        job.notes.extend(staging_note(crs, &e, &tf).map(|n| n.prefixed(spec.name)));
     }
 
     let n_outputs = meta.params.iter().filter(|p| p.role == Role::Output).count();
