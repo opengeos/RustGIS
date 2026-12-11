@@ -1228,7 +1228,9 @@ polygons merged; records with no value form a feature of their own. A feature wi
 geometry, or a point or line in the polygon layer) is left out, with its values, and the tool says
 how many; if none has a polygon, it is an error. **Summarize Within**
 (`countPoints`) copies the polygons and adds `point_count`, the points inside each polygon or on
-its edge; a point where polygons overlap counts in each of them.
+its edge; a point where polygons overlap counts in each of them. It takes a polygon layer and a
+point layer, and refuses others: to share polygons' values out to zones by area, use Tabulate
+Intersection.
 
 Both tools take `statistics` to add summary fields: the list Summary Statistics takes, with the
 same statistics, rules for text fields, empty values and output types (above), and `separator`

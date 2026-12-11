@@ -7218,7 +7218,19 @@ const POINT_BATCH: usize = if cfg!(test) { 256 } else { 65_536 };
 /// Cancel is looked at, and progress counted, between points.
 fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolResult, String> {
     let polys = input(inp, p, "polygons")?;
+    if polys.geometry_type != GeometryType::Polygon {
+        return Err(format!("'{}' is not a polygon layer", polys.name));
+    }
     let pts = input(inp, p, "points")?;
+    // Another feature would be counted, and its whole value summed, in every zone it meets.
+    if pts.geometry_type != GeometryType::Point {
+        let shared = if pts.geometry_type == GeometryType::Polygon {
+            "; Tabulate Intersection shares polygons' values out to the zones by area"
+        } else {
+            ""
+        };
+        return Err(format!("'{}' is not a point layer: Summarize Within counts points{shared}", pts.name));
+    }
     let (requests, separator) = summary_requests(pts, p)?;
     let mut out = polys.clone();
     out.name = out_name(p, format!("{}_Summarize", polys.name));
@@ -15501,6 +15513,49 @@ mod tests {
             .map(|f| (f.attrs[0].as_f64().unwrap(), if let Value::Text(t) = &f.attrs[1] { t.as_str() } else { "" }))
             .collect();
         assert_eq!(rows, [(1.0, "a"), (2.0, "a"), (2.0, "a")]);
+    }
+
+    /// Summarize Within refuses zones that aren't polygons and summary features that aren't points
+    /// (#4224): a polygon or line was counted as a point, its whole value summed in every zone it
+    /// met, and points as zones gave none counted, each without a word.
+    #[test]
+    fn count_points_refuses_layers_of_another_kind() {
+        let square = |x: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x, 0.0),
+                Coord::new(x + 1.0, 0.0),
+                Coord::new(x + 1.0, 1.0),
+                Coord::new(x, 1.0),
+                Coord::new(x, 0.0),
+            ]]])
+        };
+        let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![]);
+        zones.push(Some(square(0.0)), vec![]);
+        zones.push(Some(square(1.0)), vec![]);
+        let mut lakes = Dataset::new("lakes", GeometryType::Polygon, vec![Field::new("capacity", FieldType::Double)]);
+        lakes.push(Some(square(0.5)), vec![Value::Float(30.0)]);
+        let mut roads = Dataset::new("roads", GeometryType::Polyline, vec![]);
+        roads.push(Some(Geometry::Line(vec![vec![Coord::new(0.1, 0.1), Coord::new(1.9, 0.1)]])), vec![]);
+        let mut wells = Dataset::new("wells", GeometryType::Point, vec![]);
+        wells.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![]);
+        let census = Dataset::new("census", GeometryType::None, vec![]);
+        let m = Map([zones, lakes, roads, wells, census].into_iter().map(|d| (d.name.clone(), d)).collect());
+        let not_points = "is not a point layer: Summarize Within counts points";
+        let cases = [
+            ("zones", "lakes", format!("'lakes' {not_points}; Tabulate Intersection shares polygons' values out to the zones by area")),
+            ("zones", "roads", format!("'roads' {not_points}")),
+            ("zones", "census", format!("'census' {not_points}")),
+            ("wells", "wells", "'wells' is not a polygon layer".to_string()),
+            ("roads", "wells", "'roads' is not a polygon layer".to_string()),
+            ("census", "wells", "'census' is not a polygon layer".to_string()),
+        ];
+        for (polygons, points, refused) in cases {
+            let p = serde_json::json!({"polygons": polygons, "points": points, "statistics": [{"field": "capacity", "statistic": "SUM"}]});
+            assert_eq!(count_points(&m, &p).unwrap_err(), refused, "{p}");
+        }
+        // Points in polygons are counted, as before.
+        let counted = count_points(&m, &serde_json::json!({"polygons": "zones", "points": "wells"})).unwrap();
+        assert_eq!(counted.messages, ["Summarize Within: 1 points counted"]);
     }
 
     /// Summarize Within, through its index, counts what testing every point against every polygon
