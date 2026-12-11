@@ -146,7 +146,9 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
 }
 
 /// Starts drawing the page for `key`. False when there is no thread to draw it on, which is said
-/// once: the caller draws it on its own.
+/// once: the caller draws it on its own. A page refused its thread is drawn on the interface's
+/// (holding the window, as `main` does) rather than ended with an error as other jobs are
+/// (AGENTS.md, «Use the threads»): the page is the view itself, and none would leave it blank.
 pub(super) fn start(
     app: &mut RustGisApp,
     ctx: &egui::Context,
@@ -159,6 +161,8 @@ pub(super) fn start(
     if !app.reads_off_frame || cfg!(target_arch = "wasm32") || app.layout.worker.refused {
         return false;
     }
+    // Read before the job is sent: what lands while it draws is a reason to draw again.
+    let landed = landings();
     let jobs = match app.layout.worker.thread() {
         Ok(jobs) => jobs.clone(),
         Err(error) => {
@@ -196,7 +200,7 @@ pub(super) fn start(
         pictured: layout.instance_id(),
         opened: app.session.opened,
         name: layout.name.clone(),
-        landed: landings(),
+        landed,
         started: web_time::Instant::now(),
         again: false,
         done,
