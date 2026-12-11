@@ -100,82 +100,13 @@ impl Dict {
         }
         Ok(out)
     }
-
-    fn prune_unused(&mut self) {
-        match self {
-            Dict::U8 { dict, counts, idx } => {
-                let mut used = vec![0u16; dict.len()];
-                for &c in idx.iter() {
-                    if let Some(u) = used.get_mut(usize::from(c)) {
-                        *u = u.saturating_add(1);
-                    }
-                }
-                if used.iter().all(|&u| u > 0) {
-                    *counts = used;
-                    return;
-                }
-                let mut remap = vec![0u8; dict.len()];
-                let mut new_dict = Vec::new();
-                let mut new_counts = Vec::new();
-                for (old, (v, count)) in std::mem::take(dict).into_iter().zip(used).enumerate() {
-                    if count > 0
-                        && let Ok(code) = u8::try_from(new_dict.len())
-                    {
-                        if let Some(r) = remap.get_mut(old) {
-                            *r = code;
-                        }
-                        new_dict.push(v);
-                        new_counts.push(count);
-                    }
-                }
-                for c in idx.iter_mut() {
-                    if let Some(&mapped) = remap.get(usize::from(*c)) {
-                        *c = mapped;
-                    }
-                }
-                *dict = new_dict;
-                *counts = new_counts;
-            }
-            Dict::U16 { dict, counts, idx } => {
-                let mut used = vec![0u16; dict.len()];
-                for &c in idx.iter() {
-                    if let Some(u) = used.get_mut(usize::from(c)) {
-                        *u = u.saturating_add(1);
-                    }
-                }
-                if used.iter().all(|&u| u > 0) {
-                    *counts = used;
-                    return;
-                }
-                let mut remap = vec![0u16; dict.len()];
-                let mut new_dict = Vec::new();
-                let mut new_counts = Vec::new();
-                for (old, (v, count)) in std::mem::take(dict).into_iter().zip(used).enumerate() {
-                    if count > 0
-                        && let Ok(code) = u16::try_from(new_dict.len())
-                    {
-                        if let Some(r) = remap.get_mut(old) {
-                            *r = code;
-                        }
-                        new_dict.push(v);
-                        new_counts.push(count);
-                    }
-                }
-                for c in idx.iter_mut() {
-                    if let Some(&mapped) = remap.get(usize::from(*c)) {
-                        *c = mapped;
-                    }
-                }
-                *dict = new_dict;
-                *counts = new_counts;
-            }
-        }
-    }
 }
 
 /// One column of a [`Part`]: either a dense `Vec<Value>`, or dictionary-encoded against a small
 /// table of distinct values (`u8` for ≤256 distinct values, `u16` for ≤1024) when that saves
 /// memory. Still yields `&Value` by index, so callers outside `columns` see no API change.
+/// A column is encoded only where a part is built or read whole, and keeps its encoding through
+/// `Col::set`; an edit that adds, removes or moves rows decodes it first (`make_dense_mut`).
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct Col {
@@ -284,16 +215,6 @@ impl Col {
         }
     }
 
-    pub(crate) fn uniform(value: Value, len: usize) -> Col {
-        if len >= DICT_MIN_ROWS
-            && let Ok(count) = u16::try_from(len)
-        {
-            Col { dense: Vec::new(), dict: Some(Box::new(Dict::U8 { dict: vec![value], counts: vec![count], idx: vec![0; len] })) }
-        } else {
-            Col::dense(vec![value; len])
-        }
-    }
-
     pub(crate) fn try_empty(n: usize) -> Result<Col, TryReserveError> {
         Ok(Col::dense(reserved(n)?))
     }
@@ -310,8 +231,8 @@ impl Col {
         }
     }
 
-    /// Free dense capacity for appending without reallocating; 0 for dictionary-encoded columns
-    /// so `reserve_rows` converts the tail to `Dense` with `try_reserve_exact`.
+    /// Free dense capacity for appending without reallocating; 0 for a dictionary-encoded column,
+    /// so a reservation decodes it first.
     pub(crate) fn capacity(&self) -> usize {
         if self.dict.is_some() { 0 } else { self.dense.capacity() }
     }
@@ -511,61 +432,8 @@ impl Col {
         }
     }
 
-    pub(crate) fn push(&mut self, value: Value) {
-        grow(self.make_dense()).push(value);
-    }
-
-    pub(crate) fn remove(&mut self, i: usize) {
-        if i >= self.len() {
-            return;
-        }
-        match self.dict.as_deref_mut() {
-            None => {
-                self.dense.remove(i);
-            }
-            Some(Dict::U8 { dict, counts, idx }) => {
-                let code = usize::from(idx.remove(i));
-                if let Some(c) = counts.get_mut(code) {
-                    *c = c.saturating_sub(1);
-                    if *c == 0
-                        && let Some(slot) = dict.get_mut(code)
-                    {
-                        *slot = Value::Null;
-                    }
-                }
-            }
-            Some(Dict::U16 { dict, counts, idx }) => {
-                let code = usize::from(idx.remove(i));
-                if let Some(c) = counts.get_mut(code) {
-                    *c = c.saturating_sub(1);
-                    if *c == 0
-                        && let Some(slot) = dict.get_mut(code)
-                    {
-                        *slot = Value::Null;
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn truncate(&mut self, len: usize) {
-        match self.dict.as_deref_mut() {
-            None => self.dense.truncate(len),
-            Some(d) => {
-                match d {
-                    Dict::U8 { idx, .. } => idx.truncate(len),
-                    Dict::U16 { idx, .. } => idx.truncate(len),
-                }
-                d.prune_unused();
-            }
-        }
-    }
-
-    pub(crate) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        self.try_make_dense(additional).map(|_| ())
-    }
-
-    pub(crate) fn compact(&mut self, budget: Option<usize>) {
+    /// Encodes a finished dense part column built by a reader, within `budget` scratch bytes.
+    pub(crate) fn encode(&mut self, budget: Option<usize>) {
         if self.dict.is_none() && self.dense.len() >= DICT_MIN_ROWS {
             let values = std::mem::take(&mut self.dense);
             *self = Col::try_from_values(values, budget);
@@ -596,6 +464,11 @@ impl Col {
                 .saturating_add(block(vec_bytes(counts)))
                 .saturating_add(block(vec_bytes(idx))),
         }
+    }
+
+    /// What decoding the column allocates: a dense buffer of its rows and a copy of each value's text.
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        column_buffer_bytes(self.len()).saturating_add(self.heap_payload_bytes(&allocation_block))
     }
 
     pub(crate) fn heap_payload_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
@@ -639,12 +512,14 @@ impl Part {
                 col.push(values.next().unwrap_or(Value::Null));
             }
         }
-        Part::of(ids, geoms, cols)
+        let mut shared = Vec::with_capacity(cols.len());
+        shared.extend(cols.into_iter().map(|c| Arc::new(Col::from_values(c))));
+        Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols: shared }
     }
 
     fn of(ids: Vec<u64>, geoms: Vec<Option<Geometry>>, cols: Vec<Vec<Value>>) -> Part {
         let mut shared = Vec::with_capacity(cols.len());
-        shared.extend(cols.into_iter().map(|c| Arc::new(Col::from_values(c))));
+        shared.extend(cols.into_iter().map(|c| Arc::new(Col::dense(c))));
         Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols: shared }
     }
 
@@ -659,10 +534,11 @@ impl Part {
         Ok(Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols })
     }
 
-    fn compact_cols(&mut self, budget: Option<usize>) {
+    /// Encodes the columns of a part a reader has finished, within `budget` scratch bytes.
+    fn encode_cols(&mut self, budget: Option<usize>) {
         for c in &mut self.cols {
             if let Some(col) = Arc::get_mut(c) {
-                col.compact(budget);
+                col.encode(budget);
             }
         }
     }
@@ -681,7 +557,7 @@ impl Part {
         Arc::make_mut(&mut self.ids).try_reserve_exact(additional)?;
         Arc::make_mut(&mut self.geoms).try_reserve_exact(additional)?;
         for c in &mut self.cols {
-            Arc::make_mut(c).try_reserve_exact(additional)?;
+            Arc::make_mut(c).try_make_dense(additional)?;
         }
         Ok(())
     }
@@ -694,29 +570,21 @@ impl Part {
             return false;
         }
         // Give repeated fills room to grow, while keeping capacity within one part.
-        // Do not pre-decode dictionary columns when both sides are encoded so `move_col_prefix`
-        // can remap indices directly without expanding strings.
         let len = self.len() + take;
-        let target = len.max(grown_capacity(self.len()));
-        let additional = target.saturating_sub(self.len());
-        if self.ids.capacity() < target && Arc::make_mut(&mut self.ids).try_reserve_exact(additional).is_err() {
+        if self.capacity() < len && self.try_grow(len.max(grown_capacity(self.len()))).is_err() {
             return false;
         }
-        if self.geoms.capacity() < target && Arc::make_mut(&mut self.geoms).try_reserve_exact(additional).is_err() {
-            return false;
-        }
-        for (left_c, right_c) in self.cols.iter_mut().zip(&right.cols) {
-            if !(left_c.is_encoded() && right_c.is_encoded())
-                && left_c.capacity() < target
-                && Arc::make_mut(left_c).try_reserve_exact(additional).is_err()
-            {
+        // Moving rows is a structural edit: the right part's columns are decoded first, as the
+        // left's were by `try_grow`, so the move is a plain `Vec<Value>` drain.
+        for c in &mut right.cols {
+            if Arc::make_mut(c).try_make_dense(0).is_err() {
                 return false;
             }
         }
         move_prefix(&mut self.ids, &mut right.ids, take);
         move_prefix(&mut self.geoms, &mut right.geoms, take);
         for (left, right) in self.cols.iter_mut().zip(&mut right.cols) {
-            move_col_prefix(left, right, take);
+            Arc::make_mut(left).make_dense().extend(Arc::make_mut(right).make_dense().drain(..take));
         }
         true
     }
@@ -739,12 +607,12 @@ impl Part {
     }
 
     /// Keeps the selected rows, moving them out of buffers with no other owner.
-    fn kept(self, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> Part {
-        Part {
-            ids: Arc::new(kept_values(self.ids, keep, count, copy)),
-            geoms: Arc::new(kept_values(self.geoms, keep, count, copy)),
-            cols: self.cols.into_iter().map(|col| Arc::new(kept_col(col, keep, count, copy))).collect(),
-        }
+    fn kept(self, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> (Vec<u64>, Vec<Option<Geometry>>, Vec<Vec<Value>>) {
+        (
+            kept_values(self.ids, keep, count, copy),
+            kept_values(self.geoms, keep, count, copy),
+            self.cols.into_iter().map(|col| kept_col(col, keep, count, copy)).collect(),
+        )
     }
 
     /// Heap memory the part holds: its vectors (spare capacity included), text and geometry.
@@ -840,7 +708,7 @@ pub(crate) struct ReadBuilder {
     table: Table,
     /// Bytes already installed, including capacities and the shared buffers' headers.
     held: usize,
-    /// Remaining budget headroom observed on the last `push`, used to bound tail compaction.
+    /// The bytes left on the last `push`, the scratch the tail part may use when it is encoded.
     last_headroom: usize,
 }
 
@@ -968,7 +836,9 @@ impl ReadBuilder {
             let headroom = left.saturating_sub(held);
             self.last_headroom = headroom;
             if part.len() == PART {
-                part.compact_cols(Some(headroom));
+                // Encoded within the bytes left. `held` stays at the dense size: a caller sizes
+                // what it shares from it, and the read needed that much before encoding.
+                part.encode_cols(Some(headroom));
             }
         }
         if let Some(end) = table.starts.last_mut() {
@@ -982,7 +852,7 @@ impl ReadBuilder {
         if self.table.len() == 0 {
             self.table.ncols = 0;
         } else if let Some(tail) = self.table.parts.last_mut() {
-            tail.compact_cols(Some(self.last_headroom));
+            tail.encode_cols(Some(self.last_headroom));
         }
         crate::Features { table: Arc::new(self.table), shapes: Default::default(), max_id: None, id_floor: 0 }
     }
@@ -1216,7 +1086,7 @@ impl Table {
             grow(make_mut(&mut p.geoms, copy)).push(geometry);
             let mut values = attrs.into_iter();
             for c in &mut p.cols {
-                make_col_mut(c, copy).push(values.next().unwrap_or(Value::Null));
+                grow(make_dense_mut(c, copy)).push(values.next().unwrap_or(Value::Null));
             }
             if let Some(end) = self.starts.last_mut() {
                 *end = end.saturating_add(1);
@@ -1272,7 +1142,7 @@ impl Table {
                 for _ in self.ncols..width {
                     let mut col = reserved(n)?;
                     col.resize(n, Value::Null);
-                    p.cols.push(Arc::new(Col::from_values(col)));
+                    p.cols.push(Arc::new(Col::dense(col)));
                 }
             }
             self.ncols = width;
@@ -1297,9 +1167,6 @@ impl Table {
                     c.push(attrs.next().unwrap_or(Value::Null));
                 }
             }
-            if p.len() == PART {
-                p.compact_cols(None);
-            }
         }
         while !rows.as_slice().is_empty() {
             let n = rows.len().min(PART);
@@ -1318,7 +1185,8 @@ impl Table {
                     c.push(attrs.next().unwrap_or(Value::Null));
                 }
             }
-            cols.extend(values.into_iter().map(|c| Arc::new(Col::from_values(c))));
+            // Kept dense: a bounded area read checks its budget against dense rows.
+            cols.extend(values.into_iter().map(|c| Arc::new(Col::dense(c))));
             self.parts.push(Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols });
         }
         self.restart();
@@ -1379,11 +1247,7 @@ impl Table {
             let piece_bytes = measure(crate::Piece::of(column));
             // A dictionary-encoded column may promote to Dense during a write (e.g. Calculate Field),
             // while a copy of the encoded column held by an Undo step or snapshot is still alive.
-            let worst = if column.is_encoded() {
-                piece_bytes.saturating_add(column_buffer_bytes(column.len()).saturating_add(column.heap_payload_bytes(&allocation_block)))
-            } else {
-                piece_bytes
-            };
+            let worst = if column.is_encoded() { piece_bytes.saturating_add(column.decoded_bytes()) } else { piece_bytes };
             bytes.saturating_add(worst).saturating_add(allocation_block(size_of::<Col>() + 2 * size_of::<usize>()))
         })
     }
@@ -1393,7 +1257,7 @@ impl Table {
         self.clear_reservation();
         for p in &mut self.parts {
             let len = p.len();
-            p.cols.extend((0..n).map(|_| Arc::new(Col::uniform(value.clone(), len))));
+            p.cols.extend((0..n).map(|_| Arc::new(Col::dense(vec![value.clone(); len]))));
         }
         self.ncols = self.ncols.saturating_add(n);
     }
@@ -1416,10 +1280,16 @@ impl Table {
             }
             let bytes = column_buffer_bytes(len).saturating_add(len.saturating_mul(value.heap_bytes(&allocation_block)));
             crate::rows_copy::allocate(n.saturating_mul(bytes));
-            for _ in 1..len {
-                step()?;
+            let mut cols: Vec<Vec<Value>> = (0..n).map(|_| Vec::with_capacity(len)).collect();
+            for row in 0..len {
+                if row > 0 {
+                    step()?;
+                }
+                for c in &mut cols {
+                    c.push(value.clone());
+                }
             }
-            built.push((0..n).map(|_| Arc::new(Col::uniform(value.clone(), len))).collect());
+            built.push(cols.into_iter().map(|c| Arc::new(Col::dense(c))).collect());
         }
         Ok(built)
     }
@@ -1535,7 +1405,7 @@ impl Table {
             make_mut(&mut part.ids, copy).remove(i);
             make_mut(&mut part.geoms, copy).remove(i);
             for c in &mut part.cols {
-                make_col_mut(c, copy).remove(i);
+                make_dense_mut(c, copy).remove(i);
             }
         }
         // Merge at most one pair next to the edit, and only if it fits. Moving rows to
@@ -1566,7 +1436,8 @@ impl Table {
             let mut p = if k.is_empty() || count == n {
                 p
             } else if count > 0 {
-                p.kept(k, count, copy)
+                let (part_ids, part_geoms, part_cols) = p.kept(k, count, copy);
+                Part::of(part_ids, part_geoms, part_cols)
             } else {
                 continue;
             };
@@ -1600,7 +1471,7 @@ impl Table {
                 make_mut(&mut part.ids, copy).truncate(i);
                 make_mut(&mut part.geoms, copy).truncate(i);
                 for c in &mut part.cols {
-                    make_col_mut(c, copy).truncate(i);
+                    make_dense_mut(c, copy).truncate(i);
                 }
             }
         }
@@ -1649,7 +1520,7 @@ impl Table {
         let mut row = 0usize;
         for p in &mut self.parts {
             let Some(c) = p.cols.get_mut(field) else { return Ok(()) };
-            for v in make_col_mut(c, copy).make_dense().iter_mut() {
+            for v in make_dense_mut(c, copy).iter_mut() {
                 f(row, v)?;
                 row += 1;
             }
@@ -1678,164 +1549,6 @@ fn move_prefix<T: Clone>(left: &mut Arc<Vec<T>>, right: &mut Arc<Vec<T>>, take: 
     Arc::make_mut(left).extend(Arc::make_mut(right).drain(..take));
 }
 
-fn move_col_prefix(left: &mut Arc<Col>, right: &mut Arc<Col>, take: usize) {
-    let left_col = Arc::make_mut(left);
-    let right_col = Arc::make_mut(right);
-    if left_col.dict.is_some() && right_col.dict.is_some() && try_move_dict_prefix(left_col, right_col, take) {
-        return;
-    }
-    if left_col.dict.is_none()
-        && let Some(rd) = right_col.dict.as_deref_mut()
-    {
-        match rd {
-            Dict::U8 { dict, idx, .. } => {
-                for c in idx.drain(..take) {
-                    left_col.dense.push(dict.get(usize::from(c)).cloned().unwrap_or(Value::Null));
-                }
-            }
-            Dict::U16 { dict, idx, .. } => {
-                for c in idx.drain(..take) {
-                    left_col.dense.push(dict.get(usize::from(c)).cloned().unwrap_or(Value::Null));
-                }
-            }
-        }
-        rd.prune_unused();
-        return;
-    }
-    let left_v = left_col.make_dense();
-    let right_v = right_col.make_dense();
-    left_v.extend(right_v.drain(..take));
-    left_col.compact(None);
-    right_col.compact(None);
-}
-
-fn try_move_dict_prefix(left: &mut Col, right: &mut Col, take: usize) -> bool {
-    let (Some(ld), Some(rd)) = (left.dict.as_deref_mut(), right.dict.as_deref_mut()) else { return false };
-    ld.prune_unused();
-    // Every allocation here is fallible: on failure the caller's dense fallback runs, and neither
-    // column has changed but for dropping unused entries.
-    let Ok(mut r_prefix) = reserved::<usize>(take) else { return false };
-    let r_dict: &Vec<Value> = match rd {
-        Dict::U8 { dict, idx, .. } => {
-            r_prefix.extend(idx.iter().take(take).map(|&c| usize::from(c)));
-            dict
-        }
-        Dict::U16 { dict, idx, .. } => {
-            r_prefix.extend(idx.iter().take(take).map(|&c| usize::from(c)));
-            dict
-        }
-    };
-    let Ok(mut code_map) = reserved::<Option<u16>>(r_dict.len()) else { return false };
-    code_map.resize(r_dict.len(), None);
-    let Ok(mut mapped) = reserved::<u16>(take) else { return false };
-    let mut new_entries: Vec<Value> = Vec::new();
-    let (l_dict_ref, l_counts_ref): (&[Value], &[u16]) = match ld {
-        Dict::U8 { dict, counts, .. } | Dict::U16 { dict, counts, .. } => (dict, counts),
-    };
-    for &rc in &r_prefix {
-        if let Some(Some(code)) = code_map.get(rc).copied() {
-            mapped.push(code);
-            continue;
-        }
-        let Some(v) = r_dict.get(rc) else { return false };
-        let key = ValueKey::of(v);
-        let code = if let Some(pos) =
-            l_dict_ref.iter().enumerate().position(|(p, d)| l_counts_ref.get(p).copied().unwrap_or(0) > 0 && ValueKey::of(d) == key)
-        {
-            let Ok(code) = u16::try_from(pos) else { return false };
-            code
-        } else if let Some(pos) = new_entries.iter().position(|d| ValueKey::of(d) == key) {
-            let Ok(code) = u16::try_from(l_dict_ref.len() + pos) else { return false };
-            code
-        } else {
-            let next = l_dict_ref.len() + new_entries.len();
-            if next >= DICT16_MAX {
-                return false;
-            }
-            let Ok(code) = u16::try_from(next) else { return false };
-            if new_entries.try_reserve(1).is_err() {
-                return false;
-            }
-            let Ok(copy) = try_clone_value(v) else { return false };
-            new_entries.push(copy);
-            code
-        };
-        if let Some(slot) = code_map.get_mut(rc) {
-            *slot = Some(code);
-        }
-        mapped.push(code);
-    }
-    let total_dict = l_dict_ref.len() + new_entries.len();
-    let added = new_entries.len();
-    let room = match ld {
-        Dict::U8 { dict, counts, idx } if total_dict <= DICT8_MAX => {
-            dict.try_reserve_exact(added).is_ok() && counts.try_reserve_exact(added).is_ok() && idx.try_reserve_exact(mapped.len()).is_ok()
-        }
-        // Widened below into a new index vector, reserved there.
-        Dict::U8 { dict, counts, .. } => dict.try_reserve_exact(added).is_ok() && counts.try_reserve_exact(added).is_ok(),
-        Dict::U16 { dict, counts, idx } => {
-            dict.try_reserve_exact(added).is_ok() && counts.try_reserve_exact(added).is_ok() && idx.try_reserve_exact(mapped.len()).is_ok()
-        }
-    };
-    if !room {
-        return false;
-    }
-    let wide = match ld {
-        Dict::U8 { idx, .. } if total_dict > DICT8_MAX => {
-            let Ok(mut wide) = reserved::<u16>(idx.len().saturating_add(mapped.len())) else { return false };
-            wide.extend(idx.iter().map(|&c| u16::from(c)));
-            Some(wide)
-        }
-        _ => None,
-    };
-    match ld {
-        Dict::U8 { dict, counts, idx } if total_dict <= DICT8_MAX => {
-            dict.extend(new_entries);
-            counts.resize(dict.len(), 0);
-            for c in mapped {
-                if let Some(cnt) = counts.get_mut(usize::from(c)) {
-                    *cnt = cnt.saturating_add(1);
-                }
-                idx.push(c as u8);
-            }
-        }
-        Dict::U8 { dict, counts, idx } => {
-            let mut new_dict = std::mem::take(dict);
-            let mut new_counts = std::mem::take(counts);
-            new_dict.extend(new_entries);
-            new_counts.resize(new_dict.len(), 0);
-            let mut new_idx: Vec<u16> = wide.unwrap_or_else(|| idx.iter().map(|&c| u16::from(c)).collect());
-            for c in mapped {
-                if let Some(cnt) = new_counts.get_mut(usize::from(c)) {
-                    *cnt = cnt.saturating_add(1);
-                }
-                new_idx.push(c);
-            }
-            *ld = Dict::U16 { dict: new_dict, counts: new_counts, idx: new_idx };
-        }
-        Dict::U16 { dict, counts, idx } => {
-            dict.extend(new_entries);
-            counts.resize(dict.len(), 0);
-            for c in mapped {
-                if let Some(cnt) = counts.get_mut(usize::from(c)) {
-                    *cnt = cnt.saturating_add(1);
-                }
-                idx.push(c);
-            }
-        }
-    }
-    match rd {
-        Dict::U8 { idx, .. } => {
-            idx.drain(..take);
-        }
-        Dict::U16 { idx, .. } => {
-            idx.drain(..take);
-        }
-    }
-    rd.prune_unused();
-    true
-}
-
 fn trim_buffer<T>(buffer: &mut Arc<Vec<T>>) {
     if let Some(values) = Arc::get_mut(buffer)
         && values.len() < values.capacity() / 2
@@ -1846,34 +1559,17 @@ fn trim_buffer<T>(buffer: &mut Arc<Vec<T>>) {
     }
 }
 
+/// [`trim_buffer`] for a column; an encoded column was built to its size and is left as it is.
 fn trim_col_buffer(buffer: &mut Arc<Col>) {
-    if let Some(col) = Arc::get_mut(buffer) {
-        match col.dict.as_deref_mut() {
-            None => {
-                let values = &mut col.dense;
-                if values.len() < values.capacity() / 2
-                    && let Ok(mut smaller) = reserved(values.len())
-                {
-                    smaller.append(values);
-                    *values = smaller;
-                }
-            }
-            Some(Dict::U8 { idx, .. }) => {
-                if idx.len() < idx.capacity() / 2
-                    && let Ok(mut smaller) = reserved(idx.len())
-                {
-                    smaller.append(idx);
-                    *idx = smaller;
-                }
-            }
-            Some(Dict::U16 { idx, .. }) => {
-                if idx.len() < idx.capacity() / 2
-                    && let Ok(mut smaller) = reserved(idx.len())
-                {
-                    smaller.append(idx);
-                    *idx = smaller;
-                }
-            }
+    if let Some(col) = Arc::get_mut(buffer)
+        && !col.is_encoded()
+    {
+        let values = &mut col.dense;
+        if values.len() < values.capacity() / 2
+            && let Ok(mut smaller) = reserved(values.len())
+        {
+            smaller.append(values);
+            *values = smaller;
         }
     }
 }
@@ -1913,74 +1609,43 @@ fn make_col_mut<'a>(v: &'a mut Arc<Col>, copy: &mut dyn FnMut(usize)) -> &'a mut
     Arc::make_mut(v)
 }
 
-fn kept_col(col: Arc<Col>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> Col {
-    let is_kept = |i: usize| keep.get(i).copied().unwrap_or(true);
-    if Arc::strong_count(&col) > 1 {
-        let bytes = if col.is_encoded() {
-            col.measured(&allocation_block)
+/// [`make_mut`] for a column that a structural edit changes (rows added, removed or moved): a
+/// dictionary-encoded column is decoded first, so the edit is the dense `Vec<Value>` code, and the
+/// part stays dense until the layer is read again. Decoding allocates the dense column, told to
+/// `copy` when another owner shares the encoded one.
+fn make_dense_mut<'a>(v: &'a mut Arc<Col>, copy: &mut dyn FnMut(usize)) -> &'a mut Vec<Value> {
+    if v.is_encoded() {
+        let bytes = v.decoded_bytes();
+        if Arc::strong_count(v) > 1 {
+            copy(bytes);
         } else {
-            (0..col.len())
-                .filter(|i| is_kept(*i))
-                .filter_map(|i| col.get(i))
-                .fold(allocation_block(count.saturating_mul(size_of::<Value>())), |n, v| n.saturating_add(v.heap_bytes(&allocation_block)))
-        };
-        copy(bytes);
-    }
-    match Arc::try_unwrap(col) {
-        Ok(mut owned) => {
-            match owned.dict.as_deref_mut() {
-                None => {
-                    let mut indices = 0..;
-                    owned.dense.retain(|_| indices.next().is_some_and(is_kept));
-                    owned.compact(None);
-                }
-                Some(d) => {
-                    let mut indices = 0..;
-                    match d {
-                        Dict::U8 { idx, .. } => idx.retain(|_| indices.next().is_some_and(is_kept)),
-                        Dict::U16 { idx, .. } => idx.retain(|_| indices.next().is_some_and(is_kept)),
-                    }
-                    d.prune_unused();
-                }
-            }
-            owned
+            crate::rows_copy::allocate(bytes);
         }
-        Err(shared) => match shared.dict.as_deref() {
-            None => {
-                let mut out = Vec::with_capacity(count);
-                out.extend((0..shared.len()).filter(|i| is_kept(*i)).filter_map(|i| shared.get(i).cloned()));
-                Col::from_values(out)
-            }
-            Some(Dict::U8 { dict, idx, .. }) => {
-                let mut new_idx = Vec::with_capacity(count);
-                new_idx.extend(idx.iter().enumerate().filter(|(i, _)| is_kept(*i)).map(|(_, &c)| c));
-                let dict = used_values(dict, new_idx.iter().map(|&c| usize::from(c)));
-                let mut d = Dict::U8 { dict, counts: Vec::new(), idx: new_idx };
-                d.prune_unused();
-                Col { dense: Vec::new(), dict: Some(Box::new(d)) }
-            }
-            Some(Dict::U16 { dict, idx, .. }) => {
-                let mut new_idx = Vec::with_capacity(count);
-                new_idx.extend(idx.iter().enumerate().filter(|(i, _)| is_kept(*i)).map(|(_, &c)| c));
-                let dict = used_values(dict, new_idx.iter().map(|&c| usize::from(c)));
-                let mut d = Dict::U16 { dict, counts: Vec::new(), idx: new_idx };
-                d.prune_unused();
-                Col { dense: Vec::new(), dict: Some(Box::new(d)) }
-            }
-        },
+        return Arc::make_mut(v).make_dense();
     }
+    make_col_mut(v, copy).make_dense()
 }
 
-/// A copy of `dict` holding only the entries `codes` refer to; the others are left as `Null`, for
-/// [`Dict::prune_unused`] to drop, so a value no kept row has is never copied.
-fn used_values(dict: &[Value], codes: impl Iterator<Item = usize>) -> Vec<Value> {
-    let mut used = vec![false; dict.len()];
-    for c in codes {
-        if let Some(u) = used.get_mut(c) {
-            *u = true;
+/// [`kept_values`] for a column: an owned one is decoded if it is encoded and filtered in place;
+/// a shared one copies only the kept values.
+fn kept_col(col: Arc<Col>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> Vec<Value> {
+    match Arc::try_unwrap(col) {
+        Ok(owned) => {
+            if owned.is_encoded() {
+                crate::rows_copy::allocate(owned.decoded_bytes());
+            }
+            kept_values(Arc::new(owned.into_vec()), keep, count, copy)
+        }
+        Err(shared) => {
+            let is_kept = |i: usize| keep.get(i).copied().unwrap_or(true);
+            let kept = || (0..shared.len()).filter(|&i| is_kept(i)).filter_map(|i| shared.get(i));
+            let bytes = allocation_block(count.saturating_mul(size_of::<Value>()));
+            copy(kept().fold(bytes, |n, v| n.saturating_add(v.heap_bytes(&allocation_block))));
+            let mut out = Vec::with_capacity(count);
+            out.extend(kept().cloned());
+            out
         }
     }
-    dict.iter().zip(used).map(|(v, u)| if u { v.clone() } else { Value::Null }).collect()
 }
 
 fn kept_values<T: Clone + CellBytes>(values: Arc<Vec<T>>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> Vec<T> {
@@ -2415,25 +2080,52 @@ mod tests {
     }
 
     #[test]
-    fn reserving_and_repacking_encoded_parts_stays_safe_and_compact() {
-        // Reserve on a nonempty encoded tail must not underflow and must prepare dense storage.
-        let mut t = Arc::new(Table::from_rows(
-            (0..DICT_MIN_ROWS).map(|i| Feature::new(i as u64 + 1, None, vec![Value::Text("same".into())])).collect(),
-        ));
-        assert!(t.parts()[0].cols[0].is_encoded());
-        Arc::get_mut(&mut t).unwrap().remove_row(0, &mut |_| {});
-        Table::try_reserve_rows(&mut t, 1).unwrap();
-        assert!(!t.parts()[0].cols[0].is_encoded());
-        Arc::get_mut(&mut t).unwrap().push(Feature::new(999, None, vec![Value::Text("next".into())]), &mut |_| {});
-        assert_eq!(t.len(), DICT_MIN_ROWS);
+    fn structural_edits_decode_an_encoded_part_and_keep_its_rows() {
+        let text = |i: usize| Value::Text(format!("cat_{}", i % 4));
+        let table = |n: usize| Table::from_rows((0..n).map(|i| Feature::new(i as u64 + 1, None, vec![text(i)])).collect());
+        let values = |t: &Table| (0..t.len()).map(|r| t.part_of(r).and_then(|(p, i)| p.cols[0].get(i).cloned())).collect::<Vec<_>>();
+        let expected = |rows: &mut dyn Iterator<Item = usize>| rows.map(|i| Some(text(i))).collect::<Vec<_>>();
 
-        // Repacking two encoded parts keeps both encoded via dictionary prefix remapping.
-        let mut packed = Table::from_rows(
-            (0..PART * 2).map(|i| Feature::new(i as u64 + 1, None, vec![Value::Text(format!("cat_{}", i % 4))])).collect(),
-        );
+        // Removing a row from an owned part decodes it; a snapshot keeps its encoded column.
+        let mut t = table(DICT_MIN_ROWS * 2);
+        let snapshot = t.clone();
+        assert!(t.parts()[0].cols[0].is_encoded());
+        t.remove_row(0, &mut |_| {});
+        assert!(!t.parts()[0].cols[0].is_encoded());
+        assert!(snapshot.parts()[0].cols[0].is_encoded());
+        assert_eq!(values(&t), expected(&mut (1..DICT_MIN_ROWS * 2)));
+        assert_eq!(values(&snapshot), expected(&mut (0..DICT_MIN_ROWS * 2)));
+
+        // Reserving and appending on an encoded tail decodes it.
+        let mut t = Arc::new(table(DICT_MIN_ROWS));
+        Arc::get_mut(&mut t).unwrap().truncate(DICT_MIN_ROWS - 1, &mut |_| {});
+        Table::try_reserve_rows(&mut t, 1).unwrap();
+        Arc::get_mut(&mut t).unwrap().push(Feature::new(999, None, vec![text(DICT_MIN_ROWS - 1)]), &mut |_| {});
+        assert!(!t.parts()[0].cols[0].is_encoded());
+        assert_eq!(values(&t), expected(&mut (0..DICT_MIN_ROWS)));
+
+        // Filtering and repacking two encoded parts gives the kept rows, dense.
+        let mut packed = table(PART * 2);
         let keep: Vec<bool> = (0..PART * 2).map(|i| i != 0).collect();
         packed.retain(&keep, &mut |_| panic!("unshared storage must move"));
-        assert!(packed.parts()[0].cols[0].is_encoded());
-        assert!(packed.parts()[1].cols[0].is_encoded());
+        assert!(packed.parts().iter().all(|p| !p.cols[0].is_encoded()));
+        assert_eq!(values(&packed), expected(&mut (1..PART * 2)));
+    }
+
+    #[test]
+    fn a_reader_encodes_its_parts() {
+        let fields = [crate::Field::new("kind", crate::FieldType::Text)];
+        let mut builder = ReadBuilder::new(&fields);
+        let long = "x".repeat(1000);
+        for _ in 0..PART {
+            builder.push_next(None, vec![Value::Text(long.clone())], usize::MAX, || crate::DataError::Format("too large".into())).unwrap();
+        }
+        builder.push_next(None, vec![Value::Text(long.clone())], usize::MAX, || crate::DataError::Format("too large".into())).unwrap();
+        let features = builder.finish();
+        let full = &features.table.parts()[0].cols[0];
+        assert!(full.is_encoded() && full.bytes() < PART * long.len() / 10, "{} bytes", full.bytes());
+        assert_eq!(full.get(PART - 1), Some(&Value::Text(long.clone())));
+        // The one-row tail is below the encoding threshold and stays dense.
+        assert!(!features.table.parts()[1].cols[0].is_encoded());
     }
 }
