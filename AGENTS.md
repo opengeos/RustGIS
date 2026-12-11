@@ -170,7 +170,10 @@ whose two sides are the same tokens; prefer completion or progress signals, and 
 A test that needs GDAL or DuckDB skips with `if !gdal::test_runs().unwrap() { return; }` (`duckdb::`,
 `raster::gdal::`), never on `available()` or `usable()`: CI's `GDAL and DuckDB` step (in
 `Test (ubuntu-latest)`) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
-so only then does a missing program fail it.
+so only then does a missing program fail it. Pull requests and the merge queue run every
+`test_runs()` caller (found by `.github/scripts/gdal-duckdb-filter.py`), while pushes to `main`
+run the full `rustgis-data` and `rustgis-engine` suites (including fallback paths reached without
+calling `test_runs()`).
 `clippy.toml` refuses the four sphere measures in `rustgis-geom` (`haversine_m`, `geodesic_length_m`,
 `geodesic_ring_perimeter_m`, `geodesic_ring_area_m2`): the Earth measures on the WGS 84 ellipsoid
 (`wgs84_distance_m`, `wgs84_length_m`, `wgs84_step_m`, `wgs84_ring_perimeter_area_m2`), and a call kept on

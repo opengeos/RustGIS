@@ -77,7 +77,7 @@ jobs:
               changed_file="$(mktemp)"
               trap 'rm -f "$changed_file"' EXIT
               if git diff -z --no-renames --name-only "$fork_point" HEAD >"$changed_file" 2>/dev/null; then
-                if ! grep -zqE '^(apps/rustgis-python/|Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$)' "$changed_file"; then
+                if ! grep -zqE '^(apps/rustgis-python/|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$)' "$changed_file"; then
                   pr_fast=true
                 fi
               fi
