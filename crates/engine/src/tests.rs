@@ -78,6 +78,7 @@ mod plugin_summaries;
 
 #[path = "tests/heat_map.rs"]
 mod heat_map;
+mod label_convert_sites;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
 mod label_shrink;
