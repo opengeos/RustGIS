@@ -1,0 +1,150 @@
+//! The page drawn on its own thread (#3253).
+
+use crate::RustGisApp;
+use egui::vec2;
+use serde_json::json;
+
+/// The page name that makes the thread's drawing panic.
+pub(super) const PANIC: &str = "a drawing that panics";
+
+type View = egui_kittest::Harness<'static, RustGisApp>;
+
+/// An app on the desktop's reads, with a blank layout "Page" open on a map frame.
+fn app() -> RustGisApp {
+    let mut app = RustGisApp::with_sample();
+    app.reads_off_frame = true;
+    app.run("layout.new", json!({"name": "Page", "template": "blank"})).unwrap();
+    app.run("layout.addFrame", json!({})).unwrap();
+    app
+}
+
+/// The view after the frame that asks for its page: a drawing lands only in a later frame.
+fn view(app: RustGisApp) -> View {
+    let mut fonts = false;
+    egui_kittest::Harness::builder().with_size(vec2(1000.0, 760.0)).with_max_steps(1).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            super::super::show(app, ui);
+        },
+        app,
+    )
+}
+
+/// Runs frames until no page is being drawn.
+fn settle(h: &mut View) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    h.step();
+    while h.state().page_drawing() {
+        assert!(std::time::Instant::now() < end, "the page never landed");
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the page's thread publishes to a channel the frame polls
+        h.step();
+    }
+}
+
+fn said(h: &View, part: &str) -> usize {
+    h.state().session.notices.iter().filter(|n| n.text.contains(part)).count()
+}
+
+fn current(h: &View) -> bool {
+    h.state().layout.key.is_some_and(|k| k.0 == h.state().session.revision)
+}
+
+#[test]
+fn the_first_page_is_drawn_on_the_thread_and_then_shown() {
+    let mut h = view(app());
+    h.step();
+    assert!(h.state().page_drawing());
+    assert!(h.state().layout.texture.is_none(), "nothing to show yet");
+    assert_eq!(super::super::tests::busy_marks(&h), 1);
+    settle(&mut h);
+    assert!(h.state().layout.texture.is_some());
+    assert!(current(&h));
+    assert_eq!(super::super::tests::busy_marks(&h), 0);
+}
+
+#[test]
+fn an_edit_during_a_drawing_is_drawn_after_it() {
+    let mut h = view(app());
+    h.step();
+    assert!(h.state().page_drawing(), "edited while the first one is drawn");
+    h.state_mut().run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
+    settle(&mut h);
+    assert!(h.state().layout.texture.is_some());
+    assert!(current(&h), "the page as edited");
+}
+
+#[test]
+fn a_redraw_asked_during_a_drawing_is_not_lost() {
+    let mut h = view(app());
+    h.step();
+    h.state_mut().layout.redraw();
+    let first = |h: &View| h.state().layout.worker.flight.as_ref().map(|f| f.started);
+    let started = first(&h);
+    while h.state().layout.texture.is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the page's thread publishes to a channel the frame polls
+        h.step();
+    }
+    assert!(h.state().page_drawing() && first(&h) != started, "a second drawing started");
+}
+
+#[test]
+fn a_layout_removed_during_a_drawing_shows_nothing_of_it() {
+    let mut h = view(app());
+    h.step();
+    h.state_mut().run("project.new", json!({})).unwrap();
+    let ctx = h.ctx.clone();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while h.state().page_drawing() {
+        assert!(std::time::Instant::now() < end, "the page never landed");
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the page's thread publishes to a channel the frame polls
+        super::release(h.state_mut(), &ctx);
+    }
+    assert!(h.state().layout.texture.is_none());
+    assert!(h.state().layout.worker.copy.is_none(), "the maps' copy is let go");
+}
+
+#[test]
+fn leaving_the_layout_lets_the_copy_go() {
+    let mut h = view(app());
+    settle(&mut h);
+    assert!(h.state().layout.worker.copy.is_some(), "kept for a zoom or a resize");
+    h.state_mut().session.active_layout = None;
+    let ctx = h.ctx.clone();
+    super::release(h.state_mut(), &ctx);
+    assert!(h.state().layout.worker.copy.is_none());
+}
+
+#[test]
+fn a_bug_in_drawing_is_said_once_and_the_thread_goes_on() {
+    let mut app = app();
+    app.layout.worker.panic = true;
+    let mut h = view(app);
+    settle(&mut h);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(said(&h, "failed unexpectedly"), 1);
+    assert!(!h.state().page_drawing());
+    assert_eq!(super::super::tests::busy_marks(&h), 0);
+    h.state_mut().layout.worker.panic = false;
+    h.state_mut().run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
+    settle(&mut h);
+    assert!(h.state().layout.texture.is_some());
+}
+
+#[test]
+fn a_thread_refused_is_said_once_and_the_page_drawn_anyway() {
+    let mut app = app();
+    app.layout.worker.refuse = true;
+    let mut h = view(app);
+    h.step();
+    assert!(!h.state().page_drawing());
+    assert!(h.state().layout.texture.is_some(), "drawn on the interface's thread");
+    h.state_mut().layout.redraw();
+    h.step();
+    assert_eq!(said(&h, "no thread could be started"), 1);
+}

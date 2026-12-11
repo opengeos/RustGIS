@@ -42,6 +42,12 @@ impl Session {
         PageMaps { maps, made: (self.opened, self.revision), _retained: retained }
     }
 
+    /// Whether `copy` was made of the project as it is now: it can be drawn on again, and what
+    /// it notes still lands.
+    pub fn page_maps_current(&self, copy: &PageMaps) -> bool {
+        copy.made == (self.opened, self.revision)
+    }
+
     /// Takes what drawing `copy` noted in its layers' sources to the live layers, and says it,
     /// with the places it couldn't give; the geometry it projected is kept for the live layers.
     /// What was noted leaves the copy, so landing it again after another drawing says nothing

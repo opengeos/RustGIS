@@ -32,6 +32,7 @@ mod tests;
 mod window;
 #[cfg(test)]
 mod window_tests;
+mod worker;
 
 pub(crate) use actions::locked_delete;
 use actions::*;
@@ -45,6 +46,7 @@ use interact::*;
 use section::*;
 use snap::*;
 pub(crate) use window::{Window, detached, on_layout, show_window};
+pub(crate) use worker::release;
 
 /// Width of the rulers along the view's top and left edges (points).
 const RULER: f32 = 18.0;
@@ -258,6 +260,7 @@ pub struct LayoutView {
     /// layout, element and time (seconds), for [`LayoutView::nudge_key`].
     nudges: u64,
     nudged: Option<(u64, u32, f64)>,
+    worker: worker::Worker,
 }
 
 /// How far (mm) an arrow key nudges the selected layout element, and with Shift.
@@ -368,6 +371,7 @@ impl LayoutView {
     /// fonts a text names have just been indexed).
     pub fn redraw(&mut self) {
         self.key = None;
+        self.worker.draw_again();
     }
 
     /// Makes `zoom` and `pan` those of the layout named `name`: each layout keeps its own view of
@@ -386,6 +390,10 @@ impl LayoutView {
             self.views.insert(old, (self.zoom, self.pan));
         }
         (self.zoom, self.pan) = self.views.remove(name).unwrap_or_default();
+    }
+
+    pub(crate) fn page_drawing(&self) -> bool {
+        self.worker.drawing()
     }
 
     /// Stops drawing a polygon or lasso frame, or navigating map frames (Esc).
@@ -484,6 +492,14 @@ fn page_failed(
     }
 }
 
+fn set_texture(app: &mut RustGisApp, ctx: &egui::Context, pm: &rustgis_engine::render::Pixmap) {
+    let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
+    match &mut app.layout.texture {
+        Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+        None => app.layout.texture = Some(ctx.load_texture("layout", img, egui::TextureOptions::LINEAR)),
+    }
+}
+
 /// Shows `drawn`, the page of the project's layout `li` drawn for `key`, and says what
 /// is said of it. `landed` is [`landings`] when its drawing started, at `started`.
 fn show_page(
@@ -495,12 +511,7 @@ fn show_page(
     started: web_time::Instant,
     drawn: rustgis_engine::cmd::layout::ViewPage,
 ) {
-    let pm = &drawn.pixmap;
-    let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
-    match &mut app.layout.texture {
-        Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
-        None => app.layout.texture = Some(ctx.load_texture("layout", img, egui::TextureOptions::LINEAR)),
-    }
+    set_texture(app, ctx, &drawn.pixmap);
     app.layout.key = Some(key);
     app.layout.page_error = None;
     say_frame_shadows(app, &drawn.shadows);
@@ -589,6 +600,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         app.layout.texture = None;
         app.layout.key = None;
         app.layout.page_error = None;
+        app.layout.page_wait = None;
     }
 
     // Render the page at screen resolution when it changes.
@@ -622,13 +634,20 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         app.layout.page_wait = None;
         app.layout.page_error = None;
         app.layout.text_losses = None;
-    } else if (app.layout.key != Some(key) || due) && size[0] > 2 && size[1] > 2 {
+    }
+    worker::land(app, ui.ctx(), blocked.is_none().then(|| layout.instance_id()));
+    // One drawing at a time; and under a drag, with a picture to show, none starts on the thread.
+    let drawing = app.layout.worker.drawing() || (app.reads_off_frame && busy && app.layout.texture.is_some());
+    if blocked.is_none() && !drawing && (app.layout.key != Some(key) || due) && size[0] > 2 && size[1] > 2 {
         let info = page_info(app, li);
         let pictures = app.layout.pictures_checked != Some((li, key.0));
-        let started = web_time::Instant::now();
-        match rustgis_engine::cmd::layout::draw_view_page(&layout, &mut app.session.project.maps, dpi, &info, pictures) {
-            Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
-            Err(failed) => page_failed(app, ui.ctx(), &layout.name, key, landed, started.elapsed(), failed),
+        // The thread wakes the interface when it is done; without one it is drawn here.
+        if !worker::start(app, ui.ctx(), &layout, key, dpi, &info, pictures) {
+            let started = web_time::Instant::now();
+            match rustgis_engine::cmd::layout::draw_view_page(&layout, &mut app.session.project.maps, dpi, &info, pictures) {
+                Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
+                Err(failed) => page_failed(app, ui.ctx(), &layout.name, key, landed, started.elapsed(), failed),
+            }
         }
     }
     // A page that failed waits too: nothing else may wake the interface when something lands.
@@ -800,7 +819,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     };
     // The page is short of something still on its way (`page_wait`): a busy mark in the view's
     // corner, so it doesn't pass for the whole page.
-    if app.layout.page_wait.is_some() && app.layout.page_error.is_none() {
+    if (app.layout.page_wait.is_some() && app.layout.page_error.is_none()) || app.layout.worker.drawing() {
         busy_mark(ui, area.right_top() + vec2(-20.0, inset + 20.0));
     }
     // Status: page size, zoom and hint.

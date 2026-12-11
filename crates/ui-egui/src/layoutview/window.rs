@@ -102,7 +102,7 @@ impl crate::detach::Part for Window {
 
     fn moved(app: &mut RustGisApp, out: bool) {
         // Drawn again at the size of where it now is.
-        app.layout.key = None;
+        app.layout.redraw();
         // Text typed into the Format pane goes with the window it was typed in: its field in the
         // other window is another one, which doesn't have the keys.
         super::commit_drafts(app);

@@ -3568,6 +3568,11 @@ impl RustGisApp {
     }
 
     /// The sample "World Atlas" project.
+    /// Whether a layout page is being drawn on its own thread.
+    pub fn page_drawing(&self) -> bool {
+        self.layout.page_drawing()
+    }
+
     pub fn with_sample() -> Self {
         // Tests don't depend on the machine's time zone and locale.
         rustgis_engine::sample::apply_view(if cfg!(test) { "default" } else { i18n::AUTO }, "");
@@ -9112,6 +9117,7 @@ impl RustGisApp {
         }
         // Text typed into a layout element's field the Format pane no longer shows: after the
         // layout's window, which draws that pane beside the sheet while the layout is in it.
+        layoutview::release(self, &ctx);
         layoutview::save_drafts(self);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
