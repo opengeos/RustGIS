@@ -1140,7 +1140,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         if mosaic { mosaic_cells((fx, fy, fw, fh), panels.len(), 3.0 * k) } else { ((fx, fy, fw, fh), Vec::new()) };
     // The frame gives up the ring its outside labels are written in, on each edge they are on.
     // Like the strips inside, it takes no more than half the frame.
-    if ring_l + ring_r > fw / 2.0 || ring_t + ring_b > fh / 2.0 {
+    if outside && (ring_l + ring_r > fw / 2.0 || ring_t + ring_b > fh / 2.0) {
         return Err(
             "grid \"labelSize\" leaves no room for the map: labels this large outside the frame would take more than half of it".into()
         );
