@@ -427,12 +427,13 @@ fn a_copy_made_before_a_command_gives_no_geometry_or_places() {
 }
 
 /// A raster read in place whose overview lands when `done` is called. The reader is the whole
-/// process's: it takes this address alone, and is set again should another test's session
-/// have put the real one back before the layer asked for its read.
+/// process's: this one takes its own address alone, hands any other to
+/// `cog::raster::overview` (the one `Session::new` installs), and is set again should another
+/// test's session have put that one back before the layer asked for its read.
 fn reading(s: &mut Session) -> rustgis_map::raster::InPlaceRead {
     const ADDRESS: &str = "https://page-landed.invalid/scene.tif";
     let held = std::sync::Arc::new(std::sync::Mutex::new(None));
-    loop {
+    for _ in 0..100 {
         let keep = held.clone();
         rustgis_map::raster::set_in_place_reader(move |address, done| match address {
             ADDRESS => *keep.lock().unwrap() = Some(done),
@@ -444,6 +445,7 @@ fn reading(s: &mut Session) -> rustgis_map::raster::InPlaceRead {
             return done;
         }
     }
+    panic!("the raster layer never asked the reader for its overview");
 }
 
 #[test]
