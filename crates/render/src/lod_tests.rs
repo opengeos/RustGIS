@@ -231,7 +231,8 @@ fn lod_landcover_whole_frame_benchmark() {
     };
     let mut full = unthinned(&base);
     let mut exact = base.clone();
-    exact.layers[0].labels.enabled = true; // No label field: forces full projection without labels.
+    exact.layers[0].labels.enabled = true;
+    exact.layers[0].labels.obstacle_weight = 1; // Forces the full projection: labels alone no longer do.
     let mut fast = base.clone();
     for (name, map) in [("unthinned", &mut full), ("labelled exact projection cache", &mut exact), ("preprojection LOD", &mut fast)] {
         let start = web_time::Instant::now();

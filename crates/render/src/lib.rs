@@ -8209,8 +8209,9 @@ fn render_frame_attempt(
                     .filter(|((layer, ..), place)| *layer == lid && place.place >= 2)
                     .map(|((_, feature, ..), _)| *feature)
                     .collect();
-                // The view and the reach of an offset label past it (points, so by the pixels a point has).
-                let reach_cull = ctx.cull.padded(0.0, offset_reach * f64::from(ctx.ppp) * map_per_px);
+                // The view, and past it the reach of an offset label: points, which the view's own pixels per point turn
+                // into map units (not the layer's, scaled by its symbol size).
+                let reach_cull = ctx.cull.padded(0.0, offset_reach * ctx.view.pixels_per_point * map_per_px);
                 let skip_far_rows = shown.is_none() && !any_moved && locked_rounds.is_empty();
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };

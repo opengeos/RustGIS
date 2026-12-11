@@ -117,3 +117,40 @@ fn an_offset_label_of_a_polygon_just_out_of_view_is_placed_on_a_dense_screen() {
     assert!(got.iter().any(|t| t == "edge"), "{got:?}");
     assert!(m.layer(id).unwrap().projected_cache().is_empty(), "taken by the per-row path");
 }
+
+#[test]
+fn an_offset_label_of_a_polygon_out_of_view_is_placed_at_a_reference_scale() {
+    // The label moves 300 points at half size, reaching about 200: a polygon 180 points outside the
+    // view still shows its label, so its extent is not skipped (#4178; the symbol-size factor goes
+    // into the offset once, not into the pixels a point has as well).
+    let disc = |cx: f64, cy: f64, r: f64, name: &str| {
+        let n = 80_000;
+        let ring: Vec<Coord> = (0..=n)
+            .map(|k| {
+                let a = (k % n) as f64 / n as f64 * std::f64::consts::TAU;
+                Coord::new(cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect();
+        (Geometry::Polygon(vec![vec![ring]]), vec![Value::Text(name.into())])
+    };
+    let mut d = Dataset::new("g", GeometryType::Polygon, names());
+    for (cx, name) in [(5.0, "a"), (5.5, "b"), (-3.414, "edge")] {
+        let (g, v) = disc(cx, 3.0, 0.01, name);
+        d.push(Some(g), v);
+    }
+    let mut m = Map::new("t");
+    let id = m.add_dataset(d);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    l.labels.default.offset = [300.0, 0.0];
+    // A reference scale that halves symbol sizes and the label offset with them (about 0.5).
+    l.reference_scale = Some(2.14e6);
+    let camera = Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(5.0, 3.0)), 1200.0);
+    m.camera = camera;
+    let view = View { width: 1200.0, height: 800.0, pixels_per_point: 1.0, camera, sky: false };
+    let f = render_offscreen(&mut m, &view).unwrap();
+    let got: Vec<String> = f.labels.iter().map(|l| l.text.to_string()).collect();
+    assert!(got.iter().any(|t| t == "edge"), "{got:?}");
+    assert!(m.layer(id).unwrap().projected_cache().is_empty(), "taken by the per-row path");
+}
