@@ -294,8 +294,9 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         }
     } else if let Err(failed) = done.drawn {
         // A page not in front (behind backstage, another layout's, or of a project since replaced)
-        // leaves no picture to keep, but a bug in drawing it is said, with the incident to report. Not through `page_error`, which is of the page shown: it
-        // would hide the same failure of another layout.
+        // leaves no picture to keep, but a bug in drawing it is said, with the incident to report.
+        // Not through `page_error`, which is of the page shown: it would hide the same failure of
+        // another layout.
         say_not_drawn(app, (flight.pictured, &flight.name), &failed.error);
     }
     // One of an earlier revision, asked to be let go, or holding rows of its own is not kept.
