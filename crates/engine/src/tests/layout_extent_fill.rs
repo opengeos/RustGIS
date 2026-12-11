@@ -139,15 +139,17 @@ fn a_saved_import_of_a_filled_indicator_requires_the_capability() {
     }
 }
 
-/// A fill is required only while an indicator shows it: the first one's look is kept after it is
-/// removed, which an older reader loses nothing by dropping.
+/// A fill goes with its indicator, and the capability with it.
 #[test]
 fn a_removed_indicators_fill_requires_nothing() {
     let (mut s, frame, other) = two_frames();
     s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": frame, "of": other, "fill": "#FF0000"})).unwrap();
     s.run("layout.update", &json!({"element": frame, "extentIndicator": false})).unwrap();
     assert!(!saved_requires(&s));
-    // The next first one takes it back, like its colour and width.
+    // Nothing of it is saved, as the project no longer asks a reader to know the key, and the
+    // next one starts without it.
+    let kind = serde_json::to_string(&s.project.layouts[0]).unwrap();
+    assert!(!kind.contains("extent_fill"), "{kind}");
     s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": frame, "of": other})).unwrap();
-    assert_eq!(fills(&s, frame), [Some(rustgis_map::Rgba::rgb(255, 0, 0))]);
+    assert_eq!(fills(&s, frame), [None]);
 }

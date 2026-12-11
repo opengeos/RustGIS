@@ -1045,15 +1045,17 @@ impl ElementKind {
         first.into_iter().chain(more_extents.iter().copied()).collect()
     }
 
-    /// Sets the frames a map frame outlines. Emptied, the first one's look is kept for the next
-    /// one added.
+    /// Sets the frames a map frame outlines. Emptied, the first one's colour and width are kept
+    /// for the next one added, and its fill is not: a file saves no fill the project doesn't
+    /// require a reader to know (#4019).
     pub fn set_extent_indicators(&mut self, indicators: Vec<ExtentIndicator>) {
         let ElementKind::MapFrame { extent_of, extent_color, extent_width, extent_fill, more_extents, .. } = self else { return };
         let mut rest = indicators.into_iter();
         let first = rest.next();
         *extent_of = first.map(|i| i.of);
+        *extent_fill = first.and_then(|i| i.fill);
         if let Some(i) = first {
-            (*extent_color, *extent_width, *extent_fill) = (i.color, i.width, i.fill);
+            (*extent_color, *extent_width) = (i.color, i.width);
         }
         *more_extents = rest.collect();
     }

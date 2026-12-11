@@ -1132,8 +1132,8 @@ pub(in crate::cmd::layout) fn indicator_fill(p: &Value, current: Option<Rgba>) -
 }
 
 /// A map frame's extent indicators with `of` outlined as `p` says: restyled when outlined
-/// already, else added after the others (#3394). A frame's first takes the colour, width and fill
-/// of one removed before it.
+/// already, else added after the others (#3394). A frame's first takes the colour and width of one
+/// removed before it.
 fn with_indicator(kind: &ElementKind, of: u32, p: &Value) -> Result<Vec<ExtentIndicator>, String> {
     let mut list = kind.extent_indicators();
     let at = list.iter().position(|i| i.of == of);
@@ -1142,9 +1142,7 @@ fn with_indicator(kind: &ElementKind, of: u32, p: &Value) -> Result<Vec<ExtentIn
     }
     let current = match (at.and_then(|i| list.get(i)), kind) {
         (Some(i), _) => (i.color, i.width, i.fill),
-        (None, ElementKind::MapFrame { extent_color, extent_width, extent_fill, .. }) if list.is_empty() => {
-            (*extent_color, *extent_width, *extent_fill)
-        }
+        (None, ElementKind::MapFrame { extent_color, extent_width, .. }) if list.is_empty() => (*extent_color, *extent_width, None),
         _ => (rustgis_map::layout::INDICATOR_COLOR, rustgis_map::layout::INDICATOR_WIDTH, None),
     };
     let (color, width) = indicator_style(p, (current.0, current.1))?;
