@@ -10826,6 +10826,24 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
     let mark = s.notice_mark();
     s.run("analysis.lineOfSight", &json!({"layer": "fits", "from": ends.0, "to": ends.1, "observerHeight": 1000})).unwrap();
     assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
+    // Up a meridian of a Web Mercator grid of 5 km cells, from the equator to 85° N: some 3,995
+    // cells, but the grid's cells shrink on the ground toward the pole, so points spread evenly in
+    // latitude, even as many as the profile reads, are more than a cell apart there.
+    let gt = GeoTransform { origin_x: -7_500.0, origin_y: 19_975_000.0, pixel_width: 5_000.0, pixel_height: -5_000.0 };
+    let r = Raster::new("merc", 3, 3995, vec![vec![0.0; 3 * 3995]], gt, Crs::from_epsg(3857).unwrap(), None, ColorHint::Gray, "Float32")
+        .unwrap();
+    let bytes = geotiff::write(&r, 0).unwrap();
+    crate::cmd::raster::add_raster(&mut s, "merc", rustgis_map::RasterLayer::from_bytes(r, "merc.tif", bytes)).unwrap();
+    let mark = s.notice_mark();
+    s.run("analysis.lineOfSight", &json!({"layer": "merc", "from": [0.0, 0.01], "to": [0.0, 85.0], "observerHeight": 1000})).unwrap();
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert_eq!(
+        said,
+        [(
+            "merc: Line Of Sight reads the ground at no more than 10000 points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, 3995 cells long, that they are up to 2.17 cells apart in places, so a ridge narrower than that can be missed".to_string(),
+            Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
+        )]
+    );
 }
 
 /// An export draws the rock on steep slopes: a grey relief whose east half is a 63° wall turns

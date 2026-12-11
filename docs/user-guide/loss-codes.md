@@ -547,7 +547,7 @@ A page was drawn at a lower resolution than asked, because a page holds at most 
 
 A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.
 
-**Where you see it:** a line of sight (`analysis.lineOfSight`, Exploratory 3D Analysis in the Workflows pane) 10,000 cells of its elevation raster long or more, counted along its longer axis on the grid. The notice gives the spacing used.
+**Where you see it:** a line of sight (`analysis.lineOfSight`, Exploratory 3D Analysis in the Workflows pane) 10,000 cells of its elevation raster long or more, counted along its longer axis on the grid as its points run, or one on a grid whose scale changes so much along it (Web Mercator toward a pole) that its 10,000 points are more than a cell apart where its cells are smallest. The notice gives the spacing.
 
 **What to do:** Split a long line of sight into shorter lines, each fewer than 10,000 cells of the elevation raster long.
 

@@ -652,6 +652,34 @@ pub const MAX_PROFILE_SAMPLES: usize = 10_000;
 /// grid, its cells are counted as if the grid went on. `None` when an end has no place in the
 /// raster's system.
 pub fn cells_along(r: &Raster, a: Coord, b: Coord) -> Option<u64> {
+    whole_cells(cells_between(r, a, b)?)
+}
+
+/// How many cells long the path through `pts` (longitude/latitude) is on the raster's grid, each
+/// step counted as [`cells_along`] counts a line (the steps summed, then rounded up), and the
+/// longest step, in cells: on a projected grid, points spread evenly in longitude/latitude can
+/// bend or spread out (a parallel near a pole is an arc there, longer than its ends' offsets).
+/// `None` when a point has no place in the raster's system.
+pub fn cells_on_path(r: &Raster, pts: &[Coord]) -> Option<(u64, f64)> {
+    let (mut total, mut widest) = (0.0, 0.0f64);
+    for (p, q) in pts.iter().zip(pts.iter().skip(1)) {
+        let step = cells_between(r, *p, *q)?;
+        total += step;
+        widest = widest.max(step);
+    }
+    Some((whole_cells(total)?, widest))
+}
+
+/// A millionth of a cell is rounding, not a cell: ends on cell centres given through another
+/// system (UTM to longitude/latitude and back) count the cells between them.
+fn whole_cells(cells: f64) -> Option<u64> {
+    let cells = (cells - 1e-6).ceil().max(0.0);
+    // (A float past u64's range saturates; the samples are capped well below it.)
+    cells.is_finite().then_some(cells as u64)
+}
+
+/// The larger of the line's column and row offsets on the grid, in cells, unrounded ([`cells_along`]).
+fn cells_between(r: &Raster, a: Coord, b: Coord) -> Option<f64> {
     let t = r.transformer();
     let (pw, ph) = (r.transform.pixel_width.abs(), r.transform.pixel_height.abs());
     // The larger of a stretch's column and row offsets, in cells. A geographic grid's columns
@@ -664,25 +692,20 @@ pub fn cells_along(r: &Raster, a: Coord, b: Coord) -> Option<u64> {
     // Where the short way crosses the antimeridian, a projected grid places the ends near its two
     // edges: the stretches either side of it are counted, as the profile runs them.
     let (ax, d) = (rustgis_geom::fold_lon(a.x), rustgis_geom::fold_lon(b.x - a.x));
-    let cells = if t.is_geographic() {
-        span(a, b)?
+    if t.is_geographic() {
+        span(a, b)
     } else {
         // Each end within -180..180°, the far one where the short way from the near one ends: one
         // given past 180° (a path in 0..360°) is the same place, and -180° to 180° is no way at all.
         let (a, b) = (Coord::new(ax, a.y), Coord::new(rustgis_geom::fold_lon(ax + d), b.y));
         if (ax + d).abs() <= 180.0 {
-            span(a, b)?
+            span(a, b)
         } else {
             let edge = 180f64.copysign(d);
             let y = a.y + (b.y - a.y) * (edge - ax) / d;
-            span(a, Coord::new(edge, y))? + span(Coord::new(-edge, y), b)?
+            Some(span(a, Coord::new(edge, y))? + span(Coord::new(-edge, y), b)?)
         }
-    };
-    // A millionth of a cell is rounding, not a cell: ends on cell centres given through another
-    // system (UTM to longitude/latitude and back) count the cells between them.
-    let cells = (cells - 1e-6).ceil().max(0.0);
-    // (A float past u64's range saturates; the samples are capped well below it.)
-    cells.is_finite().then_some(cells as u64)
+    }
 }
 
 /// Elevation (bilinear) at a longitude/latitude point ([`Raster::bilinear`]).
@@ -749,12 +772,14 @@ const SIGHT_RADIUS_M: f64 = 6_371_000.0 * 7.0 / 6.0;
 /// refraction of visible light (see `SIGHT_RADIUS_M`), not the 4/3 Earth of radio links.
 ///
 /// The ground is read at `samples` points, or at one more than the line is cells long
-/// ([`cells_along`]) when that is more, so that on a geographic grid, or a projected one near
-/// the line, no cell along it is stepped over (#4248), up to [`MAX_PROFILE_SAMPLES`]: past that,
-/// points can be more than a cell apart. The points are spread evenly in longitude/latitude, as
-/// the cells are counted between the ends: on a projected grid where that line bends or its
-/// scale changes (a long line, or one near a pole in a polar system) they can be farther apart.
-/// Each point is given in the ends' own longitudes, as [`profile`] gives them.
+/// ([`cells_along`]) when that is more, so that no cell along it is stepped over (#4248), up to
+/// [`MAX_PROFILE_SAMPLES`]: past that, points can be more than a cell apart. The points are
+/// spread evenly in longitude/latitude: on a projected grid, where that path can bend or its
+/// scale change (a parallel near a pole in a polar system is an arc), more are read until no two
+/// are more than a cell apart ([`cells_on_path`]), up to the same cap, which a line shorter than
+/// it can reach where the scale changes a lot (Web Mercator toward a pole).
+/// Each point keeps the ends' own longitudes when their leg is under 180° (as [`profile`] gives
+/// them); a longer one is given in -180..180.
 pub fn line_of_sight(
     r: &Raster,
     band: usize,
@@ -773,6 +798,19 @@ pub fn line_of_sight(
     // either (the observer's makes this `None`; a target's is hidden): `samples` points.
     let cells = cells_along(r, a, b).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let mut prof = profile(r, band, &[a, b], samples.max(cells.saturating_add(1)));
+    // On a projected grid, as many more points as the widest step between them is over a cell, a
+    // few times over (the scale can change along the path), until none is or the cap is reached.
+    if fold {
+        for _ in 0..4 {
+            let pts: Vec<Coord> = prof.iter().map(|p| p.1).collect();
+            let (n, Some((_, widest))) = (prof.len(), cells_on_path(r, &pts)) else { break };
+            let want = (n.saturating_sub(1) as f64 * widest - 1e-6).ceil().min(MAX_PROFILE_SAMPLES as f64) as usize + 1;
+            if want <= n || n >= MAX_PROFILE_SAMPLES {
+                break;
+            }
+            prof = profile(r, band, &[a, b], want);
+        }
+    }
     // The points keep the ends' own longitudes, as a profile of the ends as given does: a leg
     // under 180° long runs on from the first end without a jump of a turn, past 180° too.
     if fold && (given_b.x - given_a.x).abs() <= 180.0 {
@@ -3719,6 +3757,31 @@ mod tests {
         assert_eq!(prof.len(), 400);
         assert!(prof.windows(2).all(|w| matches!(w, [p, q] if q.1.x > p.1.x && q.1.x - p.1.x < 0.01)), "the points jump");
         assert_eq!((prof.first().map(|p| p.1.x), prof.last().map(|p| p.1.x)), (Some(179.5), Some(180.5)));
+    }
+
+    /// On a polar grid (EPSG:3031) of 50 m cells, a line along the parallel at 89.9° S from 0° to
+    /// 180° is an arc half round the pole, its ends some 435 cells apart: its points, spread
+    /// evenly in longitude, are read no more than a cell apart on the grid, where as many as the
+    /// ends are cells apart would be about 1.6 cells apart (#4248).
+    #[test]
+    fn line_of_sight_reads_each_cell_a_bending_line_crosses() {
+        let crs = Crs::from_epsg(3031).unwrap_or_else(|| panic!("3031"));
+        let gt = GeoTransform { origin_x: -12_525.0, origin_y: 12_525.0, pixel_width: 50.0, pixel_height: -50.0 };
+        let polar = Raster::new("polar", 501, 501, vec![vec![0.0; 501 * 501]], gt, crs, None, ColorHint::Gray, "Float32")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (a, b) = (Coord::new(0.0, -89.9), Coord::new(180.0, -89.9));
+        let apart = cells_along(&polar, a, b).unwrap_or_else(|| panic!("no cells"));
+        assert!((430..440).contains(&apart), "{apart}");
+        let (seen, prof) = line_of_sight(&polar, 0, a, b, 1000.0, 0.0, 400).unwrap_or_else(|| panic!("no line of sight"));
+        assert!(seen && prof.iter().all(|p| p.2 == Some(0.0)));
+        let pts: Vec<Coord> = prof.iter().map(|p| p.1).collect();
+        let (cells, widest) = cells_on_path(&polar, &pts).unwrap_or_else(|| panic!("no path"));
+        assert!(widest <= 1.0 + 1e-6, "{widest} cells between points, {} points", prof.len());
+        // The arc is longer on the grid than its ends' offsets; the ends stay where they were given.
+        assert!(cells > apart + 100 && prof.len() > cells as usize, "{cells} cells, {} points", prof.len());
+        assert_eq!((pts.first().copied(), pts.last().copied()), (Some(a), Some(b)));
+        // The ends alone are one step as long as the line.
+        assert_eq!(cells_on_path(&polar, &[a, b]).map(|(n, _)| n), Some(apart));
     }
 
     /// A line's cells are the larger of its column and row offsets, rounded up, the short way
