@@ -162,3 +162,24 @@ fn a_saved_import_of_two_grids_requires_the_capability() {
         assert_eq!(requires(&saved), required, "{command}: {text}");
     }
 }
+
+/// A file's fifth grid is kept but not drawn, and an import says so; four say nothing (#4019).
+#[test]
+fn an_import_of_a_fifth_grid_says_it_is_left_undrawn() {
+    let (mut s, frame) = one_frame();
+    for (i, step) in [40.0, 30.0, 20.0, 10.0].into_iter().enumerate() {
+        add(&mut s, frame, i, step).unwrap();
+    }
+    let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
+    let said = |layout: &Value| {
+        let mut other = Session::new(Project::default());
+        let mark = other.notice_mark();
+        other.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
+        other.notices_since(mark).iter().filter(|n| n.text.contains("grids past the fourth left undrawn")).count()
+    };
+    assert_eq!(said(&layout), 0);
+    let frame = layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == frame).unwrap();
+    let grids = frame["kind"]["MapFrame"]["grids"].as_array_mut().unwrap();
+    grids.push(grids[0].clone());
+    assert_eq!(said(&layout), 1);
+}

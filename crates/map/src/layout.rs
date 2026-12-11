@@ -851,6 +851,8 @@ impl Layout {
                     if grid.is_none() && !grids.is_empty() {
                         *grid = Some(grids.remove(0));
                     }
+                    // Past the limit they are kept but not drawn: said as a cut, as a section is.
+                    cut |= usize::from(grid.is_some()) + grids.len() > MAX_GRIDS;
                     // `before` holds the same grids, in the same places.
                     if let ElementKind::MapFrame { grid: first, grids: rest, .. } = &mut before.kind {
                         if first.is_none() && !rest.is_empty() {

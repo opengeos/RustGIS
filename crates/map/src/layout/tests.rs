@@ -2923,3 +2923,21 @@ fn a_frames_grids_are_repaired_on_load() {
     let ElementKind::MapFrame { grid, grids, .. } = &l.elements[0].kind else { panic!("a frame") };
     assert_eq!((grid.as_ref().map(|g| g.step), grids.len()), (Some(7.0), 1));
 }
+
+/// A file's grids past the fourth are kept but not drawn: said as a cut, as a section or an extent
+/// indicator past its limit is (#4019).
+#[test]
+fn a_frames_grids_past_the_limit_are_counted_as_cut() {
+    let cut = |count: usize| {
+        let grids = vec![r#"{"color":[0,0,0,255]}"#; count].join(",");
+        let mut l: Layout = serde_json::from_str(&format!(
+            r#"{{"name":"L","width":100,"height":80,"elements":[{{"id":1,"name":"Frame","x":0,"y":0,"w":50,"h":40,"kind":{{"MapFrame":{{"map":"M","center":{{"x":0,"y":0}},"scale":1000000,"grids":[{grids}]}}}}}}]}}"#
+        ))
+        .unwrap();
+        let repairs = l.clamp();
+        let held = l.elements[0].kind.grid_list().count();
+        (repairs.elements_cut, held)
+    };
+    assert_eq!(cut(4), (0, 4));
+    assert_eq!(cut(5), (1, 5));
+}
