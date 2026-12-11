@@ -861,8 +861,9 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   view at its current size, at each keyframe's centre and scale, fitted into the frame as an
   exported map is: a frame of another shape shows more ground on both sides of one axis, and a
   frame smaller than the view is drawn at a smaller scale, which layer and label scale ranges
-  follow. That scale stops at the map's farthest zoom, so a frame far smaller than a view already
-  zoomed out near it shows only the middle of the view.
+  follow. That scale stops at the map's farthest and closest zooms: a frame far smaller than a
+  view already zoomed out near the farthest shows only the middle of the view, cut on the side
+  that sets the fit, which the export says, and a frame larger than a view at the closest zoom shows more ground round it.
 - **Time Slider** (View › Time) shows data through time, in a timeline docked under the map.
 
     <figure markdown="span">
