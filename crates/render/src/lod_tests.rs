@@ -149,8 +149,15 @@ fn lod_landcover_matches_full_geometry_at_several_zooms_and_densities() {
                 got.pixmap.save_png(format!("{dir}/lod-{across}-{ppp}.png")).unwrap();
                 expected.pixmap.save_png(format!("{dir}/full-{across}-{ppp}.png")).unwrap();
             }
-            // Enabling an exact consumer restores full projection, while the fill stays identical.
+            // Labels alone project each polygon as it is labelled (#4178): the fill stays identical
+            // and the full projection stays lazy.
             map.layers[0].labels.enabled = true;
+            let labelled = render(&mut map, &view).unwrap();
+            assert_eq!(got.pixmap.data(), labelled.pixmap.data());
+            assert!(map.layers[0].projected_cache().is_empty());
+            // Another exact consumer (labels that are obstacles) restores full projection, while the
+            // fill stays identical.
+            map.layers[0].labels.obstacle_weight = 1;
             let exact = render(&mut map, &view).unwrap();
             assert_eq!(got.pixmap.data(), exact.pixmap.data());
             assert!(!map.layers[0].projected_cache().is_empty());

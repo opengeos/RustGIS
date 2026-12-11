@@ -3286,8 +3286,18 @@ fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     b.weight.cmp(&a.weight).then_with(|| rank(b.priority).total_cmp(&rank(a.priority)))
 }
 
-/// Keep exactly the candidates the upstream placement limit can consider, with stable ties.
+#[cfg(test)]
+thread_local! {
+    /// The most candidates held when [`compact_label_candidates`] was called (a test's view of the peak).
+    static PEAK_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keep exactly the candidates the upstream placement limit can consider, with stable ties. The
+/// same labels are placed whenever it runs: placement sorts by the same order and keeps the first
+/// 20,000, so what is dropped here could never have been among them.
 fn compact_label_candidates(candidates: &mut Vec<Candidate>) {
+    #[cfg(test)]
+    PEAK_CANDIDATES.set(PEAK_CANDIDATES.get().max(candidates.len()));
     if candidates.len() > 40_000 {
         candidates.sort_by(placed_first);
         candidates.truncate(20_000);
@@ -6939,7 +6949,7 @@ fn render_frame_attempt(
             }
             // Exact positions are needed by labels, selection and effects. Plain flat layers can
             // project only their retained display vertices, leaving interaction geometry lazy.
-            // P2 (prototype): a layer held in memory in longitude/latitude whose labels are the only
+            // A layer held in memory in longitude/latitude whose labels are the only
             // thing wanting exact positions has each projected as its label is placed, not all at once.
             let exact_per_row = globe.is_none()
                 && !complete_source
@@ -6958,6 +6968,8 @@ fn render_frame_attempt(
                 && (!complete_source || thin_complete)
                 && layer.diagram.is_none()
                 && layer.prepare_display(&flat, thin_tol, complete_source);
+            // Without a display copy the exact geometry is already what the labels read.
+            let project_per_row = exact_per_row && display_only;
             if globe.is_some() {
                 // In longitude/latitude, which the globe draws (none for a layer held there).
                 layer.lonlat_in();
@@ -7750,8 +7762,8 @@ fn render_frame_attempt(
                 }
             }
             // The candidates it gave a kept frame of the same view, looking as it does now: the same
-            // as working them out again. (Not compacted: only a layer read from its source is, and
-            // that keeps none.)
+            // as working them out again. (Not compacted: a layer kept for a same-view frame keeps
+            // its candidates whole, so that frame finds the same ones.)
             if let Some(c) = taken.take() {
                 gave_labels = (Gathered::bytes(&c.candidates, &c.obstacles) <= room).then(|| c.clone());
                 label_candidates.extend(c.candidates);
@@ -8202,8 +8214,20 @@ fn render_frame_attempt(
                     if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
                         continue;
                     }
+                    // A row whose extent is clear of the view and of the reach of an offset label has no
+                    // label to place: skipped before its geometry is projected, as the cache path skips it
+                    // by the label point. (Not when a label may be held or put there by hand, or shown in
+                    // another view.)
+                    if project_per_row
+                        && shown.is_none()
+                        && !any_moved
+                        && locked_rounds.is_empty()
+                        && extents.get(row).is_some_and(|e| !ctx.cull.padded(0.0, offset_reach * map_per_px).intersects(e))
+                    {
+                        continue;
+                    }
                     let exact;
-                    let g = if exact_per_row {
+                    let g = if project_per_row {
                         match ds_ptr.features.row(row).and_then(|f| f.geometry()) {
                             Some(raw) => {
                                 exact = flat.project(raw);
@@ -9134,7 +9158,7 @@ fn render_frame_attempt(
                                 remove_duplicates: class.remove_duplicates,
                                 marks_point: is_point,
                             });
-                            // P1 (prototype): a layer held in memory gives its candidates up as they are
+                            // A layer held in memory gives its candidates up as they are
                             // gathered, not after the last, when nothing keeps them for a later frame.
                             if !keeps_labels && over_mark.is_none() && matches!(labels_to, Labels::Own | Labels::Turned(_)) {
                                 compact_label_candidates(&mut label_candidates);
@@ -13731,6 +13755,30 @@ mod tests {
             assert!(!p.labels.is_empty() && p.labels.len() < 20_000);
             assert!(start.elapsed() < web_time::Duration::from_secs(5), "with places round them: {others}");
         }
+    }
+
+    #[test]
+    fn a_layer_in_memory_gives_up_candidates_as_they_are_gathered() {
+        // 100,000 labelled points on one spot: the candidates held never pass the limit by more than
+        // the compaction's slack, where gathering them all first would hold 100,000 (#4178).
+        let mut d =
+            rustgis_data::Dataset::new("p", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+        for i in 0..100_000 {
+            d.push(Some(Geometry::Point(Coord::new(5.0, 3.0))), vec![rustgis_data::Value::Text(format!("f{i}"))]);
+        }
+        let mut m = Map::new("t");
+        let id = m.add_dataset(d);
+        let l = m.layer_mut(id).unwrap();
+        l.labels.enabled = true;
+        l.labels.default.field = "name".into();
+        let camera = rustgis_map::Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(5.0, 3.0)), 1200.0);
+        m.camera = camera;
+        let view = View { width: 1200.0, height: 800.0, pixels_per_point: 1.0, camera, sky: false };
+        PEAK_CANDIDATES.set(0);
+        let f = render_offscreen(&mut m, &view).unwrap();
+        assert_eq!(f.labels.len(), 1);
+        let peak = PEAK_CANDIDATES.get();
+        assert!((40_000..=40_001).contains(&peak), "the candidates were compacted as gathered, peak {peak}");
     }
 
     #[test]
