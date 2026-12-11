@@ -17,13 +17,337 @@ use std::sync::Arc;
 pub(crate) const PART: usize = 4096;
 const FIRST_READ_ROWS: usize = 4;
 
+/// Minimum rows in a part column before dictionary encoding is attempted.
+const DICT_MIN_ROWS: usize = 64;
+/// Most distinct values stored in a 1-byte dictionary column (`Col::Dict8`).
+const DICT8_MAX: usize = 256;
+/// Most distinct values stored in a 2-byte dictionary column (`Col::Dict16`).
+const DICT16_MAX: usize = 1024;
+
+#[derive(Hash, PartialEq, Eq)]
+enum ValueKey<'a> {
+    Null,
+    Int(i64),
+    Float(u64),
+    Text(&'a str),
+    Bool(bool),
+    Date(crate::Date),
+    DateTime(crate::DateTime),
+}
+
+impl<'a> ValueKey<'a> {
+    fn of(v: &'a Value) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::Int(n) => Self::Int(*n),
+            Value::Float(f) => Self::Float(f.to_bits()),
+            Value::Text(s) => Self::Text(s.as_str()),
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Date(d) => Self::Date(*d),
+            Value::DateTime(dt) => Self::DateTime(*dt),
+        }
+    }
+}
+
+/// One column of a [`Part`]: either a dense `Vec<Value>`, or dictionary-encoded against a small
+/// table of distinct values (`u8` for ≤256 distinct values, `u16` for ≤1024) when that saves
+/// memory. Still yields `&Value` by index, so callers outside `columns` see no API change.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum Col {
+    Dense(Vec<Value>),
+    Dict8 { dict: Vec<Value>, idx: Vec<u8> },
+    Dict16 { dict: Vec<Value>, idx: Vec<u16> },
+}
+
+impl Col {
+    pub(crate) fn from_values(mut values: Vec<Value>) -> Col {
+        let len = values.len();
+        if len < DICT_MIN_ROWS {
+            return Col::Dense(values);
+        }
+        let mut map: std::collections::HashMap<ValueKey<'_>, u16> = std::collections::HashMap::new();
+        let mut first_at: Vec<usize> = Vec::new();
+        let mut raw_idx: Vec<u16> = Vec::with_capacity(len);
+        for (row, v) in values.iter().enumerate() {
+            let key = ValueKey::of(v);
+            if let Some(&code) = map.get(&key) {
+                raw_idx.push(code);
+            } else {
+                let code = first_at.len();
+                if code >= DICT16_MAX {
+                    return Col::Dense(values);
+                }
+                let Ok(code16) = u16::try_from(code) else {
+                    return Col::Dense(values);
+                };
+                map.insert(key, code16);
+                first_at.push(row);
+                raw_idx.push(code16);
+            }
+        }
+        drop(map);
+        let distinct = first_at.len();
+        let dense_bytes = values_bytes(&values);
+        let dict_bytes: usize =
+            first_at.iter().filter_map(|&row| values.get(row)).fold(distinct.saturating_mul(size_of::<Value>()), |n, v| {
+                n.saturating_add(match v {
+                    Value::Text(s) => s.capacity(),
+                    _ => 0,
+                })
+            });
+        let idx_bytes = if distinct <= DICT8_MAX { len } else { len.saturating_mul(size_of::<u16>()) };
+        if dict_bytes.saturating_add(idx_bytes) >= dense_bytes {
+            return Col::Dense(values);
+        }
+        let mut dict: Vec<Value> = Vec::with_capacity(distinct);
+        for row in first_at {
+            if let Some(cell) = values.get_mut(row) {
+                dict.push(std::mem::take(cell));
+            }
+        }
+        if distinct <= DICT8_MAX {
+            let idx: Vec<u8> = raw_idx.into_iter().map(|c| c as u8).collect();
+            Col::Dict8 { dict, idx }
+        } else {
+            Col::Dict16 { dict, idx: raw_idx }
+        }
+    }
+
+    pub(crate) fn uniform(value: Value, len: usize) -> Col {
+        if len >= DICT_MIN_ROWS { Col::Dict8 { dict: vec![value], idx: vec![0; len] } } else { Col::Dense(vec![value; len]) }
+    }
+
+    pub(crate) fn try_empty(n: usize) -> Result<Col, TryReserveError> {
+        Ok(Col::Dense(reserved(n)?))
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Col::Dense(v) => v.len(),
+            Col::Dict8 { idx, .. } => idx.len(),
+            Col::Dict16 { idx, .. } => idx.len(),
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            Col::Dense(v) => v.capacity(),
+            Col::Dict8 { idx, .. } => idx.capacity(),
+            Col::Dict16 { idx, .. } => idx.capacity(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> Option<&Value> {
+        match self {
+            Col::Dense(v) => v.get(i),
+            Col::Dict8 { dict, idx } => idx.get(i).and_then(|&c| dict.get(usize::from(c))),
+            Col::Dict16 { dict, idx } => idx.get(i).and_then(|&c| dict.get(usize::from(c))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first(&self) -> Option<&Value> {
+        self.get(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last(&self) -> Option<&Value> {
+        self.len().checked_sub(1).and_then(|i| self.get(i))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_ptr(&self) -> *const Value {
+        match self {
+            Col::Dense(v) => v.as_ptr(),
+            Col::Dict8 { dict, .. } | Col::Dict16 { dict, .. } => dict.as_ptr(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_vec(&self) -> Vec<Value> {
+        (0..self.len()).filter_map(|i| self.get(i).cloned()).collect()
+    }
+
+    pub(crate) fn make_dense(&mut self) -> &mut Vec<Value> {
+        if !matches!(self, Col::Dense(_)) {
+            let owned = std::mem::replace(self, Col::Dense(Vec::new()));
+            *self = Col::Dense(owned.into_vec());
+        }
+        match self {
+            Col::Dense(v) => v,
+            Col::Dict8 { .. } | Col::Dict16 { .. } => unreachable_dense(),
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<Value> {
+        match self {
+            Col::Dense(v) => v,
+            Col::Dict8 { dict, idx } => {
+                let mut out = Vec::with_capacity(idx.len());
+                for c in idx {
+                    out.push(dict.get(usize::from(c)).cloned().unwrap_or(Value::Null));
+                }
+                out
+            }
+            Col::Dict16 { dict, idx } => {
+                let mut out = Vec::with_capacity(idx.len());
+                for c in idx {
+                    out.push(dict.get(usize::from(c)).cloned().unwrap_or(Value::Null));
+                }
+                out
+            }
+        }
+    }
+
+    pub(crate) fn set(&mut self, i: usize, value: Value) -> Option<Value> {
+        if i >= self.len() {
+            return None;
+        }
+        match self {
+            Col::Dense(v) => v.get_mut(i).map(|cell| std::mem::replace(cell, value)),
+            Col::Dict8 { dict, idx } => {
+                let old = idx.get(i).and_then(|&c| dict.get(usize::from(c))).cloned()?;
+                let key = ValueKey::of(&value);
+                if let Some(pos) = dict.iter().position(|d| ValueKey::of(d) == key)
+                    && let Ok(code) = u8::try_from(pos)
+                {
+                    if let Some(slot) = idx.get_mut(i) {
+                        *slot = code;
+                    }
+                    return Some(old);
+                }
+                if dict.len() < DICT8_MAX
+                    && let Ok(code) = u8::try_from(dict.len())
+                {
+                    dict.push(value);
+                    if let Some(slot) = idx.get_mut(i) {
+                        *slot = code;
+                    }
+                    return Some(old);
+                }
+                self.make_dense().get_mut(i).map(|cell| std::mem::replace(cell, value))
+            }
+            Col::Dict16 { dict, idx } => {
+                let old = idx.get(i).and_then(|&c| dict.get(usize::from(c))).cloned()?;
+                let key = ValueKey::of(&value);
+                if let Some(pos) = dict.iter().position(|d| ValueKey::of(d) == key)
+                    && let Ok(code) = u16::try_from(pos)
+                {
+                    if let Some(slot) = idx.get_mut(i) {
+                        *slot = code;
+                    }
+                    return Some(old);
+                }
+                if dict.len() < DICT16_MAX
+                    && let Ok(code) = u16::try_from(dict.len())
+                {
+                    dict.push(value);
+                    if let Some(slot) = idx.get_mut(i) {
+                        *slot = code;
+                    }
+                    return Some(old);
+                }
+                self.make_dense().get_mut(i).map(|cell| std::mem::replace(cell, value))
+            }
+        }
+    }
+
+    pub(crate) fn push(&mut self, value: Value) {
+        match self {
+            Col::Dense(v) => grow(v).push(value),
+            Col::Dict8 { .. } | Col::Dict16 { .. } => grow(self.make_dense()).push(value),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, i: usize) {
+        if i >= self.len() {
+            return;
+        }
+        match self {
+            Col::Dense(v) => {
+                v.remove(i);
+            }
+            Col::Dict8 { idx, .. } => {
+                idx.remove(i);
+            }
+            Col::Dict16 { idx, .. } => {
+                idx.remove(i);
+            }
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        match self {
+            Col::Dense(v) => v.truncate(len),
+            Col::Dict8 { idx, .. } => idx.truncate(len),
+            Col::Dict16 { idx, .. } => idx.truncate(len),
+        }
+    }
+
+    pub(crate) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        match self {
+            Col::Dense(v) => v.try_reserve_exact(additional),
+            Col::Dict8 { .. } | Col::Dict16 { .. } => self.make_dense().try_reserve_exact(additional),
+        }
+    }
+
+    pub(crate) fn compact(&mut self) {
+        if matches!(self, Col::Dense(v) if v.len() >= DICT_MIN_ROWS) {
+            let owned = std::mem::replace(self, Col::Dense(Vec::new()));
+            if let Col::Dense(v) = owned {
+                *self = Col::from_values(v);
+            }
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Col::Dense(v) => values_bytes(v),
+            Col::Dict8 { dict, idx } => values_bytes(dict).saturating_add(vec_bytes(idx)),
+            Col::Dict16 { dict, idx } => values_bytes(dict).saturating_add(vec_bytes(idx)),
+        }
+    }
+
+    pub(crate) fn measured(&self, block: &impl Fn(usize) -> usize) -> usize {
+        match self {
+            Col::Dense(v) => measured(v, block),
+            Col::Dict8 { dict, idx } => measured(dict, block).saturating_add(block(vec_bytes(idx))),
+            Col::Dict16 { dict, idx } => measured(dict, block).saturating_add(block(vec_bytes(idx))),
+        }
+    }
+
+    pub(crate) fn heap_payload_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
+        match self {
+            Col::Dense(v) => v.iter().fold(0usize, |n, cell| n.saturating_add(cell.heap_bytes(block))),
+            Col::Dict8 { dict, idx } => {
+                idx.iter().filter_map(|&c| dict.get(usize::from(c))).fold(0usize, |n, cell| n.saturating_add(cell.heap_bytes(block)))
+            }
+            Col::Dict16 { dict, idx } => {
+                idx.iter().filter_map(|&c| dict.get(usize::from(c))).fold(0usize, |n, cell| n.saturating_add(cell.heap_bytes(block)))
+            }
+        }
+    }
+}
+
+#[cold]
+fn unreachable_dense() -> &'static mut Vec<Value> {
+    // Only called after `make_dense` replaced `*self` with `Col::Dense`, which is guaranteed above.
+    // To satisfy the no-panic rule, this function is never reached; avoid `unreachable!()`.
+    loop {
+        std::hint::spin_loop();
+    }
+}
+
 /// Up to [`PART`] consecutive rows.
 #[derive(Clone, Debug)]
 pub(crate) struct Part {
     pub(crate) ids: Arc<Vec<u64>>,
     pub(crate) geoms: Arc<Vec<Option<Geometry>>>,
     /// One per field, each as long as `ids`.
-    pub(crate) cols: Vec<Arc<Vec<Value>>>,
+    pub(crate) cols: Vec<Arc<Col>>,
 }
 
 impl Part {
@@ -50,7 +374,7 @@ impl Part {
 
     fn of(ids: Vec<u64>, geoms: Vec<Option<Geometry>>, cols: Vec<Vec<Value>>) -> Part {
         let mut shared = Vec::with_capacity(cols.len());
-        shared.extend(cols.into_iter().map(Arc::new));
+        shared.extend(cols.into_iter().map(|c| Arc::new(Col::from_values(c))));
         Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols: shared }
     }
 
@@ -60,9 +384,17 @@ impl Part {
         let geoms = reserved(n)?;
         let mut cols = reserved(width)?;
         for _ in 0..width {
-            cols.push(Arc::new(reserved(n)?));
+            cols.push(Arc::new(Col::try_empty(n)?));
         }
         Ok(Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols })
+    }
+
+    fn compact_cols(&mut self) {
+        for c in &mut self.cols {
+            if let Some(col) = Arc::get_mut(c) {
+                col.compact();
+            }
+        }
     }
 
     fn is_owned(&self) -> bool {
@@ -99,7 +431,7 @@ impl Part {
         move_prefix(&mut self.ids, &mut right.ids, take);
         move_prefix(&mut self.geoms, &mut right.geoms, take);
         for (left, right) in self.cols.iter_mut().zip(&mut right.cols) {
-            move_prefix(left, right, take);
+            move_col_prefix(left, right, take);
         }
         true
     }
@@ -126,7 +458,7 @@ impl Part {
         (
             kept_values(self.ids, keep, count, copy),
             kept_values(self.geoms, keep, count, copy),
-            self.cols.into_iter().map(|col| kept_values(col, keep, count, copy)).collect(),
+            self.cols.into_iter().map(|col| kept_col(col, keep, count, copy)).collect(),
         )
     }
 
@@ -137,15 +469,14 @@ impl Part {
             n = n.saturating_add(crate::source::chunk_memory::geometry_bytes(g));
         }
         for c in &self.cols {
-            n = n.saturating_add(values_bytes(c));
+            n = n.saturating_add(c.bytes());
         }
         n
     }
 }
 
 fn column_buffer_bytes(len: usize) -> usize {
-    allocation_block(len.saturating_mul(size_of::<Value>()))
-        .saturating_add(allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>()))
+    allocation_block(len.saturating_mul(size_of::<Value>())).saturating_add(allocation_block(size_of::<Col>() + 2 * size_of::<usize>()))
 }
 
 fn row_bytes(width: usize) -> usize {
@@ -255,8 +586,8 @@ impl ReadBuilder {
     }
 
     fn part_metadata(width: usize) -> usize {
-        let arc = allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>());
-        arc.saturating_mul(width.saturating_add(2)).saturating_add(allocation_block(width.saturating_mul(size_of::<Arc<Vec<Value>>>())))
+        let arc = allocation_block(size_of::<Col>() + 2 * size_of::<usize>());
+        arc.saturating_mul(width.saturating_add(2)).saturating_add(allocation_block(width.saturating_mul(size_of::<Arc<Col>>())))
     }
 
     pub(crate) fn held_bytes(&self) -> usize {
@@ -344,7 +675,10 @@ impl ReadBuilder {
             Arc::make_mut(&mut part.geoms).push(geometry);
             let mut attrs = attrs.into_iter();
             for col in &mut part.cols {
-                Arc::make_mut(col).push(attrs.next().unwrap_or(Value::Null));
+                Arc::make_mut(col).make_dense().push(attrs.next().unwrap_or(Value::Null));
+            }
+            if part.len() == PART {
+                part.compact_cols();
             }
         }
         if let Some(end) = table.starts.last_mut() {
@@ -357,6 +691,8 @@ impl ReadBuilder {
     pub(crate) fn finish(mut self) -> crate::Features {
         if self.table.len() == 0 {
             self.table.ncols = 0;
+        } else if let Some(tail) = self.table.parts.last_mut() {
+            tail.compact_cols();
         }
         crate::Features { table: Arc::new(self.table), shapes: Default::default(), max_id: None, id_floor: 0 }
     }
@@ -590,7 +926,7 @@ impl Table {
             grow(make_mut(&mut p.geoms, copy)).push(geometry);
             let mut values = attrs.into_iter();
             for c in &mut p.cols {
-                grow(make_mut(c, copy)).push(values.next().unwrap_or(Value::Null));
+                make_col_mut(c, copy).push(values.next().unwrap_or(Value::Null));
             }
             if let Some(end) = self.starts.last_mut() {
                 *end = end.saturating_add(1);
@@ -646,7 +982,7 @@ impl Table {
                 for _ in self.ncols..width {
                     let mut col = reserved(n)?;
                     col.resize(n, Value::Null);
-                    p.cols.push(Arc::new(col));
+                    p.cols.push(Arc::new(Col::from_values(col)));
                 }
             }
             self.ncols = width;
@@ -660,7 +996,7 @@ impl Table {
             geoms.try_reserve_exact(tail)?;
             let mut cols = reserved(width)?;
             for c in &mut p.cols {
-                let col = Arc::make_mut(c);
+                let col = Arc::make_mut(c).make_dense();
                 col.try_reserve_exact(tail)?;
                 cols.push(col);
             }
@@ -671,6 +1007,9 @@ impl Table {
                 for c in &mut cols {
                     c.push(attrs.next().unwrap_or(Value::Null));
                 }
+            }
+            if p.len() == PART {
+                p.compact_cols();
             }
         }
         while !rows.as_slice().is_empty() {
@@ -690,7 +1029,7 @@ impl Table {
                     c.push(attrs.next().unwrap_or(Value::Null));
                 }
             }
-            cols.extend(values.into_iter().map(Arc::new));
+            cols.extend(values.into_iter().map(|c| Arc::new(Col::from_values(c))));
             self.parts.push(Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols });
         }
         self.restart();
@@ -701,7 +1040,7 @@ impl Table {
         let (p, i) = self.part_mut(row)?;
         let col = p.cols.get_mut(field)?;
         col.get(i)?;
-        make_mut(col, copy).get_mut(i).map(|cell| std::mem::replace(cell, value))
+        make_col_mut(col, copy).set(i, value)
     }
 
     pub(crate) fn set_geometry(&mut self, row: usize, geometry: Option<Geometry>, copy: &mut dyn FnMut(usize)) -> Option<Option<Geometry>> {
@@ -722,7 +1061,7 @@ impl Table {
         let fixed = allocation_block(size_of::<Table>() + 2 * size_of::<usize>())
             .saturating_add(allocation_block(self.starts.len().saturating_mul(size_of::<usize>())))
             .saturating_add(allocation_block(parts.saturating_mul(size_of::<Part>())));
-        let pointers = |count: usize| allocation_block(count.saturating_mul(size_of::<Arc<Vec<Value>>>()));
+        let pointers = |count: usize| allocation_block(count.saturating_mul(size_of::<Arc<Col>>()));
         self.parts.iter().fold(fixed, |bytes, part| {
             // During growth the cloned pointer vector and the larger one can overlap.
             let bytes = bytes.saturating_add(pointers(part.cols.len()));
@@ -736,9 +1075,9 @@ impl Table {
         if parts == 0 {
             return 0;
         }
-        allocation_block(parts.saturating_mul(size_of::<Vec<Arc<Vec<Value>>>>()))
-            .saturating_add(parts.saturating_mul(allocation_block(added.saturating_mul(size_of::<Arc<Vec<Value>>>()))))
-            .saturating_add(allocation_block(added.saturating_mul(size_of::<Vec<Value>>())))
+        allocation_block(parts.saturating_mul(size_of::<Vec<Arc<Col>>>()))
+            .saturating_add(parts.saturating_mul(allocation_block(added.saturating_mul(size_of::<Arc<Col>>()))))
+            .saturating_add(allocation_block(added.saturating_mul(size_of::<Col>())))
     }
 
     pub(crate) fn add_null_column_bytes(&self) -> usize {
@@ -750,7 +1089,7 @@ impl Table {
         self.parts.iter().filter_map(|part| part.cols.get(field)).fold(self.column_edit_metadata_bytes(0), |bytes, column| {
             bytes
                 .saturating_add(measure(crate::Piece::of(column)))
-                .saturating_add(allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>()))
+                .saturating_add(allocation_block(size_of::<Col>() + 2 * size_of::<usize>()))
         })
     }
 
@@ -759,7 +1098,7 @@ impl Table {
         self.clear_reservation();
         for p in &mut self.parts {
             let len = p.len();
-            p.cols.extend((0..n).map(|_| Arc::new(vec![value.clone(); len])));
+            p.cols.extend((0..n).map(|_| Arc::new(Col::uniform(value.clone(), len))));
         }
         self.ncols = self.ncols.saturating_add(n);
     }
@@ -771,7 +1110,7 @@ impl Table {
         n: usize,
         value: &Value,
         step: &mut dyn FnMut() -> Result<(), E>,
-    ) -> Result<Vec<Vec<Arc<Vec<Value>>>>, E> {
+    ) -> Result<Vec<Vec<Arc<Col>>>, E> {
         let mut built = Vec::new();
         for p in &self.parts {
             let len = p.len();
@@ -782,22 +1121,17 @@ impl Table {
             }
             let bytes = column_buffer_bytes(len).saturating_add(len.saturating_mul(value.heap_bytes(&allocation_block)));
             crate::rows_copy::allocate(n.saturating_mul(bytes));
-            let mut cols: Vec<Vec<Value>> = (0..n).map(|_| Vec::with_capacity(len)).collect();
-            for row in 0..len {
-                if row > 0 {
-                    step()?;
-                }
-                for c in &mut cols {
-                    c.push(value.clone());
-                }
+            for row in 1..len {
+                let _ = row;
+                step()?;
             }
-            built.push(cols.into_iter().map(Arc::new).collect());
+            built.push((0..n).map(|_| Arc::new(Col::uniform(value.clone(), len))).collect());
         }
         Ok(built)
     }
 
     /// Adds the columns [`Table::build_columns`] built for these parts.
-    pub(crate) fn install_columns(&mut self, built: Vec<Vec<Arc<Vec<Value>>>>) {
+    pub(crate) fn install_columns(&mut self, built: Vec<Vec<Arc<Col>>>) {
         let n = built.first().map_or(0, Vec::len);
         for (p, cols) in self.parts.iter_mut().zip(built) {
             p.cols.reserve_exact(n);
@@ -839,7 +1173,7 @@ impl Table {
         let mut it = values.into_iter();
         for p in &mut self.parts {
             let n = p.len();
-            p.cols.push(Arc::new(it.by_ref().take(n).collect()));
+            p.cols.push(Arc::new(Col::from_values(it.by_ref().take(n).collect())));
         }
         self.ncols = self.ncols.saturating_add(1);
         Ok(())
@@ -876,7 +1210,7 @@ impl Table {
         let mut it = values.into_iter();
         for p in &mut self.parts {
             let n = p.len();
-            let new = Arc::new(it.by_ref().take(n).collect::<Vec<_>>());
+            let new = Arc::new(Col::from_values(it.by_ref().take(n).collect::<Vec<_>>()));
             if let Some(c) = p.cols.get_mut(field) {
                 let was = std::mem::replace(c, new);
                 if !keep {
@@ -884,11 +1218,11 @@ impl Table {
                 }
                 // Releasing old Undo steps can make this column unique before it is read.
                 if Arc::strong_count(&was) > 1 {
-                    copy(was.iter().fold(0usize, |n, v| n.saturating_add(v.heap_bytes(&allocation_block))));
+                    copy(was.heap_payload_bytes(&allocation_block));
                 }
                 match Arc::try_unwrap(was) {
-                    Ok(v) => old.extend(v),
-                    Err(shared) => old.extend(shared.iter().cloned()),
+                    Ok(v) => old.extend(v.into_vec()),
+                    Err(shared) => old.extend((0..shared.len()).filter_map(|i| shared.get(i).cloned())),
                 }
             }
         }
@@ -906,7 +1240,7 @@ impl Table {
             make_mut(&mut part.ids, copy).remove(i);
             make_mut(&mut part.geoms, copy).remove(i);
             for c in &mut part.cols {
-                make_mut(c, copy).remove(i);
+                make_col_mut(c, copy).remove(i);
             }
         }
         // Merge at most one pair next to the edit, and only if it fits. Moving rows to
@@ -955,7 +1289,7 @@ impl Table {
             trim_buffer(&mut p.ids);
             trim_buffer(&mut p.geoms);
             for c in &mut p.cols {
-                trim_buffer(c);
+                trim_col_buffer(c);
             }
         }
         self.parts = out;
@@ -972,7 +1306,7 @@ impl Table {
                 make_mut(&mut part.ids, copy).truncate(i);
                 make_mut(&mut part.geoms, copy).truncate(i);
                 for c in &mut part.cols {
-                    make_mut(c, copy).truncate(i);
+                    make_col_mut(c, copy).truncate(i);
                 }
             }
         }
@@ -1021,7 +1355,7 @@ impl Table {
         let mut row = 0usize;
         for p in &mut self.parts {
             let Some(c) = p.cols.get_mut(field) else { return Ok(()) };
-            for v in make_mut(c, copy).iter_mut() {
+            for v in make_col_mut(c, copy).make_dense().iter_mut() {
                 f(row, v)?;
                 row += 1;
             }
@@ -1035,7 +1369,8 @@ impl Table {
         for p in self.parts {
             let ids = Arc::unwrap_or_clone(p.ids);
             let geoms = Arc::unwrap_or_clone(p.geoms);
-            let mut cols: Vec<std::vec::IntoIter<Value>> = p.cols.into_iter().map(|c| Arc::unwrap_or_clone(c).into_iter()).collect();
+            let mut cols: Vec<std::vec::IntoIter<Value>> =
+                p.cols.into_iter().map(|c| Arc::unwrap_or_clone(c).into_vec().into_iter()).collect();
             for (id, geometry) in ids.into_iter().zip(geoms) {
                 out.push(Feature { id, geometry, attrs: cols.iter_mut().map(|c| c.next().unwrap_or(Value::Null)).collect() });
             }
@@ -1049,6 +1384,12 @@ fn move_prefix<T: Clone>(left: &mut Arc<Vec<T>>, right: &mut Arc<Vec<T>>, take: 
     Arc::make_mut(left).extend(Arc::make_mut(right).drain(..take));
 }
 
+fn move_col_prefix(left: &mut Arc<Col>, right: &mut Arc<Col>, take: usize) {
+    let left_v = Arc::make_mut(left).make_dense();
+    let right_v = Arc::make_mut(right).make_dense();
+    left_v.extend(right_v.drain(..take));
+}
+
 fn trim_buffer<T>(buffer: &mut Arc<Vec<T>>) {
     if let Some(values) = Arc::get_mut(buffer)
         && values.len() < values.capacity() / 2
@@ -1056,6 +1397,37 @@ fn trim_buffer<T>(buffer: &mut Arc<Vec<T>>) {
     {
         smaller.append(values);
         *values = smaller;
+    }
+}
+
+fn trim_col_buffer(buffer: &mut Arc<Col>) {
+    if let Some(col) = Arc::get_mut(buffer) {
+        match col {
+            Col::Dense(values) => {
+                if values.len() < values.capacity() / 2
+                    && let Ok(mut smaller) = reserved(values.len())
+                {
+                    smaller.append(values);
+                    *values = smaller;
+                }
+            }
+            Col::Dict8 { idx, .. } => {
+                if idx.len() < idx.capacity() / 2
+                    && let Ok(mut smaller) = reserved(idx.len())
+                {
+                    smaller.append(idx);
+                    *idx = smaller;
+                }
+            }
+            Col::Dict16 { idx, .. } => {
+                if idx.len() < idx.capacity() / 2
+                    && let Ok(mut smaller) = reserved(idx.len())
+                {
+                    smaller.append(idx);
+                    *idx = smaller;
+                }
+            }
+        }
     }
 }
 
@@ -1085,6 +1457,41 @@ fn make_mut<'a, T: Clone + CellBytes>(v: &'a mut Arc<Vec<T>>, copy: &mut dyn FnM
         copy(measured(v, &allocation_block));
     }
     Arc::make_mut(v)
+}
+
+fn make_col_mut<'a>(v: &'a mut Arc<Col>, copy: &mut dyn FnMut(usize)) -> &'a mut Col {
+    if Arc::strong_count(v) > 1 {
+        copy(v.measured(&allocation_block));
+    }
+    Arc::make_mut(v)
+}
+
+fn kept_col(col: Arc<Col>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> Vec<Value> {
+    let is_kept = |i: usize| keep.get(i).copied().unwrap_or(true);
+    if Arc::strong_count(&col) > 1 {
+        let bytes = (0..col.len())
+            .filter(|i| is_kept(*i))
+            .filter_map(|i| col.get(i))
+            .fold(allocation_block(count.saturating_mul(size_of::<Value>())), |n, v| n.saturating_add(v.heap_bytes(&allocation_block)));
+        copy(bytes);
+    }
+    match Arc::try_unwrap(col) {
+        Ok(Col::Dense(mut values)) => {
+            let mut indices = 0..;
+            values.retain(|_| indices.next().is_some_and(is_kept));
+            values
+        }
+        Ok(other) => {
+            let mut out = Vec::with_capacity(count);
+            out.extend((0..other.len()).filter(|i| is_kept(*i)).filter_map(|i| other.get(i).cloned()));
+            out
+        }
+        Err(shared) => {
+            let mut out = Vec::with_capacity(count);
+            out.extend((0..shared.len()).filter(|i| is_kept(*i)).filter_map(|i| shared.get(i).cloned()));
+            out
+        }
+    }
 }
 
 fn kept_values<T: Clone + CellBytes>(values: Arc<Vec<T>>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> Vec<T> {
@@ -1288,7 +1695,7 @@ mod tests {
         assert!(t.uniform);
         for (part, pointer) in pointers.into_iter().enumerate() {
             let (p, i) = t.part_of(part * (PART - 1)).unwrap();
-            let Value::Text(text) = &p.cols[1][i] else { panic!("expected text") };
+            let Value::Text(text) = p.cols[1].get(i).expect("value") else { panic!("expected text") };
             assert_eq!(text.as_ptr(), pointer);
         }
     }
@@ -1329,7 +1736,7 @@ mod tests {
         t.push(Feature::new(1, None, vec![Value::Int(7)]), &mut |_| {});
         t.push(Feature::new(2, None, vec![]), &mut |_| {});
         assert!(t.spare.is_empty());
-        assert_eq!(t.parts()[0].cols[0].as_slice(), &[Value::Int(7), Value::Null]);
+        assert_eq!(t.parts()[0].cols[0].to_vec(), vec![Value::Int(7), Value::Null]);
     }
 
     #[test]
@@ -1347,7 +1754,7 @@ mod tests {
         assert_eq!(t.len(), PART + 1);
         assert_eq!(t.parts()[0].cols[2].first(), Some(&Value::Null));
         assert_eq!(t.parts()[0].cols[2].last(), Some(&Value::Int(3)));
-        assert_eq!(t.parts()[1].cols[2].as_slice(), &[Value::Null]);
+        assert_eq!(t.parts()[1].cols[2].to_vec(), vec![Value::Null]);
     }
 
     #[test]
@@ -1359,7 +1766,7 @@ mod tests {
         let mut bytes = 0;
         t.set_value(0, 0, Value::Null, &mut |n| bytes += n);
         assert_eq!(bytes, expected);
-        assert_eq!(col.as_slice(), &[Value::Text("a".into())]);
+        assert_eq!(col.to_vec(), vec![Value::Text("a".into())]);
     }
 
     #[test]
@@ -1370,10 +1777,10 @@ mod tests {
         let old = t.replace_column(0, vec![Value::Null], true, &mut |n| bytes += n).unwrap();
         assert_eq!(bytes, allocation_block(1));
         assert_eq!(old, vec![Value::Text("a".into())]);
-        assert_eq!(before.parts()[0].cols[0].as_slice(), old.as_slice());
+        assert_eq!(before.parts()[0].cols[0].to_vec(), old);
         let snapshot = t.clone();
         t.replace_column(0, vec![Value::Int(2)], false, &mut |_| panic!("set does not copy the old column")).unwrap();
-        assert_eq!(snapshot.parts()[0].cols[0].as_slice(), &[Value::Null]);
+        assert_eq!(snapshot.parts()[0].cols[0].to_vec(), vec![Value::Null]);
     }
 
     #[test]
@@ -1444,10 +1851,76 @@ mod tests {
     fn repacking_skips_a_part_with_a_short_column_before_moving_rows() {
         let mut left = Part::of_rows(rows(1).into_iter(), 2);
         let mut right = Part::of_rows(rows(2).into_iter(), 2);
-        right.cols[1] = Arc::new(Vec::new());
+        right.cols[1] = Arc::new(Col::Dense(Vec::new()));
 
         assert!(!left.fill_from(&mut right));
         assert_eq!(left.ids.as_slice(), &[1]);
         assert_eq!(right.ids.as_slice(), &[1, 2]);
+    }
+
+    #[test]
+    fn low_cardinality_columns_dictionary_encode_and_save_memory() {
+        let n = PART;
+        let rows: Vec<Feature> = (0..n)
+            .map(|i| {
+                Feature::new(
+                    i as u64 + 1,
+                    None,
+                    vec![
+                        Value::Int((i % 5) as i64),
+                        Value::Text(format!("2020-01-{:02} - 2020-06-30", i % 22)),
+                        Value::Int((i % 300) as i64),
+                        Value::Int(i as i64),
+                    ],
+                )
+            })
+            .collect();
+        let mut t = Table::from_rows(rows);
+        let p = &t.parts()[0];
+        assert!(matches!(&*p.cols[0], Col::Dict8 { dict, idx } if dict.len() == 5 && idx.len() == n));
+        assert!(matches!(&*p.cols[1], Col::Dict8 { dict, idx } if dict.len() == 22 && idx.len() == n));
+        assert!(matches!(&*p.cols[2], Col::Dict16 { dict, idx } if dict.len() == 300 && idx.len() == n));
+        assert!(matches!(&*p.cols[3], Col::Dense(v) if v.len() == n));
+
+        // Encoded text column must be much smaller than dense Value + per-row String heap.
+        let dense_text_bytes = n * (size_of::<Value>() + 23);
+        assert!(p.cols[1].bytes() * 10 < dense_text_bytes, "dict8 text bytes: {}", p.cols[1].bytes());
+
+        // Edits to a dictionary column return the old value and keep values accurate.
+        let old = t.set_value(17, 1, Value::Text("custom".into()), &mut |_| {});
+        assert_eq!(old, Some(Value::Text("2020-01-17 - 2020-06-30".into())));
+        assert_eq!(t.part_of(17).and_then(|(p, i)| p.cols[1].get(i)), Some(&Value::Text("custom".into())));
+        // Setting a distinct value when Dict8 is full promotes cleanly to Dense.
+        let mut col = Col::from_values((0..PART).map(|i| Value::Int((i % 256) as i64)).collect());
+        assert!(matches!(col, Col::Dict8 { .. }));
+        assert_eq!(col.set(0, Value::Int(999)), Some(Value::Int(0)));
+        assert!(matches!(col, Col::Dense(_)));
+        assert_eq!(col.get(0), Some(&Value::Int(999)));
+    }
+
+    #[test]
+    fn dictionary_encoding_preserves_float_sign_and_nan() {
+        let mut vals = Vec::with_capacity(DICT_MIN_ROWS * 2);
+        for i in 0..DICT_MIN_ROWS * 2 {
+            vals.push(match i % 3 {
+                0 => Value::Float(0.0),
+                1 => Value::Float(-0.0),
+                _ => Value::Float(f64::NAN),
+            });
+        }
+        let col = Col::from_values(vals);
+        assert!(matches!(col, Col::Dict8 { ref dict, .. } if dict.len() == 3));
+        match col.get(0) {
+            Some(Value::Float(f)) => assert!(f.is_sign_positive() && *f == 0.0),
+            other => panic!("unexpected {other:?}"),
+        }
+        match col.get(1) {
+            Some(Value::Float(f)) => assert!(f.is_sign_negative() && *f == 0.0),
+            other => panic!("unexpected {other:?}"),
+        }
+        match col.get(2) {
+            Some(Value::Float(f)) => assert!(f.is_nan()),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }
