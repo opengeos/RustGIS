@@ -89,10 +89,16 @@ pub(super) fn background_change(v: &Value) -> Result<BackgroundChange, String> {
     }))
 }
 
+/// Labels are placed as the map shows them, which a tilted view can't be converted from.
+fn refused_tilted(s: &Session) -> bool {
+    s.map().camera.pitch != 0.0 && !s.map().label_display.paused
+}
+
 fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let layer = s.map().layer(s.layer_id(p)?).ok_or("no such layer")?;
-    // With no labels the command can report that immediately.
-    let work = has_label_text(layer, s.map().scale()).then(|| super::whole::ahead(s, p, ctx.name)).flatten();
+    // With no labels, or a view it refuses, the command can report that immediately.
+    let reads = has_label_text(layer, s.map().scale()) && !refused_tilted(s);
+    let work = reads.then(|| super::whole::ahead(s, p, ctx.name)).flatten();
     Ok(super::reads::Preparation { work, source: layer.source.clone(), ..Default::default() })
 }
 
@@ -1136,7 +1142,7 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
     let copy = map.layer_mut(l.id).ok_or("no such layer")?;
     *copy = l.clone();
     copy.labels.enabled = true;
-    // Locked while this layer's labels were off, the lock holds none and would place none.
+    // A lock holding none of the layer's labels (taken with them off or out of view) would place none.
     if map.label_lock.as_ref().is_some_and(|lock| lock.iter().all(|(k, _)| k.0 != l.id)) {
         map.label_lock = None;
         map.label_lock_line_anchors.clear();
@@ -1166,7 +1172,7 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
     Ok(frame
         .keyed_labels()
         .filter(|(k, _)| k.0 == l.id && k.3 == 0)
-        .map(|(k, label)| {
+        .filter_map(|(k, label)| {
             // A curved one by its middle: between its two middle characters when even.
             let n = label.glyphs.len();
             let (x, y, angle) = match (label.glyphs.get(n.saturating_sub(1) / 2), label.glyphs.get(n / 2)) {
@@ -1177,11 +1183,12 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
             let at = match &globe {
                 Some(globe) => globe.inverse(x, y),
                 None => map.to_lonlat(camera.to_map(x, y, width, height)),
-            }
-            .unwrap_or(Coord::new(f64::NAN, f64::NAN));
+            };
+            // One whose middle is off the world (past the globe's edge) isn't a placed one.
+            let at = at.filter(|c| c.is_finite())?;
             let there = own.get(&k.1).and_then(|c| to.point(*c)).and_then(on_screen);
             let at = there.is_none_or(|(a, b)| (a - x).abs() > 0.5 || (b - y).abs() > 0.5).then_some(at);
-            ((k.1, k.2), Site { at, angle: angle.map(|a| (a.to_degrees() + turn).rem_euclid(360.0)) })
+            Some(((k.1, k.2), Site { at, angle: angle.map(|a| (a.to_degrees() + turn).rem_euclid(360.0)) }))
         })
         .collect())
 }
@@ -1210,7 +1217,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         return Err("the layer has no label field".into());
     }
     let paused = s.map().label_display.paused;
-    if s.map().camera.pitch != 0.0 && !paused {
+    if refused_tilted(s) {
         return Err("the view is tilted; look straight down to convert labels, as they're placed as the map shows them".into());
     }
     // Its features, all of them: a copy of a layer read in place holds those of its whole source.
@@ -1376,11 +1383,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                 Some((put, Some(placed))) => (Some(put), placed),
                 Some((_, None)) => (None, at),
                 None => {
-                    // put_at counts a place it takes through WGS 84 or can't give; one with no
-                    // longitude/latitude never reaches it.
-                    let wanted = site.and_then(|site| site.at);
-                    let placed = wanted.filter(|c| c.is_finite()).and_then(|c| put_at([c.x, c.y]));
-                    unplaced.set(unplaced.get() + usize::from(wanted.is_some_and(|c| !c.is_finite())));
+                    let placed = site.and_then(|site| site.at).and_then(|c| put_at([c.x, c.y]));
                     not_placed += usize::from(site.is_none() && !along_line && !paused);
                     (None, placed.unwrap_or(at))
                 }
@@ -1462,7 +1465,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     });
     let placed_note = if paused {
         NoticeText::format(
-            "{name}: the map's labels are paused, so each point is at its feature's label point and the classes keep their offset",
+            "{name}: the map's labels are paused, so each label not moved by hand is at its feature's label point and the classes keep their offset",
             [("name", ds.name.clone().into())],
         )
     } else {
@@ -1478,7 +1481,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     };
     let not_placed_note = (not_placed > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range, with no room or past the 20,000 labels a view considers) and are at their feature's label point",
+            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range, with no room, not held by the label lock or past the 20,000 labels a view considers) and are at their feature's label point",
             [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
         )
     });
@@ -1497,6 +1500,8 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         // The places read already include it. Paused, none were read, so it stays.
         if !paused {
             c.offset = [0.0; 2];
+            // Nor curved along its guide again from there.
+            c.guide = None;
         }
         // Not along a line any more, so its distance from one goes too (#1187).
         c.line_offset = 0.0;

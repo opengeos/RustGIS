@@ -1014,7 +1014,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   layer's labels into an annotation layer: one point per label, carrying its
   text in a `TEXT` field, which you can then edit, move or delete like any other features.
   Each point is where the map places the label in the current view (its other places and
-  callouts included, and its angle in `ANGLE`), and the conversion says the scale. A label the
+  callouts included, and its angle in `ANGLE`; one curved along a guide line is drawn straight
+  there), and the conversion says the scale. A label the
   view doesn't place, and every label while labels are paused, stays at its feature's label
   point; a label moved by hand stays where it was put. A tilted view can't be converted from
   unless labels are paused.

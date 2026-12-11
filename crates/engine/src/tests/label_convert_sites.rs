@@ -252,3 +252,87 @@ fn a_lock_without_the_layers_labels_does_not_keep_them_from_being_placed() {
     assert_eq!(s.map().label_lock, Some(Vec::new()), "the map's lock is left as it was");
     assert!(said(&s, mark, "placed at 1:"));
 }
+
+#[test]
+fn paused_a_label_moved_by_hand_isnt_said_to_be_at_its_label_point() {
+    let mut s = world();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let first = s.map().layer(id).unwrap().dataset.features.rows().next().unwrap().id();
+    s.map_mut().layer_mut(id).unwrap().labels.default.move_label(first, Some([10.0, 20.0]));
+    s.map_mut().label_display.paused = true;
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(said(&s, mark, "each label not moved by hand"));
+}
+
+#[test]
+fn a_label_the_lock_leaves_out_is_said_so() {
+    let mut s = world();
+    s.run("labels.enable", &json!({"layer": "Cities", "on": true})).unwrap();
+    s.run("labels.lock", &json!({"on": true})).unwrap();
+    let (width, height) = s.view_size;
+    let camera = s.map().camera;
+    let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera, sky: false };
+    rustgis_render::render_offscreen(s.map_mut(), &view).expect("a frame");
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let lock = s.map_mut().label_lock.as_mut().expect("locked");
+    let kept = *lock.iter().find(|(k, _)| k.0 == id).expect("a city");
+    lock.retain(|(k, _)| k.0 != id);
+    lock.push(kept);
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(said(&s, mark, "not held by the label lock"));
+}
+
+/// Each label as drawn: its middle (a curved one's between its middle characters) and its glyphs.
+fn drawn(s: &Session, layer: &str) -> Vec<(String, (f32, f32), usize)> {
+    let mut map = s.map().detached();
+    let id = map.layer_by_name(layer).unwrap().id;
+    map.layer_mut(id).unwrap().labels.enabled = true;
+    let (width, height) = s.view_size;
+    let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera: map.camera, sky: false };
+    let frame = rustgis_render::render_offscreen(&mut map, &view).expect("a frame");
+    frame
+        .keyed_labels()
+        .filter(|(k, _)| k.0 == id)
+        .map(|(_, l)| {
+            let n = l.glyphs.len();
+            let at = match (l.glyphs.get(n.saturating_sub(1) / 2), l.glyphs.get(n / 2)) {
+                (Some(a), Some(b)) => (l.x + (a.dx + b.dx) / 2.0, l.y + (a.dy + b.dy) / 2.0),
+                _ => (l.center_x(), l.y),
+            };
+            (l.text.clone(), at, n)
+        })
+        .collect()
+}
+
+#[test]
+fn the_annotation_doesnt_curve_a_guided_label_again() {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Cities", "guide": {"layer": "Rivers"}})).unwrap();
+    let before = drawn(&s, "Cities");
+    assert!(before.iter().any(|l| l.2 > 0), "some follow the guide");
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    // Each is drawn straight, centred where the middle of the label was.
+    let wrong: Vec<_> = drawn(&s, "Cities Annotation")
+        .into_iter()
+        .filter(|(t, at, n)| before.iter().any(|(u, ..)| t == u) && (*n > 0 || !before.iter().any(|(u, was, _)| t == u && near(*was, *at))))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_tilted_view_is_refused_before_a_layer_read_in_place_is_read() {
+    let dir = std::env::temp_dir().join(format!("rustgis-4178-{}-{}", std::process::id(), line!()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("places.geojson");
+    let lima = json!({"type": "Feature", "properties": {"name": "Lima"}, "geometry": {"type": "Point", "coordinates": [-77.0, -12.0]}});
+    std::fs::write(&path, json!({"type": "FeatureCollection", "features": [lima]}).to_string()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "places"})).unwrap();
+    s.run("labels.enable", &json!({"layer": "places", "on": true})).unwrap();
+    s.map_mut().camera.pitch = 30.0;
+    let read = crate::cmd::reads::read_ahead(&mut s, "labels.convert", &json!({"layer": "places"})).unwrap();
+    assert!(!read.reads(), "nothing to read for a refusal");
+    let _ = std::fs::remove_dir_all(&dir);
+}
