@@ -1060,10 +1060,10 @@ impl ElementKind {
         *more_extents = rest.collect();
     }
 
-    /// Whether it is a map frame with an extent indicator filled (#4019): an older reader would
-    /// draw the outline alone and save the frame again without the fill.
+    /// Whether it is a map frame holding an extent indicator's fill (#4019), which an older
+    /// reader would drop on saving. A file can hold the first one's with no frame outlined.
     pub fn has_extent_fill(&self) -> bool {
-        self.extent_indicators().iter().any(|i| i.fill.is_some())
+        matches!(self, ElementKind::MapFrame { extent_fill: Some(_), .. }) || self.extent_indicators().iter().any(|i| i.fill.is_some())
     }
 
     /// Whether it is a map frame that outlines more than one other frame (#3394).

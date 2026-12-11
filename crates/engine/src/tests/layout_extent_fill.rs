@@ -153,3 +153,15 @@ fn a_removed_indicators_fill_requires_nothing() {
     s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": frame, "of": other})).unwrap();
     assert_eq!(fills(&s, frame), [None]);
 }
+
+/// A file can hold a first fill with no frame outlined. It is saved again as it was read, so the
+/// project asks a reader to know the key.
+#[test]
+fn a_stored_fill_with_no_indicator_requires_the_capability() {
+    let (mut s, frame, _) = two_frames();
+    let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
+    let element = layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(frame)).unwrap();
+    element["kind"]["MapFrame"]["extent_fill"] = json!([255, 0, 0, 255]);
+    s.project.layouts[0] = serde_json::from_value(layout).unwrap();
+    assert!(saved_requires(&s));
+}

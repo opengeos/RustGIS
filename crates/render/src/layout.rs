@@ -901,7 +901,7 @@ fn draw_page(
                 if cut_here {
                     credit_cut(e.id, &e.name, &layout.name);
                 }
-                // Every indicator's fill goes under every outline (#4019), so none hides another's.
+                // This frame's fills go under all its outlines (#4019), so none hides another's.
                 for i in e.kind.extent_indicators() {
                     if let (Some(fill), Some(other), Some(map)) = (i.fill, frame(i.of), maps.get(mi))
                         && let Some(om) = maps.get(other.1)
