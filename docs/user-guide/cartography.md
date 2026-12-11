@@ -1016,12 +1016,12 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   Each point is where the map places the label in the current view (its other places and
   callouts included, and its angle in `ANGLE`; one curved along a guide line is drawn straight
   there), and the conversion says the scale. A label the
-  view doesn't place, and every label while labels are paused, stays at its feature's label
-  point; a label moved by hand stays where it was put. A tilted view can't be converted from
-  unless labels are paused.
-  With more features and vertices in the map's vector layers than the free memory can draw (about
-  100,000 simple features are always drawn), no label is placed: each stays at its feature's label point, and the conversion says
-  so.
+  view doesn't place stays at its feature's label point; a label moved by hand stays where it was
+  put. A tilted view can't be converted from unless labels are paused.
+  While labels are paused, and with more features and vertices in the map's vector layers than the
+  free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
+  one not moved by hand is at its feature's label point, with its class's offset, and the
+  conversion says so.
   The annotation layer is held in the labelled layer's system; for a layer in
   longitude/latitude, Web Mercator or another system in degrees, in the project's coordinate
   system when it has one (not a geocentric one). In a projected system a label's point is found in its own coordinates, where a map in that system draws it; a moved label that

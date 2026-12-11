@@ -1237,11 +1237,12 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
 /// runs on the app's thread, as it adds the annotation layer and turns the layer's labels off in
 /// one undoable step.
 ///
-/// It places the labels first, drawing one frame of the map's vector layers on a copy (no rasters
-/// or tiles), at the command's view size and with the layer's labels on, unless they hold more
-/// than there is memory to draw, when each label is left at its feature's label point. That stays
-/// on the app's thread too: the points have to match the map the undoable step changes. Its cost grows with all those layers, not only this
-/// one (some 75 ms for 20,000 points, debug), and it has no Cancel within it.
+/// It places the labels first, drawing one frame of the map's vector layers on a copy (no rasters,
+/// tiles or terrain), at the command's view size and with the layer's labels on, unless they hold
+/// more than there is memory to draw, when each label is left at its feature's label point. That
+/// stays on the app's thread too: the points have to match the map the undoable step changes. Its
+/// cost grows with all those layers, not only this one (some 75 ms for 20,000 points, debug), and
+/// it has no Cancel within it.
 fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let scale = s.map().scale();
