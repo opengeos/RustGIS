@@ -36766,6 +36766,7 @@ fn stretch_values_and_band_numbers_a_raster_cant_use_are_refused() {
     for (p, want) in [
         (json!({"stretch": "percentClip", "low": 80, "high": 5}), format!("low 80: {clip}")),
         (json!({"stretch": "standardDeviation", "n": 0}), format!("n 0: {deviations}")),
+        (json!({"stretch": "percentClip", "low": "abc"}), format!(r#"low "abc": {clip}"#)),
     ] {
         assert_eq!(s.run("raster.setDefaultStyle", &p).unwrap_err(), want, "{p}");
         assert!(s.raster_defaults == defaults, "{p}: the default style is as it was");
@@ -36787,6 +36788,11 @@ fn stretch_values_and_band_numbers_a_raster_cant_use_are_refused() {
     }
     let e = s.run("raster.symbology", &json!({"type": "stretch", "band": 2.9})).unwrap_err();
     assert_eq!(e, format!("band 2.9: {whole}"));
+    // An export's band alike, before anything is written.
+    let out = std::env::temp_dir().join(format!("rustgis-engine-band-{}.tif", std::process::id()));
+    let e = s.run("share.exportRaster", &json!({"layer": "rgb", "path": out, "band": 1.5})).unwrap_err();
+    assert_eq!(e, format!("band 1.5: {whole}"));
+    assert!(!out.exists(), "nothing written");
     s.run("raster.symbology", &json!({"type": "stretch", "band": 2})).unwrap();
     assert_eq!(style(&s).renderer.bands().first(), Some(&1));
     // Brightness, contrast and gamma alike: none of the values given is set when one is refused.
