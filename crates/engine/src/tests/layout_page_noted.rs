@@ -427,19 +427,24 @@ fn a_copy_made_before_a_command_gives_no_geometry_or_places() {
 }
 
 /// A raster read in place whose overview lands when `done` is called. The reader is the whole
-/// process's: this one takes its own address alone, hands any other to
+/// process's: each call's takes its own address alone, hands any other to
 /// `cog::raster::overview` (the one `Session::new` installs), and is set again should another
 /// test's session have put that one back before the layer asked for its read.
 fn reading(s: &mut Session) -> rustgis_map::raster::InPlaceRead {
-    const ADDRESS: &str = "https://page-landed.invalid/scene.tif";
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let address = format!("https://page-landed-{call}.invalid/scene.tif");
     let held = std::sync::Arc::new(std::sync::Mutex::new(None));
     for _ in 0..100 {
-        let keep = held.clone();
-        rustgis_map::raster::set_in_place_reader(move |address, done| match address {
-            ADDRESS => *keep.lock().unwrap() = Some(done),
-            _ => crate::render::rustgis_tiles::cog::raster::overview(address, done),
+        let (keep, own) = (held.clone(), address.clone());
+        rustgis_map::raster::set_in_place_reader(move |asked, done| {
+            if asked == own {
+                *keep.lock().unwrap() = Some(done);
+            } else {
+                crate::render::rustgis_tiles::cog::raster::overview(asked, done);
+            }
         });
-        let layer = rustgis_map::raster::RasterLayer::opening_in_place(ADDRESS);
+        let layer = rustgis_map::raster::RasterLayer::opening_in_place(address.clone());
         if let Some(done) = held.lock().unwrap().take() {
             s.map_mut().add_raster("Scene".to_string(), layer);
             return done;
