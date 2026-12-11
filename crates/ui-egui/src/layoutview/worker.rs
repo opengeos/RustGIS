@@ -28,6 +28,9 @@ struct Done {
     drawn: Result<ViewPage, ViewFailed>,
     /// None after a bug: a copy left half drawn gives nothing back.
     copy: Option<PageMaps>,
+    /// The coordinate systems the drawing asked for, as the thread notes them: said by the session
+    /// ([`rustgis_engine::Session::crs_used_elsewhere`]), as when the interface's thread draws.
+    crs_used: Vec<(String, String)>,
 }
 
 /// The drawing under way.
@@ -131,12 +134,13 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
             assert!(!panic, "a bug in drawing");
             draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures)
         }));
+        let crs_used = rustgis_engine::data::raster::crs::take_used();
         let done = match drawn {
-            Ok(drawn) => Done { drawn, copy: Some(copy) },
+            Ok(drawn) => Done { drawn, copy: Some(copy), crs_used },
             Err(payload) => {
                 let incident = rustgis_engine::data::incident::caught(payload.as_ref());
                 let error = rustgis_engine::data::incident::message("Layout view", false, &incident.id);
-                Done { drawn: Err(ViewFailed { error, text_losses: Vec::new(), text_note: None }), copy: None }
+                Done { drawn: Err(ViewFailed { error, text_losses: Vec::new(), text_note: None }), copy: None, crs_used }
             }
         };
         // The view may be gone: nothing to tell then.
@@ -234,6 +238,7 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         }
     };
     let Some(flight) = app.layout.worker.flight.take() else { return };
+    app.session.crs_used_elsewhere.extend(done.crs_used);
     let mut copy = done.copy;
     if let Some(copy) = &mut copy {
         app.session.land_noted(copy);

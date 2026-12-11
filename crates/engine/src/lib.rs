@@ -1091,9 +1091,9 @@ pub struct Session {
     /// grids are asked for again when downloads are turned on ([`Session::want_grids_in_use`]),
     /// as the systems in use are.
     grid_pairs: Vec<(rustgis_data::raster::Crs, rustgis_data::raster::Crs)>,
-    /// The coordinate systems a background export used on its worker thread, as (definition,
-    /// label), for [`Session::say_grid_notes`].
-    pub(crate) crs_used_elsewhere: Vec<(String, String)>,
+    /// The coordinate systems a background export or a layout page used on its worker thread, as
+    /// (definition, label), for [`Session::say_grid_notes`].
+    pub crs_used_elsewhere: Vec<(String, String)>,
     /// The coordinate systems a background tool's run converted through on its worker thread,
     /// taken by the command that applies it (`gp.finish`, a script's run taken ahead), for
     /// [`Session::note_grid_conversions`] after it, as (definition, label).

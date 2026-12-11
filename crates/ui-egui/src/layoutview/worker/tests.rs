@@ -221,3 +221,19 @@ fn a_thread_that_ends_while_no_page_is_shown_is_said_too() {
     assert_eq!(said(&h, "ended unexpectedly"), 1);
     assert!(!h.state().page_drawing());
 }
+
+#[test]
+fn the_systems_a_page_drawn_on_the_thread_used_reach_the_session() {
+    let mut app = app();
+    app.run("map.projection", json!({"type": "EPSG:2056"})).unwrap();
+    // What the command and the frames so far noted on this thread isn't the drawing's.
+    let _ = rustgis_engine::data::raster::crs::take_used();
+    app.session.crs_used_elsewhere.clear();
+    let mut h = view(app);
+    settle(&mut h);
+    assert!(
+        h.state().session.crs_used_elsewhere.iter().any(|(_, label)| label.contains("2056")),
+        "{:?}",
+        h.state().session.crs_used_elsewhere
+    );
+}
