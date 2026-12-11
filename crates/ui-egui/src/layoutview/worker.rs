@@ -71,8 +71,10 @@ impl Worker {
         }
     }
 
-    /// Lets go the pictures the thread has decoded, once it is done with what it draws.
-    pub(super) fn forget_pictures(&self) {
+    /// Lets go the copy of the maps, and the pictures the thread has decoded once it is done with
+    /// what it draws.
+    pub(super) fn forget(&mut self) {
+        self.copy = None;
         if let Some(jobs) = &self.jobs {
             // A thread that ended has none left.
             let _ = jobs.send(None);
@@ -224,8 +226,8 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
 pub(crate) fn release(app: &mut RustGisApp, ctx: &egui::Context) {
     if app.session.active_layout.is_none() || (app.mb.shown() && !super::detached(app)) {
         land(app, ctx, None);
-        if app.layout.worker.copy.take().is_some() {
-            app.layout.worker.forget_pictures();
+        if app.layout.worker.copy.is_some() {
+            app.layout.worker.forget();
         }
     }
 }

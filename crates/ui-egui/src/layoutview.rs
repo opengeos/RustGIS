@@ -154,8 +154,8 @@ struct PageWait {
 }
 
 /// How long after a drawing that took `cost` is over the next one for what lands may start: at
-/// least [`FRAMES_REDRAW_S`], and, as it is drawn on the interface's thread (#3253), four times as
-/// long as the drawing held the window.
+/// least [`FRAMES_REDRAW_S`], and four times as long as the drawing took (#3253): where it is drawn
+/// on the interface's thread, it held the window that long.
 fn redraw_pause(cost: std::time::Duration) -> f64 {
     FRAMES_REDRAW_S.max(4.0 * cost.as_secs_f64())
 }
@@ -303,7 +303,7 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.views.clear();
         // The pictures decoded for the project that is gone aren't kept for this one.
         rustgis_engine::render::forget_decoded_pictures();
-        app.layout.worker.forget_pictures();
+        app.layout.worker.forget();
     }
     app.layout.project = Some(opened);
     // A page view stays with its layout: one removed or renamed leaves none for a new layout
