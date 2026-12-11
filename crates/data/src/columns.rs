@@ -565,20 +565,26 @@ impl Col {
     pub(crate) fn bytes(&self) -> usize {
         match self.dict.as_deref() {
             None => values_bytes(&self.dense),
-            Some(Dict::U8 { dict, counts, idx }) => values_bytes(dict).saturating_add(vec_bytes(counts)).saturating_add(vec_bytes(idx)),
-            Some(Dict::U16 { dict, counts, idx }) => values_bytes(dict).saturating_add(vec_bytes(counts)).saturating_add(vec_bytes(idx)),
+            Some(Dict::U8 { dict, counts, idx }) => {
+                size_of::<Dict>().saturating_add(values_bytes(dict)).saturating_add(vec_bytes(counts)).saturating_add(vec_bytes(idx))
+            }
+            Some(Dict::U16 { dict, counts, idx }) => {
+                size_of::<Dict>().saturating_add(values_bytes(dict)).saturating_add(vec_bytes(counts)).saturating_add(vec_bytes(idx))
+            }
         }
     }
 
     pub(crate) fn measured(&self, block: &impl Fn(usize) -> usize) -> usize {
         match self.dict.as_deref() {
             None => measured(&self.dense, block),
-            Some(Dict::U8 { dict, counts, idx }) => {
-                measured(dict, block).saturating_add(block(vec_bytes(counts))).saturating_add(block(vec_bytes(idx)))
-            }
-            Some(Dict::U16 { dict, counts, idx }) => {
-                measured(dict, block).saturating_add(block(vec_bytes(counts))).saturating_add(block(vec_bytes(idx)))
-            }
+            Some(Dict::U8 { dict, counts, idx }) => block(size_of::<Dict>())
+                .saturating_add(measured(dict, block))
+                .saturating_add(block(vec_bytes(counts)))
+                .saturating_add(block(vec_bytes(idx))),
+            Some(Dict::U16 { dict, counts, idx }) => block(size_of::<Dict>())
+                .saturating_add(measured(dict, block))
+                .saturating_add(block(vec_bytes(counts)))
+                .saturating_add(block(vec_bytes(idx))),
         }
     }
 
@@ -824,12 +830,14 @@ pub(crate) struct ReadBuilder {
     table: Table,
     /// Bytes already installed, including capacities and the shared buffers' headers.
     held: usize,
+    /// Remaining budget headroom observed on the last `push`, used to bound tail compaction.
+    last_headroom: usize,
 }
 
 impl ReadBuilder {
     pub(crate) fn new(fields: &[crate::Field]) -> Self {
         let table = Table { ncols: fields.len(), ..Table::default() };
-        Self { table, held: Self::empty_bytes() }
+        Self { table, held: Self::empty_bytes(), last_headroom: 0 }
     }
 
     pub(crate) fn empty_bytes() -> usize {
@@ -947,8 +955,9 @@ impl ReadBuilder {
                 Arc::make_mut(col).make_dense().push(attrs.next().unwrap_or(Value::Null));
             }
             drop(attrs);
+            let headroom = left.saturating_sub(held);
+            self.last_headroom = headroom;
             if part.len() == PART {
-                let headroom = left.saturating_sub(held);
                 part.compact_cols(Some(headroom));
             }
         }
@@ -963,7 +972,7 @@ impl ReadBuilder {
         if self.table.len() == 0 {
             self.table.ncols = 0;
         } else if let Some(tail) = self.table.parts.last_mut() {
-            tail.compact_cols(None);
+            tail.compact_cols(Some(self.last_headroom));
         }
         crate::Features { table: Arc::new(self.table), shapes: Default::default(), max_id: None, id_floor: 0 }
     }
@@ -1664,6 +1673,24 @@ fn move_col_prefix(left: &mut Arc<Col>, right: &mut Arc<Col>, take: usize) {
     if left_col.dict.is_some() && right_col.dict.is_some() && try_move_dict_prefix(left_col, right_col, take) {
         return;
     }
+    if left_col.dict.is_none()
+        && let Some(rd) = right_col.dict.as_deref_mut()
+    {
+        match rd {
+            Dict::U8 { dict, idx, .. } => {
+                for c in idx.drain(..take) {
+                    left_col.dense.push(dict.get(usize::from(c)).cloned().unwrap_or(Value::Null));
+                }
+            }
+            Dict::U16 { dict, idx, .. } => {
+                for c in idx.drain(..take) {
+                    left_col.dense.push(dict.get(usize::from(c)).cloned().unwrap_or(Value::Null));
+                }
+            }
+        }
+        rd.prune_unused();
+        return;
+    }
     let left_v = left_col.make_dense();
     let right_v = right_col.make_dense();
     left_v.extend(right_v.drain(..take));
@@ -1673,6 +1700,7 @@ fn move_col_prefix(left: &mut Arc<Col>, right: &mut Arc<Col>, take: usize) {
 
 fn try_move_dict_prefix(left: &mut Col, right: &mut Col, take: usize) -> bool {
     let (Some(ld), Some(rd)) = (left.dict.as_deref_mut(), right.dict.as_deref_mut()) else { return false };
+    ld.prune_unused();
     let (r_dict, r_prefix): (&Vec<Value>, Vec<usize>) = match rd {
         Dict::U8 { dict, idx, .. } => (dict, idx.iter().take(take).map(|&c| usize::from(c)).collect()),
         Dict::U16 { dict, idx, .. } => (dict, idx.iter().take(take).map(|&c| usize::from(c)).collect()),
@@ -1857,6 +1885,7 @@ fn kept_col(col: Arc<Col>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usi
                 None => {
                     let mut indices = 0..;
                     owned.dense.retain(|_| indices.next().is_some_and(is_kept));
+                    owned.compact(None);
                 }
                 Some(d) => {
                     let mut indices = 0..;
