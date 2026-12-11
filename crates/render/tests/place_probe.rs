@@ -63,5 +63,11 @@ fn probe() {
     let t = std::time::Instant::now();
     let f = render_offscreen(&mut m, &view).unwrap();
     let ms = t.elapsed().as_millis();
-    println!("PROBE {which} labels={labels}: placed={} peak=+{} MB (held {held} MB) {ms} ms", f.labels.len(), hwm() - base);
+    let mut h = 1469598103934665603u64;
+    for l in &f.labels {
+        for b in l.text.bytes().chain(l.x.to_bits().to_le_bytes()).chain(l.y.to_bits().to_le_bytes()).chain(l.angle.map_or(0, |a| a.to_bits()).to_le_bytes()) {
+            h = (h ^ u64::from(b)).wrapping_mul(1099511628211);
+        }
+    }
+    println!("PROBE hash={h:016x} {which} labels={labels}: placed={} peak=+{} MB (held {held} MB) {ms} ms", f.labels.len(), hwm() - base);
 }

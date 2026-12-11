@@ -6939,8 +6939,18 @@ fn render_frame_attempt(
             }
             // Exact positions are needed by labels, selection and effects. Plain flat layers can
             // project only their retained display vertices, leaving interaction geometry lazy.
+            // P2 (prototype): a layer held in memory in longitude/latitude whose labels are the only
+            // thing wanting exact positions has each projected as its label is placed, not all at once.
+            let exact_per_row = globe.is_none()
+                && !complete_source
+                && !display.paused
+                && layer.labels.enabled
+                && layer.labels.obstacle_weight == 0
+                && layer.geometry_type() == GeometryType::Polygon
+                && layer.dataset.coord_crs() == rustgis_data::raster::Crs::LonLat
+                && layer.source.is_none();
             let display_only = globe.is_none()
-                && ((!layer.labels.enabled && layer.labels.obstacle_weight == 0) || display.paused)
+                && ((!layer.labels.enabled && layer.labels.obstacle_weight == 0) || display.paused || exact_per_row)
                 && layer.selection.is_empty()
                 && !layer.graphics
                 && layer.aggregation.is_none()
@@ -8192,6 +8202,18 @@ fn render_frame_attempt(
                     if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
                         continue;
                     }
+                    let exact;
+                    let g = if exact_per_row {
+                        match ds_ptr.features.row(row).and_then(|f| f.geometry()) {
+                            Some(raw) => {
+                                exact = flat.project(raw);
+                                &exact
+                            }
+                            None => continue,
+                        }
+                    } else {
+                        g
+                    };
                     let Some(c) = g.label_point() else { continue };
                     // Where the label point is on the screen, `None` when it is out of view (or
                     // behind the globe): then only a line labelled along it can be, on its
