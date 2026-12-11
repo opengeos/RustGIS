@@ -720,10 +720,14 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
         .map(|(held, side)| format!("{:.0}% of its {side}", (held * 100.0).floor()))
         .collect();
     if !cut.is_empty() {
-        s.warn(format!(
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedViewExtent,
+            format!(
             "The animation: the map can't zoom out far enough to fit the view into {w:.0} × {h:.0} frames at every keyframe, so some frames show only the middle of the view, as little as {}",
-            cut.join(" and ")
-        ));
+                cut.join(" and ")
+            )
+            .into(),
+        );
     }
     rustgis_data::zip::write(&frames)
 }

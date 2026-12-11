@@ -70324,7 +70324,10 @@ fn an_animation_says_when_its_frames_cant_fit_the_view() {
     let said = |s: &mut Session, w: u32, h: u32| {
         let mark = s.notice_mark();
         s.run("animation.export", &json!({"path": dir.join(format!("a-{w}.zip")), "fps": 1, "width": w, "height": h})).unwrap();
-        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("zoom")).collect::<Vec<_>>()
+        let said = s.notices_since(mark).iter().filter(|n| n.text.contains("zoom")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>();
+        // Each is the loss of the view's extent, which --strict, scripts and agents see.
+        assert!(said.iter().all(|(_, code)| *code == Some(rustgis_data::loss::LossCode::DroppedViewExtent)), "{said:?}");
+        said.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
     };
     assert_eq!(
         said(&mut s, 640, 400),
