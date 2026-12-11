@@ -799,13 +799,13 @@ impl Reader {
                     None => i != 4 && v.is_empty(),
                 })
             };
-            if (i != 1 || k == "description") && self.rows.iter().all(repeats) {
-                if let Some(slot) = represented.get_mut(i) {
-                    if !*slot {
-                        *slot = true;
-                        continue;
-                    }
-                }
+            if (i != 1 || k == "description")
+                && self.rows.iter().all(repeats)
+                && let Some(slot) = represented.get_mut(i)
+                && !*slot
+            {
+                *slot = true;
+                continue;
             }
             let column = crate::io::free_column_name(&taken, k);
             taken.push(Field::new(column.clone(), FieldType::Text));
