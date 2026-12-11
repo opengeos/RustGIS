@@ -1151,8 +1151,8 @@ fn a_vector_output_with_no_features_is_said_and_not_added_as_a_table() {
     assert!(r.messages.iter().all(|m| !m.contains("has no features")), "{:?}", r.messages);
 }
 
-/// The table outputs #4247 reports: the runner (1.8.3) writes each as a vector file with no
-/// geometries and refuses a `.csv` path for it ("Unknown or unsupported vector format").
+/// The table outputs #4247 reports: the runner (1.8.3) writes each with its vector writer, which
+/// refuses a `.csv` path ("Unknown or unsupported vector format").
 const NOT_CSV: [(&str, &str); 10] = [
     ("observer_points", "output_table"),
     ("summary_statistics", "output"),
@@ -1182,7 +1182,7 @@ fn table_outputs_their_tool_cant_write_as_csv_are_staged_as_geojson() {
         prepare_with(&spec, &meta, &f, &json!({})).unwrap()
     };
     let argv = |m: &Value| job(m).argv("/work");
-    // What the runner writes there: rows with no geometry.
+    // A hand-written GeoJSON like the runner writes for most of them: rows with no geometry.
     let rows = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":null}]}"#;
     for (id, name) in NOT_CSV {
         let mut outputs = vec![table(name)];
