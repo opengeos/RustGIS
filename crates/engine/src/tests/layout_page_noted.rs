@@ -413,14 +413,16 @@ fn geometry_a_copy_projected_is_kept_by_the_maps_layer() {
 }
 
 #[test]
-fn a_layer_removed_since_the_copy_was_made_takes_nothing() {
-    let dir = Dir::new("removed");
+fn a_copy_made_before_a_command_gives_no_geometry_or_places() {
+    let dir = Dir::new("stale-cache");
     let mut s = utm(&dir, &FAR);
     let mut copy = s.page_maps();
     draw(&s, &mut copy);
-    s.project.maps[0].layers.clear();
+    command(&mut s, |_| {});
+    let before = s.project.maps[0].layers[0].view_cache_bytes();
     let mark = s.notice_mark();
     s.land_noted(&mut copy);
+    assert_eq!(s.project.maps[0].layers[0].view_cache_bytes(), before);
     assert_eq!(said(&s, mark, "longitude/latitude"), 0);
 }
 
@@ -431,11 +433,13 @@ fn reading(s: &mut Session) -> rustgis_map::raster::InPlaceRead {
     rustgis_map::raster::set_in_place_reader(move |_, done| *keep.lock().unwrap() = Some(done));
     let layer = rustgis_map::raster::RasterLayer::opening_in_place("https://page-landed.invalid/scene.tif");
     s.map_mut().add_raster("Scene".to_string(), layer);
+    // The session's own reader back, for the reads of tests run in this process.
+    rustgis_map::raster::set_in_place_reader(crate::render::rustgis_tiles::cog::raster::overview);
     held.lock().unwrap().take().unwrap()
 }
 
 #[test]
-fn a_raster_read_a_copy_installed_reaches_the_maps_layer() {
+fn a_landed_raster_read_reaches_the_maps_layer_whatever_the_copys_age() {
     for stale in [false, true] {
         let mut s = Session::new(Project::default());
         let done = reading(&mut s);

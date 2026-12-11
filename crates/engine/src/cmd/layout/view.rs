@@ -46,8 +46,8 @@ impl Session {
     /// with the places it couldn't give; the geometry it projected is kept for the live layers.
     /// What was noted leaves the copy, so landing it again after another drawing says nothing
     /// twice; a layer removed or opened anew since keeps its own. Nothing is taken from a copy
-    /// made before the project changed: a new copy reads again. The raster reads the copy
-    /// installed, shared with it, are installed here whatever its age.
+    /// made before the project changed: a new copy reads again. Raster reads that have landed,
+    /// which a copy shares, are installed here whatever its age.
     pub fn land_noted(&mut self, copy: &mut PageMaps) {
         self.project.maps.iter_mut().for_each(Map::take_landed_rasters);
         // What the layers still had to say comes first: what the copy noted may replace it.
