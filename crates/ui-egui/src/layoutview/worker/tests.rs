@@ -275,3 +275,39 @@ fn a_drawing_that_ends_behind_project_backstage_is_taken() {
         super::release(h.state_mut(), &ctx);
     }
 }
+
+/// A view that opens Project backstage as soon as its page is being drawn, as a frame does (the
+/// page isn't shown then, and `release` is what takes its drawing).
+fn view_hidden_once(app: RustGisApp) -> View {
+    let mut fonts = false;
+    egui_kittest::Harness::builder().with_size(vec2(1000.0, 760.0)).with_max_steps(1).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+            } else if app.ui.backstage {
+                super::release(app, &ui.ctx().clone());
+            } else {
+                super::super::show(app, ui);
+                app.ui.backstage = app.page_drawing();
+            }
+        },
+        app,
+    )
+}
+
+#[test]
+fn a_bug_in_a_drawing_that_ends_behind_project_backstage_is_said() {
+    let mut app = app();
+    app.layout.worker.panic = true;
+    let mut h = view_hidden_once(app);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    h.step();
+    assert!(h.state().ui.backstage, "its drawing began");
+    while h.state().page_drawing() {
+        assert!(std::time::Instant::now() < end, "left unread");
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the page's thread publishes to a channel the frame polls
+        h.step();
+    }
+    assert_eq!(said(&h, "failed unexpectedly"), 1);
+}

@@ -274,6 +274,15 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         if flight.again {
             app.layout.key = None;
         }
+    } else if let Err(failed) = done.drawn
+        && flight.opened == app.session.opened
+        && app.layout.page_error.as_deref().map(super::without_incident) != Some(super::without_incident(&failed.error))
+    {
+        // A page not in front (behind backstage, or another layout's) leaves no picture to keep,
+        // but a bug in drawing it is still said, once.
+        let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", &flight.name), ("error", &failed.error)]);
+        app.session.notify(said, true);
+        app.layout.page_error = Some(failed.error);
     }
     // One of an earlier revision, asked to be let go, or holding rows of its own is not kept.
     app.layout.worker.copy = copy.filter(|c| !flight.again && !c.reads_in_place() && app.session.page_maps_current(c));
