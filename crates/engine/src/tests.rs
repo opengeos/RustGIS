@@ -36757,13 +36757,49 @@ fn stretch_values_and_band_numbers_a_raster_cant_use_are_refused() {
         (json!({"type": "percentClip", "low": null}), Stretch::PercentClip { low: 0.5, high: 0.5 }),
         (json!({"type": "standardDeviation", "n": 0.1}), Stretch::StandardDeviation { n: 0.1 }),
         (json!({"type": "standardDeviation", "n": 10}), Stretch::StandardDeviation { n: 10.0 }),
-        // Percentages are a Percent Clip's alone: another stretch leaves them aside, as before.
-        (json!({"type": "minMax", "low": 60}), Stretch::MinMax),
+        (json!({"type": "minMax", "low": null, "n": null}), Stretch::MinMax),
     ];
+    let aside = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.text.contains("left aside")).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
     for (p, want) in taken {
+        let mark = s.notice_mark();
         s.run("raster.stretch", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert_eq!(style(&s).stretch, want, "{p}");
+        assert!(aside(&s, mark).is_empty(), "{p}: all it was given is taken");
     }
+    // Percentages are a Percent Clip's alone, deviations a Standard Deviation's: another stretch
+    // leaves them aside, and says so.
+    for (cmd, p, want) in [
+        ("raster.stretch", json!({"type": "minMax", "low": 60}), "low left aside: it's for Percent Clip, not Minimum Maximum"),
+        ("raster.stretch", json!({"type": "percentClip", "n": 3, "low": 1}), "n left aside: it's for Standard Deviation, not Percent Clip"),
+        (
+            "raster.stretch",
+            json!({"type": "none", "high": 2, "n": 3}),
+            "high, n left aside: they're for Percent Clip and Standard Deviation, not None",
+        ),
+        (
+            "raster.setDefaultStyle",
+            json!({"stretch": "standardDeviation", "low": 5}),
+            "low left aside: it's for Percent Clip, not Standard Deviation",
+        ),
+        (
+            "raster.stretch",
+            json!({"type": "custom", "min": 1, "max": 9, "low": 1, "high": 2}),
+            "low, high left aside: they're for Percent Clip, not Custom Min/Max",
+        ),
+        ("raster.stretch", json!({"like": "rgb", "n": 3}), "n left aside: it's for Standard Deviation, not Custom Min/Max"),
+        (
+            "raster.setDefaultStyle",
+            json!({"low": 5, "high": 5}),
+            "low, high left aside: they're for Percent Clip, and no stretch was given",
+        ),
+    ] {
+        let mark = s.notice_mark();
+        s.run(cmd, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(aside(&s, mark), [want], "{p}");
+    }
+    s.run("raster.stretch", &json!({"type": "minMax"})).unwrap();
     // The default style refuses them alike.
     let defaults = s.raster_defaults.clone();
     for (p, want) in [

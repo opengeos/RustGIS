@@ -366,16 +366,19 @@ fn like_stretch(s: &Session, name: &str) -> Result<Stretch, String> {
 fn stretch(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(like) = like_name(p)? {
         let st = like_stretch(s, like)?;
-        return with(s, p, |rl, _| {
+        let done = with(s, p, |rl, _| {
             rl.style.stretch = st;
             Ok(())
-        });
+        })?;
+        // `like` gives that layer's stretch as fixed bounds, which take none of them.
+        notify_left_aside(s, p, Some("custom"));
+        return Ok(done);
     }
     let code = ps(p, "type").ok_or("type is required")?;
     // A bound that was given but isn't a finite number is refused, not replaced by the layer's own.
     let (min_b, max_b) = (bound(p, "min")?, bound(p, "max")?);
     let custom = code.trim().eq_ignore_ascii_case("custom");
-    with(s, p, |rl, r| {
+    let done = with(s, p, |rl, r| {
         let rgb = matches!(rl.style.renderer, RasterRenderer::Rgb { .. });
         let each = matches!(min_b, Bound::Each(_)) || matches!(max_b, Bound::Each(_));
         if custom && each && !rgb {
@@ -427,7 +430,36 @@ fn stretch(s: &mut Session, p: &Value) -> CmdResult {
         }
         rl.style.stretch = st;
         Ok(())
-    })
+    })?;
+    notify_left_aside(s, p, Some(code));
+    Ok(done)
+}
+
+/// Says which of `low`, `high` and `n` were given (not null) to a stretch that doesn't take them,
+/// or with no stretch at all (`code` None): they are left aside, and the caller is told (#4221).
+fn notify_left_aside(s: &mut Session, p: &Value, code: Option<&str>) {
+    let st = code.and_then(|c| Stretch::from_code(c, None, None, None, Some(0.0), Some(1.0), None));
+    let takes: &[&str] = match st {
+        Some(Stretch::PercentClip { .. }) => &["low", "high"],
+        Some(Stretch::StandardDeviation { .. }) => &["n"],
+        _ => &[],
+    };
+    let unused: Vec<_> =
+        ["low", "high", "n"].into_iter().filter(|k| !takes.contains(k) && p.get(*k).is_some_and(|v| !v.is_null())).collect();
+    if unused.is_empty() {
+        return;
+    }
+    let mut owners = Vec::new();
+    for k in &unused {
+        let owner = if *k == "n" { "Standard Deviation" } else { "Percent Clip" };
+        if !owners.contains(&owner) {
+            owners.push(owner);
+        }
+    }
+    let (keys, owners) = (unused.join(", "), owners.join(" and "));
+    let is = if unused.len() == 1 { "it's" } else { "they're" };
+    let not = st.map_or_else(|| ", and no stretch was given".to_string(), |st| format!(", not {}", st.label()));
+    s.notify(format!("{keys} left aside: {is} for {owners}{not}"), false);
 }
 
 /// Applies `f` to the raster layer named by `p`.
@@ -463,7 +495,7 @@ fn kept(p: &Value, k: &str, took: Option<f64>, range: &str) -> Result<(), String
 /// The stretch `code` names ([`Stretch::from_code`]), with the percentages or deviations given
 /// as they are: one it would hold to its range (Percent Clip 0 to 49 % at each end, Standard
 /// Deviation 0.1 to 10), or that isn't a number, is refused (#4221). Those another stretch doesn't
-/// take are left aside, as before.
+/// take are left aside, with a notice ([`notify_left_aside`]).
 fn given_stretch(p: &Value, code: &str, min: Option<f64>, max: Option<f64>, stats: Option<&raster::BandStats>) -> Result<Stretch, String> {
     let st = Stretch::from_code(code, f(p, "low"), f(p, "high"), f(p, "n"), min, max, stats)
         .ok_or_else(|| format!("unknown stretch '{code}'"))?;
@@ -518,6 +550,7 @@ fn set_default_style(s: &mut Session, p: &Value) -> CmdResult {
         d.resampling = Resampling::from_name(name).ok_or_else(|| format!("unknown resampling '{name}'"))?;
     }
     s.raster_defaults = d.sanitized();
+    notify_left_aside(s, p, ps(p, "stretch"));
     Ok(default_style_json(&s.raster_defaults))
 }
 
