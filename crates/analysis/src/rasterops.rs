@@ -664,12 +664,19 @@ pub fn cells_along(r: &Raster, a: Coord, b: Coord) -> Option<u64> {
     // Where the short way crosses the antimeridian, a projected grid places the ends near its two
     // edges: the stretches either side of it are counted, as the profile runs them.
     let (ax, d) = (rustgis_geom::fold_lon(a.x), rustgis_geom::fold_lon(b.x - a.x));
-    let cells = if t.is_geographic() || (ax + d).abs() <= 180.0 {
+    let cells = if t.is_geographic() {
         span(a, b)?
     } else {
-        let edge = 180f64.copysign(d);
-        let y = a.y + (b.y - a.y) * (edge - ax) / d;
-        span(a, Coord::new(edge, y))? + span(Coord::new(-edge, y), b)?
+        // Each end within -180..180°, the far one where the short way from the near one ends: one
+        // given past 180° (a path in 0..360°) is the same place, and -180° to 180° is no way at all.
+        let (a, b) = (Coord::new(ax, a.y), Coord::new(rustgis_geom::fold_lon(ax + d), b.y));
+        if (ax + d).abs() <= 180.0 {
+            span(a, b)?
+        } else {
+            let edge = 180f64.copysign(d);
+            let y = a.y + (b.y - a.y) * (edge - ax) / d;
+            span(a, Coord::new(edge, y))? + span(Coord::new(-edge, y), b)?
+        }
     };
     // A millionth of a cell is rounding, not a cell: ends on cell centres given through another
     // system (UTM to longitude/latitude and back) count the cells between them.
@@ -3717,6 +3724,11 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(cells_along(&world, Coord::new(179.99, 0.0), Coord::new(-179.99, 0.0)), Some(3));
         assert_eq!(cells_along(&world, Coord::new(-179.99, 0.0), Coord::new(179.99, 0.0)), Some(3));
+        // Ends given past 180° (a path in 0..360°): 20° on the equator is 2,226.4 km, either way.
+        assert_eq!(cells_along(&world, Coord::new(170.0, 0.0), Coord::new(190.0, 0.0)), Some(2227));
+        assert_eq!(cells_along(&world, Coord::new(190.0, 0.0), Coord::new(170.0, 0.0)), Some(2227));
+        assert_eq!(cells_along(&world, Coord::new(190.0, 0.0), Coord::new(195.0, 0.0)), Some(557));
+        assert_eq!(cells_along(&world, Coord::new(-180.0, 0.0), Coord::new(180.0, 0.0)), Some(0));
         // Rounding below a millionth of a cell isn't a cell more.
         assert_eq!(cells_along(&globe, Coord::new(0.5, 0.0), Coord::new(10.5 + 1e-9, 0.0)), Some(10));
         assert_eq!(cells_along(&globe, Coord::new(-10.0, 0.0), Coord::new(10.0, 1.0)), Some(20));
