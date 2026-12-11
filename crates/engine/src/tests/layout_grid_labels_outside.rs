@@ -177,11 +177,11 @@ fn a_publication_figure_keeps_its_labels_outside_on_the_page() {
 /// the page on a figure, whose map starts at its edge.
 #[test]
 fn a_publication_figure_does_not_cut_long_labels_outside() {
-    for (case, grid) in [json!({"type": "measured"}), json!({"step": 0.005, "format": "dms"}), json!({"step": 0.005, "format": "decimal"})]
-        .into_iter()
-        .enumerate()
+    for (case, mut grid) in
+        [json!({"type": "measured"}), json!({"step": 0.005, "format": "dms"}), json!({"step": 0.005, "format": "decimal"})]
+            .into_iter()
+            .enumerate()
     {
-        let mut grid = grid;
         grid["labelPosition"] = json!("outside");
         let (mut s, _) = published(json!({"profile": "figure-1col", "extent": [-30.0, -30.02, -29.98, -30.0], "grid": grid}));
         let dir = std::env::temp_dir().join(format!("rustgis-4069-{}-{case}", std::process::id()));
