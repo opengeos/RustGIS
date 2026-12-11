@@ -203,10 +203,12 @@ fn a_publication_figure_does_not_cut_long_labels_outside() {
 /// A sheet is not cut so short that the ring takes more than half its frame (which is refused).
 #[test]
 fn a_publication_is_not_cut_below_what_its_outside_labels_need() {
-    published(json!({
+    let (_, (.., h)) = published(json!({
         "style": "editorial", "extent": [-30.0, 0.0, -20.0, 0.1], "title": "", "subtitle": "", "legend": "none", "locator": "none",
         "grid": {"labelPosition": "outside", "labelSize": 40, "edges": ["top", "bottom"]}
     }));
+    // The two rings are 30 mm each (6 mm per 8 pt of a 40 pt label), and the frame keeps as much.
+    assert!(h >= 60.0 - 1e-6, "{h}");
 }
 
 #[test]
