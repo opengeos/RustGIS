@@ -759,27 +759,6 @@ pub(crate) fn drawn(
             }
         }
     }
-    // Each a loss, with its code.
-    let mut lost = rustgis_data::loss::Notes::new();
-    if written.is_ok() {
-        let mut say = |text| {
-            let loss = Some(rustgis_data::loss::LossCode::DroppedGeometry);
-            lost.push(rustgis_data::loss::Note { loss, text, tally: None });
-        };
-        if unplaced > 0 {
-            say(format!(
-                "{path}: {unplaced} feature(s) have a place that can't be given in longitude/latitude, drawn without it ({})",
-                crate::listed(&partly)
-            ));
-        }
-        if !undrawn.is_empty() {
-            say(format!(
-                "{path}: {} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {}",
-                undrawn.len(),
-                crate::listed(&undrawn)
-            ));
-        }
-    }
     // Each by its live layer, with the source it failed on: one the user removed, or opened
     // afresh meanwhile (`SourceLayer::same_opening`), is left as it is.
     let failed: Vec<_> = maps
@@ -790,8 +769,23 @@ pub(crate) fn drawn(
             Some((l.instance_id(), l.name.clone(), src.error.clone()?, src.clone()))
         })
         .collect();
-    // Every output needs its own counted notice, independent of screen suppression.
     use crate::notice_text::NoticeText;
+    let mut lost = Vec::new();
+    if written.is_ok() {
+        if unplaced > 0 {
+            lost.push(NoticeText::format(
+                "{path}: {features} feature(s) have a place that can't be given in longitude/latitude, drawn without it ({layers})",
+                [("path", path.clone().into()), ("features", unplaced.to_string().into()), ("layers", crate::listed(&partly).into())],
+            ));
+        }
+        if !undrawn.is_empty() {
+            lost.push(NoticeText::format(
+                "{path}: {count} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {layers}",
+                [("path", path.clone().into()), ("count", undrawn.len().to_string().into()), ("layers", crate::listed(&undrawn).into())],
+            ));
+        }
+    }
+    // Every output needs its own counted notice, independent of screen suppression.
     let mut source_errors = Vec::new();
     let mut linked = 0;
     for (_, name, error, source) in &failed {
@@ -809,7 +803,7 @@ pub(crate) fn drawn(
     }
     let source_notice = NoticeText::source_errors(failed.len(), source_errors, linked)
         .map(|message| NoticeText::format("{path}: {message}", [("path", path.clone().into()), ("message", message)]));
-    let refused_notes = source_notice.iter().map(NoticeText::english).collect();
+    let refused_notes = lost.iter().chain(&source_notice).map(NoticeText::english).collect();
     let written_path = written.is_ok().then(|| path.clone());
     let answer = written.as_ref().map_or(Value::Null, Value::clone);
     let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
@@ -826,6 +820,9 @@ pub(crate) fn drawn(
             }
         }
         let mark = s.notice_mark();
+        for text in lost {
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedGeometry, text);
+        }
         if let Some(message) = source_notice {
             s.notify_text(message, true);
         }
@@ -844,7 +841,7 @@ pub(crate) fn drawn(
     });
     Ok(Wrote {
         answer,
-        notes: lost,
+        notes: Default::default(),
         diagnostics: notices,
         refused_notes,
         written_path,
@@ -879,7 +876,7 @@ pub(crate) fn drawn_with_notes(
         }
     }
     let mut wrote = drawn(maps, diagnostics, written, path)?;
-    wrote.notes.extend(coded);
+    wrote.notes = coded;
     Ok(wrote)
 }
 

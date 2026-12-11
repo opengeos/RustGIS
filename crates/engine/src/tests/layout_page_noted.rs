@@ -501,7 +501,11 @@ fn lost_places_and_undrawn_layers_are_coded_on_the_page_and_in_an_export() {
             s.project.maps[0].layers[0].dataset.held_in = rustgis_data::raster::Crs::Epsg(1);
         }
         let lost = |s: &Session, mark: u64, part: &str| {
-            s.notices_since(mark).iter().filter(|n| n.text.contains(part) && n.loss() == Some(LossCode::DroppedGeometry)).count()
+            s.notices_since(mark)
+                .iter()
+                .filter(|n| n.text.contains(part) && n.loss() == Some(LossCode::DroppedGeometry))
+                .filter(|n| n.translated(|key, _| format!("t:{key}")).is_some_and(|said| said.starts_with("t:")))
+                .count()
         };
         let mark = s.notice_mark();
         let mut copy = s.page_maps();
