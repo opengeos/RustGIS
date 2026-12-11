@@ -97,6 +97,8 @@ fn a_saved_command_that_fills_an_indicator_requires_the_capability() {
         ("layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2, "fill": null}), false),
         ("layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2}), false),
         ("layout.addElement", json!({"kind": "rectangle", "fill": "#FF0000"}), false),
+        // A spelling the command refuses.
+        ("layout.addElement", json!({"kind": "ExtentIndicator", "frame": 1, "of": 2, "fill": "#FF0000"}), false),
         ("layout.update", json!({"element": 1, "extentIndicator": {"fill": "#FF0000"}}), true),
         ("layout.update", json!({"element": 1, "extentIndicator": {"fill": null}}), false),
         ("layout.update", json!({"element": 1, "extentIndicator": {"width": 2}}), false),

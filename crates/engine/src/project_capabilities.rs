@@ -1374,9 +1374,7 @@ fn extent_numbers_features(e: &rustgis_map::layout::Element) -> bool {
 fn command_fills_extents(id: &str, params: &Value) -> bool {
     let gives = |p: &Value| p.get("fill").is_some_and(|v| !v.is_null());
     match id {
-        "layout.addElement" => {
-            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("extentIndicator")) && gives(params)
-        }
+        "layout.addElement" => params.get("kind").and_then(Value::as_str) == Some("extentIndicator") && gives(params),
         "layout.update" => params.get("extentIndicator").is_some_and(gives),
         "layout.import" | "report.existingTemplate" => {
             imported_layout_uses(id, params, &["\"extent_fill\"", "\"more_extents\""], extent_fill_features)
