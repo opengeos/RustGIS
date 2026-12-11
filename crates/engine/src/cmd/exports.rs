@@ -32,7 +32,8 @@ pub struct Wrote {
     pub(crate) notes: rustgis_data::loss::Notes,
     /// Drawing diagnostics available before the session finalizer, with their original severity.
     pub(crate) diagnostics: Vec<(rustgis_data::diagnostics::Severity, String)>,
-    /// Source failures to report if delivery cannot update their live layers.
+    /// What `then` says, in English, for the diagnostic of a refused completion: source failures,
+    /// and the places and layers the drawing couldn't give.
     pub(crate) refused_notes: Vec<String>,
     /// A physical write completed, even if authority to deliver its result is later refused.
     /// With `download` it is the download's name, and nothing is written yet.
@@ -746,15 +747,21 @@ pub(crate) fn drawn(
     let (mut unplaced, mut partly, mut undrawn) = (0usize, Vec::new(), Vec::new());
     for m in maps {
         for l in &m.layers {
-            let named = format!("map '{}', layer '{}'", m.name, l.name);
+            use crate::notice_text::NoticeText;
+            let named = [("map", m.name.clone().into()), ("layer", l.name.clone().into())];
             // Only the layers this export drew: a hidden one, or a map the layout doesn't
             // show, keeps a count from an earlier drawing.
             match l.unplaced_drawn() {
                 Some(Ok(n)) if *n > 0 => {
                     unplaced += n;
-                    partly.push(format!("{named} ({n})"));
+                    let [map, layer] = named;
+                    partly
+                        .push(NoticeText::format("map '{map}', layer '{layer}' ({count})", [map, layer, ("count", n.to_string().into())]));
                 }
-                Some(Err(e)) => undrawn.push(format!("{named}: {e}")),
+                Some(Err(e)) => {
+                    let [map, layer] = named;
+                    undrawn.push(NoticeText::format("map '{map}', layer '{layer}': {error}", [map, layer, ("error", e.clone().into())]));
+                }
                 _ => {}
             }
         }
@@ -775,13 +782,13 @@ pub(crate) fn drawn(
         if unplaced > 0 {
             lost.push(NoticeText::format(
                 "{path}: {features} feature(s) have a place that can't be given in longitude/latitude, drawn without it ({layers})",
-                [("path", path.clone().into()), ("features", unplaced.to_string().into()), ("layers", crate::listed(&partly).into())],
+                [("path", path.clone().into()), ("features", unplaced.to_string().into()), ("layers", crate::listed_text(partly))],
             ));
         }
         if !undrawn.is_empty() {
             lost.push(NoticeText::format(
                 "{path}: {count} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {layers}",
-                [("path", path.clone().into()), ("count", undrawn.len().to_string().into()), ("layers", crate::listed(&undrawn).into())],
+                [("path", path.clone().into()), ("count", undrawn.len().to_string().into()), ("layers", crate::listed_text(undrawn))],
             ));
         }
     }

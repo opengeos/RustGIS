@@ -504,7 +504,11 @@ fn lost_places_and_undrawn_layers_are_coded_on_the_page_and_in_an_export() {
             s.notices_since(mark)
                 .iter()
                 .filter(|n| n.text.contains(part) && n.loss() == Some(LossCode::DroppedGeometry))
-                .filter(|n| n.translated(|key, _| format!("t:{key}")).is_some_and(|said| said.starts_with("t:")))
+                // The sentence and the layer named in it are templates.
+                .filter(|n| {
+                    let t = n.translated(|key, args| format!("t:{key}|{}", args.iter().map(|(_, v)| *v).collect::<String>()));
+                    t.is_some_and(|said| said.starts_with("t:") && said.contains("t:map '"))
+                })
                 .count()
         };
         let mark = s.notice_mark();
