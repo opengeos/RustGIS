@@ -780,7 +780,7 @@ const SIGHT_RADIUS_M: f64 = 6_371_000.0 * 7.0 / 6.0;
 /// it can reach where the scale changes a lot (Web Mercator toward a pole).
 /// Each point keeps the ends' own longitudes when their leg is no more than 180° (as [`profile`]
 /// gives them); a longer one is given in -180..180. On a projected grid, a point with no ground
-/// where its system places it is read a turn round.
+/// where its system places it is read within -180..180°, or a turn the other way.
 pub fn line_of_sight(
     r: &Raster,
     band: usize,
@@ -808,14 +808,19 @@ pub fn line_of_sight(
             prof = profile(r, band, &[a, b], want);
         }
     }
-    // A projected grid places a longitude where its system puts it, one turn from the same place
-    // given the other way (a geographic one wraps its columns): a point with no ground there is
-    // read a turn round, so a grid within -180..180° is read past 180° (a path in 0..360°), and
-    // one laid out past 180° (a Pacific grid) within -180..180°.
+    // A projected grid places a longitude where its system puts it, whole turns from the same
+    // place given another way (a geographic one wraps its columns): a point with no ground there
+    // is read within -180..180°, then a turn the other way, so a grid within -180..180° is read
+    // past 180° (a path in 0..360°, or given turns round), and one laid out past 180° (a Pacific
+    // grid) within -180..180°.
     if fold {
         for (_, p, z) in &mut prof {
             if z.is_none() {
-                *z = elevation_at(r, band, Coord::new(p.x - 360f64.copysign(p.x), p.y));
+                let within = rustgis_geom::fold_lon(p.x);
+                *z = [within, within - 360f64.copysign(within)]
+                    .into_iter()
+                    .filter(|x| *x != p.x)
+                    .find_map(|x| elevation_at(r, band, Coord::new(x, p.y)));
             }
         }
     }
@@ -3753,6 +3758,10 @@ mod tests {
         assert_eq!(prof.len(), 400);
         assert!(prof.windows(2).all(|w| matches!(w, [p, q] if q.1.x > p.1.x && q.1.x - p.1.x < 0.01)), "the points jump");
         assert_eq!((prof.first().map(|p| p.1.x), prof.last().map(|p| p.1.x)), (Some(179.5), Some(180.5)));
+        // Ends given a turn and a half round (540.5° is -179.5°) are read where they are.
+        let (seen, prof) = line_of_sight(&world, 0, Coord::new(540.5, 0.0), Coord::new(541.5, 0.0), 1000.0, 0.0, 400)
+            .unwrap_or_else(|| panic!("no line of sight from 540.5°"));
+        assert!(seen && prof.iter().all(|p| p.2 == Some(0.0) && p.3), "{:?}", prof.iter().find(|p| p.2 != Some(0.0) || !p.3));
         // Ends exactly 180° apart run the way they were given, east from 10° to 190°.
         let (seen, prof) = line_of_sight(&world, 0, Coord::new(10.0, 0.0), Coord::new(190.0, 0.0), 1000.0, 0.0, 400)
             .unwrap_or_else(|| panic!("no line of sight"));
@@ -3766,7 +3775,7 @@ mod tests {
         let crs = Crs::from_epsg(3857).unwrap_or_else(|| panic!("3857"));
         let pacific = Raster::new("pacific", 445, 3, vec![vec![0.0; 1335]], pacific, crs, None, ColorHint::Gray, "Float32")
             .unwrap_or_else(|e| panic!("{e}"));
-        for (a, b) in [(179.5, 180.5), (181.5, 180.5), (179.5, -179.5)] {
+        for (a, b) in [(179.5, 180.5), (181.5, 180.5), (179.5, -179.5), (540.5, 539.5)] {
             let (seen, prof) = line_of_sight(&pacific, 0, Coord::new(a, 0.0), Coord::new(b, 0.0), 1000.0, 0.0, 400)
                 .unwrap_or_else(|| panic!("no line of sight from {a}"));
             assert!(

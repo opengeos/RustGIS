@@ -2340,7 +2340,13 @@ fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
     // thousandth), not a cell stepped over.
     let pts: Vec<_> = prof.iter().map(|p| p.1).collect();
     let cap = rasterops::MAX_PROFILE_SAMPLES;
-    let said = rasterops::cells_on_path(&dem, &pts).and_then(|(cells, widest)| {
+    // Part of a line with no place in the raster's system (a transverse Mercator one 90° from its
+    // meridian on the equator) has no ground there, so it counts as hidden, and the points along
+    // it can't be measured on the grid: said too.
+    let said = rasterops::cells_on_path(&dem, &pts).map_or_else(|| Some(format!(
+        "{dem_name}: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart",
+        prof.len()
+    )), |(cells, widest)| {
         if cells >= cap as u64 {
             let apart = prof.last().map_or(0.0, |p| p.0) / prof.len().saturating_sub(1).max(1) as f64;
             Some(format!(

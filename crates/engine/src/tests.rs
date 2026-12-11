@@ -10844,6 +10844,19 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
             Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
         )]
     );
+    // A target 90° east of UTM 31N's meridian on the equator has no place in its system (#1925):
+    // what is read there, and how, is said.
+    let mark = s.notice_mark();
+    let los = s.run("analysis.lineOfSight", &json!({"layer": "fits", "from": ends.0, "to": [93.0, 0.0], "observerHeight": 1000})).unwrap();
+    assert_eq!(los["visible"], false);
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert_eq!(
+        said,
+        [(
+            "fits: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at 400 points along the line, which can be more than a cell apart".to_string(),
+            Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
+        )]
+    );
 }
 
 /// An export draws the rock on steep slopes: a grey relief whose east half is a 63° wall turns
