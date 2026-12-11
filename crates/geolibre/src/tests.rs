@@ -728,7 +728,7 @@ fn prepare_and_finish_without_a_runner() {
         c.x, c.y
     );
     let lines = vec!["working…".to_string(), r#"{"output":"/work/output.geojson","log":"/work/my_output.geojson","count":1}"#.to_string()];
-    let r = finish(&job, &[("output.geojson".into(), out.clone().into_bytes())], &lines, None);
+    let r = finish(&job, &mut [("output.geojson".into(), out.clone().into_bytes())], &lines, None);
     let Output::Layers(layers) = r.output else { panic!("layers") };
     let Some(OutputLayer::Vector(ds)) = layers.first() else { panic!("a vector: {layers:?}") };
     assert_eq!(ds.name, "Test Buffer");
@@ -745,7 +745,7 @@ fn prepare_and_finish_without_a_runner() {
         r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::32617"}},"#,
         1,
     );
-    let again = finish(&job, &[("output.geojson".into(), named.into_bytes())], &[], None);
+    let again = finish(&job, &mut [("output.geojson".into(), named.into_bytes())], &[], None);
     let Output::Layers(layers) = again.output else { panic!("layers") };
     let Some(OutputLayer::Vector(ds)) = layers.first() else { panic!("a vector: {layers:?}") };
     assert_eq!(ds.coord_crs(), Crs::Epsg(32617));
@@ -755,7 +755,7 @@ fn prepare_and_finish_without_a_runner() {
     assert!(!r.messages.iter().any(|m| m.contains("/work/output.geojson")), "the output came back as a layer");
     assert!(r.messages.iter().any(|m| m.contains("my_output.geojson")), "another file isn't mistaken for it");
     // No files back: a message, not a crash.
-    let empty = finish(&job, &[], &[], None);
+    let empty = finish(&job, &mut [], &[], None);
     assert!(matches!(empty.output, Output::Layers(ref l) if l.is_empty()) && !empty.messages.is_empty());
 }
 
@@ -798,7 +798,7 @@ fn packed_colour_outputs_come_back_as_rgb_bands() {
         notes: Vec::new(),
     };
     let returned = |tiff: &[u8]| {
-        let r = finish(&job, &[("output.tif".into(), tiff.to_vec())], &[], None);
+        let r = finish(&job, &mut [("output.tif".into(), tiff.to_vec())], &[], None);
         let Output::Layers(mut layers) = r.output else { panic!("layers") };
         let Some(OutputLayer::Raster { bytes, file_name, .. }) = layers.pop() else { panic!("a raster: {layers:?}") };
         (bytes, file_name, r.messages)
@@ -956,7 +956,7 @@ fn a_json_read_from_a_tif_is_named_as_written() {
         notes: Vec::new(),
     };
     let city = br#"{"type":"CityJSON","version":"2.0","CityObjects":{},"vertices":[]}"#;
-    let r = finish(&job, &[("output.tif".into(), city.to_vec())], &[], None);
+    let r = finish(&job, &mut [("output.tif".into(), city.to_vec())], &[], None);
     let said: Vec<&String> = r.messages.iter().chain(r.losses.iter().map(|l| &l.text)).collect();
     assert!(said.iter().any(|m| m.contains("output.tif") && m.contains("transform")), "{said:?}");
     assert!(said.iter().all(|m| !m.contains("output.json")), "{said:?}");
@@ -978,7 +978,7 @@ fn a_vector_written_into_a_tif_comes_back_as_a_vector() {
     };
     // As GeoLibre writes it, in longitude/latitude (here after a line break).
     let lines = "\n{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"BASIN\":1,\"LENGTH\":512.5},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[9.002,46.953],[9.002,46.952],[9.003,46.951]]}}]}";
-    let r = finish(&job, &[("output.tif".into(), lines.as_bytes().to_vec())], &[], None);
+    let r = finish(&job, &mut [("output.tif".into(), lines.as_bytes().to_vec())], &[], None);
     let Output::Layers(layers) = r.output else { panic!("layers") };
     let Some(OutputLayer::Vector(ds)) = layers.first() else { panic!("a vector: {layers:?} {:?}", r.messages) };
     assert_eq!((ds.name.as_str(), ds.features.len()), ("Flowpaths", 1));
@@ -986,7 +986,7 @@ fn a_vector_written_into_a_tif_comes_back_as_a_vector() {
     assert_eq!(ds.coord_crs(), Crs::LonLat, "not taken for the working system's numbers");
     assert!(r.messages.is_empty() && r.losses.is_empty(), "a clean output, no notices: {:?} {:?}", r.messages, r.losses);
     // With a byte-order mark, as some writers start a file.
-    let marked = finish(&job, &[("output.tif".into(), [b"\xEF\xBB\xBF".as_slice(), lines.as_bytes()].concat())], &[], None);
+    let marked = finish(&job, &mut [("output.tif".into(), [b"\xEF\xBB\xBF".as_slice(), lines.as_bytes()].concat())], &[], None);
     assert!(matches!(marked.output, Output::Layers(ref l) if matches!(l.first(), Some(OutputLayer::Vector(_)))), "{:?}", marked.messages);
     assert!(marked.messages.is_empty() && marked.losses.is_empty(), "a clean output, no notices: {:?}", marked.messages);
     // What the reader leaves out is said, with the layer it is about: a second feature, after the
@@ -994,32 +994,32 @@ fn a_vector_written_into_a_tif_comes_back_as_a_vector() {
     let broken =
         lines.replace("}}]}", "}},{\"type\":\"Feature\",\"properties\":{},\"geometry\":{\"type\":\"LineString\",\"coordinates\":\"x\"}}]}");
     assert!(broken.ends_with("\"coordinates\":\"x\"}}]}") && broken.matches("\"Feature\"").count() == 2, "{broken}");
-    let r = finish(&job, &[("output.tif".into(), broken.into_bytes())], &[], None);
+    let r = finish(&job, &mut [("output.tif".into(), broken.into_bytes())], &[], None);
     let said =
         r.messages.iter().chain(r.losses.iter().map(|l| &l.text)).any(|m| m.starts_with("Flowpaths: 1 features had unreadable geometry"));
     assert!(said, "{:?} {:?}", r.messages, r.losses);
     // A JSON report written into the `.tif` is shown as one, whole: a `<` in it isn't taken for a
     // tag, and one with a `type` of its own isn't taken for GeoJSON.
     for json in [r#"{"basins": 3, "rule": "length < 100", "longest": 512.5}"#, r#"{"type": "Report", "rule": "length < 100"}"#] {
-        let report = finish(&job, &[("output.tif".into(), json.as_bytes().to_vec())], &[], None);
+        let report = finish(&job, &mut [("output.tif".into(), json.as_bytes().to_vec())], &[], None);
         assert!(matches!(report.output, Output::Layers(ref l) if l.is_empty()), "{json}");
         assert_eq!(report.messages, [format!("Flowpaths:\n{json}")]);
     }
     // A longer report shows its first 30 lines and says how many more it has.
     let txt = Job { outputs: vec![("output.txt".into(), "Flowpaths".into())], ..job.clone() };
     let long: String = (1..=33).map(|i| format!("line {i}\n")).collect();
-    let r = finish(&txt, &[("output.txt".into(), long.into_bytes())], &[], None);
+    let r = finish(&txt, &mut [("output.txt".into(), long.into_bytes())], &[], None);
     assert!(r.messages.first().is_some_and(|m| m.ends_with("line 30")), "{:?}", r.messages);
     assert_eq!(r.messages.get(1).map(String::as_str), Some("Flowpaths: the report's other 3 non-empty lines aren't shown"));
-    let short = finish(&txt, &[("output.txt".into(), b"line 1\nline 2\n".to_vec())], &[], None);
+    let short = finish(&txt, &mut [("output.txt".into(), b"line 1\nline 2\n".to_vec())], &[], None);
     assert_eq!(short.messages, ["Flowpaths:\nline 1\nline 2"]);
     // A line past 500 characters (a JSON report on one line) is cut, and said.
-    let wide = finish(&txt, &[("output.txt".into(), format!("{}\nshort\n", "x".repeat(600)).into_bytes())], &[], None);
+    let wide = finish(&txt, &mut [("output.txt".into(), format!("{}\nshort\n", "x".repeat(600)).into_bytes())], &[], None);
     assert_eq!(wide.messages.first().map(|m| m.chars().count()), Some("Flowpaths:\n".chars().count() + 500 + "…\nshort".chars().count()));
     assert_eq!(wide.messages.get(1).map(String::as_str), Some("Flowpaths: lines of the report cut at 500 characters: 1"));
     // GeoJSON cut short (the tool stopped while writing it) says why it can't be read, not shown as
     // a report; TopoJSON is taken for a layer too.
-    let cut = finish(&job, &[("output.tif".into(), lines.get(..60).unwrap().as_bytes().to_vec())], &[], None);
+    let cut = finish(&job, &mut [("output.tif".into(), lines.get(..60).unwrap().as_bytes().to_vec())], &[], None);
     assert!(matches!(cut.output, Output::Layers(ref l) if l.is_empty()));
     assert!(
         cut.messages.iter().all(|m| !m.contains("FeatureCollection")) && cut.messages.iter().any(|m| m.starts_with("Flowpaths: ")),
@@ -1075,22 +1075,22 @@ fn a_vector_written_into_a_tif_comes_back_as_a_vector() {
         // A geometry type named only inside it, in JSON that doesn't parse.
         (br#"{"mean": NaN, "shape": {"type":"Point"}}"#.to_vec(), r#"{"mean": NaN, "shape": {"type":"Point"}}"#),
     ] {
-        let r = finish(&json, &[("output.json".into(), text)], &[], None);
+        let r = finish(&json, &mut [("output.json".into(), text)], &[], None);
         assert_eq!(r.messages, [format!("Flowpaths:\n{shown}")]);
     }
-    let tif_typed = finish(&job, &[("output.tif".into(), br#"{"type": 42, "count": 2}"#.to_vec())], &[], None);
+    let tif_typed = finish(&job, &mut [("output.tif".into(), br#"{"type": 42, "count": 2}"#.to_vec())], &[], None);
     assert_eq!(
         tif_typed.messages,
         [r#"Flowpaths:
 {"type": 42, "count": 2}"#]
     );
-    let marked = finish(&json, &[("output.json".into(), [b"\xEF\xBB\xBF".as_slice(), lines.as_bytes()].concat())], &[], None);
+    let marked = finish(&json, &mut [("output.json".into(), [b"\xEF\xBB\xBF".as_slice(), lines.as_bytes()].concat())], &[], None);
     assert!(matches!(marked.output, Output::Layers(ref l) if matches!(l.first(), Some(OutputLayer::Vector(_)))), "{:?}", marked.messages);
     assert!(marked.messages.is_empty() && marked.losses.is_empty(), "a clean output, no notices: {:?}", marked.messages);
     // A GeoTIFF stays a raster, and a file that is neither still says why it can't be read.
-    let tiff = finish(&job, &[("output.tif".into(), u32_tiff([1, 2, 3, 4], None, false))], &[], None);
+    let tiff = finish(&job, &mut [("output.tif".into(), u32_tiff([1, 2, 3, 4], None, false))], &[], None);
     assert!(matches!(tiff.output, Output::Layers(ref l) if matches!(l.first(), Some(OutputLayer::Raster { .. }))));
-    let junk = finish(&job, &[("output.tif".into(), b"not a picture".to_vec())], &[], None);
+    let junk = finish(&job, &mut [("output.tif".into(), b"not a picture".to_vec())], &[], None);
     assert!(matches!(junk.output, Output::Layers(ref l) if l.is_empty()));
     assert!(junk.messages.iter().any(|m| m.starts_with("Flowpaths:")), "{:?}", junk.messages);
 }
@@ -1113,36 +1113,36 @@ fn a_vector_output_with_no_features_is_said_and_not_added_as_a_table() {
     };
     let said = ["Polygonize: the output 'PR' has no features, so no layer is added"];
     let empty = br#"{"type":"FeatureCollection","features":[]}"#;
-    let r = finish(&job, &[("output.geojson".into(), empty.to_vec())], &[], None);
+    let r = finish(&job, &mut [("output.geojson".into(), empty.to_vec())], &[], None);
     assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{:?}", r.output);
     assert_eq!(r.messages, said);
     assert!(r.losses.is_empty(), "{:?}", r.losses);
     // The same when the tool writes it into the `.tif` it was given (#2762).
     let tif = Job { outputs: vec![("output.tif".into(), "PR".into())], ..job.clone() };
-    let r = finish(&tif, &[("output.tif".into(), empty.to_vec())], &[], None);
+    let r = finish(&tif, &mut [("output.tif".into(), empty.to_vec())], &[], None);
     assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{:?}", r.output);
     assert_eq!(r.messages, said);
     // And in a `.json`, as GeoJSON.
     let json = Job { outputs: vec![("output.json".into(), "PR".into())], ..job.clone() };
-    let r = finish(&json, &[("output.json".into(), empty.to_vec())], &[], None);
+    let r = finish(&json, &mut [("output.json".into(), empty.to_vec())], &[], None);
     assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{:?}", r.output);
     assert_eq!(r.messages, said);
     // Features the reader left out (their geometry can't be read) are a loss, said as such, and
     // the output then has none that could be read.
     let unreadable =
         br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":"x"}}]}"#;
-    let r = finish(&job, &[("output.geojson".into(), unreadable.to_vec())], &[], None);
+    let r = finish(&job, &mut [("output.geojson".into(), unreadable.to_vec())], &[], None);
     assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{:?}", r.output);
     assert_eq!(r.messages, ["Polygonize: the output 'PR' has no features that could be read, so no layer is added"]);
     assert!(r.losses.iter().any(|l| l.text.starts_with("PR: 1 features had unreadable geometry")), "{:?}", r.losses);
     // Features without a geometry are still a table, said by nothing new.
     let rows = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":null}]}"#;
-    let r = finish(&job, &[("output.geojson".into(), rows.to_vec())], &[], None);
+    let r = finish(&job, &mut [("output.geojson".into(), rows.to_vec())], &[], None);
     assert!(matches!(r.output, Output::Layers(ref l) if matches!(l.first(), Some(OutputLayer::Table(_)))), "{:?}", r.output);
     assert!(r.messages.iter().all(|m| !m.contains("has no features")), "{:?}", r.messages);
     // An empty table output is a table with no rows.
     let csv = Job { outputs: vec![("output.csv".into(), "PR".into())], ..job.clone() };
-    let r = finish(&csv, &[("output.csv".into(), b"n,name\n".to_vec())], &[], None);
+    let r = finish(&csv, &mut [("output.csv".into(), b"n,name\n".to_vec())], &[], None);
     assert!(
         matches!(r.output, Output::Layers(ref l) if matches!(l.first(), Some(OutputLayer::Table(t)) if t.features.is_empty())),
         "{:?}",
@@ -1171,7 +1171,7 @@ const REPROJECTED: &[u8] = br#"{"type":"FeatureCollection","features":[
 
 /// The vector layer `job` reads back from `bytes`, with its messages and losses.
 fn reprojected(job: &Job, bytes: &[u8]) -> (Dataset, Vec<String>, Vec<LossMessage>) {
-    let r = finish(job, &[("output.geojson".into(), bytes.to_vec())], &[], None);
+    let r = finish(job, &mut [("output.geojson".into(), bytes.to_vec())], &[], None);
     let Output::Layers(mut layers) = r.output else { panic!("{:?}", r.output) };
     let Some(OutputLayer::Vector(ds)) = layers.pop() else { panic!("{layers:?}") };
     (ds, r.messages, r.losses)
@@ -1291,7 +1291,7 @@ fn features_passed_without_geometry_keep_their_code_to_the_result() {
     assert_eq!(note.loss, Some(LossCode::DroppedGeometry));
     assert!(note.text.starts_with("pts: 1 features lie outside the working coordinate system"), "{note:?}");
     job.notes.push(Note::plain("Buffer: the output name is cut"));
-    let r = finish(&job, &[], &[], None);
+    let r = finish(&job, &mut [], &[], None);
     assert_eq!(r.losses.len(), 1, "{:?}", r.losses);
     assert_eq!(r.losses[0].code, LossCode::DroppedGeometry);
     assert!(r.losses[0].text.contains("passed without geometry"), "{:?}", r.losses);
@@ -1351,45 +1351,75 @@ fn a_tool_output_with_nan_values_is_read_with_them_as_null() {
     let job = polygons_job("output.geojson");
     let said = |n: usize, what: &str| LossMessage {
         code: LossCode::DroppedValue,
-        text: format!("polys: {n} {what} the tool wrote as NaN or infinite, which JSON can't hold, read as null"),
+        text: format!(
+            "polys: {n} {what} the tool wrote as NaN or infinite, which JSON can't hold, replaced by null so the file could be read"
+        ),
     };
     // Each word the runner writes for a value that isn't a finite number: the whole output comes
     // back, that value empty, and said once with the count.
     for word in ["NaN", "inf", "-inf", "Infinity", "-Infinity"] {
-        let r = finish(&job, &[("output.geojson".into(), nan_polygons(word))], &[], None);
+        let r = finish(&job, &mut [("output.geojson".into(), nan_polygons(word))], &[], None);
         assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), None], "{word}: {:?}", r.messages);
         assert_eq!(r.losses, [said(1, "value")], "{word}");
         assert!(r.messages.is_empty(), "{word}: {:?}", r.messages);
     }
     // Two of them, one in a list.
     let two = String::from_utf8(nan_polygons("NaN")).unwrap().replace(r#""VALUE":1}"#, r#""VALUE":[inf, 1]}"#);
-    let r = finish(&job, &[("output.geojson".into(), two.into_bytes())], &[], None);
+    let r = finish(&job, &mut [("output.geojson".into(), two.into_bytes())], &[], None);
     assert_eq!(r.losses, [said(2, "values")]);
     // GeoJSON the tool wrote into the `.tif` or `.json` it was given is read the same way (#2762).
     for file in ["output.tif", "output.json"] {
-        let r = finish(&polygons_job(file), &[(file.into(), nan_polygons("NaN"))], &[], None);
+        let r = finish(&polygons_job(file), &mut [(file.into(), nan_polygons("NaN"))], &[], None);
         assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), None], "{file}: {:?}", r.messages);
         assert_eq!(r.losses, [said(1, "value")], "{file}");
     }
+    // After a byte-order mark, which the JSON reader refuses.
+    let marked = [b"\xEF\xBB\xBF".as_slice(), &nan_polygons("NaN")].concat();
+    let r = finish(&job, &mut [("output.geojson".into(), marked)], &[], None);
+    assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), None], "{:?}", r.messages);
+    assert_eq!(r.losses, [said(1, "value")]);
     // In a place, the null is the reader's to refuse: it leaves that feature out and says so, and
-    // the values read as null are counted as well.
+    // the count is of the values replaced, that one too.
     let placed = String::from_utf8(nan_polygons("4")).unwrap().replacen("[[[4,0]", "[[[NaN,0]", 1);
-    let r = finish(&job, &[("output.geojson".into(), placed.into_bytes())], &[], None);
+    let r = finish(&job, &mut [("output.geojson".into(), placed.into_bytes())], &[], None);
     assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0)], "{:?}", r.messages);
     assert_eq!(r.losses.iter().map(|l| l.code).collect::<Vec<_>>(), [LossCode::DroppedFeature, LossCode::DroppedValue], "{:?}", r.losses);
     assert_eq!(r.losses.last(), Some(&said(1, "value")));
     // A clean output says nothing; one broken otherwise still says the reader's error.
-    let r = finish(&job, &[("output.geojson".into(), nan_polygons("4"))], &[], None);
+    let r = finish(&job, &mut [("output.geojson".into(), nan_polygons("4"))], &[], None);
     assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), Some(4.0)]);
     assert!(r.losses.is_empty() && r.messages.is_empty(), "{:?} {:?}", r.losses, r.messages);
-    let r = finish(&job, &[("output.geojson".into(), nan_polygons("nan"))], &[], None);
+    // A file the reader refused as too large isn't rewritten: as `null`, `-Infinity` would make it
+    // small enough to be read. Padded to 3 bytes past 1 MiB (the limit counts in MiB).
+    let small = String::from_utf8(nan_polygons("-Infinity")).unwrap();
+    let pad = "x".repeat((1 << 20) + 3 - small.len() - r#""note":"","#.len());
+    let big = small.replacen(r#""FID":1,"#, &format!(r#""FID":1,"note":"{pad}","#), 1).into_bytes();
+    assert_eq!(big.len(), (1 << 20) + 3);
+    let limit = 1 << 20;
+    let r = rustgis_data::io::with_max_bytes(limit, || finish(&job, &mut [("output.geojson".into(), big)], &[], None));
+    assert!(values(&r).is_empty() && r.losses.is_empty(), "{:?} {:?}", r.output, r.losses);
+    assert!(r.messages.iter().any(|m| m.contains("too large")), "{:?}", r.messages);
+    let mut cut = nan_polygons("NaN");
+    cut.truncate(cut.len() - 5);
+    let r = finish(&job, &mut [("output.geojson".into(), cut)], &[], None);
+    assert!(values(&r).is_empty() && r.losses.is_empty(), "{:?} {:?}", r.output, r.losses);
+    // The first read's error, at the `NaN`, not the second's at the end.
+    assert!(r.messages.iter().any(|m| m.starts_with("polys: ") && m.contains("expected value")), "{:?}", r.messages);
+    let r = finish(&job, &mut [("output.geojson".into(), nan_polygons("nan"))], &[], None);
     assert!(values(&r).is_empty() && r.losses.is_empty(), "{:?}", r.output);
     assert!(r.messages.iter().any(|m| m.starts_with("polys: ")), "{:?}", r.messages);
 }
 
 #[test]
 fn only_bare_non_finite_values_are_read_as_null() {
-    let fixed = |json: &str| non_finite_as_null(json.as_bytes()).map(|(b, n)| (String::from_utf8(b).unwrap(), n));
+    let fixed = |json: &str| {
+        let mut bytes = json.as_bytes().to_vec();
+        let n = non_finite_as_null(&mut bytes).unwrap();
+        // Rewritten where it is, with room for no more than the bytes `null` adds.
+        assert!(bytes.capacity() <= json.len() + json.matches("NaN").count() + json.matches("inf").count(), "{json}");
+        assert!(n > 0 || bytes == json.as_bytes(), "{json}");
+        (n > 0).then(|| (String::from_utf8(bytes).unwrap(), n))
+    };
     assert_eq!(fixed(r#"{"a":NaN,"b":[inf,-inf,1],"c":-Infinity}"#), Some((r#"{"a":null,"b":[null,null,1],"c":null}"#.into(), 4)));
     // Inside strings, as names or text, escaped quotes included, they stay.
     assert_eq!(fixed(r#"{"NaN":"inf","s":"a \"NaN\" b","v":NaN}"#), Some((r#"{"NaN":"inf","s":"a \"NaN\" b","v":null}"#.into(), 1)));
@@ -1405,6 +1435,47 @@ fn only_bare_non_finite_values_are_read_as_null() {
     assert_eq!(fixed(r#"{"a":1.inf}"#), None);
     assert_eq!(fixed(r#"{"a":info}"#), None);
     assert_eq!(fixed(r#"{"a":nan}"#), None);
+    // Side by side, each a byte longer or shorter as `null`.
+    assert_eq!(fixed("[NaN,inf,-Infinity,NaN,-inf,Infinity,-NaN]"), Some(("[null,null,null,null,null,null,null]".into(), 7)));
+    // Right after another (not JSON either way), the second keeps its sign.
+    assert_eq!(fixed("[-inf-inf]"), Some(("[null-null]".into(), 2)));
     // White space around the value is kept.
     assert_eq!(fixed("{\"a\": NaN ,\n\"b\":[ inf ]}"), Some(("{\"a\": null ,\n\"b\":[ null ]}".into(), 2)));
+}
+
+/// The rewrite looks at Cancel as it goes over the file, in both its passes.
+#[test]
+fn a_rewrite_of_non_finite_values_stops_for_cancel() {
+    /// Cancelled once asked `.0` times.
+    struct CancelAfter(std::sync::atomic::AtomicUsize);
+    impl rustgis_data::progress::Probe for CancelAfter {
+        fn cancelled(&self) -> bool {
+            let left = self.0.load(std::sync::atomic::Ordering::SeqCst);
+            self.0.store(left.saturating_sub(1), std::sync::atomic::Ordering::SeqCst);
+            left == 0
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    // Two and a half MiB: looked at three times in each pass.
+    let json = format!("[{}NaN]", "1,".repeat(5 << 18));
+    let rewrite = |asked: usize| {
+        let _probe = rustgis_data::progress::install(Some(std::sync::Arc::new(CancelAfter(asked.into()))));
+        let mut bytes = json.clone().into_bytes();
+        (non_finite_as_null(&mut bytes).map_err(|e| e.to_string()), bytes == json.as_bytes())
+    };
+    assert_eq!(rewrite(0), (Err("cancelled".into()), true));
+    assert_eq!(rewrite(3).0, Err("cancelled".into()));
+    assert_eq!(rewrite(6), (Ok(1), false));
+    // Stopped at any point of the read and the rewrite, the output is said to be cancelled, not
+    // the reader's error; asked often enough, it is read.
+    let job = polygons_job("output.geojson");
+    let said = (0..64)
+        .map(|asked| {
+            let _probe = rustgis_data::progress::install(Some(std::sync::Arc::new(CancelAfter(asked.into()))));
+            finish(&job, &mut [("output.geojson".into(), nan_polygons("NaN"))], &[], None).messages
+        })
+        .collect::<Vec<_>>();
+    assert!(said.iter().all(|m| m.is_empty() || m == &["polys: cancelled"]), "{said:?}");
+    assert!(said.first().is_some_and(|m| !m.is_empty()) && said.last().is_some_and(Vec::is_empty), "{said:?}");
 }
