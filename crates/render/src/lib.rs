@@ -5925,8 +5925,9 @@ fn render_frame_attempt(
         obstacles: usize,
         fixed: usize,
         bursts: f32,
-        sprites_before: usize,
-        approx_before: (usize, usize, u32, u32, bool),
+        sprites_before: std::collections::HashSet<SpriteKey>,
+        line_samples_before: usize,
+        approx_before: u64,
     }
     let layer_pics_mode = cached.as_ref().is_some_and(|p| p.layer_pics_mode);
     let mut active_layer_pic: Option<LayerPicMark> = None;
@@ -6303,9 +6304,10 @@ fn render_frame_attempt(
                 }
                 let sprites_now = ctx.sprites.borrow().len();
                 if !shadow_left_out
-                    && approximations::stamp() == mark.approx_before
+                    && approximations::event_count() == mark.approx_before
                     && ctx.bursts.get() == mark.bursts
                     && sprites_now < MAX_SPRITES
+                    && line_samples <= max_line_samples()
                     && obstacles_before.saturating_add(label_obstacles.len()) < obstacle_check_from()
                 {
                     let cands = label_candidates.get(mark.candidates..).unwrap_or_default();
@@ -6318,7 +6320,16 @@ fn render_frame_attempt(
                             Some(px) => (px, true),
                             None => (std::sync::Arc::new(layer_pm.into_pixmap()), mark.opaque),
                         };
-                        let sprites = if sprites_now > mark.sprites_before { ctx.sprites.borrow().clone() } else { Default::default() };
+                        let sprites = if sprites_now > mark.sprites_before.len() {
+                            ctx.sprites
+                                .borrow()
+                                .iter()
+                                .filter(|(k, _)| !mark.sprites_before.contains(*k))
+                                .map(|(k, v)| (*k, v.clone()))
+                                .collect()
+                        } else {
+                            Default::default()
+                        };
                         captured_layer_pics.push(frame_cache::LayerPic {
                             key: mark.key,
                             look: mark.look,
@@ -6327,6 +6338,7 @@ fn render_frame_attempt(
                             held: false,
                             group_opacity: mark.group_opacity,
                             sprites,
+                            line_samples: line_samples.saturating_sub(mark.line_samples_before),
                             candidates: cands.to_vec(),
                             obstacles: obs.to_vec(),
                             fixed: fixed.to_vec(),
@@ -6439,6 +6451,7 @@ fn render_frame_attempt(
                 pic.held == now_held
                     && (pic.opaque || pic.group_opacity == g_op.to_bits())
                     && ctx.sprites.borrow().len().saturating_add(pic.sprites.len()) < MAX_SPRITES
+                    && line_samples.saturating_add(pic.line_samples) <= max_line_samples()
                     && obstacles_before.saturating_add(label_obstacles.len()).saturating_add(pic.obstacles.len()) < obstacle_check_from()
             })
         {
@@ -6457,6 +6470,7 @@ fn render_frame_attempt(
                     dst.entry(*k).or_insert_with(|| v.clone());
                 }
             }
+            line_samples = line_samples.saturating_add(pic.line_samples);
             label_candidates.extend(pic.candidates.iter().cloned());
             label_obstacles.extend(pic.obstacles.iter().cloned());
             fixed_labels.extend(pic.fixed.iter().cloned());
@@ -6490,6 +6504,7 @@ fn render_frame_attempt(
                     held: held.contains(&layer.id),
                     group_opacity: g_op.to_bits(),
                     sprites: Default::default(),
+                    line_samples: 0,
                     candidates: Vec::new(),
                     obstacles: Vec::new(),
                     fixed: Vec::new(),
@@ -6516,8 +6531,9 @@ fn render_frame_attempt(
                 obstacles: label_obstacles.len(),
                 fixed: fixed_labels.len(),
                 bursts: ctx.bursts.get(),
-                sprites_before: ctx.sprites.borrow().len(),
-                approx_before: approximations::stamp(),
+                sprites_before: ctx.sprites.borrow().keys().copied().collect(),
+                line_samples_before: line_samples,
+                approx_before: approximations::event_count(),
             });
         }
         pm.layer_with_id(&layer_name(layer), u64::from(layer.id));

@@ -266,9 +266,11 @@ pub(crate) struct LayerPic {
     pub held: bool,
     /// Combined parent-group opacity bits (`f32::to_bits`) when cached.
     pub group_opacity: u32,
-    /// Marker sprites added while drawing this layer (shared `Arc` pointers), restored into
+    /// Marker sprites newly added while drawing this layer (shared `Arc` pointers), restored into
     /// `ctx.sprites` on reuse so later layers see the same sprite cache and limit decisions.
     pub sprites: Sprites,
+    /// Obstacle line samples walked while drawing this layer, restored into `line_samples` on reuse.
+    pub line_samples: usize,
     pub candidates: Vec<Candidate>,
     pub obstacles: Vec<Obstacle>,
     pub fixed: Vec<PlacedLabel>,
