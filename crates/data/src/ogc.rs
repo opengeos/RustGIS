@@ -3530,8 +3530,9 @@ pub fn pageable(url: &str) -> bool {
     arcgis() || wfs() || items()
 }
 
-/// The value of a query parameter that says something: a blank one (`resultOffset=`, as the
-/// ArcGIS query form leaves most of its parameters) is the same as none, to the service too.
+/// The value of a query parameter that says something: not blank. Only the first of a repeated
+/// parameter is judged, as the ArcGIS service of #4307 reads it, so a blank one ahead of a real
+/// one counts as none (a blank `resultOffset=` is the same as none, as the query form leaves it).
 pub(crate) fn given<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     query_value(url, key).filter(|v| !v.is_empty())
 }
