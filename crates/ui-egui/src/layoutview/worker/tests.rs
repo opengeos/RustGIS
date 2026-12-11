@@ -84,7 +84,9 @@ fn a_redraw_asked_during_a_drawing_is_not_lost() {
     h.state_mut().layout.redraw();
     let first = |h: &View| h.state().layout.worker.flight.as_ref().map(|f| f.started);
     let started = first(&h);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while h.state().layout.texture.is_none() {
+        assert!(std::time::Instant::now() < end, "the page never landed");
         std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the page's thread publishes to a channel the frame polls
         h.step();
     }
@@ -147,4 +149,31 @@ fn a_thread_refused_is_said_once_and_the_page_drawn_anyway() {
     h.state_mut().layout.redraw();
     h.step();
     assert_eq!(said(&h, "no thread could be started"), 1);
+}
+
+/// A time step or a raster landing moves no revision: the copy made before would draw without it.
+#[test]
+fn a_redraw_draws_on_a_new_copy() {
+    let mut h = view(app());
+    settle(&mut h);
+    assert!(h.state().layout.worker.copy.is_some());
+    h.state_mut().layout.redraw();
+    assert!(h.state().layout.worker.copy.is_none());
+}
+
+#[test]
+fn a_copy_of_an_earlier_revision_is_not_kept() {
+    let mut h = view(app());
+    h.step();
+    h.state_mut().session.active_layout = None;
+    h.state_mut().run("layout.addElement", json!({"layout": "Page", "kind": "rectangle"})).unwrap();
+    h.state_mut().session.active_layout = None;
+    let ctx = h.ctx.clone();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while h.state().page_drawing() {
+        assert!(std::time::Instant::now() < end, "the page never landed");
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the page's thread publishes to a channel the frame polls
+        super::land(h.state_mut(), &ctx, None);
+    }
+    assert!(h.state().layout.worker.copy.is_none());
 }

@@ -3567,12 +3567,12 @@ impl RustGisApp {
         }
     }
 
-    /// The sample "World Atlas" project.
     /// Whether a layout page is being drawn on its own thread.
     pub fn page_drawing(&self) -> bool {
         self.layout.page_drawing()
     }
 
+    /// The sample "World Atlas" project.
     pub fn with_sample() -> Self {
         // Tests don't depend on the machine's time zone and locale.
         rustgis_engine::sample::apply_view(if cfg!(test) { "default" } else { i18n::AUTO }, "");
@@ -8624,7 +8624,10 @@ impl RustGisApp {
         // they are in; their errors are notices already.
         pluginstart::run_again(self, ctx);
         // A raster read in place whose overview couldn't be read is read again once its wait is over.
-        self.session.read_in_place_again();
+        if self.session.read_in_place_again() {
+            // A page drawn from a copy of the maps doesn't have the new read.
+            self.layout.redraw();
+        }
         // Rasters read in place whose pixels landed since (the browser) say what they lost.
         self.session.notice_landed_rasters();
         // A frame may not come until the user moves: look again while commands wait.
@@ -9117,8 +9120,8 @@ impl RustGisApp {
         }
         // Text typed into a layout element's field the Format pane no longer shows: after the
         // layout's window, which draws that pane beside the sheet while the layout is in it.
-        layoutview::release(self, &ctx);
         layoutview::save_drafts(self);
+        layoutview::release(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);

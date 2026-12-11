@@ -16,9 +16,6 @@ struct Job {
     dpi: f64,
     info: PageInfo,
     pictures: bool,
-    /// [`rustgis_engine::Session::opened`]: another project, other pictures.
-    opened: u64,
-    detail: f32,
     diagnostics: rustgis_engine::data::diagnostics::Capture,
     ctx: egui::Context,
     reply: mpsc::Sender<Done>,
@@ -46,7 +43,8 @@ struct Flight {
 
 #[derive(Default)]
 pub(super) struct Worker {
-    jobs: Option<mpsc::Sender<Job>>,
+    /// `None` asks the thread to forget the pictures it has decoded.
+    jobs: Option<mpsc::Sender<Option<Job>>>,
     flight: Option<Flight>,
     /// The last drawing's copy, drawn on again while the project hasn't changed: a zoom or a
     /// resize reads nothing anew.
@@ -64,20 +62,31 @@ impl Worker {
         self.flight.is_some()
     }
 
+    /// What asks for it may have changed the live layers without moving the revision (a time
+    /// step or a raster landing), so the copy goes too.
     pub(super) fn draw_again(&mut self) {
+        self.copy = None;
         if let Some(f) = &mut self.flight {
             f.again = true;
         }
     }
 
+    /// Lets go the pictures the thread has decoded, once it is done with what it draws.
+    pub(super) fn forget_pictures(&self) {
+        if let Some(jobs) = &self.jobs {
+            // A thread that ended has none left.
+            let _ = jobs.send(None);
+        }
+    }
+
     /// The thread, started on first use.
-    fn thread(&mut self) -> std::io::Result<&mpsc::Sender<Job>> {
+    fn thread(&mut self) -> std::io::Result<&mpsc::Sender<Option<Job>>> {
         #[cfg(test)]
         if self.refuse {
             return Err(std::io::Error::other("refused"));
         }
         if self.jobs.is_none() {
-            let (tx, rx) = mpsc::channel::<Job>();
+            let (tx, rx) = mpsc::channel::<Option<Job>>();
             std::thread::Builder::new().name("Layout page".into()).spawn(move || run(rx))?;
             self.jobs = Some(tx);
         }
@@ -85,20 +94,17 @@ impl Worker {
     }
 }
 
-fn run(jobs: mpsc::Receiver<Job>) {
-    let mut opened = None;
+fn run(jobs: mpsc::Receiver<Option<Job>>) {
     for job in jobs {
-        if opened.replace(job.opened).is_some_and(|before| before != job.opened) {
+        let Some(Job { layout, mut copy, dpi, info, pictures, diagnostics, ctx, reply }) = job else {
             rustgis_engine::render::forget_decoded_pictures();
-        }
-        let Job { layout, mut copy, dpi, info, pictures, detail, diagnostics, ctx, reply, .. } = job;
+            continue;
+        };
         let _diagnostics = diagnostics.enter();
         let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(test)]
             assert!(info.page_name != tests::PANIC, "a bug in drawing");
-            rustgis_engine::render::rustgis_tiles::template::with_optional_detail(Some(detail), || {
-                draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures)
-            })
+            draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures)
         }));
         let done = match drawn {
             Ok(drawn) => Done { drawn, copy: Some(copy) },
@@ -150,13 +156,11 @@ pub(super) fn start(
         dpi,
         info: info.clone(),
         pictures,
-        opened: app.session.opened,
-        detail: rustgis_engine::render::rustgis_tiles::template::detail(ctx.pixels_per_point()),
         diagnostics: app.session.diagnostics.capture(),
         ctx: ctx.clone(),
         reply,
     };
-    if jobs.send(job).is_err() {
+    if jobs.send(Some(job)).is_err() {
         // The thread ended: another is started next time.
         app.layout.worker.jobs = None;
         return false;
@@ -211,14 +215,18 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
             app.layout.key = None;
         }
     }
-    app.layout.worker.copy = copy;
+    // One of an earlier revision, or asked to be let go, is not drawn on again.
+    app.layout.worker.copy = copy.filter(|c| !flight.again && app.session.page_maps_current(c));
 }
 
-/// Once no layout is shown, lands what was being drawn and lets the copy of the maps go.
+/// Once no layout page is shown (none is open, or the Model Designer covers it), lands what was
+/// being drawn and lets go the copy of the maps and the thread's pictures.
 pub(crate) fn release(app: &mut RustGisApp, ctx: &egui::Context) {
-    if app.session.active_layout.is_none() {
+    if app.session.active_layout.is_none() || (app.mb.shown() && !super::detached(app)) {
         land(app, ctx, None);
-        app.layout.worker.copy = None;
+        if app.layout.worker.copy.take().is_some() {
+            app.layout.worker.forget_pictures();
+        }
     }
 }
 

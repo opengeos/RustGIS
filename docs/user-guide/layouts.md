@@ -1314,9 +1314,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   on its way, then draws it again as the rest lands, less often the longer the page takes to
   draw, and not during a drag. In the desktop and mobile apps the page is drawn on a thread of
   its own, on a copy of the maps: the window stays usable and shows the picture drawn before
-  until the new one is ready. A streamed layer's reads are waited for there. Each such layer
-  holds the copy's rows besides the map's own while the layout is shown. Desktop exports wait for all of it. A page that can't be drawn keeps the picture drawn before
-  and says why in Messages, once; it is drawn again when it changes or something more lands.
+  until the new one is ready. A streamed layer's reads are waited for there, and while the layout
+  is shown the copy holds its own rows of each such layer besides the map's. Desktop exports wait
+  for all of it. A page that can't be drawn keeps the picture drawn before and says why in
+  Messages, once; it is drawn again when it changes or something more lands.
 - **Rulers and guides**: rulers start on along the top and left and show millimetres from the page's corner.
   Drag out of a ruler to add a guide, drag a guide to move it, and drag it back onto a ruler to
   remove it. Guides are saved with the layout but never printed or exported. **Clear Guides**
