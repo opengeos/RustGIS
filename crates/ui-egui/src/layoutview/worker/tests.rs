@@ -259,6 +259,8 @@ fn low_memory_lets_go_the_copy_and_clears_the_drawing_under_way_where_it_lands()
     assert!(h.state().page_drawing());
     h.state_mut().layout.release_memory();
     assert!(h.state().layout.worker.flight.as_ref().is_some_and(|f| f.trimmed));
+    settle(&mut h);
+    assert!(h.state().layout.worker.copy.is_none(), "what it returned isn't kept");
 }
 
 #[test]
@@ -315,7 +317,7 @@ fn a_bug_in_a_drawing_that_ends_behind_project_backstage_is_said() {
 
 /// A view whose page is edited in the frame that starts its drawing, so the drawing is of an
 /// earlier revision whenever it ends.
-fn view_edited_once(app: RustGisApp) -> View {
+fn view_edited_once(app: RustGisApp, still_failing: bool) -> View {
     let (mut fonts, mut edited) = (false, false);
     egui_kittest::Harness::builder().with_size(vec2(1000.0, 760.0)).with_max_steps(1).build_ui_state(
         move |ui, app: &mut RustGisApp| {
@@ -327,7 +329,7 @@ fn view_edited_once(app: RustGisApp) -> View {
             super::super::show(app, ui);
             if app.page_drawing() && !edited {
                 edited = true;
-                app.layout.worker.panic = false;
+                app.layout.worker.panic = still_failing;
                 app.run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
             }
         },
@@ -339,10 +341,19 @@ fn view_edited_once(app: RustGisApp) -> View {
 fn a_bug_in_a_drawing_the_page_edited_since_is_said() {
     let mut app = app();
     app.layout.worker.panic = true;
-    let mut h = view_edited_once(app);
+    let mut h = view_edited_once(app, false);
     settle(&mut h);
     assert_eq!(said(&h, "failed unexpectedly"), 1);
     assert!(h.state().layout.texture.is_some(), "the edited page is drawn after it");
+}
+
+#[test]
+fn the_same_bug_in_a_drawing_and_the_one_after_it_is_said_once() {
+    let mut app = app();
+    app.layout.worker.panic = true;
+    let mut h = view_edited_once(app, true);
+    settle(&mut h);
+    assert_eq!(said(&h, "failed unexpectedly"), 1);
 }
 
 #[test]

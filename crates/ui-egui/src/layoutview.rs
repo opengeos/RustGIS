@@ -304,6 +304,7 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         // The pictures decoded for the project that is gone aren't kept for this one.
         rustgis_engine::render::forget_decoded_pictures();
         app.layout.worker.forget();
+        app.layout.worker.said_failures.clear();
     }
     app.layout.project = Some(opened);
     // A page view stays with its layout: one removed or renamed leaves none for a new layout
@@ -491,10 +492,8 @@ fn page_failed(
         return;
     }
     app.layout.page_wait = Some(wait);
-    if app.layout.page_error.as_deref().map(without_incident) != Some(without_incident(&failed.error)) {
-        worker::say_not_drawn(app, name, &failed.error);
-        app.layout.page_error = Some(failed.error);
-    }
+    worker::say_not_drawn(app, name, &failed.error);
+    app.layout.page_error = Some(failed.error);
 }
 
 /// `error` without the reference of the incident it names: a bug that happens again is the same
@@ -528,6 +527,9 @@ fn show_page(
     set_texture(app, ctx, &drawn.pixmap);
     app.layout.key = Some(key);
     app.layout.page_error = None;
+    if let Some(layout) = app.session.project.layouts.get(li) {
+        app.layout.worker.said_failures.remove(&layout.instance_id());
+    }
     say_frame_shadows(app, &drawn.shadows);
     say_texts(app, ctx, li, drawn.text_losses, drawn.text_note);
     if drawn.section_note != app.layout.section_warning {
