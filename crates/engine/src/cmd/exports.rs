@@ -734,7 +734,7 @@ pub(super) fn said(s: &mut Session, wrote: Wrote) -> CmdResult {
 /// then that it was written to `path`, or why not. A cancelled one says only that it was cancelled.
 pub(crate) fn drawn(
     maps: &[rustgis_map::Map],
-    mut notices: Vec<(rustgis_data::diagnostics::Severity, String)>,
+    notices: Vec<(rustgis_data::diagnostics::Severity, String)>,
     written: Result<Value, String>,
     path: String,
 ) -> Result<Wrote, String> {
@@ -759,25 +759,24 @@ pub(crate) fn drawn(
             }
         }
     }
+    // Each a loss, with its code.
+    let mut lost = rustgis_data::loss::Notes::new();
     if written.is_ok() {
-        let warn = rustgis_data::diagnostics::Severity::Warning;
+        let mut say = |text| {
+            let loss = Some(rustgis_data::loss::LossCode::DroppedGeometry);
+            lost.push(rustgis_data::loss::Note { loss, text, tally: None });
+        };
         if unplaced > 0 {
-            notices.push((
-                warn,
-                format!(
-                    "{path}: {unplaced} feature(s) have a place that can't be given in longitude/latitude, drawn without it ({})",
-                    crate::listed(&partly)
-                ),
+            say(format!(
+                "{path}: {unplaced} feature(s) have a place that can't be given in longitude/latitude, drawn without it ({})",
+                crate::listed(&partly)
             ));
         }
         if !undrawn.is_empty() {
-            notices.push((
-                warn,
-                format!(
-                    "{path}: {} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {}",
-                    undrawn.len(),
-                    crate::listed(&undrawn)
-                ),
+            say(format!(
+                "{path}: {} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {}",
+                undrawn.len(),
+                crate::listed(&undrawn)
             ));
         }
     }
@@ -845,7 +844,7 @@ pub(crate) fn drawn(
     });
     Ok(Wrote {
         answer,
-        notes: Default::default(),
+        notes: lost,
         diagnostics: notices,
         refused_notes,
         written_path,
@@ -880,7 +879,7 @@ pub(crate) fn drawn_with_notes(
         }
     }
     let mut wrote = drawn(maps, diagnostics, written, path)?;
-    wrote.notes = coded;
+    wrote.notes.extend(coded);
     Ok(wrote)
 }
 

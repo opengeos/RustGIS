@@ -488,3 +488,33 @@ fn a_raster_read_that_failed_is_said_once() {
     }
     assert_eq!(said(&s, mark, "no such overview"), 1);
 }
+
+#[test]
+fn lost_places_and_undrawn_layers_are_coded_on_the_page_and_in_an_export() {
+    use rustgis_data::loss::LossCode;
+    let cases: [(&[&str], bool, Option<&str>); 3] =
+        [(&FAR, false, Some("drawn without it")), (&NEAR, true, Some("aren't drawn")), (&NEAR, false, None)];
+    for (places, unconvertible, export_says) in cases {
+        let dir = Dir::new("coded");
+        let mut s = utm(&dir, places);
+        if unconvertible {
+            s.project.maps[0].layers[0].dataset.held_in = rustgis_data::raster::Crs::Epsg(1);
+        }
+        let lost = |s: &Session, mark: u64, part: &str| {
+            s.notices_since(mark).iter().filter(|n| n.text.contains(part) && n.loss() == Some(LossCode::DroppedGeometry)).count()
+        };
+        let mark = s.notice_mark();
+        let mut copy = s.page_maps();
+        draw(&s, &mut copy);
+        s.land_noted(&mut copy);
+        let page = usize::from(export_says.is_some());
+        assert_eq!(lost(&s, mark, "longitude/latitude"), page, "page: {places:?} {unconvertible}");
+        let path = dir.0.join("out.png");
+        let mark = s.notice_mark();
+        s.run("share.exportMap", &json!({"path": path.display().to_string(), "width": 160, "height": 100})).unwrap();
+        assert_eq!(lost(&s, mark, "out.png"), page, "export: {places:?} {unconvertible}");
+        if let Some(part) = export_says {
+            assert_eq!(lost(&s, mark, part), 1, "export: {places:?} {unconvertible}");
+        }
+    }
+}
