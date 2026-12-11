@@ -535,6 +535,14 @@ A page was drawn at a lower resolution than asked, because a page holds at most 
 
 **What to do:** Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back.
 
+### `approximated.sight-line` { #approximated.sight-line }
+
+A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.
+
+**Where you see it:** a line of sight (`analysis.lineOfSight`, Exploratory 3D Analysis in the Workflows pane) 10,000 cells of its elevation raster long or more, counted along its longer axis on the grid. The notice gives the spacing used.
+
+**What to do:** Split a long line of sight into shorter lines, each fewer than 10,000 cells of the elevation raster long.
+
 ### `approximated.style` { #approximated.style }
 
 A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.

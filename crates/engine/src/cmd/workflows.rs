@@ -2324,13 +2324,27 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
 /// split where it turns visible or hidden, with its profile. On the app's thread, so a layer read
 /// in place from a file is read from the overview it holds.
 fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
-    let dem = raster_of(s, super::imagery::raster_name(s.map(), p)?)?.held;
+    let input = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
+    let (dem, dem_name) = (input.held, input.layer_name);
     let name = out_name(p, "Line of Sight".into())?;
     let (a, b2) = (point(p, "from")?, point(p, "to")?);
     let band = band_of(p, &dem)?;
     let (seen, prof) =
         rasterops::line_of_sight(&dem, band, a, b2, f(p, "observerHeight").unwrap_or(1.7), f(p, "targetHeight").unwrap_or(0.0), 400)
             .ok_or("the observer is outside the raster or on no-data")?;
+    // The ground is read at least once a cell, up to the profile's cap: a line more cells long
+    // says how far apart its points are, since a ridge between two of them can be missed (#4248).
+    if let Some(cells) = rasterops::cells_along(&dem, a, b2).filter(|n| *n >= rasterops::MAX_PROFILE_SAMPLES as u64) {
+        let apart = prof.last().map_or(0.0, |p| p.0) / prof.len().saturating_sub(1).max(1) as f64;
+        s.notify_loss(
+            rustgis_data::loss::LossCode::ApproximatedSightLine,
+            format!(
+                "{dem_name}: the line is {cells} cells long, but Line Of Sight reads the ground at no more than {} points along it: they are {apart:.0} m apart, so a ridge narrower than that can be missed",
+                rasterops::MAX_PROFILE_SAMPLES
+            )
+            .into(),
+        );
+    }
     // Visible and hidden stretches as separate lines.
     let mut ds = Dataset::new(name, GeometryType::Polyline, vec![Field::new("visible", FieldType::Boolean)]);
     let mut run: Vec<Coord> = Vec::new();

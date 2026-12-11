@@ -10654,6 +10654,61 @@ fn shaded_relief_keeps_its_rock_on_steep_slopes() {
     assert_eq!(rocks_saved(&mut s), before, "not saved once removed");
 }
 
+/// Line Of Sight reads the ground at each cell a long line crosses, as the viewshed's rays do
+/// (#4248): on the issue's 20 km line over 10 m cells, a one-cell wall halfway hides the far end
+/// from both, and nothing is said. A line as many cells long as Line Of Sight reads points, or
+/// longer, says how far apart they are; one a cell shorter doesn't.
+#[test]
+fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let mut s = world();
+    // Rows of 10 m cells in UTM 31N, the ground at 100 m and a wall 50 m high at `wall`; the
+    // places of cells on the middle row, in longitude/latitude.
+    let add = |s: &mut Session, name: &str, (w, h): (u32, u32), wall: Option<u32>| {
+        let z = (0..w * h).map(|i| if Some(i % w) == wall { 150.0 } else { 100.0 }).collect();
+        let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let r = Raster::new(name, w, h, vec![z], gt, Crs::from_epsg(32631).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+        let at = |col: u32| {
+            let c = r
+                .transformer()
+                .to_lonlat(rustgis_geom::Coord::new(500_005.0 + 10.0 * f64::from(col), 5_450_000.0 - 10.0 * f64::from(h / 2) - 5.0))
+                .unwrap();
+            json!([c.x, c.y])
+        };
+        let ends = (at(0), at(w - 1));
+        let bytes = geotiff::write(&r, 0).unwrap();
+        crate::cmd::raster::add_raster(s, name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+        ends
+    };
+    let (eye, far) = add(&mut s, "wall", (2001, 21), Some(1005));
+    let mark = s.notice_mark();
+    let los = s.run("analysis.lineOfSight", &json!({"layer": "wall", "from": eye, "to": far, "observerHeight": 60})).unwrap();
+    assert_eq!(los["visible"], false, "{}", los["visible"]);
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
+    // The viewshed from the same eye: the far end's cell (column 2,000 of the middle row) hidden.
+    let vs =
+        s.run("analysis.viewshed", &json!({"layer": "wall", "lon": eye.get(0), "lat": eye.get(1), "height": 60, "name": "vs"})).unwrap();
+    let vs = s.map().layer(vs["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    assert_eq!(vs.bands.first().unwrap().data.get(10 * 2001 + 2000), Some(&0.0));
+    // 10,000 cells: one more point than Line Of Sight reads; 9,999: as many as it reads.
+    let (eye, far) = add(&mut s, "long", (10_001, 3), None);
+    let mark = s.notice_mark();
+    let los = s.run("analysis.lineOfSight", &json!({"layer": "long", "from": eye, "to": far, "observerHeight": 1000})).unwrap();
+    assert_eq!(los["visible"], true);
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert_eq!(
+        said,
+        [(
+            "long: the line is 10000 cells long, but Line Of Sight reads the ground at no more than 10000 points along it: they are 10 m apart, so a ridge narrower than that can be missed".to_string(),
+            Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
+        )]
+    );
+    let ends = add(&mut s, "fits", (10_000, 3), None);
+    let mark = s.notice_mark();
+    s.run("analysis.lineOfSight", &json!({"layer": "fits", "from": ends.0, "to": ends.1, "observerHeight": 1000})).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
+}
+
 /// An export draws the rock on steep slopes: a grey relief whose east half is a 63° wall turns
 /// red there with a red rock, and keeps the same pixels on the flat west half.
 #[test]
