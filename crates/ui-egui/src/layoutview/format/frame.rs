@@ -504,18 +504,20 @@ pub(super) fn frame_sections(
                             // still sit where it was typed.
                             let keys = GRID_CRS.map(|f| (li, id, Field::Own(f)));
                             crate::layoutview::save_fields(app, keys.to_vec());
-                            // The removed grid's refused text goes with it; a later grid's moves up
-                            // with that grid, to be corrected where it now is.
-                            for (k, this) in keys.iter().enumerate().skip(n) {
-                                app.layout.sent.remove(this);
-                                if let Some(mut sent) = keys.get(k + 1).and_then(|next| app.layout.sent.remove(next)) {
-                                    // Its row isn't drawn again this frame: kept by `save_drafts` all the same.
-                                    sent.drawn = true;
-                                    app.layout.sent.insert(this.clone(), sent);
+                            let off = json!({"layout": li, "kind": "grid", "frame": id, "index": n, "off": true});
+                            // Only a removal that happened moves the texts: the removed grid's
+                            // refused text goes with it, a later grid's moves up with that grid, to
+                            // be corrected where it now is. A refused one (a locked frame) moves none.
+                            if app.run("layout.addElement", off).is_ok() {
+                                for (k, this) in keys.iter().enumerate().skip(n) {
+                                    app.layout.sent.remove(this);
+                                    if let Some(mut sent) = keys.get(k + 1).and_then(|next| app.layout.sent.remove(next)) {
+                                        // Its row isn't drawn again this frame: kept by `save_drafts` all the same.
+                                        sent.drawn = true;
+                                        app.layout.sent.insert(this.clone(), sent);
+                                    }
                                 }
                             }
-                            let off = json!({"layout": li, "kind": "grid", "frame": id, "index": n, "off": true});
-                            let _ = app.run("layout.addElement", off);
                             removed = true;
                         }
                         // The grids moved up: their rows are drawn again from the next frame.
