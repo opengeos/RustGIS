@@ -953,6 +953,48 @@ fn json_not_tiff(bytes: &[u8]) -> Option<&[u8]> {
     (json.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')).then_some(json)
 }
 
+/// `json` with each bare `NaN`, `inf`, `-inf`, `Infinity` or `-Infinity` value as `null`, and how
+/// many there were; `None` when there is none (or no room for the copy). Only whole words outside
+/// strings count: a name or text that says `NaN` stays.
+fn non_finite_as_null(json: &[u8]) -> Option<(Vec<u8>, usize)> {
+    const WORDS: [&[u8]; 5] = [b"-Infinity", b"Infinity", b"-inf", b"inf", b"NaN"];
+    let (mut out, mut count, mut copied) = (Vec::new(), 0, 0);
+    let (mut in_string, mut escaped) = (false, false);
+    let mut i = 0;
+    while let Some(&b) = json.get(i) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if let Some(word) = WORDS.iter().find(|w| {
+            json.get(i..).is_some_and(|rest| rest.starts_with(w))
+                && !json.get(i + w.len()).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        }) {
+            if count == 0 {
+                out.try_reserve(json.len()).ok()?;
+            }
+            out.extend_from_slice(json.get(copied..i)?);
+            out.extend_from_slice(b"null");
+            count += 1;
+            i += word.len();
+            copied = i;
+            continue;
+        }
+        i += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    out.extend_from_slice(json.get(copied..)?);
+    Some((out, count))
+}
+
 /// A JSON object (after white space; [`json_not_tiff`] has left out a byte-order mark) whose own
 /// `type` ([`own_type`]) is one of GeoJSON's (a feature collection, a feature or a geometry),
 /// TopoJSON's or CityJSON's, which RustGIS reads as layers. Whether the document parses doesn't
@@ -1178,10 +1220,22 @@ fn load(
                 Some(rest) if file_name != original => format!("{original}{rest}"),
                 _ => text,
             };
-            let read = match (ext.as_str(), dir) {
+            let mut read = match (ext.as_str(), dir) {
                 ("shp", Some(d)) => rustgis_data::io::read_path(&d.join(file_name)),
                 _ => rustgis_data::io::read_bytes(file_name, bytes),
             };
+            // The runner writes a value that isn't a finite number (from a NaN or infinite cell) as
+            // a bare `NaN`, `inf` or `-inf`, which isn't JSON, so the whole GeoJSON failed to read
+            // (#4252). It is read again with those values empty, and that is said with the count.
+            let mut non_finite = 0;
+            if read.is_err()
+                && (ext == "geojson" || layer)
+                && let Some((json, n)) = non_finite_as_null(bytes)
+                && let Ok(again) = rustgis_data::io::read_bytes(file_name, &json)
+            {
+                read = Ok(again);
+                non_finite = n;
+            }
             match read {
                 Ok((mut ds, report)) => {
                     ds.name = layer_name.to_string();
@@ -1193,6 +1247,15 @@ fn load(
                             Some(code) => losses.push(LossMessage { code, text: note.text }),
                             None => messages.push(note.text),
                         }
+                    }
+                    if non_finite > 0 {
+                        let what = if non_finite == 1 { "value" } else { "values" };
+                        losses.push(LossMessage {
+                            code: LossCode::DroppedValue,
+                            text: format!(
+                                "{layer_name}: {non_finite} {what} the tool wrote as NaN or infinite, which GeoJSON can't hold, read as empty (null)"
+                            ),
+                        });
                     }
                     // A vector output with no features isn't a table, though none of its rows has a
                     // geometry (#4091). It isn't added as a layer either: no reader gives an empty

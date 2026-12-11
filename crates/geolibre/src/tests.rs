@@ -1312,3 +1312,87 @@ fn what_reading_a_split_colour_output_left_out_keeps_its_code() {
     assert!(messages.iter().any(|m| m == "Sharpened: a table was left out"), "{messages:?}");
     assert!(!messages.iter().any(|m| m.contains("rounded")), "{messages:?}");
 }
+
+/// A Raster To Vector Polygons run, with its output read back in longitude/latitude.
+fn polygons_job(file: &str) -> Job {
+    Job {
+        tool: "raster_to_vector_polygons".into(),
+        name: "Raster To Vector Polygons".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![(file.into(), "polys".into())],
+        crs: Crs::LonLat,
+        notes: Vec::new(),
+    }
+}
+
+/// Four squares as the runner (1.8.3) writes them from a raster with a NaN cell (#4252): the
+/// fourth one's value is a bare `NaN`, which isn't JSON, or the word given as `fourth`.
+fn nan_polygons(fourth: &str) -> Vec<u8> {
+    let square = |fid: usize, value: &str| {
+        let x = fid as f64;
+        format!(
+            r#"{{"type":"Feature","properties":{{"FID":{fid},"VALUE":{value}}},"geometry":{{"type":"Polygon","coordinates":[[[{x},0],[{e},0],[{e},1],[{x},1],[{x},0]]]}}}}"#,
+            e = x + 1.0
+        )
+    };
+    let features = [square(1, "1"), square(2, "2"), square(3, "3"), square(4, fourth)].join(",");
+    format!(r#"{{"type":"FeatureCollection","features":[{features}]}}"#).into_bytes()
+}
+
+#[test]
+fn a_tool_output_with_nan_values_is_read_with_them_as_null() {
+    let values = |r: &ToolResult| {
+        let Output::Layers(layers) = &r.output else { return Vec::new() };
+        let Some(OutputLayer::Vector(ds)) = layers.first() else { return Vec::new() };
+        let i = ds.fields.iter().position(|f| f.name == "VALUE");
+        ds.features.iter().map(|f| i.and_then(|i| f.attrs.get(i)).and_then(|v| v.as_f64())).collect::<Vec<_>>()
+    };
+    let job = polygons_job("output.geojson");
+    let said = |n: usize, what: &str| LossMessage {
+        code: LossCode::DroppedValue,
+        text: format!("polys: {n} {what} the tool wrote as NaN or infinite, which GeoJSON can't hold, read as empty (null)"),
+    };
+    // Each word the runner writes for a value that isn't a finite number: the whole output comes
+    // back, that value empty, and said once with the count.
+    for word in ["NaN", "inf", "-inf", "Infinity", "-Infinity"] {
+        let r = finish(&job, &[("output.geojson".into(), nan_polygons(word))], &[], None);
+        assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), None], "{word}: {:?}", r.messages);
+        assert_eq!(r.losses, [said(1, "value")], "{word}");
+        assert!(r.messages.is_empty(), "{word}: {:?}", r.messages);
+    }
+    // Two of them, one in a list.
+    let two = String::from_utf8(nan_polygons("NaN")).unwrap().replace(r#""VALUE":1}"#, r#""VALUE":[inf, 1]}"#);
+    let r = finish(&job, &[("output.geojson".into(), two.into_bytes())], &[], None);
+    assert_eq!(r.losses, [said(2, "values")]);
+    // GeoJSON the tool wrote into the `.tif` it was given is read the same way (#2762).
+    let tif = polygons_job("output.tif");
+    let r = finish(&tif, &[("output.tif".into(), nan_polygons("NaN"))], &[], None);
+    assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), None], "{:?}", r.messages);
+    assert_eq!(r.losses, [said(1, "value")]);
+    // A clean output says nothing; one broken otherwise still says the reader's error.
+    let r = finish(&job, &[("output.geojson".into(), nan_polygons("4"))], &[], None);
+    assert_eq!(values(&r), [Some(1.0), Some(2.0), Some(3.0), Some(4.0)]);
+    assert!(r.losses.is_empty() && r.messages.is_empty(), "{:?} {:?}", r.losses, r.messages);
+    let r = finish(&job, &[("output.geojson".into(), nan_polygons("nan"))], &[], None);
+    assert!(values(&r).is_empty() && r.losses.is_empty(), "{:?}", r.output);
+    assert!(r.messages.iter().any(|m| m.starts_with("polys: ")), "{:?}", r.messages);
+}
+
+#[test]
+fn only_bare_non_finite_values_are_read_as_null() {
+    let fixed = |json: &str| non_finite_as_null(json.as_bytes()).map(|(b, n)| (String::from_utf8(b).unwrap(), n));
+    assert_eq!(fixed(r#"{"a":NaN,"b":[inf,-inf,1],"c":-Infinity}"#), Some((r#"{"a":null,"b":[null,null,1],"c":null}"#.into(), 4)));
+    // Inside strings, as names or text, escaped quotes included, they stay.
+    assert_eq!(fixed(r#"{"NaN":"inf","s":"a \"NaN\" b","v":NaN}"#), Some((r#"{"NaN":"inf","s":"a \"NaN\" b","v":null}"#.into(), 1)));
+    // Text that looks like a value list, or goes on past an escaped quote, is still text.
+    assert_eq!(fixed(r#"{"s":"a, NaN","t":"[inf"}"#), None);
+    assert_eq!(fixed(r#"{"s":"q\", NaN"}"#), None);
+    // Whole words only: none of these is a bare non-finite value.
+    assert_eq!(fixed(r#"{"a":"x","b":1,"c":null,"d":true}"#), None);
+    assert_eq!(fixed(r#"{"a":NaNa}"#), None);
+    assert_eq!(fixed(r#"{"a":info}"#), None);
+    assert_eq!(fixed(r#"{"a":nan}"#), None);
+    // White space around the value is kept.
+    assert_eq!(fixed("{\"a\": NaN ,\n\"b\":[ inf ]}"), Some(("{\"a\": null ,\n\"b\":[ null ]}".into(), 2)));
+}
