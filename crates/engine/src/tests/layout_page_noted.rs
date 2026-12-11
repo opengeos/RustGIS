@@ -431,8 +431,7 @@ fn reading(s: &mut Session) -> rustgis_map::raster::InPlaceRead {
     rustgis_map::raster::set_in_place_reader(move |_, done| *keep.lock().unwrap() = Some(done));
     let layer = rustgis_map::raster::RasterLayer::opening_in_place("https://page-landed.invalid/scene.tif");
     s.map_mut().add_raster("Scene".to_string(), layer);
-    let done = held.lock().unwrap().take().unwrap();
-    done
+    held.lock().unwrap().take().unwrap()
 }
 
 #[test]
