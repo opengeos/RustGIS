@@ -7352,7 +7352,7 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     Ok(ToolResult { losses, output: Output::Layer(out), messages })
 }
 
-/// Whether a feature of Summarize Within's summary layer is a point, or several.
+/// Whether a feature of Summarize Within's point layer is a point, or several (a multipoint).
 fn is_points(g: &Geometry) -> bool {
     matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_))
 }
