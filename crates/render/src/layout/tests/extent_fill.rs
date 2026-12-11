@@ -103,3 +103,34 @@ fn a_later_fill_hides_no_earlier_outline() {
     let (r, _, b) = rgb(&pm, 600, 650);
     assert!(r > 200 && b < 80, "{r} {b}");
 }
+
+/// An opaque fill over the whole frame leaves its map's credit to be read.
+#[test]
+fn a_fill_hides_no_credit() {
+    let map = Map::new("overview");
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(0.0, 0.0), 1e8, 0.0, 0.0);
+    let view = View { width: 300.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
+    let ring: Vec<_> = [(-170.0, -80.0), (170.0, -80.0), (170.0, 80.0), (-170.0, 80.0), (-170.0, -80.0)]
+        .into_iter()
+        .map(|(lon, lat)| Some(Coord::new(lon, lat)))
+        .collect();
+    let img = crate::Rendered {
+        pixmap: Pixmap::new(300, 200).unwrap(),
+        labels: Vec::new(),
+        unplaced: Vec::new(),
+        attribution: vec!["© OpenStreetMap contributors".to_string()],
+        tiles_pending: false,
+        data_pending: false,
+        tile_errors: Vec::new(),
+        absent: Vec::new(),
+        partial: Vec::new(),
+        pending_in_place: Vec::new(),
+        recorded: None,
+        label_layers: Default::default(),
+    };
+    let fills = [(ring.as_slice(), false, Rgba::rgb(0, 0, 255))];
+    let framed = finish_frame(img, &map, 1.0, None, &[], Some((&view, &fills)), None).0;
+    let pm = framed.pixmap();
+    assert_eq!(pm.pixel(150, 100).unwrap().blue(), 255, "the frame is filled");
+    assert!(pm.pixels().iter().any(|p| p.red() > 0), "the credit is drawn over the fill");
+}

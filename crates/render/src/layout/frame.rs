@@ -17,6 +17,10 @@ pub fn frame_map(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: f64, ppp
     }
 }
 
+/// An extent indicator's fill on a frame (#4019): its ring, whether that was read on a globe, and
+/// the colour.
+pub(super) type ExtentFill<'a> = (&'a [Option<Coord>], bool, Rgba);
+
 /// What a page draws over a map frame's map, under its attribution.
 #[derive(Clone, Copy, Default)]
 pub(super) struct FrameOver<'a> {
@@ -24,6 +28,8 @@ pub(super) struct FrameOver<'a> {
     pub(super) grid: Option<(&'a Grid, bool)>,
     /// The section lines drawn, each with its ends ([`section_ends`]).
     pub(super) sections: &'a [(&'a Section, SectionEnds)],
+    /// Its extent indicators' fills, over the grid and sections.
+    pub(super) fills: &'a [ExtentFill<'a>],
     /// The frame's shape, which the attribution stays inside; none for its whole box.
     pub(super) shape: Option<&'a FrameShape>,
 }
@@ -58,7 +64,7 @@ pub(super) fn frame_canvas(
     }
     *pending |= img.tiles_pending || img.data_pending || shadows;
     let grid = over.grid.map(|(g, comma)| (&*map, view, g, comma));
-    let (canvas, cut_here) = finish_frame(img, map, view.pixels_per_point, grid, over.sections, over.shape);
+    let (canvas, cut_here) = finish_frame(img, map, view.pixels_per_point, grid, over.sections, Some((view, over.fills)), over.shape);
     *cut |= cut_here;
     Ok(Some(canvas))
 }
@@ -73,12 +79,12 @@ pub fn frame_map_preview(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: 
 /// Map preview during a layout pan, using the same expression context as its page.
 pub fn frame_map_preview_with(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: f64, ppp: f64, env: &Env) -> Option<Pixmap> {
     let view = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
-    crate::render_offscreen_with(map, &view, env).map(|img| finish_frame(img, map, ppp, None, &[], None).0.into_pixmap())
+    crate::render_offscreen_with(map, &view, env).map(|img| finish_frame(img, map, ppp, None, &[], None, None).0.into_pixmap())
 }
 
 /// A rendered frame map with its labels, its `grid` (drawn on `map` in `view`, with a decimal
-/// comma or not), its section lines and its attribution drawn on it: on its recording when it was
-/// recorded, else on its pixels. The attribution keeps clear of the grid's labels and the sections'
+/// comma or not), its section lines, its extent indicators' `fills` and its attribution drawn on
+/// it: on its recording when it was recorded, else on its pixels. The attribution keeps clear of the grid's labels and the sections'
 /// names. Also whether the attribution doesn't fit in the frame, so that its ends are cut off.
 pub(super) fn finish_frame(
     img: crate::Rendered,
@@ -86,6 +92,7 @@ pub(super) fn finish_frame(
     ppp: f64,
     grid: Option<(&Map, &View, &Grid, bool)>,
     sections: &[(&Section, SectionEnds)],
+    fills: Option<(&View, &[ExtentFill])>,
     shape: Option<&FrameShape>,
 ) -> (Canvas, bool) {
     let crate::Rendered { pixmap, recorded, mut labels, mut unplaced, mut label_layers, attribution, .. } = img;
@@ -107,6 +114,12 @@ pub(super) fn finish_frame(
     pm.layer((!sections.is_empty()).then_some("Section lines"));
     kept_clear.extend(draw_sections(&mut pm, sections, ppp));
     pm.layer(None);
+    // Before the attribution, so an opaque fill hides no credit.
+    if let Some((view, fills)) = fills {
+        for &(ring, from_globe, fill) in fills {
+            fill_outline(&mut pm, map, view, ring, from_globe, fill);
+        }
+    }
     let (w, h) = (pm.width() as f32 / ppp as f32, pm.height() as f32 / ppp as f32);
     let credits = crate::attribution_text(&attribution);
     let tw = credits.as_ref().map(|(_, tw, _)| *tw);

@@ -6964,7 +6964,7 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
         recorded: None,
         label_layers: Default::default(),
     };
-    let framed = finish_frame(img, &map, ppp, Some((&map, &view, &all, false)), &[], None).0;
+    let framed = finish_frame(img, &map, ppp, Some((&map, &view, &all, false)), &[], None, None).0;
     let (a, b) = (labels_pm.pixmap(), framed.pixmap());
     assert_ne!(a.data(), b.data(), "the credit is drawn");
     for (_, [x0, y0, x1, y1]) in &labels {
@@ -7030,7 +7030,7 @@ fn a_map_label_under_a_grid_label_is_left_out() {
                 recorded: None,
                 label_layers: layers,
             };
-            finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, g, false)), &[], None).0.into_pixmap()
+            finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, g, false)), &[], None, None).0.into_pixmap()
         };
     let finished = |labels, unplaced, grid: Option<&Grid>| finished_with(labels, unplaced, Default::default(), grid);
     let over = label("Trinidad and Tobago", (x0 + x1) / 2.0, (y0 + y1) / 2.0);
@@ -7111,7 +7111,7 @@ fn a_text_graphic_in_a_tilted_frame_is_drawn_over_a_grid_label() {
                 );
             }
         }
-        let over = FrameOver { grid: Some((&grid, false)), sections: &[], shape: None };
+        let over = FrameOver { grid: Some((&grid, false)), sections: &[], fills: &[], shape: None };
         let canvas = frame_canvas(&mut m, &view, false, (&mut false, &mut false), over, &mut None, &Env::default()).unwrap().unwrap();
         canvas.pixmap().clone()
     };
@@ -7138,7 +7138,7 @@ fn credit_pixels((w, h): (f32, f32), credit: &str, shape: &FrameShape) -> Vec<(u
         recorded: None,
         label_layers: Default::default(),
     };
-    let framed = finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], Some(shape)).0;
+    let framed = finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], None, Some(shape)).0;
     let pm = framed.pixmap();
     let mut mask = Mask::new(pm.width(), pm.height()).unwrap();
     let path = shape_path(shape, Rect::from_xywh(0.0, 0.0, w * ppp, h * ppp).unwrap()).unwrap();
@@ -7265,7 +7265,7 @@ fn credit_is_cut((w, h): (f32, f32), credit: &[String], shape: Option<&FrameShap
         recorded: None,
         label_layers: Default::default(),
     };
-    finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], shape).1
+    finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], None, shape).1
 }
 
 /// A frame says its credit is cut off exactly when no place in it holds all of it (#3474): a
