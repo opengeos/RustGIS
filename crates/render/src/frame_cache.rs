@@ -1685,4 +1685,22 @@ mod tests {
         assert_eq!(draw(&mut map, &view), Some(0));
         assert_eq!(REUSED_LAYERS.get(), 0, "non-normal blend must disable per-layer SourceOver cache");
     }
+
+    #[test]
+    fn swiped_layer_is_not_cached_unmasked_on_three_layer_map() {
+        let (mut map, view, below, above) = map();
+        let mut mid = Dataset::new("mid_pts", GeometryType::Point, Vec::new());
+        mid.push(Some(Geometry::Point(rustgis_geom::lonlat_to_merc(Coord::new(0.02, 0.02)))), Vec::new());
+        let _mid_id = map.add_dataset(mid);
+        // Masked/swiped maps bypass `frame_cache` via `keeps_pictures`, and `draw` verifies pixel parity.
+        let unswiped = render(&mut map, &view).expect("unswiped");
+        map.swipe = Some((below, 0.5));
+        draw(&mut map, &view);
+        let swiped = render(&mut map, &view).expect("swiped");
+        assert_ne!(swiped.pixmap.data(), unswiped.pixmap.data());
+        if let Some(l) = map.layer_mut(above) {
+            l.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(200, 40, 40), ..l.symbol(0) });
+        }
+        draw(&mut map, &view);
+    }
 }

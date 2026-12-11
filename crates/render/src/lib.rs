@@ -1062,6 +1062,11 @@ fn draw_aggregate(
     }
 }
 
+thread_local! {
+    /// Sprite keys looked up or inserted while drawing the current per-layer picture.
+    static SPRITES_USED: std::cell::RefCell<Option<std::collections::HashSet<SpriteKey>>> = const { std::cell::RefCell::new(None) };
+}
+
 struct Ctx<'a> {
     view: &'a View,
     ppp: f32,
@@ -1576,6 +1581,11 @@ impl Ctx<'_> {
             sprites.insert(key, sprite);
         }
         if let Some(Some(sprite)) = sprites.get(&key) {
+            SPRITES_USED.with_borrow_mut(|u| {
+                if let Some(set) = u.as_mut() {
+                    set.insert(key);
+                }
+            });
             if let Some(ch) = sprite.missing {
                 approximations::missing_glyphs([ch]);
             }
@@ -5925,10 +5935,16 @@ fn render_frame_attempt(
         obstacles: usize,
         fixed: usize,
         bursts: f32,
-        sprites_before: std::collections::HashSet<SpriteKey>,
         line_samples_before: usize,
         approx_before: u64,
     }
+    struct SpritesUsedGuard;
+    impl Drop for SpritesUsedGuard {
+        fn drop(&mut self) {
+            SPRITES_USED.with_borrow_mut(Option::take);
+        }
+    }
+    let _sprites_used_guard = SpritesUsedGuard;
     let layer_pics_mode = cached.as_ref().is_some_and(|p| p.layer_pics_mode);
     let mut active_layer_pic: Option<LayerPicMark> = None;
     let mut captured_layer_pics: Vec<frame_cache::LayerPic> = Vec::new();
@@ -6302,6 +6318,7 @@ fn render_frame_attempt(
                 } else {
                     pm.draw_pixmap(0, 0, layer_pm.pixmap().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
                 }
+                let used_keys = SPRITES_USED.with_borrow_mut(Option::take).unwrap_or_default();
                 let sprites_now = ctx.sprites.borrow().len();
                 if !shadow_left_out
                     && approximations::event_count() == mark.approx_before
@@ -6320,15 +6337,11 @@ fn render_frame_attempt(
                             Some(px) => (px, true),
                             None => (std::sync::Arc::new(layer_pm.into_pixmap()), mark.opaque),
                         };
-                        let sprites = if sprites_now > mark.sprites_before.len() {
-                            ctx.sprites
-                                .borrow()
-                                .iter()
-                                .filter(|(k, _)| !mark.sprites_before.contains(*k))
-                                .map(|(k, v)| (*k, v.clone()))
-                                .collect()
-                        } else {
+                        let sprites = if used_keys.is_empty() {
                             Default::default()
+                        } else {
+                            let all = ctx.sprites.borrow();
+                            used_keys.into_iter().filter_map(|k| all.get(&k).map(|v| (k, v.clone()))).collect()
                         };
                         captured_layer_pics.push(frame_cache::LayerPic {
                             key: mark.key,
@@ -6446,9 +6459,11 @@ fn render_frame_attempt(
         if layer_pics_mode
             && let Some(pic) = cached.as_mut().and_then(|p| p.layer_pics.get_mut(at)).and_then(Option::take).filter(|pic| {
                 let lid = map.layers.get(li).map(|l| l.id);
+                let masked = lid.is_some_and(|id| masks.iter().any(|(mid, _)| *mid == id));
                 let now_held = lid.is_some_and(|id| held.contains(&id));
                 let g_op = lid.and_then(|id| group_opacity.get(&id).copied()).unwrap_or(1.0);
-                pic.held == now_held
+                !masked
+                    && pic.held == now_held
                     && (pic.opaque || pic.group_opacity == g_op.to_bits())
                     && ctx.sprites.borrow().len().saturating_add(pic.sprites.len()) < MAX_SPRITES
                     && line_samples.saturating_add(pic.line_samples) <= max_line_samples()
@@ -6513,12 +6528,14 @@ fn render_frame_attempt(
             continue;
         }
         if layer_pics_mode
+            && !masks.iter().any(|(id, _)| *id == layer.id)
             && let Some((key, look)) = cached.as_ref().and_then(|p| p.layer_look(at))
             && let Some(fresh) = Canvas::new(w, h)
         {
             let main_pm = std::mem::replace(&mut pm, fresh);
             let opacity = (layer.opacity() * g_op).clamp(0.0, 1.0);
             let opaque = opacity >= 1.0 && layer.selection.is_empty() && !layer.graphics && layer.extrusion.is_none();
+            SPRITES_USED.with_borrow_mut(|u| *u = Some(Default::default()));
             active_layer_pic = Some(LayerPicMark {
                 key,
                 look,
@@ -6531,7 +6548,6 @@ fn render_frame_attempt(
                 obstacles: label_obstacles.len(),
                 fixed: fixed_labels.len(),
                 bursts: ctx.bursts.get(),
-                sprites_before: ctx.sprites.borrow().keys().copied().collect(),
                 line_samples_before: line_samples,
                 approx_before: approximations::event_count(),
             });
