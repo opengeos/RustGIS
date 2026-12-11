@@ -394,6 +394,8 @@ fn places_a_copys_drawing_couldnt_give_are_said_once() {
         }
         let part = "can't be given in longitude/latitude";
         assert_eq!(said(&s, mark, part), times, "places: {places:?}");
+        let lost = Some(rustgis_data::loss::LossCode::DroppedGeometry);
+        assert_eq!(s.notices_since(mark).iter().filter(|n| n.loss() == lost).count(), times, "places: {places:?}");
         let mut next = s.page_maps();
         draw(&s, &mut next);
         s.land_noted(&mut next);

@@ -4115,7 +4115,7 @@ impl Session {
                 "{features} feature(s) have a place that can't be given in longitude/latitude: the map and the globe draw them without it, and labels' lines, block diagrams and terrain water leave them out ({})",
                 listed(&partly)
             );
-            self.notice(text, rustgis_data::diagnostics::Severity::Warning);
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedGeometry, text.into());
         }
         if !undrawn.is_empty() {
             let text = format!(
@@ -4123,7 +4123,7 @@ impl Session {
                 undrawn.len(),
                 listed(&undrawn)
             );
-            self.notice(text, rustgis_data::diagnostics::Severity::Warning);
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedGeometry, text.into());
         }
     }
 
