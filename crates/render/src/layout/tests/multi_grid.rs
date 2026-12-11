@@ -54,3 +54,34 @@ fn an_outside_grid_keeps_its_labels_beside_an_inside_one() {
     assert_eq!(off_frame(&one), 0);
     assert!(off_frame(&both) > 0);
 }
+
+/// One grid's wide halo never covers another's letters, whatever the order they are drawn in: every
+/// halo goes before any letters (#4019). A frame as short as a few label heights makes a top label's
+/// halo reach the bottom one.
+#[test]
+fn a_later_grids_halo_leaves_an_earlier_grids_letters() {
+    let on = |edge: &str| {
+        let mut e = serde_json::json!({"top": false, "bottom": false, "left": false, "right": false});
+        e[edge] = true.into();
+        e
+    };
+    let bottom = serde_json::json!({"step": 20.0, "color": CLEAR, "edges": on("bottom"), "label_position": "inside"});
+    let mut top = serde_json::json!({"step": 20.0, "color": CLEAR, "edges": on("top"), "label_position": "inside"});
+    top["halo"] = serde_json::json!({"on": true, "color": [255, 255, 255, 255], "width": 10.0});
+    let wide = |grids: &[serde_json::Value]| {
+        let mut l = Layout::new("L", 100.0, 40.0);
+        let mut kind = serde_json::json!({"MapFrame": {"map": "m", "center": Coord::new(0.0, 0.0), "scale": 1e8, "border_width": 0}});
+        kind["MapFrame"]["grid"] = grids[0].clone();
+        kind["MapFrame"]["grids"] = serde_json::Value::from(grids[1..].to_vec());
+        l.add("Frame", (10.0, 10.0, 80.0, 6.0), serde_json::from_value(kind).unwrap());
+        render(&l, &mut [Map::new("m")], 254.0, &PageInfo::default()).unwrap()
+    };
+    // The bottom 20 pixels of the frame, where only the first grid's letters are.
+    let ink = |pm: &Pixmap| (100..900).map(|x| (150..160).filter(|&y| rgb(pm, x, y).0 < 90).count()).sum::<usize>();
+    let alone = ink(&wide(std::slice::from_ref(&bottom)));
+    assert!(alone > 0, "the bottom labels are drawn");
+    // (A pixel or two may differ where a letter blends with the halo drawn first; a halo drawn
+    // over them leaves none.)
+    let both = ink(&wide(&[bottom, top]));
+    assert!(both >= alone - alone / 20, "{both} of {alone} dark pixels are left");
+}

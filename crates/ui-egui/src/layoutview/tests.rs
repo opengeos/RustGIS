@@ -5709,6 +5709,43 @@ fn several_grids_are_set_in_the_format_pane() {
     assert_eq!(steps(h.state()), [(0.0, false)]);
 }
 
+/// A coordinate system the command refused stays with its grid, to be corrected, when an earlier
+/// grid is removed (#4019).
+#[test]
+fn removing_a_grid_keeps_a_refused_coordinate_system_for_the_next() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Grids"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].first_frame().unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"type": "measured", "step": 1000}})).unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"index": 1, "type": "measured", "step": 500}})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 2400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().focus();
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().type_text("not a coordinate system");
+    h.run_steps(3);
+    h.get_by_label("Remove Grid 1").click();
+    h.run_steps(5);
+    let shown = h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").next().unwrap().value();
+    assert_eq!(shown.as_deref(), Some("not a coordinate system"));
+}
+
 /// A coordinate system being typed goes to its own grid when another one is removed (#4019).
 #[test]
 fn removing_a_grid_keeps_what_is_typed_for_another() {

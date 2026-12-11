@@ -2918,6 +2918,9 @@ fn a_frames_grids_are_repaired_on_load() {
         let repairs = frame(kind).clamp();
         assert_eq!((repairs.elements_adjusted, repairs.halos_unread), (0, 1), "{kind}");
     }
+    // Two damaged halos in one frame are one element, as the notice counts elements.
+    let two = r#""grid":{"color":[0,0,0,255],"halo":5},"grids":[{"color":[0,0,0,255],"halo":5}]"#;
+    assert_eq!(frame(two).clamp().halos_unread, 1);
     let mut l = frame(r#""grids":[{"color":[0,0,0,255],"step":7},{"color":[0,0,0,255],"step":3}]"#);
     l.clamp();
     let ElementKind::MapFrame { grid, grids, .. } = &l.elements[0].kind else { panic!("a frame") };

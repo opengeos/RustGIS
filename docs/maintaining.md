@@ -474,7 +474,8 @@ Projects with a map frame holding more than one grid (`grids`, written only then
 `layout-multi-grid`, so an older reader refuses them instead of drawing the first alone and saving
 the others away (#4019). A saved `layout.addElement` for a grid, and a saved `layout.update` with a
 `"grid"` object, require it when they give `index` (`null` doesn't); a saved `layout.import` or
-`report.existingTemplate` requires it when the layout text it carries inline holds `"grids"`.
+`report.existingTemplate` requires it when the layout text it carries inline has a map frame with a
+non-empty `"grids"` array, even one holding a single grid (an empty array doesn't).
 
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the

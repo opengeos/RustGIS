@@ -858,6 +858,8 @@ impl Layout {
                         if first.is_none() && !rest.is_empty() {
                             *first = Some(rest.remove(0));
                         }
+                        // A frame counts once for its halos, whichever of its grids had a damaged one.
+                        let mut halo_damaged = false;
                         for (g, b) in grid.iter_mut().chain(grids).zip(first.iter_mut().chain(rest)) {
                             // A graticule's step in degrees, a measured grid's in its system's units.
                             let step = finite_or(g.step, 0.0);
@@ -891,10 +893,11 @@ impl Layout {
                             }
                             g.width = finite_or(g.width, grid_width()).clamp(0.0, MAX_GRID_WIDTH);
                             g.label_size = layout_text_in_range(g.label_size, GRID_LABEL_PT);
-                            halos_unread = halos_unread.saturating_add(usize::from(std::mem::take(&mut g.halo.damaged)));
+                            halo_damaged |= std::mem::take(&mut g.halo.damaged);
                             // (Counted and said as a halo: not an adjusted element too.)
                             b.halo.damaged = false;
                         }
+                        halos_unread = halos_unread.saturating_add(usize::from(halo_damaged));
                     }
                     cut |= Section::clamp_all(sections);
                 }

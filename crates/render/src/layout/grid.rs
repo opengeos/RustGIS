@@ -291,9 +291,12 @@ impl GridPlan {
         }
     }
 
-    /// Draws on `pm` the MGRS square names and the labels inside the frame, in that order.
-    pub(super) fn paint_text(&self, pm: &mut Canvas) {
-        for pass in self.passes() {
+    /// Draws on `pm` the MGRS square names and the labels inside the frame, in that order: the halos
+    /// of the grid's own when `halos`, else the letters (with the usual border). Frames with
+    /// several grids run `true` for every grid before `false` for any, so a later grid's wide halo
+    /// never covers an earlier grid's letters.
+    pub(super) fn paint_text(&self, pm: &mut Canvas, halos: bool) {
+        for pass in self.passes_of(halos) {
             for (s, x, y) in &self.squares {
                 grid_text(pm, s, (x * self.ppp, y * self.ppp), self.mgrs_px, true, pass);
             }
@@ -306,12 +309,13 @@ impl GridPlan {
     }
 
     /// Draws labels that go outside the frame on the page's canvas, where the frame's top left is
-    /// at `origin`, each `push` pixels further out, past the frame's border.
-    pub(super) fn paint_outside(&self, pm: &mut Canvas, origin: (f32, f32), push: f32) {
+    /// at `origin`, each `push` pixels further out, past the frame's border; the halos of the grid's
+    /// own when `halos`, else the letters (as [`GridPlan::paint_text`]).
+    pub(super) fn paint_outside(&self, pm: &mut Canvas, origin: (f32, f32), push: f32, halos: bool) {
         if !self.outside {
             return;
         }
-        for pass in self.passes() {
+        for pass in self.passes_of(halos) {
             for l in &self.labels {
                 self.paint_label(pm, l, l.placed(origin, push), pass);
             }
@@ -348,6 +352,11 @@ impl GridPlan {
             None => vec![LabelPass::Usual],
             Some(own) => own.map(|h| LabelPass::Halo(h, self.ppp)).into_iter().chain([LabelPass::Letters]).collect(),
         }
+    }
+
+    /// The halo passes of [`GridPlan::passes`] when `halos`, else the others.
+    fn passes_of(&self, halos: bool) -> Vec<LabelPass> {
+        self.passes().into_iter().filter(|p| matches!(p, LabelPass::Halo(..)) == halos).collect()
     }
 
     fn paint_label(&self, pm: &mut Canvas, l: &PlannedLabel, (cx, cy): (f32, f32), pass: LabelPass) {
@@ -407,7 +416,8 @@ pub(super) fn draw_grid(pm: &mut Canvas, map: &Map, view: &View, g: &Grid, comma
     let size = (pm.width() as f32, pm.height() as f32);
     plan_grid(size, map, view, g, comma, &mut Taken::default()).map_or_else(Vec::new, |plan| {
         plan.paint_lines(pm);
-        plan.paint_text(pm);
+        plan.paint_text(pm, true);
+        plan.paint_text(pm, false);
         plan.boxes()
     })
 }

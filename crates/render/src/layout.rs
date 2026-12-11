@@ -1001,13 +1001,14 @@ fn draw_page(
                 }
                 // Grid labels outside the frame go on the page, past its border (#3847).
                 let mut taken = Taken::default();
+                let push = if border_color.0[3] > 0 { (border_width.max(0.0) * ppp / 2.0) as f32 } else { 0.0 };
+                let mut outside_plans = Vec::new();
                 for g in grids.iter().filter(|g| g.labels_outside()) {
                     if let Some(map) = maps.get(mi)
                         && let size = ((fw * ppp) as f32, (fh * ppp) as f32)
                         && let Some(plan) =
                             plan_grid(size, map, &View { pixels_per_point: ppp, ..view }, g, layout.decimal_comma, &mut taken)
                     {
-                        let push = if border_color.0[3] > 0 { (border_width.max(0.0) * ppp / 2.0) as f32 } else { 0.0 };
                         // The frame's top left on the page's pixels (`x0` and `y0` are on this canvas,
                         // which holds a part of the page that starts at `bounds`).
                         let at = (x0 + bounds.x() as f32, y0 + bounds.y() as f32);
@@ -1023,8 +1024,12 @@ fn draw_page(
                                 notice_cut(&layout.name)
                             ));
                         }
-                        plan.paint_outside(&mut pm, (x0, y0), push);
+                        outside_plans.push(plan);
                     }
+                }
+                // Every grid's own halo before any grid's letters, as inside the frame.
+                for halos in [true, false] {
+                    outside_plans.iter().for_each(|p| p.paint_outside(&mut pm, (x0, y0), push, halos));
                 }
             }
             ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo } => {

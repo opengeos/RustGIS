@@ -120,7 +120,10 @@ pub(super) fn finish_frame(
     pm.layer(grids.is_some().then_some("Grid"));
     // Every grid's lines before any one's labels, so a later grid's lines cross none of them.
     plans.iter().for_each(|p| p.paint_lines(&mut pm));
-    plans.iter().for_each(|p| p.paint_text(&mut pm));
+    // (A grid's own halo goes before every grid's letters, not only its own.)
+    for halos in [true, false] {
+        plans.iter().for_each(|p| p.paint_text(&mut pm, halos));
+    }
     // So are the section lines (#2863).
     pm.layer((!sections.is_empty()).then_some("Section lines"));
     kept_clear.extend(draw_sections(&mut pm, sections, ppp));
