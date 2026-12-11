@@ -318,6 +318,38 @@ fn marker_in(store: &mut Store, b64: &str) -> Marker {
     found
 }
 
+/// The pixmap size an SVG `tree` is drawn at (at least [`SVG_SIDE`] pixels on its longer side, at
+/// most [`MARKER_SIDE`]) and the transform that scales it there; [`MarkerRefusal::SvgTooSmall`]
+/// for one too small to scale up to a pixmap (its size near 0).
+fn svg_raster(tree: &resvg::usvg::Tree) -> Result<((u32, u32), Transform), MarkerRefusal> {
+    let size = tree.size();
+    let (w, h) = (size.width(), size.height());
+    let long = w.max(h);
+    let k = long.clamp(SVG_SIDE, MARKER_SIDE as f32) / long;
+    let side = |v: f32| ((v * k).round() as u32).clamp(1, MARKER_SIDE);
+    let (pw, ph) = (side(w), side(h));
+    let (sx, sy) = (pw as f32 / w, ph as f32 / h);
+    if !(k.is_finite() && sx.is_finite() && sy.is_finite()) {
+        return Err(MarkerRefusal::SvgTooSmall);
+    }
+    Ok(((pw, ph), Transform::from_scale(sx, sy)))
+}
+
+/// A north arrow's SVG `text`, its `param(…)` values set, read and drawn within the marker caps
+/// (`svg::read`'s, [`svg::work`]'s [`MARKER_PIXELS`]) but charged to no run: each colour of one is
+/// another image, and a colour picker dragged over it would spend what every picture marker in
+/// the app shares ([`RUN_MARKER_BYTES`]). What a call costs is bounded by those caps, and
+/// [`north_svg`] keeps a few of the results on the thread.
+fn north_drawn(text: &str, colours: &SvgColours) -> Result<Pixmap, MarkerRefusal> {
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let set = svg::with_params(text, colours)?;
+    let text = set.as_deref().unwrap_or(text);
+    let tree = svg::read(text, svg::CSS_STEPS, &mut 0)?;
+    let ((pw, ph), at) = svg_raster(&tree)?;
+    svg::work(&tree, (pw, ph), at, MARKER_PIXELS)?;
+    svg::draw(&tree, (pw, ph), at).ok_or(MarkerRefusal::NotAnImage)
+}
+
 /// [`marker_in`] for SVG `bytes` (`id` in the store). Its reading is charged first, by its length.
 /// Matching its style sheets is charged once read, by the steps it took ([`svg::CSS_STEPS`]), a
 /// pixel each (a step takes some 11 ns, a pixel some 19 ns) and at least [`MARKER_CHARGE`] as every
@@ -346,18 +378,7 @@ fn svg_in(store: &mut Store, id: u128, bytes: &[u8]) -> Marker {
     // refuses it for the run first, before its later checks (nested markers) run: finding its
     // own cause would take that matching.
     let found = tree.and_then(|tree| {
-        let size = tree.size();
-        let (w, h) = (size.width(), size.height());
-        let long = w.max(h);
-        let k = long.clamp(SVG_SIDE, MARKER_SIDE as f32) / long;
-        let side = |v: f32| ((v * k).round() as u32).clamp(1, MARKER_SIDE);
-        let (pw, ph) = (side(w), side(h));
-        let (sx, sy) = (pw as f32 / w, ph as f32 / h);
-        // One too small to scale up to a pixmap (its size near 0) can't be drawn.
-        if !(k.is_finite() && sx.is_finite() && sy.is_finite()) {
-            return Err(SvgTooSmall);
-        }
-        let at = Transform::from_scale(sx, sy);
+        let ((pw, ph), at) = svg_raster(&tree)?;
         let work = svg::work(&tree, (pw, ph), at, MARKER_PIXELS)?;
         // Charged once its own checks pass: one too small or with too much to draw says so.
         matching_charge?;
@@ -564,6 +585,13 @@ pub(crate) fn decodes() -> usize {
 /// decoded again, once.
 pub(crate) fn forget_decoded() {
     DECODED.with(|cache| *cache.borrow_mut() = Cache::default());
+    NORTH_SVG.with(|kept| kept.borrow_mut().clear());
+}
+
+/// How many north arrows' drawn SVGs this thread keeps ([`north_svg`]).
+#[cfg(test)]
+pub(crate) fn north_svg_kept() -> usize {
+    NORTH_SVG.with(|kept| kept.borrow().len())
 }
 
 /// The bytes this thread's cache of decoded pictures holds ([`held`]).
@@ -651,6 +679,43 @@ pub fn check(b64: &str) -> Result<f32, MarkerRefusal> {
         Some(kept) => marker_drawn(kept),
         None => marker(b64).map(|found| found.aspect),
     }
+}
+
+/// The most north arrows' drawn SVGs a thread keeps ([`NORTH_SVG`]): a layout has a few at most.
+const NORTH_SVG_KEPT: usize = 8;
+type NorthKey = (u128, [u8; 8]);
+
+thread_local! {
+    /// The answers [`north_svg`] gave on this thread, so a frame drawn again reads no XML; let go
+    /// with the decoded pictures ([`forget_decoded`]).
+    static NORTH_SVG: RefCell<HashMap<NorthKey, Result<Arc<Pixmap>, MarkerRefusal>>> = RefCell::new(HashMap::new());
+}
+
+/// A north arrow's SVG `text` drawn as a marker's image is (#4308): its `param(fill)` and
+/// `param(outline)` set from `fill` and `outline`, read within the same caps ([`north_drawn`]) and
+/// kept for the next frame. Why it isn't drawn when it can't be (`NotAnImage` for text that isn't an SVG).
+pub fn north_svg(text: &str, fill: rustgis_map::Rgba, outline: rustgis_map::Rgba) -> Result<Arc<Pixmap>, MarkerRefusal> {
+    let key: NorthKey = (content_id(text), [fill.r(), fill.g(), fill.b(), fill.a(), outline.r(), outline.g(), outline.b(), outline.a()]);
+    if let Some(found) = NORTH_SVG.with(|kept| kept.borrow().get(&key).cloned()) {
+        return found;
+    }
+    let found = (|| {
+        // Refused before it is parsed, at the cap `marker_in` gives a base64 image.
+        if text.len().div_ceil(3) * 4 > rustgis_map::symbology::MAX_PICTURE_BYTES {
+            return Err(MarkerRefusal::TooManyBytes);
+        }
+        // shortcut: the outline's width is the marker default (0.8 pt of 24), not a setting, until a user asks.
+        let colours = SvgColours { fill, outline, outline_width: 0.8, size: 24.0 };
+        north_drawn(text, &colours).map(Arc::new)
+    })();
+    NORTH_SVG.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.len() >= NORTH_SVG_KEPT {
+            kept.clear();
+        }
+        kept.insert(key, found.clone());
+    });
+    found
 }
 
 /// Base64 `b64`, an SVG marker's image, with its `param(…)` values set from `colours`

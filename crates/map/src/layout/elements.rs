@@ -76,6 +76,10 @@ pub enum ElementKind {
         /// keep their bytes.
         #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
         halo: TextHalo,
+        /// The user's own SVG (its text) drawn in place of the arrow and the `N`, turned with the
+        /// map (#4308); left out when there is none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        svg: Option<String>,
     },
     ScaleBar {
         frame: u32,
@@ -757,6 +761,7 @@ impl ElementKind {
             font: FontFamily::Sans,
             font_name: None,
             halo: TextHalo::default(),
+            svg: None,
         }
     }
 
@@ -1146,6 +1151,12 @@ impl ElementKind {
     /// without and save it again without.
     pub fn north_arrow_uses_halo(&self) -> bool {
         matches!(self, ElementKind::NorthArrow { halo, .. } if halo.on)
+    }
+
+    /// Whether this is a north arrow drawn from an SVG (#4308): an older reader would draw the
+    /// arrow and save it again without the SVG.
+    pub fn north_arrow_uses_svg(&self) -> bool {
+        matches!(self, ElementKind::NorthArrow { svg: Some(_), .. })
     }
 
     /// Whether this is a scale bar with its halo on (#3633): an older reader would draw it

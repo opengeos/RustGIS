@@ -511,6 +511,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-scale-bar-halo", command_uses_scale_bar_halo),
     ("layout-scale-bar-division-value", command_uses_scale_bar_division_value),
     ("layout-north-arrow-halo", command_uses_north_arrow_halo),
+    ("layout-north-arrow-svg", command_uses_north_arrow_svg),
     ("layout-text-halo", command_uses_text_halo),
     ("layout-legend-halo", command_uses_legend_halo),
     ("layout-element-rotation", command_uses_element_rotation),
@@ -2143,6 +2144,28 @@ fn command_uses_north_arrow_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+fn north_arrows_with_svg(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.north_arrow_uses_svg()
+}
+
+/// Whether a `layout.addElement` of a north arrow gives it an SVG, by its text or a file.
+fn adds_with_svg(params: &Value) -> bool {
+    params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("northArrow"))
+        && ["svg", "path"].iter().any(|k| params.get(k).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// A layout command that gives a north arrow an SVG (#4308), read as
+/// [`command_uses_north_arrow_font`] reads its font: a saved `layout.update` requires nothing, as
+/// it isn't told what kind of element it changes.
+fn command_uses_north_arrow_svg(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => adds_with_svg(params),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"svg"], north_arrows_with_svg),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_north_arrow_svg)),
+        _ => false,
+    }
+}
+
 fn texts_with_halo(e: &rustgis_map::layout::Element) -> bool {
     e.kind.text_uses_halo()
 }
@@ -3242,6 +3265,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(scale_bars_with_halo), "layout-scale-bar-halo"),
         (elements().any(scale_bars_with_division_value), "layout-scale-bar-division-value"),
         (elements().any(north_arrows_with_halo), "layout-north-arrow-halo"),
+        (elements().any(north_arrows_with_svg), "layout-north-arrow-svg"),
         (elements().any(texts_with_halo), "layout-text-halo"),
         (elements().any(legends_with_halo), "layout-legend-halo"),
         (elements().any(turned_elements), "layout-element-rotation"),
@@ -3855,6 +3879,10 @@ mod tests {
             "layout-north-arrow-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "northArrow", "halo": true})).unwrap();
             }
+            "layout-north-arrow-svg" if wanted => {
+                let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#;
+                s.run("layout.addElement", &json!({"kind": "northArrow", "svg": svg})).unwrap();
+            }
             "layout-text-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "text", "halo": true})).unwrap();
             }
@@ -3906,6 +3934,7 @@ mod tests {
             "layout-scale-bar-font",
             "layout-scale-bar-halo",
             "layout-north-arrow-halo",
+            "layout-north-arrow-svg",
             "layout-text-halo",
             "layout-legend-halo",
             "layout-element-rotation",
@@ -4793,6 +4822,11 @@ mod tests {
             (&["layout-scale-bar-halo"], "layout.addElement", json!({"kind": "scaleBar", "halo": true})),
             (&["layout-scale-bar-division-value"], "layout.addElement", json!({"kind": "scaleBar", "divisionValue": 200})),
             (&["layout-north-arrow-halo"], "layout.addElement", json!({"kind": "northArrow", "halo": true})),
+            (
+                &["layout-north-arrow-svg"],
+                "layout.addElement",
+                json!({"kind": "northArrow", "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>"}),
+            ),
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
             (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
@@ -6534,6 +6568,36 @@ mod tests {
             let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
             let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-scale-bar-halo")));
             assert_eq!(has, required, "{id} {params}");
+        }
+    }
+
+    /// A north arrow's SVG (#4308) requires `layout-north-arrow-svg` only while it has one.
+    #[test]
+    fn north_arrow_svg_capability_follows_saved_layouts() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_north_arrow_svg.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-north-arrow-svg"]));
+        let mut off = fixture;
+        for e in &mut off.layouts[0].elements {
+            if let ElementKind::NorthArrow { svg, .. } = &mut e.kind {
+                *svg = None;
+            }
+        }
+        assert!(serde_json::to_value(&off).unwrap().get("requires").is_none());
+        let mut headerless = saved;
+        headerless.as_object_mut().unwrap().remove("requires");
+        for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": serde_json::to_value(&off).unwrap().to_string()}), false),
+            ("layout.import", json!({"text": headerless["layouts"][0].to_string()}), true),
+            ("layout.addElement", json!({"kind": "northArrow", "svg": "<svg/>"}), true),
+            ("layout.addElement", json!({"kind": "northArrow", "path": "n.svg"}), true),
+            ("layout.addElement", json!({"kind": "northArrow", "svg": null}), false),
+            ("layout.addElement", json!({"kind": "northArrow"}), false),
+        ] {
+            let step = [ModelStep { tool: id.into(), params: params.clone() }];
+            assert_eq!(model_capabilities(&step, None).contains(&"layout-north-arrow-svg"), required, "{id} {params}");
         }
     }
 

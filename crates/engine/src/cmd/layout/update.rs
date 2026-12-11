@@ -39,12 +39,54 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
     Ok(list)
 }
 
+/// A north arrow's SVG after `p` (#4308): `svg` (its text) or `path` (a file), checked to draw in
+/// `fill` and `outline` as a marker's image is, before anything changes; `null` or blank removes it;
+/// `now` when `p` gives neither (checked again then, as a new colour may change what it costs).
+/// A file is read on the command's thread, at most the 1.5 MiB (2 MiB as base64) a marker's SVG may
+/// be, as [`picture_given`] reads a picture.
+fn north_svg_given(p: &Value, now: Option<&str>, fill: Rgba, outline: Rgba) -> Result<Option<String>, String> {
+    // Null or blank gives none: beside a `path` it gives the path, alone it takes the SVG away.
+    let svg = p.get("svg").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
+    // The picture wording of a path's refusals, said for an SVG.
+    let path = picture_path_param(p).map_err(|e| {
+        e.replace("a PNG or JPEG file", "an SVG file").replace("a picture's path", "a north arrow's path").replace("its image", "its svg")
+    })?;
+    let text = match (svg, path) {
+        (Some(_), Some(_)) => return Err("give a north arrow an svg or a path, not both".into()),
+        (Some(Value::String(t)), None) => t.clone(),
+        (Some(_), None) => return Err("svg is the text of an SVG image".into()),
+        (None, Some(path)) => {
+            let max = rustgis_map::symbology::MAX_PICTURE_BYTES / 4 * 3;
+            let bytes = crate::cmd::graphics::read_picture_file(path, max).map_err(|e| e.message(picture_named(path)))?;
+            let text = String::from_utf8(bytes).map_err(|_| "the north arrow's SVG file isn't UTF-8 text".to_string())?;
+            // A blank file is no SVG: it would take the arrow's away, which only `svg: null` says.
+            if text.trim().is_empty() {
+                return Err("the north arrow's SVG file is empty".into());
+            }
+            text
+        }
+        // `svg: null` alone takes it away.
+        (None, None) if p.get("svg").is_some() => return Ok(None),
+        (None, None) => match now {
+            // Only a new colour can change what the SVG costs: other edits keep the one there is.
+            Some(t) if p.get("fill").is_none() && p.get("outline").is_none() => return Ok(Some(t.to_string())),
+            Some(t) => t.to_string(),
+            None => return Ok(None),
+        },
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    rustgis_render::north_svg(&text, fill, outline).map_err(|why| format!("the north arrow's image {}", why.what()))?;
+    Ok(Some(text))
+}
+
 /// A north arrow or scale bar with the options in `p` over `kind`'s; `None` for other elements
 /// or when `p` has none. A bad value is an error, leaving nothing changed.
 pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<Option<ElementKind>, String> {
     match kind {
-        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name, halo } => {
-            if ["style", "fill", "outline", "font", "fallback"].iter().chain(HALO_KEYS.iter()).all(|k| p.get(k).is_none()) {
+        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name, halo, svg } => {
+            if ["style", "fill", "outline", "font", "fallback", "svg", "path"].iter().chain(HALO_KEYS.iter()).all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
             let style = match given_name(p, "style", "classic, compass, triangle or star")? {
@@ -54,15 +96,9 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             };
             let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
             let halo = text_halo(p, *halo)?;
-            Ok(Some(ElementKind::NorthArrow {
-                frame: *frame,
-                style,
-                fill: color(p, "fill", *fill)?,
-                outline: color(p, "outline", *outline)?,
-                font,
-                font_name,
-                halo,
-            }))
+            let (fill, outline) = (color(p, "fill", *fill)?, color(p, "outline", *outline)?);
+            let svg = north_svg_given(p, svg.as_deref(), fill, outline)?;
+            Ok(Some(ElementKind::NorthArrow { frame: *frame, style, fill, outline, font, font_name, halo, svg }))
         }
         ElementKind::ScaleBar {
             frame,
@@ -443,6 +479,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     if gives(p, "color") && matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
         return Err(NORTH_ARROW_NO_COLOR.into());
     }
+    if gives(p, "svg") && !matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
+        return Err("only a north arrow takes an svg".into());
+    }
     if gives(p, "outline") && matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
         return Err(SCALE_BAR_NO_OUTLINE.into());
     }
@@ -725,7 +764,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // file is read on another element.
     let new_picture = match kind_now {
         Some(ElementKind::Picture { .. }) => picture_given(p)?,
-        _ if gives_picture(p) => return Err(ONLY_PICTURE_FILE.into()),
+        // A north arrow takes a file (`path`) for its SVG, never an image.
+        _ if gives_picture(p) && !(matches!(kind_now, Some(ElementKind::NorthArrow { .. })) && !gives(p, "image")) => {
+            return Err(ONLY_PICTURE_FILE.into());
+        }
         _ => None,
     };
     let unremembered = new_picture.as_ref().is_some_and(|g| g.unremembered);

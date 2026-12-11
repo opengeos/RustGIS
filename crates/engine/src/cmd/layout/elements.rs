@@ -1422,6 +1422,8 @@ const ADD_NORTH_ARROW_KEYS: &[&str] = &[
     "halo",
     "haloColor",
     "haloWidth",
+    "svg",
+    "path",
 ];
 
 /// Keys read by `layout.addElement` for a scale bar (#3074).
@@ -2003,7 +2005,7 @@ mod tests {
         let err = s.run("layout.addElement", &json!({"kind": "northArrow", "bold": true})).unwrap_err();
         assert_eq!(
             err,
-            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, rotation, style, fill, outline, font, fallback, halo, haloColor, haloWidth)"
+            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, rotation, style, fill, outline, font, fallback, halo, haloColor, haloWidth, svg, path)"
         );
 
         let err = s.run("layout.addElement", &json!({"kind": "rectangle", "angle": 30})).unwrap_err();

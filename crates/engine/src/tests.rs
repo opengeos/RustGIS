@@ -363,6 +363,8 @@ mod layout_scale_halo;
 /// A north arrow's halo (#3645).
 #[path = "tests/layout_north_halo.rs"]
 mod layout_north_halo;
+#[path = "tests/layout_north_svg.rs"]
+mod layout_north_svg;
 
 /// A text's halo (#3690).
 #[path = "tests/layout_text_halo.rs"]

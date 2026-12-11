@@ -1020,11 +1020,17 @@ fn draw_page(
                     plan.paint_outside(&mut pm, (x0, y0), push);
                 }
             }
-            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo } => {
+            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo, svg } => {
                 // Turned with its frame's map.
                 let bearing = frame(*f).map_or(0.0, |fr| fr.2.bearing);
-                let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
-                north_arrow(&mut pm, r, *style, *fill, *outline, face, *halo, ppp, bearing)
+                // The user's own SVG replaces the whole box, the `N` too; one that can't be drawn
+                // (the command refuses it, a saved file may hold it) leaves the arrow.
+                if let Some(img) = svg.as_deref().and_then(|t| crate::picture::north_svg(t, *fill, *outline).ok()) {
+                    north_svg(&mut pm, r, &img, bearing);
+                } else {
+                    let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
+                    north_arrow(&mut pm, r, *style, *fill, *outline, face, *halo, ppp, bearing)
+                }
             }
             ElementKind::ScaleBar { frame: f, color, fill, .. } => {
                 if let Some(&(_, mi, cam, _, _)) = frame(*f)

@@ -426,6 +426,11 @@ Projects with a layout north arrow whose halo is on (`halo.on` on a north arrow)
 saving the arrow again without (#3645). Saved commands require it as for a scale bar's halo, and a
 saved `layout.update` doesn't, for the reason given for a north arrow's font.
 
+Projects with a layout north arrow drawn from an SVG (`svg` on a north arrow) require
+`layout-north-arrow-svg`, so an older reader refuses them instead of drawing the built-in arrow and
+saving it again without the SVG (#4308). Saved commands require it as for a north arrow's font,
+and a saved `layout.update` doesn't, for the same reason.
+
 Projects with a layout text whose halo is on (`halo.on` on a text) require `layout-text-halo`, so
 an older reader refuses them instead of drawing the text bare and saving it again without
 (#3690). Saved commands require it as for a scale bar's halo, and a saved `layout.update` doesn't,
