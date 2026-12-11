@@ -195,7 +195,12 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         // The thread ended without an answer.
         Err(mpsc::TryRecvError::Disconnected) => {
             app.layout.worker.jobs = None;
-            app.layout.worker.flight = None;
+            let Some(flight) = app.layout.worker.flight.take() else { return };
+            if shown == Some(flight.pictured) {
+                let failed =
+                    ViewFailed { error: tl!("its drawing thread ended unexpectedly").into(), text_losses: Vec::new(), text_note: None };
+                page_failed(app, ctx, &flight.name, flight.key, flight.landed, flight.started.elapsed(), failed);
+            }
             return;
         }
     };

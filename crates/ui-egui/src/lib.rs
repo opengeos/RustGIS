@@ -8624,7 +8624,9 @@ impl RustGisApp {
         // they are in; their errors are notices already.
         pluginstart::run_again(self, ctx);
         // A raster read in place whose overview couldn't be read is read again once its wait is over.
-        if self.session.read_in_place_again() {
+        self.session.read_in_place_again();
+        // Started just now, or by a command since the last frame.
+        if std::mem::take(&mut self.session.in_place_retried) {
             // A page drawn from a copy of the maps doesn't have the new read.
             self.layout.redraw();
         }

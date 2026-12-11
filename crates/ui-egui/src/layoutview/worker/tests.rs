@@ -177,3 +177,13 @@ fn a_copy_of_an_earlier_revision_is_not_kept() {
     }
     assert!(h.state().layout.worker.copy.is_none());
 }
+
+#[test]
+fn a_thread_that_ends_without_answering_is_said() {
+    let mut h = view(app());
+    h.step();
+    h.state_mut().layout.worker.flight.as_mut().expect("drawing").done = std::sync::mpsc::channel().1;
+    h.step();
+    assert_eq!(said(&h, "ended unexpectedly"), 1);
+    assert!(!h.state().page_drawing());
+}
