@@ -179,7 +179,7 @@ pub fn commands() -> Vec<C> {
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }).inputs(map_render_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
-        .params(r#"{"path": "*.zip", "fps"?: 1..30, "width"?, "height"?: px}"#),
+        .params(r#"{"path": "*.zip", "fps"?: 1..30, "width"?, "height"?: px of each frame, 64 to 1920 × 64 to 1080 (default 640 × 400; the map view at its current size, at each keyframe's centre and scale, is fitted into the frame, as share.exportMap does)}"#),
         // Profiles.
         C::new("profile.create", "Create Profile", "View › Profile Viewing", |s, p| {
             let pts = points(p)?;
@@ -659,8 +659,9 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
         return Err(format!("the animation would have {count} frames at {w:.0} × {h:.0}; lower the fps, the durations or the size"));
     }
     let saved = s.map().camera;
-    let saved_size = s.view_size;
-    s.view_size = (w, h);
+    // Each frame is the map view at its current size, at the keyframe's centre and scale, fitted
+    // into the frame (as an exported map is: `share::map_png_unsaid`), not the middle of the view
+    // at the keyframe's scale (#4225).
     let mut frames = Vec::new();
     let mut n = 0;
     let mut render = |s: &mut Session, c: Coord, scale: f64| -> Result<(), String> {
@@ -700,7 +701,6 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
         result
     });
     s.map_mut().camera = saved;
-    s.view_size = saved_size;
     result?;
     rustgis_data::zip::write(&frames)
 }
