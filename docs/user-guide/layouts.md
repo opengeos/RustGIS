@@ -124,9 +124,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     heading still says which step this is.
   - **The map**: the `extent` given (or the view) fitted north-up, without tilt, at a round scale,
     two significant figures, rounded up so it still fits within the strips the graticule's labels
-    take inside the frame. With `"labelPosition": "outside"` there are no strips inside:
-    the frame is smaller instead, by a ring for the labels on each labelled edge, and a
-    `labelSize` whose ring would take more than half the frame is refused. A graticule's step follows the extent (2° for a state, 15′ for a city),
+    take inside the frame. With `"labelPosition": "outside"` there are no strips inside: the frame
+    is smaller instead, by a ring for the labels on each labelled edge, and a `labelSize` whose
+    ring would take more than half the frame is refused. A graticule's step follows the extent (2°
+    for a state, 15′ for a city),
     with labels on every edge of a sheet. With `crs`, the map's own coordinate system
     (`"crs": "EPSG:32633"` on a map in it), `extent` is a rectangle in that system's units, and the
     frame fits the rectangle itself rather than the box in degrees around it, which is larger where

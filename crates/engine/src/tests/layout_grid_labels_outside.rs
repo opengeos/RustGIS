@@ -174,7 +174,7 @@ fn a_publication_figure_keeps_its_labels_outside_on_the_page() {
 }
 
 #[test]
-fn a_publication_figure_leaves_room_for_a_measured_grids_numbers_outside() {
+fn a_publication_figure_does_not_cut_a_measured_grids_numbers_outside() {
     let (mut s, _) = published(json!({"profile": "figure-1col", "grid": {"labelPosition": "outside", "type": "measured"}}));
     let dir = std::env::temp_dir().join(format!("rustgis-4069-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

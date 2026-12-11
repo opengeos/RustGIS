@@ -1087,14 +1087,16 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             _ if freed > 0.0 => {
                 // The height the frame must grow to for its legend: none when the column holds it.
                 let short = laid.3.filter(|_| legend.is_some() || colorbar).and_then(|c| {
-                    let inner = inner_frame((lw - ring_l - ring_r, lh - ring_t - ring_b), (room_side, room_end));
+                    // The frame as it will be drawn: less the ring its outside labels take.
+                    let framed = (lw - ring_l - ring_r, lh - ring_t - ring_b);
+                    let inner = inner_frame(framed, (room_side, room_end));
                     let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, inner)
                         .map(|(center, fitted)| (center, fixed_scale.unwrap_or(fitted)))?;
                     // Read on a copy: the session's map is only changed after the last refusal.
                     let mut map = s.map().clone();
                     let at = crate::render::layout::frame_render_scale(&map, center, scale);
-                    let reading = sync_to_frame(&mut map, center, scale, (lw, lh), at);
-                    let content = legend_content(&mut map, center, scale, (lw, lh), Some(c), reading);
+                    let reading = sync_to_frame(&mut map, center, scale, framed, at);
+                    let content = legend_content(&mut map, center, scale, framed, Some(c), reading);
                     // A legend of unknown size gets a fixed one, which no cut is raised for: said.
                     if !content.said.is_empty() {
                         return None;
