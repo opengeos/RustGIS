@@ -38,7 +38,9 @@ fn a_later_grids_label_gives_way_to_an_earlier_ones() {
         let g = grid(20.0, CLEAR, position);
         let one = page(std::slice::from_ref(&g));
         let twice = page(&[g.clone(), g]);
-        assert!(one.data() == twice.data(), "{position}");
+        // Counted, so a failure says how many bytes differ rather than printing both pictures.
+        let differ = one.data().iter().zip(twice.data()).filter(|(a, b)| a != b).count();
+        assert_eq!((differ, one.data().len()), (0, twice.data().len()), "{position}");
     }
 }
 

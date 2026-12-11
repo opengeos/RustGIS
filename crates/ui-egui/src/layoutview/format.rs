@@ -104,11 +104,12 @@ pub(super) fn grid_place(field: &Field) -> Option<usize> {
 
 /// The `layout.update` parameters giving `field`, whose value is `current`, the text `text`.
 pub(super) fn field_change(field: &Field, current: &str, text: String) -> Value {
+    let grid = grid_place(field);
     match field {
         // A section line is told by its name; a grid's coordinate system is as the box sends it.
         Field::Own(_) if section_place(field).is_some() => json!({"section": {"name": current, "newName": text}}),
         // Trimmed again: the command reads the text as given, and `save_fields` already trimmed it.
-        Field::Own(_) if grid_place(field).is_some() => match grid_place(field) {
+        Field::Own(_) if grid.is_some() => match grid {
             Some(n @ 1..) => json!({"grid": {"crs": text.trim(), "index": n}}),
             _ => json!({"grid": {"crs": text.trim()}}),
         },
