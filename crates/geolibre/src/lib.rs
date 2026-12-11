@@ -466,6 +466,68 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent]) -> Crs {
     Crs::from_epsg(if c.y >= 0.0 { 32600 + zone } else { 32700 + zone }).unwrap_or(Crs::LonLat)
 }
 
+/// What a run says of the system its vector inputs were staged in by [`working_crs`] with no
+/// raster input, `crs` (converted to by `tf`) for data of extent `e` (longitude/latitude): the UTM
+/// zone, and, when the data reach far enough from its central meridian that lengths there come out
+/// more than [`STAGING_SCALE_WARN`] too large, by how much at most (#4195). A tool measuring on the
+/// plane measures in the zone, so a feature far from its meridian is measured too large, by the
+/// zone's scale there; RustGIS can't tell which tools do. Longitude/latitude is said for data too
+/// wide for one zone; nothing for no data.
+fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<String> {
+    if e.is_empty() {
+        return None;
+    }
+    let code = crs.epsg();
+    let zone = match code {
+        32601..=32660 => (code - 32600, 'N'),
+        32701..=32760 => (code - 32700, 'S'),
+        // The other system working_crs gives with no raster input.
+        _ => {
+            return Some(
+                "vector inputs are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees".to_string(),
+            );
+        }
+    };
+    let said = format!("vector inputs are staged in WGS 84 / UTM zone {}{} (EPSG:{code}), the zone around their centre", zone.0, zone.1);
+    // The zone's scale is largest at the place of the data farthest from the meridian and nearest
+    // the equator. It is measured there with the conversion the inputs are staged with: a step
+    // along the parallel, as staged, over its length on the WGS 84 ellipsoid.
+    let meridian = f64::from(zone.0) * 6.0 - 183.0;
+    let lon = if (e.min_x - meridian).abs() >= (e.max_x - meridian).abs() { e.min_x } else { e.max_x };
+    let lat = if e.min_y <= 0.0 && e.max_y >= 0.0 {
+        0.0
+    } else if e.min_y.abs() < e.max_y.abs() {
+        e.min_y
+    } else {
+        e.max_y
+    };
+    let step = 1e-5;
+    let (Some(a), Some(b)) = (tf.from_lonlat(Coord::new(lon - step, lat)), tf.from_lonlat(Coord::new(lon + step, lat))) else {
+        return Some(said);
+    };
+    let (semi_major, ecc2) = (6_378_137.0, 0.006_694_379_990_14);
+    let along = semi_major / (1.0 - ecc2 * lat.to_radians().sin().powi(2)).sqrt() * lat.to_radians().cos() * (2.0 * step).to_radians();
+    let k = (b.x - a.x).hypot(b.y - a.y) / along;
+    if k - 1.0 <= STAGING_SCALE_WARN {
+        return Some(said);
+    }
+    // Rounded up, as the most they come out too large.
+    let percent = |f: f64| (f * 1000.0).ceil() / 10.0;
+    let east = if meridian < 0.0 { 'W' } else { 'E' };
+    Some(format!(
+        "{said}; the data reach {:.1}° from its central meridian ({}°{east}), where a tool that measures on the plane measures lengths up to {:.1}% and areas up to {:.1}% too large",
+        (lon - meridian).abs(),
+        meridian.abs(),
+        percent(k - 1.0),
+        percent(k * k - 1.0)
+    ))
+}
+
+/// How much too large, as a fraction, lengths measured in a UTM zone may come out before a run
+/// says so ([`staging_note`]): areas about twice that. Reached about 6° from the meridian at the
+/// equator, farther at higher latitudes (6.4° at 22°, 8.4° at 45°).
+const STAGING_SCALE_WARN: f64 = 0.005;
+
 /// A vector layer (its selection, if any) as GeoJSON in `crs`, and how many features' geometry
 /// couldn't be converted (they're written without geometry).
 fn vector_bytes(ds: &Dataset, rows: &[usize], crs: Crs, tf: &Transformer) -> Result<(Vec<u8>, usize), String> {
@@ -887,6 +949,10 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         crs,
         notes: Vec::new(),
     };
+    if raster_crs.is_empty() {
+        let e = vector_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
+        job.notes.extend(staging_note(crs, &e, &tf).map(|n| Note::plain(format!("{}: {n}", spec.name))));
+    }
 
     let n_outputs = meta.params.iter().filter(|p| p.role == Role::Output).count();
     let given = if meta.names_outputs { output_name(spec, params, &mut job.notes)? } else { None };

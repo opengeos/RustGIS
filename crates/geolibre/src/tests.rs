@@ -1515,3 +1515,83 @@ fn assign_projection_vector_is_refused_for_define_projection() {
     let staged = rustgis_data::raster::read_bytes(name, bytes).unwrap();
     assert_eq!((staged.crs, staged.transform), (f.dem.crs, f.dem.transform), "the DEM as it is, in its own system");
 }
+
+/// A run says which system its vector inputs were staged in, and by how much a tool that measures
+/// on the plane measures too large where the data reach far from the zone's meridian (#4195).
+#[test]
+fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
+    let e = |min_x, min_y, max_x, max_y| Extent { min_x, min_y, max_x, max_y };
+    let note = |x: Extent| {
+        let crs = working_crs(&[], &[x]);
+        staging_note(crs, &x, &crs.transformer().unwrap())
+    };
+    let staged = "vector inputs are staged in WGS 84 / UTM zone";
+    // The issue's zones and lakes, 69°E to 94°E at 22°N–23°N: zone 44N, 13° from its meridian.
+    // Lengths there come out 2.22% too large and areas 4.49% (Snyder's series for the ellipsoid's
+    // transverse Mercator scale), said rounded up.
+    assert_eq!(
+        note(e(69.0, 22.0, 94.0, 23.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 44N (EPSG:32644), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
+        ))
+    );
+    // The west zone alone is in its own zone, near its meridian: only the zone is said.
+    assert_eq!(note(e(69.0, 22.0, 70.0, 23.0)).as_deref(), Some(&*format!("{staged} 42N (EPSG:32642), the zone around their centre")));
+    // On the equator, 5.5° from the meridian (75°W) is within half a percent (0.43%); 6° isn't
+    // (0.51%, areas 1.03%).
+    assert_eq!(note(e(-80.5, -1.0, -75.0, 1.0)).as_deref(), Some(&*format!("{staged} 18N (EPSG:32618), the zone around their centre")));
+    assert_eq!(
+        note(e(-81.0, -1.0, -75.0, 1.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 18N (EPSG:32618), the zone around their centre; the data reach 6.0° from its central meridian (75°W), where a tool that measures on the plane measures lengths up to 0.6% and areas up to 1.1% too large"
+        ))
+    );
+    // Measured at the latitude nearest the equator: 10°, not 40° (2.52%, 5.11%).
+    assert_eq!(
+        note(e(68.0, 10.0, 94.0, 40.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 44N (EPSG:32644), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.6% and areas up to 5.2% too large"
+        ))
+    );
+    // South of the equator, likewise.
+    assert_eq!(
+        note(e(68.0, -30.0, 94.0, -22.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 44S (EPSG:32744), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
+        ))
+    );
+    // Across the equator, measured on it (2.61%, 5.28%).
+    assert_eq!(
+        note(e(68.0, -30.0, 94.0, 22.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 44S (EPSG:32744), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.7% and areas up to 5.3% too large"
+        ))
+    );
+    // Wider than 40° of longitude, longitude/latitude; no data, nothing.
+    assert_eq!(
+        note(e(-100.0, 0.0, -50.0, 10.0)).as_deref(),
+        Some(
+            "vector inputs are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees"
+        )
+    );
+    assert_eq!(note(Extent::EMPTY), None);
+
+    // A run's messages start with it, under the tool's name; with a raster input, the vector
+    // inputs are staged in the raster's own system, and nothing is said.
+    let f = Fixture::new();
+    let manifest = json!({
+        "id": "extract_values", "display_name": "Extract Values", "category": "Raster", "summary": "",
+        "params": [
+            {"name": "raster", "io_role": "input", "data_kind": "raster", "schema": {"kind": "input"}},
+            {"name": "points", "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}},
+            {"name": "output", "io_role": "output", "data_kind": "vector", "required": true, "schema": {"kind": "output"}}
+        ]
+    });
+    let (spec, meta) = spec_of(&manifest).unwrap();
+    let notes = |params: Value| {
+        let params = rustgis_analysis::resolve_params(&spec, &params).unwrap();
+        prepare_with(&spec, &meta, &f, &params).unwrap().notes.into_iter().map(|n| n.text).collect::<Vec<_>>()
+    };
+    assert_eq!(notes(json!({"points": "pts"})), [format!("Extract Values: {staged} 17N (EPSG:32617), the zone around their centre")]);
+    assert_eq!(notes(json!({"points": "pts", "raster": "dem"})), Vec::<String>::new());
+}
