@@ -292,7 +292,8 @@ impl GridPlan {
     }
 
     /// Draws on `pm` the MGRS square names and the labels inside the frame, in that order: the halos
-    /// of the grid's own when `halos`, else the letters (with the usual border). Frames with
+    /// of the grid's own when `halos`, else the letters (with the usual border only when the grid has no
+    /// halo of its own). Frames with
     /// several grids run `true` for every grid before `false` for any, so a later grid's wide halo
     /// never covers an earlier grid's letters.
     pub(super) fn paint_text(&self, pm: &mut Canvas, halos: bool) {
