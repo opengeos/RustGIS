@@ -1821,15 +1821,16 @@ pub(crate) fn index_work(s: &Session, p: &Value) -> Result<super::workflows::Wor
     let r = input(s, p)?;
     let idx = ps(p, "index").ok_or("index is required")?;
     // A band the index reads that isn't a whole number from 1 is refused, not read as the default
-    // (#4221); one it doesn't read is left aside, with a notice. With each key at its own default
-    // (1 to 5), the expression names the bands it reads.
+    // (#4221); one it doesn't read is left aside, with a notice unless it is its own default (the
+    // desktop sends all five). With each key at its own default (1 to 5), the expression names the
+    // bands it reads.
     let reads = index_expression(idx, 1, 2, 3, 4, 5)?;
     let read = |d: u64| reads.contains(&format!("b{d}"));
     let bn = |k: &str, d: u64| if read(d) { super::raster::band_number(p, k, d) } else { Ok(d) };
     let (blue, green, red, nir, swir) = (bn("blue", 1)?, bn("green", 2)?, bn("red", 3)?, bn("nir", 4)?, bn("swir", 5)?);
     let unread: Vec<&str> = [("blue", 1), ("green", 2), ("red", 3), ("nir", 4), ("swir", 5)]
         .into_iter()
-        .filter(|(k, d)| !read(*d) && p.get(*k).is_some_and(|v| !v.is_null()))
+        .filter(|(k, d)| !read(*d) && p.get(*k).is_some_and(|v| !v.is_null()) && f(p, k) != Some(*d as f64))
         .map(|(k, _)| k)
         .collect();
     let aside = (!unread.is_empty()).then(|| {

@@ -36888,11 +36888,16 @@ fn stretch_values_and_band_numbers_a_raster_cant_use_are_refused() {
     let mark = s.notice_mark();
     s.run("raster.index", &json!({"layer": "rgb", "index": "ndvi", "nir": 3, "red": 1, "swir": null})).unwrap();
     assert!(aside(&s, mark).is_empty(), "every band given is read");
+    // The desktop sends all five, those the index doesn't read at their defaults: nothing to say.
+    let mark = s.notice_mark();
+    let all = json!({"layer": "rgb", "index": "ndvi", "blue": 1, "green": 2, "red": 1, "nir": 3, "swir": 5});
+    s.run("raster.index", &all).unwrap();
+    assert!(aside(&s, mark).is_empty(), "the unread bands are at their defaults");
     // A band the index doesn't read is left aside, and the caller told, whatever its value.
     let mark = s.notice_mark();
     s.run("raster.index", &json!({"layer": "rgb", "index": "ndvi", "nir": 3, "red": "2", "swir": true, "blue": 2.5})).unwrap();
     assert_eq!(aside(&s, mark), ["blue, swir left aside: the NDVI index doesn't read them"]);
-    assert_eq!(s.map().layers.len(), layers + 6);
+    assert_eq!(s.map().layers.len(), layers + 7);
     let cells = |s: &Session, name: &str| {
         s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).and_then(|r| r.data.as_ref()).unwrap().bands[0].data.clone()
     };
