@@ -569,6 +569,24 @@ the choropleth's colours visible.
 
 The new layer contains a copy of the selected features. Recreate it if the flag values change.
 
+### Sizes and units
+
+RustGIS measures sizes in two kinds of point, and both are shown as "pt":
+
+- **Symbol sizes and line widths** (marker sizes, Proportional Symbols' smallest and largest
+  sizes, outline, line and stroke widths and offsets, dash lengths, and the widths of layout
+  lines, rectangles, ellipses and grids) are in points of 1/96 inch, a screen pixel at 100 %:
+  a 72 pt marker is 72 pixels wide in a map exported at 96 dpi, which is 0.75 inch, and 1 pt is
+  0.75 of a typographic point.
+- **Text sizes** (labels, layout text, legend and chart text) are typographic points, 1/72 inch,
+  as in other programs: a 72 pt label's em is one inch.
+
+So a size from ArcGIS Pro, QGIS or a style guide, where every point is 1/72 inch, is typed as is
+for text and multiplied by 4/3 for a symbol or a line: a 3 pt marker is 4 here, a 0.75 pt line
+is 1. Styles imported from QGIS are converted already; the symbols of an ArcGIS map or feature
+service layer are taken as the service gives them, so they draw at 3/4 of their size there. The
+command help names these sizes as points of 1/96 inch.
+
 ### Reference scale
 
 Symbol and label sizes are set in points, and normally keep that size on screen at every scale.
