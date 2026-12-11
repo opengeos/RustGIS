@@ -90,6 +90,19 @@ fn removing_a_grid_moves_the_later_ones_up() {
     assert!(steps(&s, frame).is_empty());
 }
 
+/// Removing a grid that isn't there changes nothing, whichever place past the last one it names
+/// (the places a frame can't hold are still refused).
+#[test]
+fn removing_a_grid_past_the_end_changes_nothing() {
+    let (mut s, frame) = one_frame();
+    add(&mut s, frame, 0, 40.0).unwrap();
+    for index in [1, 2, 3] {
+        s.run("layout.addElement", &json!({"kind": "grid", "frame": frame, "index": index, "off": true})).unwrap();
+        assert_eq!(steps(&s, frame), [40.0], "index {index}");
+    }
+    s.run("layout.addElement", &json!({"kind": "grid", "frame": frame, "index": 4, "off": true})).unwrap_err();
+}
+
 /// One grid saves as it did: no `grids` key.
 #[test]
 fn a_frame_with_one_grid_saves_no_grids_key() {

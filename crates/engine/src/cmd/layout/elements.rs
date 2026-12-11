@@ -1369,18 +1369,17 @@ pub(in crate::cmd::layout) fn grids_changed(kind: &ElementKind, p: &Value, off: 
     if index >= rustgis_map::layout::MAX_GRIDS {
         return Err(format!("a frame has at most {} grids", rustgis_map::layout::MAX_GRIDS));
     }
-    if index > list.len() {
-        return Err(format!("this frame's next grid is \"index\" {}", list.len()));
-    }
     if off {
-        // Past the end there is nothing to remove.
+        // Past the end there is nothing to remove, whichever place it is.
         if index < list.len() {
             list.remove(index);
         }
     } else if let Some(g) = list.get_mut(index) {
         *g = grid_params(p, g.clone())?;
-    } else {
+    } else if index == list.len() {
         list.push(grid_params(p, Grid::default())?);
+    } else {
+        return Err(format!("this frame's next grid is \"index\" {}", list.len()));
     }
     Ok(list)
 }
