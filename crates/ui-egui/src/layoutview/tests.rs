@@ -5710,9 +5710,15 @@ fn several_grids_are_set_in_the_format_pane() {
 }
 
 /// A coordinate system the command refused stays with its grid, to be corrected, when an earlier
-/// grid is removed (#4019).
+/// grid is removed (#4019), whether it was refused just now or frames ago.
 #[test]
 fn removing_a_grid_keeps_a_refused_coordinate_system_for_the_next() {
+    for earlier in [false, true] {
+        a_refused_coordinate_system_after_a_removal(earlier);
+    }
+}
+
+fn a_refused_coordinate_system_after_a_removal(refused_frames_ago: bool) {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
     let mut app = RustGisApp::with_sample();
@@ -5740,6 +5746,11 @@ fn removing_a_grid_keeps_a_refused_coordinate_system_for_the_next() {
     h.run_steps(3);
     h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().type_text("not a coordinate system");
     h.run_steps(3);
+    if refused_frames_ago {
+        // Focus moves to the first box: the second one's text is sent, refused and kept.
+        h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").next().unwrap().focus();
+        h.run_steps(5);
+    }
     h.get_by_label("Remove Grid 1").click();
     h.run_steps(5);
     let shown = h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").next().unwrap().value();

@@ -508,7 +508,9 @@ pub(super) fn frame_sections(
                             // with that grid, to be corrected where it now is.
                             for (k, this) in keys.iter().enumerate().skip(n) {
                                 app.layout.sent.remove(this);
-                                if let Some(sent) = keys.get(k + 1).and_then(|next| app.layout.sent.remove(next)) {
+                                if let Some(mut sent) = keys.get(k + 1).and_then(|next| app.layout.sent.remove(next)) {
+                                    // Its row isn't drawn again this frame: kept by `save_drafts` all the same.
+                                    sent.drawn = true;
                                     app.layout.sent.insert(this.clone(), sent);
                                 }
                             }
