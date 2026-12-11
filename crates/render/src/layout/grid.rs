@@ -227,7 +227,7 @@ pub(super) type Taken = [Vec<(Edge, f32, f32)>; 2];
 
 /// A grid over a frame as [`plan_grid`] works it out, before any of it is drawn: its lines, its
 /// MGRS square names and the edge labels kept, so the frame can leave out the map labels that
-/// would fall under them (#3359) before [`GridPlan::paint`] draws them.
+/// would fall under them (#3359) before [`GridPlan::paint_lines`] and [`GridPlan::paint_text`] draw them.
 pub(super) struct GridPlan {
     ppp: f32,
     /// The lines and ticks, in pixels, with their colour and width in points.
