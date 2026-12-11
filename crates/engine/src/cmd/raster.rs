@@ -14,7 +14,7 @@ use rustgis_map::raster::{
 use rustgis_map::{ClassMethod, Ramp, RasterDefaults};
 use serde_json::{Value, json};
 
-use super::{b, f, ps};
+use super::{b, f, ps, uint};
 use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
@@ -436,7 +436,8 @@ fn stretch(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// Says which of `low`, `high` and `n` were given (not null) to a stretch that doesn't take them,
-/// or with no stretch at all (`code` None): they are left aside, and the caller is told (#4221).
+/// or with no `stretch` parameter (`code` None, even when `fromLayer` gave one): they are left aside,
+/// and the caller is told (#4221).
 fn notify_left_aside(s: &mut Session, p: &Value, code: Option<&str>) {
     let st = code.and_then(|c| Stretch::from_code(c, None, None, None, Some(0.0), Some(1.0), None));
     let takes: &[&str] = match st {
@@ -458,7 +459,7 @@ fn notify_left_aside(s: &mut Session, p: &Value, code: Option<&str>) {
     }
     let (keys, owners) = (unused.join(", "), owners.join(" and "));
     let is = if unused.len() == 1 { "it's" } else { "they're" };
-    let not = st.map_or_else(|| ", and no stretch was given".to_string(), |st| format!(", not {}", st.label()));
+    let not = st.map_or_else(|| r#", and "stretch" wasn't given"#.to_string(), |st| format!(", not {}", st.label()));
     s.notify(format!("{keys} left aside: {is} for {owners}{not}"), false);
 }
 
@@ -472,7 +473,7 @@ fn with(s: &mut Session, p: &Value, f: impl FnOnce(&mut RasterLayer, &Raster) ->
 
 /// A 1-based band parameter as a 0-based index inside the raster. One that isn't a whole number
 /// (2.5, text, a bool) is refused as one out of range is, not drawn as the band below (#4221).
-fn band(p: &Value, k: &str, r: &Raster) -> Result<Option<usize>, String> {
+pub(crate) fn band(p: &Value, k: &str, r: &Raster) -> Result<Option<usize>, String> {
     let n = r.band_count();
     match (p.get(k).filter(|v| !v.is_null()), f(p, k)) {
         (None, _) => Ok(None),
@@ -480,6 +481,16 @@ fn band(p: &Value, k: &str, r: &Raster) -> Result<Option<usize>, String> {
         (Some(_), Some(v)) if v.fract() == 0.0 => Err(format!("{k} {v}: the raster has bands 1–{n}")),
         (Some(_), Some(v)) => Err(format!("{k} {v}: a band is a whole number; the raster has bands 1–{n}")),
         (Some(v), None) => Err(format!("{k} {v}: a band is a whole number; the raster has bands 1–{n}")),
+    }
+}
+
+/// A 1-based band number given as `k`, or `default` when it isn't given (or is null), for a
+/// command that checks it against the raster itself (a band expression). One that isn't a whole
+/// number from 1 (4.5, -1, a bool) is refused, not read as the default (#4221).
+pub(crate) fn band_number(p: &Value, k: &str, default: u64) -> Result<u64, String> {
+    match p.get(k).filter(|v| !v.is_null()) {
+        None => Ok(default),
+        Some(v) => uint(p, k).filter(|b| *b >= 1).ok_or_else(|| format!("{k} {v}: a band is a whole number from 1")),
     }
 }
 

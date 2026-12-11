@@ -1354,7 +1354,8 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
     if !matches!(method.as_str(), "difference" | "ratio" | "percent") {
         return Err(format!("unknown method '{method}'"));
     }
-    let band = uint(p, "band").unwrap_or(1).saturating_sub(1) as usize;
+    // One that isn't a whole number from 1 to the bands is refused, not read as band 1 (#4221).
+    let band = super::raster::band(p, "band", a.held()).map_err(|e| format!("{}: {e}", a.held().name))?.unwrap_or(0);
     a.held().bands.get(band).ok_or("no such band")?;
     bfr.held().bands.get(band).ok_or_else(|| format!("{} has no band {}", bfr.held().name, band + 1))?;
     let out_name = name(p, format!("{}_change", a.held().name))?;
@@ -1818,8 +1819,9 @@ pub(crate) fn index_expression(idx: &str, blue: u64, green: u64, red: u64, nir: 
 /// What a spectral index reads of the session, and the work that makes it.
 pub(crate) fn index_work(s: &Session, p: &Value) -> Result<super::workflows::Work, String> {
     let r = input(s, p)?;
-    let bn = |k: &str, d: u64| uint(p, k).unwrap_or(d);
-    let (blue, green, red, nir, swir) = (bn("blue", 1), bn("green", 2), bn("red", 3), bn("nir", 4), bn("swir", 5));
+    // A band that isn't a whole number from 1 is refused, not read as the default (#4221).
+    let bn = |k: &str, d: u64| super::raster::band_number(p, k, d);
+    let (blue, green, red, nir, swir) = (bn("blue", 1)?, bn("green", 2)?, bn("red", 3)?, bn("nir", 4)?, bn("swir", 5)?);
     let idx = ps(p, "index").ok_or("index is required")?;
     let expr = index_expression(idx, blue, green, red, nir, swir)?;
     let out = name(p, format!("{}_{idx}", r.held().name))?;

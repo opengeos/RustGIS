@@ -36792,7 +36792,7 @@ fn stretch_values_and_band_numbers_a_raster_cant_use_are_refused() {
         (
             "raster.setDefaultStyle",
             json!({"low": 5, "high": 5}),
-            "low, high left aside: they're for Percent Clip, and no stretch was given",
+            r#"low, high left aside: they're for Percent Clip, and "stretch" wasn't given"#,
         ),
     ] {
         let mark = s.notice_mark();
@@ -36800,6 +36800,13 @@ fn stretch_values_and_band_numbers_a_raster_cant_use_are_refused() {
         assert_eq!(aside(&s, mark), [want], "{p}");
     }
     s.run("raster.stretch", &json!({"type": "minMax"})).unwrap();
+    // A stretch taken from a layer doesn't take them either: they go with a "stretch" given beside.
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    s.run("raster.stretch", &json!({"type": "minMax"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("raster.setDefaultStyle", &json!({"fromLayer": true, "layer": "rgb", "low": 5})).unwrap();
+    assert_eq!(s.raster_defaults.stretch, Stretch::MinMax);
+    assert_eq!(aside(&s, mark), [r#"low left aside: it's for Percent Clip, and "stretch" wasn't given"#]);
     // The default style refuses them alike.
     let defaults = s.raster_defaults.clone();
     for (p, want) in [
@@ -36850,6 +36857,37 @@ fn stretch_values_and_band_numbers_a_raster_cant_use_are_refused() {
     }
     s.run("raster.enhance", &json!({"brightness": "20", "gamma": null})).unwrap();
     assert_eq!(enhanced(&s), (20.0, -100.0, 0.1));
+    // The other commands that take a band read it alike, not as band 1.
+    let range = "the raster has bands 1–3";
+    for (cmd, p, want) in [
+        ("raster.function", json!({"layer": "rgb", "function": "slope", "band": 2.5}), format!("rgb: band 2.5: {whole}")),
+        ("raster.function", json!({"layer": "rgb", "function": "slope", "band": -1}), format!("rgb: band -1: {range}")),
+        ("analysis.viewshed", json!({"layer": "rgb", "lon": 10.5, "lat": 49.5, "band": "x"}), format!(r#"rgb: band "x": {whole}"#)),
+        ("raster.change", json!({"before": "rgb", "after": "rgb", "band": true}), format!("rgb: band true: {whole}")),
+        ("raster.change", json!({"before": "rgb", "after": "rgb", "band": 0}), format!("rgb: band 0: {range}")),
+        ("raster.function", json!({"layer": "rgb", "function": "ndvi", "nir": 4.5}), "nir 4.5: a band is a whole number from 1".into()),
+        (
+            "raster.function",
+            json!({"layer": "rgb", "function": "ndvi", "nir": 3, "red": -1}),
+            "red -1: a band is a whole number from 1".into(),
+        ),
+        ("raster.index", json!({"layer": "rgb", "index": "ndvi", "nir": true}), "nir true: a band is a whole number from 1".into()),
+        ("raster.index", json!({"layer": "rgb", "index": "ndwi", "green": 0}), "green 0: a band is a whole number from 1".into()),
+    ] {
+        assert_eq!(s.run(cmd, &p).unwrap_err(), want, "{cmd} {p}");
+    }
+    // A whole band in range, as a number or as text, is the band read.
+    let layers = s.map().layers.len();
+    s.run("raster.function", &json!({"layer": "rgb", "function": "slope", "band": "2", "name": "slope2"})).unwrap();
+    s.run("raster.function", &json!({"layer": "rgb", "function": "slope", "name": "slope1"})).unwrap();
+    s.run("raster.change", &json!({"before": "rgb", "after": "rgb", "band": 3})).unwrap();
+    s.run("raster.function", &json!({"layer": "rgb", "function": "ndvi", "nir": "3", "red": 1})).unwrap();
+    s.run("raster.index", &json!({"layer": "rgb", "index": "ndvi", "nir": 3, "red": "2"})).unwrap();
+    assert_eq!(s.map().layers.len(), layers + 5);
+    let cells = |s: &Session, name: &str| {
+        s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).and_then(|r| r.data.as_ref()).unwrap().bands[0].data.clone()
+    };
+    assert_ne!(cells(&s, "slope2"), cells(&s, "slope1"), "band 2 is read, not band 1");
 }
 
 /// A resample's factor is a whole number from 2 to 64: one given outside that, or with a fraction,
