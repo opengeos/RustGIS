@@ -687,9 +687,9 @@ fn on_disk(p: &str) -> bool {
     !cfg!(target_arch = "wasm32") && Path::new(p).exists()
 }
 
-/// Table outputs that tool `id` writes as a vector file with no geometries, refusing a `.csv` path
-/// ("Unknown or unsupported vector format", runner 1.8.3, #4247). They are written as GeoJSON,
-/// which comes back as a table.
+/// Table outputs that tool `id` writes as a vector file, refusing a `.csv` path ("Unknown or
+/// unsupported vector format", runner 1.8.3, #4247). They are written as GeoJSON and read back as
+/// any GeoJSON output is: a table when no row has a geometry.
 fn table_as_geojson(id: &str, name: &str) -> bool {
     matches!(
         (id, name),
@@ -1219,11 +1219,8 @@ fn load(
                     // A vector output with no features isn't a table, though none of its rows has a
                     // geometry (#4091). It isn't added as a layer either: no reader gives an empty
                     // file a geometry type, so the layer's would be a guess. Said, as having none
-                    // that could be read when the reader left out the ones it had (said above). A
-                    // table output written as GeoJSON ([`table_as_geojson`]) is a table, as a `.csv`.
-                    let stem = Path::new(original).file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                    let table = ext == "csv" || (ext == "geojson" && table_as_geojson(&job.tool, stem));
-                    if ds.features.is_empty() && !table {
+                    // that could be read when the reader left out the ones it had (said above).
+                    if ds.features.is_empty() && ext != "csv" {
                         let none = if report.skipped > 0 { "no features that could be read" } else { "no features" };
                         messages.push(format!("{}: the output '{layer_name}' has {none}, so no layer is added", job.name));
                         return None;
