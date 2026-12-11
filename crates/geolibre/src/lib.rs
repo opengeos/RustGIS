@@ -689,7 +689,10 @@ fn on_disk(p: &str) -> bool {
 
 /// Table outputs that tool `id` writes as a vector file, refusing a `.csv` path ("Unknown or
 /// unsupported vector format", runner 1.8.3, #4247). They are written as GeoJSON and read back as
-/// any GeoJSON output is: a table when no row has a geometry.
+/// any GeoJSON output is: a table when no row has a geometry. The tools are the ones #4247 ran on
+/// runner 1.8.3; the parameter names are from their sources in opengeos/geolibre-rust
+/// (`crates/geolibre-tools/src/<tool>.rs`, each written with `write_or_store_layer`). A new runner
+/// version may rename or add one: no test here can check these against a real manifest.
 fn table_as_geojson(id: &str, name: &str) -> bool {
     matches!(
         (id, name),
