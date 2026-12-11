@@ -74,6 +74,21 @@ fn a_label_not_placed_stays_at_its_label_point_and_is_said() {
     let out = s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     assert_eq!(out["annotations"], total);
     assert!(said(&s, mark, "weren't placed"));
+    // Nothing of theirs is dropped: no loss.
+    assert!(!moved_loss(&s, mark));
+}
+
+#[test]
+fn a_label_not_placed_that_loses_its_offset_is_a_changed_position() {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Cities", "offset": [12, -8]})).unwrap();
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(
+        s.notices_since(mark)
+            .iter()
+            .any(|n| n.text.contains("weren't placed") && n.loss() == Some(rustgis_data::loss::LossCode::ChangedPosition))
+    );
 }
 
 #[test]
@@ -357,6 +372,9 @@ fn converting_asks_for_no_tiles() {
     });
     let mut s = world();
     s.map_mut().tiles.push(rustgis_map::TileLayer::new("Web", rustgis_map::TileKind::Raster, "https://tiles.test/{z}/{x}/{y}.png"));
+    // Terrain too: water without a level reads its shore's heights from the terrain's tiles.
+    s.run("map.terrain", &json!({"tiles": "https://dem.test/{z}/{x}/{y}.png", "water": {"layer": "Countries"}})).unwrap();
+    ASKED.lock().unwrap().clear();
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     crate::render::rustgis_tiles::cache::wait(std::time::Duration::from_secs(5));
     assert_eq!(*ASKED.lock().unwrap(), Vec::<String>::new());
@@ -371,6 +389,7 @@ fn with_more_features_than_memory_draws_labels_stay_at_their_points() {
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     crate::cmd::labels::PLACE_LIMIT.set(None);
     assert!(said(&s, mark, "too many features to place"));
+    assert!(said(&s, mark, "export the features you need"), "a way out that lowers what is counted");
     assert!(moved_loss(&s, mark), "left away from where the map draws them");
     assert!(!said(&s, mark, "placed at 1:") && !said(&s, mark, "weren't placed"));
     let ds = |name: &str| {
