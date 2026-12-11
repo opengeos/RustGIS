@@ -21,6 +21,14 @@ const DRAIN: Duration = Duration::from_secs(5);
 /// stops (it can't otherwise see the client's end of input, queued behind the unread requests).
 const STALL: Duration = Duration::from_secs(30);
 
+fn stall_timeout() -> Duration {
+    std::env::var("RUSTGIS_MCP_STALL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(100, 30_000)))
+        .unwrap_or(STALL)
+}
+
 /// The server's input and output when it must save on the way out: `read` waits for framed stdin
 /// or a stop, and `write` hands each reply to a writer thread, so a client that stops reading
 /// can't hold the server in a write where it never sees the stop. A stop is a shutdown signal,
@@ -123,9 +131,10 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
         move |line: &str| {
             let Some(sender) = reply.borrow().clone() else { return false };
             let size = u32::try_from(line.len()).unwrap_or(u32::MAX).clamp(1, BYTES_HELD);
+            let stall = stall_timeout();
             let handed = runtime.block_on(async {
                 // Built inside the runtime: its timer needs one.
-                tokio::time::timeout(STALL, async {
+                tokio::time::timeout(stall, async {
                     let Some(Ok(share)) = until_stopped(&stopped, Arc::clone(&bytes).acquire_many_owned(size)).await else {
                         return false;
                     };
@@ -147,7 +156,7 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
                 }
                 Err(_) => {
                     refused.set(refused.get() + 1);
-                    eprintln!("rustgis-cli: the client hasn't read a reply in {} s; stopping", STALL.as_secs());
+                    eprintln!("rustgis-cli: the client hasn't read a reply in {} s; stopping", stall.as_secs());
                     false
                 }
             }
