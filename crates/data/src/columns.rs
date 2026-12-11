@@ -51,8 +51,20 @@ impl<'a> ValueKey<'a> {
 
 #[derive(Clone, Debug)]
 enum Dict {
-    U8 { dict: Vec<Value>, idx: Vec<u8> },
-    U16 { dict: Vec<Value>, idx: Vec<u16> },
+    U8 { dict: Vec<Value>, counts: Vec<u16>, idx: Vec<u8> },
+    U16 { dict: Vec<Value>, counts: Vec<u16>, idx: Vec<u16> },
+}
+
+fn try_clone_value(v: &Value) -> Result<Value, TryReserveError> {
+    match v {
+        Value::Text(s) => {
+            let mut copy = String::new();
+            copy.try_reserve_exact(s.len())?;
+            copy.push_str(s);
+            Ok(Value::Text(copy))
+        }
+        other => Ok(other.clone()),
+    }
 }
 
 impl Dict {
@@ -65,22 +77,24 @@ impl Dict {
 
     fn into_vec(self) -> Vec<Value> {
         match self {
-            Dict::U8 { dict, idx } => idx.into_iter().map(|c| dict.get(usize::from(c)).cloned().unwrap_or(Value::Null)).collect(),
-            Dict::U16 { dict, idx } => idx.into_iter().map(|c| dict.get(usize::from(c)).cloned().unwrap_or(Value::Null)).collect(),
+            Dict::U8 { dict, idx, .. } => idx.into_iter().map(|c| dict.get(usize::from(c)).cloned().unwrap_or(Value::Null)).collect(),
+            Dict::U16 { dict, idx, .. } => idx.into_iter().map(|c| dict.get(usize::from(c)).cloned().unwrap_or(Value::Null)).collect(),
         }
     }
 
     fn try_to_vec(&self, additional: usize) -> Result<Vec<Value>, TryReserveError> {
         let mut out = reserved(self.len().saturating_add(additional))?;
         match self {
-            Dict::U8 { dict, idx } => {
+            Dict::U8 { dict, idx, .. } => {
                 for &c in idx {
-                    out.push(dict.get(usize::from(c)).cloned().unwrap_or(Value::Null));
+                    let v = dict.get(usize::from(c)).map_or(Ok(Value::Null), try_clone_value)?;
+                    out.push(v);
                 }
             }
-            Dict::U16 { dict, idx } => {
+            Dict::U16 { dict, idx, .. } => {
                 for &c in idx {
-                    out.push(dict.get(usize::from(c)).cloned().unwrap_or(Value::Null));
+                    let v = dict.get(usize::from(c)).map_or(Ok(Value::Null), try_clone_value)?;
+                    out.push(v);
                 }
             }
         }
@@ -89,24 +103,29 @@ impl Dict {
 
     fn prune_unused(&mut self) {
         match self {
-            Dict::U8 { dict, idx } => {
-                let mut used = vec![false; dict.len()];
+            Dict::U8 { dict, counts, idx } => {
+                let mut used = vec![0u16; dict.len()];
                 for &c in idx.iter() {
                     if let Some(u) = used.get_mut(usize::from(c)) {
-                        *u = true;
+                        *u = u.saturating_add(1);
                     }
                 }
-                if used.iter().all(|&u| u) {
+                if used.iter().all(|&u| u > 0) {
+                    *counts = used;
                     return;
                 }
                 let mut remap = vec![0u8; dict.len()];
                 let mut new_dict = Vec::new();
-                for (old, (v, keep)) in std::mem::take(dict).into_iter().zip(used).enumerate() {
-                    if keep && let Ok(code) = u8::try_from(new_dict.len()) {
+                let mut new_counts = Vec::new();
+                for (old, (v, count)) in std::mem::take(dict).into_iter().zip(used).enumerate() {
+                    if count > 0
+                        && let Ok(code) = u8::try_from(new_dict.len())
+                    {
                         if let Some(r) = remap.get_mut(old) {
                             *r = code;
                         }
                         new_dict.push(v);
+                        new_counts.push(count);
                     }
                 }
                 for c in idx.iter_mut() {
@@ -115,25 +134,31 @@ impl Dict {
                     }
                 }
                 *dict = new_dict;
+                *counts = new_counts;
             }
-            Dict::U16 { dict, idx } => {
-                let mut used = vec![false; dict.len()];
+            Dict::U16 { dict, counts, idx } => {
+                let mut used = vec![0u16; dict.len()];
                 for &c in idx.iter() {
                     if let Some(u) = used.get_mut(usize::from(c)) {
-                        *u = true;
+                        *u = u.saturating_add(1);
                     }
                 }
-                if used.iter().all(|&u| u) {
+                if used.iter().all(|&u| u > 0) {
+                    *counts = used;
                     return;
                 }
                 let mut remap = vec![0u16; dict.len()];
                 let mut new_dict = Vec::new();
-                for (old, (v, keep)) in std::mem::take(dict).into_iter().zip(used).enumerate() {
-                    if keep && let Ok(code) = u16::try_from(new_dict.len()) {
+                let mut new_counts = Vec::new();
+                for (old, (v, count)) in std::mem::take(dict).into_iter().zip(used).enumerate() {
+                    if count > 0
+                        && let Ok(code) = u16::try_from(new_dict.len())
+                    {
                         if let Some(r) = remap.get_mut(old) {
                             *r = code;
                         }
                         new_dict.push(v);
+                        new_counts.push(count);
                     }
                 }
                 for c in idx.iter_mut() {
@@ -142,6 +167,7 @@ impl Dict {
                     }
                 }
                 *dict = new_dict;
+                *counts = new_counts;
             }
         }
     }
@@ -154,7 +180,7 @@ impl Dict {
 #[derive(Clone, Debug)]
 pub struct Col {
     dense: Vec<Value>,
-    dict: Option<Dict>,
+    dict: Option<Box<Dict>>,
 }
 
 impl Col {
@@ -226,6 +252,15 @@ impl Col {
         let Ok(mut dict) = reserved::<Value>(distinct) else {
             return Col::dense(values);
         };
+        let Ok(mut counts) = reserved::<u16>(distinct) else {
+            return Col::dense(values);
+        };
+        counts.resize(distinct, 0);
+        for &c in &raw_idx {
+            if let Some(cnt) = counts.get_mut(usize::from(c)) {
+                *cnt = cnt.saturating_add(1);
+            }
+        }
         if distinct <= DICT8_MAX {
             let Ok(mut idx) = reserved::<u8>(len) else {
                 return Col::dense(values);
@@ -236,20 +271,22 @@ impl Col {
                 }
             }
             idx.extend(raw_idx.into_iter().map(|c| c as u8));
-            Col { dense: Vec::new(), dict: Some(Dict::U8 { dict, idx }) }
+            Col { dense: Vec::new(), dict: Some(Box::new(Dict::U8 { dict, counts, idx })) }
         } else {
             for row in first_at {
                 if let Some(cell) = values.get_mut(row) {
                     dict.push(std::mem::take(cell));
                 }
             }
-            Col { dense: Vec::new(), dict: Some(Dict::U16 { dict, idx: raw_idx }) }
+            Col { dense: Vec::new(), dict: Some(Box::new(Dict::U16 { dict, counts, idx: raw_idx })) }
         }
     }
 
     pub(crate) fn uniform(value: Value, len: usize) -> Col {
-        if len >= DICT_MIN_ROWS {
-            Col { dense: Vec::new(), dict: Some(Dict::U8 { dict: vec![value], idx: vec![0; len] }) }
+        if len >= DICT_MIN_ROWS
+            && let Ok(count) = u16::try_from(len)
+        {
+            Col { dense: Vec::new(), dict: Some(Box::new(Dict::U8 { dict: vec![value], counts: vec![count], idx: vec![0; len] })) }
         } else {
             Col::dense(vec![value; len])
         }
@@ -279,10 +316,10 @@ impl Col {
 
     #[inline]
     pub(crate) fn get(&self, i: usize) -> Option<&Value> {
-        match &self.dict {
+        match self.dict.as_deref() {
             None => self.dense.get(i),
-            Some(Dict::U8 { dict, idx }) => idx.get(i).and_then(|&c| dict.get(usize::from(c))),
-            Some(Dict::U16 { dict, idx }) => idx.get(i).and_then(|&c| dict.get(usize::from(c))),
+            Some(Dict::U8 { dict, idx, .. }) => idx.get(i).and_then(|&c| dict.get(usize::from(c))),
+            Some(Dict::U16 { dict, idx, .. }) => idx.get(i).and_then(|&c| dict.get(usize::from(c))),
         }
     }
 
@@ -298,7 +335,7 @@ impl Col {
 
     #[cfg(test)]
     pub(crate) fn as_ptr(&self) -> *const Value {
-        match &self.dict {
+        match self.dict.as_deref() {
             None => self.dense.as_ptr(),
             Some(Dict::U8 { dict, .. } | Dict::U16 { dict, .. }) => dict.as_ptr(),
         }
@@ -338,32 +375,62 @@ impl Col {
         if i >= self.len() {
             return None;
         }
-        match &mut self.dict {
+        match self.dict.as_deref_mut() {
             None => self.dense.get_mut(i).map(|cell| std::mem::replace(cell, value)),
-            Some(Dict::U8 { dict, idx }) => {
+            Some(Dict::U8 { dict, counts, idx }) => {
                 let old_code = *idx.get(i)?;
-                let sole_ref = !idx.iter().enumerate().any(|(j, &c)| j != i && c == old_code);
+                let old_pos = usize::from(old_code);
+                let sole_ref = counts.get(old_pos).copied().unwrap_or(0) <= 1;
                 let key = ValueKey::of(&value);
-                if let Some(pos) = dict.iter().position(|d| ValueKey::of(d) == key)
+                if let Some(pos) =
+                    dict.iter().enumerate().position(|(p, d)| counts.get(p).copied().unwrap_or(0) > 0 && ValueKey::of(d) == key)
                     && let Ok(code) = u8::try_from(pos)
                 {
+                    if code == old_code {
+                        return dict.get(old_pos).cloned();
+                    }
                     if let Some(slot) = idx.get_mut(i) {
                         *slot = code;
                     }
-                    return if sole_ref && code != old_code {
-                        dict.get_mut(usize::from(old_code)).map(std::mem::take)
-                    } else {
-                        dict.get(usize::from(old_code)).cloned()
-                    };
+                    if let Some(c) = counts.get_mut(pos) {
+                        *c = c.saturating_add(1);
+                    }
+                    if let Some(c) = counts.get_mut(old_pos) {
+                        *c = c.saturating_sub(1);
+                    }
+                    return if sole_ref { dict.get_mut(old_pos).map(std::mem::take) } else { dict.get(old_pos).cloned() };
                 }
                 if sole_ref {
-                    return dict.get_mut(usize::from(old_code)).map(|cell| std::mem::replace(cell, value));
+                    return dict.get_mut(old_pos).map(|cell| std::mem::replace(cell, value));
+                }
+                // Reuse a dead dictionary slot (count == 0) before growing or promoting.
+                if let Some(free) = counts.iter().position(|&c| c == 0)
+                    && let Ok(code) = u8::try_from(free)
+                {
+                    let old = dict.get(old_pos).cloned()?;
+                    if let Some(slot) = dict.get_mut(free) {
+                        *slot = value;
+                    }
+                    if let Some(c) = counts.get_mut(free) {
+                        *c = 1;
+                    }
+                    if let Some(c) = counts.get_mut(old_pos) {
+                        *c = c.saturating_sub(1);
+                    }
+                    if let Some(slot) = idx.get_mut(i) {
+                        *slot = code;
+                    }
+                    return Some(old);
                 }
                 if dict.len() < DICT8_MAX
                     && let Ok(code) = u8::try_from(dict.len())
                 {
-                    let old = dict.get(usize::from(old_code)).cloned()?;
+                    let old = dict.get(old_pos).cloned()?;
                     dict.push(value);
+                    counts.push(1);
+                    if let Some(c) = counts.get_mut(old_pos) {
+                        *c = c.saturating_sub(1);
+                    }
                     if let Some(slot) = idx.get_mut(i) {
                         *slot = code;
                     }
@@ -371,30 +438,59 @@ impl Col {
                 }
                 self.make_dense().get_mut(i).map(|cell| std::mem::replace(cell, value))
             }
-            Some(Dict::U16 { dict, idx }) => {
+            Some(Dict::U16 { dict, counts, idx }) => {
                 let old_code = *idx.get(i)?;
-                let sole_ref = !idx.iter().enumerate().any(|(j, &c)| j != i && c == old_code);
+                let old_pos = usize::from(old_code);
+                let sole_ref = counts.get(old_pos).copied().unwrap_or(0) <= 1;
                 let key = ValueKey::of(&value);
-                if let Some(pos) = dict.iter().position(|d| ValueKey::of(d) == key)
+                if let Some(pos) =
+                    dict.iter().enumerate().position(|(p, d)| counts.get(p).copied().unwrap_or(0) > 0 && ValueKey::of(d) == key)
                     && let Ok(code) = u16::try_from(pos)
                 {
+                    if code == old_code {
+                        return dict.get(old_pos).cloned();
+                    }
                     if let Some(slot) = idx.get_mut(i) {
                         *slot = code;
                     }
-                    return if sole_ref && code != old_code {
-                        dict.get_mut(usize::from(old_code)).map(std::mem::take)
-                    } else {
-                        dict.get(usize::from(old_code)).cloned()
-                    };
+                    if let Some(c) = counts.get_mut(pos) {
+                        *c = c.saturating_add(1);
+                    }
+                    if let Some(c) = counts.get_mut(old_pos) {
+                        *c = c.saturating_sub(1);
+                    }
+                    return if sole_ref { dict.get_mut(old_pos).map(std::mem::take) } else { dict.get(old_pos).cloned() };
                 }
                 if sole_ref {
-                    return dict.get_mut(usize::from(old_code)).map(|cell| std::mem::replace(cell, value));
+                    return dict.get_mut(old_pos).map(|cell| std::mem::replace(cell, value));
+                }
+                if let Some(free) = counts.iter().position(|&c| c == 0)
+                    && let Ok(code) = u16::try_from(free)
+                {
+                    let old = dict.get(old_pos).cloned()?;
+                    if let Some(slot) = dict.get_mut(free) {
+                        *slot = value;
+                    }
+                    if let Some(c) = counts.get_mut(free) {
+                        *c = 1;
+                    }
+                    if let Some(c) = counts.get_mut(old_pos) {
+                        *c = c.saturating_sub(1);
+                    }
+                    if let Some(slot) = idx.get_mut(i) {
+                        *slot = code;
+                    }
+                    return Some(old);
                 }
                 if dict.len() < DICT16_MAX
                     && let Ok(code) = u16::try_from(dict.len())
                 {
-                    let old = dict.get(usize::from(old_code)).cloned()?;
+                    let old = dict.get(old_pos).cloned()?;
                     dict.push(value);
+                    counts.push(1);
+                    if let Some(c) = counts.get_mut(old_pos) {
+                        *c = c.saturating_sub(1);
+                    }
                     if let Some(slot) = idx.get_mut(i) {
                         *slot = code;
                     }
@@ -413,31 +509,37 @@ impl Col {
         if i >= self.len() {
             return;
         }
-        match &mut self.dict {
+        match self.dict.as_deref_mut() {
             None => {
                 self.dense.remove(i);
             }
-            Some(Dict::U8 { dict, idx }) => {
-                let code = idx.remove(i);
-                if !idx.contains(&code)
-                    && let Some(slot) = dict.get_mut(usize::from(code))
-                {
-                    *slot = Value::Null;
+            Some(Dict::U8 { dict, counts, idx }) => {
+                let code = usize::from(idx.remove(i));
+                if let Some(c) = counts.get_mut(code) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0
+                        && let Some(slot) = dict.get_mut(code)
+                    {
+                        *slot = Value::Null;
+                    }
                 }
             }
-            Some(Dict::U16 { dict, idx }) => {
-                let code = idx.remove(i);
-                if !idx.contains(&code)
-                    && let Some(slot) = dict.get_mut(usize::from(code))
-                {
-                    *slot = Value::Null;
+            Some(Dict::U16 { dict, counts, idx }) => {
+                let code = usize::from(idx.remove(i));
+                if let Some(c) = counts.get_mut(code) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0
+                        && let Some(slot) = dict.get_mut(code)
+                    {
+                        *slot = Value::Null;
+                    }
                 }
             }
         }
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
-        match &mut self.dict {
+        match self.dict.as_deref_mut() {
             None => self.dense.truncate(len),
             Some(d) => {
                 match d {
@@ -461,28 +563,32 @@ impl Col {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        match &self.dict {
+        match self.dict.as_deref() {
             None => values_bytes(&self.dense),
-            Some(Dict::U8 { dict, idx }) => values_bytes(dict).saturating_add(vec_bytes(idx)),
-            Some(Dict::U16 { dict, idx }) => values_bytes(dict).saturating_add(vec_bytes(idx)),
+            Some(Dict::U8 { dict, counts, idx }) => values_bytes(dict).saturating_add(vec_bytes(counts)).saturating_add(vec_bytes(idx)),
+            Some(Dict::U16 { dict, counts, idx }) => values_bytes(dict).saturating_add(vec_bytes(counts)).saturating_add(vec_bytes(idx)),
         }
     }
 
     pub(crate) fn measured(&self, block: &impl Fn(usize) -> usize) -> usize {
-        match &self.dict {
+        match self.dict.as_deref() {
             None => measured(&self.dense, block),
-            Some(Dict::U8 { dict, idx }) => measured(dict, block).saturating_add(block(vec_bytes(idx))),
-            Some(Dict::U16 { dict, idx }) => measured(dict, block).saturating_add(block(vec_bytes(idx))),
+            Some(Dict::U8 { dict, counts, idx }) => {
+                measured(dict, block).saturating_add(block(vec_bytes(counts))).saturating_add(block(vec_bytes(idx)))
+            }
+            Some(Dict::U16 { dict, counts, idx }) => {
+                measured(dict, block).saturating_add(block(vec_bytes(counts))).saturating_add(block(vec_bytes(idx)))
+            }
         }
     }
 
     pub(crate) fn heap_payload_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
-        match &self.dict {
+        match self.dict.as_deref() {
             None => self.dense.iter().fold(0usize, |n, cell| n.saturating_add(cell.heap_bytes(block))),
-            Some(Dict::U8 { dict, idx }) => {
+            Some(Dict::U8 { dict, idx, .. }) => {
                 idx.iter().filter_map(|&c| dict.get(usize::from(c))).fold(0usize, |n, cell| n.saturating_add(cell.heap_bytes(block)))
             }
-            Some(Dict::U16 { dict, idx }) => {
+            Some(Dict::U16 { dict, idx, .. }) => {
                 idx.iter().filter_map(|&c| dict.get(usize::from(c))).fold(0usize, |n, cell| n.saturating_add(cell.heap_bytes(block)))
             }
         }
@@ -572,9 +678,24 @@ impl Part {
             return false;
         }
         // Give repeated fills room to grow, while keeping capacity within one part.
+        // Do not pre-decode dictionary columns when both sides are encoded so `move_col_prefix`
+        // can remap indices directly without expanding strings.
         let len = self.len() + take;
-        if self.capacity() < len && self.try_grow(len.max(grown_capacity(self.len()))).is_err() {
+        let target = len.max(grown_capacity(self.len()));
+        let additional = target.saturating_sub(self.len());
+        if self.ids.capacity() < target && Arc::make_mut(&mut self.ids).try_reserve_exact(additional).is_err() {
             return false;
+        }
+        if self.geoms.capacity() < target && Arc::make_mut(&mut self.geoms).try_reserve_exact(additional).is_err() {
+            return false;
+        }
+        for (left_c, right_c) in self.cols.iter_mut().zip(&right.cols) {
+            if !(left_c.is_encoded() && right_c.is_encoded())
+                && left_c.capacity() < target
+                && Arc::make_mut(left_c).try_reserve_exact(additional).is_err()
+            {
+                return false;
+            }
         }
         move_prefix(&mut self.ids, &mut right.ids, take);
         move_prefix(&mut self.geoms, &mut right.geoms, take);
@@ -825,6 +946,7 @@ impl ReadBuilder {
             for col in &mut part.cols {
                 Arc::make_mut(col).make_dense().push(attrs.next().unwrap_or(Value::Null));
             }
+            drop(attrs);
             if part.len() == PART {
                 let headroom = left.saturating_sub(held);
                 part.compact_cols(Some(headroom));
@@ -1032,7 +1154,7 @@ impl Table {
         }
         if in_tail > 0
             && let Some(part) = self.parts.last_mut()
-            && part.capacity() - part.len() < in_tail
+            && part.capacity().saturating_sub(part.len()) < in_tail
         {
             // Reserving one row at a time grows at the same rate as a series of pushes.
             let len = part.len();
@@ -1368,8 +1490,9 @@ impl Table {
                 if !keep {
                     continue;
                 }
-                // Releasing old Undo steps can make this column unique before it is read.
-                if Arc::strong_count(&was) > 1 {
+                // Releasing old Undo steps can make this column unique before it is read;
+                // decoding an encoded column into `Vec<Value>` also clones its dictionary text.
+                if Arc::strong_count(&was) > 1 || was.is_encoded() {
                     copy(was.heap_payload_bytes(&allocation_block));
                 }
                 match Arc::try_unwrap(was) {
@@ -1549,26 +1672,32 @@ fn move_col_prefix(left: &mut Arc<Col>, right: &mut Arc<Col>, take: usize) {
 }
 
 fn try_move_dict_prefix(left: &mut Col, right: &mut Col, take: usize) -> bool {
-    let (Some(ld), Some(rd)) = (&mut left.dict, &mut right.dict) else { return false };
-    // Collect distinct codes from right's prefix and map them into left's dictionary.
+    let (Some(ld), Some(rd)) = (left.dict.as_deref_mut(), right.dict.as_deref_mut()) else { return false };
     let (r_dict, r_prefix): (&Vec<Value>, Vec<usize>) = match rd {
-        Dict::U8 { dict, idx } => (dict, idx.iter().take(take).map(|&c| usize::from(c)).collect()),
-        Dict::U16 { dict, idx } => (dict, idx.iter().take(take).map(|&c| usize::from(c)).collect()),
+        Dict::U8 { dict, idx, .. } => (dict, idx.iter().take(take).map(|&c| usize::from(c)).collect()),
+        Dict::U16 { dict, idx, .. } => (dict, idx.iter().take(take).map(|&c| usize::from(c)).collect()),
     };
+    let mut code_map: Vec<Option<u16>> = vec![None; r_dict.len()];
     let mut mapped: Vec<u16> = Vec::with_capacity(take);
     let mut new_entries: Vec<Value> = Vec::new();
-    let l_dict_ref: &[Value] = match ld {
-        Dict::U8 { dict, .. } | Dict::U16 { dict, .. } => dict,
+    let (l_dict_ref, l_counts_ref): (&[Value], &[u16]) = match ld {
+        Dict::U8 { dict, counts, .. } | Dict::U16 { dict, counts, .. } => (dict, counts),
     };
     for &rc in &r_prefix {
+        if let Some(Some(code)) = code_map.get(rc).copied() {
+            mapped.push(code);
+            continue;
+        }
         let Some(v) = r_dict.get(rc) else { return false };
         let key = ValueKey::of(v);
-        if let Some(pos) = l_dict_ref.iter().position(|d| ValueKey::of(d) == key) {
+        let code = if let Some(pos) =
+            l_dict_ref.iter().enumerate().position(|(p, d)| l_counts_ref.get(p).copied().unwrap_or(0) > 0 && ValueKey::of(d) == key)
+        {
             let Ok(code) = u16::try_from(pos) else { return false };
-            mapped.push(code);
+            code
         } else if let Some(pos) = new_entries.iter().position(|d| ValueKey::of(d) == key) {
             let Ok(code) = u16::try_from(l_dict_ref.len() + pos) else { return false };
-            mapped.push(code);
+            code
         } else {
             let next = l_dict_ref.len() + new_entries.len();
             if next >= DICT16_MAX {
@@ -1576,25 +1705,48 @@ fn try_move_dict_prefix(left: &mut Col, right: &mut Col, take: usize) -> bool {
             }
             let Ok(code) = u16::try_from(next) else { return false };
             new_entries.push(v.clone());
-            mapped.push(code);
+            code
+        };
+        if let Some(slot) = code_map.get_mut(rc) {
+            *slot = Some(code);
         }
+        mapped.push(code);
     }
     let total_dict = l_dict_ref.len() + new_entries.len();
     match ld {
-        Dict::U8 { dict, idx } if total_dict <= DICT8_MAX => {
+        Dict::U8 { dict, counts, idx } if total_dict <= DICT8_MAX => {
             dict.extend(new_entries);
-            idx.extend(mapped.into_iter().map(|c| c as u8));
+            counts.resize(dict.len(), 0);
+            for c in mapped {
+                if let Some(cnt) = counts.get_mut(usize::from(c)) {
+                    *cnt = cnt.saturating_add(1);
+                }
+                idx.push(c as u8);
+            }
         }
-        Dict::U8 { dict, idx } => {
+        Dict::U8 { dict, counts, idx } => {
             let mut new_dict = std::mem::take(dict);
+            let mut new_counts = std::mem::take(counts);
             new_dict.extend(new_entries);
+            new_counts.resize(new_dict.len(), 0);
             let mut new_idx: Vec<u16> = idx.iter().map(|&c| u16::from(c)).collect();
-            new_idx.extend(mapped);
-            *ld = Dict::U16 { dict: new_dict, idx: new_idx };
+            for c in mapped {
+                if let Some(cnt) = new_counts.get_mut(usize::from(c)) {
+                    *cnt = cnt.saturating_add(1);
+                }
+                new_idx.push(c);
+            }
+            *ld = Dict::U16 { dict: new_dict, counts: new_counts, idx: new_idx };
         }
-        Dict::U16 { dict, idx } => {
+        Dict::U16 { dict, counts, idx } => {
             dict.extend(new_entries);
-            idx.extend(mapped);
+            counts.resize(dict.len(), 0);
+            for c in mapped {
+                if let Some(cnt) = counts.get_mut(usize::from(c)) {
+                    *cnt = cnt.saturating_add(1);
+                }
+                idx.push(c);
+            }
         }
     }
     match rd {
@@ -1621,7 +1773,7 @@ fn trim_buffer<T>(buffer: &mut Arc<Vec<T>>) {
 
 fn trim_col_buffer(buffer: &mut Arc<Col>) {
     if let Some(col) = Arc::get_mut(buffer) {
-        match &mut col.dict {
+        match col.dict.as_deref_mut() {
             None => {
                 let values = &mut col.dense;
                 if values.len() < values.capacity() / 2
@@ -1701,7 +1853,7 @@ fn kept_col(col: Arc<Col>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usi
     }
     match Arc::try_unwrap(col) {
         Ok(mut owned) => {
-            match &mut owned.dict {
+            match owned.dict.as_deref_mut() {
                 None => {
                     let mut indices = 0..;
                     owned.dense.retain(|_| indices.next().is_some_and(is_kept));
@@ -1717,25 +1869,25 @@ fn kept_col(col: Arc<Col>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usi
             }
             owned
         }
-        Err(shared) => match &shared.dict {
+        Err(shared) => match shared.dict.as_deref() {
             None => {
                 let mut out = Vec::with_capacity(count);
                 out.extend((0..shared.len()).filter(|i| is_kept(*i)).filter_map(|i| shared.get(i).cloned()));
                 Col::from_values(out)
             }
-            Some(Dict::U8 { dict, idx }) => {
+            Some(Dict::U8 { dict, idx, .. }) => {
                 let mut new_idx = Vec::with_capacity(count);
                 new_idx.extend(idx.iter().enumerate().filter(|(i, _)| is_kept(*i)).map(|(_, &c)| c));
-                let mut d = Dict::U8 { dict: dict.clone(), idx: new_idx };
+                let mut d = Dict::U8 { dict: dict.clone(), counts: Vec::new(), idx: new_idx };
                 d.prune_unused();
-                Col { dense: Vec::new(), dict: Some(d) }
+                Col { dense: Vec::new(), dict: Some(Box::new(d)) }
             }
-            Some(Dict::U16 { dict, idx }) => {
+            Some(Dict::U16 { dict, idx, .. }) => {
                 let mut new_idx = Vec::with_capacity(count);
                 new_idx.extend(idx.iter().enumerate().filter(|(i, _)| is_kept(*i)).map(|(_, &c)| c));
-                let mut d = Dict::U16 { dict: dict.clone(), idx: new_idx };
+                let mut d = Dict::U16 { dict: dict.clone(), counts: Vec::new(), idx: new_idx };
                 d.prune_unused();
-                Col { dense: Vec::new(), dict: Some(d) }
+                Col { dense: Vec::new(), dict: Some(Box::new(d)) }
             }
         },
     }
@@ -2124,9 +2276,9 @@ mod tests {
             .collect();
         let mut t = Table::from_rows(rows);
         let p = &t.parts()[0];
-        assert!(matches!(&p.cols[0].dict, Some(Dict::U8 { dict, idx }) if dict.len() == 5 && idx.len() == n));
-        assert!(matches!(&p.cols[1].dict, Some(Dict::U8 { dict, idx }) if dict.len() == 22 && idx.len() == n));
-        assert!(matches!(&p.cols[2].dict, Some(Dict::U16 { dict, idx }) if dict.len() == 300 && idx.len() == n));
+        assert!(matches!(p.cols[0].dict.as_deref(), Some(Dict::U8 { dict, idx, .. }) if dict.len() == 5 && idx.len() == n));
+        assert!(matches!(p.cols[1].dict.as_deref(), Some(Dict::U8 { dict, idx, .. }) if dict.len() == 22 && idx.len() == n));
+        assert!(matches!(p.cols[2].dict.as_deref(), Some(Dict::U16 { dict, idx, .. }) if dict.len() == 300 && idx.len() == n));
         assert!(p.cols[3].dict.is_none() && p.cols[3].dense.len() == n);
 
         // Encoded text column must be much smaller than dense Value + per-row String heap.
@@ -2139,7 +2291,7 @@ mod tests {
         assert_eq!(t.part_of(17).and_then(|(p, i)| p.cols[1].get(i)), Some(&Value::Text("custom".into())));
         // Setting a distinct value when Dict8 is full promotes cleanly to Dense.
         let mut col = Col::from_values((0..PART).map(|i| Value::Int((i % 256) as i64)).collect());
-        assert!(matches!(col.dict, Some(Dict::U8 { .. })));
+        assert!(matches!(col.dict.as_deref(), Some(Dict::U8 { .. })));
         assert_eq!(col.set(0, Value::Int(999)), Some(Value::Int(0)));
         assert!(col.dict.is_none());
         assert_eq!(col.get(0), Some(&Value::Int(999)));
@@ -2156,7 +2308,7 @@ mod tests {
             });
         }
         let col = Col::from_values(vals);
-        assert!(matches!(col.dict, Some(Dict::U8 { ref dict, .. }) if dict.len() == 3));
+        assert!(matches!(col.dict.as_deref(), Some(Dict::U8 { dict, .. }) if dict.len() == 3));
         match col.get(0) {
             Some(Value::Float(f)) => assert!(f.is_sign_positive() && *f == 0.0),
             other => panic!("unexpected {other:?}"),
@@ -2169,5 +2321,28 @@ mod tests {
             Some(Value::Float(f)) => assert!(f.is_nan()),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn reserving_and_repacking_encoded_parts_stays_safe_and_compact() {
+        // Reserve on a nonempty encoded tail must not underflow and must prepare dense storage.
+        let mut t = Arc::new(Table::from_rows(
+            (0..DICT_MIN_ROWS).map(|i| Feature::new(i as u64 + 1, None, vec![Value::Text("same".into())])).collect(),
+        ));
+        assert!(t.parts()[0].cols[0].is_encoded());
+        Arc::get_mut(&mut t).unwrap().remove_row(0, &mut |_| {});
+        Table::try_reserve_rows(&mut t, 1).unwrap();
+        assert!(!t.parts()[0].cols[0].is_encoded());
+        Arc::get_mut(&mut t).unwrap().push(Feature::new(999, None, vec![Value::Text("next".into())]), &mut |_| {});
+        assert_eq!(t.len(), DICT_MIN_ROWS);
+
+        // Repacking two encoded parts keeps both encoded via dictionary prefix remapping.
+        let mut packed = Table::from_rows(
+            (0..PART * 2).map(|i| Feature::new(i as u64 + 1, None, vec![Value::Text(format!("cat_{}", i % 4))])).collect(),
+        );
+        let keep: Vec<bool> = (0..PART * 2).map(|i| i != 0).collect();
+        packed.retain(&keep, &mut |_| panic!("unshared storage must move"));
+        assert!(packed.parts()[0].cols[0].is_encoded());
+        assert!(packed.parts()[1].cols[0].is_encoded());
     }
 }
