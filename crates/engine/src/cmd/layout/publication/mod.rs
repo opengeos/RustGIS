@@ -255,8 +255,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let strip_side = if labelled.left || labelled.right { LABEL_ROOM_SIDE * strip_scale } else { 0.0 };
     let strip_end = if labelled.top || labelled.bottom { LABEL_ROOM_END * strip_scale } else { 0.0 };
     // Labels outside the frame (#3847) take their room from the page round it, not from the map
-    // inside: the frame gives up a ring as wide as the strip those labels would take, on the edges
-    // they are on, and the extent fits the whole of what is left.
+    // inside: the frame gives up a ring for them (wider at the sides for long flat labels) on the
+    // edges they are on, and the extent fits the whole of what is left.
     let outside = grid.as_ref().is_some_and(Grid::labels_outside);
     if outside && edge {
         return Err("grid takes no \"labelPosition\": \"outside\" on an edge sheet, whose map runs to the page's edges".into());
@@ -1143,7 +1143,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let ((fx, fy, fw, fh), cells) =
         if mosaic { mosaic_cells((fx, fy, fw, fh), panels.len(), 3.0 * k) } else { ((fx, fy, fw, fh), Vec::new()) };
     // The frame gives up the ring its outside labels are written in, on each edge they are on.
-    // Like the strips inside, it takes no more than half the frame.
+    // Like the strips inside, it takes no more than half of the box the frame and its rings fill.
     if outside && (ring_l + ring_r > fw / 2.0 || ring_t + ring_b > fh / 2.0) {
         return Err(
             "grid \"labelSize\" leaves no room for the map: labels this large outside the frame would take more than half of it".into()
