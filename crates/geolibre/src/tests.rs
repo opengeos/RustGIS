@@ -610,7 +610,7 @@ fn staging_refuses_a_raster_where_features_are_taken_or_its_pixels_are_missing()
         ("dem", Data::Lidar, Err("'dem' is a raster layer, and this input takes a point cloud")),
         ("dem", Data::Text, Err("'dem' is a raster layer, and this input takes a text file")),
         ("dem", Data::Json, Err("'dem' is a raster layer, and this input takes JSON")),
-        // A manifest may name a scalar kind for an input (`io_role` "input"), which is staged.
+        // A manifest may name a scalar kind for an input (`io_role` "input"): a raster is refused for it too.
         ("dem", Data::Number, Err("'dem' is a raster layer, and this input takes a number")),
         ("dem", Data::Bool, Err("'dem' is a raster layer, and this input takes true or false")),
         ("dem", Data::Raster, Ok("in0-dem.tif")),
