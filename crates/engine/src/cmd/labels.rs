@@ -1289,8 +1289,6 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let sites = if placing { placed_sites(s, l)? } else { Default::default() };
     // Labels the view didn't place, left at their feature's label point.
     let mut not_placed = 0usize;
-    // Whether one of them loses its class's offset or guide with it, which the annotation drops.
-    let mut lost_way = false;
     let rows = l.visible_rows();
     let matcher = LabelMatcher::new(&l.labels, &l.dataset, Some(scale));
     let mut out_fields = vec![Field::new("TEXT", FieldType::Text)];
@@ -1425,7 +1423,6 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                     let placed = site.and_then(|site| site.at).and_then(|c| put_at([c.x, c.y]));
                     let unseen = site.is_none() && !along_line && placing;
                     not_placed += usize::from(unseen);
-                    lost_way |= unseen && (class.offset != [0.0; 2] || class.guide.is_some());
                     (None, placed.unwrap_or(at))
                 }
             };
@@ -1511,7 +1508,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         )
     } else if too_many {
         NoticeText::format(
-            "{name}: too many features to place their labels in the free memory, so each label not moved by hand is at its feature's label point and the classes keep their offset; to place them, hide other layers, or export the features you need to a new layer and convert that",
+            "{name}: too many features to place their labels in the free memory, so each label not moved by hand is at its feature's label point and the classes keep their offset; to place them, hide other layers, or export the features you need to a new layer and convert that with the others hidden",
             [("name", ds.name.clone().into())],
         )
     } else {
@@ -1601,10 +1598,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         s.notify_text(placed_note, false);
     }
     if let Some(note) = not_placed_note {
-        match lost_way {
-            true => s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note),
-            false => s.notify_text(note, false),
-        }
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note);
     }
     for note in [flattened_note, repeated_note].into_iter().flatten() {
         s.notify_text(note, false);

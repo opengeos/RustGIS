@@ -60,8 +60,9 @@ fn points_are_put_where_the_labels_were_placed() {
     let mark = s.notice_mark();
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     assert!(assert_on_labels(&s, &before, "Cities Annotation") > 0);
-    assert!(said(&s, mark, "placed at 1:"), "the scale is said");
-    assert!(!moved_loss(&s, mark));
+    let notices = s.notices_since(mark);
+    let note = notices.iter().find(|n| n.text.contains("placed at 1:")).expect("the scale is said");
+    assert_eq!(note.loss(), None);
 }
 
 #[test]
@@ -74,21 +75,8 @@ fn a_label_not_placed_stays_at_its_label_point_and_is_said() {
     let out = s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     assert_eq!(out["annotations"], total);
     assert!(said(&s, mark, "weren't placed"));
-    // Nothing of theirs is dropped: no loss.
-    assert!(!moved_loss(&s, mark));
-}
-
-#[test]
-fn a_label_not_placed_that_loses_its_offset_is_a_changed_position() {
-    let mut s = world();
-    s.run("labels.placement", &json!({"layer": "Cities", "offset": [12, -8]})).unwrap();
-    let mark = s.notice_mark();
-    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
-    assert!(
-        s.notices_since(mark)
-            .iter()
-            .any(|n| n.text.contains("weren't placed") && n.loss() == Some(rustgis_data::loss::LossCode::ChangedPosition))
-    );
+    // Centred on their label point, not where the map draws such a label.
+    assert!(moved_loss(&s, mark));
 }
 
 #[test]
