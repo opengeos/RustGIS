@@ -114,6 +114,7 @@ fn a_saved_command_that_fills_an_indicator_requires_the_capability() {
 /// A saved import carrying a filled indicator requires it, one without a fill doesn't.
 #[test]
 fn a_saved_import_of_a_filled_indicator_requires_the_capability() {
+    // The first one filled, and the same layout with its fill taken away.
     let (mut s, frame, other) = two_frames();
     s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": frame, "of": other, "fill": "#FF0000"})).unwrap();
     let with = serde_json::to_string(&s.project.layouts[0]).unwrap();

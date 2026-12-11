@@ -901,33 +901,34 @@ fn draw_page(
                 if cut_here {
                     credit_cut(e.id, &e.name, &layout.name);
                 }
-                // This frame's fills go under all its outlines (#4019), so none hides another's.
-                for i in e.kind.extent_indicators() {
-                    if let (Some(fill), Some(other), Some(map)) = (i.fill, frame(i.of), maps.get(mi))
-                        && let Some(om) = maps.get(other.1)
-                    {
+                // Each indicator with its place in the list, and its outline, built once.
+                let outlines: Vec<_> = (e.kind.extent_indicators().into_iter().enumerate())
+                    .filter_map(|(n, i)| {
+                        let other = frame(i.of)?;
+                        let om = maps.get(other.1)?;
                         let ring = frame_outline_lonlat(om, &other.2, other.3, other.4);
-                        fill_outline(&mut frame_pm, map, &view, &ring, om.projection.is_globe(), fill);
+                        Some((n, i, other, om, ring))
+                    })
+                    .collect();
+                // This frame's fills go under all its outlines (#4019), so none hides another's.
+                for (_, i, _, om, ring) in &outlines {
+                    if let (Some(fill), Some(map)) = (i.fill, maps.get(mi)) {
+                        fill_outline(&mut frame_pm, map, &view, ring, om.projection.is_globe(), fill);
                     }
                 }
                 // The extent indicators, in order, a later one over an earlier one.
                 let mut numbers = Vec::new();
-                for (n, i) in e.kind.extent_indicators().into_iter().enumerate() {
-                    if let Some(other) = frame(i.of)
-                        && let Some(om) = maps.get(other.1)
-                    {
-                        let ring = frame_outline_lonlat(om, &other.2, other.3, other.4);
-                        if let Some(map) = maps.get(mi) {
-                            let from_globe = om.projection.is_globe();
-                            outline_lonlat(&mut frame_pm, map, &view, &ring, from_globe, i.color, i.width as f32);
-                            // Its number's place, for an outline there is (a frame showing the
-                            // whole globe has none): the middle of what that frame shows.
-                            let middle = om.to_lonlat(other.2.center).filter(|_| ring.iter().any(Option::is_some));
-                            if e.kind.numbers_extents()
-                                && let Some(at) = middle.and_then(|c| place_lonlat(map, &view, c, &ring, from_globe))
-                            {
-                                numbers.push((n + 1, i.color, at));
-                            }
+                for (n, i, other, om, ring) in &outlines {
+                    if let Some(map) = maps.get(mi) {
+                        let from_globe = om.projection.is_globe();
+                        outline_lonlat(&mut frame_pm, map, &view, ring, from_globe, i.color, i.width as f32);
+                        // Its number's place, for an outline there is (a frame showing the
+                        // whole globe has none): the middle of what that frame shows.
+                        let middle = om.to_lonlat(other.2.center).filter(|_| ring.iter().any(Option::is_some));
+                        if e.kind.numbers_extents()
+                            && let Some(at) = middle.and_then(|c| place_lonlat(map, &view, c, ring, from_globe))
+                        {
+                            numbers.push((n + 1, i.color, at));
                         }
                     }
                 }

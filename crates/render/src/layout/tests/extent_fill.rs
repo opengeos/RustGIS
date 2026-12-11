@@ -89,7 +89,8 @@ fn a_later_fill_hides_no_earlier_outline() {
         kind["MapFrame"].as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         serde_json::from_value(kind).unwrap()
     };
-    // Two frames to outline, the second around the first.
+    // Two frames to outline, the second showing more around the same centre, so its outline goes
+    // around the first's.
     let small = l.add("Small", (0.0, 0.0, 10.0, 10.0), frame(serde_json::json!({})));
     let big = l.add("Big", (0.0, 20.0, 30.0, 30.0), frame(serde_json::json!({})));
     let outlines = serde_json::json!({
