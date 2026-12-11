@@ -584,6 +584,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-texture", command_sets_texture),
     ("layout-publication-crs", command_gives_publication_crs),
     ("layout-element-anchor", command_anchors_element),
+    ("raster-classify-manual", command_classes_raster_by_hand),
 ];
 
 /// An older reader ignores an ASCII import's explicit system. An extensionless/unknown URL can
@@ -674,6 +675,21 @@ fn command_uses_relief_preset(id: &str, params: &Value) -> bool {
     match id {
         "raster.reliefPreset" | "raster.saveReliefPreset" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_relief_preset)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.symbology` that classes a raster by bounds typed by hand (#4074): an older reader
+/// refuses `"method": "manual"`, and runs `"breaks"` alone as five Natural Breaks classes, with at
+/// most an "ignores 'breaks'" notice. Read as the command reads them (`breaks` alone mean manual);
+/// another renderer reads none.
+fn command_classes_raster_by_hand(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.symbology" => {
+            crate::cmd::raster::symbology_kind(params) == "classify"
+                && crate::cmd::layer::class_method(params, true).is_ok_and(|(m, _)| m == rustgis_map::ClassMethod::Manual)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_classes_raster_by_hand)),
         _ => false,
     }
 }
@@ -4800,6 +4816,13 @@ mod tests {
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
+            // Classify by bounds typed by hand (#4074): breaks alone mean manual, and manual alone
+            // keeps the layer's; a worked-out method or another renderer is what an older reader runs.
+            (&["raster-classify-manual"], "raster.symbology", json!({"type": "classify", "method": "manual", "breaks": [5, 10]})),
+            (&["raster-classify-manual"], "raster.symbology", json!({"type": "classify", "breaks": [5]})),
+            (&["raster-classify-manual"], "raster.symbology", json!({"type": "Classify", "method": "manual"})),
+            (&[], "raster.symbology", json!({"type": "classify", "method": "quantile", "classes": 4})),
+            (&[], "raster.symbology", json!({"type": "stretch", "method": "manual"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -4830,6 +4853,10 @@ mod tests {
         for (kind, metres, needs) in [("shadedRelief", "0", false), ("shadedRelief", "90", true), ("stretch", "90", false)] {
             let script = format!(r#"raster.symbology {{"type": "{kind}", "generalize": "{metres}"}}"#);
             assert_eq!(command_sets_generalize("script.run", &json!({ "script": script })), needs, "{kind} {metres}");
+        }
+        for (params, needs) in [(r#"{"type": "classify", "breaks": [5]}"#, true), (r#"{"type": "classify", "classes": 4}"#, false)] {
+            let script = format!("raster.symbology {params}");
+            assert_eq!(command_classes_raster_by_hand("script.run", &json!({ "script": script })), needs, "{params}");
         }
         for (value, needs) in [(r#"{"amount": "0"}"#, false), (r#"{"amount": "0.5"}"#, true)] {
             for kind in ["shadedRelief", "stretch"] {

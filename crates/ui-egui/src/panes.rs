@@ -5283,7 +5283,10 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }).response.labelled_by(input_label.id);
             });
             if *method == ClassMethod::Manual {
-                manual_breaks(app, ui, field, breaks, *min, ramp);
+                let (by, ramp) = (field.clone(), ramp.name().to_string());
+                manual_breaks(app, ui, field, breaks, *min, 12, move |app, b| {
+                    app.run("layer.symbology", json!({"type": "graduated", "field": by, "method": "manual", "breaks": b, "ramp": ramp}))
+                });
             } else {
                 ui.horizontal(|ui| {
                     let input_label = ui.label(tl!("Classes"));
@@ -6638,10 +6641,20 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     );
 }
 
-/// Graduated Colors' bounds typed by hand: each class's upper bound as a number, a button to take
-/// a bound out, and one to split the widest class in two. A bound being dragged or typed is held
-/// here and applied once, when the drag stops or the field is left, so a drag is one undo step.
-fn manual_breaks(app: &mut RustGisApp, ui: &mut Ui, field: &str, breaks: &[f64], min: f64, ramp: &Ramp) {
+/// Graduated Colors' or a raster Classify's bounds typed by hand: each class's upper bound as a
+/// number, a button to take a bound out, and one to split the widest class in two while there are
+/// fewer than `most` classes. A bound being dragged or typed is held here (by `key`, the field or
+/// band) and applied once by `apply_breaks`, when the drag stops or the field is left, so a drag
+/// is one undo step.
+fn manual_breaks(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    key: &str,
+    breaks: &[f64],
+    min: f64,
+    most: usize,
+    apply_breaks: impl FnOnce(&mut RustGisApp, Vec<f64>) -> Result<Value, String>,
+) {
     // On a layer read in place the first class takes every value up to its bound and a last class
     // every value past the bound before it. That last class has no bound to type.
     let open_top = breaks.last().is_some_and(|v| *v >= OPEN_ABOVE);
@@ -6661,7 +6674,7 @@ fn manual_breaks(app: &mut RustGisApp, ui: &mut Ui, field: &str, breaks: &[f64],
     let (layer, last) = (app.session.active_layer, b.len().saturating_sub(1));
     for (i, v) in b.iter_mut().take(typed).enumerate() {
         ui.horizontal(|ui| {
-            let id = egui::Id::unique(("manual-break", layer, field, i));
+            let id = egui::Id::unique(("manual-break", layer, key, i));
             if let Some(held) = ui.data(|d| d.get_temp::<f64>(id)) {
                 *v = held;
             }
@@ -6697,17 +6710,14 @@ fn manual_breaks(app: &mut RustGisApp, ui: &mut Ui, field: &str, breaks: &[f64],
         .filter_map(|i| Some((i, lower(i), *b.get(i)?)))
         .filter(|&(_, lo, hi)| lo > OPEN_BELOW && hi < OPEN_ABOVE)
         .max_by(|x, y| (x.2 - x.1).total_cmp(&(y.2 - y.1)));
-    if b.len() < 12
+    if b.len() < most
         && let Some((i, lo, hi)) = widest
         && ui.button(tl!("Split the widest class")).clicked()
     {
         b.insert(i, lo.midpoint(hi));
         apply = true;
     }
-    if apply
-        && let Err(e) =
-            app.run("layer.symbology", json!({"type": "graduated", "field": field, "method": "manual", "breaks": b, "ramp": ramp.name()}))
-    {
+    if apply && let Err(e) = apply_breaks(app, b) {
         app.session.notify(e, true);
     }
 }
@@ -8616,8 +8626,20 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         RasterRenderer::Classify { band, method, ramp, breaks, classes, .. } => {
             let k = if *classes > 0 { *classes } else { breaks.len() };
             let (m, r) = (*method, ramp.name().to_string());
+            let manual = m == ClassMethod::Manual;
+            // Manual bounds go to another band without the one that closed them at this band's
+            // largest value: that band's own closes them again.
+            let carried = match breaks.split_last() {
+                Some((last, rest)) if !rest.is_empty() && d.bands.get(*band).is_some_and(|b| b.stats.max == *last) => rest,
+                _ => breaks.as_slice(),
+            };
             band_combo(app, ui, "Band", *band, &|i| {
-                ("raster.symbology".into(), json!({"type": "classify", "band": i + 1, "classes": k, "method": format!("{m:?}")}))
+                let p = if manual {
+                    json!({"type": "classify", "band": i + 1, "method": "manual", "breaks": carried})
+                } else {
+                    json!({"type": "classify", "band": i + 1, "classes": k, "method": format!("{m:?}")})
+                };
+                ("raster.symbology".into(), p)
             });
             ui.horizontal(|ui| {
                 let input_label = ui.label(tl!("Method"));
@@ -8625,28 +8647,39 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     .selected_text(tl!(method.label()))
                     .width(180.0)
                     .show_ui(ui, |ui| {
-                        // Manual bounds are for Graduated Colors; a raster's are worked out.
-                        for mm in methods_by_name().into_iter().filter(|m| *m != ClassMethod::Manual) {
+                        for mm in methods_by_name() {
                             if ui.selectable_label(mm == m, tl!(mm.label())).clicked() {
-                                let _ = app.run(
-                                    "raster.symbology",
-                                    json!({"type": "classify", "method": format!("{mm:?}"), "classes": k, "ramp": r}),
-                                );
+                                // Manual starts from the current breaks, so switching to it changes nothing.
+                                let p = if mm == ClassMethod::Manual {
+                                    json!({"type": "classify", "method": "manual", "ramp": r})
+                                } else {
+                                    json!({"type": "classify", "method": format!("{mm:?}"), "classes": k, "ramp": r})
+                                };
+                                let _ = app.run("raster.symbology", p);
                             }
                         }
                     })
                     .response
                     .labelled_by(input_label.id);
             });
-            ui.horizontal(|ui| {
-                let input_label = ui.label(tl!("Classes"));
-                let mut kk = k;
-                let resp = ui.add(egui::DragValue::new(&mut kk).update_while_editing(false).range(1..=32)).labelled_by(input_label.id);
-                if crate::widgets::changed(&resp) {
-                    crate::widgets::one_step_per_press(app, &resp);
-                    let _ = app.run("raster.symbology", json!({"type": "classify", "method": format!("{m:?}"), "classes": kk, "ramp": r}));
-                }
-            });
+            if manual {
+                let lo = d.bands.get(*band).map(|b| b.stats.min).filter(|v| v.is_finite()).unwrap_or(0.0);
+                let key = format!("raster band {band}");
+                manual_breaks(app, ui, &key, breaks, lo, 32, move |app, b| {
+                    app.run("raster.symbology", json!({"type": "classify", "method": "manual", "breaks": b, "ramp": r}))
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let input_label = ui.label(tl!("Classes"));
+                    let mut kk = k;
+                    let resp = ui.add(egui::DragValue::new(&mut kk).update_while_editing(false).range(1..=32)).labelled_by(input_label.id);
+                    if crate::widgets::changed(&resp) {
+                        crate::widgets::one_step_per_press(app, &resp);
+                        let _ =
+                            app.run("raster.symbology", json!({"type": "classify", "method": format!("{m:?}"), "classes": kk, "ramp": r}));
+                    }
+                });
+            }
             ramp_picker(app, ui, ramp, t);
         }
         RasterRenderer::UniqueValues { band, ramp, values, .. } => {
@@ -13081,6 +13114,79 @@ pub(crate) mod tests {
         let moved = drag(false).unwrap_or_default();
         assert!(moved.len() == 3 && moved.get(1).is_some_and(|p| p[1] > 120), "the drag moves the point: {moved:?}");
         assert_eq!(drag(true), Some(vec![[0, 0], [255, 200]]), "the command's points survive the release");
+    }
+
+    /// A raster Classify's bounds typed by hand (#4074) are edited in its style pane as Graduated
+    /// Colors' are: each bound has its field, Split the widest class adds one, and Manual is among
+    /// the methods, keeping the breaks of the method before it. Another band takes the bounds over.
+    #[test]
+    fn the_classify_pane_edits_manual_breaks() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let bands = vec![vec![1.0, 8.0, 14.0, 20.0], vec![100.0, 110.0, 120.0, 130.0]];
+        let r = Raster::new("pm25", 2, 2, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("pm25", rustgis_engine::map::RasterLayer::from_path(r, "pm25.tif"));
+        app.session.active_layer = Some(id);
+        app.run("raster.symbology", json!({"layer": id, "type": "classify", "breaks": [5]})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 900.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                raster_symbology(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let classes = |h: &egui_kittest::Harness<'_, RustGisApp>| match h.state().session.map().layer(id).and_then(|l| l.raster.as_ref()) {
+            Some(rl) => match &rl.style.renderer {
+                RasterRenderer::Classify { method, breaks, .. } => (*method, breaks.clone()),
+                other => panic!("{other:?}"),
+            },
+            None => panic!("no raster"),
+        };
+        assert_eq!(classes(&h), (ClassMethod::Manual, vec![5.0, 20.0]));
+        for shown in ["Class 1 up to", "Class 2 up to"] {
+            assert!(h.query_by_label(shown).is_some(), "no {shown}");
+        }
+        assert!(h.query_by_label("Classes").is_none(), "manual bounds set the classes");
+        h.get_by_label("Split the widest class").click();
+        h.run_steps(3);
+        assert_eq!(classes(&h), (ClassMethod::Manual, vec![5.0, 12.5, 20.0]));
+        // Another method works the classes out; Manual then keeps what it worked out, as it is.
+        let mut worked_out = Vec::new();
+        for (method, want) in [("Quantile", ClassMethod::Quantile), ("Manual", ClassMethod::Manual)] {
+            h.get_by_role_and_label(Role::ComboBox, "Method").click();
+            h.run_steps(3);
+            h.get_by_label(method).click();
+            h.run_steps(3);
+            let (got, breaks) = classes(&h);
+            assert_eq!(got, want);
+            if want == ClassMethod::Quantile {
+                assert_ne!(breaks, [5.0, 12.5, 20.0], "worked out again");
+                worked_out = breaks;
+            } else {
+                assert_eq!(breaks, worked_out);
+            }
+        }
+        // Another band takes the bounds over, without the one that closed them at this band's
+        // largest value: its own closes them, both ways.
+        h.state_mut().run("raster.symbology", json!({"layer": id, "type": "classify", "breaks": [5]})).unwrap();
+        h.run_steps(3);
+        for (band, want) in [("Band 2", [5.0, 130.0]), ("Band 1", [5.0, 20.0])] {
+            h.get_by_role_and_label(Role::ComboBox, "Band").click();
+            h.run_steps(3);
+            h.get_by_label(band).click();
+            h.run_steps(3);
+            assert_eq!(classes(&h), (ClassMethod::Manual, want.to_vec()), "{band}");
+        }
     }
 
     /// A Shaded Relief's style pane sets its generalisation (#3145), in metres: a size smooths the

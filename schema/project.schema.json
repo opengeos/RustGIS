@@ -1388,7 +1388,8 @@
           "point-displacement",
           "displacement-centre-outline",
           "shared-item-remote",
-          "raster-class-style"
+          "raster-class-style",
+          "raster-classify-manual"
         ],
         "type": "string"
       },
@@ -1588,7 +1589,8 @@
     "point-displacement",
     "displacement-centre-outline",
     "shared-item-remote",
-    "raster-class-style"
+    "raster-class-style",
+    "raster-classify-manual"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
