@@ -237,3 +237,41 @@ fn the_systems_a_page_drawn_on_the_thread_used_reach_the_session() {
         h.state().session.crs_used_elsewhere
     );
 }
+
+#[test]
+fn a_bug_that_happens_again_is_the_same_failure_whatever_its_incident() {
+    use rustgis_engine::data::incident::message;
+    let (first, again) = (message("Layout view", false, "7F3A2C"), message("Layout view", false, "91B0D4"));
+    assert_ne!(first, again);
+    assert_eq!(super::super::without_incident(&first), super::super::without_incident(&again));
+    assert_ne!(super::super::without_incident(&first), super::super::without_incident("another failure"));
+}
+
+#[test]
+fn low_memory_lets_go_the_copy_and_clears_the_drawing_under_way_where_it_lands() {
+    let mut h = view(app());
+    settle(&mut h);
+    assert!(h.state().layout.worker.copy.is_some(), "kept after a drawing");
+    h.state_mut().layout.release_memory();
+    assert!(h.state().layout.worker.copy.is_none());
+    h.state_mut().layout.redraw();
+    h.step();
+    assert!(h.state().page_drawing());
+    h.state_mut().layout.release_memory();
+    assert!(h.state().layout.worker.flight.as_ref().is_some_and(|f| f.trimmed));
+}
+
+#[test]
+fn a_drawing_that_ends_behind_project_backstage_is_taken() {
+    let mut h = view(app());
+    h.step();
+    assert!(h.state().page_drawing());
+    h.state_mut().ui.backstage = true;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while h.state().page_drawing() {
+        assert!(std::time::Instant::now() < end, "left unread");
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the page's thread publishes to a channel the frame polls
+        let ctx = h.ctx.clone();
+        super::release(h.state_mut(), &ctx);
+    }
+}

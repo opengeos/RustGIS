@@ -44,6 +44,8 @@ struct Flight {
     started: web_time::Instant,
     /// A new drawing was asked for while this one ran ([`super::LayoutView::redraw`]).
     again: bool,
+    /// Memory was released while it ran ([`Worker::release_memory`]).
+    trimmed: bool,
     done: mpsc::Receiver<Done>,
 }
 
@@ -77,6 +79,15 @@ impl Worker {
         self.copy = None;
         if let Some(f) = &mut self.flight {
             f.again = true;
+        }
+    }
+
+    /// Low memory: the copy holds the caches of hidden layers the session has just cleared, so it
+    /// goes, and the drawing under way is cleared again where it lands.
+    pub(super) fn release_memory(&mut self) {
+        self.copy = None;
+        if let Some(f) = &mut self.flight {
+            f.trimmed = true;
         }
     }
 
@@ -207,6 +218,7 @@ pub(super) fn start(
         landed,
         started: web_time::Instant::now(),
         again: false,
+        trimmed: false,
         done,
     });
     true
@@ -242,6 +254,10 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
     let mut copy = done.copy;
     if let Some(copy) = &mut copy {
         app.session.land_noted(copy);
+        // What it adopted back for hidden layers was cleared since it started.
+        if flight.trimmed {
+            app.session.release_memory();
+        }
     }
     let same = shown == Some(flight.pictured) && flight.opened == app.session.opened;
     if same {
@@ -266,6 +282,10 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
 /// Once no layout page is shown (none is open, or the Model Designer covers it), lands what was
 /// being drawn and lets go the copy of the maps and, once it has drawn, the thread's pictures.
 pub(crate) fn release(app: &mut RustGisApp, ctx: &egui::Context) {
+    // Project backstage hides the page too: a drawing that ends then is taken, not left unread.
+    if app.ui.backstage && app.session.active_layout.is_some() {
+        land(app, ctx, None);
+    }
     if app.session.active_layout.is_none() || (app.mb.shown() && !super::detached(app)) {
         land(app, ctx, None);
         app.layout.worker.forget();

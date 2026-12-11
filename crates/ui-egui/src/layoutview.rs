@@ -368,6 +368,11 @@ fn pan_preview(app: &mut RustGisApp, ctx: &egui::Context, layout: &Layout, id: u
 const FRAME_ZOOM_SETTLE: f64 = 0.35;
 
 impl LayoutView {
+    /// Low memory: lets go what the page's thread keeps of the maps ([`RustGisApp::release_memory`]).
+    pub fn release_memory(&mut self) {
+        self.worker.release_memory();
+    }
+
     /// Draws the page again on the next frame, though the project hasn't changed (the installed
     /// fonts a text names have just been indexed).
     pub fn redraw(&mut self) {
@@ -486,10 +491,19 @@ fn page_failed(
         return;
     }
     app.layout.page_wait = Some(wait);
-    if app.layout.page_error.as_ref() != Some(&failed.error) {
+    if app.layout.page_error.as_deref().map(without_incident) != Some(without_incident(&failed.error)) {
         let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", name), ("error", &failed.error)]);
         app.session.notify(said, true);
         app.layout.page_error = Some(failed.error);
+    }
+}
+
+/// `error` without the reference of the incident it names: a bug that happens again is the same
+/// failure, said once, though each time is another incident.
+fn without_incident(error: &str) -> String {
+    match error.find("(incident ").and_then(|from| error[from..].find(')').map(|len| (from, from + len + 1))) {
+        Some((from, to)) => format!("{}{}", &error[..from], &error[to..]),
+        None => error.to_string(),
     }
 }
 
