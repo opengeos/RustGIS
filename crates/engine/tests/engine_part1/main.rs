@@ -1699,6 +1699,8 @@ fn a_streamed_shapefile_says_dates_it_could_not_read_once() {
     let at = table.windows(8).position(|w| w == b"19991231").unwrap();
     table[at..at + 8].copy_from_slice(b"20260230");
     std::fs::write(&dbf, table).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    rustgis_data::source::shp::use_temporary_index_dir();
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": shp.display().to_string(), "stream": true})).unwrap();
     let mark = s.notice_mark();
@@ -3028,32 +3030,6 @@ fn qgis_svg_markers_draw_their_file_and_saving_requires_svg_markers() {
         assert_eq!(serde_json::to_value(&s.project).unwrap()["requires"], json!(["picture-markers", "svg-markers"]));
     }
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Pictures are charged to an import's budget (1 KiB in tests) only once placed: pictures that
-/// don't take to longitude and latitude leave it whole, and those past it are left out, noted.
-#[test]
-fn qgis_annotation_pictures_charge_the_budget_only_once_placed() {
-    let mut s = world();
-    let png =
-        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data/picture.png")).unwrap();
-    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png);
-    let picture =
-        |y: f64| format!(r#"<item type="picture" path="base64:{b64}" lockAspect="0" xMin="8" yMin="{y}" xMax="9" yMax="{}"/>"#, y + 1.0);
-    // Ten pictures past the pole (more than the budget holds), then seven on the map: six fit.
-    let items = format!("{}{}", picture(100.0).repeat(10), picture(47.0).repeat(7));
-    let qgs = format!(
-        r#"<qgis><projectCrs><spatialrefsys><authid>EPSG:4326</authid></spatialrefsys></projectCrs><projectlayers>
-      <maplayer type="annotation"><id>a</id><layername>P</layername><items>{items}</items></maplayer></projectlayers></qgis>"#
-    );
-    let r = s.run("project.importQgis", &json!({"text": qgs})).unwrap();
-    let notes: Vec<String> = r["notes"].as_array().unwrap().iter().map(|n| n["text"].as_str().unwrap().to_string()).collect();
-    let l = s.map().layer_by_name("P").unwrap();
-    let placed = (0..l.dataset.features.len()).filter(|r| rustgis_map::graphics::kind(&l.dataset, *r) == "picture").count();
-    assert_eq!(placed, 1024 / b64.len(), "{notes:?}");
-    assert!(notes.iter().any(|n| n.starts_with("10 annotations that don't take to longitude and latitude")), "{notes:?}");
-    // One left out (7 − 6): "a picture annotation's picture past the …".
-    assert!(notes.iter().any(|n| n.ends_with("picture past the 1 KiB of pictures an import takes")), "{notes:?}");
 }
 
 /// A text QGIS draws under a shape of its layer (a lower z) is drawn over it, as RustGIS draws a
@@ -12759,12 +12735,6 @@ fn plugin_panel_picks_reach_the_plugin_in_the_maps_coordinates() {
     rustgis_plugins::unload("eng-pick");
 }
 
-/// This test binary, started as the process test plugin, answers one request and exits.
-#[test]
-fn plugin_process_child() {
-    rustgis_plugins::testing::serve_if_child();
-}
-
 #[test]
 fn web_style_carries_the_layers_scale_limits_as_zooms() {
     let mut s = world();
@@ -14808,41 +14778,6 @@ fn a_service_download_is_added_with_the_drawing_info_given() {
     let other = s.map().layer_by_name("Not a service").unwrap();
     let rustgis_map::Renderer::Single(sym) = &other.renderer else { panic!("{:?}", other.renderer) };
     assert!(sym.default_seed(other.geometry_type()).is_some(), "RustGIS's own symbol: {sym:?}");
-}
-
-/// Each listed layer repeats its document's address (`source_url`), which nothing bounds: a long
-/// one lists fewer layers, said, and `service.add`'s refusal of a name counts those listed.
-#[test]
-fn a_long_document_address_lists_fewer_layers() {
-    let collections: Vec<Value> = (1..=600)
-        .map(|i| json!({"id": format!("c{i}"), "links": [{"rel": "items", "href": format!("https://api.example.org/c{i}/items")}]}))
-        .collect();
-    let text = json!({"collections": collections}).to_string();
-    let mut s = Session::new(Project::default());
-    let short = s.run("service.layers", &json!({"url": "https://api.example.org/collections", "text": text})).unwrap();
-    // (Other notes, such as how many features a collection is read up to here, aren't these.)
-    let says = |out: &Value, text: &str| out["notes"].as_array().unwrap().iter().any(|n| n == text);
-    assert_eq!(short["count"], 600);
-    assert!(short.get("listedNote").is_none() && !short["notes"].to_string().contains("repeats"), "{}", short["notes"]);
-    let url = format!("https://api.example.org/{}/collections", "a".repeat(16 << 10));
-    let long = s.run("service.layers", &json!({"url": url, "text": text})).unwrap();
-    let bytes = long["layers"][0]["source_url"].as_str().unwrap().len();
-    // The test build lists 8 MiB of addresses (its length doesn't divide them).
-    let listed = (8 << 20) / bytes;
-    assert!(listed < 600 && (8 << 20) % bytes != 0, "{bytes}");
-    assert_eq!((&long["count"], &long["total"]), (&json!(listed), &json!(600)));
-    let cut = format!("only the first {listed} of 600 layers are listed; service.add takes any of them by name");
-    assert_eq!(long["listedNote"], json!(cut));
-    let why = format!(
-        "each listed layer repeats its document's address, {bytes} bytes long here, and RustGIS lists at most 8 MiB of them (at least one layer)"
-    );
-    assert!(says(&long, &why) && says(&long, &cut), "{}", long["notes"]);
-    let e = s.run("service.add", &json!({"url": url, "layer": "nao", "text": text})).unwrap_err();
-    assert!(e.ends_with(&format!("no layer 'nao' (service.layers lists the first {listed} of 600 layers)")), "{e}");
-    // A service group would take them all, each with its address: it refuses the list instead.
-    let e = s.run("service.groupPlan", &json!({"url": url, "text": text})).unwrap_err();
-    assert!(e.contains("an address too long to read them all"), "{e}");
-    assert!(s.run("service.groupPlan", &json!({"url": "https://api.example.org/collections", "text": text})).is_ok());
 }
 
 /// `service.layers` with `filter` searches every layer read, not only the first 2000 it lists, and

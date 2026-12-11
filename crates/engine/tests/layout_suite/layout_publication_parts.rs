@@ -636,6 +636,7 @@ fn a_publication_legend_is_sized_past_an_unreadable_source_it_leaves_out() {
     let mut ds = rustgis_data::Dataset::new("sites", rustgis_data::GeometryType::Point, vec![]);
     ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(5.0, 5.0))), vec![]);
     rustgis_data::io::write_path(&ds, &path).unwrap();
+    rustgis_data::source::shp::use_temporary_index_dir();
     let handle = rustgis_data::source::open_path(&path, None).unwrap();
     let source = rustgis_map::source::SourceLayer::from_path(path.to_string_lossy(), None, handle);
     let mut s = Session::new(Project::default());

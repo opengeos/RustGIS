@@ -13,6 +13,8 @@ pub fn isolate_plugins() {
     ONCE.call_once(|| {
         let dir = std::env::temp_dir().join(format!("rustgis-test-plugins-{}", std::process::id()));
         rustgis_plugins::store::set_dir(Some(dir));
+        #[cfg(not(target_arch = "wasm32"))]
+        rustgis_data::source::shp::use_temporary_index_dir();
     });
 }
 
