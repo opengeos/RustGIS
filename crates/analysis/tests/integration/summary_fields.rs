@@ -426,12 +426,14 @@ fn summarize_within_adds_statistics_of_the_points_in_each_polygon() {
     let res =
         rustgis_analysis::run("countPoints", &layers, &json!({"polygons": "zones", "points": "sites", "statistics": site_statistics()}))
             .unwrap();
-    // SUM and MAX of `big` near i64::MAX are rounded in west and east, and the tool says so.
+    // SUM and MAX of `big` near i64::MAX are rounded in west and east, and the tool says so; p5,
+    // with no geometry, is in no zone, and its 1000 is left out, said too (#4224).
     assert_eq!(
         said(&res),
         [
             "Summarize Within: 8 points counted",
-            "ChangedRounded: 4 results rounded in SUM_big, MAX_big: a decimal field holds whole numbers exactly only up to 2^53 (9007199254740992)"
+            "ChangedRounded: 4 results rounded in SUM_big, MAX_big: a decimal field holds whole numbers exactly only up to 2^53 (9007199254740992)",
+            "DroppedFeature: Summarize Within: 1 feature(s) of 'sites' left out, with their values: no geometry, or a line or polygon rather than a point"
         ]
     );
     let out = layer(res);

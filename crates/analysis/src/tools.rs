@@ -7279,8 +7279,9 @@ fn merc_extent(g: &impl geo::CoordsIter<Scalar = f64>) -> Extent {
 /// ([`crate::convert::plane`]), where the test runs: the analysis plane, which goes on past 85.05° to
 /// the poles (#1033), or a projected layer's own coordinates. The statistics
 /// asked for, of the point layer's fields, are over the same points, as `<STAT>_<field>` after
-/// `point_count`. A line or polygon feature of the point layer (one read from a file of mixed
-/// geometries) is left out, with its values, and the loss says how many (#4224).
+/// `point_count`. A feature of the point layer with no geometry, or a line or polygon (one read
+/// from a file of mixed geometries), is left out, with its values, and the loss says how many
+/// (#4224).
 fn count_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     count_points_on(inp, p, None)
 }
@@ -7371,7 +7372,7 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
             Ok(met)
         })?;
         for (&r, met_zones) in batch.iter().zip(met_by) {
-            not_points += usize::from(pts.features.geometry(r).is_some_and(|g| !is_points(g)));
+            not_points += usize::from(!pts.features.geometry(r).is_some_and(is_points));
             let mut met = false;
             for zi in met_zones {
                 let Some((row, ..)) = zones.get(zi) else { continue };
@@ -7421,7 +7422,7 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedFeature,
             text: format!(
-                "Summarize Within: {not_points} feature(s) of '{}' left out, with their values: a line or polygon rather than a point",
+                "Summarize Within: {not_points} feature(s) of '{}' left out, with their values: no geometry, or a line or polygon rather than a point",
                 pts.name
             ),
         });
@@ -15856,7 +15857,7 @@ mod tests {
 
     /// A line or polygon feature in a point layer (read from a file of mixed geometries) is left
     /// out of Summarize Within, with its values, and said, rather than counted and summed whole in
-    /// every zone it meets (#4224).
+    /// every zone it meets (#4224); so is one with no geometry, which no zone counts.
     #[test]
     fn count_points_leaves_out_lines_and_polygons_of_a_point_layer() {
         let square = |x: f64| {
@@ -15877,6 +15878,8 @@ mod tests {
         // Across both zones: counted, its whole 30 would have gone to each.
         mixed.push(Some(square(0.5)), vec![Value::Float(30.0)]);
         mixed.push(Some(Geometry::Line(vec![vec![Coord::new(0.1, 0.1), Coord::new(1.9, 0.1)]])), vec![Value::Float(7.0)]);
+        // A row with no geometry, as a file may have: its 4 goes to no zone either.
+        mixed.push(None, vec![Value::Float(4.0)]);
         let m = Map([zones, mixed].into_iter().map(|d| (d.name.clone(), d)).collect());
         let p = serde_json::json!({"polygons": "zones", "points": "mixed", "statistics": [{"field": "capacity", "statistic": "SUM"}]});
         let r = count_points(&m, &p).unwrap();
@@ -15886,7 +15889,7 @@ mod tests {
             lost,
             [(
                 rustgis_data::loss::LossCode::DroppedFeature,
-                "Summarize Within: 2 feature(s) of 'mixed' left out, with their values: a line or polygon rather than a point"
+                "Summarize Within: 3 feature(s) of 'mixed' left out, with their values: no geometry, or a line or polygon rather than a point"
             )]
         );
         let Output::Layer(out) = r.output else { panic!("a layer") };
