@@ -221,10 +221,14 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         Err(mpsc::TryRecvError::Disconnected) => {
             app.layout.worker.jobs = None;
             let Some(flight) = app.layout.worker.flight.take() else { return };
+            let error = tl!("its drawing thread ended unexpectedly");
             if shown == Some(flight.pictured) {
-                let failed =
-                    ViewFailed { error: tl!("its drawing thread ended unexpectedly").into(), text_losses: Vec::new(), text_note: None };
+                let failed = ViewFailed { error: error.into(), text_losses: Vec::new(), text_note: None };
                 page_failed(app, ctx, &flight.name, flight.key, flight.landed, flight.started.elapsed(), failed);
+            } else {
+                // Not the page in front, so no picture to keep: the loss is still said.
+                let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", &flight.name), ("error", error)]);
+                app.session.notify(said, true);
             }
             return;
         }

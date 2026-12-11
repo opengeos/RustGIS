@@ -210,3 +210,14 @@ fn leaving_the_layout_lets_the_pictures_go_whether_or_not_a_copy_is_kept() {
     super::release(h.state_mut(), &ctx);
     assert!(!h.state().layout.worker.pictures_held);
 }
+
+#[test]
+fn a_thread_that_ends_while_no_page_is_shown_is_said_too() {
+    let mut h = view(app());
+    h.step();
+    h.state_mut().layout.worker.flight.as_mut().expect("drawing").done = std::sync::mpsc::channel().1;
+    let ctx = h.ctx.clone();
+    super::land(h.state_mut(), &ctx, None);
+    assert_eq!(said(&h, "ended unexpectedly"), 1);
+    assert!(!h.state().page_drawing());
+}
