@@ -25,8 +25,10 @@ impl PageMaps {
         &mut self.maps
     }
 
-    /// Whether a layer is read in place: drawing the copy reads a window of rows of its own,
-    /// which keeping the copy would hold besides the live layer's.
+    /// Whether a layer's rows are read in place (a streamed vector source): drawing the copy
+    /// reads a window of rows of its own, which keeping the copy would hold besides the live
+    /// layer's. A raster read in place holds only an overview, which the copy shares through the
+    /// slot its read lands in.
     pub fn reads_in_place(&self) -> bool {
         self.maps.iter().flat_map(|m| &m.layers).any(|l| l.source.is_some())
     }

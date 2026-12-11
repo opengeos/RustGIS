@@ -4,9 +4,6 @@ use crate::RustGisApp;
 use egui::vec2;
 use serde_json::json;
 
-/// The page name that makes the thread's drawing panic.
-pub(super) const PANIC: &str = "a drawing that panics";
-
 type View = egui_kittest::Harness<'static, RustGisApp>;
 
 /// An app on the desktop's reads, with a blank layout "Page" open on a map frame.
@@ -198,4 +195,18 @@ fn a_copy_that_read_a_layer_in_place_is_not_kept() {
     settle(&mut h);
     assert!(h.state().layout.texture.is_some());
     assert!(h.state().layout.worker.copy.is_none());
+}
+
+#[test]
+fn leaving_the_layout_lets_the_pictures_go_whether_or_not_a_copy_is_kept() {
+    let (_dir, _shp, mut app) = super::super::drawn_tests::framing_a_streamed_layer();
+    app.reads_off_frame = true;
+    let mut h = view(app);
+    settle(&mut h);
+    assert!(h.state().layout.worker.copy.is_none(), "a copy that read a layer in place isn't kept");
+    assert!(h.state().layout.worker.pictures_held);
+    h.state_mut().session.active_layout = None;
+    let ctx = h.ctx.clone();
+    super::release(h.state_mut(), &ctx);
+    assert!(!h.state().layout.worker.pictures_held);
 }

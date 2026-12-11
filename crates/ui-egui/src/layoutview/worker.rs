@@ -19,6 +19,9 @@ struct Job {
     diagnostics: rustgis_engine::data::diagnostics::Capture,
     ctx: egui::Context,
     reply: mpsc::Sender<Done>,
+    /// A test's drawing that panics.
+    #[cfg(test)]
+    panic: bool,
 }
 
 struct Done {
@@ -50,6 +53,8 @@ pub(super) struct Worker {
     /// resize copies nothing anew. None with a layer read in place ([`PageMaps::reads_in_place`]):
     /// its rows are held only while a page is drawn.
     copy: Option<PageMaps>,
+    /// The thread has drawn since it was last asked to forget its decoded pictures.
+    pictures_held: bool,
     /// The system refused the thread: pages are drawn on the interface's from then on.
     refused: bool,
     #[cfg(test)]
@@ -76,7 +81,9 @@ impl Worker {
     /// what it draws.
     pub(super) fn forget(&mut self) {
         self.copy = None;
-        if let Some(jobs) = &self.jobs {
+        if std::mem::take(&mut self.pictures_held)
+            && let Some(jobs) = &self.jobs
+        {
             // A thread that ended has none left.
             let _ = jobs.send(None);
         }
@@ -101,7 +108,19 @@ impl Worker {
 /// or another project's) runs to its end before the next starts (stopping it is #3253's next step).
 fn run(jobs: mpsc::Receiver<Option<Job>>) {
     for job in jobs {
-        let Some(Job { layout, mut copy, dpi, info, pictures, diagnostics, ctx, reply }) = job else {
+        let Some(Job {
+            layout,
+            mut copy,
+            dpi,
+            info,
+            pictures,
+            diagnostics,
+            ctx,
+            reply,
+            #[cfg(test)]
+            panic,
+        }) = job
+        else {
             // A bug here goes to the crash log, and the thread goes on.
             let _ = std::panic::catch_unwind(rustgis_engine::render::forget_decoded_pictures);
             continue;
@@ -109,7 +128,7 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
         let _diagnostics = diagnostics.enter();
         let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(test)]
-            assert!(info.page_name != tests::PANIC, "a bug in drawing");
+            assert!(!panic, "a bug in drawing");
             draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures)
         }));
         let done = match drawn {
@@ -154,8 +173,6 @@ pub(super) fn start(
     let kept = app.layout.worker.copy.take().filter(|c| app.session.page_maps_current(c));
     let copy = kept.unwrap_or_else(|| app.session.page_maps());
     let (reply, done) = mpsc::channel();
-    #[cfg(test)]
-    let info = &PageInfo { page_name: if app.layout.worker.panic { tests::PANIC.into() } else { info.page_name.clone() }, ..info.clone() };
     let job = Job {
         layout: layout.clone(),
         copy,
@@ -165,12 +182,15 @@ pub(super) fn start(
         diagnostics: app.session.diagnostics.capture(),
         ctx: ctx.clone(),
         reply,
+        #[cfg(test)]
+        panic: app.layout.worker.panic,
     };
     if jobs.send(Some(job)).is_err() {
         // The thread ended: another is started next time.
         app.layout.worker.jobs = None;
         return false;
     }
+    app.layout.worker.pictures_held = true;
     app.layout.worker.flight = Some(Flight {
         key,
         pictured: layout.instance_id(),
@@ -231,13 +251,11 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
 }
 
 /// Once no layout page is shown (none is open, or the Model Designer covers it), lands what was
-/// being drawn and lets go the copy of the maps and the thread's pictures.
+/// being drawn and lets go the copy of the maps and, once it has drawn, the thread's pictures.
 pub(crate) fn release(app: &mut RustGisApp, ctx: &egui::Context) {
     if app.session.active_layout.is_none() || (app.mb.shown() && !super::detached(app)) {
         land(app, ctx, None);
-        if app.layout.worker.copy.is_some() {
-            app.layout.worker.forget();
-        }
+        app.layout.worker.forget();
     }
 }
 
