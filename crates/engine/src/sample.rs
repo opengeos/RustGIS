@@ -12,17 +12,27 @@ pub use rustgis_render::sample_data::{
 
 /// The worldview this system calls for: `RUSTGIS_WORLDVIEW` (a worldview's code, such as `ind`)
 /// when set, else China when the system's time zone or first locale is mainland China's. Nothing
-/// is looked up over the network. Test builds of the engine don't look at the system.
+/// is looked up over the network. Tests don't look at the system ([`detect_worldview`]).
 pub fn system_worldview() -> Worldview {
     if let Some(w) = std::env::var("RUSTGIS_WORLDVIEW").ok().and_then(|v| Worldview::from_code(&v)) {
         return w;
     }
-    if cfg!(test) {
+    if !DETECT.load(std::sync::atomic::Ordering::Relaxed) {
         return Worldview::DEFAULT;
     }
     let tz = iana_time_zone::get_timezone().ok();
     let locales: Vec<String> = sys_locale::get_locales().take(4).collect();
     Worldview::detect(tz.as_deref(), locales.iter().map(String::as_str))
+}
+
+/// Whether [`system_worldview`] looks at the system's time zone and locales (not in the engine's
+/// own tests, whose sample must not depend on the computer they run on).
+static DETECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(!cfg!(test));
+
+/// Turns looking at the system's time zone and locales for the worldview on or off (off for tests,
+/// which then get the default worldview unless `RUSTGIS_WORLDVIEW` names another).
+pub fn detect_worldview(on: bool) {
+    DETECT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The worldview a preference asks for: a worldview's code, or the system's for `auto` (or

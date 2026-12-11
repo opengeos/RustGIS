@@ -6,22 +6,30 @@ use serde_json::{Value, json};
 pub static NO_CLASS_LABELS: rustgis_map::layout::ClassLabels = rustgis_map::layout::ClassLabels::NONE;
 pub static NO_HIDDEN_CLASSES: rustgis_map::layout::HiddenClasses = rustgis_map::layout::HiddenClasses::NONE;
 
-/// Keeps tests away from the user's installed plugins, and so from what they remember (it is kept
-/// in the plugins folder).
-pub fn isolate_plugins() {
+/// Keeps tests away from the computer they run on, as the engine's unit tests are under
+/// `cfg(test)`: the user's installed plugins (and what they remember, kept in the plugins folder),
+/// the Shapefile index and worldview caches, and the system's worldview.
+pub fn isolate() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let dir = std::env::temp_dir().join(format!("rustgis-test-plugins-{}", std::process::id()));
         rustgis_plugins::store::set_dir(Some(dir));
         #[cfg(not(target_arch = "wasm32"))]
         rustgis_data::source::shp::use_temporary_index_dir();
+        rustgis_engine::sample::keep_downloads(false);
+        rustgis_engine::sample::detect_worldview(false);
     });
 }
 
+/// A session on `project`, kept away from the computer ([`isolate`]). Tests here open sessions
+/// through this, never `Session::new`, as nothing else runs before them.
+pub fn new_session(project: Project) -> Session {
+    isolate();
+    Session::new(project)
+}
+
 pub fn world() -> Session {
-    isolate_plugins();
-    rustgis_engine::sample::keep_downloads(false);
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("project.sample", &Value::Null).unwrap();
     s
 }

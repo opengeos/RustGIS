@@ -21,7 +21,7 @@ fn put_profile(s: &mut Session, frame: u32, side: ProfileSide) -> u32 {
 /// A layout with a frame of the sample's map round (10, 50), a raster "DEM" of one degree's hundred
 /// metres of latitude over it, and the frame's id.
 fn with_dem() -> (Session, u32) {
-    let mut s = Session::new(sample::world_project());
+    let mut s = crate::common::new_session(sample::world_project());
     let r = grid(Crs::LonLat, (0.0, 60.0), 0.05, (400, 400), |_, lat| lat * 100.0).unwrap();
     s.map_mut().add_raster("DEM", rustgis_map::RasterLayer::from_path(r, "dem.tif"));
     s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
@@ -33,7 +33,7 @@ fn with_dem() -> (Session, u32) {
 /// A profile's copy stays beside its frame, over the original, and says it took no offset.
 #[test]
 fn a_profiles_copy_keeps_beside_its_frame_and_says_so() {
-    let mut s = Session::new(sample::world_project());
+    let mut s = crate::common::new_session(sample::world_project());
     s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
     let frame = s.project.layouts[0].first_frame().unwrap();
     let id = put_profile(&mut s, frame, ProfileSide::Bottom);
@@ -49,7 +49,7 @@ fn a_profiles_copy_keeps_beside_its_frame_and_says_so() {
 /// frame's own move takes it along and says nothing.
 #[test]
 fn a_box_given_to_a_profile_sets_its_gap_and_thickness() {
-    let mut s = Session::new(sample::world_project());
+    let mut s = crate::common::new_session(sample::world_project());
     s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
     let frame = s.project.layouts[0].first_frame().unwrap();
     let id = put_profile(&mut s, frame, ProfileSide::Bottom);
@@ -287,7 +287,7 @@ fn a_profile_not_drawn_is_said() {
 /// of longitude and latitude between its ends.
 #[test]
 fn the_mantiqueira_profile_agrees_with_profile_create() {
-    let mut s = Session::new(sample::world_project());
+    let mut s = crate::common::new_session(sample::world_project());
     s.run("map.projection", &json!({"type": "EPSG:31983"})).unwrap();
     // Ridges and valleys a few kilometres across, some 2,000 m of relief, as the Mantiqueira's.
     let z = |e: f64, n: f64| 1500.0 + 600.0 * (e / 2_300.0).sin() * (n / 1_700.0).cos() + 300.0 * ((e + n) / 900.0).sin();

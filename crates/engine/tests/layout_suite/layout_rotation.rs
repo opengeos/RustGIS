@@ -194,7 +194,7 @@ fn a_turn_dropped_on_read_is_said_as_a_loss_when_opened_and_imported() {
         let said = |notices: &mut dyn Iterator<Item = &rustgis_engine::Notice>| {
             notices.filter(|n| n.loss() == Some(LossCode::DroppedValue) && n.text.contains("had a turn their kind doesn't keep")).count()
         };
-        let opened = Session::new(Project::from_json(&project.to_string()).unwrap());
+        let opened = crate::common::new_session(Project::from_json(&project.to_string()).unwrap());
         assert_eq!(said(&mut opened.notices.iter()), usize::from(lost), "{kind} opened");
         let mark = s.notice_mark();
         s.run("layout.import", &json!({"text": layout.to_string()})).unwrap();

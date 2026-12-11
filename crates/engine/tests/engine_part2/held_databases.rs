@@ -42,7 +42,7 @@ fn postgis_lv95_live() {
     };
     let before = text(&mut db, 1);
 
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("pg.connect", &json!({"connection": url})).unwrap();
     let r = s.run("pg.addLayer", &json!({"table": format!("public.{table}"), "name": "T"})).unwrap();
     let id = r["layers"][0].as_u64().unwrap() as u32;
@@ -166,7 +166,7 @@ fn a_geopackage_edit_session_works_in_the_tables_own_system() {
     };
     let (bern, thun) = (blob(1), blob(2));
 
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let loaded = s.run("gpkg.addLayer", &json!({"path": path, "table": "towns", "name": "T"})).unwrap();
     let id = loaded["layer"].as_u64().unwrap() as u32;
     s.map_mut().editing.settings.enabled = true;
@@ -196,7 +196,7 @@ fn a_geopackage_edit_session_works_in_the_tables_own_system() {
     // in LV95 as read back, saves its next edit in LV95.
     let (text, _) = s.project.saved_text(None).unwrap();
     assert!(text.contains("native-coordinates"), "the project requires native coordinates");
-    let mut s = Session::new(Project::from_json(&text).unwrap());
+    let mut s = crate::common::new_session(Project::from_json(&text).unwrap());
     let id = s.map().layers.iter().find(|l| l.name == "T").unwrap().id;
     s.map_mut().editing.settings.enabled = true;
     assert_eq!(s.map().layer(id).unwrap().dataset.coord_crs(), lv95);
@@ -241,7 +241,7 @@ fn a_geopackage_layer_held_in_a_third_system_saves_twice_in_place() {
     ds.crs = Some(lv95);
     ds.held_in = lv95;
     rustgis_data::io::write_path_in(&ds, &path, lv95).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let loaded = s.run("gpkg.addLayer", &json!({"path": path, "table": "towns", "name": "T"})).unwrap();
     let id = loaded["layer"].as_u64().unwrap() as u32;
     s.map_mut().editing.settings.enabled = true;
@@ -305,7 +305,7 @@ fn a_geopackage_save_names_a_new_feature_as_one() {
         id
     };
     // A new feature whose coordinate isn't a number.
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let id = load(&mut s);
     {
         let l = s.map_mut().layer_mut(id).unwrap();
@@ -344,7 +344,7 @@ fn postgis_srid_zero_with_a_crs_live() {
          INSERT INTO public.{table} VALUES (1, 'Bern', ST_MakePoint(2600000.123, 1200000.456));"
     ))
     .unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("pg.connect", &json!({"connection": url})).unwrap();
     let r = s.run("pg.addLayer", &json!({"table": format!("public.{table}"), "name": "Z", "crs": "EPSG:2056"})).unwrap();
     let id = r["layers"][0].as_u64().unwrap() as u32;

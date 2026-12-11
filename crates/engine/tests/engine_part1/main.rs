@@ -331,7 +331,7 @@ fn table_remove_takes_a_standalone_table_out_of_the_project() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn notebook_table_writes_are_refused_before_rows_change() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName": "records.csv", "text": format!("n\n{}", "1\n".repeat(20_000))})).unwrap();
     s.run("edit.enable", &json!({"on": true})).unwrap();
     s.run("notebook.new", &json!({"name": "Edit records"})).unwrap();
@@ -845,7 +845,7 @@ fn simulation_respects_selected_polygons_and_the_definition_query() {
             ("", vec![0, 1], vec![0, 1]),
             ("missing = 1", vec![0, 1], vec![0, 1]),
         ] {
-            let mut s = Session::new(Project::default());
+            let mut s = new_session(Project::default());
             let mut ds = Dataset::new(
                 "Polygons {error}",
                 GeometryType::Polygon,
@@ -908,7 +908,7 @@ fn route_reports_unreadable_query_and_keeps_query_only_network() {
         ("number > 2", false, false),
         ("missing = 1", true, true),
     ] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         let mut ds = Dataset::new("Roads {error}", GeometryType::Polyline, vec![Field::new("number", FieldType::Integer)]);
         for row in 0..2 {
             ds.push(
@@ -956,7 +956,7 @@ fn neighborhood_reports_unreadable_queries_and_keeps_query_only_search() {
     use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
 
     for (query, expected) in [("", vec![0, 1]), ("number = 2", vec![1]), ("number > 3", vec![]), ("missing = 1", vec![0, 1])] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         let mut ids = Vec::new();
         for (name, latitude, visible) in [("Near {error}", 0.0, true), ("Far {layer}", 10.0, true), ("Hidden", 0.0, false)] {
             let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new("number", FieldType::Integer)]);
@@ -972,7 +972,7 @@ fn neighborhood_reports_unreadable_queries_and_keeps_query_only_search() {
         }
         // Exercise a saved broken query, rather than the query-setting command's validation.
         let saved = serde_json::to_string(&s.project).unwrap();
-        let mut s = Session::new(Project::from_json(&saved).unwrap());
+        let mut s = new_session(Project::from_json(&saved).unwrap());
         for select in [false, true] {
             let mark = s.notice_mark();
             let result = s.run("analysis.neighborhood", &json!({"lon": 0, "lat": 0, "radius": 1500, "select": select})).unwrap();
@@ -1020,7 +1020,7 @@ fn neighborhood_reports_unreadable_queries_and_keeps_query_only_search() {
 #[test]
 fn six_unreadable_queries_count_one_more_layer() {
     use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for i in 0..6 {
         let mut ds = Dataset::new(format!("Road {i}"), GeometryType::Point, vec![]);
         ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
@@ -1043,7 +1043,7 @@ fn six_unreadable_queries_count_one_more_layer() {
 #[test]
 fn neighborhood_bounds_query_notice_details_and_keeps_total_count() {
     use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for i in 0..7 {
         let mut ds = Dataset::new(format!("Road {i}"), GeometryType::Point, vec![]);
         ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
@@ -1553,7 +1553,7 @@ fn date_fields_work_from_adding_to_saving() {
     std::fs::create_dir_all(&dir.0).unwrap();
     let path = dir.0.join("dates.rgis");
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
     let (a, b) = (ds(&s), ds(&t));
     let founded = b.field_index("founded").unwrap();
@@ -1701,7 +1701,7 @@ fn a_streamed_shapefile_says_dates_it_could_not_read_once() {
     std::fs::write(&dbf, table).unwrap();
     #[cfg(not(target_arch = "wasm32"))]
     rustgis_data::source::shp::use_temporary_index_dir();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": shp.display().to_string(), "stream": true})).unwrap();
     let mark = s.notice_mark();
     for _ in 0..2 {
@@ -1742,7 +1742,7 @@ fn a_streamed_shapefile_says_null_markers_once_and_in_its_exports() {
         }
         let shp = dir.0.join(format!("{name}.shp"));
         rustgis_data::io::write_path(&ds, &shp).unwrap();
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         let added = s.run("layer.addData", &json!({"path": shp.display().to_string(), "stream": true})).unwrap();
         let id = added["layer"].as_u64().unwrap() as u32;
         assert!(s.map().layer(id).unwrap().is_streamed(), "{name} is read in place");
@@ -1826,7 +1826,7 @@ fn a_streamed_shapefile_says_text_that_isnt_utf8_once_and_in_its_exports() {
         let at = table.windows(7).position(|w| w == b"AAAAAAA").unwrap();
         table[at..at + 7].copy_from_slice(second);
         std::fs::write(&dbf, table).unwrap();
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         let added = s.run("layer.addData", &json!({"path": shp.display().to_string(), "stream": true})).unwrap();
         let id = added["layer"].as_u64().unwrap() as u32;
         assert!(s.map().layer(id).unwrap().is_streamed(), "{name} is read in place");
@@ -1894,7 +1894,7 @@ fn a_window_read_twice_before_the_notice_pass_counts_once() {
     let at = table.windows(7).position(|w| w == b"AAAAAAA").unwrap();
     table[at..at + 7].copy_from_slice(b"\xbb\x4f\xa5\x5f101");
     std::fs::write(&dbf, table).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let added = s.run("layer.addData", &json!({"path": shp.display().to_string(), "stream": true})).unwrap();
     let id = added["layer"].as_u64().unwrap() as u32;
     let mark = s.notice_mark();
@@ -1941,7 +1941,7 @@ fn a_streamed_layer_says_its_view_reads_notes_once() {
             b[244..252].copy_from_slice(&f64::NAN.to_le_bytes());
             std::fs::write(&shp, b).unwrap();
         }
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         let added = s.run("layer.addData", &json!({"path": shp.display().to_string(), "stream": true})).unwrap();
         let id = added["layer"].as_u64().unwrap() as u32;
         assert!(s.map().layer(id).unwrap().is_streamed(), "{name} is read in place");
@@ -2041,13 +2041,13 @@ fn a_streamed_shapefile_says_a_shape_without_a_usable_box_once_as_it_is_added() 
             s.notice_landed_rasters();
         }
     };
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mark = s.notice_mark();
     s.run("layer.addData", &json!({"path": shp.display().to_string(), "stream": true})).unwrap();
     reads(&mut s);
     assert!(s.map().layers.iter().any(|l| l.is_streamed()), "read in place");
     assert_eq!(unboxed(&s, mark).len(), 1, "added: {:?}", s.notices_since(mark));
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mark = s.notice_mark();
     s.run("layer.addData", &json!({"path": clean.display().to_string(), "stream": true})).unwrap();
     reads(&mut s);
@@ -2081,7 +2081,7 @@ fn loading_a_streamed_layer_whole_says_the_date_times_it_rounded() {
             c.execute(&format!("DROP TRIGGER \"{t}\""), []).unwrap();
         }
         c.execute(&format!("UPDATE \"{name}\" SET seen = ?1"), [stored]).unwrap();
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
         assert!(s.map().layers[0].is_streamed(), "{name} is read in place");
         let rounded = |s: &Session, mark| -> Vec<String> {
@@ -2151,13 +2151,13 @@ fn fill_layers_stack_and_survive_save_and_undo() {
     assert_eq!(s.undo_depth(), depth + 1, "one undo step");
     let got = |s: &Session| s.map().layer_by_name("Countries").unwrap().fill_layers.clone();
     let f = got(&s);
-    assert_eq!(f[0], FillLayer { color: Some(Rgba::rgb(0xE8, 0xF0, 0xD0)), pattern: FillPattern::Solid });
+    assert_eq!(f[0], FillLayer { level: None, color: Some(Rgba::rgb(0xE8, 0xF0, 0xD0)), pattern: FillPattern::Solid });
     assert_eq!(f[1].pattern, FillPattern::Hatch { angle: 45.0, spacing: 6.0, width: 0.75, offset: 0.0 });
     let FillPattern::Dots { marker, spacing, outline, .. } = f[2].pattern else { panic!("{f:?}") };
     assert_eq!((marker, spacing, outline, f[2].color), (rustgis_map::Marker::Square, [8.0, 6.0], Some(Rgba::rgb(0, 0, 0)), None));
     // Kept with the project, and undone.
     let text = serde_json::to_string(&s.project).unwrap();
-    let reopened = Session::new(serde_json::from_str(&text).unwrap());
+    let reopened = new_session(serde_json::from_str(&text).unwrap());
     assert_eq!(got(&reopened), f);
     s.run("edit.undo", &json!({})).unwrap();
     assert!(got(&s).is_empty());
@@ -2251,7 +2251,7 @@ fn gradient_and_shapeburst_fills_are_set_and_kept() {
     // Kept with the project.
     let text = serde_json::to_string(&s.project).unwrap();
     assert!(text.contains(r#""from":"centroid""#), "{text}");
-    assert_eq!(got(&Session::new(serde_json::from_str(&text).unwrap())), f);
+    assert_eq!(got(&new_session(serde_json::from_str(&text).unwrap())), f);
     // Defaults: QGIS's, top middle to bottom middle, to white; a shapeburst over the whole shape.
     s.run("layer.fillLayers", &json!({"layer": "Countries", "fills": [{"pattern": "gradient"}, {"pattern": "shapeburst"}]})).unwrap();
     let f = got(&s);
@@ -2324,7 +2324,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("strokes.rgis");
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
     assert_eq!(t.map().layer_by_name("Rivers").unwrap().line_strokes, want);
     let png = dir.join("map.png");
@@ -2467,7 +2467,7 @@ fn a_character_of_a_font_is_a_marker_on_points_and_along_lines() {
 #[test]
 fn a_large_picture_marker_fixture_opens_said_as_a_circle() {
     let text = include_str!("../../../../schema/fixtures/picture_markers_large.rgis");
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mark = s.notice_mark();
     s.run("project.openText", &json!({"text": text})).unwrap();
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
@@ -2518,7 +2518,7 @@ fn layer_marker_takes_an_svg_and_refuses_one_it_cant_draw() {
 #[test]
 fn an_svg_picture_marker_fixture_opens_drawn_or_said() {
     let text = include_str!("../../../../schema/fixtures/picture_markers_svg.rgis");
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mark = s.notice_mark();
     s.run("project.openText", &json!({"text": text})).unwrap();
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
@@ -2542,7 +2542,7 @@ fn an_svg_picture_marker_fixture_opens_drawn_or_said() {
 #[test]
 fn a_gif_picture_marker_fixture_opens_said_as_a_circle() {
     let text = include_str!("../../../../schema/fixtures/picture_markers_gif.rgis");
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mark = s.notice_mark();
     s.run("project.openText", &json!({"text": text})).unwrap();
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
@@ -3640,7 +3640,7 @@ fn qgis_time_settings_bind_a_streamed_layer() {
     }
     let path = std::env::temp_dir().join(format!("rustgis-engine-{}-dated.fgb", std::process::id()));
     rustgis_data::io::write_path(&ds, &path).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
     assert!(s.map().layers[0].is_streamed() && s.map().layers[0].dataset.features.is_empty());
     let qml = |field: &str| {
@@ -4241,7 +4241,7 @@ fn a_class_stacks_strokes_of_its_own() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("strokes.rgis");
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
     check(&t);
     let png = dir.join("map.png");
@@ -4301,7 +4301,7 @@ fn strokes_draw_in_levels() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("levels.rgis");
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
     check(&t);
     t.run("share.exportMap", &json!({"path": dir.join("map.png").display().to_string(), "width": 320, "height": 200})).unwrap();
@@ -4313,7 +4313,8 @@ fn strokes_draw_in_levels() {
         ("layer.lineStrokes", json!({"layer": "Rivers", "strokes": [{"level": 1.5}]})),
         ("layer.lineStrokes", json!({"layer": "Rivers", "strokes": [{"level": "top"}]})),
         ("layer.strokeLevels", json!({"layer": "Rivers"})),
-        ("layer.strokeLevels", json!({"layer": "Countries", "on": true})),
+        // An outline level is a polygon layer's.
+        ("layer.strokeLevels", json!({"layer": "Rivers", "outlineLevel": 1})),
     ] {
         assert!(s.run(id, &bad).is_err(), "{id} {bad}");
     }
@@ -4342,7 +4343,7 @@ fn a_reference_scale_is_set_kept_and_undone() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("reference.rgis");
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
     check(&t);
     t.run("share.exportMap", &json!({"path": dir.join("map.png").display().to_string(), "width": 320, "height": 200})).unwrap();
@@ -4370,7 +4371,7 @@ fn a_reference_scale_is_set_kept_and_undone() {
 #[test]
 fn opening_a_project_says_when_a_perpendicular_line_is_dropped() {
     let said = |v: &Value| {
-        let s = Session::new(Project::from_json(&v.to_string()).unwrap());
+        let s = new_session(Project::from_json(&v.to_string()).unwrap());
         s.notices.iter().filter(|n| n.text.contains("perpendicular label line")).map(|n| n.text.clone()).collect::<Vec<_>>()
     };
     let clean: Value = serde_json::to_value(&world().project).unwrap();
@@ -4399,7 +4400,7 @@ fn style_import_says_a_guide_it_cant_follow() {
         Some(rustgis_engine::map::LabelGuide { layer: "Nowhere".into(), field: None });
     let damaged = serde_json::to_string(&s.project).unwrap();
     let said = |text: &str| {
-        let mut t = Session::new(Project::default());
+        let mut t = new_session(Project::default());
         let mark = t.notice_mark();
         t.run("style.import", &json!({"text": text})).unwrap();
         let said: Vec<String> = t.notices_since(mark).iter().map(|n| n.text.clone()).collect();
@@ -4425,7 +4426,7 @@ fn style_import_from_a_group_file_says_a_guide_it_cant_follow() {
             .to_string()
     };
     let said = |text: &str| {
-        let mut t = Session::new(Project::default());
+        let mut t = new_session(Project::default());
         let mark = t.notice_mark();
         t.run("style.import", &json!({"text": text})).unwrap();
         let said: Vec<String> = t.notices_since(mark).iter().map(|n| n.text.clone()).collect();
@@ -4450,7 +4451,7 @@ fn style_import_audits_each_of_two_layers_sharing_an_id() {
     second["name"] = json!("B");
     second["labels"]["by"] = json!({"text": "x".repeat(rustgis_data::query::MAX_LEN + 1)});
     *layers = vec![first, second];
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     let mark = t.notice_mark();
     t.run("style.import", &json!({"text": map.to_string()})).unwrap();
     let said: Vec<_> = t.notices_since(mark).iter().filter(|n| n.text.contains("label expression")).cloned().collect();
@@ -4474,7 +4475,7 @@ fn rivers_are_labelled_along_their_lines_in_italics() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("labels.rgis");
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
     check(&t);
     t.run("share.exportMap", &json!({"path": dir.join("map.png").display().to_string(), "width": 320, "height": 200})).unwrap();
@@ -4561,7 +4562,7 @@ fn project_save_and_open_roundtrip() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("atlas.rgis");
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
     assert_eq!(t.map().layers.len(), 4);
     let png = dir.join("map.png");
@@ -4612,7 +4613,7 @@ fn project_extension_is_rgis_and_legacy_rgisx_opens() {
     assert!(saved.exists(), "a path without an extension gets .rgis");
     let legacy = dir.join("old.rgisx");
     std::fs::copy(&saved, &legacy).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": legacy.display().to_string()})).unwrap();
     assert_eq!(t.map().layers.len(), 4);
     for (name, is) in [("a.rgis", true), ("A.RGISX", true), ("a.rgismap", false), ("a.rgispkg", false), ("rgis", false)] {
@@ -4685,7 +4686,7 @@ fn a_file_inside_a_geodatabase_adds_the_geodatabase() {
     std::fs::create_dir_all(&dir).unwrap();
     let gdb = dir.join("roads.gdb");
     let table = gdb.join("a00000001.gdbtable").display().to_string();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     if rustgis_data::source::gdal::test_runs().unwrap() {
         let geojson = dir.join("cities.geojson");
         std::fs::write(
@@ -4773,7 +4774,7 @@ fn opened_project_is_named_after_its_file() {
 
 #[test]
 fn command_ids_are_unique() {
-    let s = Session::new(Project::default());
+    let s = new_session(Project::default());
     let mut ids: Vec<&str> = s.registry.commands.iter().map(|c| c.id).collect();
     ids.sort_unstable();
     let n = ids.len();
@@ -4821,7 +4822,7 @@ fn geotiff_parts_open_and_survive_a_saved_project() {
 
 #[test]
 fn tissot_indicatrix_reports_the_maps_own_distortion() {
-    let mut s = Session::new(sample::world_project());
+    let mut s = new_session(sample::world_project());
     let field = |s: &Session, layer: &str, lat: f64, name: &str| -> Value {
         let ds = &s.map().layer_by_name(layer).unwrap().dataset;
         let col = |n: &str| ds.fields.iter().position(|f| f.name == n).unwrap();
@@ -5109,7 +5110,7 @@ fn a_missing_datum_grid_is_a_loss_of_each_add_and_background_tool_converting_thr
     let path = |name: &str| dir.join(name).display().to_string();
     std::fs::write(dir.join("sites.csv"), "name,longitude,latitude,v\nA,-81.0,28.0,1\nB,-80.8,28.2,2\nC,-81.2,28.3,3\n").unwrap();
     std::fs::write(dir.join("utm.csv"), "name,x,y,v\nA,500000,3100000,1\nB,520000,3120000,2\n").unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let add = |s: &mut Session, file: &str, name: &str, x: &str, y: &str, crs: &str| {
         let mark = s.notice_mark();
         s.run("layer.addData", &json!({"path": path(file), "name": name, "x": x, "y": y, "crs": crs})).unwrap();
@@ -5155,7 +5156,7 @@ fn a_missing_datum_grid_is_a_loss_of_each_add_and_background_tool_converting_thr
 fn shaded_relief_names_values_outside_a_land_elevation() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-relief-values-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for (name, head, corner, said) in [
         ("hole.asc", "", "-32768", Some("as low as -32768")),
         ("high.asc", "", "65535", Some("as high as 65535")),
@@ -5204,7 +5205,7 @@ fn a_texture_outside_its_range_in_a_file_is_set_and_said() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let path = std::env::temp_dir().join(format!("rustgis-relief-range-{}-{nanos}.rgis", std::process::id()));
         std::fs::write(&path, fixture.to_string()).unwrap();
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         let _ = s.run("project.open", &json!({"path": path.display().to_string()}));
         let _ = std::fs::remove_file(&path);
         let texture = match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
@@ -5847,7 +5848,7 @@ fn labels_take_wrapping_and_a_repeat_along_lines() {
     s.run("labels.style", &json!({"layer": "Rivers", "wrapChar": "/", "lineAlign": "right"})).unwrap();
     s.run("labels.placement", &json!({"layer": "Rivers", "position": "curved", "repeat": 200})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
-    let reopened = Session::new(serde_json::from_str(&text).unwrap());
+    let reopened = new_session(serde_json::from_str(&text).unwrap());
     assert_eq!(class(&reopened), class(&s));
 }
 
@@ -5896,7 +5897,7 @@ fn labels_take_a_distance_from_the_line() {
     // Kept with the project.
     s.run("labels.placement", &json!({"layer": "Rivers", "position": "curved", "lineOffset": -6})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
-    let reopened = Session::new(serde_json::from_str(&text).unwrap());
+    let reopened = new_session(serde_json::from_str(&text).unwrap());
     assert_eq!(class(&reopened), (-6.0, rustgis_map::LabelPlacement::Curved));
 }
 
@@ -5929,7 +5930,7 @@ fn line_labels_fit_their_line_with_a_word_list() {
         assert!(s.run("labels.placement", &p).is_err(), "{bad}");
     }
     let text = serde_json::to_string(&s.project).unwrap();
-    assert_eq!(class(&Session::new(serde_json::from_str(&text).unwrap())), class(&s), "kept with the project");
+    assert_eq!(class(&new_session(serde_json::from_str(&text).unwrap())), class(&s), "kept with the project");
     let mut damaged: Value = serde_json::from_str(&text).unwrap();
     let labels = &mut damaged["maps"][0]["layers"][0]["labels"];
     (labels["fit"], labels["abbreviations"]) = (json!("sideways"), json!({"Creek": 1, "Fork": "Fk.", "a b": "c"}));
@@ -5949,7 +5950,7 @@ fn opening_says_which_label_classes_it_cut_or_dropped() {
     s.run("labels.class.add", &json!({"layer": "Cities", "name": "Big", "where": "pop_max > 5000000"})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
     let said = |v: &Value| {
-        let s = Session::new(Project::from_json(&v.to_string()).unwrap());
+        let s = new_session(Project::from_json(&v.to_string()).unwrap());
         s.notices.iter().filter(|n| n.text.contains("label class")).map(|n| n.text.clone()).collect::<Vec<_>>()
     };
     let clean: Value = serde_json::from_str(&text).unwrap();
@@ -5999,7 +6000,7 @@ fn opening_says_which_label_expressions_it_dropped() {
     let wide = layer.labels.classes[1].by.text.as_deref().unwrap_or_default();
     assert_eq!((wide.chars().count(), wide.len()), (4000, 11996));
     let saved = serde_json::to_string(&project).unwrap();
-    let s = Session::new(project);
+    let s = new_session(project);
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].text.contains("3 label expression(s) longer than 10000 characters dropped"), "{said:?}");
@@ -6011,11 +6012,11 @@ fn opening_says_which_label_expressions_it_dropped() {
     let mut again = classes[0].clone();
     again["by"] = json!({"angle": "x".repeat(rustgis_data::query::MAX_LEN + 1)});
     classes.push(again);
-    let s = Session::new(Project::from_json(&repeated.to_string()).unwrap());
+    let s = new_session(Project::from_json(&repeated.to_string()).unwrap());
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
     assert!(said.len() == 1 && said[0].text.contains("3 label expression(s)"), "{said:?}");
     // What was kept saves and reopens saying nothing: the expression within the bound is no loss.
-    let s = Session::new(Project::from_json(&saved).unwrap());
+    let s = new_session(Project::from_json(&saved).unwrap());
     assert!(!s.notices.iter().any(|n| n.text.contains("label expression")), "{:?}", s.notices);
     assert!(s.losses_given().is_empty(), "{:?}", s.losses_given());
 }
@@ -6027,14 +6028,14 @@ fn opening_says_an_over_long_expression_in_a_positional_label_by() {
     let mut project: Value = serde_json::from_str(&serde_json::to_string(&world().project).unwrap()).unwrap();
     let long = "x".repeat(rustgis_data::query::MAX_LEN + 1);
     project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null]);
-    let s = Session::new(Project::from_json(&project.to_string()).unwrap());
+    let s = new_session(Project::from_json(&project.to_string()).unwrap());
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].text.contains("1 label expression(s) longer than 10000 characters dropped"), "{said:?}");
     // A six-element array doesn't read as a class: it must not stop the project opening, and each
     // over-long expression the reader drops with it is counted, wherever it stands.
     project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null, "extra", long]);
-    let s = Session::new(Project::from_json(&project.to_string()).unwrap());
+    let s = new_session(Project::from_json(&project.to_string()).unwrap());
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
     assert!(said.len() == 1 && said[0].text.contains("2 label expression(s)"), "{said:?}");
     assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
@@ -6045,7 +6046,7 @@ fn opening_says_an_over_long_expression_in_a_positional_label_by() {
 #[test]
 fn opening_a_project_says_when_a_line_label_distance_is_adjusted() {
     let said = |v: &Value| {
-        let s = Session::new(Project::from_json(&v.to_string()).unwrap());
+        let s = new_session(Project::from_json(&v.to_string()).unwrap());
         s.notices.iter().filter(|n| n.text.contains("label distance(s) from the line")).map(|n| n.text.clone()).collect::<Vec<_>>()
     };
     let clean: Value = serde_json::to_value(&world().project).unwrap();
@@ -6105,7 +6106,7 @@ fn labels_take_other_positions_round_points() {
     s.run("labels.placement", &json!({"layer": "Rivers", "otherPositions": false})).unwrap();
     s.run("labels.placement", &json!({"layer": "Cities", "otherPositions": true})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
-    assert!(Session::new(serde_json::from_str(&text).unwrap()).map().layer_by_name("Cities").unwrap().labels.default.other_positions);
+    assert!(new_session(serde_json::from_str(&text).unwrap()).map().layer_by_name("Cities").unwrap().labels.default.other_positions);
     s.run("labels.enable", &json!({"layer": "Cities", "on": true})).unwrap();
     s.run("labels.lock", &json!({"on": true})).unwrap();
     let v = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
@@ -6149,7 +6150,7 @@ fn labels_take_other_positions_in_polygons() {
     }
     s.run("labels.placement", &json!({"layer": id, "otherPositions": true})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
-    assert!(on(&Session::new(serde_json::from_str(&text).unwrap())));
+    assert!(on(&new_session(serde_json::from_str(&text).unwrap())));
     s.run("labels.enable", &json!({"layer": id, "on": true})).unwrap();
     let v = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
     // A repeat does nothing on a polygon, so it keeps the lock.
@@ -6217,7 +6218,7 @@ fn labels_take_other_positions_along_lines() {
     assert!(s.run("labels.placement", &json!({"layer": "Rivers", "class": 7, "otherPositions": true})).is_err());
     // The project keeps it.
     let text = serde_json::to_string(&s.project).unwrap();
-    assert!(Session::new(serde_json::from_str(&text).unwrap()).map().layer_by_name("Rivers").unwrap().labels.classes[0].other_positions);
+    assert!(new_session(serde_json::from_str(&text).unwrap()).map().layer_by_name("Rivers").unwrap().labels.classes[0].other_positions);
     // Turned on or off, the labels are locked again, with the anchors of their places on the line.
     let key = (id, 0, 0, 0);
     for on in [false, true] {
@@ -6459,7 +6460,7 @@ fn labels_take_an_offset_and_a_background() {
     // The project keeps them.
     s.run("labels.placement", &json!({"layer": "Cities", "offset": [1, 2]})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
-    let reopened = Session::new(serde_json::from_str(&text).unwrap());
+    let reopened = new_session(serde_json::from_str(&text).unwrap());
     assert_eq!(class(&reopened), class(&s));
 }
 
@@ -6626,7 +6627,7 @@ fn a_new_feature_doesnt_take_the_locked_label_of_a_deleted_one() {
 #[test]
 fn a_new_feature_doesnt_take_the_moved_label_of_a_deleted_one() {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mut data = Dataset::new("Sites", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
     data.push(Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![V::Text("Old".into())]);
     let layer = s.map_mut().add_dataset(data);
@@ -6656,7 +6657,7 @@ fn opening_projects_reports_repairs() {
     use rustgis_engine::project::MAX_ITEMS;
     use rustgis_map::tiles::{TileKind, TileLayer};
     let clean = serde_json::to_string(&sample::world_project()).unwrap();
-    let reopened = Session::new(Project::from_json(&clean).unwrap());
+    let reopened = new_session(Project::from_json(&clean).unwrap());
     assert!(reopened.notices.is_empty(), "{:?}", reopened.notices);
     let mut p = Project::from_json(&clean).unwrap();
     // A saved name equal to a translation key is still literal project data.
@@ -6673,7 +6674,7 @@ fn opening_projects_reports_repairs() {
     v["data_stores"] = (0..=MAX_ITEMS).map(|i| json!({"name": format!("Store {i}"), "path": "/data"})).collect();
     v["notebooks"] = json!([{"name": "Tour"}, {"name": "tour"}]);
     v["ramps"] = json!([{"name": "Ember", "stops": ["#000000", "#ffffff"]}]);
-    let opened = Session::new(Project::from_json(&v.to_string()).unwrap());
+    let opened = new_session(Project::from_json(&v.to_string()).unwrap());
     let said = |text: &str| opened.notices.iter().filter(|n| n.text.contains(text)).count();
     assert_eq!(said("while opening the project"), 7, "{:?}", opened.notices);
     for notice in &opened.notices {
@@ -6699,7 +6700,7 @@ fn opening_projects_reports_repairs() {
         1
     );
     // What was repaired is saved repaired: opened again, it says nothing.
-    let again = Session::new(Project::from_json(&serde_json::to_string(&opened.project).unwrap()).unwrap());
+    let again = new_session(Project::from_json(&serde_json::to_string(&opened.project).unwrap()).unwrap());
     assert!(again.notices.is_empty(), "{:?}", again.notices);
 }
 
@@ -6707,7 +6708,7 @@ fn opening_projects_reports_repairs() {
 #[test]
 fn opening_projects_reports_content_cuts_and_changed_group_settings() {
     let clean = serde_json::to_string(&Project::default()).unwrap();
-    assert!(Session::new(Project::from_json(&clean).unwrap()).notices.is_empty());
+    assert!(new_session(Project::from_json(&clean).unwrap()).notices.is_empty());
     let mut project = Project::default();
     let mut group = rustgis_map::LayerGroup::new("Broken parent");
     group.id = 7;
@@ -6729,7 +6730,7 @@ fn opening_projects_reports_content_cuts_and_changed_group_settings() {
     value["notebooks"] = json!([{"name": "Analysis", "cells": [{
         "kind": "code", "source": "s".repeat(200001), "output": "o".repeat(20001)
     }]}]);
-    let opened = Session::new(Project::from_json(&value.to_string()).unwrap());
+    let opened = new_session(Project::from_json(&value.to_string()).unwrap());
     for message in [
         "2 report or presentation page-size, timing or map-view setting(s)",
         "4 report, presentation or notebook text field(s) shortened",
@@ -6745,7 +6746,7 @@ fn opening_projects_reports_content_cuts_and_changed_group_settings() {
     assert_eq!(opened.project.notebooks[0].cells[0].output.as_ref().unwrap().len(), 20000);
     let group = &opened.map().groups[0];
     assert_eq!((group.parent, group.transparency, group.min_scale, group.max_scale), (None, 100.0, None, None));
-    let again = Session::new(Project::from_json(&serde_json::to_string(&opened.project).unwrap()).unwrap());
+    let again = new_session(Project::from_json(&serde_json::to_string(&opened.project).unwrap()).unwrap());
     assert!(again.notices.is_empty(), "{:?}", again.notices);
 }
 
@@ -6774,7 +6775,7 @@ fn imported_items_report_content_cuts() {
         ),
     ] {
         for (value, expected) in [(clean, 0), (damaged, 1)] {
-            let mut s = Session::new(sample::world_project());
+            let mut s = new_session(sample::world_project());
             s.notices.clear();
             s.run(command, &json!({"text": value.to_string()})).unwrap();
             assert_eq!(
@@ -6828,13 +6829,13 @@ fn imported_items_report_content_cuts() {
 fn imported_map_repairs_say_they_were_made_while_importing() {
     let mut p = Project::default();
     p.maps[0].groups.push(rustgis_map::LayerGroup::new("Broken group"));
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mark = s.notice_mark();
     s.run("map.import", &json!({"text": serde_json::to_string(&p).unwrap()})).unwrap();
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("layer group(s)")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("removed while importing the maps"), "{said:?}");
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mark = s.notice_mark();
     s.run("map.import", &json!({"text": serde_json::to_string(&p.maps[0]).unwrap()})).unwrap();
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("layer group(s)")).collect();
@@ -6855,7 +6856,7 @@ fn imported_maps_scope_repairs_and_tiles_report_content_cuts() {
         })
         .collect();
     p.maps[100].groups.push(rustgis_map::LayerGroup::new("Excluded broken group"));
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("map.import", &json!({"text": serde_json::to_string(&p).unwrap()})).unwrap();
     assert_eq!(s.project.maps.len(), 101);
     assert!(!s.notices.iter().any(|n| n.text.contains("layer group(s)")), "{:?}", s.notices);
@@ -6865,7 +6866,7 @@ fn imported_maps_scope_repairs_and_tiles_report_content_cuts() {
     tile.time_url = Some("ftp://invalid/{date}".into());
     tile.time_urls = vec![(1.0, "https://example.com/one".into()), (1.0, "https://example.com/repeated".into())];
     p.maps[0].tiles.push(tile);
-    let opened = Session::new(Project::from_json(&serde_json::to_string(&p).unwrap()).unwrap());
+    let opened = new_session(Project::from_json(&serde_json::to_string(&p).unwrap()).unwrap());
     assert_eq!(opened.map().tiles.len(), 1);
     assert_eq!(
         opened.notices.iter().filter(|n| n.text.contains("2 invalid, repeated or excess dated tile address(es) removed")).count(),
@@ -6873,9 +6874,9 @@ fn imported_maps_scope_repairs_and_tiles_report_content_cuts() {
         "{:?}",
         opened.notices
     );
-    let again = Session::new(Project::from_json(&serde_json::to_string(&opened.project).unwrap()).unwrap());
+    let again = new_session(Project::from_json(&serde_json::to_string(&opened.project).unwrap()).unwrap());
     assert!(again.notices.is_empty(), "{:?}", again.notices);
-    let mut clean = Session::new(Project::default());
+    let mut clean = new_session(Project::default());
     clean.run("map.addTiles", &json!({"url": "https://example.com/{z}/{x}/{y}.png"})).unwrap();
     assert!(clean.notices.is_empty(), "an omitted optional name is a default: {:?}", clean.notices);
     let mut capped = Project::default();
@@ -6885,7 +6886,7 @@ fn imported_maps_scope_repairs_and_tiles_report_content_cuts() {
     excluded.name = "Excluded dated tile".into();
     excluded.time_url = Some("ftp://invalid/{date}".into());
     capped.maps[0].tiles.push(excluded);
-    let capped = Session::new(Project::from_json(&serde_json::to_string(&capped).unwrap()).unwrap());
+    let capped = new_session(Project::from_json(&serde_json::to_string(&capped).unwrap()).unwrap());
     assert_eq!(capped.map().tiles.len(), rustgis_map::tiles::MAX_TILE_LAYERS);
     assert_eq!(capped.notices.iter().filter(|n| n.text.contains("1 tile layer(s) beyond")).count(), 1);
     assert!(!capped.notices.iter().any(|n| n.text.contains("dated tile address(es)")), "{:?}", capped.notices);
@@ -6904,6 +6905,7 @@ fn opening_projects_reports_moved_label_and_callout_adjustments() {
         renderer: project.maps[0].layers[0].renderer.clone(),
         labels: project.maps[0].layers[0].labels.clone(),
         transparency: 0.0,
+        levels_unread: 0,
     });
     project.offline_areas.push(rustgis_engine::project::OfflineArea {
         id: String::new(),
@@ -6919,14 +6921,14 @@ fn opening_projects_reports_moved_label_and_callout_adjustments() {
         data: project.maps[0].clone(),
     });
     let clean = serde_json::to_string(&project).unwrap();
-    let clean_session = Session::new(Project::from_json(&clean).unwrap());
+    let clean_session = new_session(Project::from_json(&clean).unwrap());
     assert!(clean_session.notices.is_empty());
     // Callouts written off (false, null or 0) are clean too.
     for off in [json!(false), json!(null), json!(0)] {
         let mut v: Value = serde_json::from_str(&clean).unwrap();
         v["maps"][0]["layers"][0]["labels"]["callout"] = off.clone();
         v["styles"][0]["labels"]["callout"] = off.clone();
-        assert!(Session::new(Project::from_json(&v.to_string()).unwrap()).notices.is_empty(), "{off}");
+        assert!(new_session(Project::from_json(&v.to_string()).unwrap()).notices.is_empty(), "{off}");
     }
     let mut damaged: Value = serde_json::from_str(&clean).unwrap();
     let labels = &mut damaged["maps"][0]["layers"][0]["labels"];
@@ -6941,19 +6943,19 @@ fn opening_projects_reports_moved_label_and_callout_adjustments() {
     let text = damaged.to_string();
     let loaded = Project::from_json(&text).unwrap();
     assert_eq!(loaded.maps[0].layers[0].labels.default.moved_to(1), Some([4.0, 5.0]));
-    let startup = Session::new(loaded);
+    let startup = new_session(loaded);
     assert_eq!(startup.notices.len(), 3);
     assert!(startup.notices.iter().any(|n| n.text.contains("5 invalid, duplicate or excess moved-label")));
     assert!(startup.notices.iter().any(|n| n.text.contains("2 callout length setting(s) adjusted")));
     assert!(startup.notices.iter().any(|n| n.text.contains("1 \"show all labels\" setting(s)")));
-    let mut opened = Session::new(Project::default());
+    let mut opened = new_session(Project::default());
     opened.run("project.openText", &json!({"text":text})).unwrap();
     assert_eq!(opened.notices.iter().filter(|n| n.text.contains("while opening the project")).count(), 3);
     assert!(!serde_json::to_string(&opened.project).unwrap().contains("read_notices"));
     let mut excess: Value = serde_json::from_str(&clean).unwrap();
     excess["styles"][0]["labels"]["moved"] =
         Value::Array((0..=rustgis_map::symbology::MAX_MOVED_LABELS).map(|id| json!({"id":id,"at":[0.0,0.0]})).collect());
-    let capped = Session::new(Project::from_json(&excess.to_string()).unwrap());
+    let capped = new_session(Project::from_json(&excess.to_string()).unwrap());
     assert_eq!(capped.notices.len(), 1);
     assert!(capped.notices[0].text.contains("1 invalid, duplicate or excess moved-label"));
 }
@@ -7153,7 +7155,7 @@ fn map_and_layer_files_report_label_setting_losses() {
 #[test]
 fn a_deleted_feature_leaves_its_neighbours_lock_alone() {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mut d = Dataset::new("A", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
     for name in ["one", "two"] {
         d.push(Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![V::Text(name.into())]);
@@ -7601,7 +7603,7 @@ fn graduated_symbology_skips_a_current_text_field() {
 
 #[test]
 fn symbology_chooses_fields_by_renderer_requirements() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run(
         "layer.addDataText",
         &json!({
@@ -7653,7 +7655,7 @@ fn geopackage_new_class_columns_are_reported_and_kept_for_geojson_export() {
     ];
     ds.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), vec![Cell::Text("seed".into())]);
     gpkg::write_in(&ds, &path, Crs::from_epsg(3857).unwrap()).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("gpkg.addLayer", &json!({"path":path,"table":"annotations"})).unwrap();
     let id = s.active_layer.unwrap();
     s.run("edit.enable", &json!({"on":true})).unwrap();
@@ -7675,7 +7677,7 @@ fn geopackage_new_class_columns_are_reported_and_kept_for_geojson_export() {
 fn class_style_create_appends_without_recolouring_and_preserves_no_fill() {
     use rustgis_data::{Dataset, Field, FieldType, GeometryType};
     use rustgis_map::Renderer;
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let id = s.map_mut().add_dataset(Dataset::new("Classes", GeometryType::Polygon, vec![Field::new("class", FieldType::Text)]));
     s.active_layer = Some(id);
     let create = |value: &str| json!({"field":"class","value":value,"create":true});
@@ -7722,7 +7724,7 @@ fn class_style_create_appends_without_recolouring_and_preserves_no_fill() {
 #[test]
 fn class_style_create_validates_and_bounds_the_automatic_palette() {
     use rustgis_data::{Dataset, Field, FieldType, GeometryType};
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let id = s.map_mut().add_dataset(Dataset::new("Classes", GeometryType::Polygon, vec![Field::new("class", FieldType::Text)]));
     s.active_layer = Some(id);
     for bad in [
@@ -8220,7 +8222,7 @@ fn a_frames_grid_can_be_a_measured_grid() {
     // Back to a graticule: degrees again, the step starting afresh; kept with the project.
     s.run("layout.update", &json!({"element": frame, "grid": {"type": "measured", "crs": "EPSG:2056", "step": 500}})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
-    let reopened = Session::new(serde_json::from_str(&text).unwrap());
+    let reopened = new_session(serde_json::from_str(&text).unwrap());
     assert_eq!(
         match &reopened.project.layouts[0].element(frame).unwrap().kind {
             ElementKind::MapFrame { grid, .. } => grid.clone(),
@@ -9505,7 +9507,7 @@ fn a_publication_legend_sized_to_its_rows_fits_them() {
             r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[4,4],[6,4],[6,6],[4,6],[4,4]]]}}]}"#,
         )
         .unwrap();
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
         let r = s.run("layout.publication", &json!({"extent": [0, 0, 10, 10], "author": ""})).unwrap();
         assert!(!r["warnings"].to_string().contains("more than fits"), "{name}: {r}");
@@ -9530,7 +9532,7 @@ fn a_publication_legend_takes_the_columns_that_fit_the_free_rectangle() {
     let low = polygon("low.geojson", [0.0, 0.0, 10.0, 6.5]);
     let border = polygon("border.geojson", [1.0, 7.0, 9.0, 9.0]);
     let columns = |outline: bool| {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         for _ in 0..24 {
             s.run("layer.addData", &json!({"path": low})).unwrap();
         }
@@ -9554,7 +9556,7 @@ fn a_publication_legend_takes_the_columns_that_fit_the_free_rectangle() {
 #[test]
 fn a_publication_without_a_colorbar_sizes_the_legend_box_to_the_legend() {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     // A raster on a ramp (a classified one has its classes in the legend instead, #1679), over a
     // polygon layer the legend lists.
     let (w, h) = (20u32, 20u32);
@@ -9602,7 +9604,7 @@ fn a_publication_without_a_colorbar_sizes_the_legend_box_to_the_legend() {
 #[test]
 fn a_publication_gives_no_colorbar_for_a_raster_still_reading() {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for (name, k) in [("Profundidade", 2.0), ("Altitude", 1.5)] {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 0.5, pixel_height: -0.5 };
         let z: Vec<f32> = (0..400).map(|i| i as f32 * k).collect();
@@ -9651,7 +9653,7 @@ fn a_masked_raster_too_large_to_read_whole_says_its_classes_are_sampled() {
     rl.style.renderer =
         RasterRenderer::UniqueValues { band: 0, ramp: rustgis_map::Ramp::Harbour, values, class_labels: Default::default() };
     rl.style.mask = RasterMask { values: vec![1.0], ..RasterMask::default() };
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     rustgis_engine::cmd::raster::add_raster(&mut s, "Classes", rl).unwrap();
     let sampled = "1 raster(s) drawn by classes under a mask have more cells than their masked statistics read, so the legend lists the classes of a sample and may miss a rare one the map draws: Classes";
     let said = |s: &Session, mark| -> Vec<String> {
@@ -9691,7 +9693,7 @@ fn a_publication_map_moved_off_its_latitude_draws_the_extent_where_it_was_placed
         let ring = json!([[[w, s0], [e, s0], [e, n], [w, n], [w, s0]]]);
         let fc = json!({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": ring}}]});
         std::fs::write(&path, fc.to_string()).unwrap();
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         for _ in 0..30 {
             s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
         }
@@ -9793,7 +9795,7 @@ fn a_publication_reads_streamed_layers_for_the_move_searchs_wide_drawing() {
     std::fs::write(&fill, square.to_string()).unwrap();
     let point = |lat: f64| json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [20.0, lat]}});
     std::fs::write(&points, json!({"type": "FeatureCollection", "features": [point(60.0), point(17.0)]}).to_string()).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for _ in 0..30 {
         s.run("layer.addData", &json!({"path": fill.display().to_string()})).unwrap();
     }
@@ -9821,7 +9823,7 @@ fn a_publication_map_moves_aside_for_a_legend_with_no_room() {
     std::fs::write(&path, json.to_string()).unwrap();
     let mut checked = 0;
     let laid = |layers: usize, extent: Value| {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         for _ in 0..layers {
             s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
         }
@@ -9842,7 +9844,7 @@ fn a_publication_map_moves_aside_for_a_legend_with_no_room() {
     // A map running on past the extent: what is outside it is veiled, at the asked scale while the
     // frame leaves a band of it wide enough, and at a smaller one otherwise.
     let on_past = |extent: Value, veil: Value| {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         for _ in 0..12 {
             s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
         }
@@ -9868,7 +9870,7 @@ fn a_publication_map_moves_aside_for_a_legend_with_no_room() {
     assert_eq!((veiled, smaller, veils), (false, false, false));
     assert!(asked < scale, "1:{asked} against the veil's 1:{scale}");
     assert!(on_past(json!([7, 4, 9, 6]), json!(true)).0, "true, as by default");
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     let bad = s.run("layout.publication", &json!({"profile": "a4-landscape", "veil": "no"})).unwrap_err();
     assert!(bad.contains("veil is true or false"), "{bad}");
@@ -9878,7 +9880,7 @@ fn a_publication_map_moves_aside_for_a_legend_with_no_room() {
     for (profile, extent) in
         [("figure-2col", json!([7, 4, 9, 6])), ("figure-2col", json!([6, 4, 9, 6])), ("thesis-half", json!([7, 4, 9, 6]))]
     {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         for _ in 0..12 {
             s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
         }
@@ -9934,7 +9936,7 @@ fn a_publication_legend_too_long_goes_into_columns() {
     )
     .unwrap();
     // Labels too long for two columns side by side: they close up, and it says so.
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for i in 0..60 {
         s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
         s.run(
@@ -9947,7 +9949,7 @@ fn a_publication_legend_too_long_goes_into_columns() {
     assert!(r["legendColumns"].as_u64().unwrap() > 1, "{r}");
     assert!(r["warnings"].to_string().contains("run into the next"), "{r}");
     for (layers, columns) in [(3, 1), (30, 2)] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         for _ in 0..layers {
             s.run("layer.addData", &json!({"path": low.display().to_string()})).unwrap();
         }
@@ -9955,7 +9957,7 @@ fn a_publication_legend_too_long_goes_into_columns() {
         assert_eq!(r["legendColumns"], columns, "{layers} layers: {r}");
     }
     for (layers, columns, cut) in [(3, 1, false), (60, 3, false), (100, 3, false), (200, 3, true)] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         for _ in 0..layers {
             s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
         }
@@ -9985,7 +9987,7 @@ fn a_publication_legend_that_fits_whole_stays_in_one_column() {
         path.display().to_string()
     };
     let low = polygon("low.geojson", [0.0, 0.0, 10.0, 6.0]);
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for name in ["first", "second", "a layer's name long enough to take a little over the share of the frame's width a legend starts with"]
     {
         s.run("layer.addData", &json!({"path": low})).unwrap();
@@ -10001,7 +10003,7 @@ fn a_publication_legend_that_fits_whole_stays_in_one_column() {
     assert!(!r["warnings"].to_string().contains("more than fits"), "{r}");
 
     let left = polygon("left.geojson", [0.0, 0.0, 3.0, 10.0]);
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for _ in 0..28 {
         s.run("layer.addData", &json!({"path": left})).unwrap();
     }
@@ -10029,7 +10031,7 @@ fn a_publication_legend_left_out_has_one_column() {
     .unwrap();
     let mut checked = false;
     for layers in [6, 8, 10, 12, 16, 20, 30, 40, 80] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         for _ in 0..layers {
             s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
         }
@@ -10051,7 +10053,7 @@ fn a_publication_legend_left_out_has_one_column() {
 #[test]
 fn a_legend_takes_columns_from_one_to_six() {
     use rustgis_map::layout::ElementKind;
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layout.new", &json!({"template": "map"})).unwrap();
     let columns = |s: &Session, id: u64| match s.project.layouts[0].element(id as u32).map(|e| &e.kind) {
         Some(ElementKind::Legend { columns, .. }) => *columns,
@@ -10104,7 +10106,7 @@ fn a_legend_takes_columns_from_one_to_six() {
 /// ellipsis to fit, as a cut text is; one that fits says nothing.
 #[test]
 fn a_scale_bars_unit_label_shortened_to_fit_is_said() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layout.new", &json!({"template": "map"})).unwrap();
     let bar = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "scaleBar").unwrap().id;
     let said = |s: &Session, mark: u64| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>().join(" | ");
@@ -10123,7 +10125,7 @@ fn a_scale_bars_unit_label_shortened_to_fit_is_said() {
 /// with it cut, and the notice names a scale bar's unit label among what is cut.
 #[test]
 fn a_loaded_scale_bars_long_unit_label_is_cut_and_said() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layout.new", &json!({"template": "map"})).unwrap();
     let bar = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "scaleBar").unwrap().id;
     s.run("layout.update", &json!({"element": bar, "unitLabel": "Kilometres"})).unwrap();
@@ -10153,7 +10155,7 @@ fn a_loaded_scale_bars_long_unit_label_is_cut_and_said() {
 #[test]
 fn scale_bars_and_grids_take_a_label_size() {
     use rustgis_map::layout::{ElementKind, GRID_LABEL_PT, SCALE_BAR_TEXT_PT};
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layout.new", &json!({"template": "map"})).unwrap();
     let frame = s.project.layouts[0].first_frame().unwrap();
     let bar_size = |s: &Session, id: u64| match s.project.layouts[0].element(id as u32).map(|e| &e.kind) {
@@ -10304,7 +10306,7 @@ fn a_legend_takes_a_text_size() {
         r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[4,4],[6,4],[6,6],[4,6],[4,4]]]}}]}"#,
     )
     .unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for _ in 0..4 {
         s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     }
@@ -10409,7 +10411,7 @@ fn a_legends_columns_say_when_its_box_is_too_small() {
         r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[4,4],[6,4],[6,6],[4,6],[4,4]]]}}]}"#,
     )
     .unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for _ in 0..12 {
         s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     }
@@ -10462,7 +10464,7 @@ fn a_legends_columns_say_when_its_box_is_too_small() {
     s.run("layout.update", &json!({"element": id, "h": 15})).unwrap();
     assert_eq!(said(&s, mark), "");
     // Nothing listed: nothing to lose, in a box shorter than its title too.
-    let mut empty = Session::new(Project::default());
+    let mut empty = new_session(Project::default());
     empty.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     empty.run("layout.new", &json!({"template": "map"})).unwrap();
     let mark = empty.notice_mark();
@@ -10486,7 +10488,7 @@ fn a_publication_layouts_raster_gets_a_colorbar() {
     std::fs::create_dir_all(&dir).unwrap();
     let tif = dir.join("ramp.tif");
     std::fs::write(&tif, rustgis_data::raster::cog::example(256, 128)).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": tif.display().to_string()})).unwrap();
     let r = s.run("layout.publication", &json!({"extent": [10, 45, 11, 46], "author": "", "locator": "none"})).unwrap();
     let l = s.project.layouts.last().unwrap();
@@ -10535,7 +10537,7 @@ fn a_publications_colorbar_title_stays_in_the_legends_box() {
     // The colorbar, the legend's box and the map frame of a publication on `profile` of the raster
     // named `name`, and the command's answer.
     let publish = |name: &str, profile: &str| {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("layer.addData", &json!({"path": tif.display().to_string(), "name": name})).unwrap();
         let p = json!({"extent": [10, 45, 11, 46], "profile": profile, "title": "Colorbar test", "author": "", "locator": "none"});
         let r = s.run("layout.publication", &p).unwrap();
@@ -10594,7 +10596,7 @@ fn a_publications_legend_box_over_the_map_keeps_to_60_percent_of_the_frame() {
     )
     .unwrap();
     let publish = |name: &str| {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("layer.addData", &json!({"path": tif.display().to_string(), "name": name})).unwrap();
         s.run("layer.addData", &json!({"path": parcels.display().to_string()})).unwrap();
         let p = json!({"extent": [10, 45, 11, 46], "profile": "figure-1col", "author": "", "locator": "none"});
@@ -10623,7 +10625,7 @@ fn a_layout_frame_centred_on_a_pole_is_kept_and_said_where_it_cant_be_shown() {
  "grid":{"step":10.0,"color":[0,0,0,255],"labels":false,"kind":"graticule","short":false},"extent_of":null}}}],
  "series":null,"next_id":2}"#;
     for (projection, said) in [(Some("EPSG:3031"), false), (None, true)] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("map.new", &json!({"name": "Mapa"})).unwrap();
         if let Some(p) = projection {
             s.run("map.projection", &json!({"type": p})).unwrap();
@@ -10653,7 +10655,7 @@ fn a_layout_frame_centred_on_a_pole_is_kept_and_said_where_it_cant_be_shown() {
         assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("can't show")), "{:?}", s.notices_since(mark));
     }
     // Two pole frames in one layout on Web Mercator: one notice, counting both.
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("map.new", &json!({"name": "Mapa"})).unwrap();
     let mut two: Value = serde_json::from_str(layout).unwrap();
     let mut second = two["elements"][0].clone();
@@ -10688,7 +10690,7 @@ fn map_series_empty_names_use_row_numbers() {
         for value in values {
             data.push(None, vec![value]);
         }
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.map_mut().add_dataset(data);
         s.run("layout.new", &json!({"name": "Atlas"})).unwrap();
         s.run("layout.series", &json!({"layer": "Index", "nameField": "name"})).unwrap();
@@ -10986,21 +10988,21 @@ fn project_items_files_styles_packages_tasks_and_3d() {
     assert!(r["imported"].as_u64().unwrap() >= 4);
     // Templates keep the setup, not the features.
     s.run("project.saveTemplate", &json!({"path": path("atlas.rgistemplate")})).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.fromTemplate", &json!({"path": path("atlas.rgistemplate"), "name": "From template"})).unwrap();
     assert_eq!(t.project.name, "From template");
     assert!(t.map().layer_by_name("Countries").unwrap().dataset.features.is_empty());
     assert!(!t.project.styles.is_empty());
     // Packages open again.
     s.run("project.package", &json!({"path": path("atlas.rgispkg")})).unwrap();
-    let mut o = Session::new(Project::default());
+    let mut o = new_session(Project::default());
     o.run("project.open", &json!({"path": path("atlas.rgispkg")})).unwrap();
     assert_eq!(o.project.maps.len(), 2);
     assert!(o.path.is_none(), "a package opens unsaved");
     // The desktop app's command line and a dropped file open it as a project too (#411).
     let pkg = path("atlas.rgispkg");
     assert_eq!(rustgis_engine::project::open_command(&pkg), "project.open");
-    let mut d = Session::new(Project::default());
+    let mut d = new_session(Project::default());
     d.run(rustgis_engine::project::open_command(&pkg), &json!({"path": pkg})).unwrap();
     assert_eq!(d.project.maps.len(), 2);
     assert!(d.path.is_none(), "a package opens unsaved, so Save asks where to write a project");
@@ -11291,7 +11293,7 @@ fn terrain_block_is_read_back_from_a_saved_project() {
 /// object form of #2173 was missing); so do the errors for a block or water that isn't an object.
 #[test]
 fn terrain_help_names_every_block_key() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let help = s.registry.get("map.terrain").map(|c| c.params).unwrap();
     // The text between `from` and the next `to` after it.
     let part = |from: &str, to: &str| {
@@ -11624,7 +11626,7 @@ fn the_graticule_goes_on_top_in_a_color_of_its_own() {
 #[test]
 fn suitability_says_cells_past_the_range_of_32_bit_floats_once() {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.1, pixel_height: -0.1 };
     for name in ["a", "b"] {
         let r = Raster::new(name, 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
@@ -11650,7 +11652,7 @@ fn suitability_says_cells_past_the_range_of_32_bit_floats_once() {
 #[test]
 fn remap_reports_empty_ranges_and_no_valid_cells() {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.1, pixel_height: -0.1 };
     let r = Raster::new("classes", 3, 1, vec![vec![20.0, 21.0, 22.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
     let bytes = geotiff::write(&r, 0).unwrap();
@@ -12139,7 +12141,7 @@ fn a_scan_warped_onto_its_points_is_placed_for_real() {
     assert!(back.georeferenced && back.crs.epsg() == 32613 && back.transform == out.transform);
     // The project reopens it where the warp put it.
     let text = serde_json::to_string(&s.project).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.openText", &json!({"text": text})).unwrap();
     let again = t.map().layer_by_name("plate").unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     assert!(again.georeferenced && again.transform == out.transform, "{:?} vs {:?}", again.transform, out.transform);
@@ -12201,7 +12203,7 @@ fn slope_results_use_chosen_units() {
                 let back = geotiff::read(std::io::Cursor::new(geotiff::write(out, 0).unwrap()), "S").unwrap();
                 assert_eq!(back.bands[0].name, band_name);
                 let text = serde_json::to_string(&s.project).unwrap();
-                let mut reopened = Session::new(Project::default());
+                let mut reopened = new_session(Project::default());
                 reopened.run("project.openText", &json!({"text": text})).unwrap();
                 assert_eq!(reopened.run("raster.info", &json!({"layer": "S"})).unwrap()["bands"][0]["name"], band_name);
                 s.run(
@@ -12332,7 +12334,7 @@ fn a_globe_locator_keeps_the_blank_paper() {
 #[test]
 fn a_layouts_page_takes_a_colour() {
     let navy = rustgis_map::Rgba::rgb(0x0B, 0x1B, 0x2B);
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layout.new", &json!({"page": "a4", "orientation": "landscape", "template": "blank"})).unwrap();
     let paper = |s: &Session| s.project.layouts.last().and_then(|l| l.paper);
     assert_eq!(s.run("layout.page", &json!({})).unwrap()["color"], Value::Null, "white unless given");
@@ -12379,7 +12381,7 @@ fn a_layouts_page_takes_a_colour() {
 /// Undo (#3754); "none" means blank (#3742).
 #[test]
 fn an_unknown_basemap_names_the_available_basemaps_without_changing_the_map() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("map.basemap", &json!({"name": "blank", "color": "#F1EADF"})).unwrap();
     let before = serde_json::to_value(&s.project).unwrap();
     let depth = s.undo_depth();
@@ -12403,7 +12405,7 @@ fn an_unknown_basemap_names_the_available_basemaps_without_changing_the_map() {
 #[test]
 fn a_blank_basemap_takes_a_paper_colour() {
     let cream = rustgis_map::Rgba::rgb(0xF1, 0xEA, 0xDF);
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.map_mut().graticule = false;
     assert_eq!(s.run("map.basemap", &json!({"name": "blank", "color": "#F1EADF"})).unwrap(), Value::Null);
     assert_eq!(s.map().paper, Some(cream));
@@ -12933,7 +12935,7 @@ fn gdal_formats_open_when_gdal_is_installed() {
         "{\"type\":\"Feature\",\"properties\":{\"name\":\"start\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[7,45]}}\n{\"type\":\"Feature\",\"properties\":{\"name\":\"end\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[7.1,45.1]}}\n",
     )
     .unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let r = s.run("layer.addData", &json!({"path": seq.display().to_string()})).unwrap();
     let l = s.map().layers.iter().find(|l| l.dataset.features.len() == 2).unwrap_or_else(|| panic!("{r}"));
     assert_eq!(l.dataset.source.as_deref(), Some(std::path::absolute(&seq).unwrap().display().to_string().as_str()));
@@ -12964,7 +12966,7 @@ fn gdal_import_says_the_z_and_m_values_it_drops() {
             ),
         )
         .unwrap();
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         let mark = s.notice_mark();
         s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
         let notices = s.notices_since(mark);
@@ -12994,7 +12996,7 @@ fn kml_and_gpx_add_as_layers() {
 </Document></kml>"##;
     let path = dir.join("roads.kml");
     std::fs::write(&path, kml).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
     assert_eq!(listed["layers"], json!(["roads points", "roads lines"]));
     let r = s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
@@ -13029,7 +13031,7 @@ fn kml_and_gpx_add_as_layers() {
 <trk><name>walk</name><trkseg><trkpt lat="45.0" lon="7.0"/><trkpt lat="45.05" lon="7.05"/><trkpt lat="45.1" lon="7.1"/></trkseg></trk></gpx>"#,
     )
     .unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": gpx.display().to_string()})).unwrap();
     let entry = s.log.entries().last().unwrap();
     assert_eq!(entry.rustgis_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
@@ -13053,7 +13055,7 @@ fn kml_and_gpx_add_as_layers() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn duckdb_queries_and_databases() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let query = "SELECT 'a' AS name, ST_Point(7, 45) AS geom UNION ALL SELECT 'b', ST_GeomFromText('LINESTRING(7 45, 8 46)')";
     if !rustgis_data::source::duckdb::test_runs().unwrap() {
         let e = s.run("layer.addSql", &json!({"sql": query})).unwrap_err();
@@ -13087,7 +13089,7 @@ fn duckdb_queries_and_databases() {
     let cached = src.path.clone().unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
     std::fs::remove_file(&cached).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.openText", &json!({"text": text})).unwrap();
     let l = t.map().layer_by_name("Pts").unwrap();
     let again = l.source.as_ref().unwrap();
@@ -13112,7 +13114,7 @@ fn duckdb_queries_and_databases() {
         .unwrap()
         .success();
     assert!(ok);
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let r = s.run("layer.addData", &json!({"path": db.display().to_string()})).unwrap();
     let mut names: Vec<String> = s.map().layers.iter().map(|l| l.name.clone()).collect();
     names.sort();
@@ -13128,7 +13130,7 @@ fn duckdb_queries_and_databases() {
     // A table is converted again when its result is gone.
     let text = serde_json::to_string(&s.project).unwrap();
     std::fs::remove_file(src.path.as_deref().unwrap()).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.openText", &json!({"text": text})).unwrap();
     let again = t.map().layer_by_name("T").unwrap().source.as_ref().unwrap();
     assert!(again.is_open(), "{:?}", again.error);
@@ -13164,7 +13166,7 @@ fn postgres_databases() {
     if !rustgis_data::source::duckdb::test_runs().unwrap() {
         return;
     }
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let listed = s.run("info.databaseTables", &json!({"database": conn})).unwrap();
     let first = listed["layers"][0].as_str().unwrap().to_string();
     let r = s.run("layer.addDatabase", &json!({"database": conn, "layer": first, "name": "P", "stream": true})).unwrap();
@@ -13177,7 +13179,7 @@ fn postgres_databases() {
     std::fs::remove_file(src.path.as_deref().unwrap()).unwrap();
     // A project never connects to its server on its own (it would hand over the user's
     // credentials to whatever host the file names): the layer says to add the table again.
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.openText", &json!({"text": text})).unwrap();
     let again = t.map().layer_by_name("P").unwrap().source.as_ref().unwrap();
     assert!(!again.is_open() && again.error.as_deref().is_some_and(|e| e.contains("add it again")), "{:?}", again.error);
@@ -13188,7 +13190,7 @@ fn postgres_databases() {
 
 #[test]
 fn pmtiles_archives_become_tile_layers() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     // A file added as data is a tile layer of kind pmtiles (read when the map draws).
     let path = std::env::temp_dir().join("rustgis-test-archive.pmtiles");
     s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
@@ -13203,7 +13205,7 @@ fn pmtiles_archives_become_tile_layers() {
     assert!(s.run("map.addTiles", &json!({"url": "/tmp/x.txt", "kind": "pmtiles"})).is_err());
     // A project keeps the layer.
     let text = serde_json::to_string(&s.project).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.openText", &json!({"text": text})).unwrap();
     assert_eq!(t.map().tiles.iter().filter(|x| x.kind == rustgis_map::TileKind::PmTiles).count(), 2);
 }
@@ -13231,7 +13233,7 @@ fn identify_reports_vector_tile_features() {
     let path = dir.join("parks.pmtiles");
     std::fs::write(&path, pmtiles::write(vec![(0, 0, 0, tile)], &new).unwrap()).unwrap();
 
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     // Zoom 0, the park in the middle of the world.
     s.map_mut().camera.center = rustgis_geom::Coord::new(0.0, 0.0);
@@ -13291,7 +13293,7 @@ fn a_vector_archive_refuses_resampling() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("roads.pmtiles");
     std::fs::write(&path, pmtiles::write(vec![(0, 0, 0, tile)], &new).unwrap()).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     // The archive's header arrives in the background.
     for _ in 0..500 {
@@ -13364,7 +13366,7 @@ fn tile_source_layers_can_be_hidden() {
     let path = dir.join("city.pmtiles");
     std::fs::write(&path, pmtiles::write(vec![(0, 0, 0, tile)], &new).unwrap()).unwrap();
 
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     s.map_mut().camera.center = rustgis_geom::Coord::new(0.0, 0.0);
     s.map_mut().camera.res = 2.0 * 20_037_508.342_789_244 / 256.0;
@@ -13407,17 +13409,17 @@ fn tile_source_layers_can_be_hidden() {
     // Kept with the project.
     let text = serde_json::to_string(&s.project).unwrap();
     assert!(text.contains(r#""hiddenLayers":["parks"]"#), "{text}");
-    let mut reopened = Session::new(Project::default());
+    let mut reopened = new_session(Project::default());
     reopened.run("project.openText", &json!({"text": text})).unwrap();
     assert_eq!(reopened.map().tiles[0].hidden_layers, ["parks"]);
     // A damaged entry in a project is dropped, not fatal.
     let damaged = text.replace(r#""hiddenLayers":["parks"]"#, r#""hiddenLayers":[3,"parks",""]"#);
-    let mut reopened = Session::new(Project::default());
+    let mut reopened = new_session(Project::default());
     reopened.run("project.openText", &json!({"text": damaged})).unwrap();
     assert_eq!(reopened.map().tiles[0].hidden_layers, ["parks"]);
     // Repeats don't use up the cap: each name counts once.
     let repeated = format!(r#""hiddenLayers":[{}"roads"]"#, r#""parks","#.repeat(300));
-    let mut reopened = Session::new(Project::default());
+    let mut reopened = new_session(Project::default());
     reopened.run("project.openText", &json!({"text": text.replace(r#""hiddenLayers":["parks"]"#, &repeated)})).unwrap();
     assert_eq!(reopened.map().tiles[0].hidden_layers, ["parks", "roads"]);
     // Bad lists, and a raster layer's, are refused and change nothing.
@@ -13439,7 +13441,7 @@ fn tile_source_layers_can_be_hidden() {
 
 #[test]
 fn explicit_tile_bounds_are_rejected_without_replacing_the_layer() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let url = "https://tiles.example.com/{z}/{x}/{y}.png";
     s.run("map.addTiles", &json!({"url": url, "name": "Coverage", "bounds": [5, 45, 15, 55]})).unwrap();
     let before = serde_json::to_value(&s.project).unwrap();
@@ -13539,7 +13541,7 @@ fn mbtiles_archives_frame_the_map_on_their_bounds() {
     let iceland = write("iceland.mbtiles", Some("-24.5,63.3,-13.5,66.6"));
 
     // Added as data on an empty map: framed on its bounds straight away (read natively).
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": iceland})).unwrap();
     assert!(s.style_view.is_none());
     near_iceland(&s);
@@ -13548,7 +13550,7 @@ fn mbtiles_archives_frame_the_map_on_their_bounds() {
     let locked = write("locked.mbtiles", Some("-24.5,63.3,-13.5,66.6"));
     let connection = rusqlite::Connection::open(&locked).unwrap();
     connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    let mut delayed = Session::new(Project::default());
+    let mut delayed = new_session(Project::default());
     let start = std::time::Instant::now();
     let result = delayed.run("map.addTiles", &json!({"url":locked,"kind":"mbtiles"})).unwrap();
     assert!(start.elapsed() < std::time::Duration::from_secs(2), "metadata wait exceeded its one-second bound");
@@ -13568,13 +13570,13 @@ fn mbtiles_archives_frame_the_map_on_their_bounds() {
     let copied = write("copied.mbtiles", Some("-24.5,63.3,-13.5,66.6"));
     let connection = rusqlite::Connection::open(&copied).unwrap();
     connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    let mut switched = Session::new(Project::default());
+    let mut switched = new_session(Project::default());
     switched.run("map.addTiles", &json!({"url":copied,"kind":"mbtiles"})).unwrap();
     assert!(switched.style_view.is_some());
     switched.run("map.duplicate", &json!({"name":"Copy"})).unwrap();
     let camera = switched.map().camera;
     // A catalog replacement of the same archive must not inherit an ID-less framing request.
-    let mut catalog = Session::new(Project::default());
+    let mut catalog = new_session(Project::default());
     catalog.run("map.addTiles", &json!({"url":copied,"kind":"mbtiles"})).unwrap();
     assert!(catalog.style_view.is_some());
     catalog.run("map.addTiles", &json!({"url":copied,"kind":"mbtiles","id":"catalog-archive"})).unwrap();
@@ -13598,7 +13600,7 @@ fn mbtiles_archives_frame_the_map_on_their_bounds() {
         locks.push(conn);
         saturated = path;
     }
-    let mut queued = Session::new(Project::default());
+    let mut queued = new_session(Project::default());
     let result = queued.run("map.addTiles", &json!({"url": saturated, "kind":"mbtiles"})).unwrap();
     assert_eq!(result["zoomed"], false);
     assert!(queued.style_view.is_some());
@@ -13617,7 +13619,7 @@ fn mbtiles_archives_frame_the_map_on_their_bounds() {
     let older = write("older.mbtiles", Some("-24.5,63.3,-13.5,66.6"));
     let conn = rusqlite::Connection::open(&older).unwrap();
     conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    let mut latest = Session::new(Project::default());
+    let mut latest = new_session(Project::default());
     let start = std::time::Instant::now();
     latest.run("layer.addData", &json!({"path":older})).unwrap();
     assert!(start.elapsed() < std::time::Duration::from_secs(2), "local Add Data shares the one-second header budget");
@@ -13656,12 +13658,12 @@ fn mbtiles_archives_frame_the_map_on_their_bounds() {
 
     // An upload's bytes are framed too.
     let b64 = base64::engine::general_purpose::STANDARD.encode(std::fs::read(dir.join("iceland.mbtiles")).unwrap());
-    let mut u = Session::new(Project::default());
+    let mut u = new_session(Project::default());
     u.run("layer.addDataBytes", &json!({"fileName": "uploaded.mbtiles", "data": b64})).unwrap();
     near_iceland(&u);
 
     // The download result reports the archive's actual framing instead of looking only for feature layers.
-    let mut downloaded = Session::new(Project::default());
+    let mut downloaded = new_session(Project::default());
     let id = downloaded.download_started();
     assert!(downloaded.download_landed(id, std::fs::read(&iceland).unwrap()));
     let result =
@@ -13672,7 +13674,7 @@ fn mbtiles_archives_frame_the_map_on_their_bounds() {
     // A world archive, or one with no bounds, leaves the map where it is.
     for (name, bounds) in [("world.mbtiles", Some("-180,-85,180,85")), ("bare.mbtiles", None)] {
         let p = write(name, bounds);
-        let mut w = Session::new(Project::default());
+        let mut w = new_session(Project::default());
         w.run("map.zoomToExtent", &json!({"extent": [0.0, 0.0, 10.0, 10.0]})).unwrap();
         let before = w.map().camera;
         let result = w.run("layer.addData", &json!({"path": p})).unwrap();
@@ -13695,7 +13697,7 @@ fn delimited_text_with_a_coordinate_system() {
         let e = s.map().layer(id.as_u64().unwrap() as u32).unwrap().extent();
         assert!((e.min_x + 73.96).abs() < 0.05 && (e.min_y - 40.78).abs() < 0.05, "{e:?}");
     };
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let r = s.run("layer.addData", &json!({"path": p, "crs": "EPSG:2263"})).unwrap();
     near_nyc(&s, &r["layer"]);
     let text = "id;east;north\n1;992000;220000\n";
@@ -13730,7 +13732,7 @@ fn delimited_text_with_a_coordinate_system() {
 /// dropped after it was promised), and taken once.
 #[test]
 fn url_requests_wait_for_the_front_end() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let p = json!({"url": "https://x.org/a.geojson", "name": "A", "zoom": true});
     assert_eq!(s.request_url(&p), Ok(json!({"pending": true, "url": "https://x.org/a.geojson"})));
     assert!(s.request_url(&p).is_ok());
@@ -13762,7 +13764,7 @@ fn url_requests_wait_for_the_front_end() {
 
 #[test]
 fn url_validation_keeps_its_reason_without_unescaped_query_tails() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for suffix in ["?token=hidden hidden-tail", "?%2574oken=hidden hidden-tail", "?custom=hidden hidden-tail", "#hidden hidden-tail"] {
         let url = format!("https://validation.example/data.tif{suffix}");
         let mark = s.notice_mark();
@@ -13781,7 +13783,7 @@ fn url_validation_keeps_its_reason_without_unescaped_query_tails() {
 /// A service's features keep the address they came from, and Copy Path gives it without its key.
 #[test]
 fn a_service_layers_address_is_copied_without_its_key() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let id = s.download_started();
     assert!(s.download_landed(id, br#"{"type": "Point", "coordinates": [1, 2]}"#.to_vec()));
     let url = "https://x.org/collections/a/items?f=json&api_key=SECRET";
@@ -13810,7 +13812,7 @@ fn a_service_layers_address_is_copied_without_its_key() {
 /// whose project was closed meanwhile is dropped.
 #[test]
 fn downloads_land_in_their_own_project() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let id = s.download_started();
     assert!(s.download_landed(id, br#"{"type": "Point", "coordinates": [1, 2]}"#.to_vec()));
     let r = s.run("layer.addDownload", &json!({"id": id, "url": "https://x.org/api?f=json", "name": "Api"})).unwrap();
@@ -13855,7 +13857,7 @@ fn spreadsheets_feeds_landxml_and_polylines() {
     use base64::Engine;
     let dir = std::env::temp_dir().join(format!("rustgis-more-formats-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     // A workbook: the first sheet by default, another by "layer", with a coordinate system.
     let book = rustgis_data::sheets::xlsx(&[
         ("Places", &[&["name", "longitude", "latitude"], &["A", "10", "20"]]),
@@ -13948,13 +13950,13 @@ fn gdal_rasters_reopen_with_their_choices() {
     if !std::process::Command::new(&translate).args(["-q", "-of", "HFA"]).arg(&asc).arg(&img).status().is_ok_and(|s| s.success()) {
         return;
     }
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let p = img.display().to_string();
     assert!(s.run("layer.addData", &json!({"path": p})).is_err(), "no coordinate system, not lon/lat");
     s.run("layer.addData", &json!({"path": p, "crs": "EPSG:32633"})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
     assert!(text.contains("\"crs\":\"EPSG:32633\""), "the choice is saved");
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.openText", &json!({"text": text})).unwrap();
     let l = t.map().layers.iter().find(|l| l.is_raster()).unwrap();
     assert!(l.raster.as_ref().is_some_and(|r| r.data.is_some()), "read again from the file");
@@ -13982,12 +13984,12 @@ fn cityjson_types_cut_to_one_name_are_picked_apart() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("m.city.json");
     std::fs::write(&path, &model).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
     let (first, second) = (format!("m {cut}"), format!("m {cut} (2)"));
     assert_eq!(listed["layers"], json!([first, second]));
     for (want, ty) in [(&first, format!("{long}x")), (&second, format!("{long}y"))] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("layer.addDataText", &json!({"fileName": "m.city.json", "text": model, "layer": want})).unwrap();
         let added: Vec<_> = s.map().layers.iter().map(|l| l.name.clone()).collect();
         assert_eq!(added, [want.as_str()]);
@@ -14017,13 +14019,13 @@ fn cityjson_layers_and_the_coordinate_system_given() {
     std::fs::write(&city, model.to_string()).unwrap();
     let path = city.display().to_string();
 
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let e = s.run("layer.addData", &json!({"path": path})).unwrap_err();
     assert!(e.contains("names no coordinate system") && e.contains("crs"), "{e}");
     assert!(s.map().layer_by_name("model Bridge").is_none(), "not placed by a guess");
 
     for stream in [false, true] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("layer.addData", &json!({"path": path, "crs": "EPSG:28992", "stream": stream})).unwrap();
         assert!(s.map().layer_by_name("model Bridge").is_some() && s.map().layer_by_name("model Road").is_some());
     }
@@ -14032,7 +14034,7 @@ fn cityjson_layers_and_the_coordinate_system_given() {
     let plain = dir.join("plain.json");
     std::fs::write(&plain, model.to_string()).unwrap();
     for stream in [false, true] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         let mark = s.notice_mark();
         s.run("layer.addData", &json!({"path": plain.display().to_string(), "stream": stream})).unwrap();
         assert!(s.map().layer_by_name("plain Bridge").is_some() && s.map().layer_by_name("plain Road").is_none());
@@ -14040,13 +14042,13 @@ fn cityjson_layers_and_the_coordinate_system_given() {
     }
 
     // In the coordinate system given, a `.json` adds all its layers too, over the one it names.
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": plain.display().to_string(), "crs": "EPSG:28992"})).unwrap();
     assert!(s.map().layer_by_name("plain Bridge").is_some() && s.map().layer_by_name("plain Road").is_some());
 
     // As text, the same: one picked says what the file as a whole says, though the first layer has
     // gone. A GeoJSON named .json with a coordinate system given is still read as GeoJSON.
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mark = s.notice_mark();
     let params = json!({"fileName": "text.city.json", "text": model.to_string(), "crs": "EPSG:28992", "layer": "Road"});
     s.run("layer.addDataText", &params).unwrap();
@@ -14064,7 +14066,7 @@ fn cityjson_layers_and_the_coordinate_system_given() {
     assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("Z or M")), "{:?}", s.notices_since(mark));
 
     // Its layers can be listed in the coordinate system given.
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     assert!(s.run("info.fileLayers", &json!({"path": path})).unwrap_err().contains("names no coordinate system"));
     let listed = s.run("info.fileLayers", &json!({"path": path, "crs": "EPSG:28992"})).unwrap();
     assert_eq!(listed["layers"], json!(["model Bridge", "model Road"]));
@@ -14078,14 +14080,14 @@ fn cityjson_layers_and_the_coordinate_system_given() {
 
     // Uploaded as .json, with a layer picked: only that layer.
     use base64::Engine;
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&plain).unwrap());
     s.run("layer.addDataBytes", &json!({"fileName": "up.json", "data": data, "crs": "EPSG:28992", "layer": "Road"})).unwrap();
     assert!(s.map().layer_by_name("up Road").is_some() && s.map().layer_by_name("up Bridge").is_none());
 
     // A layer picked from a `.json` that names its system, with no `crs`: that layer, by every route.
     let plain_text = std::fs::read_to_string(&plain).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": plain.display().to_string(), "layer": "Road"})).unwrap();
     assert!(s.map().layer_by_name("plain Road").is_some() && s.map().layer_by_name("plain Bridge").is_none());
     s.run("layer.addDataText", &json!({"fileName": "t.json", "text": plain_text, "layer": "Road"})).unwrap();
@@ -14107,7 +14109,7 @@ fn cityjson_layers_and_the_coordinate_system_given() {
     };
     write_zip(&zipped);
     let zip_path = archive.display().to_string();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let mark = s.notice_mark();
     s.run("layer.addData", &json!({"path": zip_path, "layer": "Road"})).unwrap();
     assert!(s.map().layer_by_name("m Road").is_some() && s.map().layer_by_name("m Bridge").is_none());
@@ -14157,17 +14159,17 @@ fn citygml_layers_and_the_coordinate_system_given() {
         assert!((4.0..5.0).contains(&e.min_x) && (51.5..52.5).contains(&e.min_y), "{name}: {e:?}");
     };
 
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let e = s.run("layer.addData", &json!({"path": path})).unwrap_err();
     assert!(e.contains("names no coordinate system") && e.contains("crs"), "{e}");
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": path, "crs": "EPSG:28992"})).unwrap();
     assert_eq!(both(&s, "model"), (true, true));
     placed(&s, "model Building");
 
     // A layer picked, by path and as text: that layer, with the file's own notices.
     for pick in ["Building", "BuildingPart"] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         let mark = s.notice_mark();
         s.run("layer.addData", &json!({"path": path, "crs": "EPSG:28992", "layer": pick})).unwrap();
         let text = json!({"fileName": "text.gml", "text": model, "crs": "EPSG:28992", "layer": pick});
@@ -14181,13 +14183,13 @@ fn citygml_layers_and_the_coordinate_system_given() {
     }
 
     // As text with no layer picked, every layer; named .xml, the same.
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName": "t.xml", "text": model, "crs": "EPSG:28992"})).unwrap();
     assert_eq!(both(&s, "t"), (true, true));
     placed(&s, "t Building");
 
     // Listed in the coordinate system given, and zipped.
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     assert!(s.run("info.fileLayers", &json!({"path": path})).is_err(), "no system to place it by");
     let listed = s.run("info.fileLayers", &json!({"path": path, "crs": "EPSG:28992"})).unwrap();
     let mut layers: Vec<String> = serde_json::from_value(listed["layers"].clone()).unwrap();
@@ -14202,13 +14204,13 @@ fn citygml_layers_and_the_coordinate_system_given() {
     // A model naming its system: as text with no options, every layer; zipped with another system
     // given, the one it names.
     let named = model.replace("<gml:MultiSurface>", r#"<gml:MultiSurface srsName="EPSG:28992">"#);
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName": "n.gml", "text": named})).unwrap();
     assert_eq!(both(&s, "n"), (true, true));
     placed(&s, "n Building");
     let archive = dir.join("named.zip");
     std::fs::write(&archive, rustgis_data::zip::write(&[("d/z.gml".to_string(), named.clone().into_bytes())]).unwrap()).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.addData", &json!({"path": archive.display().to_string(), "crs": "EPSG:3857"})).unwrap();
     assert_eq!(both(&s, "z"), (true, true));
     placed(&s, "z Building");
@@ -14221,7 +14223,7 @@ fn gml_mapinfo_and_topojson() {
     use base64::Engine;
     let dir = std::env::temp_dir().join(format!("rustgis-native-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let gml = r#"<ogr:FeatureCollection xmlns:ogr="http://ogr.maptools.org/" xmlns:gml="http://www.opengis.net/gml">
 <gml:featureMember><ogr:towns><ogr:geometryProperty><gml:Point srsName="EPSG:4326"><gml:coordinates>10,50</gml:coordinates></gml:Point></ogr:geometryProperty><ogr:name>A</ogr:name></ogr:towns></gml:featureMember>
 </ogr:FeatureCollection>"#;
@@ -14253,7 +14255,7 @@ fn gml_mapinfo_and_topojson() {
 /// the fields again at another score threshold replace the earlier ones.
 #[test]
 fn fields_of_the_world_looks() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("fieldsOfTheWorld.add", &json!({"year": 2024, "draw": "fields"})).unwrap();
     s.run("fieldsOfTheWorld.add", &json!({"year": 2024, "draw": "density"})).unwrap();
     s.run("fieldsOfTheWorld.add", &json!({"year": 2024, "draw": "fields", "minScore": 50})).unwrap();
@@ -14274,7 +14276,7 @@ fn fields_of_the_world_looks() {
 /// document isn't GeoJSON.
 #[test]
 fn adding_a_collection_of_3d_tiles_says_why_it_is_left_out() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let url = "https://x.example.org/ogc/v1/collections";
     let doc = r#"{"collections": [{"id": "gebouwen", "title": "3D Tiles Gebouwen", "itemType": "feature", "links": [{"rel": "items", "type": "application/json+3dtiles", "href": "https://x.example.org/ogc/v1/collections/gebouwen/3dtiles?f=json"}]}]}"#;
     let e = s.run("service.add", &json!({"url": url, "text": doc, "layer": "Gebouwen"})).unwrap_err();
@@ -14295,7 +14297,7 @@ fn tile_layers_take_their_services_legends() {
 <Layer><CRS>EPSG:3857</CRS><Layer><Name>roads</Name><Title>Roads</Title>
 <Style><Name>default</Name><LegendURL><Format>image/png</Format><OnlineResource xlink:href="https://maps.example.com/legends/roads.png"/></LegendURL></Style></Layer>
 <Layer><Name>bare</Name><Title>Bare</Title></Layer></Layer></Capability></WMS_Capabilities>"#;
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("service.add", &json!({"url": "https://maps.example.com/wms", "layer": "roads", "text": WMS})).unwrap();
     let legends = |s: &Session, name: &str| {
         let t = s.map().tiles.iter().find(|t| t.name == name).unwrap();
@@ -14346,7 +14348,7 @@ fn tile_layers_take_their_services_legends() {
     assert_eq!((t.legends.len(), t.legends[1].min_scale), (2, Some(50_000.0)));
     // Kept with the project.
     let text = serde_json::to_string(&s.project).unwrap();
-    let reopened = Session::new(serde_json::from_str(&text).unwrap());
+    let reopened = new_session(serde_json::from_str(&text).unwrap());
     assert_eq!(legends(&reopened, "Roads"), legends(&s, "Roads"));
     assert_eq!(legends(&reopened, "Topo"), legends(&s, "Topo"));
     s.run("map.setTiles", &json!({"name": "Topo", "legend": null})).unwrap();
@@ -14374,7 +14376,7 @@ fn a_wms_layer_past_the_time_cap_says_its_times_are_left_out() {
         r#"<WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms"><Capability><Layer><Title>Root</Title><CRS>EPSG:3857</CRS><Dimension name="time" units="ISO8601" default="1999">{}</Dimension>{children}</Layer></Capability></WMS_Capabilities>"#,
         times.join(",")
     );
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let url = "https://maps.example.com/wms";
     let mark = s.notice_mark();
     s.run("service.add", &json!({"url": url, "layer": "c0", "text": wms})).unwrap();
@@ -14390,7 +14392,7 @@ fn a_wms_layer_past_the_time_cap_says_its_times_are_left_out() {
     let long = format!(
         r#"<WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms"><Capability><Layer><Title>Root</Title><CRS>EPSG:3857</CRS><Layer><Name>long</Name><Title>Long</Title><Dimension name="time" units="ISO8601" default="1999">{own}</Dimension></Layer></Layer></Capability></WMS_Capabilities>"#
     );
-    let mut own_cap = Session::new(Project::default());
+    let mut own_cap = new_session(Project::default());
     let mark = own_cap.notice_mark();
     own_cap.run("service.add", &json!({"url": url, "layer": "long", "text": long})).unwrap();
     let said = "Long: 100 of its times are left out: RustGIS keeps at most 1000 for a layer and 50000 for one document's layers";
@@ -14411,7 +14413,7 @@ fn identify_asks_wms_layers() {
 <Layer queryable="0"><Name>relief</Name><Title>Relief</Title></Layer>
 </Layer></Capability></WMS_Capabilities>"#;
     const ANSWER: &str = r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "id": "roads.3", "properties": {"name": "Main St"}, "geometry": null}]}"#;
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let url = "https://maps.example.com/wms";
     s.run("service.add", &json!({"url": url, "layer": "relief", "text": WMS})).unwrap();
     s.run("service.add", &json!({"url": url, "layer": "roads", "text": WMS})).unwrap();
@@ -14446,7 +14448,7 @@ fn identify_asks_wms_layers() {
     // The project file is as before: it doesn't keep the request.
     let project = serde_json::to_string(&s.project).unwrap();
     assert!(!project.contains("featureInfo") && !project.contains("GetFeatureInfo"));
-    let mut reopened = Session::new(serde_json::from_str(&project).unwrap());
+    let mut reopened = new_session(serde_json::from_str(&project).unwrap());
     reopened.run("map.goToXY", &json!({"lon": 8.5, "lat": 47.4, "scale": 10000})).unwrap();
     let v = reopened.run("identify", &json!({"lon": 8.5, "lat": 47.4, "mode": "visible"})).unwrap();
     let asks = v["featureInfo"].as_array().unwrap();
@@ -14481,7 +14483,7 @@ fn identify_asks_wms_layers() {
         assert!(e.starts_with("Roads: ") && e.contains("larger than"), "{e}");
     }
     // A WMS layer added by its address (not from the service, not an overlay) is asked too.
-    let mut added = Session::new(Project::default());
+    let mut added = new_session(Project::default());
     let template = "https://maps.example.com/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=roads&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image/png";
     added.run("map.addTiles", &json!({"url": template, "name": "Mine"})).unwrap();
     added.run("map.goToXY", &json!({"lon": 8.5, "lat": 47.4, "scale": 10000})).unwrap();
@@ -14497,7 +14499,7 @@ fn identify_asks_wms_layers() {
         if web {
             rustgis_engine::render::rustgis_tiles::cache::restrict_to_public(&rustgis_data::ogc::capabilities_url(&url, None));
         }
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("service.add", &json!({"url": url, "layer": "roads", "text": local})).unwrap();
         s.run("map.goToXY", &json!({"lon": 8.5, "lat": 47.4, "scale": 10000})).unwrap();
         let before = s.notice_mark();
@@ -14537,7 +14539,7 @@ fn a_refused_wms_layer_is_said_under_topmost_too() {
     );
     let url = format!("https://{host}/wms");
     rustgis_engine::render::rustgis_tiles::cache::restrict_to_public(&rustgis_data::ogc::capabilities_url(&url, None));
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("service.add", &json!({"url": url, "layer": "roads", "text": caps})).unwrap();
     let points = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Here"},"geometry":{"type":"Point","coordinates":[8.5,47.4]}}]}"#;
     s.run("layer.addDataText", &json!({"fileName": "here.geojson", "text": points})).unwrap();
@@ -14560,7 +14562,7 @@ fn selected_in_layers_asks_the_tile_layer_picked() {
 <Capability><Request><GetMap><Format>image/png</Format><DCPType><HTTP><Get><OnlineResource xlink:href="https://maps.example.com/wms?"/></Get></HTTP></DCPType></GetMap>
 <GetFeatureInfo><Format>application/geo+json</Format><DCPType><HTTP><Get><OnlineResource xlink:href="https://maps.example.com/info?"/></Get></HTTP></DCPType></GetFeatureInfo></Request>
 <Layer queryable="1"><Title>Root</Title><CRS>EPSG:3857</CRS><Layer><Name>roads</Name><Title>Roads</Title></Layer></Layer></Capability></WMS_Capabilities>"#;
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("service.add", &json!({"url": "https://maps.example.com/wms", "layer": "roads", "text": WMS})).unwrap();
     // A basemap from the catalog, of the same service.
     let base = "https://maps.example.com/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=roads&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image/png";
@@ -14660,7 +14662,7 @@ fn identify_asks_again_in_the_next_format_after_the_services_error() {
 <ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc"><ServiceException>msOGRWriteFromQuery(): General error message.</ServiceException></ServiceExceptionReport>"#;
     const GML: &str = r#"<msGMLOutput xmlns:gml="http://www.opengis.net/gml"><thrust_layer><gml:name>thrust</gml:name><thrust_feature><kind_desc>Thrust</kind_desc></thrust_feature></thrust_layer></msGMLOutput>"#;
     let added = || {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("service.add", &json!({"url": "https://maps.example.com/wms", "layer": "lines", "text": WMS})).unwrap();
         s.run("map.goToXY", &json!({"lon": 8.73, "lat": 47.5, "scale": 10000})).unwrap();
         s
@@ -14722,7 +14724,7 @@ fn an_address_that_can_be_paged_offers_reading_every_page() {
     assert_eq!(asked(json!({"allPages": false})), None);
     assert_eq!(asked(json!({"url": "x"})), None);
     // A command that leaves the download to the app asks it for a service's read.
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run_leaving_downloads("layer.addUrl", &json!({"url": "https://x.org/collections/a/items", "allPages": true})).unwrap();
     assert_eq!(s.take_url_requests()[0].params()["service"], json!(true));
 }
@@ -14758,7 +14760,7 @@ fn a_service_download_is_added_with_the_drawing_info_given() {
         "geometry": {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}}]}"#;
     let drawing = json!({"renderer": {"type": "simple", "symbol": {"type": "esriSFS", "style": "esriSFSDiagonalCross", "color": [0, 92, 230, 255],
         "outline": {"type": "esriSLS", "style": "esriSLSSolid", "color": [255, 255, 255, 255], "width": 2}}}});
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for (name, service) in [("Zones", true), ("Not a service", false)] {
         let id = s.download_started();
         assert!(s.download_landed(id, answer.as_bytes().to_vec()));
@@ -14792,7 +14794,7 @@ fn a_filter_searches_past_the_listing() {
         .collect();
     let caps = format!(r#"<WFS_Capabilities version="2.0.0"><FeatureTypeList>{types}</FeatureTypeList></WFS_Capabilities>"#);
     let url = "https://wfs.example.org/wfs";
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let names = |v: &Value| v["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     // Without a filter, as before: the first 2000, and no count of matches.
     let all = s.run("service.layers", &json!({"url": url, "text": caps})).unwrap();
@@ -14827,7 +14829,7 @@ fn a_search_does_not_repeat_the_listings_notice() {
         .map(|i| json!({"id": format!("c{i}"), "title": format!("C {i}"), "links": [{"rel": "items", "type": "application/geo+json", "href": format!("https://collections.invalid/collections/c{i}/items")}]}))
         .collect();
     let documents = json!([{"url": "https://collections.invalid/catalog?f=json", "text": json!({"collections": collections}).to_string()}]);
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let withheld = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.text.contains("didn't get its keys")).count();
     let said = |v: &Value| v["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("didn't get its keys"));
     let mark = s.notice_mark();
@@ -14860,7 +14862,7 @@ fn a_search_does_not_repeat_the_listings_notice() {
 fn a_layer_past_the_read_limit_is_refused_saying_so() {
     let wfs: String = (1..=100_001).map(|i| format!("<FeatureType><Name>t:{i}</Name></FeatureType>")).collect();
     let wfs = format!(r#"<WFS_Capabilities version="2.0.0"><FeatureTypeList>{wfs}</FeatureTypeList></WFS_Capabilities>"#);
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let url = "https://wfs.example.org/wfs";
     let listed = s.run("service.layers", &json!({"url": url, "text": wfs})).unwrap();
     assert_eq!(listed["count"], 2000);
@@ -14927,7 +14929,7 @@ fn a_layer_past_the_read_limit_is_refused_saying_so() {
 #[test]
 fn a_catalogue_area_across_the_antimeridian_is_said_to_be_left_out() {
     const PAGE: &str = r#"<csw:GetRecordsResponse xmlns:csw="http://www.opengis.net/cat/csw/2.0.2"><csw:SearchResults numberOfRecordsMatched="443" nextRecord="21"/></csw:GetRecordsResponse>"#;
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let search = |s: &mut Session, area: Value| {
         s.run("catalog.search", &json!({"url": "https://cat.example.org/csw", "query": "solos", "bbox": area, "text": PAGE})).unwrap()
     };
@@ -14952,7 +14954,7 @@ fn kml_ground_overlays_become_rasters() {
 </Document></kml>"#;
     let kmz = rustgis_data::zip::write(&[("doc.kml".into(), doc.as_bytes().to_vec()), ("files/red.png".into(), red.encode_png().unwrap())])
         .unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let b64 = base64::engine::general_purpose::STANDARD.encode(&kmz);
     let r = s.run("layer.addDataBytes", &json!({"fileName": "site.kmz", "data": b64})).unwrap();
     assert_eq!(r["layers"].as_array().map(Vec::len), Some(2), "{r}");
@@ -14961,7 +14963,7 @@ fn kml_ground_overlays_become_rasters() {
     assert!(s.notices.iter().any(|n| n.text.contains("1 ground overlays without a picture or a box")));
     // The project keeps the picture.
     let text = serde_json::to_string(&s.project).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = new_session(Project::default());
     t.run("project.openText", &json!({"text": text})).unwrap();
     assert!(t.map().layer_by_name("Red").and_then(|l| l.raster.as_ref()).is_some_and(|r| r.data.is_some()));
     // A KML of overlays only, whose pictures aren't readable from where it is.
@@ -14976,7 +14978,7 @@ fn kml_ground_overlays_become_rasters() {
     std::fs::write(dir.join("o.kml"), only).unwrap();
     std::fs::create_dir_all(dir.join("folder.png")).unwrap();
     std::fs::write(dir.join("red.png"), red.encode_png().unwrap()).unwrap();
-    let mut u = Session::new(Project::default());
+    let mut u = new_session(Project::default());
     u.run("layer.addData", &json!({"path": dir.join("o.kml").display().to_string()})).unwrap();
     assert!(u.map().layer_by_name("Here").is_some());
     assert!(u.map().layer_by_name("Far").is_none() && u.map().layer_by_name("Web").is_none());
@@ -14996,7 +14998,7 @@ fn kml_ground_overlays_become_rasters() {
 
 #[test]
 fn pmtiles_from_network_shares_are_refused() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     for p in [r"\\attacker\share\x.pmtiles", "//attacker/share/x.pmtiles", "file://attacker/share/x.pmtiles"] {
         assert!(s.run("map.addTiles", &json!({"url": p, "kind": "pmtiles"})).is_err(), "{p}");
     }
@@ -15036,7 +15038,7 @@ fn geopackage_table_cap_is_reported() {
     drop(c);
     let p = path.display().to_string();
 
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let listed = s.run("info.fileLayers", &json!({"path": p})).unwrap();
     assert_eq!(listed["count"], 34);
     assert_eq!(listed["layers"][33], "t_34");
@@ -15077,7 +15079,7 @@ fn geopackage_catalog_is_required_for_empty_layer_lists() {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch("CREATE TABLE gpkg_contents(table_name TEXT,data_type TEXT)").unwrap();
         }
-        let mut session = Session::new(Project::default());
+        let mut session = new_session(Project::default());
         let result = session.run("info.fileLayers", &json!({"path":path}));
         let shared = rustgis_data::source::Shared(std::sync::Arc::new(std::fs::read(&path).unwrap()));
         let uploaded = rustgis_data::source::gpkg_mem::layers(shared);
@@ -15105,7 +15107,7 @@ fn ambiguous_polar_areas_are_refused_before_attributes_or_joins_are_written() {
     polar.push(Some(Geometry::Polygon(vec![vec![clean_ring.clone()]])), vec![Value::Float(36.0)]);
     let mut clean = Dataset::new("Clean", GeometryType::Polygon, vec![Field::new("area", FieldType::Double)]);
     clean.push(Some(Geometry::Polygon(vec![vec![clean_ring]])), vec![Value::Float(0.0)]);
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.map_mut().add_dataset(polar);
     s.map_mut().add_dataset(clean);
     for (command, params) in [
@@ -15162,7 +15164,7 @@ fn tabulate_intersection_refuses_ambiguous_input_denominators() {
         Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(1.0, 0.0), c(1.0, 1.0), c(0.0, 1.0), c(0.0, 0.0)]]])),
         vec![Value::Int(1)],
     );
-    let mut session = Session::new(Project::default());
+    let mut session = new_session(Project::default());
     session.map_mut().add_dataset(bad);
     session.map_mut().add_dataset(clean);
     for (zones, classes) in [("Bad zone", "Clean class"), ("Clean class", "Bad zone")] {
@@ -15186,7 +15188,7 @@ fn area_stored_expressions_keep_clean_rows_and_report_unavailable_values() {
         Dataset::new("Stored area", GeometryType::Polygon, vec![Field::new("n", FieldType::Double), Field::new("extra", FieldType::Text)]);
     data.push(Some(clean.clone()), vec![Value::Float(1.0), Value::Text("x".into())]);
     data.push(Some(clean), vec![Value::Float(2.0), Value::Text("x".into())]);
-    let mut setup = Session::new(Project::default());
+    let mut setup = new_session(Project::default());
     let id = setup.map_mut().add_dataset(data);
     setup
         .run("data.attributeRule", &json!({"layer":"Stored area","name":"area","kind":"calculation","field":"n","expression":"$area"}))
@@ -15195,12 +15197,12 @@ fn area_stored_expressions_keep_clean_rows_and_report_unavailable_values() {
     layer.definition_query = Some("$area > 0 AND n = 1".into());
     layer.symbol_by.size = Some("$area".into());
     layer.labels.default.by.text = Some("$area".into());
-    let clean_session = Session::new(setup.project.clone());
+    let clean_session = new_session(setup.project.clone());
     assert!(!clean_session.notices.iter().any(|notice| notice.text.contains("area is ambiguous")));
     setup.map_mut().layer_mut(id).unwrap().dataset.features.edit_rows(|rows| {
         rows[1].geometry = Some(Geometry::Polygon(vec![vec![vec![c(-180.0, 90.0), c(180.0, 90.0), c(-90.0, -90.0), c(90.0, -80.0)]]]));
     });
-    let mut session = Session::new(setup.project.clone());
+    let mut session = new_session(setup.project.clone());
     let layer = session.map().layer(id).unwrap();
     assert_eq!(layer.visible_rows(), [true, false]);
     assert!(!layer.styler(None).is_plain());
@@ -15218,7 +15220,7 @@ fn area_stored_expressions_keep_clean_rows_and_report_unavailable_values() {
 fn streamed_non_local_source_error_remains_unsaid_for_its_own_reporting() {
     use rustgis_map::source::SourceLayer;
 
-    let mut session = Session::new(Project::default());
+    let mut session = new_session(Project::default());
     let mut source = SourceLayer::default();
     source.path = Some("https://example.invalid/sites.fgb".into());
     source.error = Some("the server refused the read".into());
@@ -15252,7 +15254,7 @@ fn streamed_source_recovery_between_notice_passes_reports_the_same_failure_again
         let parked = dir.join(format!("moved.{ext}"));
         rustgis_data::io::write_path(&data, &path).unwrap();
         let source = SourceLayer::from_path(path.to_string_lossy(), None, rustgis_data::source::open_path(&path, None).unwrap());
-        let mut session = Session::new(Project::default());
+        let mut session = new_session(Project::default());
         let id = session.map_mut().add_streamed("Survey sites", source);
         let view = render::View { width: 120.0, height: 90.0, pixels_per_point: 1.0, camera: session.map().camera, sky: false };
         assert!(render::render_png(session.map_mut(), &view).is_ok());
@@ -15326,7 +15328,7 @@ fn missing_read_in_place_file_names_layer_and_path_once() {
                 ("layout.export", "page.pdf"),
                 ("layout.export", "page.svg"),
             ] {
-                let mut session = Session::new(serde_json::from_str(saved).unwrap());
+                let mut session = new_session(serde_json::from_str(saved).unwrap());
                 for attempt in 0..2 {
                     let mark = session.notice_mark();
                     let output = dir.join(format!("missing-{missing}-background-{background}-attempt-{attempt}-{file}"));
@@ -15370,7 +15372,7 @@ fn missing_read_in_place_file_names_layer_and_path_once() {
     for ext in ["shp", "fgb", "parquet", "gpkg"] {
         let path = dir.join(format!("sites.{ext}"));
         rustgis_data::io::write_path(&data, &path).unwrap();
-        let mut session = Session::new(Project::default());
+        let mut session = new_session(Project::default());
         let source = SourceLayer::from_path(path.to_string_lossy(), None, rustgis_data::source::open_path(&path, None).unwrap());
         let id = session.map_mut().add_streamed("Survey sites", source);
         // A moved folder can break several links at once: one counted notice names both.
@@ -15404,7 +15406,7 @@ fn missing_read_in_place_file_names_layer_and_path_once() {
         } else {
             vec![session]
         };
-        sessions.push(Session::new(serde_json::from_str(&saved).unwrap()));
+        sessions.push(new_session(serde_json::from_str(&saved).unwrap()));
         std::fs::remove_file(&path).unwrap();
         if ext == "fgb" {
             std::fs::remove_file(&other).unwrap();
@@ -15446,7 +15448,7 @@ fn missing_read_in_place_file_names_layer_and_path_once() {
         if ext == "fgb" {
             check_exports(&saved, true, &path, &other);
             // More broken links than the notice displays still count, and all are marked said.
-            let mut folder = Session::new(serde_json::from_str(&saved).unwrap());
+            let mut folder = new_session(serde_json::from_str(&saved).unwrap());
             let source = folder.map().layer(id).unwrap().source.clone().unwrap();
             for i in 0..5 {
                 folder.map_mut().add_streamed(format!("Other sites {i}"), source.clone());
@@ -15474,7 +15476,7 @@ fn repair_source_checks_the_heat_map_weight() {
     let point = || Some(Geometry::Point(Coord::new(8.5, 47.4)));
     let mut data = Dataset::new("Visits", GeometryType::Point, vec![Field::new("visits", FieldType::Double)]);
     data.push(point(), vec![Value::Float(3.0)]);
-    let mut session = Session::new(Project::default());
+    let mut session = new_session(Project::default());
     let id = session.map_mut().add_dataset(data);
     session.run("layer.aggregation", &json!({"layer":id, "shape":"heatmap", "weight":"visits"})).unwrap();
     let layer = session.map_mut().layer_mut(id).unwrap();
@@ -15771,7 +15773,7 @@ fn area_stale_calculation_targets_do_not_block_edits() {
         Some(Geometry::Polygon(vec![vec![vec![c(-180.0, 90.0), c(180.0, 90.0), c(-90.0, -90.0), c(90.0, -80.0)]]])),
         vec![Value::Float(1.0)],
     );
-    let mut session = Session::new(Project::default());
+    let mut session = new_session(Project::default());
     let id = session.map_mut().add_dataset(data);
     session.map_mut().layer_mut(id).unwrap().design.rules.push(AttributeRule {
         name: "stale".into(),
@@ -15796,7 +15798,7 @@ fn area_archive_restore_cannot_invalidate_a_saved_filter() {
     let c = Coord::new;
     let mut data = Dataset::new("Archived area", GeometryType::Polygon, vec![]);
     data.push(Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(1.0, 0.0), c(1.0, 1.0), c(0.0, 0.0)]]])), vec![]);
-    let mut session = Session::new(Project::default());
+    let mut session = new_session(Project::default());
     let id = session.map_mut().add_dataset(data);
     let layer = session.map_mut().layer_mut(id).unwrap();
     let clean = layer.dataset.features[0].clone();

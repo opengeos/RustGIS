@@ -49,7 +49,7 @@ fn files_gdal_reads_are_held_in_their_own_system() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         file
     };
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let mark = s.notice_mark();
     let r = s.run("layer.addData", &json!({"path": made("lv95", "MapInfo File", "tab", "EPSG:2056"), "stream": false})).unwrap();
     let id = r["layer"].as_u64().unwrap() as u32;
@@ -76,7 +76,7 @@ fn duckdb_results_are_held_in_their_own_system() {
         return;
     }
     let lv95 = Crs::from_epsg(2056).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     for p in [
         json!({"sql": "SELECT 'Bern' AS name, ST_Point(2600000, 1200000) AS geom", "crs": "EPSG:2056", "stream": false}),
         json!({"sql": "SELECT 'Bern' AS name, ST_Point(2600000, 1200000)::GEOMETRY('EPSG:2056') AS geom", "stream": false}),

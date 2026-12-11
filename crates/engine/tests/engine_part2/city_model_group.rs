@@ -52,7 +52,7 @@ fn members(s: &Session, group: usize) -> Vec<String> {
 
 #[test]
 fn a_cityjson_model_of_several_layers_is_one_group() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let mark = s.notice_mark();
     let r = add_text(&mut s, "town.city.json", &cityjson(&["Bridge", "Road"]));
     let cut = |n: &rustgis_engine::Notice| n.loss() == Some(rustgis_data::loss::LossCode::ChangedCut);
@@ -68,7 +68,7 @@ fn a_cityjson_model_of_several_layers_is_one_group() {
 
 #[test]
 fn a_citygml_model_of_several_layers_is_one_group() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     add_text(&mut s, "town.gml", &citygml());
     assert_eq!(s.map().groups.len(), 1);
     assert_eq!(s.map().groups[0].name, "town");
@@ -77,10 +77,10 @@ fn a_citygml_model_of_several_layers_is_one_group() {
 
 #[test]
 fn a_model_of_one_layer_or_one_layer_picked_is_loose() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     add_text(&mut s, "one.city.json", &cityjson(&["Road"]));
     assert!(s.map().groups.is_empty() && s.map().layers.len() == 1);
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName": "two.city.json", "text": cityjson(&["Bridge", "Road"]), "layer": "Road"})).unwrap();
     assert!(s.map().groups.is_empty() && s.map().layers.len() == 1);
 }
@@ -88,7 +88,7 @@ fn a_model_of_one_layer_or_one_layer_picked_is_loose() {
 #[test]
 fn the_name_given_names_the_group_of_a_model_by_itself() {
     // Not the zip's: there, as before, a name goes to the first layer.
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName": "m.city.json", "text": cityjson(&["Bridge", "Road"]), "name": "Centre"})).unwrap();
     assert_eq!(s.map().groups[0].name, "Centre");
 }
@@ -96,7 +96,7 @@ fn the_name_given_names_the_group_of_a_model_by_itself() {
 #[test]
 fn a_long_file_name_is_cut_for_the_group_and_said() {
     let long = "a".repeat(rustgis_engine::cmd::layer::MAX_LAYER_NAME + 20);
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let mark = s.notice_mark();
     add_text(&mut s, &format!("{long}.city.json"), &cityjson(&["Bridge", "Road"]));
     assert_eq!(s.map().groups[0].name.chars().count(), rustgis_engine::cmd::layer::MAX_LAYER_NAME);
@@ -106,7 +106,7 @@ fn a_long_file_name_is_cut_for_the_group_and_said() {
 
 #[test]
 fn a_full_map_adds_the_model_loose_and_says_so() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     for i in 0..rustgis_map::MAX_GROUPS {
         s.map_mut().add_group(rustgis_map::LayerGroup::new(format!("g{i}")));
     }
@@ -128,7 +128,7 @@ fn a_zip_past_the_group_limit_groups_what_fits_and_adds_the_rest_loose() {
             ("c.city.json", cityjson(&["Bridge", "Road"])),
         ],
     );
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     for i in 0..rustgis_map::MAX_GROUPS - 1 {
         s.map_mut().add_group(rustgis_map::LayerGroup::new(format!("g{i}")));
     }
@@ -143,7 +143,7 @@ fn a_zip_past_the_group_limit_groups_what_fits_and_adds_the_rest_loose() {
 
 #[test]
 fn undo_takes_the_group_and_its_layers_in_one_step_and_a_saved_project_keeps_them() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     add_text(&mut s, "town.city.json", &cityjson(&["Bridge", "Road"]));
     let text = serde_json::to_string(&s.project).unwrap();
     let again = Project::from_json(&text).unwrap();
@@ -179,7 +179,7 @@ fn each_model_of_a_zip_is_its_own_group_and_the_other_members_stay_loose() {
             ("t.csv", csv),
         ],
     );
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": path})).unwrap();
     let names: Vec<&str> = s.map().groups.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(names, ["a", "b"], "the one-layer model and the table are not grouped");
@@ -195,7 +195,7 @@ fn each_model_of_a_zip_is_its_own_group_and_the_other_members_stay_loose() {
 fn two_models_of_one_file_name_in_different_folders_are_two_groups() {
     let path =
         zip("same", &[("north/tile.city.json", cityjson(&["Bridge", "Road"])), ("south/tile.city.json", cityjson(&["Bridge", "Road"]))]);
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": path})).unwrap();
     assert_eq!(s.map().groups.len(), 2);
     assert!(s.map().groups.iter().all(|g| g.name == "tile" && g.children.len() == 2));
@@ -204,7 +204,7 @@ fn two_models_of_one_file_name_in_different_folders_are_two_groups() {
 
 #[test]
 fn a_file_named_only_by_its_extension_still_names_its_group() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     add_text(&mut s, ".city.json", &cityjson(&["Bridge", "Road"]));
     assert_eq!(s.map().groups[0].name, ".city.json");
 }
@@ -212,7 +212,7 @@ fn a_file_named_only_by_its_extension_still_names_its_group() {
 #[test]
 fn a_layer_picked_from_a_zip_is_loose() {
     let path = zip("picked", &[("d/m.city.json", cityjson(&["Bridge", "Road"]))]);
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": path, "layer": "Road"})).unwrap();
     assert!(s.map().groups.is_empty() && s.map().layers.len() == 1);
     remove_test_dir(&path);
@@ -221,7 +221,7 @@ fn a_layer_picked_from_a_zip_is_loose() {
 #[test]
 fn a_hidden_group_holds_both_layers_of_the_model() {
     // What the flat and the tilted (extruded) drawing both read to leave a layer out.
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     add_text(&mut s, "town.city.json", &cityjson(&["Bridge", "Road"]));
     s.map_mut().groups[0].visible = false;
     assert_eq!(s.map().held_by_group(1.0).len(), 2);
@@ -239,7 +239,7 @@ fn model_file(tag: &str, name: &str, text: &str) -> String {
 fn a_model_with_one_drawn_layer_and_one_without_geometry_is_loose_and_keeps_the_name() {
     let mut model: Value = serde_json::from_str(&cityjson(&["Bridge", "Road"])).unwrap();
     model["CityObjects"]["o1"].as_object_mut().unwrap().remove("geometry");
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName": "m.city.json", "text": model.to_string(), "name": "Centre"})).unwrap();
     assert!(s.map().groups.is_empty(), "one layer is drawn: {:?}", s.map().groups);
     assert!(s.map().layer_by_name("Centre").is_some(), "the name goes to the drawn layer");
@@ -249,7 +249,7 @@ fn a_model_with_one_drawn_layer_and_one_without_geometry_is_loose_and_keeps_the_
 fn a_model_by_path_with_or_without_a_crs_is_one_group() {
     let file = model_file("path", "town.city.json", &cityjson(&["Bridge", "Road"]));
     for params in [json!({"path": file}), json!({"path": file, "crs": "EPSG:4326"}), json!({"path": file, "stream": false})] {
-        let mut s = Session::new(Project::default());
+        let mut s = crate::common::new_session(Project::default());
         s.run("layer.addData", &params).unwrap();
         assert_eq!(s.map().groups.len(), 1, "{params}");
         assert_eq!(s.map().groups[0].name, "town");
@@ -259,11 +259,11 @@ fn a_model_by_path_with_or_without_a_crs_is_one_group() {
 
 #[test]
 fn a_json_named_model_with_a_crs_and_a_citygml_in_an_xml_file_are_one_group() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName": "town.json", "text": cityjson(&["Bridge", "Road"]), "crs": "EPSG:4326"})).unwrap();
     assert_eq!(s.map().groups.len(), 1);
     assert_eq!(s.map().groups[0].name, "town");
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     add_text(&mut s, "town.xml", &citygml());
     assert_eq!(s.map().groups.len(), 1);
 }
@@ -271,12 +271,12 @@ fn a_json_named_model_with_a_crs_and_a_citygml_in_an_xml_file_are_one_group() {
 #[test]
 fn a_name_goes_to_the_first_layer_in_a_zip_and_to_the_layer_picked() {
     let path = zip("named", &[("d/m.city.json", cityjson(&["Bridge", "Road"]))]);
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": path, "name": "Centre"})).unwrap();
     assert_eq!(s.map().groups[0].name, "m", "the zip's group is named by the model");
     assert!(s.map().layer_by_name("Centre").is_some());
     remove_test_dir(&path);
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run(
         "layer.addDataText",
         &json!({"fileName": "m.city.json", "text": cityjson(&["Bridge", "Road"]), "layer": "Road", "name": "Centre"}),
@@ -288,14 +288,14 @@ fn a_name_goes_to_the_first_layer_in_a_zip_and_to_the_layer_picked() {
 #[test]
 fn other_files_of_several_layers_stay_ungrouped() {
     let gpx = r#"<gpx version="1.1"><wpt lat="1" lon="1"><name>a</name></wpt><rte><name>r</name><rtept lat="1" lon="1"/><rtept lat="2" lon="2"/></rte></gpx>"#;
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     add_text(&mut s, "walk.gpx", gpx);
     assert!(s.map().layers.len() >= 2 && s.map().groups.is_empty());
 }
 
 #[test]
 fn the_result_names_the_group_and_redo_brings_it_back() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let r = add_text(&mut s, "town.city.json", &cityjson(&["Bridge", "Road"]));
     assert_eq!(r["groups"], json!([r["group"]]));
     s.run("edit.undo", &Value::Null).unwrap();
@@ -314,7 +314,7 @@ fn long_group_names_in_a_zip_are_said_once_with_their_count() {
             (&format!("{}.city.json", long('b')), cityjson(&["Bridge", "Road"])),
         ],
     );
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let mark = s.notice_mark();
     s.run("layer.addData", &json!({"path": path})).unwrap();
     let cuts: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedCut)).collect();
@@ -325,7 +325,7 @@ fn long_group_names_in_a_zip_are_said_once_with_their_count() {
 
 #[test]
 fn a_city_gml_named_dot_city_dot_gml_is_named_without_the_city() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     add_text(&mut s, "Delft.city.gml", &citygml());
     assert_eq!(s.map().groups[0].name, "Delft");
 }
@@ -337,7 +337,7 @@ fn a_model_added_as_bytes_with_or_without_a_crs_is_one_group() {
     for params in
         [json!({"fileName": "town.city.json", "data": data}), json!({"fileName": "town.city.json", "data": data, "crs": "EPSG:4326"})]
     {
-        let mut s = Session::new(Project::default());
+        let mut s = crate::common::new_session(Project::default());
         s.run("layer.addDataBytes", &params).unwrap();
         assert_eq!(s.map().groups.len(), 1, "{params}");
         assert_eq!(s.map().groups[0].name, "town");
@@ -348,7 +348,7 @@ fn a_model_added_as_bytes_with_or_without_a_crs_is_one_group() {
 fn points_are_listed_before_polygons_in_a_mixed_model() {
     let mut model: Value = serde_json::from_str(&cityjson(&["Bridge", "Road"])).unwrap();
     model["CityObjects"]["o1"]["geometry"] = json!([{"type": "MultiPoint", "lod": "1", "boundaries": [0]}]);
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     add_text(&mut s, "town.city.json", &model.to_string());
     assert_eq!(s.map().groups.len(), 1);
     let kinds: Vec<_> = s.map().groups[0].children.iter().map(|id| s.map().layer(*id).unwrap().dataset.geometry_type).collect();
@@ -361,7 +361,7 @@ fn a_backslash_in_a_unix_file_name_stays_in_the_group_name() {
     // A file of that name on disk (the text and bytes routes take a backslash for a separator, as
     // a browser's or Windows's name has it).
     let file = model_file("backslash", "north\\district.city.json", &cityjson(&["Bridge", "Road"]));
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": file})).unwrap();
     assert_eq!(s.map().groups[0].name, "north\\district");
     remove_test_dir(&file);

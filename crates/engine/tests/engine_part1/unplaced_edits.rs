@@ -45,7 +45,7 @@ fn square() -> Geometry {
 /// both held in Robinson; with `far`, each has one more feature with a place that can't be given
 /// in longitude/latitude. Every feature of both is selected.
 fn session(far: bool) -> Session {
-    let mut s = Session::new(rustgis_engine::Project::default());
+    let mut s = crate::common::new_session(rustgis_engine::Project::default());
     let line = Geometry::Line(vec![vec![Coord::new(10.002, 45.002), Coord::new(10.038, 45.038)]]);
     let far_line = Geometry::Line(vec![vec![Coord::new(1_000_000.0, 5_000_000.0), FAR]]);
     let far_square = Geometry::Polygon(vec![vec![vec![
@@ -246,7 +246,7 @@ fn a_topology_check_leaves_out_what_it_cant_place() {
 /// failing the check.
 #[test]
 fn a_topology_issue_it_cant_place_is_kept_without_a_place() {
-    let mut s = Session::new(rustgis_engine::Project::default());
+    let mut s = crate::common::new_session(rustgis_engine::Project::default());
     let mut lines = Dataset::new("paths", GeometryType::Polyline, vec![]);
     lines.push(Some(Geometry::Line(vec![vec![Coord::new(10.0, 45.0), Coord::new(10.01, 45.01)]])), vec![]);
     lines.hold_in(Crs::Epsg(32632)).unwrap();
@@ -272,7 +272,7 @@ fn merge_says_which_polygons_its_grid_loses() {
         ds.push(Some(poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)])), vec![]);
         let parts = other.iter().map(|r| vec![r.iter().map(|&(x, y)| Coord::new(x, y)).collect()]).collect();
         ds.push(Some(Geometry::Polygon(parts)), vec![]);
-        let mut s = Session::new(rustgis_engine::Project::default());
+        let mut s = crate::common::new_session(rustgis_engine::Project::default());
         rustgis_engine::cmd::layer::add_dataset(&mut s, ds);
         select(&mut s, "polys", &[0, 1]);
         let mark = s.notice_mark();

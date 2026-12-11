@@ -5,7 +5,7 @@ use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as D
 
 /// A map with the points layer "Shops" and the layout "Sheet".
 fn sheet() -> Session {
-    let mut s = Session::new(sample::world_project());
+    let mut s = crate::common::new_session(sample::world_project());
     let mut ds = Dataset::new("Shops", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
     ds.push(Some(Geometry::Point(rustgis_data::Coord::new(0.0, 0.0))), vec![Data::Float(1.0)]);
     s.map_mut().add_dataset(ds);

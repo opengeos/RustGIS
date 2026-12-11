@@ -10,7 +10,7 @@ const SHOPS: [(&str, i64, bool); 7] =
 /// A blank layout "Shops page" over a map with the points layer "Shops" holding `rows`, and the
 /// layer "Pages" of two features to run a series over.
 fn session(rows: &[(&str, i64, bool)]) -> Session {
-    let mut s = Session::new(sample::world_project());
+    let mut s = crate::common::new_session(sample::world_project());
     let point = || Some(Geometry::Point(rustgis_data::Coord::new(0.0, 0.0)));
     let mut ds = Dataset::new(
         "Shops",

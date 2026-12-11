@@ -246,7 +246,7 @@ const ADVICE: &str = "make it larger, reduce its text size, or show fewer rows o
 /// At 8 points a column is 23.8 mm wide and a row 4.5 mm high.
 fn parcels() -> Session {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Data};
-    let mut s = Session::new(sample::world_project());
+    let mut s = crate::common::new_session(sample::world_project());
     for (name, fields, rows) in [("Parcels", 4, 20), ("Few", 2, 5)] {
         let fields: Vec<Field> = (1..=fields).map(|i| Field::new(format!("f{i}"), FieldType::Integer)).collect();
         let width = fields.len();

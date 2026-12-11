@@ -28,7 +28,7 @@ fn dir(name: &str) -> Dir {
 fn session(d: &Dir, far: bool) -> Session {
     let path = d.0.join("lines.geojson");
     std::fs::write(&path, UTM).unwrap();
-    let mut s = Session::new(rustgis_engine::Project::default());
+    let mut s = crate::common::new_session(rustgis_engine::Project::default());
     let id = s.run("layer.addData", &json!({"path": path, "name": "lines"})).unwrap()["layer"].as_u64().unwrap() as u32;
     let l = s.map_mut().layer_mut(id).unwrap();
     assert_eq!(l.dataset.coord_crs(), rustgis_data::raster::Crs::from_epsg(32631).unwrap());
@@ -158,7 +158,7 @@ fn a_streamed_conversion_writes_a_feature_it_cant_place_without_its_geometry_and
         notes: Default::default(),
         zm_dropped: false,
     };
-    let mut s = Session::new(rustgis_engine::Project::default());
+    let mut s = crate::common::new_session(rustgis_engine::Project::default());
     let src = rustgis_map::source::SourceLayer::from_path("far.test", None, Box::new(Far { info, features, crs: None }));
     s.map_mut().add_streamed("lines", src);
     for format in ["geojson", "csv"] {
@@ -250,7 +250,7 @@ fn an_update_of_a_streamed_layer_keeps_a_feature_it_cant_place() {
             notes: Default::default(),
             zm_dropped: false,
         };
-        let mut s = Session::new(rustgis_engine::Project::default());
+        let mut s = crate::common::new_session(rustgis_engine::Project::default());
         let src = rustgis_map::source::SourceLayer::from_path("far.test", None, Box::new(Far { info, features, crs: Some(crs) }));
         s.map_mut().add_streamed("lines", src);
         let r = s.run("gp.run", &json!({"tool": "calculateGeometry", "params": {"input": "lines"}}));

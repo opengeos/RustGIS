@@ -4,7 +4,6 @@
 //! not in EPSG:4326.
 
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value, raster::Crs};
-use rustgis_engine::Session;
 use rustgis_geom::Coord;
 use serde_json::json;
 
@@ -29,7 +28,7 @@ fn a_tool_output_exports_in_its_inputs_system() {
         vec![Value::Text("a".into())],
     );
     fields.hold_as(utm, Some(utm)).unwrap();
-    let mut s = Session::new(rustgis_engine::Project::default());
+    let mut s = crate::common::new_session(rustgis_engine::Project::default());
     rustgis_engine::cmd::layer::add_dataset(&mut s, fields);
 
     for (tool, params) in [

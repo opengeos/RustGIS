@@ -144,7 +144,7 @@ fn opening_a_file_with_columns_beside_one_row_says_so() {
     s.run("layout.update", &json!({"element": legend, "oneRow": true})).unwrap();
     let mut saved = serde_json::to_value(&s.project).unwrap();
     let said = |v: &Value| {
-        let opened = Session::new(Project::from_json(&v.to_string()).unwrap());
+        let opened = crate::common::new_session(Project::from_json(&v.to_string()).unwrap());
         opened.notices.iter().filter(|n| n.text.contains("columns beside a legend's one row")).count()
     };
     assert_eq!(said(&saved), 0);

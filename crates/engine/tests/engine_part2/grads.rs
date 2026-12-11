@@ -16,7 +16,7 @@ fn a_grads_descriptor_is_added_by_path_and_reopens() {
     let cells: [u16; 12] = [0, 603, 0, 1, 2, 0, 0, 9, 0, 0, 7, 0];
     std::fs::write(dir.join("rain.bin"), cells.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
 
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let result = s.run("layer.addData", &json!({"path": ctl, "layer": "rr"})).unwrap();
     let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
     let r = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
@@ -35,7 +35,7 @@ fn a_grads_descriptor_is_added_by_path_and_reopens() {
 
     // Saved and opened again, it is read from its descriptor again.
     let saved = serde_json::to_string(&s.project).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = crate::common::new_session(Project::default());
     t.run("project.openText", &json!({"text": saved})).unwrap();
     let again = t.map().layer_by_name("S11166352").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.as_ref()).unwrap();
     assert_eq!(again.value(0, 2, 2), Some(7.0));
@@ -46,7 +46,9 @@ fn a_grads_descriptor_is_added_by_path_and_reopens() {
 fn a_grads_descriptor_alone_is_refused_as_an_upload() {
     use base64::Engine;
     let data = base64::engine::general_purpose::STANDARD.encode(RAIN);
-    let e =
-        Session::new(Project::default()).run("layer.addDataBytes", &json!({"fileName": "rain.ctl", "data": data})).unwrap_err().to_string();
+    let e = crate::common::new_session(Project::default())
+        .run("layer.addDataBytes", &json!({"fileName": "rain.ctl", "data": data}))
+        .unwrap_err()
+        .to_string();
     assert!(e.contains(rustgis_data::raster::grads::NEEDS_ITS_DATA), "{e}");
 }

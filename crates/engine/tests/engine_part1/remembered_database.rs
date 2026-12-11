@@ -3,7 +3,7 @@ use rustgis_data::secrets::{MemorySecrets, Secret, SecretError, SecretStore};
 use std::sync::Arc;
 
 fn session(store: Option<Arc<dyn SecretStore>>) -> Session {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.database_logins.set_store(store);
     s
 }
@@ -136,10 +136,10 @@ fn remembered_database_used_by_a_session_given_the_desktop_prefs() {
     let id = add(&mut seed, "Remembered");
     seed.run("connection.login", &json!({"id":id,"password":"prefs-sentinel","remember":true})).unwrap();
     let prefs = serde_json::Map::from_iter([(rustgis_engine::connections::PREF.into(), Value::String(seed.connections.to_json()))]);
-    let mut fresh = Session::new(Project::default());
+    let mut fresh = crate::common::new_session(Project::default());
     rustgis_engine::prefs::use_saved_secrets(&mut fresh, &prefs, store.clone());
     assert_eq!(fresh.run("connection.login", &json!({"id":id})).unwrap()["loggedIn"], true);
-    let mut empty = Session::new(Project::default());
+    let mut empty = crate::common::new_session(Project::default());
     rustgis_engine::prefs::use_saved_secrets(&mut empty, &serde_json::Map::new(), store);
     assert_eq!(empty.run("connection.list", &Value::Null).unwrap()["connections"], json!([]));
     assert!(!fresh.notices.iter().any(|notice| notice.text.contains("prefs-sentinel")));

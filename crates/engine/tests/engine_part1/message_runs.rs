@@ -46,7 +46,7 @@ fn a_commands_messages_remember_its_run_and_undo_reaches_back_past_it() {
 
 #[test]
 fn a_runs_target_masks_a_login_in_use() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let id = s
         .run(
             "connection.new",
@@ -69,7 +69,7 @@ fn a_runs_target_masks_a_login_in_use() {
 #[test]
 fn a_bug_in_a_command_is_said_as_one_with_its_details_kept() {
     rustgis_data::incident::install();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.registry.commands.push(rustgis_engine::CommandSpec::new("test.bug", "Bug", "Test", |_, _| panic!("the test's bug")));
     let error = s.run("test.bug", &json!({})).unwrap_err();
     assert!(error.contains("failed unexpectedly, a bug in RustGIS (incident "), "{error}");

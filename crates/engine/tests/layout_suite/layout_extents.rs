@@ -213,7 +213,7 @@ fn a_files_orphan_and_repeated_indicators_are_dropped() {
     // width past the limit.
     kind["extent_of"] = json!(999);
     kind["more_extents"] = json!([{"of": overview}, {"of": 998}, {"of": of[1], "width": 99}, {"of": of[1]}, {"of": of[0]}]);
-    let mut other = Session::new(Project::default());
+    let mut other = crate::common::new_session(Project::default());
     let mark = other.notice_mark();
     other.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
     let said = other.notices_since(mark);
@@ -232,7 +232,7 @@ fn a_files_indicators_past_the_limit_are_cut_and_said() {
     kind["more_extents"] = of[1..].iter().map(|of| json!({"of": of})).collect();
     // How many "cut" and "repaired" notices an import gives, and the frames it keeps.
     let import = |layout: &Value| {
-        let mut other = Session::new(Project::default());
+        let mut other = crate::common::new_session(Project::default());
         let mark = other.notice_mark();
         other.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
         let said = other.notices_since(mark);
@@ -253,7 +253,7 @@ fn a_files_further_width_past_the_limit_is_said() {
     add(&mut s, overview, of[1]);
     let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
     let said = |layout: &Value| {
-        let mut other = Session::new(Project::default());
+        let mut other = crate::common::new_session(Project::default());
         let mark = other.notice_mark();
         other.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
         let repaired = other.notices_since(mark).iter().filter(|n| n.text.contains("value out of range")).count();

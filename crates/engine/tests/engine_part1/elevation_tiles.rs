@@ -66,7 +66,7 @@ fn srtm_and_dted_are_added_by_path_with_their_extent() {
     ] {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
-        let mut s = Session::new(Project::default());
+        let mut s = crate::common::new_session(Project::default());
         let result = s.run("layer.addData", &json!({"path": path})).unwrap();
         let (extent, w, h) = placed(&s, &result);
         assert_eq!((w, h), (1201, 1201), "{name}");
@@ -79,7 +79,7 @@ fn srtm_and_dted_are_added_by_path_with_their_extent() {
     // A tile's name places it: one that doesn't is refused, saying so, not handed to GDAL.
     let unnamed = dir.join("srtm.hgt");
     std::fs::write(&unnamed, hgt_tile()).unwrap();
-    let e = Session::new(Project::default()).run("layer.addData", &json!({"path": unnamed})).unwrap_err().to_string();
+    let e = crate::common::new_session(Project::default()).run("layer.addData", &json!({"path": unnamed})).unwrap_err().to_string();
     assert!(e.contains("doesn't say where the tile is"), "{e}");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -94,7 +94,7 @@ fn bytes_past_a_dted_files_last_column_are_said_when_read_by_path() {
         let mut bytes = dt1_cell();
         bytes.extend(std::iter::repeat_n(0, extra));
         std::fs::write(&path, bytes).unwrap();
-        let mut s = Session::new(Project::default());
+        let mut s = crate::common::new_session(Project::default());
         s.run("layer.addData", &json!({"path": path})).unwrap();
         let notice = s.notices.iter().any(|n| n.text.contains("7 bytes after its last column are ignored"));
         let any = s.notices.iter().any(|n| n.text.contains("after its last column"));
@@ -107,7 +107,7 @@ fn bytes_past_a_dted_files_last_column_are_said_when_read_by_path() {
 fn an_srtm_upload_keeps_its_name_and_place() {
     use base64::Engine;
     let data = base64::engine::general_purpose::STANDARD.encode(hgt_tile());
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let result = s.run("layer.addDataBytes", &json!({"fileName": "S01E006.hgt", "data": data})).unwrap();
     let (extent, _, _) = placed(&s, &result);
     let half = 1.5 / 3600.0;
@@ -115,7 +115,9 @@ fn an_srtm_upload_keeps_its_name_and_place() {
     assert!(s.notices.iter().any(|n| n.text.contains("1 of its 1442401 heights is a void")), "{:?}", s.notices);
     // A cut-short upload is refused.
     let cut = base64::engine::general_purpose::STANDARD.encode(&hgt_tile()[..1000]);
-    assert!(Session::new(Project::default()).run("layer.addDataBytes", &json!({"fileName": "S01E006.hgt", "data": cut})).is_err());
+    assert!(
+        crate::common::new_session(Project::default()).run("layer.addDataBytes", &json!({"fileName": "S01E006.hgt", "data": cut})).is_err()
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -139,12 +141,12 @@ fn a_crs_or_subdataset_given_for_srtm_or_dted_is_said_and_ignored() {
     let r = rustgis_data::raster::read_path_with(&dt1, None, None).unwrap();
     assert!(!r.lost.iter().any(|l| l.contains("ignored")), "{:?}", r.lost);
     // From a command, by path and as an upload.
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": hgt, "layer": "x"})).unwrap();
     let layer = "the \"layer\" given is ignored: SRTM and DTED files hold one band of heights, with no layers to choose from";
     assert!(s.notices.iter().any(|n| n.text.ends_with(layer)), "{:?}", s.notices);
     let data = base64::engine::general_purpose::STANDARD.encode(dt1_cell());
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addDataBytes", &json!({"fileName": "S45E006.dt1", "data": data, "crs": "EPSG:3857"})).unwrap();
     assert!(s.notices.iter().any(|n| n.text.ends_with(crs)), "{:?}", s.notices);
     std::fs::remove_dir_all(dir).unwrap();
@@ -171,7 +173,7 @@ fn a_saved_crs_for_srtm_is_said_once_and_not_kept() {
     let ignored = |s: &Session| s.notices.iter().filter(|n| n.text.contains("\"crs\" given is ignored")).count();
     let crs = |s: &Session, name: &str| s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).map(|r| r.crs.clone());
 
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("project.openText", &json!({"text": text})).unwrap();
     assert_eq!(ignored(&s), 1, "{:?}", s.notices);
     assert_eq!(crs(&s, "N37W122"), Some(None));
@@ -179,7 +181,7 @@ fn a_saved_crs_for_srtm_is_said_once_and_not_kept() {
 
     // Saved again and reopened: nothing to say.
     let saved = serde_json::to_string(&s.project).unwrap();
-    let mut t = Session::new(Project::default());
+    let mut t = crate::common::new_session(Project::default());
     t.run("project.openText", &json!({"text": saved})).unwrap();
     assert_eq!(ignored(&t), 0, "{:?}", t.notices);
     assert!(t.map().layer_by_name("N37W122").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.as_ref()).is_some());

@@ -146,7 +146,7 @@ impl Drop for Server {
     }
 }
 fn app(store: Arc<MemorySecrets>, prefs: &str) -> Session {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.database_logins.set_store(Some(store));
     s.connections = rustgis_engine::connections::Connections::from_json(prefs);
     s
@@ -199,7 +199,7 @@ impl SecretStore for Counting {
 /// A session over any store, holding the saved connections `prefs` names, as the command line and
 /// Python open one with `--use-saved-secrets` / `use_saved_secrets`.
 fn session_with(store: Arc<dyn SecretStore>, prefs: &str) -> Session {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let prefs = serde_json::Map::from_iter([(rustgis_engine::connections::PREF.to_string(), Value::String(prefs.to_string()))]);
     rustgis_engine::prefs::use_saved_secrets(&mut s, &prefs, store);
     s
@@ -1008,7 +1008,7 @@ fn peer_bridge_text_naming_a_new_database_source_never_loads_a_saved_login() {
     }
     let server = Server::start(true);
     let store = Counting::over(Arc::new(MemorySecrets::new()));
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.database_logins.set_store(Some(store.clone()));
     remember(&mut s, "Bridge", &server.address, "RGSYNTH_bridge_password");
     // Whatever the login itself sent.

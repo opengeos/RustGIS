@@ -5,6 +5,13 @@ use crate::{Project, Session, sample};
 
 #[path = "tests/layout_page_noted.rs"]
 mod layout_page_noted;
+
+#[path = "tests/layout_publication_veiled.rs"]
+mod layout_publication_veiled;
+
+/// An extent indicator's fill (#4019).
+#[path = "tests/layout_extent_fill.rs"]
+mod layout_extent_fill;
 #[path = "tests/layout_removed_layer.rs"]
 mod layout_removed_layer;
 
@@ -7693,6 +7700,7 @@ fn a_kept_class_order_requires_a_reader_that_keeps_it() {
         renderer: s.map().layer_by_name("Countries").unwrap().renderer.clone(),
         labels: s.map().layer_by_name("Countries").unwrap().labels.clone(),
         transparency: 0.0,
+        levels_unread: 0,
     };
     s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).unwrap();
     assert_eq!(requires(&mut s), None);
@@ -40054,16 +40062,34 @@ fn the_thread_setting_is_the_whole_process() {
 /// as soon as the work starts ([`rustgis_analysis::control::Control::cancelled_once_started`]),
 /// so no timing is involved: a run that never looks finishes and is caught by its count of looks.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn long_commands_stop_when_cancelled_while_they_run() {
-    cancellation::long_commands(false);
+const CANCEL_SHARDS: usize = 4;
+
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! cancel_shard_tests {
+    ($($idx:literal => ($first:ident, $each:ident)),+ $(,)?) => {
+        $(
+            #[cfg(not(target_arch = "wasm32"))]
+            #[test]
+            fn $first() {
+                cancellation::long_commands(false, $idx, CANCEL_SHARDS);
+            }
+
+            /// Cancel at every existing work check, then verify the session, files and immediate retry.
+            #[cfg(not(target_arch = "wasm32"))]
+            #[test]
+            fn $each() {
+                cancellation::long_commands(true, $idx, CANCEL_SHARDS);
+            }
+        )+
+    };
 }
 
-/// Cancel at every existing work check, then verify the session, files and immediate retry.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn cancelling_at_each_check_leaves_nothing_behind() {
-    cancellation::long_commands(true);
+cancel_shard_tests! {
+    0 => (long_commands_stop_when_cancelled_while_they_run_0, cancelling_at_each_check_leaves_nothing_behind_0),
+    1 => (long_commands_stop_when_cancelled_while_they_run_1, cancelling_at_each_check_leaves_nothing_behind_1),
+    2 => (long_commands_stop_when_cancelled_while_they_run_2, cancelling_at_each_check_leaves_nothing_behind_2),
+    3 => (long_commands_stop_when_cancelled_while_they_run_3, cancelling_at_each_check_leaves_nothing_behind_3),
 }
 
 /// A GeoLibre step of a model is worked out on the copy and taken by the run here, as a built-in
@@ -43921,4 +43947,63 @@ fn a_long_document_address_lists_fewer_layers() {
     let e = s.run("service.groupPlan", &json!({"url": url, "text": text})).unwrap_err();
     assert!(e.contains("an address too long to read them all"), "{e}");
     assert!(s.run("service.groupPlan", &json!({"url": "https://api.example.org/collections", "text": text})).is_ok());
+}
+
+/// `layer.strokeLevels` on a point layer draws its marks in levels (#882 piece 16), and on a
+/// polygon layer its fills, its outlines at a level of their own (16b): kept, saved with the
+/// capability that says so, and undone.
+#[test]
+fn stroke_levels_reach_point_and_polygon_layers() {
+    let mut s = world();
+    s.run("layer.strokeLevels", &json!({"layer": "Cities", "on": true})).unwrap();
+    assert!(s.map().layer_by_name("Cities").unwrap().stroke_levels);
+    // Levels on and fills stacked at their places: nothing an older reader would lose.
+    s.run("layer.strokeLevels", &json!({"layer": "Countries", "on": true})).unwrap();
+    let fills = json!([{"color": "#EEEEEE"}, {"color": "#336699", "pattern": "hatch"}]);
+    s.run("layer.fillLayers", &json!({"layer": "Countries", "fills": fills})).unwrap();
+    assert!(!s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
+    let depth = s.undo_depth();
+    let fills = json!([{"color": "#EEEEEE"}, {"color": "#336699", "pattern": "hatch", "level": 3}]);
+    s.run("layer.fillLayers", &json!({"layer": "Countries", "fills": fills})).unwrap();
+    let answer = s.run("layer.strokeLevels", &json!({"layer": "Countries", "outlineLevel": 2})).unwrap();
+    assert_eq!(answer, json!({"on": true, "outlineLevel": 2}));
+    let check = |s: &Session| {
+        let l = s.map().layer_by_name("Countries").unwrap();
+        assert!(l.stroke_levels);
+        assert_eq!((l.fill_layers[0].level_at(0), l.fill_layers[1].level), (0, Some(3)));
+        assert_eq!(l.fill_outline_level, Some(2));
+    };
+    check(&s);
+    assert!(s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
+    let dir = std::env::temp_dir().join(format!("rustgis-fill-levels-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("levels.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains(crate::project::FILL_LEVELS));
+    let mut t = Session::new(Project::default());
+    t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    check(&t);
+    t.run("share.exportMap", &json!({"path": dir.join("map.png").display().to_string(), "width": 320, "height": 200})).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    // Refused, changing nothing: a level past 255 or not a whole number.
+    let refused = s.undo_depth();
+    for bad in [json!({"layer": "Countries", "outlineLevel": 256}), json!({"layer": "Countries", "outlineLevel": "top"})] {
+        assert!(s.run("layer.strokeLevels", &bad).is_err(), "{bad}");
+    }
+    assert!(s.run("layer.fillLayers", &json!({"layer": "Countries", "fills": [{"level": 1.5}]})).is_err());
+    assert_eq!(s.undo_depth(), refused);
+    // null puts the outlines back with the fills.
+    s.run("layer.strokeLevels", &json!({"layer": "Countries", "outlineLevel": null})).unwrap();
+    assert_eq!(s.map().layer_by_name("Countries").unwrap().fill_outline_level, None);
+    s.run("edit.undo", &Value::Null).unwrap();
+    check(&s);
+    // No Fill keeps the levelled fills it hides, so the project still needs the capability.
+    s.run("layer.strokeLevels", &json!({"layer": "Countries", "outlineLevel": null})).unwrap();
+    s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+    assert!(s.map().layer_by_name("Countries").unwrap().hidden_fills.is_some());
+    assert!(s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
+    while s.undo_depth() > depth {
+        s.run("edit.undo", &Value::Null).unwrap();
+    }
+    assert!(!s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
 }

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 /// A session with one layout, and that layout as a bare file: no `format`, no `requires`.
 fn with_layout() -> (Session, Value) {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
     let bare = serde_json::to_value(&s.project.layouts[0]).unwrap();
     (s, bare)
@@ -154,6 +154,7 @@ fn a_saved_layout_file_requires_what_its_elements_use_and_reads_back_the_same() 
         ("legend-nested-sizes", include_str!("../../../../schema/fixtures/layout_legend_nested_sizes.rgis")),
         ("extent-indicators", include_str!("../../../../schema/fixtures/layout_extent_indicators.rgis")),
         ("extent-numbers", include_str!("../../../../schema/fixtures/layout_extent_numbers.rgis")),
+        ("extent-fill", include_str!("../../../../schema/fixtures/layout_extent_fill.rgis")),
         ("legend-order", include_str!("../../../../schema/fixtures/layout_legend_order.rgis")),
         ("legend-column-breaks", include_str!("../../../../schema/fixtures/layout_legend_column_breaks.rgis")),
         ("legend-one-row", include_str!("../../../../schema/fixtures/layout_legend_one_row.rgis")),
@@ -166,14 +167,14 @@ fn a_saved_layout_file_requires_what_its_elements_use_and_reads_back_the_same() 
         // What the fixture was written with, not what this RustGIS works out for it.
         let expected = serde_json::from_str::<Value>(fixture).unwrap().get("requires").cloned();
         let layout = serde_json::to_value(&project.layouts[0]).unwrap();
-        let mut s = Session::new(project.clone());
+        let mut s = crate::common::new_session(project.clone());
         let (text, file) = saved_file(&mut s, 0, name);
         assert_eq!(file["format"], json!(rustgis_engine::project::FORMAT), "{name}");
         assert_eq!(file.get("requires").cloned(), expected, "{name}");
         // Read into the same project without its layout, then saved again.
         let mut bare = project;
         bare.layouts.clear();
-        let mut s = Session::new(bare);
+        let mut s = crate::common::new_session(bare);
         s.run("layout.import", &json!({"text": text})).unwrap();
         assert_eq!(serde_json::to_value(&s.project.layouts[0]).unwrap(), layout, "{name}");
         let (again, _) = saved_file(&mut s, 0, &format!("{name}-again"));
@@ -187,7 +188,7 @@ fn a_saved_layout_file_requires_what_its_elements_use_and_reads_back_the_same() 
 fn a_layout_file_requires_nothing_for_other_layouts_or_saved_commands() {
     let mut document: Value = serde_json::from_str(include_str!("../../../../schema/fixtures/layout_element_background.rgis")).unwrap();
     document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Wrap", "command": "layout.addElement", "params": {"kind": "text", "text": "A", "wrap": true}}]}]);
-    let mut s = Session::new(Project::from_json(&document.to_string()).unwrap());
+    let mut s = crate::common::new_session(Project::from_json(&document.to_string()).unwrap());
     s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
     // On the map view: an open layout is the project's own requirement (#3446).
     s.run("layout.close", &Value::Null).unwrap();

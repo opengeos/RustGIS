@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 /// A layout with a frame of the sample's map round (10, 50), and the frame's id.
 fn with_frame() -> (Session, u64) {
-    let mut s = Session::new(sample::world_project());
+    let mut s = crate::common::new_session(sample::world_project());
     s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
     let frame = u64::from(s.project.layouts[0].first_frame().unwrap());
     s.run("layout.update", &json!({"element": frame, "center": [10, 50], "scale": 1e7})).unwrap();

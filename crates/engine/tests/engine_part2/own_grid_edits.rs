@@ -32,7 +32,7 @@ fn held(name: &str, kind: GeometryType, geoms: Vec<Geometry>, crs: Crs) -> Datas
 
 /// A session with editing on and `layers` added.
 fn session(layers: Vec<Dataset>) -> Session {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     for ds in layers {
         rustgis_engine::cmd::layer::add_dataset(&mut s, ds);
     }

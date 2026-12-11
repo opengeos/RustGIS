@@ -1,7 +1,7 @@
 //! Feature and table exports refuse to write over the file a layer or table was read from (#3567),
 //! as tool outputs already do: a row limit or a definition query would cut the source itself.
 
-use rustgis_engine::{Project, Session};
+use rustgis_engine::Project;
 use serde_json::json;
 
 /// A folder removed however the test ends.
@@ -29,7 +29,7 @@ fn export_table_refuses_its_own_csv_and_writes_another() {
     let d = dir("table");
     let source = d.0.join("origem.csv");
     std::fs::write(&source, ROWS).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": source})).unwrap();
     assert!(s.project.tables.iter().any(|t| t.dataset.name == "origem"));
 
@@ -48,7 +48,7 @@ fn export_layer_refuses_its_own_geojson_and_writes_another() {
     let d = dir("layer");
     let source = d.0.join("pontos.geojson");
     std::fs::write(&source, POINTS).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": source})).unwrap();
     s.run("layer.definitionQuery", &json!({"layer": "pontos", "where": "n = 1"})).unwrap();
 
@@ -77,7 +77,7 @@ fn export_layer_into_its_own_geopackage_keeps_its_table() {
     let geojson = d.0.join("pontos.geojson");
     std::fs::write(&geojson, POINTS).unwrap();
     let source = d.0.join("pontos.gpkg");
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": geojson})).unwrap();
     s.run("share.exportLayer", &json!({"layer": "pontos", "path": source})).unwrap();
     s.run("layer.addData", &json!({"path": source, "name": "Whole"})).unwrap();
@@ -113,7 +113,7 @@ fn export_layer_to_a_shapefile_beside_a_loaded_dbf_is_refused() {
     let shp = d.0.join("roads.shp");
     let dbf = shp.with_extension("dbf");
     for alone in [false, true] {
-        let mut s = Session::new(Project::default());
+        let mut s = crate::common::new_session(Project::default());
         s.run("layer.addData", &json!({"path": geojson})).unwrap();
         s.run("share.exportLayer", &json!({"layer": "pontos", "path": shp})).unwrap();
         if alone {

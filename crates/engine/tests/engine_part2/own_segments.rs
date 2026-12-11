@@ -34,7 +34,7 @@ fn square(x: f64, y: f64, side: f64) -> Geometry {
 }
 
 fn session(ds: Dataset) -> Session {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     rustgis_engine::cmd::layer::add_dataset(&mut s, ds);
     s.map_mut().editing.settings.enabled = true;
     let l = &mut s.map_mut().layers[0];

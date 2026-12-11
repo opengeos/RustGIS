@@ -23,7 +23,7 @@ impl Drop for Dir {
 
 /// A session with the layouts A and B, B open.
 fn two_layouts() -> Session {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     for name in ["A", "B"] {
         s.run("layout.new", &json!({"page": "a4", "template": "map", "name": name})).unwrap();
     }
@@ -43,7 +43,7 @@ fn written(text: &str) -> Value {
 
 /// `text` opened in a new session.
 fn opened(text: &str) -> Session {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("project.openText", &json!({"text": text})).unwrap();
     s
 }
@@ -59,7 +59,7 @@ fn a_saved_project_reopens_on_the_layout_that_was_open() {
     let path = dir.0.join("atlas.rgis");
     let mut s = two_layouts();
     s.run("project.saveAs", &json!({"path": path})).unwrap();
-    let mut o = Session::new(Project::default());
+    let mut o = crate::common::new_session(Project::default());
     o.run("project.open", &json!({"path": path})).unwrap();
     assert_eq!(o.active_layout, Some(1));
     assert!(!said_unread(&o));
@@ -75,7 +75,7 @@ fn text_a_package_and_a_recovery_copy_reopen_on_the_layout() {
     assert_eq!(opened(&text).active_layout, Some(1));
     assert_eq!(opened(&s.project.clone().recovery_text().unwrap()).active_layout, Some(1));
     s.run("project.package", &json!({"path": package})).unwrap();
-    let mut o = Session::new(Project::default());
+    let mut o = crate::common::new_session(Project::default());
     o.run("project.open", &json!({"path": package})).unwrap();
     assert_eq!(o.active_layout, Some(1));
 }
@@ -173,7 +173,7 @@ fn switching_layouts_leaves_the_project_saved() {
 #[test]
 fn a_session_made_from_a_project_keeps_its_open_layout() {
     let s = two_layouts();
-    let mut copy = Session::new(s.project.clone());
+    let mut copy = crate::common::new_session(s.project.clone());
     assert_eq!(copy.active_layout, Some(1));
     copy.run("project.rename", &json!({"name": "Copy"})).unwrap();
     assert_eq!(copy.project.open_layout, Some(1));

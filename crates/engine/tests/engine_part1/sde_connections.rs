@@ -20,7 +20,7 @@ fn read(s: &mut Session, pairs: &str) -> Result<Value, String> {
 
 #[test]
 fn an_sde_file_is_read_without_saving_a_connection() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let saved_before = s.connections.to_json();
     let path = fixture("sqlserver-os.sde");
     let out = s.run("connection.readSde", &json!({"path": path.to_string_lossy()})).unwrap();
@@ -43,7 +43,7 @@ fn an_sde_file_is_read_without_saving_a_connection() {
 
 #[test]
 fn an_sde_file_with_a_database_login_never_shows_its_password() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let out = read(
         &mut s,
         "ENCRYPTED_PASSWORD=00ffRGSYNTHa1;SERVER=gis-db;INSTANCE=sde:sqlserver:gis-db;DATABASE=utility;USER=editor;PASSWORD=RGSYNTHb2;VERSION=sde.DEFAULT",
@@ -60,7 +60,7 @@ fn an_sde_file_with_a_database_login_never_shows_its_password() {
 
 #[test]
 fn a_version_other_than_default_is_said_once_read() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let out = read(&mut s, "SERVER=gis-db;INSTANCE=sde:sqlserver:gis-db;DATABASE=utility;AUTHENTICATION_MODE=OSA;VERSION=editor.Design 2")
         .unwrap();
     assert_eq!(out["version"], "editor.Design 2");
@@ -77,14 +77,14 @@ fn a_version_other_than_default_is_said_once_read() {
 
 #[test]
 fn an_sde_file_for_another_platform_is_refused_by_name() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let e = s.run("connection.readSde", &json!({"path": fixture("postgres-os.sde").to_string_lossy()})).unwrap_err();
     assert!(e.contains("postgres-os.sde") && e.contains("PostgreSQL"), "{e}");
 }
 
 #[test]
 fn a_broken_sde_file_is_an_error() {
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let saved_before = s.connections.to_json();
     for p in [
         json!({}),
@@ -108,7 +108,7 @@ fn a_broken_sde_file_is_an_error() {
 #[ignore = "needs a live SQL Server enterprise geodatabase in RUSTGIS_TEST_SDE"]
 fn sde_live_classes_and_tables() {
     let Ok(address) = std::env::var("RUSTGIS_TEST_SDE") else { return };
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let listed = s.run("info.databaseTables", &json!({"database": address})).unwrap();
     let items = listed["items"].as_array().expect("a geodatabase lists items");
     let classes: Vec<&Value> = items.iter().filter(|i| i["item"] == "featureClass" && i["column"].is_string()).collect();

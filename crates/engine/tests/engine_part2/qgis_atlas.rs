@@ -14,7 +14,7 @@ fn corpus() -> (String, String) {
 /// The project `text` imported: the session and the answer's notes.
 fn import(text: &str) -> (Session, Vec<String>) {
     let (_, dir) = corpus();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let answer = s.run("project.importQgis", &json!({"text": text, "dir": dir})).unwrap();
     let notes = answer["notes"].as_array().unwrap().iter().filter_map(|n| n["text"].as_str().map(String::from)).collect();
     (s, notes)

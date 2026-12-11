@@ -49,7 +49,7 @@ fn read(kind: (&str, &str), value: Value) -> (Value, usize, usize, usize, usize)
     let mark = s.notice_mark();
     s.run("layout.import", &json!({"text": text})).unwrap();
     let imported = said(s.notices_since(mark));
-    let opened = Session::new(Project::from_json(&project.to_string()).unwrap());
+    let opened = crate::common::new_session(Project::from_json(&project.to_string()).unwrap());
     (kept, repairs.halos_unread, repairs.elements_adjusted, imported, said(&opened.notices))
 }
 
@@ -120,7 +120,7 @@ fn a_projects_damaged_halos_are_counted_across_its_layouts() {
         let legend = elements.iter_mut().rfind(|e| e["kind"].get("Legend").is_some()).unwrap();
         legend["kind"]["Legend"]["halo"] = json!(5);
     }
-    let opened = Session::new(Project::from_json(&project.to_string()).unwrap());
+    let opened = crate::common::new_session(Project::from_json(&project.to_string()).unwrap());
     let said: Vec<&rustgis_engine::Notice> = opened.notices.iter().filter(|n| is_translatable(n)).collect();
     assert_eq!(said.len(), 1, "{:?}", opened.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
     assert!(said[0].text.starts_with("4 layout element(s)"), "{}", said[0].text);

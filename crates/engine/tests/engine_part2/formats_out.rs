@@ -31,7 +31,7 @@ fn a_legacy_crs_geojson_publishes_back_in_its_system_and_stays_in_sync() {
     let d = dir("geojson");
     let path = d.0.join("towns.geojson");
     std::fs::write(&path, LV95).unwrap();
-    let mut s = Session::new(rustgis_engine::Project::default());
+    let mut s = crate::common::new_session(rustgis_engine::Project::default());
     let id = s.run("layer.addData", &json!({"path": path, "name": "towns"})).unwrap()["layer"].as_u64().unwrap() as u32;
     let state = |s: &mut Session| s.run("source.syncState", &json!({"layer": id})).unwrap()["state"].clone();
     let synced = s.map().layer(id).unwrap().synced.clone().unwrap();
@@ -97,7 +97,7 @@ fn exports_take_the_layers_own_system() {
     let d = dir("exports");
     let path = d.0.join("towns.geojson");
     std::fs::write(&path, LV95).unwrap();
-    let mut s = Session::new(rustgis_engine::Project::default());
+    let mut s = crate::common::new_session(rustgis_engine::Project::default());
     s.run("layer.addData", &json!({"path": path, "name": "towns"})).unwrap();
     let parquet = d.0.join("towns.parquet");
     let out = s.run("share.exportLayer", &json!({"layer": "towns", "path": parquet})).unwrap();
@@ -127,7 +127,7 @@ fn an_older_projects_layer_takes_the_files_own_system_when_published() {
     let d = dir("older");
     let geojson = d.0.join("towns.geojson");
     std::fs::write(&geojson, LV95).unwrap();
-    let mut s = Session::new(rustgis_engine::Project::default());
+    let mut s = crate::common::new_session(rustgis_engine::Project::default());
     s.run("layer.addData", &json!({"path": geojson, "name": "source"})).unwrap();
     let shp = d.0.join("towns.shp");
     s.run("share.exportLayer", &json!({"layer": "source", "path": shp})).unwrap();

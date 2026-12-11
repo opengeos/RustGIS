@@ -360,40 +360,6 @@ fn a_publication_legend_takes_its_columns() {
 }
 
 #[test]
-fn a_publication_legend_keeps_its_columns_on_a_veiled_map() {
-    let mut s = Session::new(Project::default());
-    let fill = [-30.0, 35.0, 70.0, 82.0];
-    let [w, so, e, n] = fill;
-    let ring = json!([[[w, so], [e, so], [e, n], [w, n], [w, so]]]);
-    let fc = json!({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": ring}}]});
-    let path = temp("fill.geojson");
-    std::fs::write(&path, fc.to_string()).unwrap();
-    // Thirty layers make a legend too long for the room the map leaves, so the map is veiled.
-    for _ in 0..30 {
-        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
-    }
-    let features: Vec<Value> = (0..)
-        .map(|i| so + 0.25 * f64::from(i))
-        .take_while(|lat| *lat <= 61.0)
-        .map(|lat| json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [20.0, lat]}}))
-        .collect();
-    let points = temp("points.geojson");
-    std::fs::write(&points, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
-    s.run("layer.addData", &json!({"path": points.display().to_string(), "stream": true, "name": "Column"})).unwrap();
-    let r = s
-        .run(
-            "layout.publication",
-            &json!({"profile": "a4-portrait", "extent": [10.0, 57.0, 30.0, 61.0], "author": "", "locator": "none", "legend": {"columns": 2}}),
-        )
-        .unwrap();
-    for file in [path, points] {
-        let _ = std::fs::remove_file(file);
-    }
-    assert_eq!(r["veiled"], json!(true), "{r}");
-    assert_eq!((legend(&s).0, r["legendColumns"].as_u64()), (2, Some(2)), "{r}");
-}
-
-#[test]
 fn a_publication_legend_leaves_out_the_layers_asked() {
     let name = listed(&world());
     let (s, _) = sheet(json!({"legend": {"exclude": [name.to_uppercase(), name.clone()]}}));
@@ -566,7 +532,7 @@ fn a_publication_legend_title_wider_than_its_box_wraps_and_blames_neither_rows_n
 fn a_publication_legend_does_not_wait_for_a_layer_it_leaves_out() {
     // A raster read in place from a host that never answers: still reading throughout.
     let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let address = format!("http://{}/depth.tif", host.local_addr().unwrap());
     let mut raster = rustgis_map::raster::RasterLayer::opening_in_place(address);
     // Drawn by classes, so the legend would list it.
@@ -587,7 +553,7 @@ fn a_publication_legend_is_sized_while_only_a_layer_it_leaves_out_reads() {
     let points = temp("sites.geojson");
     let point = json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [5.0, 5.0]}});
     std::fs::write(&points, json!({"type": "FeatureCollection", "features": [point]}).to_string()).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": points.display().to_string()})).unwrap();
     // A raster read in place from a host that never answers: still reading throughout.
     let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -611,7 +577,7 @@ fn a_publication_legend_waits_for_a_raster_whose_style_isnt_known_yet() {
     let points = temp("stations.geojson");
     let point = json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [5.0, 5.0]}});
     std::fs::write(&points, json!({"type": "FeatureCollection", "features": [point]}).to_string()).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": points.display().to_string()})).unwrap();
     // Added and not yet read, from a host that never answers: a placeholder style until its pixels
     // say whether it draws classes.
@@ -639,7 +605,7 @@ fn a_publication_legend_is_sized_past_an_unreadable_source_it_leaves_out() {
     rustgis_data::source::shp::use_temporary_index_dir();
     let handle = rustgis_data::source::open_path(&path, None).unwrap();
     let source = rustgis_map::source::SourceLayer::from_path(path.to_string_lossy(), None, handle);
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.map_mut().add_streamed("Survey", source);
     s.map_mut().add_dataset(ds);
     std::fs::remove_file(&path).unwrap();
@@ -656,7 +622,7 @@ fn a_publication_legend_has_a_fixed_size_for_a_listed_raster_that_failed() {
     let points = temp("wells.geojson");
     let point = json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [5.0, 5.0]}});
     std::fs::write(&points, json!({"type": "FeatureCollection", "features": [point]}).to_string()).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addData", &json!({"path": points.display().to_string()})).unwrap();
     // A classified raster whose read failed: no pixels, so none of its classes.
     let mut raster = rustgis_map::raster::RasterLayer::unread_in_place("https://example.invalid/soil.tif");
@@ -695,7 +661,7 @@ fn a_publication_without_a_legend_still_waits_for_a_layer_before_moving_the_map(
     let fc = json!({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"k": "a"}, "geometry": {"type": "Polygon", "coordinates": ring}}]});
     std::fs::write(&land, fc.to_string()).unwrap();
     std::fs::write(&tif, rustgis_data::raster::cog::example(256, 128)).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     for path in [&land, &tif] {
         s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     }
@@ -733,7 +699,7 @@ fn a_publication_legend_wider_than_its_box_is_said_under_a_wider_title_too() {
 fn a_publication_legend_says_nothing_of_a_raster_it_does_not_key() {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
     // A colour table over more values than a legend can list.
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 0.5, pixel_height: -0.5 };
     let z: Vec<f32> = (0..400u16).map(f32::from).collect();
     let r = Raster::new("many", 20, 20, vec![z], gt, Crs::LonLat, None, ColorHint::Palette(vec![[0, 0, 0, 255]; 400]), "UInt16").unwrap();
