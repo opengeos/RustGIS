@@ -11,6 +11,7 @@
 //! What a server sends is hostile input: geometry is decoded by [`wkb`], reads are bounded by
 //! `LIMIT`, and statements time out.
 
+use super::client_pool::Pool;
 use super::edits::{Conflict, Edits, Saved};
 use super::{Batch, Family, FeatureSource, Reproject, Request, SourceInfo, clamp_limit, in_request, stride};
 use crate::raster::Crs;
@@ -156,8 +157,9 @@ enum Tls {
 }
 
 /// A connection to a server, shared by every layer read from it (a database of many tables
-/// shouldn't take as many of its connections). Its statements run one at a time: a slow read
-/// holds up the other layers of that server until it ends or times out.
+/// shouldn't take as many of its connections): a small pool of clients
+/// ([`Pool::read_size`], one for a connection that saves), each statement or transaction on one
+/// of them, so a slow read holds up the other layers only when every client is busy.
 pub struct Conn {
     config: postgres::Config,
     tls: Tls,
@@ -166,22 +168,24 @@ pub struct Conn {
     plain: AtomicBool,
     /// A connection that saves edits ([`connect_writable`]); every other one is read only.
     writable: bool,
-    client: Mutex<Option<postgres::Client>>,
+    clients: Pool<postgres::Client>,
 }
 
 impl Conn {
+    /// A connection whose pool starts with `first`: a writable one keeps to that one client.
+    fn new(config: postgres::Config, tls: Tls, plain: bool, writable: bool, first: Option<postgres::Client>) -> Self {
+        let size = if writable { 1 } else { Pool::<postgres::Client>::read_size() };
+        Conn { config, tls, plain: AtomicBool::new(plain), writable, clients: Pool::new(size, first) }
+    }
+
     fn is_plain(&self) -> bool {
         self.plain.load(Ordering::Acquire)
     }
 
+    /// Whether it has a client that may be open; one running a query or save counts, without
+    /// blocking the global `live()` lock.
     fn has_open_client(&self) -> bool {
-        match self.client.try_lock() {
-            Ok(guard) => guard.as_ref().is_some_and(|c| !c.is_closed()),
-            // A connection actively running a query or save holds `client`; treat it as open
-            // rather than blocking the global `live()` pool lock.
-            Err(std::sync::TryLockError::WouldBlock) => true,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().as_ref().is_some_and(|c| !c.is_closed()),
-        }
+        self.clients.has_open()
     }
 
     fn reconnect_cfg(&self) -> postgres::Config {
@@ -207,8 +211,10 @@ impl Conn {
 
     /// Runs `f` with the client, connecting again when the connection dropped: a drop (a server
     /// restart, an idle timeout) shows only when it is used, so `f` runs once more on a new one.
+    /// `f` runs on one client of the pool, taken for it alone.
     fn with<T>(&self, mut f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
-        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lease = self.clients.take(|| self.reconnect_client())?;
+        let guard = &mut lease.client;
         for attempt in 0..2 {
             if guard.as_ref().is_none_or(postgres::Client::is_closed) {
                 *guard = Some(self.reconnect_client()?);
@@ -229,7 +235,8 @@ impl Conn {
     /// Runs `f` once, without the reconnect of [`Conn::with`]: a write that failed when the connection
     /// dropped may have been committed, so it must not run again on a new one.
     fn once<T>(&self, f: impl FnOnce(&mut postgres::Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
-        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lease = self.clients.take(|| self.reconnect_client())?;
+        let guard = &mut lease.client;
         if guard.as_ref().is_none_or(postgres::Client::is_closed) {
             *guard = Some(self.reconnect_client()?);
         }
@@ -511,7 +518,7 @@ fn connect_as(dsn: &str, ask: bool, writable: bool) -> Result<Arc<Conn>> {
     }
     // Connecting can take as long as the timeout: other connections don't wait for it.
     let (client, plain) = open_client(&config, &tls, writable)?;
-    let conn = Arc::new(Conn { config, tls, plain: AtomicBool::new(plain), writable, client: Mutex::new(Some(client)) });
+    let conn = Arc::new(Conn::new(config, tls, plain, writable, Some(client)));
     let mut live = live().lock().unwrap_or_else(|e| e.into_inner());
     // Another layer may have connected meanwhile; stale closed or downgraded slots are replaced.
     Ok(finish_live(&mut live, dsn, password, writable, conn))
@@ -1838,13 +1845,7 @@ mod tests {
                 notes: Default::default(),
                 zm_dropped: false,
             },
-            conn: Arc::new(Conn {
-                config: postgres::Config::new(),
-                tls: Tls::Disable,
-                plain: AtomicBool::new(true),
-                writable: false,
-                client: Mutex::new(None),
-            }),
+            conn: Arc::new(Conn::new(postgres::Config::new(), Tls::Disable, true, false, None)),
             table: Table {
                 schema: "public".into(),
                 name: "t".into(),
@@ -2065,22 +2066,10 @@ mod tests {
         // `Conn` entries in `Live` don't block a fresh connection or linger in the pool.
         let (base_cfg, _) = config("host=db.example dbname=gis user=me sslmode=prefer").unwrap();
         assert_eq!(base_cfg.get_ssl_mode(), postgres::config::SslMode::Prefer);
-        let dropped_tls = Arc::new(Conn {
-            config: base_cfg.clone(),
-            tls: Tls::Unverified,
-            plain: AtomicBool::new(false),
-            writable: false,
-            client: Mutex::new(None),
-        });
+        let dropped_tls = Arc::new(Conn::new(base_cfg.clone(), Tls::Unverified, false, false, None));
         assert!(!dropped_tls.has_open_client());
         assert_eq!(dropped_tls.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Require);
-        let dropped_plain = Arc::new(Conn {
-            config: base_cfg,
-            tls: Tls::Unverified,
-            plain: AtomicBool::new(true),
-            writable: false,
-            client: Mutex::new(None),
-        });
+        let dropped_plain = Arc::new(Conn::new(base_cfg, Tls::Unverified, true, false, None));
         assert_eq!(dropped_plain.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Prefer);
 
         let dsn = "host=db.example dbname=gis user=me";
@@ -2092,13 +2081,13 @@ mod tests {
         assert_eq!(pool.len(), 1);
         assert!(Arc::ptr_eq(&pool[0].3.upgrade().unwrap(), &dropped_plain));
 
-        // `find_live` never blocks on a `Conn`'s `client` mutex while another thread holds it:
+        // `find_live` never blocks on a `Conn`'s pool lock while another thread holds it:
         // a blocking lock inside `has_open_client` would deadlock before `done.wait()`.
         let ready = std::sync::Barrier::new(2);
         let done = std::sync::Barrier::new(2);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let _held = dropped_plain.client.lock().unwrap();
+                let _held = dropped_plain.clients.lock();
                 ready.wait();
                 done.wait();
             });
@@ -2208,6 +2197,49 @@ mod tests {
             ]
         );
         assert!(saved_dates_notes(&fields, &Saved::default(), "wells").is_empty());
+    }
+
+    /// Layers of one server read side by side, each statement on a client of its own, up to the
+    /// pool's size; a layer read alongside others reads what it reads alone.
+    #[test]
+    #[ignore = "needs a live PostGIS database in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_layers_read_side_by_side() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let size = Pool::<postgres::Client>::read_size();
+        // Each holds its client for a moment: as many backends as the pool holds serve them.
+        let pids: Vec<i32> = std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..size)
+                .map(|_| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(s, || conn.with(|c| c.query_one("SELECT pg_backend_pid(), pg_sleep(0.5)", &[])?.try_get::<_, i32>(0)))
+                        .unwrap()
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap().unwrap()).collect()
+        });
+        let mut distinct = pids.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), size, "{pids:?}");
+        // Every table read at once reads as it does alone.
+        let tables = tables(&conn).unwrap();
+        let open = |t: &Table| PostgisSource::open(conn.clone(), t.clone(), None, None).ok();
+        let read = |src: &PostgisSource| {
+            let mut ids: Vec<u64> =
+                src.read(&Request { extent: None, limit: 10_000, own: None }).unwrap().features.iter().map(|f| f.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let sources: Vec<PostgisSource> = tables.iter().filter_map(open).collect();
+        assert!(sources.len() > 1, "the database has fewer than two tables to read");
+        let alone: Vec<Vec<u64>> = sources.iter().map(read).collect();
+        let together: Vec<Vec<u64>> = std::thread::scope(|s| {
+            let jobs: Vec<_> = sources.iter().map(|src| std::thread::Builder::new().spawn_scoped(s, move || read(src)).unwrap()).collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        assert_eq!(together, alone);
     }
 
     /// Reads every table of a live database: `RUSTGIS_TEST_POSTGIS="host=… dbname=… user=…
