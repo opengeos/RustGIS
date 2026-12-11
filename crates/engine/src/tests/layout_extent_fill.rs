@@ -118,7 +118,15 @@ fn a_saved_import_of_a_filled_indicator_requires_the_capability() {
     assert!(with.contains("\"extent_fill\""), "{with}");
     s.run("layout.update", &json!({"element": frame, "extentIndicator": {"fill": null}})).unwrap();
     let without = serde_json::to_string(&s.project.layouts[0]).unwrap();
+    // Only the second one filled: its fill is in the list of the later ones.
+    let (mut s, frame, other) = two_frames();
+    let third = s.run("layout.addFrame", &json!({"shape": "rectangle", "x": 60, "y": 10, "w": 40, "h": 30})).unwrap()["element"].clone();
+    s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": frame, "of": other})).unwrap();
+    s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": frame, "of": third, "fill": "#0000FF"})).unwrap();
+    let later = serde_json::to_string(&s.project.layouts[0]).unwrap();
+    assert!(!later.contains("\"extent_fill\""), "{later}");
     for (command, text, required) in [
+        ("layout.import", &later, true),
         ("layout.import", &with, true),
         ("layout.import", &without, false),
         ("report.existingTemplate", &with, true),
@@ -139,4 +147,7 @@ fn a_removed_indicators_fill_requires_nothing() {
     s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": frame, "of": other, "fill": "#FF0000"})).unwrap();
     s.run("layout.update", &json!({"element": frame, "extentIndicator": false})).unwrap();
     assert!(!saved_requires(&s));
+    // The next first one takes it back, like its colour and width.
+    s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": frame, "of": other})).unwrap();
+    assert_eq!(fills(&s, frame), [Some(rustgis_map::Rgba::rgb(255, 0, 0))]);
 }

@@ -1379,7 +1379,7 @@ fn command_fills_extents(id: &str, params: &Value) -> bool {
         }
         "layout.update" => params.get("extentIndicator").is_some_and(gives),
         "layout.import" | "report.existingTemplate" => {
-            imported_layout_uses(id, params, &["\"extent_fill\"", "\"fill\""], extent_fill_features)
+            imported_layout_uses(id, params, &["\"extent_fill\"", "\"more_extents\""], extent_fill_features)
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_fills_extents)),
         _ => false,
