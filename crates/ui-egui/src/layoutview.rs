@@ -475,7 +475,7 @@ fn say_texts(
 fn page_failed(
     app: &mut RustGisApp,
     ctx: &egui::Context,
-    name: &str,
+    layout: (u64, &str),
     key: PageKey,
     landed: (u64, u64),
     cost: std::time::Duration,
@@ -492,7 +492,7 @@ fn page_failed(
         return;
     }
     app.layout.page_wait = Some(wait);
-    worker::say_not_drawn(app, name, &failed.error);
+    worker::say_not_drawn(app, layout, &failed.error);
     app.layout.page_error = Some(failed.error);
 }
 
@@ -662,7 +662,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             let started = web_time::Instant::now();
             match rustgis_engine::cmd::layout::draw_view_page(&layout, &mut app.session.project.maps, dpi, &info, pictures) {
                 Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
-                Err(failed) => page_failed(app, ui.ctx(), &layout.name, key, landed, started.elapsed(), failed),
+                Err(failed) => page_failed(app, ui.ctx(), (layout.instance_id(), &layout.name), key, landed, started.elapsed(), failed),
             }
         }
     }

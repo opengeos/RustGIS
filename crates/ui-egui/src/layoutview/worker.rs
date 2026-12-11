@@ -243,10 +243,10 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
             let error = tl!("its drawing thread ended unexpectedly");
             if shown == Some(flight.pictured) {
                 let failed = ViewFailed { error: error.into(), text_losses: Vec::new(), text_note: None };
-                page_failed(app, ctx, &flight.name, flight.key, flight.landed, flight.started.elapsed(), failed);
+                page_failed(app, ctx, (flight.pictured, &flight.name), flight.key, flight.landed, flight.started.elapsed(), failed);
             } else {
                 // Not the page in front, so no picture to keep: the loss is still said.
-                say_not_drawn(app, &flight.name, error);
+                say_not_drawn(app, (flight.pictured, &flight.name), error);
             }
             return;
         }
@@ -270,7 +270,7 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         if key.0 == app.session.revision {
             match done.drawn {
                 Ok(drawn) => show_page(app, ctx, key.1, key, landed, flight.started, drawn),
-                Err(failed) => page_failed(app, ctx, &flight.name, key, landed, flight.started.elapsed(), failed),
+                Err(failed) => page_failed(app, ctx, (flight.pictured, &flight.name), key, landed, flight.started.elapsed(), failed),
             }
         } else {
             // Of an earlier revision: its picture stands in until the next, a bug in it is said.
@@ -279,7 +279,7 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
                     super::set_texture(app, ctx, &drawn.pixmap);
                     app.layout.key = Some(key);
                 }
-                Err(failed) => say_not_drawn(app, &flight.name, &failed.error),
+                Err(failed) => say_not_drawn(app, (flight.pictured, &flight.name), &failed.error),
             }
         }
         if flight.again {
@@ -291,27 +291,27 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         // A page not in front (behind backstage, or another layout's) leaves no picture to keep,
         // but a bug in drawing it is said. Not through `page_error`, which is of the page shown: it
         // would hide the same failure of another layout.
-        say_not_drawn(app, &flight.name, &failed.error);
+        say_not_drawn(app, (flight.pictured, &flight.name), &failed.error);
     }
     // One of an earlier revision, asked to be let go, or holding rows of its own is not kept.
     app.layout.worker.copy = copy.filter(|c| !flight.again && !flight.trimmed && !c.reads_in_place() && app.session.page_maps_current(c));
 }
 
-/// Says that the layout `name` couldn't be drawn, unless a reload changed an archive under it,
-/// which isn't a failure: the page is drawn again ([`page_failed`](super::page_failed)).
-pub(super) fn say_not_drawn(app: &mut RustGisApp, name: &str, error: &str) {
+/// Says that a layout, given as its [`Layout::instance_id`] and the name it had when its drawing
+/// started, couldn't be drawn, unless a reload changed an archive under it, which isn't a failure:
+/// the page is drawn again ([`page_failed`](super::page_failed)). Said once for each layout until a
+/// drawing of it succeeds. It goes by its identity, which a rename keeps, and is named as it is now.
+pub(super) fn say_not_drawn(app: &mut RustGisApp, (id, name): (u64, &str), error: &str) {
     if error == rustgis_engine::render::ARCHIVE_CHANGED {
         return;
     }
-    let id = app.session.project.layouts.iter().find(|l| l.name == name).map(|l| l.instance_id());
-    if let Some(id) = id {
-        let same = super::without_incident(error);
-        if app.layout.worker.said_failures.get(&id) == Some(&same) {
-            return;
-        }
-        app.layout.worker.said_failures.insert(id, same);
+    let same = super::without_incident(error);
+    if app.layout.worker.said_failures.get(&id) == Some(&same) {
+        return;
     }
-    let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", name), ("error", error)]);
+    app.layout.worker.said_failures.insert(id, same);
+    let name = app.session.project.layouts.iter().find(|l| l.instance_id() == id).map_or(name, |l| l.name.as_str()).to_string();
+    let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", &name), ("error", error)]);
     app.session.notify(said, true);
 }
 

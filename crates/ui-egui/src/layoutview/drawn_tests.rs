@@ -123,7 +123,7 @@ fn a_page_drawn_under_an_archive_reload_says_nothing_and_is_tried_again() {
         text_note: None,
     };
     let landed = super::landings();
-    super::page_failed(&mut app, &ctx, "Fails", key, landed, std::time::Duration::from_secs(1), failed);
+    super::page_failed(&mut app, &ctx, (1, "Fails"), key, landed, std::time::Duration::from_secs(1), failed);
     assert!(app.session.notices.iter().all(|n| !n.text.contains("couldn't be drawn")));
     assert_eq!(app.layout.key, Some(key), "not drawn again on every frame");
     let wait = app.layout.page_wait.expect("drawn again later");

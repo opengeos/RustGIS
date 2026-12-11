@@ -359,8 +359,23 @@ fn the_same_bug_in_a_drawing_and_the_one_after_it_is_said_once() {
 #[test]
 fn an_archive_changed_under_a_page_that_isnt_shown_is_not_a_failure() {
     let mut a = app();
-    super::say_not_drawn(&mut a, "Page", rustgis_engine::render::ARCHIVE_CHANGED);
+    super::say_not_drawn(&mut a, (1, "Page"), rustgis_engine::render::ARCHIVE_CHANGED);
     assert_eq!(a.session.notices.iter().filter(|n| n.text.contains("couldn't be drawn")).count(), 0);
-    super::say_not_drawn(&mut a, "Page", "another failure");
+    super::say_not_drawn(&mut a, (1, "Page"), "another failure");
     assert_eq!(a.session.notices.iter().filter(|n| n.text.contains("couldn't be drawn")).count(), 1);
+}
+
+#[test]
+fn a_failure_is_told_by_the_layout_it_is_of_not_the_name_it_had() {
+    let mut a = app();
+    let (id, other) = (a.session.project.layouts[0].instance_id(), u64::MAX);
+    a.run("layout.rename", json!({"name": "Page", "newName": "Renamed"})).unwrap();
+    // Its drawing started under the old name: said under the name it has now, and once.
+    super::say_not_drawn(&mut a, (id, "Page"), "a bug");
+    super::say_not_drawn(&mut a, (id, "Page"), "a bug");
+    // Another layout that fails alike isn't hidden by it.
+    super::say_not_drawn(&mut a, (other, "Other"), "a bug");
+    let said: Vec<_> = a.session.notices.iter().filter(|n| n.text.contains("couldn't be drawn")).map(|n| n.text.clone()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("'Renamed'"), "{said:?}");
 }
