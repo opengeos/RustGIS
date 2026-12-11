@@ -1,7 +1,10 @@
-//! A publication's legend that keeps its columns on a veiled map (#3094), kept in the unit tests:
-//! run in one process after a test whose raster is read in place from a host that never answers
-//! (such as `a_publication_legend_does_not_wait_for_a_layer_it_leaves_out`), its legend is
-//! measured narrower and the map isn't veiled.
+//! A publication's legend that keeps its columns on a veiled map (#3094). It fails when it runs in
+//! one process after certain tests, seen with `--exact --test-threads=1`: here after
+//! `cancelling_at_each_check_leaves_nothing_behind_*`, and in `layout_suite` after
+//! `a_publication_legend_does_not_wait_for_a_layer_it_leaves_out` or
+//! `a_publication_legend_is_sized_while_only_a_layer_it_leaves_out_reads`; its legend is measured
+//! narrower and the map isn't veiled. It stays here, where the parallel run doesn't meet that
+//! order, rather than in `layout_suite`, where it always would.
 
 use super::*;
 use rustgis_map::layout::{Element, ElementKind};

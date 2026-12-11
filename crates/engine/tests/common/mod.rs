@@ -22,7 +22,8 @@ pub fn isolate() {
 }
 
 /// A session on `project`, kept away from the computer ([`isolate`]). Tests here open sessions
-/// through this, never `Session::new`, as nothing else runs before them.
+/// through this, never `Session::new`, as nothing else runs before them. Isolation starts at this
+/// call: setup before it that reads one of those places calls [`isolate`] first.
 pub fn new_session(project: Project) -> Session {
     isolate();
     Session::new(project)
