@@ -799,9 +799,13 @@ impl Reader {
                     None => i != 4 && v.is_empty(),
                 })
             };
-            if !represented[i] && (i != 1 || k == "description") && self.rows.iter().all(repeats) {
-                represented[i] = true;
-                continue;
+            if (i != 1 || k == "description") && self.rows.iter().all(repeats) {
+                if let Some(slot) = represented.get_mut(i) {
+                    if !*slot {
+                        *slot = true;
+                        continue;
+                    }
+                }
             }
             let column = crate::io::free_column_name(&taken, k);
             taken.push(Field::new(column.clone(), FieldType::Text));
@@ -1607,6 +1611,26 @@ mod tests {
             assert_eq!(back.value(0, index), &Value::Text("Port".into()));
         }
         assert!(layers[0].report.messages.iter().any(|m| m.contains("'name' → 'name_1'")));
+    }
+
+    #[test]
+    fn three_equal_name_fields_keep_separate_columns_on_a_kml_round_trip() {
+        let mut ds = Dataset::new(
+            "places",
+            GeometryType::Point,
+            vec![Field::new("NAME", FieldType::Text), Field::new("name", FieldType::Text), Field::new("Name", FieldType::Text)],
+        );
+        ds.push_next(
+            Some(Geometry::Point(Coord::new(0.0, 0.0))),
+            vec![Value::Text("Port".into()), Value::Text("Port".into()), Value::Text("Port".into())],
+        );
+        let kml = crate::interop::to_kml(&ds, crate::io::name_field(&ds)).unwrap();
+        let layers = read("places.kml", kml.as_bytes()).unwrap();
+        let back = &layers[0].dataset;
+        for field in ["name", "name_1", "Name_2"] {
+            let index = back.fields.iter().position(|f| f.name == field).expect(field);
+            assert_eq!(back.value(0, index), &Value::Text("Port".into()));
+        }
     }
 
     #[test]
