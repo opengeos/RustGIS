@@ -310,4 +310,37 @@ fn a_bug_in_a_drawing_that_ends_behind_project_backstage_is_said() {
         h.step();
     }
     assert_eq!(said(&h, "failed unexpectedly"), 1);
+    assert!(h.state().layout.page_error.is_none(), "page_error is of the page shown: another layout's same failure is said too");
+}
+
+/// A view whose page is edited in the frame that starts its drawing, so the drawing is of an
+/// earlier revision whenever it ends.
+fn view_edited_once(app: RustGisApp) -> View {
+    let (mut fonts, mut edited) = (false, false);
+    egui_kittest::Harness::builder().with_size(vec2(1000.0, 760.0)).with_max_steps(1).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            super::super::show(app, ui);
+            if app.page_drawing() && !edited {
+                edited = true;
+                app.layout.worker.panic = false;
+                app.run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
+            }
+        },
+        app,
+    )
+}
+
+#[test]
+fn a_bug_in_a_drawing_the_page_edited_since_is_said() {
+    let mut app = app();
+    app.layout.worker.panic = true;
+    let mut h = view_edited_once(app);
+    settle(&mut h);
+    assert_eq!(said(&h, "failed unexpectedly"), 1);
+    assert!(h.state().layout.texture.is_some(), "the edited page is drawn after it");
 }

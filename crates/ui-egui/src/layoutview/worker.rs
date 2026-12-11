@@ -243,8 +243,7 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
                 page_failed(app, ctx, &flight.name, flight.key, flight.landed, flight.started.elapsed(), failed);
             } else {
                 // Not the page in front, so no picture to keep: the loss is still said.
-                let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", &flight.name), ("error", error)]);
-                app.session.notify(said, true);
+                say_not_drawn(app, &flight.name, error);
             }
             return;
         }
@@ -267,25 +266,35 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
                 Ok(drawn) => show_page(app, ctx, key.1, key, landed, flight.started, drawn),
                 Err(failed) => page_failed(app, ctx, &flight.name, key, landed, flight.started.elapsed(), failed),
             }
-        } else if let Ok(drawn) = done.drawn {
-            super::set_texture(app, ctx, &drawn.pixmap);
-            app.layout.key = Some(key);
+        } else {
+            // Of an earlier revision: its picture stands in until the next, a bug in it is said.
+            match done.drawn {
+                Ok(drawn) => {
+                    super::set_texture(app, ctx, &drawn.pixmap);
+                    app.layout.key = Some(key);
+                }
+                Err(failed) => say_not_drawn(app, &flight.name, &failed.error),
+            }
         }
         if flight.again {
             app.layout.key = None;
         }
     } else if let Err(failed) = done.drawn
         && flight.opened == app.session.opened
-        && app.layout.page_error.as_deref().map(super::without_incident) != Some(super::without_incident(&failed.error))
     {
         // A page not in front (behind backstage, or another layout's) leaves no picture to keep,
-        // but a bug in drawing it is still said, once.
-        let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", &flight.name), ("error", &failed.error)]);
-        app.session.notify(said, true);
-        app.layout.page_error = Some(failed.error);
+        // but a bug in drawing it is said. Not through `page_error`, which is of the page shown: it
+        // would hide the same failure of another layout.
+        say_not_drawn(app, &flight.name, &failed.error);
     }
     // One of an earlier revision, asked to be let go, or holding rows of its own is not kept.
     app.layout.worker.copy = copy.filter(|c| !flight.again && !c.reads_in_place() && app.session.page_maps_current(c));
+}
+
+/// Says that the layout `name` couldn't be drawn.
+pub(super) fn say_not_drawn(app: &mut RustGisApp, name: &str, error: &str) {
+    let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", name), ("error", error)]);
+    app.session.notify(said, true);
 }
 
 /// Once no layout page is shown (none is open, or the Model Designer covers it), lands what was

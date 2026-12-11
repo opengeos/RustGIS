@@ -492,8 +492,7 @@ fn page_failed(
     }
     app.layout.page_wait = Some(wait);
     if app.layout.page_error.as_deref().map(without_incident) != Some(without_incident(&failed.error)) {
-        let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", name), ("error", &failed.error)]);
-        app.session.notify(said, true);
+        worker::say_not_drawn(app, name, &failed.error);
         app.layout.page_error = Some(failed.error);
     }
 }
