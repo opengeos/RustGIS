@@ -266,17 +266,24 @@ pub(crate) struct LayerPic {
     pub held: bool,
     /// Combined parent-group opacity bits (`f32::to_bits`) when cached.
     pub group_opacity: u32,
-    /// Conservative upper bound on the marker sprite keys this layer depends on.
-    pub sprites_used: usize,
+    /// Marker sprites added while drawing this layer (shared `Arc` pointers), restored into
+    /// `ctx.sprites` on reuse so later layers see the same sprite cache and limit decisions.
+    pub sprites: Sprites,
     pub candidates: Vec<Candidate>,
     pub obstacles: Vec<Obstacle>,
     pub fixed: Vec<PlacedLabel>,
 }
 
 impl LayerPic {
-    /// Bytes held by this layer's label candidates and obstacles.
+    /// Bytes held by this layer's label candidates, obstacles and fixed labels.
     pub(crate) fn label_bytes(&self) -> usize {
-        Gathered::bytes(&self.candidates, &self.obstacles)
+        Self::slice_label_bytes(&self.candidates, &self.obstacles, &self.fixed)
+    }
+
+    pub(crate) fn slice_label_bytes(candidates: &[Candidate], obstacles: &[Obstacle], fixed: &[PlacedLabel]) -> usize {
+        let fixed_bytes =
+            fixed.iter().fold(0usize, |n, f| n.saturating_add(std::mem::size_of::<PlacedLabel>()).saturating_add(f.text.capacity()));
+        Gathered::bytes(candidates, obstacles).saturating_add(fixed_bytes)
     }
 }
 
@@ -327,6 +334,7 @@ impl Kept {
         let alone = self.alone.as_ref();
         let sprites = std::iter::once(&self.checkpoint.sprites)
             .chain(alone.map(|a| &a.sprites))
+            .chain(self.layer_pics.iter().map(|lp| &lp.sprites))
             .flat_map(|s| s.values().flatten())
             .map(|sprite| &sprite.pixmap)
             .filter(|p| seen.insert(std::sync::Arc::as_ptr(p) as usize))

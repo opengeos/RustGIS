@@ -605,6 +605,12 @@ pub(crate) fn marks_capped() {
 
 /// Whether a line of the layer being drawn had marks left out ([`marks_capped`]), not said yet:
 /// for a frame not to keep the layer so, as a frame drawn from it wouldn't say it.
+/// Snapshot of approximation notice counts on this thread, so per-layer picture caching can
+/// skip caching a layer that emitted any notice (ensuring the next frame redraws and reports it).
+pub(crate) fn stamp() -> (usize, usize, u32, u32, bool) {
+    (SAID.with_borrow(Vec::len), TURNED_AWAY.get(), SOLID_DASHES.get(), CAPPED_MARKS.get(), MISSING_GLYPHS.with_borrow(|m| m.is_some()))
+}
+
 pub(crate) fn marks_capped_in_layer() -> bool {
     CAPPED_MARKS.with(Cell::get) > 0
 }

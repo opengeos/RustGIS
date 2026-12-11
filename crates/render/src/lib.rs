@@ -5925,12 +5925,13 @@ fn render_frame_attempt(
         obstacles: usize,
         fixed: usize,
         bursts: f32,
+        sprites_before: usize,
+        approx_before: (usize, usize, u32, u32, bool),
     }
     let layer_pics_mode = cached.as_ref().is_some_and(|p| p.layer_pics_mode);
     let mut active_layer_pic: Option<LayerPicMark> = None;
     let mut captured_layer_pics: Vec<frame_cache::LayerPic> = Vec::new();
     let mut layer_pic_bytes: usize = 0;
-    let mut reused_layer_sprites: usize = 0;
     // A layer drawn without its drop shadow, as the pictures it needs couldn't be had: the frame
     // isn't kept, so the next one draws the layer again, with its shadow once they can be. Nor is
     // one with a line that left marks out (#4079), or a layer drawn partly out of its symbol
@@ -6302,19 +6303,22 @@ fn render_frame_attempt(
                 }
                 let sprites_now = ctx.sprites.borrow().len();
                 if !shadow_left_out
+                    && approximations::stamp() == mark.approx_before
                     && ctx.bursts.get() == mark.bursts
-                    && sprites_now.saturating_add(reused_layer_sprites) < MAX_SPRITES
+                    && sprites_now < MAX_SPRITES
                     && obstacles_before.saturating_add(label_obstacles.len()) < obstacle_check_from()
                 {
                     let cands = label_candidates.get(mark.candidates..).unwrap_or_default();
                     let obs = label_obstacles.get(mark.obstacles..).unwrap_or_default();
-                    let b = Gathered::bytes(cands, obs);
+                    let fixed = fixed_labels.get(mark.fixed..).unwrap_or_default();
+                    let b = frame_cache::LayerPic::slice_label_bytes(cands, obs, fixed);
                     if layer_pic_bytes.saturating_add(b) <= frame_cache::MAX_LABEL_BYTES {
                         layer_pic_bytes = layer_pic_bytes.saturating_add(b);
                         let (pixels, opaque) = match mark.opaque_pixels {
                             Some(px) => (px, true),
                             None => (std::sync::Arc::new(layer_pm.into_pixmap()), mark.opaque),
                         };
+                        let sprites = if sprites_now > mark.sprites_before { ctx.sprites.borrow().clone() } else { Default::default() };
                         captured_layer_pics.push(frame_cache::LayerPic {
                             key: mark.key,
                             look: mark.look,
@@ -6322,10 +6326,10 @@ fn render_frame_attempt(
                             opaque,
                             held: false,
                             group_opacity: mark.group_opacity,
-                            sprites_used: sprites_now.saturating_add(reused_layer_sprites),
+                            sprites,
                             candidates: cands.to_vec(),
                             obstacles: obs.to_vec(),
-                            fixed: fixed_labels.get(mark.fixed..).unwrap_or_default().to_vec(),
+                            fixed: fixed.to_vec(),
                         });
                     }
                 }
@@ -6339,7 +6343,6 @@ fn render_frame_attempt(
         shadow_left_out |= approximations::marks_capped_in_layer();
         approximations::layer(None);
         finish_layer_pic!();
-        let _ = layer_pic_bytes;
         // A frame no longer wanted stops between layers (see `cancel`).
         if cancel::requested() {
             break;
@@ -6435,7 +6438,7 @@ fn render_frame_attempt(
                 let g_op = lid.and_then(|id| group_opacity.get(&id).copied()).unwrap_or(1.0);
                 pic.held == now_held
                     && (pic.opaque || pic.group_opacity == g_op.to_bits())
-                    && ctx.sprites.borrow().len().saturating_add(reused_layer_sprites).saturating_add(pic.sprites_used) < MAX_SPRITES
+                    && ctx.sprites.borrow().len().saturating_add(pic.sprites.len()) < MAX_SPRITES
                     && obstacles_before.saturating_add(label_obstacles.len()).saturating_add(pic.obstacles.len()) < obstacle_check_from()
             })
         {
@@ -6448,10 +6451,15 @@ fn render_frame_attempt(
                 let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
                 pm.draw_pixmap(0, 0, (**px).as_ref(), &paint, Transform::identity(), None);
             }
+            if !pic.sprites.is_empty() {
+                let mut dst = ctx.sprites.borrow_mut();
+                for (k, v) in &pic.sprites {
+                    dst.entry(*k).or_insert_with(|| v.clone());
+                }
+            }
             label_candidates.extend(pic.candidates.iter().cloned());
             label_obstacles.extend(pic.obstacles.iter().cloned());
             fixed_labels.extend(pic.fixed.iter().cloned());
-            reused_layer_sprites = reused_layer_sprites.saturating_add(pic.sprites_used);
             let b = pic.label_bytes();
             if layer_pic_bytes.saturating_add(b) <= frame_cache::MAX_LABEL_BYTES {
                 layer_pic_bytes = layer_pic_bytes.saturating_add(b);
@@ -6481,7 +6489,7 @@ fn render_frame_attempt(
                     opaque: false,
                     held: held.contains(&layer.id),
                     group_opacity: g_op.to_bits(),
-                    sprites_used: 0,
+                    sprites: Default::default(),
                     candidates: Vec::new(),
                     obstacles: Vec::new(),
                     fixed: Vec::new(),
@@ -6508,6 +6516,8 @@ fn render_frame_attempt(
                 obstacles: label_obstacles.len(),
                 fixed: fixed_labels.len(),
                 bursts: ctx.bursts.get(),
+                sprites_before: ctx.sprites.borrow().len(),
+                approx_before: approximations::stamp(),
             });
         }
         pm.layer_with_id(&layer_name(layer), u64::from(layer.id));
@@ -7673,10 +7683,7 @@ fn render_frame_attempt(
                 }
                 if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
                     clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
-                    if clusters.room.left_out() > 0 {
-                        approximations::grouping_left_out(&layer.name, clusters.room.left_out());
-                        shadow_left_out = true;
-                    }
+                    approximations::grouping_left_out(&layer.name, clusters.room.left_out());
                     cpu_dirty = true;
                     layer_drew = true;
                 }
@@ -7734,16 +7741,21 @@ fn render_frame_attempt(
                                 drawn_alone = Some((at, picture));
                             }
                         } else {
-                            composite(&mut pm, target.pixmap());
-                            if keep_alone {
-                                drawn_alone = Some((at, std::sync::Arc::new(target.pixmap().clone())));
-                            }
-                            if let Some(mark) = &mut active_layer_pic
-                                && layer.selection.is_empty()
-                                && !layer.graphics
-                                && layer.extrusion.is_none()
+                            let keep_pic =
+                                active_layer_pic.is_some() && layer.selection.is_empty() && !layer.graphics && layer.extrusion.is_none();
+                            if (keep_alone || keep_pic)
+                                && let Some(empty) = Canvas::new(1, 1)
                             {
-                                mark.opaque_pixels = Some(std::sync::Arc::new(target.pixmap().clone()));
+                                let picture = std::sync::Arc::new(std::mem::replace(&mut target, empty).into_pixmap());
+                                composite(&mut pm, &picture);
+                                if keep_alone {
+                                    drawn_alone = Some((at, std::sync::Arc::clone(&picture)));
+                                }
+                                if keep_pic && let Some(mark) = &mut active_layer_pic {
+                                    mark.opaque_pixels = Some(picture);
+                                }
+                            } else {
+                                composite(&mut pm, target.pixmap());
                             }
                         }
                     }
