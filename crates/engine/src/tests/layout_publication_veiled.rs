@@ -44,15 +44,14 @@ fn a_publication_legend_keeps_its_columns_on_a_veiled_map() {
     let points = temp("points.geojson");
     std::fs::write(&points, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
     s.run("layer.addData", &json!({"path": points.display().to_string(), "stream": true, "name": "Column"})).unwrap();
-    let r = s
-        .run(
-            "layout.publication",
-            &json!({"profile": "a4-portrait", "extent": [10.0, 57.0, 30.0, 61.0], "author": "", "locator": "none", "legend": {"columns": 2}}),
-        )
-        .unwrap();
+    let r = s.run(
+        "layout.publication",
+        &json!({"profile": "a4-portrait", "extent": [10.0, 57.0, 30.0, 61.0], "author": "", "locator": "none", "legend": {"columns": 2}}),
+    );
     for file in [path, points] {
         let _ = std::fs::remove_file(file);
     }
+    let r = r.unwrap();
     assert_eq!(r["veiled"], json!(true), "{r}");
     assert_eq!((legend(&s).0, r["legendColumns"].as_u64()), (2, Some(2)), "{r}");
 }
