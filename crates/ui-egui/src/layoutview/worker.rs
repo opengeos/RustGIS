@@ -96,10 +96,13 @@ impl Worker {
     }
 }
 
+/// The thread's loop. Drawing a page has no Cancel check: one out of date (the page edited, zoomed
+/// or another project's) runs to its end before the next starts (stopping it is #3253's next step).
 fn run(jobs: mpsc::Receiver<Option<Job>>) {
     for job in jobs {
         let Some(Job { layout, mut copy, dpi, info, pictures, diagnostics, ctx, reply }) = job else {
-            rustgis_engine::render::forget_decoded_pictures();
+            // A bug here goes to the crash log, and the thread goes on.
+            let _ = std::panic::catch_unwind(rustgis_engine::render::forget_decoded_pictures);
             continue;
         };
         let _diagnostics = diagnostics.enter();
