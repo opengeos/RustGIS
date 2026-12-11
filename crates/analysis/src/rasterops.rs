@@ -778,8 +778,9 @@ const SIGHT_RADIUS_M: f64 = 6_371_000.0 * 7.0 / 6.0;
 /// scale change (a parallel near a pole in a polar system is an arc), more are read until no two
 /// are more than a cell apart ([`cells_on_path`]), up to the same cap, which a line shorter than
 /// it can reach where the scale changes a lot (Web Mercator toward a pole).
-/// Each point keeps the ends' own longitudes when their leg is under 180° (as [`profile`] gives
-/// them); a longer one is given in -180..180.
+/// Each point keeps the ends' own longitudes when their leg is no more than 180° (as [`profile`]
+/// gives them); a longer one is given in -180..180. On a projected grid, a point with no ground
+/// where its system places it is read a turn round.
 pub fn line_of_sight(
     r: &Raster,
     band: usize,
@@ -789,11 +790,7 @@ pub fn line_of_sight(
     hb: f64,
     samples: usize,
 ) -> Option<(bool, Vec<(f64, Coord, Option<f64>, bool)>)> {
-    // A projected grid has its places within -180..180° (a geographic one wraps its columns): ends
-    // given past 180° (a path in 0..360°) are read there, the short way, as their cells are counted.
-    let (given_a, given_b) = (a, b);
     let fold = !r.transformer().is_geographic();
-    let (a, b) = if fold { (Coord::new(rustgis_geom::fold_lon(a.x), a.y), Coord::new(rustgis_geom::fold_lon(b.x), b.y)) } else { (a, b) };
     // With an end that has no place in the raster's system there is no ground to read there
     // either (the observer's makes this `None`; a target's is hidden): `samples` points.
     let cells = cells_along(r, a, b).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
@@ -811,16 +808,15 @@ pub fn line_of_sight(
             prof = profile(r, band, &[a, b], want);
         }
     }
-    // The points keep the ends' own longitudes, as a profile of the ends as given does: a leg
-    // under 180° long runs on from the first end without a jump of a turn, past 180° too.
-    if fold && (given_b.x - given_a.x).abs() <= 180.0 {
-        let mut last = given_a.x;
-        for (_, p, _) in &mut prof {
-            let turns = ((last - p.x) / 360.0).round();
-            if turns != 0.0 {
-                p.x += 360.0 * turns;
+    // A projected grid places a longitude where its system puts it, one turn from the same place
+    // given the other way (a geographic one wraps its columns): a point with no ground there is
+    // read a turn round, so a grid within -180..180° is read past 180° (a path in 0..360°), and
+    // one laid out past 180° (a Pacific grid) within -180..180°.
+    if fold {
+        for (_, p, z) in &mut prof {
+            if z.is_none() {
+                *z = elevation_at(r, band, Coord::new(p.x - 360f64.copysign(p.x), p.y));
             }
-            last = p.x;
         }
     }
     let (_, _, za) = *prof.first()?;
@@ -3757,6 +3753,28 @@ mod tests {
         assert_eq!(prof.len(), 400);
         assert!(prof.windows(2).all(|w| matches!(w, [p, q] if q.1.x > p.1.x && q.1.x - p.1.x < 0.01)), "the points jump");
         assert_eq!((prof.first().map(|p| p.1.x), prof.last().map(|p| p.1.x)), (Some(179.5), Some(180.5)));
+        // Ends exactly 180° apart run the way they were given, east from 10° to 190°.
+        let (seen, prof) = line_of_sight(&world, 0, Coord::new(10.0, 0.0), Coord::new(190.0, 0.0), 1000.0, 0.0, 400)
+            .unwrap_or_else(|| panic!("no line of sight"));
+        assert!(prof.iter().all(|p| p.2 == Some(0.0)), "{:?}", prof.iter().find(|p| p.2 != Some(0.0)));
+        assert!(!seen, "the far end is over the horizon");
+        assert!(prof.windows(2).all(|w| matches!(w, [p, q] if q.1.x > p.1.x)), "the points run west");
+        assert_eq!((prof.first().map(|p| p.1.x), prof.last().map(|p| p.1.x)), (Some(10.0), Some(190.0)));
+        // A Pacific grid laid out past 180° (179° to 183°, its x running on past the world's
+        // edge) is read where it is, from either end of a line across it.
+        let pacific = GeoTransform { origin_x: half * 179.0 / 180.0, origin_y: 1500.0, pixel_width: 1000.0, pixel_height: -1000.0 };
+        let crs = Crs::from_epsg(3857).unwrap_or_else(|| panic!("3857"));
+        let pacific = Raster::new("pacific", 445, 3, vec![vec![0.0; 1335]], pacific, crs, None, ColorHint::Gray, "Float32")
+            .unwrap_or_else(|e| panic!("{e}"));
+        for (a, b) in [(179.5, 180.5), (181.5, 180.5), (179.5, -179.5)] {
+            let (seen, prof) = line_of_sight(&pacific, 0, Coord::new(a, 0.0), Coord::new(b, 0.0), 1000.0, 0.0, 400)
+                .unwrap_or_else(|| panic!("no line of sight from {a}"));
+            assert!(
+                seen && prof.iter().all(|p| p.2 == Some(0.0) && p.3),
+                "{a} to {b}: {:?}",
+                prof.iter().find(|p| p.2 != Some(0.0) || !p.3)
+            );
+        }
     }
 
     /// On a polar grid (EPSG:3031) of 50 m cells, a line along the parallel at 89.9° S from 0° to

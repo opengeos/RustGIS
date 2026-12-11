@@ -417,7 +417,7 @@ loss_codes! {
         "approximated.sight-line",
         Approximated,
         "A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.",
-        "Split a long line of sight into shorter lines, each fewer than 10,000 cells of the elevation raster long."
+        "Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts."
     ),
     DroppedPdfAppearance => (
         "dropped.pdf-appearance",
