@@ -1372,13 +1372,15 @@ pub(in crate::cmd::layout) fn grids_changed(kind: &ElementKind, p: &Value, off: 
     if index > list.len() {
         return Err(format!("this frame's next grid is \"index\" {}", list.len()));
     }
-    match list.get(index) {
-        Some(_) if off => {
+    if off {
+        // Past the end there is nothing to remove.
+        if index < list.len() {
             list.remove(index);
         }
-        Some(g) => list[index] = grid_params(p, g.clone())?,
-        None if off => {}
-        None => list.push(grid_params(p, Grid::default())?),
+    } else if let Some(g) = list.get_mut(index) {
+        *g = grid_params(p, g.clone())?;
+    } else {
+        list.push(grid_params(p, Grid::default())?);
     }
     Ok(list)
 }
