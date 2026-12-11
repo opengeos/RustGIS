@@ -262,7 +262,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         return Err("grid takes no \"labelPosition\": \"outside\" on an edge sheet, whose map runs to the page's edges".into());
     }
     let (room_side, room_end) = if outside { (0.0, 0.0) } else { (strip_side, strip_end) };
-    let long = |g: &Grid| g.kind == GridKind::Measured && g.label_orientation == Orientation::Horizontal;
+    // Long labels written flat: a measured grid's numbers, and a graticule's fractions of a degree.
+    let fraction = |g: &Grid| g.step.fract() != 0.0 || g.step_y.is_some_and(|y| y.fract() != 0.0);
+    let long = |g: &Grid| (g.kind == GridKind::Measured || fraction(g)) && g.label_orientation == Orientation::Horizontal;
     let widen = if grid.as_ref().is_some_and(long) { LABEL_ROOM_SIDE_MEASURED / LABEL_ROOM_SIDE } else { 1.0 };
     let (ring_side, ring_end) = if outside { (strip_side * widen, strip_end) } else { (0.0, 0.0) };
     let ring = |on: bool, room: f64| if on { room } else { 0.0 };
@@ -1069,6 +1071,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             // check asks for), or the 40·k the map's frame needs. A shorter frame fails the next
             // pass and leaves the sheet uncut.
             let least = panel_head.map_or(0.0, |(head, _)| (head + 31.0 * k).max(41.0 * k));
+            // And its outside labels' ring takes no more than half of it, or it is refused.
+            let least = least.max(2.0 * (ring_t + ring_b) + k);
             // Only a frame clearly too tall is cut, and one the page can give up with what moves
             // under the map.
             target = area.map(|cut| cut.max(least)).filter(|n| *n < 0.97 * lh && *n + moved_under(panel_head) < lh);

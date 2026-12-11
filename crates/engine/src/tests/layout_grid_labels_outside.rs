@@ -173,16 +173,34 @@ fn a_publication_figure_keeps_its_labels_outside_on_the_page() {
     assert!(ox > x && oy == y && (ox + ow - (x + w)).abs() < 1e-6 && oh < h, "{ox} {oy} {ow} {oh}");
 }
 
+/// Neither a measured grid's numbers nor a graticule's fractions of a degree, either format, leave
+/// the page on a figure, whose map starts at its edge.
 #[test]
-fn a_publication_figure_does_not_cut_a_measured_grids_numbers_outside() {
-    let (mut s, _) = published(json!({"profile": "figure-1col", "grid": {"labelPosition": "outside", "type": "measured"}}));
-    let dir = std::env::temp_dir().join(format!("rustgis-4069-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let _removed = Removed(dir.clone());
-    let mark = s.notice_mark();
-    s.run("layout.export", &json!({"path": dir.join("figure.png"), "dpi": 72})).unwrap();
-    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert!(!said.iter().any(|n| n.contains("grid labels")), "{said:?}");
+fn a_publication_figure_does_not_cut_long_labels_outside() {
+    for (case, grid) in [json!({"type": "measured"}), json!({"step": 0.005, "format": "dms"}), json!({"step": 0.005, "format": "decimal"})]
+        .into_iter()
+        .enumerate()
+    {
+        let mut grid = grid;
+        grid["labelPosition"] = json!("outside");
+        let (mut s, _) = published(json!({"profile": "figure-1col", "extent": [-30.0, -30.02, -29.98, -30.0], "grid": grid}));
+        let dir = std::env::temp_dir().join(format!("rustgis-4069-{}-{case}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _removed = Removed(dir.clone());
+        let mark = s.notice_mark();
+        s.run("layout.export", &json!({"path": dir.join("figure.png"), "dpi": 72})).unwrap();
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(!said.iter().any(|n| n.contains("grid labels")), "{grid}: {said:?}");
+    }
+}
+
+/// A sheet is not cut so short that the ring takes more than half its frame (which is refused).
+#[test]
+fn a_publication_is_not_cut_below_what_its_outside_labels_need() {
+    published(json!({
+        "style": "editorial", "extent": [-30.0, 0.0, -20.0, 0.1], "title": "", "subtitle": "", "legend": "none", "locator": "none",
+        "grid": {"labelPosition": "outside", "labelSize": 40, "edges": ["top", "bottom"]}
+    }));
 }
 
 #[test]
