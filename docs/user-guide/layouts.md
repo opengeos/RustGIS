@@ -397,7 +397,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Color** and **Line width** (red and 2 pt to begin with), so it can sit quietly on a muted page,
   and **Remove Extent Indicator** takes that one away. **Fill** paints what the outline encloses,
   under the outline, in a colour of its own (the outline's at a quarter of its strength to begin
-  with, so the map shows through); a fill with no opacity draws nothing. Scripts set the same with
+  with, so the map shows through); a fill with no opacity draws nothing. An outline with a gap, where an edge of the outlined frame has
+  no place on the Earth, is drawn without its fill. Scripts set the same with
   `color`, `width` and `fill` on `layout.addElement` (`kind` `extentIndicator`, with `of` the frame
   to outline), or `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1,
   "fill": "#55555540"}` (`"fill": null` takes the fill away). With several

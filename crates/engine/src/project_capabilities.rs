@@ -5018,6 +5018,28 @@ mod tests {
         }
     }
 
+    /// A saved step that opens a project from its text requires `layout-extent-fill` when that
+    /// project fills an outline, header or not, in a script too; and nothing when it doesn't.
+    #[test]
+    fn an_opened_project_that_fills_an_outline_requires_it() {
+        let text = include_str!("../../../schema/fixtures/layout_extent_fill.rgis");
+        let mut project: Value = serde_json::from_str(text).unwrap();
+        project.as_object_mut().unwrap().remove("requires");
+        let on = project.to_string();
+        let mut off = project.clone();
+        let frame = &mut off["layouts"][0]["elements"][0]["kind"]["MapFrame"];
+        frame.as_object_mut().unwrap().remove("extent_fill");
+        frame["more_extents"][0].as_object_mut().unwrap().remove("fill");
+        let off = off.to_string();
+        let needs =
+            |id: &str, params: Value| model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&"layout-extent-fill");
+        for (text, wanted) in [(&on, true), (&off, false)] {
+            assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
+            let line = format!("project.openText {}", json!({"text": text}));
+            assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");
+        }
+    }
+
     /// `report.existingTemplate` imports a layout file as `layout.import` does, so a step of it
     /// requires what a `layout.import` of the same file does (#3226), by `text` or by `data`. Every
     /// `layout_*` fixture is walked, so a capability added with one and read for `layout.import`

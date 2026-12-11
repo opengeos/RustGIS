@@ -62,6 +62,24 @@ fn a_translucent_fill_keeps_its_alpha() {
     assert!((120..=136).contains(&a), "alpha {a}");
 }
 
+/// An outline with a gap (a point with no place on the Earth) is drawn, and encloses nothing.
+#[test]
+fn an_outline_with_a_gap_is_drawn_without_its_fill() {
+    let map = Map::new("overview");
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(0.0, 0.0), 1e8, 0.0, 0.0);
+    let view = View { width: 600.0, height: 400.0, pixels_per_point: 1.0, camera, sky: false };
+    let ring: Vec<_> = [Some((-20.0, -10.0)), Some((20.0, -10.0)), None, Some((20.0, 10.0)), Some((-20.0, 10.0))]
+        .into_iter()
+        .map(|p| p.map(|(lon, lat)| Coord::new(lon, lat)))
+        .collect();
+    let mut canvas = Canvas::new(600, 400).unwrap();
+    fill_outline(&mut canvas, &map, &view, &ring, false, Rgba::rgb(0, 0, 255));
+    outline_lonlat(&mut canvas, &map, &view, &ring, false, Rgba::rgb(255, 0, 0), 4.0);
+    let pm = canvas.into_pixmap();
+    assert_eq!(pm.pixel(300, 200).unwrap().alpha(), 0);
+    assert!(pm.pixels().iter().any(|p| p.red() == 255), "the outline is drawn");
+}
+
 /// Every fill goes under every outline: a later indicator's fill hides none drawn before it.
 #[test]
 fn a_later_fill_hides_no_earlier_outline() {
