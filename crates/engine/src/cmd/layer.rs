@@ -742,14 +742,16 @@ pub fn commands() -> Vec<C> {
                 }
                 _ => None,
             };
-            if let Some((name, (count, most))) = sampled {
+            if let Some((name, (count, most, part))) = sampled {
                 let read = match count {
                     Some(count) => format!("at most {most} of the layer's {count} features"),
                     None => format!("at most {most} features; the layer doesn't say how many it holds"),
                 };
+                // A database applies the part it can; the rest filters what it sends.
+                let what = if part { "the database applies part of the query, and the rest" } else { "the query" };
                 s.notify(
                     format!(
-                        "{name}: the query filters the features each view reads ({read}), a sample where a view holds more, so some matches may not show (Load All Features filters every one)"
+                        "{name}: {what} filters the features each view reads ({read}), a sample where a view holds more, so some matches may not show (Load All Features filters every one)"
                     ),
                     false,
                 );

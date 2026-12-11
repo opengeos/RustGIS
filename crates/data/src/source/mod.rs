@@ -31,6 +31,8 @@ pub mod myconn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mysql;
 pub mod parquet;
+#[cfg(not(target_arch = "wasm32"))]
+mod pg_where;
 pub mod pgconn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod postgis;
@@ -591,8 +593,23 @@ pub enum DrawRows<'a> {
     Ids(&'a [u64]),
 }
 
+/// A source that reads only the rows a definition query keeps ([`FeatureSource::narrowed`]).
+pub struct Narrowed {
+    pub source: Box<dyn FeatureSource>,
+    /// Whether it applies all of the query, so each row it reads matches and its counts
+    /// ([`Batch::matched`]) count matches. Otherwise it applies some of the query's AND-terms, and
+    /// the rows it reads still need the whole query.
+    pub all: bool,
+}
+
 /// A vector data source read in place.
 pub trait FeatureSource: Send + Sync {
+    /// This source reading only the rows `query` keeps, where it can apply (part of) it as it
+    /// reads, as a database does in its own query: `query` is a definition query parsed against
+    /// `fields`, the layer's. `None` when it can apply none of it. Reads nothing.
+    fn narrowed(&self, _query: &crate::query::Expr, _fields: &[Field]) -> Option<Narrowed> {
+        None
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].
