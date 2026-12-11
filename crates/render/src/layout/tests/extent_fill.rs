@@ -134,3 +134,28 @@ fn a_fill_hides_no_credit() {
     assert_eq!(pm.pixel(150, 100).unwrap().blue(), 255, "the frame is filled");
     assert!(pm.pixels().iter().any(|p| p.red() > 0), "the credit is drawn over the fill");
 }
+
+/// A ring round a pole is closed over the pole it goes round, however the outlined frame is turned:
+/// turned half a circle, its first corner is south of the equator while it holds the north pole.
+#[test]
+fn a_fill_round_a_pole_takes_the_pole_inside() {
+    let mut globe = Map::new("detail");
+    globe.set_projection(rustgis_map::Projection::from_code("globe").unwrap());
+    let side = 100.0 * 72.0 / 25.4;
+    let map = Map::new("overview");
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(0.0, 0.0), 3e8, 0.0, 0.0);
+    let view = View { width: 600.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+    for bearing in [0.0, 180.0] {
+        let of = rustgis_map::layout::frame_camera(&globe, Coord::new(0.0, 55.0), 1e8, bearing, 0.0);
+        let ring = frame_outline_lonlat(&globe, &of, side, side);
+        let mut canvas = Canvas::new(600, 600).unwrap();
+        fill_outline(&mut canvas, &map, &view, &ring, true, Rgba::rgb(0, 0, 255));
+        let pm = canvas.into_pixmap();
+        let filled = |lat| {
+            let (x, y) = camera.try_to_screen(map.to_map(Coord::new(0.0, lat)).unwrap(), 600.0, 600.0).unwrap();
+            pm.pixel(x as u32, y as u32).unwrap().blue() == 255
+        };
+        assert!(filled(55.0), "the frame's centre, bearing {bearing}");
+        assert!(!filled(-60.0), "the far south, bearing {bearing}");
+    }
+}

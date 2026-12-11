@@ -786,9 +786,10 @@ pub(super) fn fill_outline(pm: &mut Canvas, map: &Map, view: &View, ring: &[Opti
     } else {
         let RingTurn { shift, around_pole, .. } = ring_turn(map.to_lonlat(view.camera.center), ring, from_globe);
         closed.iter_mut().for_each(|c| c.x += shift);
-        // A ring round a pole runs a whole turn without closing: closed over the pole.
+        // A ring round a pole runs a whole turn without closing: closed over the pole. A frame's
+        // ring goes clockwise ([`frame_outline_lonlat`]), so westward round the north one.
         if around_pole && let (Some(&a), Some(&z)) = (closed.first(), closed.last()) {
-            let pole = if a.y < 0.0 { -90.0 } else { 90.0 };
+            let pole = if z.x < a.x { 90.0 } else { -90.0 };
             closed.extend([Coord::new(z.x, pole), Coord::new(a.x, pole), a]);
         }
         let mut polygon = Geometry::Polygon(vec![vec![closed]]);
