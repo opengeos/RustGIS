@@ -252,8 +252,10 @@ fn low_memory_lets_go_the_copy_and_clears_the_drawing_under_way_where_it_lands()
     let mut h = view(app());
     settle(&mut h);
     assert!(h.state().layout.worker.copy.is_some(), "kept after a drawing");
+    assert!(h.state().layout.worker.pictures_held, "the thread has drawn");
     h.state_mut().layout.release_memory();
     assert!(h.state().layout.worker.copy.is_none());
+    assert!(!h.state().layout.worker.pictures_held, "its decoded pictures are let go too");
     h.state_mut().layout.redraw();
     h.step();
     assert!(h.state().page_drawing());

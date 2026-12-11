@@ -92,12 +92,19 @@ impl Worker {
         if let Some(f) = &mut self.flight {
             f.trimmed = true;
         }
+        // The pictures the thread decoded are its own: the session's release doesn't reach them.
+        self.let_pictures_go();
     }
 
     /// Lets go the copy of the maps, and the pictures the thread has decoded once it is done with
     /// what it draws.
     pub(super) fn forget(&mut self) {
         self.copy = None;
+        self.let_pictures_go();
+    }
+
+    /// Asks the thread to forget the pictures it has decoded, once it has drawn.
+    fn let_pictures_go(&mut self) {
         if std::mem::take(&mut self.pictures_held)
             && let Some(jobs) = &self.jobs
         {
