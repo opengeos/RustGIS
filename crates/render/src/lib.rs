@@ -3288,6 +3288,14 @@ fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
 
 #[cfg(test)]
 thread_local! {
+    /// Rows the label loop projected one by one, and a stop to raise after that many (a test's view of it).
+    static PROJECTED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STOP_AFTER_PROJECTED: std::cell::RefCell<Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// The most candidates held when [`compact_label_candidates`] was called (a test's view of the peak).
     static PEAK_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -8213,6 +8221,7 @@ fn render_frame_attempt(
                 // into map units (not the layer's, scaled by its symbol size).
                 let reach_cull = ctx.cull.padded(0.0, offset_reach * ctx.view.pixels_per_point * map_per_px);
                 let skip_far_rows = shown.is_none() && !any_moved && locked_rounds.is_empty();
+                let mut since_look = 0usize;
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
                     if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
@@ -8229,6 +8238,26 @@ fn render_frame_attempt(
                     let g = if project_per_row {
                         match ds_ptr.features.row(row).and_then(|f| f.geometry()) {
                             Some(raw) => {
+                                // A large layer's projection looks for a stop every few thousand features
+                                // or vertices, as the drawing does.
+                                since_look += rustgis_map::lod::vertices(raw);
+                                if since_look >= cancel::EVERY_VERTICES || (row % cancel::EVERY == 0 && row > 0) {
+                                    since_look = 0;
+                                    if cancel::requested() {
+                                        return Ok(());
+                                    }
+                                }
+                                #[cfg(test)]
+                                {
+                                    PROJECTED_ROWS.set(PROJECTED_ROWS.get() + 1);
+                                    STOP_AFTER_PROJECTED.with(|s| {
+                                        if let Some((n, flag)) = &*s.borrow()
+                                            && PROJECTED_ROWS.get() >= *n
+                                        {
+                                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    });
+                                }
                                 exact = flat.project(raw);
                                 &exact
                             }
@@ -13778,6 +13807,45 @@ mod tests {
         assert_eq!(f.labels.len(), 1);
         let peak = PEAK_CANDIDATES.get();
         assert!((40_000..=40_001).contains(&peak), "the candidates were compacted as gathered, peak {peak}");
+    }
+
+    #[test]
+    fn a_stopped_frame_stops_projecting_polygons_for_their_labels() {
+        // Six polygons of 80,000 vertices (a display copy needs 200,000 in the layer): a stop raised
+        // after the second is seen before the fourth is projected, not after the last (#4178).
+        let mut d =
+            rustgis_data::Dataset::new("g", GeometryType::Polygon, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+        for i in 0..6 {
+            let n = 80_000;
+            let cx = 4.0 + f64::from(i) * 0.4;
+            let ring: Vec<Coord> = (0..=n)
+                .map(|k| {
+                    let a = (k % n) as f64 / n as f64 * std::f64::consts::TAU;
+                    Coord::new(cx + 0.1 * a.cos(), 3.0 + 0.1 * a.sin())
+                })
+                .collect();
+            d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![rustgis_data::Value::Text(format!("p{i}"))]);
+        }
+        let mut m = Map::new("t");
+        let id = m.add_dataset(d);
+        let l = m.layer_mut(id).unwrap();
+        l.labels.enabled = true;
+        l.labels.default.field = "name".into();
+        let camera = rustgis_map::Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(5.0, 3.0)), 1200.0);
+        m.camera = camera;
+        let view = View { width: 1200.0, height: 800.0, pixels_per_point: 1.0, camera, sky: false };
+        let projected = |stop: bool| {
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _guard = cancel::install(flag.clone());
+            PROJECTED_ROWS.set(0);
+            STOP_AFTER_PROJECTED.with(|s| *s.borrow_mut() = stop.then_some((2, flag)));
+            let _ = render_offscreen(&mut m.clone(), &view);
+            STOP_AFTER_PROJECTED.with(|s| *s.borrow_mut() = None);
+            PROJECTED_ROWS.get()
+        };
+        assert_eq!(projected(false), 6);
+        let stopped = projected(true);
+        assert!((2..=3).contains(&stopped), "{stopped} polygons projected after a stop");
     }
 
     #[test]
