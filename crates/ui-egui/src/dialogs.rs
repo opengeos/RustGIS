@@ -2990,6 +2990,10 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         ui.add(egui::TextEdit::singleline(&mut app.dialogs.b).hint_text("© OpenStreetMap contributors").desired_width(400.0))
             .labelled_by(input_label.id);
         ui.end_row();
+        // Not drawn zoomed out past it, such as a city's basemap from zoom 12 up (#4088).
+        let input_label = ui.label(tl!("Minimum zoom"));
+        ui.add(egui::TextEdit::singleline(&mut app.dialogs.d).hint_text("0").desired_width(60.0)).labelled_by(input_label.id);
+        ui.end_row();
         let input_label = ui.label(tl!("Maximum zoom"));
         ui.add(egui::TextEdit::singleline(&mut app.dialogs.c).hint_text(tl!("from the service")).desired_width(60.0))
             .labelled_by(input_label.id);
@@ -3008,6 +3012,9 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             if !v.trim().is_empty() {
                 p[key] = json!(v.trim());
             }
+        }
+        if let Some(z) = parse_number_field(&app.dialogs.d, "Minimum zoom")? {
+            p["minZoom"] = json!(z);
         }
         if let Some(z) = parse_number_field(&app.dialogs.c, "Maximum zoom")? {
             p["maxZoom"] = json!(z);
@@ -6008,6 +6015,33 @@ mod tests {
                 h.state().dialogs.error
             );
             assert!(h.state().session.map().tiles.is_empty(), "{bad_zoom}: invalid maxZoom must not add tiles");
+        }
+    }
+
+    /// Add Tile Layer's Minimum zoom reaches the layer, and one that isn't a number is said (#4088).
+    #[test]
+    fn add_tiles_takes_a_minimum_zoom() {
+        use egui_kittest::kittest::Queryable;
+
+        for (min, added) in [("12", true), ("twelve", false)] {
+            let mut app = RustGisApp::with_sample();
+            app.run("project.new", json!({})).unwrap();
+            app.run("ui.dialog", json!({"name": "addTiles"})).unwrap();
+            app.dialogs.text = "https://example.com/{z}/{x}/{y}.png".into();
+            app.dialogs.d = min.into();
+            app.dialogs.c = "16".into();
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            h.get_by_label("Add").click();
+            h.run_steps(3);
+            let ranges: Vec<_> = h.state().session.map().tiles.iter().map(|t| (t.min_zoom, t.max_zoom)).collect();
+            if added {
+                assert_eq!(ranges, [(12, 16)]);
+            } else {
+                assert!(ranges.is_empty(), "{ranges:?}");
+                let error = h.state().dialogs.error.clone().unwrap_or_default();
+                assert!(error.contains("Minimum zoom must be a number"), "{error}");
+            }
         }
     }
 
