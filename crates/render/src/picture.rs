@@ -695,19 +695,17 @@ thread_local! {
 /// `param(outline)` set from `fill` and `outline`, read within the same caps ([`north_drawn`]) and
 /// kept for the next frame. Why it isn't drawn when it can't be (`NotAnImage` for text that isn't an SVG).
 pub fn north_svg(text: &str, fill: rustgis_map::Rgba, outline: rustgis_map::Rgba) -> Result<Arc<Pixmap>, MarkerRefusal> {
+    // Refused before it is hashed or parsed, at the cap `marker_in` gives a base64 image.
+    if text.len().div_ceil(3) * 4 > rustgis_map::symbology::MAX_PICTURE_BYTES {
+        return Err(MarkerRefusal::TooManyBytes);
+    }
     let key: NorthKey = (content_id(text), [fill.r(), fill.g(), fill.b(), fill.a(), outline.r(), outline.g(), outline.b(), outline.a()]);
     if let Some(found) = NORTH_SVG.with(|kept| kept.borrow().get(&key).cloned()) {
         return found;
     }
-    let found = (|| {
-        // Refused before it is parsed, at the cap `marker_in` gives a base64 image.
-        if text.len().div_ceil(3) * 4 > rustgis_map::symbology::MAX_PICTURE_BYTES {
-            return Err(MarkerRefusal::TooManyBytes);
-        }
-        // shortcut: the outline's width is the marker default (0.8 pt of 24), not a setting, until a user asks.
-        let colours = SvgColours { fill, outline, outline_width: 0.8, size: 24.0 };
-        north_drawn(text, &colours).map(Arc::new)
-    })();
+    // shortcut: the outline's width is the marker default (0.8 pt of 24), not a setting, until a user asks.
+    let colours = SvgColours { fill, outline, outline_width: 0.8, size: 24.0 };
+    let found = north_drawn(text, &colours).map(Arc::new);
     NORTH_SVG.with(|kept| {
         let mut kept = kept.borrow_mut();
         // One goes, not all: a ninth colour must not make the other eight be read again each frame.

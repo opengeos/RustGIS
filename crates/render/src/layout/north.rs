@@ -137,6 +137,15 @@ mod svg_tests {
         assert_eq!(crate::picture::north_svg_kept(), 8);
     }
 
+    /// A text past the byte cap is refused before it is hashed or kept: a frame drawn again costs it nothing.
+    #[test]
+    fn an_oversized_svg_is_refused_before_it_is_hashed_or_kept() {
+        let big = "x".repeat(rustgis_map::symbology::MAX_PICTURE_BYTES);
+        let c = Rgba::rgb(1, 2, 3);
+        assert!(matches!(crate::picture::north_svg(&big, c, c), Err(crate::picture::MarkerRefusal::TooManyBytes)));
+        assert_eq!(crate::picture::north_svg_kept(), 0);
+    }
+
     /// What a project replaced lets go ([`crate::picture::forget_decoded`]) leaves no kept SVG.
     #[test]
     fn the_kept_svgs_are_let_go_with_the_decoded_pictures() {

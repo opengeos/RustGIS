@@ -252,6 +252,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     if let Ok(li) = index(s, p)
         && is_profile(s, li, id)
     {
+        // An svg is a north arrow's alone, even null.
+        if p.get("svg").is_some() {
+            return Err("only a north arrow takes an svg".into());
+        }
         // A scale bar's division (#3741), even null, is no profile's: refused, not ignored.
         if p.get("divisionValue").is_some() {
             return Err(ONLY_SCALE_BAR_DETAILS.into());
