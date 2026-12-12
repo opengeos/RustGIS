@@ -75,7 +75,7 @@ pub(super) fn turns_by_field(sym: Node) -> bool {
 /// [`read`] for a symbol that isn't a layer's (an annotation's, a layout item's): the shadows and
 /// glows of its layers' draw effects, which RustGIS draws only for a layer, are noted.
 pub(super) fn read_alone(sym: Node, layer: &str, report: &mut Report) -> Converted {
-    let c = read(sym, None, false, false, layer, report);
+    let c = convert(sym, None, false, false, false, layer, report);
     if !c.effects.is_empty() {
         report.skipped(layer, "drop shadows and outer glows of annotations' and layout items' symbols");
     }
@@ -85,10 +85,28 @@ pub(super) fn read_alone(sym: Node, layer: &str, report: &mut Report) -> Convert
 /// The note for the shadows and glows of a pattern fill's own symbol.
 const INNER_EFFECTS: &str = "drop shadows and outer glows of a pattern fill's lines or markers";
 
+/// The draw effects of symbol layers `layers` that aren't drawn: only the effects RustGIS has
+/// none of are said, not how the shadows and glows would be drawn.
+fn left_out<'a>(
+    layers: impl Iterator<Item = Node<'a, 'a>>,
+    reference: Option<f64>,
+    layer: &str,
+    report: &mut Report,
+) -> Vec<super::effects::Effects> {
+    let mut how = Report::default();
+    let effects = layers.filter_map(|l| super::effects::read(l, reference, layer, &mut how)).collect();
+    for n in how.notes.iter().filter(|n| n.kind == NoteKind::Skipped) {
+        for _ in 0..n.count.max(1) {
+            report.skipped(layer, n.text.clone());
+        }
+    }
+    effects
+}
+
 /// [`read`] for the symbol inside a pattern fill (its hatch lines, its markers): the shadows and
 /// glows of its layers' draw effects, which RustGIS draws only under a whole layer, are noted.
 fn read_inner(sym: Node, reference: Option<f64>, layer: &str, report: &mut Report) -> Converted {
-    let c = read(sym, reference, false, false, layer, report);
+    let c = convert(sym, reference, false, false, false, layer, report);
     if !c.effects.is_empty() {
         report.skipped(layer, INNER_EFFECTS);
     }
@@ -100,6 +118,12 @@ fn read_inner(sym: Node, reference: Option<f64>, layer: &str, report: &mut Repor
 /// doesn't is drawn as a mark that keeps still. `levels`: the renderer draws in symbol levels, so
 /// a marker layer's pass is its mark's level (QGIS ignores passes otherwise).
 pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool, layer: &str, report: &mut Report) -> Converted {
+    convert(sym, reference, turned, levels, true, layer, report)
+}
+
+/// [`read`], its draw effects' shadows and glows drawn (`drawn`) or left out: then how they would
+/// be drawn isn't said, only the effects RustGIS has none of.
+fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn: bool, layer: &str, report: &mut Report) -> Converted {
     // Noted once for the symbol, whichever of its opacities (its own, an image layer's, a marker
     // line's) is see-through.
     let seen = report.noted(layer, NoteKind::Approximated, SEE_THROUGH_IMAGES);
@@ -174,7 +198,11 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
     if marks && by.size.is_some() && sized_layers < layers.len() {
         report.approximated(layer, "the layers of a marker sized by expression, all scaled with its size");
     }
-    let effects: Vec<_> = layers.iter().filter_map(|(l, _)| super::effects::read(*l, reference, layer, report)).collect();
+    let effects: Vec<_> = if drawn {
+        layers.iter().filter_map(|(l, _)| super::effects::read(*l, reference, layer, report)).collect()
+    } else {
+        left_out(layers.iter().map(|(l, _)| *l), reference, layer, report)
+    };
     let mut out = match sym.attribute("type") {
         Some("fill") => fill(&layers, reference, levels, layer, report),
         Some("line") => line(&layers, reference, levels, layer, report),
@@ -571,11 +599,11 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
             class @ ("SVGFill" | "RasterFill" | "RandomMarkerFill") => {
                 // The pattern's own symbol's colour, as a tint over what's below (its other notes
                 // don't apply: only its colour is taken; its shadows and glows are said).
-                let sub = l
-                    .children()
-                    .find(|c| c.has_tag_name("symbol"))
-                    .map(|s| read(s, reference, false, false, layer, &mut Report::default()));
-                if sub.as_ref().is_some_and(|s| !s.effects.is_empty()) {
+                let inner = l.children().find(|c| c.has_tag_name("symbol"));
+                let sub = inner.map(|s| read(s, reference, false, false, layer, &mut Report::default()));
+                let on =
+                    inner.into_iter().flat_map(|s| s.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")));
+                if !left_out(on, reference, layer, report).is_empty() {
                     report.skipped(layer, INNER_EFFECTS);
                 }
                 let c = sub.map(|s| if s.symbol.stroke.a() > 0 && s.symbol.fill.a() == 0 { s.symbol.stroke } else { s.symbol.fill });

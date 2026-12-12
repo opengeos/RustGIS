@@ -996,8 +996,17 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
     assert!(matches!(s.renderer, Some(Renderer::Single(_))), "{:?} {:?}", s.renderer, texts(&report));
     assert_eq!((s.shadow, s.glow), (Some(None), Some(None)));
 
-    // An SVG fill's own symbol, read for its colour only: its shadow is said, a plain one says
-    // nothing.
+    // An SVG fill's own symbol, read for its colour only: a blur, which RustGIS has none of, is
+    // said.
+    let blur = stack(&format!(r#"<effect type="blur">{on}</effect>"#));
+    let svg = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1"><layer class="SVGFill" enabled="1"><Option type="Map"/>
+        <symbol type="line" name="@0@0" alpha="1"><layer class="SimpleLine" enabled="1"><Option type="Map"/>{blur}</layer></symbol></layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    read_style(&svg, "polygons", &mut report).unwrap();
+    assert!(texts(&report).iter().any(|t| t.contains("draw effects RustGIS hasn't: blurs")), "{:?}", texts(&report));
+    // Its shadow is said too, a plain one says nothing.
     for (fx, said) in [(shadow.as_str(), true), ("", false)] {
         let svg = format!(
             r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1"><layer class="SVGFill" enabled="1"><Option type="Map"/>
@@ -1010,7 +1019,8 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
 
     // A symbol of its own, as an annotation's or a layout item's: its shadow is said, a plain one
     // says nothing.
-    for (fx, said) in [(shadow.as_str(), true), ("", false)] {
+    let bare = format!(r#"<effect type="dropShadow">{on}</effect>"#);
+    for (fx, said) in [(shadow.as_str(), true), (bare.as_str(), true), ("", false)] {
         let xml = format!(
             r#"<symbol type="fill" name="0" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/>{fx}</layer></symbol>"#
         );
@@ -1018,6 +1028,8 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
         let mut report = Report::default();
         symbol::read_alone(doc.root_element(), "Notes", &mut report);
         assert_eq!(texts(&report).iter().any(|t| t.contains("drop shadows and outer glows of annotations")), said, "{:?}", texts(&report));
+        // How it would be drawn isn't said of one left out.
+        assert!(!texts(&report).iter().any(|t| t.contains("drawn with them") || t.contains("drawn under them")), "{:?}", texts(&report));
     }
 }
 
