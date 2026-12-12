@@ -903,8 +903,8 @@ fn drop_shadows_and_outer_glows_carry_over_as_the_layers() {
 }
 
 /// A shadow and a glow are each the outermost one QGIS gives: a glow alone on a wrapper renderer
-/// or on the renderer leaves the shadow inside it, or a symbol layer's, the layer's (#4358
-/// review). An annotation's or a layout item's symbol says its shadow is left out.
+/// or on the renderer leaves the shadow inside it, or a symbol layer's, the layer's. An
+/// annotation's or a layout item's symbol says its shadow is left out.
 #[test]
 fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
     let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
@@ -924,6 +924,25 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
     let s = read_style(&qml, "points", &mut report).unwrap();
     assert!(s.shadow.flatten().is_some() && s.glow.flatten().is_some(), "{:?} {:?}", s.shadow, s.glow);
     assert!(!texts(&report).iter().any(|t| t.contains("left out") && t.contains("glow")), "{:?}", texts(&report));
+    // The cluster's own symbol (RustGIS draws its own circle): its shadow is said, coded; one without
+    // effects says nothing.
+    for (fx, said) in [(shadow.as_str(), true), ("", false)] {
+        let centre = format!(
+            r#"<symbol type="marker" name="centerSymbol" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map"/>{fx}</layer></symbol>"#
+        );
+        let qml = format!(r#"<qgis version="4.4.0"><renderer-v2 type="pointCluster" tolerance="3">{inner}{centre}</renderer-v2></qgis>"#);
+        let mut report = Report::default();
+        read_style(&qml, "points", &mut report).unwrap();
+        let coded = report.notes.iter().any(|n| {
+            n.text.contains("point cluster renderer's own symbol") && n.loss == Some(rustgis_data::loss::LossCode::DroppedStyleEffect)
+        });
+        assert_eq!(coded, said, "{:?}", report.notes);
+        // Where the clusters don't go on (a layer that isn't of points), it is taken back.
+        let mut report = Report::default();
+        let s = read_style(&qml, "points", &mut report).unwrap();
+        s.not_grouped("points", &mut report);
+        assert!(!report.notes.iter().any(|n| n.text.contains("renderer's own symbol")), "{:?}", report.notes);
+    }
     // The renderer's glow and a symbol layer's shadow: both, the shadow under the whole layer.
     let qml = format!(
         r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{glow}{}</renderer-v2></qgis>"#,
@@ -956,8 +975,7 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
     assert!(texts(&report).iter().any(|t| t.contains("besides the layer's own")), "{:?}", texts(&report));
 
     // A renderer's effect saved on its own (no stack, no `enabled` attribute) is read; its blur from
-    // before blurs had a unit is pixels, which QGIS reads as millimetres times 0.2645 (#4358
-    // review).
+    // before blurs had a unit is pixels, which QGIS reads as millimetres times 0.2645.
     let lone = r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blur_level" value="10"/></Option></effect>"#;
     let qml = format!(
         r#"<qgis version="2.18.0"><renderer-v2 type="singleSymbol">{lone}{}</renderer-v2></qgis>"#,
@@ -1043,7 +1061,7 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
     );
 
     // A shadow drawn Normal is said (RustGIS multiplies), its own Multiply isn't; an offset in map
-    // units is said with the effects' code (#4358 review).
+    // units is said with the effects' code.
     for (mode, said) in [("0", true), ("13", false)] {
         let fx = stack(&format!(
             r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="{mode}"/><Option name="offset_unit" value="MapUnit"/></Option></effect>"#

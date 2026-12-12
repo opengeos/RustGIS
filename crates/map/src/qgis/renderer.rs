@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use roxmltree::Node;
+use rustgis_data::loss::LossCode;
 
 use super::symbol::{self, Converted};
 use super::{NoteKind, QGIS_SCALE, Report, Style, child, expr, two_places};
@@ -183,7 +184,7 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
             report.lost(
                 layer,
                 NoteKind::Approximated,
-                rustgis_data::loss::LossCode::ApproximatedLevels,
+                LossCode::ApproximatedLevels,
                 format!("polygon outlines at different symbol levels in its classes, all drawn at level {l}"),
             );
         }
@@ -457,8 +458,8 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
     let mut note = |kind: NoteKind, text: String| notes.push((kind, text));
     // One inside it gives way, its notes with it.
     if style.cluster.is_some() || style.displacement.is_some() {
-        for (k, t) in std::mem::take(&mut style.grouping_notes) {
-            report.forget(layer, k, &t);
+        for (k, loss, t) in std::mem::take(&mut style.grouping_notes) {
+            report.forget_coded(layer, k, loss, &t);
         }
         let inner = if style.cluster.is_some() { "point cluster" } else { "point displacement" };
         note(NoteKind::Skipped, format!("the {inner} renderer inside its {what} renderer (RustGIS draws one of them: the outer)"));
@@ -466,6 +467,24 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
     }
     let distance = grouping_distance(r, what, &mut note);
     let centre = child(r, "symbol");
+    // RustGIS draws the centre in its own way: the symbol's shadows and glows are left out, said
+    // (coded) with the other grouping notes, so they go where the grouping does.
+    let mut fx = Report::default();
+    if let Some(sym) = centre
+        && !super::symbol::left_out(marker_layers(sym).0.into_iter(), None, layer, &mut fx).is_empty()
+    {
+        super::effects::dropped(&mut fx, layer, format!("drop shadows and outer glows of a {what} renderer's own symbol"));
+    }
+    let mut coded: Vec<(NoteKind, Option<LossCode>, String)> = Vec::new();
+    for n in fx.notes {
+        for _ in 0..n.count.max(1) {
+            match n.loss {
+                Some(code) => report.lost(layer, n.kind, code, n.text.clone()),
+                None => report.note(layer, n.kind, n.text.clone()),
+            }
+            coded.push((n.kind, n.loss, n.text.clone()));
+        }
+    }
     if cluster {
         let mut c = Cluster { distance, ..Cluster::default() };
         match centre {
@@ -532,7 +551,7 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
     for (kind, text) in &notes {
         report.note(layer, *kind, text.clone());
     }
-    style.grouping_notes.extend(notes);
+    style.grouping_notes.extend(notes.into_iter().map(|(k, t)| (k, None, t)).chain(coded));
 }
 
 /// A point cluster or displacement renderer's distance (`tolerance` in its `toleranceUnit`) in

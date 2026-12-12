@@ -230,7 +230,12 @@ impl Report {
     /// Found among the notes themselves, not the index, so a note renamed for the layer it went on
     /// (a style read beside a file under the file's name) is found too.
     fn forget(&mut self, layer: &str, kind: NoteKind, text: &str) {
-        let Some(at) = self.notes.iter().position(|n| n.layer == layer && n.kind == kind && n.loss.is_none() && n.text == text) else {
+        self.forget_coded(layer, kind, None, text);
+    }
+
+    /// [`Self::forget`] for a note said with the loss code `loss` (`None`: a plain one).
+    fn forget_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: &str) {
+        let Some(at) = self.notes.iter().position(|n| n.layer == layer && n.kind == kind && n.loss == loss && n.text == text) else {
             return;
         };
         if let Some(note) = self.notes.get_mut(at)
@@ -322,7 +327,7 @@ pub struct Style {
     /// What the clusters or displacement draw otherwise than QGIS, noted where they were read and
     /// taken back where the layer they go on draws neither ([`Style::not_grouped`]). Import
     /// metadata only.
-    pub grouping_notes: Vec<(NoteKind, String)>,
+    pub grouping_notes: Vec<(NoteKind, Option<LossCode>, String)>,
     /// Its diagram: a pie or bar chart on each feature.
     pub diagram: Option<crate::DiagramSettings>,
     /// The scaled diagram's original classification, for checking once the destination fields
@@ -956,8 +961,8 @@ impl Style {
     /// For a layer this style's clusters or displacement didn't go on (a raster, tiles, a layer
     /// that isn't of points, one left out): takes back the notes on how they are drawn.
     pub fn not_grouped(&self, name: &str, report: &mut Report) {
-        for (kind, t) in &self.grouping_notes {
-            report.forget(name, *kind, t);
+        for (kind, loss, t) in &self.grouping_notes {
+            report.forget_coded(name, *kind, *loss, t);
         }
     }
 

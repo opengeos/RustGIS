@@ -87,7 +87,7 @@ const INNER_EFFECTS: &str = "drop shadows and outer glows of a pattern fill's li
 
 /// The draw effects of symbol layers `layers` that aren't drawn: only the effects RustGIS has
 /// none of are said, not how the shadows and glows would be drawn.
-fn left_out<'a>(
+pub(super) fn left_out<'a>(
     layers: impl Iterator<Item = Node<'a, 'a>>,
     reference: Option<f64>,
     layer: &str,

@@ -341,7 +341,7 @@ Symbol layers of an imported style past the most a layer holds were left out: a 
 
 ### `dropped.style-effect` { #dropped.style-effect }
 
-Draw effects of an imported style were left out: the drop shadows and outer glows of annotations', layout items', marker lines' markers and pattern fills' own symbols, a group's draw effects where its layers are drawn as one, a second shadow or glow where one is already read (in one effect stack, a renderer inside another, or symbol layers beside the renderer's), shadows and glows that only change the next effect (QGIS's modifier draw mode), and effects RustGIS has none of (inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack and the like).
+Draw effects of an imported style were left out: the drop shadows and outer glows of annotations', layout items', marker lines' markers, pattern fills', point clusters' and point displacements' own symbols, a group's draw effects where its layers are drawn as one, a second shadow or glow where one is already read (in one effect stack, a renderer inside another, or symbol layers beside the renderer's), shadows and glows that only change the next effect (QGIS's modifier draw mode), and effects RustGIS has none of (inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack and the like).
 
 **Where you see it:** importing a QGIS project or style with draw effects (`.qgs`, `.qgz`, `.qml`).
 

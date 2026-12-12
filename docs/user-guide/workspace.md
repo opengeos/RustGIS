@@ -448,7 +448,8 @@ Each layer keeps its look:
   in a layer's symbols take the first, and ones besides the renderer's are left out, each noted.
   A renderer drawn with its first class or rule's symbol (its ranges or rules by an expression
   RustGIS can't class by) takes only that symbol's. An annotation's or a layout item's shadow or
-  glow is left out, noted, as are those of a pattern fill's lines and markers. A glow coloured by
+  glow is left out, noted, as are those of a pattern fill's lines and markers and of a point
+  cluster's or displacement's own symbol (RustGIS draws the centre its own way). A glow coloured by
   a ramp takes its first colour, a shadow or glow over the symbols is drawn under them, one drawn
   without them (no Source effect with it) is drawn with them, and a blending mode other than
   QGIS's default is drawn as RustGIS blends, each noted. Inner shadows and glows, blurs, colour
