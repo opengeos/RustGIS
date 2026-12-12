@@ -1224,6 +1224,12 @@ mod tests {
         assert!(app.session.map().layers.is_empty());
         assert!(app.run("layer.addDatabase", json!({"database": "mysql://u@127.0.0.1:1/gis"})).is_err());
         assert!(app.reads.job.is_none());
+        // A read whose thread can't start isn't made on the frame instead: refused, to retry,
+        // without connecting (nothing listens there, so connecting would say so).
+        app.reads.fail_spawn = true;
+        let e = app.run("layer.addDatabase", json!({"database": "postgresql://u@127.0.0.1:1/gis"})).unwrap_err();
+        assert!(e.contains("worker could not start") && app.reads.job.is_none(), "{e}");
+        assert!(app.session.map().layers.is_empty());
     }
 
     #[test]

@@ -48,7 +48,7 @@ pub fn commands() -> Vec<C> {
                 r#"{"sql": "one DuckDB SELECT; DuckDB Spatial's ST_ functions, read_parquet('…'), web addresses", "name"?: string, "database"?: "a .duckdb file or a PostgreSQL connection (postgres:host=… dbname=…) whose tables the query names", "password"?: "the connection's, kept for this session only", "crs"?: "EPSG:… of a geometry that doesn't say", "stream"?: bool, "ran"?: "a result the app ran (the SQL pane)"}"#,
             ),
         C::new("layer.addDatabase", "Add Data From Database", "Home › Add › Add Data", add_database).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
-            .read_ahead("Add Data From Database", false, add_database_ahead)
+            .read_ahead("Add Data From Database", true, add_database_ahead)
             .params(
             r#"{"database": "postgres:host=… dbname=… user=… (or a postgresql:// address; PostGIS tables are read live), a mysql://user@host:port/database address (MySQL or MariaDB, read live; mariadb:// too), an mssql://user@host:1433/database address (SQL Server or Azure SQL, read live; ?encrypt=strict|false, ?trust-server-certificate=true for a self-signed certificate, ?instance=NAME; on Windows DOMAIN\\user or no user signs in with Windows), or a .duckdb file", "password"?: "kept for this session only, never saved", "layer"?: "a table, as table or schema.table (table:column for one of several geometry columns; default: every table with a geometry column). On a SQL Server enterprise geodatabase, a feature class by name, alias-less short name, schema.table or Pro's db.schema.table, and a registered non-spatial table becomes a standalone table; without layer every class is added and registered tables are not", "crs"?: "EPSG:… of a geometry that doesn't say", "name"?: string, "stream"?: bool}"#,
         ),
@@ -4727,6 +4727,15 @@ fn database_key(p: &Value) -> String {
     format!("database:{}", json!([ps(p, "database"), ps(p, "layer"), ps(p, "crs")]))
 }
 
+/// Whether the app runs `layer.addDatabase` with `p` on its read queue: a PostGIS database is
+/// connected to and its tables probed there ([`add_database_ahead`]), others where it runs. Only
+/// the address is read: nothing is remembered before the command is let run.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn reads_database_ahead(p: &Value) -> bool {
+    let Some(d) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()) else { return false };
+    matches!(rustgis_data::source::duckdb::Database::parse(d), rustgis_data::source::duckdb::Database::Postgres(_))
+}
+
 /// What `layer.addDatabase` reads of a PostGIS database, made by the desktop app on a thread of
 /// its own: connecting, listing its tables and probing each (its geometry types, SRID, extent,
 /// count and columns), several tables at once; a database of many tables over a slow link held
@@ -4734,24 +4743,23 @@ fn database_key(p: &Value) -> String {
 /// databases, and a script or the command line, read where the command runs. Cancel is looked
 /// at after connecting, after listing and between tables; connecting (its timeout, 10 seconds
 /// unless the connection says) and listing (one statement, within the statement timeout) are
-/// single steps without a check.
-/// Whether the app runs `layer.addDatabase` with `p` on its read queue: a PostGIS database is
-/// connected to and its tables probed there ([`add_database_ahead`]), others where it runs.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn reads_database_ahead(p: &Value) -> bool {
-    matches!(database_param(p), Some(rustgis_data::source::duckdb::Database::Postgres(_)))
-}
-
+/// single steps without a check. It connects with the password this add was given (kept with
+/// the read, as another add of the database may be queued behind it), which the command then
+/// remembers for the session as it lands.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_database_ahead(_: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     use rustgis_data::source::duckdb::Database;
-    let Some(db @ Database::Postgres(_)) = database_param(p) else { return Ok(super::reads::Preparation::default()) };
+    let Some(db @ Database::Postgres(_)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(Database::parse) else {
+        return Ok(super::reads::Preparation::default());
+    };
+    let password = ps(p, "password").filter(|pw| !pw.is_empty()).map(str::to_string);
     let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
     let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedDatabase {
         let label = db.short();
         let err = |e: rustgis_data::DataError| format!("{label}: {e}");
-        let live = LiveDb::connect(&db).ok_or_else(|| format!("{label}: not a database read live"))?.map_err(err)?;
+        let Database::Postgres(dsn) = &db else { return Err(format!("{label}: not a database read live")) };
+        let live = LiveDb::Postgis(rustgis_data::source::postgis::connect_given(dsn, password.as_deref()).map_err(err)?);
         rustgis_data::progress::check().map_err(err)?;
         let tables = list_live(&live, wanted.as_deref()).map_err(err)?;
         rustgis_data::progress::check().map_err(err)?;
