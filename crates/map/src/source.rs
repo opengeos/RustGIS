@@ -715,6 +715,8 @@ fn open_postgis(pg: &PostgisOrigin) -> rustgis_data::Result<Box<dyn FeatureSourc
             )));
         };
         let conn = postgis::connect(&dsn, false).map_err(database_open_error)?;
+        // A source let go while it connected stops here, before reading its table.
+        rustgis_data::progress::check()?;
         let table = postgis::find_table(&conn, &pg.table)?;
         Ok(Box::new(postgis::PostgisSource::open(conn, table, pg.family, pg.crs.as_deref())?))
     }
@@ -738,6 +740,8 @@ fn open_mysql(my: &MysqlOrigin) -> rustgis_data::Result<Box<dyn FeatureSource>> 
             )));
         };
         let conn = mysql::connect(&address, false).map_err(database_open_error)?;
+        // A source let go while it connected stops here, before reading its table.
+        rustgis_data::progress::check()?;
         let table = mysql::find_table(&conn, &my.table)?;
         Ok(Box::new(mysql::MysqlSource::open(conn, table, my.family, my.crs.as_deref())?))
     }
@@ -761,6 +765,8 @@ fn open_sqlserver(ms: &SqlServerOrigin) -> rustgis_data::Result<Box<dyn FeatureS
             )));
         };
         let conn = sqlserver::connect(&address, false).map_err(database_open_error)?;
+        // A source let go while it connected stops here, before reading its table.
+        rustgis_data::progress::check()?;
         let table = sqlserver::find_table(&conn, &ms.table)?;
         Ok(Box::new(sqlserver::SqlServerSource::open(conn, table, ms.family, ms.crs.as_deref())?))
     }
@@ -858,7 +864,8 @@ type LocalWork = Box<dyn FnOnce() -> rustgis_data::Result<Box<dyn FeatureSource>
 /// A source's open waiting to run off the frame: its result lands in the source's slot, which
 /// it doesn't keep alive. Once every copy of the source is let go (a layer removed, a project
 /// replaced for good), its Cancel says so ([`OpeningProgress`]): one not started yet doesn't
-/// start, and one connecting stops once it has connected (connecting has no check of its own).
+/// start, and one connecting stops once it has connected, before reading its table (connecting
+/// has no check of its own).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LocalOpen {
     land: Weak<OpeningState>,
@@ -919,12 +926,12 @@ impl LocalOpen {
 }
 
 /// Opens the databases' layers off the frame ([`SourceLayer::defer_database_open`]), each
-/// database's opens together: the databases side by side on the threads there are, and within
-/// one, the first open alone, so a server that refuses the login is asked once and the others
-/// land refused without sending it again; then the rest side by side, as many as the server's
-/// shared clients ([`rustgis_data::source::postgis::read_clients`]: the thread count, at most the
-/// pool's limit, as more would only wait for a client). Each looks at its own Cancel. A thread the
-/// system refuses lands every open as an error.
+/// database's opens together, on at most the threads there are in all: the databases side by
+/// side, each with its share of the threads. Within one, the first open runs alone, so a server
+/// that refuses the login is asked once and the others land refused without sending it again;
+/// then the rest side by side on its share, at most the server's shared clients
+/// ([`rustgis_data::source::postgis::read_clients`]), as more would only wait for a client. Each
+/// looks at its own Cancel. A thread the system refuses lands every open as an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_databases(databases: Vec<Vec<LocalOpen>>) {
     if databases.iter().all(Vec::is_empty) {
@@ -937,7 +944,10 @@ pub fn open_databases(databases: Vec<Vec<LocalOpen>>) {
         move || {
             let _diagnostics = capture.enter();
             let databases = waiting.lock().ok().and_then(|mut w| w.take()).unwrap_or_default();
-            side_by_side(databases, usize::MAX, &capture, run_together);
+            // One budget for both levels: each database's share of the threads.
+            let side = rustgis_data::threads::for_items(databases.len()).max(1);
+            let share = (rustgis_data::threads::max() / side).clamp(1, rustgis_data::source::postgis::read_clients());
+            side_by_side(databases, side, &capture, |opens, capture| run_together(opens, share, capture));
             wake();
         }
     };
@@ -983,8 +993,9 @@ fn side_by_side<T: Send>(
     });
 }
 
+/// Runs one database's opens on up to `share` threads, this one among them.
 #[cfg(not(target_arch = "wasm32"))]
-fn run_together(opens: Vec<LocalOpen>, capture: &rustgis_data::diagnostics::Capture) {
+fn run_together(opens: Vec<LocalOpen>, share: usize, capture: &rustgis_data::diagnostics::Capture) {
     let mut opens = opens.into_iter();
     let Some(first) = opens.next() else { return };
     let refused = {
@@ -1002,9 +1013,7 @@ fn run_together(opens: Vec<LocalOpen>, capture: &rustgis_data::diagnostics::Capt
         }
         return;
     }
-    // The pool's limit, not a thread count of its own: what `read_clients` gives is the thread
-    // count already, at most the clients a server's reads share.
-    side_by_side(rest, rustgis_data::source::postgis::read_clients(), capture, |open, _| {
+    side_by_side(rest, share, capture, |open, _| {
         open.run();
         wake();
     });

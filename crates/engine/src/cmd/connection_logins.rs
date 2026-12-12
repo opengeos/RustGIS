@@ -81,6 +81,16 @@ pub(crate) struct OpeningDatabase {
     /// Its layers' opens ([`rustgis_map::source::SourceLayer::deferred_open`]), sorted: they tell
     /// the layers apart wherever they moved (a map removed or moved, a layer moved to another).
     opens: Vec<u64>,
+    /// Given back with its project after a replacement rolled back ([`given_back`]): an open the
+    /// replacement stopped waits for a Log In rather than failing.
+    given_back: bool,
+}
+
+/// Marks the databases of a project given back after its replacement rolled back: their opens
+/// may have stopped while the replacement was in.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn given_back(opening: &mut [OpeningDatabase]) {
+    opening.iter_mut().for_each(|o| o.given_back = true);
 }
 
 /// The saved connection a database's layers opened with.
@@ -131,7 +141,7 @@ fn open_deferred(s: &mut Session, still: rustgis_data::source::remote::Still) {
             Some(o) => o.opens = opens,
             None => {
                 let activation = s.database_logins.activation(&key.1);
-                s.opening_databases.push(OpeningDatabase { key, login: None, activation, opens });
+                s.opening_databases.push(OpeningDatabase { key, login: None, activation, opens, given_back: false });
             }
         }
     }
@@ -166,6 +176,11 @@ pub(crate) fn notice_landed(s: &mut Session) {
         let o = s.opening_databases.remove(i);
         let mut result = super::Reopened::default();
         let mut first_error = None;
+        // Those refused their login, and the first error of the others.
+        let (mut refused, mut first_other) = (0, None);
+        // Those the replacement stopped, in a project given back.
+        let mut stopped = 0;
+        let stop = rustgis_data::DataError::Cancelled.to_string();
         // Each open counted once, though every copy of its layer (a map duplicated as it
         // opened) takes what landed.
         let mut counted = std::collections::HashSet::new();
@@ -176,6 +191,13 @@ pub(crate) fn notice_landed(s: &mut Session) {
             if l.source.as_ref().is_some_and(|src| !src.is_open() && src.is_pending()) {
                 let _ = l.open_saved_source();
             }
+            if o.given_back
+                && let Some(src) = l.source.as_mut().filter(|src| src.error.as_deref() == Some(stop.as_str()))
+            {
+                src.require_reconnect();
+                stopped += usize::from(counted.insert(open));
+                continue;
+            }
             let Some(src) = l.source.as_ref() else { continue };
             if !counted.insert(open) {
                 continue;
@@ -185,14 +207,26 @@ pub(crate) fn notice_landed(s: &mut Session) {
             } else {
                 result.failed += 1;
                 result.refused |= src.login;
+                refused += usize::from(src.login);
                 if let Some(e) = &src.error {
                     first_error.get_or_insert_with(|| e.clone());
+                    if !src.login {
+                        first_other.get_or_insert_with(|| e.clone());
+                    }
                 }
             }
         }
         // Those away (removed, held by Undo) are said without: one back later waits for a Log In
         // ([`came_back`]).
-        s.missed_opens.extend(o.opens.iter().filter(|open| !counted.contains(open)));
+        s.missed_opens.extend(o.opens.iter().copied().filter(|open| !counted.contains(open)));
+        if stopped > 0 {
+            s.notify(
+                format!(
+                    "{stopped} layer(s) stopped opening while another project replaced theirs, until that was undone: right-click the connection in Data Sources › Connections, or one of the layers, and choose Log In… to open them again"
+                ),
+                false,
+            );
+        }
         if result.refused && s.database_logins.activation(&o.key.1) != o.activation {
             // A login given while they opened wasn't tried on them (`connection.login` passes
             // over layers still opening), and the refusal of the one they opened with doesn't
@@ -201,11 +235,18 @@ pub(crate) fn notice_landed(s: &mut Session) {
                 o.login.as_ref().map_or_else(|| "their connection".to_string(), |w| format!("the connection '{}'", w.connection.name));
             s.notify(
                 format!(
-                    "{} layer(s) were refused the login they opened with, before the login given to {name} since: right-click the connection in Data Sources › Connections, or one of the layers, and choose Log In… to open them with it",
-                    result.failed
+                    "{refused} layer(s) were refused the login they opened with, before the login given to {name} since: right-click the connection in Data Sources › Connections, or one of the layers, and choose Log In… to open them with it"
                 ),
                 true,
             );
+            // What failed for another reason is said as a reopen says it.
+            let others = result.failed - refused;
+            if others > 0 {
+                s.notify(
+                    format!("{others} other layer(s) of the database still can't be read: {}", first_other.as_deref().unwrap_or("")),
+                    true,
+                );
+            }
             continue;
         }
         match o.login {
@@ -327,6 +368,7 @@ fn resolve(s: &mut Session, only: Option<&[(&'static str, String)]>, defer: bool
                         login: Some(OpenedWith { connection: c.clone(), saved, session: !saved }),
                         activation,
                         opens: Vec::new(),
+                        given_back: false,
                     });
                 } else {
                     super::reopen(s, &c, saved, !saved, super::ReopenMode::Automatic);

@@ -3342,6 +3342,7 @@ impl Session {
             self.landed_pages = landed_pages;
             // The replacement's opens are its own; one it was yet to start goes with it.
             self.opening_databases = opening_databases;
+            cmd::connections::given_back(&mut self.opening_databases);
             self.deferred_databases = None;
         }
         (self.trend_results, self.raster_results, self.raster_runs) = (trend_results, raster_results, raster_runs);
@@ -4628,11 +4629,13 @@ impl Session {
     /// front end setting up how the project starts): what [`PutAside`] holds, dropped.
     pub fn clear_history(&mut self) {
         let replaced = self.take_project_state();
-        // The layers still opening are the project's own, which stays.
+        // The layers still opening are the project's own, which stays. No copy of a layer whose
+        // open was said without it can come back now: the history holding them is gone.
         #[cfg(not(target_arch = "wasm32"))]
         let replaced = {
             let mut replaced = replaced;
             self.opening_databases = std::mem::take(&mut replaced.opening_databases);
+            self.missed_opens.clear();
             replaced
         };
         self.say_dropped_downloads(&replaced.file_outputs, "as another project replaced theirs first");

@@ -429,7 +429,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
                 super::connections::restore_active(s);
                 return Err(error);
             }
-            let still = s.replacement_point_cloud_still();
+            let still = s.replacement_still();
             (clouds.then(|| still.clone()), databases.then_some(still))
         } else {
             (None, None)
@@ -831,7 +831,7 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
     })
 }
 
-/// A saved database layer a window opens off the frame ([`rustgis_map::source::open_together`]).
+/// A saved database layer a window opens off the frame ([`rustgis_map::source::open_databases`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn database_needs_open(layer: &rustgis_map::Layer) -> bool {
     layer.source.as_ref().is_some_and(|src| src.reopens_database() && !src.is_open() && !src.is_pending() && src.error.is_none())

@@ -24,7 +24,7 @@ mod token;
 #[cfg(not(target_arch = "wasm32"))]
 use logins::request_password;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use logins::{OpeningDatabase, came_back, notice_landed};
+pub(crate) use logins::{OpeningDatabase, came_back, given_back, notice_landed};
 pub(crate) use logins::{clear_active, resolve_keys, resolve_project, restore_active};
 #[path = "connection_use.rs"]
 mod connection_use;
