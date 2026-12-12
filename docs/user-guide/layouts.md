@@ -974,7 +974,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   with the loss code [`dropped.off-page`](loss-codes.md#dropped.off-page), which `--strict`
   refuses.
 - **Text** and **Dynamic Text**: `{date}`, `{time}`, `{scale}`, `{map}`, `{crs}`, `{page}`,
-  `{pages}`, `{pageName}` and `{layout}` fill in when the page is drawn; the Format pane's
+  `{pages}`, `{pageName}` and `{layout}` fill in when the page is drawn, the date and time as the
+  computer's clock shows them, in its time zone (in the web app, the browser's); the Format pane's
   **Insert Dynamic Text** menu, under the text, lists each with what it shows. A layer's figures
   fill in too (#2853): `{count:Cities}` is how many features the layer has, and `{sum:Cities:pop}`,
   `{mean:Cities:pop}`, `{min:Cities:pop}` and `{max:Cities:pop}` add up, average or pick the least

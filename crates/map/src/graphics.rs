@@ -249,7 +249,8 @@ pub struct TokenValues {
     pub crs: String,
     pub layers: usize,
     pub center: rustgis_geom::Coord,
-    /// Seconds since the Unix epoch.
+    /// The time `{date}` and `{time}` print: the computer's clock, as seconds since 1970 read in its
+    /// own time zone (see [`local_now`]).
     pub now: u64,
 }
 
@@ -262,9 +263,31 @@ impl TokenValues {
             crs: map.projection.label(),
             layers: map.layers.iter().filter(|l| !l.graphics).count(),
             center: map.center_lonlat(),
-            now: web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            now: local_now(),
         }
     }
+}
+
+/// The computer's clock now, as seconds since 1970 read in its own time zone: what `{date}` and
+/// `{time}` print (#4214), as the clock on the screen shows it. In the browser, the browser's zone.
+pub fn local_now() -> u64 {
+    let utc = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    wall_clock(utc, local_offset(utc))
+}
+
+/// `utc`, seconds since 1970, as a clock `offset` seconds east of UTC reads it (UTC−03:00 is
+/// −10800).
+pub fn wall_clock(utc: u64, offset: i32) -> u64 {
+    utc.saturating_add_signed(i64::from(offset))
+}
+
+/// The computer's offset from UTC at `utc`, in seconds east, daylight saving included.
+fn local_offset(utc: u64) -> i32 {
+    use chrono::{Offset, TimeZone};
+    i64::try_from(utc)
+        .ok()
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .map_or(0, |t| chrono::Local.offset_from_utc_datetime(&t.naive_utc()).fix().local_minus_utc())
 }
 
 /// Expands dynamic text tokens.
@@ -342,7 +365,8 @@ pub fn day_first_date(secs: u64) -> String {
     format!("{d:02}/{m:02}/{y:04}")
 }
 
-/// (YYYY-MM-DD, HH:MM) in UTC, of `secs` since 1970.
+/// (YYYY-MM-DD, HH:MM) of `secs` since 1970, as a clock reads them: in UTC for a moment (the
+/// history's), on the computer's clock for [`local_now`].
 pub fn civil(secs: u64) -> (String, String) {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -370,6 +394,42 @@ mod tests {
         assert_eq!(expand("plain", &v), "plain");
         let named = TokenValues { map: "{date}".into(), ..v };
         assert_eq!(expand("{map} {nope} {", &named), "{date} {nope} {");
+    }
+
+    #[test]
+    fn the_date_and_time_are_read_on_the_computers_clock() {
+        // #4214: a moment as clocks away from UTC read it, a day apart around midnight.
+        let at = |utc: u64, offset: i32| {
+            let v = TokenValues {
+                map: String::new(),
+                scale: 1.0,
+                crs: String::new(),
+                layers: 0,
+                center: rustgis_geom::Coord::new(0.0, 0.0),
+                now: wall_clock(utc, offset),
+            };
+            (expand("{date} {time}", &v), day_first_date(v.now))
+        };
+        // Hours and minutes: of an instant (`big_h`, `big_m`) and of an offset (`h`, `m`).
+        let (big_h, big_m): (u64, u64) = (3600, 60);
+        let (h, m): (i32, i32) = (3600, 60);
+        let morning = 1_796_860_800 + 13 * big_h + 36 * big_m; // 2026-12-10 13:36 UTC
+        assert_eq!(at(morning, 0).0, "2026-12-10 13:36");
+        assert_eq!(at(morning, -3 * h).0, "2026-12-10 10:36");
+        // Tokyo's morning is still the day before in UTC; UTC−03:00's late evening is the day after.
+        let tokyo = 1_796_860_800 - 4 * big_h + 30 * big_m; // 2026-12-09 20:30 UTC
+        assert_eq!(at(tokyo, 9 * h), ("2026-12-10 05:30".to_string(), "10/12/2026".to_string()));
+        let late = 1_796_860_800 + 25 * big_h; // 2026-12-11 01:00 UTC
+        assert_eq!(at(late, -3 * h), ("2026-12-10 22:00".to_string(), "10/12/2026".to_string()));
+        assert_eq!(at(late, 5 * h + 45 * m).0, "2026-12-11 06:45");
+        // Past either end, the clock stops there.
+        assert_eq!(wall_clock(60, -3 * h), 0);
+        assert_eq!(wall_clock(u64::MAX - 60, 9 * h), u64::MAX);
+        // The map's own values read the computer's clock.
+        let utc = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(local_offset(utc), chrono::Local::now().offset().local_minus_utc());
+        let now = TokenValues::of(&crate::Map::new("m"), 1.0).now;
+        assert!(now.abs_diff(wall_clock(utc, local_offset(utc))) < 5, "{now} for {utc}");
     }
 
     #[test]
