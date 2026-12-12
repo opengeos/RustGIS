@@ -6115,18 +6115,8 @@ fn hostile_skips(id: &str) -> bool {
     )
 }
 
-/// The panic a command's error or notice `text` says was caught ("… failed unexpectedly, a bug in
-/// RustGIS (incident 7F3A2C)…"): its message and where it happened, as kept for Messages. `None`
-/// for a refusal, and for text naming an incident that wasn't kept (a junk parameter echoed back).
-/// `Session::run` turns a panic into such an error, so a sweep of junk parameters that only looks
-/// for a crash would pass over it.
-pub(crate) fn caught_panic(text: &str) -> Option<String> {
-    let i = rustgis_data::incident::find(rustgis_data::incident::named_in(text)?)?;
-    Some(format!("{} at {}", i.message, i.location.as_deref().unwrap_or("an unknown place")))
-}
-
 /// Runs `id` with `p` on `s`, and adds to `panics` each panic the run's error or the notices it
-/// gave say was caught (see [`caught_panic`]). `first` describes the run, made only for a panic.
+/// gave say was caught ([`rustgis_data::incident::caught_in`]). `first` describes the run, made only for a panic.
 pub(crate) fn run_seeing_panics(
     s: &mut Session,
     id: &str,
@@ -6137,7 +6127,7 @@ pub(crate) fn run_seeing_panics(
     let mark = s.notice_mark();
     let result = s.run(id, p);
     let error = result.as_ref().err().into_iter();
-    for caught in error.chain(s.notices_since(mark).iter().map(|n| &n.text)).filter_map(|t| caught_panic(t)) {
+    for caught in error.chain(s.notices_since(mark).iter().map(|n| &n.text)).filter_map(|t| rustgis_data::incident::caught_in(t)) {
         panics.entry((id.to_string(), caught)).or_insert_with(|| (0, first())).0 += 1;
     }
     result

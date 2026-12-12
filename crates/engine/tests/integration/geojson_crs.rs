@@ -133,8 +133,8 @@ fn a_crs_of_any_shape_never_panics() {
     let short = |v: &Value| v.to_string().chars().take(200).collect::<String>();
     let mut seen = |what: String, s: &Session, mark: u64, r: Result<Value, String>| {
         let notices = s.notices_since(mark).iter().map(|n| n.text.as_str());
-        for i in r.err().as_deref().into_iter().chain(notices).filter_map(rustgis_data::incident::named) {
-            panics.push(format!("{what}: {} at {:?}", i.message, i.location));
+        for caught in r.err().as_deref().into_iter().chain(notices).filter_map(rustgis_data::incident::caught_in) {
+            panics.push(format!("{what}: {caught}"));
         }
     };
     for (n, crs) in crs.iter().enumerate() {

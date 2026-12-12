@@ -940,8 +940,8 @@ fn hostile_arguments_never_panic() {
             let r = run_tool_call(&mut s, &c);
             let notices = s.notices_since(mark).iter().map(|n| n.text.as_str());
             let answer = std::iter::once(r.as_deref().unwrap_or_else(|e| e));
-            for i in answer.chain(notices).filter_map(rustgis_engine::data::incident::named) {
-                panics.push(format!("{} with {args}: {} at {:?}", def.name, i.message, i.location));
+            for caught in answer.chain(notices).filter_map(rustgis_engine::data::incident::caught_in) {
+                panics.push(format!("{} with {args}: {caught}", def.name));
             }
             if let Ok(r) = r {
                 assert!(r.len() <= tools::MAX_RESULT);
@@ -2240,8 +2240,8 @@ fn mcp_hostile_messages_never_panic() {
                 let answer = server.handle(&mut s, &msg);
                 assert!(answer.is_some(), "{m} {p}");
                 let notices = s.notices_since(mark).iter().map(|n| n.text.as_str());
-                for i in answer.as_deref().into_iter().chain(notices).filter_map(rustgis_engine::data::incident::named) {
-                    panics.push(format!("{m} with {p}: {} at {:?}", i.message, i.location));
+                for caught in answer.as_deref().into_iter().chain(notices).filter_map(rustgis_engine::data::incident::caught_in) {
+                    panics.push(format!("{m} with {p}: {caught}"));
                 }
             }
         }

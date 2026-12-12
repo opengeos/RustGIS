@@ -5127,8 +5127,8 @@ fn hostile_group_params_never_panic() {
             let mark = s.notice_mark();
             let error = s.run(id, p).err();
             let notices = s.notices_since(mark).iter().map(|n| n.text.as_str());
-            for i in error.as_deref().into_iter().chain(notices).filter_map(rustgis_data::incident::named) {
-                panics.push(format!("{id} with {p}: {} at {:?}", i.message, i.location));
+            for caught in error.as_deref().into_iter().chain(notices).filter_map(rustgis_data::incident::caught_in) {
+                panics.push(format!("{id} with {p}: {caught}"));
             }
             // The groups stay whole: each group's layers, its subgroups' too, sit together in
             // the drawing order, and no group is in itself.
