@@ -98,6 +98,9 @@ mod permission_policy;
 #[path = "tests/open_guard.rs"]
 pub(crate) mod open_guard;
 
+#[path = "tests/undo_read_rows.rs"]
+mod undo_read_rows;
+
 #[path = "tests/review_boundaries.rs"]
 mod review_boundaries;
 
@@ -361,6 +364,25 @@ fn cancelling_the_first_world_sample_keeps_the_cached_layers() {
         let layer = map.layer_by_name(name).unwrap_or_else(|| panic!("missing sample layer {name}"));
         assert!(!layer.dataset.features.is_empty(), "sample layer {name} is empty");
     }
+}
+
+/// The default view's sample is built once and copied: two samples share their rows until one
+/// changes, a change to one leaves the next as built, and each has its own map and layer identities.
+#[test]
+fn world_samples_are_copies_of_the_one_built() {
+    let cities = |p: &Project| p.maps.first().and_then(|m| m.layer_by_name("Cities")).map(|l| l.dataset.features.clone()).unwrap();
+    let mut first = sample::world_project();
+    let second = sample::world_project();
+    assert!(cities(&first).shares(&cities(&second)), "the sample was built again");
+    let (a, b) = (first.maps.first().unwrap(), second.maps.first().unwrap());
+    assert_ne!(a.instance_id(), b.instance_id());
+    assert!(a.layers.iter().zip(&b.layers).all(|(x, y)| x.instance_id() != y.instance_id()));
+    let built = cities(&second).value(0, 0).clone();
+    let changed = rustgis_data::Value::Text("changed".into());
+    let layer = first.maps.first_mut().and_then(|m| m.layers.iter_mut().find(|l| l.name == "Cities")).unwrap();
+    assert!(layer.dataset.features.set_value(0, 0, changed.clone()).is_some());
+    assert_eq!(*cities(&first).value(0, 0), changed);
+    assert_eq!(*cities(&sample::world_project()).value(0, 0), built);
 }
 
 #[test]
@@ -1617,6 +1639,51 @@ fn a_constraint_rule_that_no_longer_reads_is_said_when_an_edit_skips_it() {
     let mark = s.notice_mark();
     s.run("edit.setValue", &json!({"layer": "Herds", "row": 0, "field": "n", "value": 3})).unwrap();
     assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("no longer read")), "{:?}", s.notices_since(mark));
+}
+
+/// A symbol's point is 1/96 inch, not a text point's 1/72: a 72 pt marker is 72 pixels wide in a
+/// map exported at 96 dpi, and the command help names that point for the sizes it covers (#4205).
+#[test]
+fn a_symbol_point_is_a_ninety_sixth_of_an_inch_and_the_help_says_so() {
+    let mut s = numbered_points(&[1]);
+    s.run("map.basemap", &json!({"name": "blank", "color": "#FFFFFF"})).unwrap();
+    s.run("layer.marker", &json!({"shape": "circle", "size": 72})).unwrap();
+    s.run("layer.color", &json!({"color": "#000000FF"})).unwrap();
+    s.run("layer.outline", &json!({"width": 0})).unwrap();
+    s.run("map.goToXY", &json!({"lon": 0.0, "lat": 0.0, "scale": 50_000_000})).unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-symbol-point-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("map.png");
+    s.run("share.exportMap", &json!({"path": png.display().to_string(), "width": 300, "height": 200, "dpi": 96})).unwrap();
+    let bytes = std::fs::read(&png);
+    std::fs::remove_dir_all(&dir).ok();
+    let img = crate::render::decode_png(&bytes.unwrap()).unwrap();
+    let dark = |x: u32, y: u32| img.pixel(x, y).is_some_and(|p| p.red() < 128);
+    let widest = (0..img.height()).map(|y| (0..img.width()).filter(|&x| dark(x, y)).count()).max().unwrap_or(0);
+    let tallest = (0..img.width()).map(|x| (0..img.height()).filter(|&y| dark(x, y)).count()).max().unwrap_or(0);
+    assert!((71..=73).contains(&widest) && (71..=73).contains(&tallest), "{widest} × {tallest} pixels");
+    // The help names the point for the symbol sizes people type.
+    let entry = |cmd: &str, key: &str| {
+        let help = s.registry.get(cmd).map(|c| c.params).unwrap_or_default();
+        crate::param_list(help).unwrap_or_default().iter().find(|p| p.key == key).map(|p| p.text.to_string()).unwrap_or_default()
+    };
+    for (cmd, key) in [
+        ("layer.marker", "size"),
+        ("layer.outline", "width"),
+        ("layer.symbology", "minSize"),
+        ("layer.symbology", "maxSize"),
+        ("layer.sizeBy", "minSize"),
+        ("layout.addElement", "width"),
+        ("layout.update", "width"),
+    ] {
+        let text = entry(cmd, key);
+        assert!(text.contains("1/96 inch"), "{cmd} {key}: {text:?}");
+    }
+    // Inside layer.lineStrokes' strokes, its widths and offsets name it.
+    let strokes = entry("layer.lineStrokes", "strokes");
+    for named in [r#""width"?: points|null (1/96 inch;"#, r#""offset"?: points (1/96 inch;"#] {
+        assert!(strokes.contains(named), "{named} in {strokes:?}");
+    }
 }
 
 /// A layer of points read from GeoJSON, one for each value given, in that order: the integer
@@ -6070,9 +6137,38 @@ fn hostile_skips(id: &str) -> bool {
     )
 }
 
+/// Runs `id` with `p` on `s`, and adds to `panics` each panic the run's error or the notices it
+/// gave say was caught ([`rustgis_data::incident::caught_in`]). `first` describes the run, made only for a panic.
+pub(crate) fn run_seeing_panics(
+    s: &mut Session,
+    id: &str,
+    p: &Value,
+    panics: &mut Panics,
+    first: impl Fn() -> String,
+) -> Result<Value, String> {
+    let mark = s.notice_mark();
+    let result = s.run(id, p);
+    let error = result.as_ref().err().into_iter();
+    for caught in error.chain(s.notices_since(mark).iter().map(|n| &n.text)).filter_map(|t| rustgis_data::incident::caught_in(t)) {
+        panics.entry((id.to_string(), caught)).or_insert_with(|| (0, first())).0 += 1;
+    }
+    result
+}
+
+/// The panics a sweep met, one entry per command and panic: how many runs met it, and the first.
+pub(crate) type Panics = std::collections::BTreeMap<(String, String), (usize, String)>;
+
+/// Fails, listing every panic in `panics`, when there is one.
+pub(crate) fn assert_no_panics(panics: &Panics) {
+    let list: Vec<String> =
+        panics.iter().map(|((id, caught), (n, first))| format!("{id}: {caught}\n    {n} run(s), first {first}")).collect();
+    assert!(list.is_empty(), "{} panic(s) caught:\n{}", list.len(), list.join("\n"));
+}
+
 /// Every command with junk parameters returns Ok or Err, never panics, and leaves a usable session.
-/// Runs the commands of one shard: those whose place in the registry is `shard` modulo
-/// [`HOSTILE_SHARDS`].
+/// A panic `Session::run` catches fails it too when its error or a notice names the incident; one
+/// a command logs and drops, or reports without an incident, isn't seen. Runs the commands of one shard: those
+/// whose place in the registry is `shard` modulo [`HOSTILE_SHARDS`].
 fn hostile_params_never_panic(shard: usize) {
     #[cfg(not(target_arch = "wasm32"))]
     if isolate_process_test(&format!("tests::hostile_params_never_panic_{shard}")) {
@@ -6122,6 +6218,7 @@ fn hostile_params_never_panic(shard: usize) {
             .collect();
         (s.states, s.unsaved_marks, s.opened, s.active_layer, s.tool, s.project.maps.len(), cam, layers)
     };
+    let mut panics = Panics::new();
     for (id, keys) in ids {
         if hostile_skips(id) {
             continue;
@@ -6150,23 +6247,30 @@ fn hostile_params_never_panic(shard: usize) {
             // full fixture constructor whenever the command succeeded or changed session/project
             // state (`Session::run` bumps `revision` on every call, including errors, so compare
             // `state_of` instead).
-            let changed = s_world.run(id, p).is_ok() || state_of(&s_world) != base_world;
-            let _ = s_world.run("info.project", &Value::Null);
+            let changed = run_seeing_panics(&mut s_world, id, p, &mut panics, || format!("on world with {p}")).is_ok()
+                || state_of(&s_world) != base_world;
+            let _ = run_seeing_panics(&mut s_world, "info.project", &Value::Null, &mut panics, || format!("on world, after {id} with {p}"));
             if changed {
                 s_world = world();
             }
-            let changed = s_raster.run(id, p).is_ok() || state_of(&s_raster) != base_raster;
-            let _ = s_raster.run("info.project", &Value::Null);
+            let changed = run_seeing_panics(&mut s_raster, id, p, &mut panics, || format!("on raster with {p}")).is_ok()
+                || state_of(&s_raster) != base_raster;
+            let _ =
+                run_seeing_panics(&mut s_raster, "info.project", &Value::Null, &mut panics, || format!("on raster, after {id} with {p}"));
             if changed {
                 s_raster = with_raster();
             }
-            let changed = s_streamed.run(id, p).is_ok() || state_of(&s_streamed) != base_streamed;
-            let _ = s_streamed.run("info.project", &Value::Null);
+            let changed = run_seeing_panics(&mut s_streamed, id, p, &mut panics, || format!("on streamed with {p}")).is_ok()
+                || state_of(&s_streamed) != base_streamed;
+            let _ = run_seeing_panics(&mut s_streamed, "info.project", &Value::Null, &mut panics, || {
+                format!("on streamed, after {id} with {p}")
+            });
             if changed {
                 s_streamed = with_streamed(&streamed);
             }
         }
     }
+    assert_no_panics(&panics);
 }
 
 #[cfg(feature = "geolibre")]
@@ -27412,9 +27516,11 @@ fn keys_read_by_commands() -> Vec<(String, std::collections::BTreeSet<String>)> 
                             keys.insert("table".to_string());
                         }
                     }
-                    // The functions it passes one of its parameter values to, at any position.
+                    // The functions it passes one of its parameter values to, at any position: of
+                    // those it calls at all, for [`calls`] looks for each name before a `(`.
+                    let called = called_names(&body);
                     for (m, (_, mfns)) in &modules {
-                        for (name, f) in mfns {
+                        for (name, f) in mfns.iter().filter(|(name, _)| called.contains(name.as_str())) {
                             let qualified = if m == "mod" { format!("super::{name}") } else { format!("{m}::{name}") };
                             let call = if *m == module { name.as_str() } else { qualified.as_str() };
                             let key = format!("{m}::{name}");
@@ -27466,6 +27572,18 @@ fn balanced(s: &str) -> &str {
         i += 1;
     }
     s
+}
+
+/// Each name in `body` just before a `(`: the whole run of letters, digits and `_` there.
+fn called_names(body: &str) -> std::collections::HashSet<&str> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    body.match_indices('(')
+        .filter_map(|(i, _)| {
+            let head = &body[..i];
+            let start = head.char_indices().rev().take_while(|(_, c)| word(*c)).last().map(|(j, _)| j)?;
+            Some(&body[start..i])
+        })
+        .collect()
 }
 
 /// Whether `body` calls `name(…)` (not as part of a longer name) with `arg` itself as one of its
@@ -40264,7 +40382,9 @@ fn a_model_trained_within_the_work_limit_says_so() {
     let r = s.run("dl.train", &small).unwrap();
     assert!(r.get("limited").is_none(), "{r}");
     assert_eq!(limited(&s, mark, "small"), 0);
-    // The largest network for every epoch passes the work limit: fewer epochs, said.
+    // The largest network for every epoch passes the work limit: fewer samples and epochs, said.
+    // (A lower limit than the real one, which takes seconds of work to reach.)
+    let limit = rustgis_analysis::neural::WorkLimit::at(2e7);
     let big = json!({"layer": "scene", "training": "training", "classField": "class", "bands": [1, 2], "epochs": 500,
         "hidden": [256, 256, 256, 256], "model": "big"});
     let mark = s.notice_mark();
@@ -40283,6 +40403,20 @@ fn a_model_trained_within_the_work_limit_says_so() {
         .unwrap();
     assert!(r["limited"].as_str().is_some(), "{r}");
     assert_eq!(limited(&s, mark, "big2"), 1);
+    drop(limit);
+    // Every sample fits and only epochs are cut: said too. A small network's epoch takes 3 × its
+    // 42 weights and biases a sample, so 1,000 a sample is a few epochs of the 500 asked.
+    let total: usize =
+        said.split(" of ").nth(1).and_then(|t| t.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{said}"));
+    let limit = rustgis_analysis::neural::WorkLimit::at(total as f64 * 1_000.0);
+    let mark = s.notice_mark();
+    let r = s
+        .run("dl.train", &json!({"layer": "scene", "training": "training", "classField": "class", "bands": [1, 2], "epochs": 500, "hidden": [8], "model": "few"}))
+        .unwrap();
+    let few = r["limited"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(few.contains(&format!("on {total} of {total} training samples")) && few.contains("of 500 epochs"), "{few}");
+    assert_eq!(limited(&s, mark, "few"), 1);
+    drop(limit);
     // More epochs than a training runs are refused, not cut without a word.
     for epochs in [json!(0), json!(501), json!(5000), json!(2.5), json!("2.5"), json!("500 epochs")] {
         let e = s.run("dl.train", &json!({"layer": "scene", "training": "training", "classField": "class", "epochs": epochs})).unwrap_err();
@@ -44448,4 +44582,117 @@ fn an_animation_says_when_its_frames_cant_fit_the_view() {
     // A frame the view's own size needs no zooming out.
     assert!(said(&mut s, 1200, 720).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The desktop app connects to a PostGIS database and probes its tables on a thread of its own
+/// before `layer.addDatabase` runs: what fails there is the command's failure, said as it would
+/// be, without the password. Other databases are read where the command runs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_database_reads_postgis_ahead() {
+    use rustgis_analysis::control::Control;
+    let mut s = Session::new(Project::default());
+    let p = json!({"database": "postgresql://u:s3cret@127.0.0.1:1/gis", "password": "pw"});
+    let read = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &p).unwrap();
+    assert!(read.reads());
+    let read = read.run(&Control::new()).unwrap();
+    let ahead = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+    let here = s.run("layer.addDatabase", &p).unwrap_err();
+    assert_eq!(ahead, here);
+    assert!(ahead.starts_with("gis: ") && !ahead.contains("s3cret") && !ahead.contains(":pw"), "{ahead}");
+    assert!(s.map().layers.is_empty());
+    let mysql = json!({"database": "mysql://me@127.0.0.1:1/gis"});
+    assert!(!crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &mysql).unwrap().reads());
+}
+
+/// A live PostGIS database added through the read the desktop app makes ahead: the same layers
+/// as added where the command runs, and nothing added when it is cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with geometry tables in RUSTGIS_TEST_POSTGIS"]
+fn postgis_live_added_ahead() {
+    use rustgis_analysis::control::Control;
+    let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+    let p = json!({"database": dsn});
+    let layers = |s: &Session| s.map().layers.iter().map(|l| (l.name.clone(), l.feature_count())).collect::<Vec<_>>();
+    let mut here = Session::new(Project::default());
+    let r = here.run("layer.addDatabase", &p).unwrap();
+    let mut ahead = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut ahead, "layer.addDatabase", &p).unwrap();
+    let read = read.run(&Control::new()).unwrap();
+    let r2 = crate::cmd::reads::read_land(&mut ahead, read).unwrap();
+    assert_eq!(r["features"], r2["features"]);
+    assert!(layers(&here).len() > 1, "{:?}", layers(&here));
+    assert_eq!(layers(&here), layers(&ahead));
+    // Cancelled once it has started (at its first check, after connecting): nothing added,
+    // nothing to undo.
+    let mut cancelled = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut cancelled, "layer.addDatabase", &p).unwrap();
+    let e = read.run(&Control::cancelled_once_started()).err().unwrap_or_default();
+    assert!(e.contains("cancelled") && !e.contains("before it started"), "{e}");
+    assert!(cancelled.map().layers.is_empty() && cancelled.undo.is_empty());
+}
+
+/// Two adds of one database queued before either connects each connect with the password they
+/// were given, not the one given last.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn queued_database_reads_keep_their_own_passwords() {
+    use rustgis_analysis::control::Control;
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sent, given) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().take(4).flatten() {
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut length = [0; 4];
+            if stream.read_exact(&mut length).is_err() {
+                continue;
+            }
+            let n = u32::from_be_bytes(length);
+            if !(4..=65536).contains(&n) {
+                continue;
+            }
+            let mut startup = vec![0; (n - 4) as usize];
+            // Asks for the password in the clear, and reads it.
+            if stream.read_exact(&mut startup).is_err() || stream.write_all(b"R\0\0\0\x08\0\0\0\x03").is_err() {
+                continue;
+            }
+            let mut kind = [0];
+            if stream.read_exact(&mut kind).is_err() || kind[0] != b'p' || stream.read_exact(&mut length).is_err() {
+                continue;
+            }
+            let n = u32::from_be_bytes(length);
+            if !(4..=65536).contains(&n) {
+                continue;
+            }
+            let mut password = vec![0; (n - 4) as usize];
+            if stream.read_exact(&mut password).is_err() {
+                continue;
+            }
+            let _ = sent.send(String::from_utf8_lossy(password.strip_suffix(&[0]).unwrap_or(&password)).into_owned());
+            let body = b"SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed for user \"me\"\0\0";
+            let _ = stream.write_all(b"E");
+            let _ = stream.write_all(&((body.len() + 4) as u32).to_be_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    let dsn = format!("postgres:host=127.0.0.1 port={port} dbname=queued_reads user=me sslmode=disable");
+    let mut s = Session::new(Project::default());
+    let first = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": dsn, "password": "first"})).unwrap();
+    let _second = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": dsn, "password": "second"})).unwrap();
+    let _ = first.run(&Control::new());
+    assert_eq!(given.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "first");
+    // So with the password in the address; and nothing is remembered before the command runs.
+    let inline = |pw: &str| format!("postgres:host=127.0.0.1 port={port} dbname=queued_inline user=me password={pw} sslmode=disable");
+    let first = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": inline("first")})).unwrap();
+    let _second = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": inline("second")})).unwrap();
+    let rustgis_data::source::duckdb::Database::Postgres(stored) = rustgis_data::source::duckdb::Database::parse_secret(&inline("x")).0
+    else {
+        panic!("a PostgreSQL address")
+    };
+    assert!(!rustgis_data::source::duckdb::has_explicit_password(&stored));
+    let _ = first.run(&Control::new());
+    assert_eq!(given.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "first");
 }
