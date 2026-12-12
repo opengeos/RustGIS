@@ -3,6 +3,11 @@
 use crate::RustGisApp;
 use egui::vec2;
 use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 type View = egui_kittest::Harness<'static, RustGisApp>;
 
@@ -426,8 +431,6 @@ fn a_hidden_layer_read_in_place_lets_the_copy_be_kept() {
 
 // A drawing out of date is stopped (#3253).
 
-use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering, mpsc};
-
 /// The view after the frame that starts the first drawing, which waits until `release` is sent,
 /// and whether it found itself stopped once let go.
 fn view_held(mut app: RustGisApp) -> (View, mpsc::Sender<()>, Arc<AtomicBool>) {
@@ -515,4 +518,21 @@ fn a_bug_in_a_stopped_drawing_is_still_said() {
     settle(&mut h);
     assert_eq!(said(&h, "failed unexpectedly"), 1);
     assert!(current(&h));
+}
+
+#[test]
+fn leaving_the_layout_stops_the_drawing_under_way() {
+    let (mut h, release, seen) = view_held(app());
+    let first = started(&h);
+    h.state_mut().session.active_layout = None;
+    let ctx = h.ctx.clone();
+    super::release(h.state_mut(), &ctx);
+    release.send(()).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while started(&h) == first {
+        assert!(std::time::Instant::now() < end, "the stopped drawing never ended");
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the page's thread publishes to a channel the frame polls
+        super::release(h.state_mut(), &ctx);
+    }
+    assert!(seen.load(Ordering::Relaxed), "the drawing was stopped");
 }

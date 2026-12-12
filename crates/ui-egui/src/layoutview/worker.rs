@@ -393,6 +393,9 @@ pub(crate) fn release(app: &mut RustGisApp, ctx: &egui::Context) {
         land(app, ctx, None);
     }
     if app.session.active_layout.is_none() || (app.mb.shown() && !super::detached(app)) {
+        // Nothing shows the page now, so `show` never stops its drawing: stopped here, its key was
+        // never landed, and the page is drawn again when it returns.
+        stop_stale(app, None);
         land(app, ctx, None);
         app.layout.worker.forget();
     }
