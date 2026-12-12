@@ -2844,7 +2844,7 @@ impl SourceLayer {
                 |h: &Arc<dyn FeatureSource>| [&new, &self.query].into_iter().flatten().any(|q| window::narrows(h.as_ref(), q).is_some());
             let numbered =
                 [text, self.query.as_ref().map(|q| q.text.as_str())].into_iter().flatten().any(rustgis_data::query::reads_row_number);
-            let reread = self.handle.as_ref().is_some_and(|h| h.visits_chunks() || narrowed(h)) || numbered;
+            let reread = self.handle.as_ref().is_some_and(|h| h.walks_views() || narrowed(h)) || numbered;
             self.query = new;
             // Row numbering also needs a fresh window to verify its order or report a refusal.
             if reread {

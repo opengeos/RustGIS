@@ -1359,8 +1359,6 @@ impl PostgisSource {
         self.server_transform(e, self.srid, 4326).ok().flatten().unwrap_or(Extent::EMPTY)
     }
 
-    /// A longitude/latitude extent in the table's coordinates; a refused box is an error,
-    /// so sampling cannot discard view matches before local filtering.
     /// The feature row `r` gives, when it is within `req`: `None` for one outside it, and for one
     /// whose shape can't be read or placed, which is counted in `out.skipped`. Its dates that
     /// aren't ones are counted in `out` when it is kept.
@@ -1393,6 +1391,8 @@ impl PostgisSource {
         Some(feature)
     }
 
+    /// A longitude/latitude extent in the table's coordinates; a refused box is an error,
+    /// so sampling cannot discard view matches before local filtering.
     fn lonlat_to_native(&self, e: &Extent) -> Result<Extent> {
         if let Some(r) = &self.reproject {
             return r.database_extent(e);
@@ -2049,11 +2049,10 @@ impl FeatureSource for PostgisSource {
             loop {
                 crate::progress::check()?;
                 let rows = t.query_portal(&portal, fetch).map_err(pg)?;
-                let (mut kept, mut held) = (0usize, 0usize);
+                let mut fetched = 0usize;
                 for r in &rows {
+                    fetched = fetched.saturating_add(raw_bytes(r));
                     if let Some(feature) = self.kept(r, &req, &mut out) {
-                        kept += 1;
-                        held = held.saturating_add(super::chunk_memory::feature_bytes(&feature).saturating_add(size_of::<Feature>()));
                         chunks.push(feature)?;
                     }
                 }
@@ -2062,7 +2061,7 @@ impl FeatureSource for PostgisSource {
                 if rows.len() < usize::try_from(fetch).unwrap_or(0) {
                     break;
                 }
-                fetch = next_fetch(bytes, held, kept);
+                fetch = next_fetch(bytes, fetched, rows.len());
             }
             chunks.flush()
         })?;
@@ -2070,21 +2069,42 @@ impl FeatureSource for PostgisSource {
     }
 }
 
-/// The rows a walk ([`PostgisSource::visit_chunks`]) fetches first, before it knows their size.
-const FETCH_FIRST: i32 = 256;
+/// The rows a walk ([`PostgisSource::visit_chunks`]) fetches first, before it knows their size:
+/// few, as a row of a large boundary can run to megabytes.
+const FETCH_FIRST: i32 = 16;
 
 /// The most rows a walk fetches at once, however small they are.
 const FETCH_MOST: i32 = 16_384;
 
-/// The rows a walk fetches next: as many as about half of `bytes` holds, at the size of the
-/// `kept` features the last fetch gave (`held` bytes), the rows fetched being held beside the
-/// chunk being filled; [`FETCH_FIRST`] when it kept none.
-fn next_fetch(bytes: usize, held: usize, kept: usize) -> i32 {
-    if kept == 0 {
+/// The rows a walk fetches next: as many as about half of `bytes` holds, at the size the server
+/// sent the last fetch's `rows` in (`fetched` bytes), kept or not, the rows fetched being held
+/// beside the chunk being filled; [`FETCH_FIRST`] after a fetch of none.
+fn next_fetch(bytes: usize, fetched: usize, rows: usize) -> i32 {
+    if rows == 0 {
         return FETCH_FIRST;
     }
-    let each = (held / kept).max(1);
+    let each = (fetched / rows).max(1);
     i32::try_from((bytes / 2) / each).unwrap_or(FETCH_MOST).clamp(1, FETCH_MOST)
+}
+
+/// The bytes the server sent a row's values in.
+fn raw_bytes(r: &postgres::Row) -> usize {
+    (0..r.len()).filter_map(|i| r.try_get::<_, Sent>(i).ok()).map(|s| s.0).sum()
+}
+
+/// The length of a value as the server sent it, whatever its type: none for a null.
+struct Sent(usize);
+
+impl<'a> postgres::types::FromSql<'a> for Sent {
+    fn from_sql(_: &postgres::types::Type, raw: &'a [u8]) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Sent(raw.len()))
+    }
+    fn from_sql_null(_: &postgres::types::Type) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Sent(0))
+    }
+    fn accepts(_: &postgres::types::Type) -> bool {
+        true
+    }
 }
 
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
@@ -2290,17 +2310,17 @@ mod tests {
         assert!(format!("rustgis id{tag}").len() <= 63);
     }
 
-    /// A definition query sent to a live server keeps the rows the expression keeps, no more and no
-    /// fewer, for each kind of term sent: nulls, NaN, letters that fold past ASCII, LIKE's
-    /// wildcards and a backslash. `RUSTGIS_TEST_POSTGIS` must allow creating a table.
-    /// A walk fetches what about half its budget holds, at the size the last fetch's features
-    /// were, between one row and [`FETCH_MOST`]; [`FETCH_FIRST`] when it kept none to measure.
+    /// A walk fetches what about half its budget holds, at the size the server sent the last
+    /// fetch's rows in, between one row and [`FETCH_MOST`]; [`FETCH_FIRST`] after a fetch of none.
     #[test]
     fn a_walk_sizes_its_fetches_to_its_budget() {
         assert_eq!(next_fetch(1 << 20, 0, 0), FETCH_FIRST);
         assert_eq!(next_fetch(1 << 20, 256 * 1024, 256), 512);
         assert_eq!(next_fetch(1 << 30, 256, 256), FETCH_MOST);
-        assert_eq!(next_fetch(100, 1 << 20, 1), 1);
+        // Rows of large boundaries, 4 MB each, past half the budget: one at a time.
+        assert_eq!(next_fetch(1 << 20, 16 * (4 << 20), 16), 1);
+        // A fetch that kept none (every row outside the box) still sizes from its rows.
+        assert_eq!(next_fetch(64 << 20, 16 * (4 << 20), 16), 8);
     }
 
     /// A walk of a table or a view without a key hands on every row a complete read gives, with
@@ -2312,7 +2332,7 @@ mod tests {
         let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
         let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
         let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
-        let name = format!("rustgis_walk_{}", std::process::id());
+        let name = format!("{SCRATCH}walk_{}", std::process::id());
         let setup = format!(
             "DROP VIEW IF EXISTS {name}_v; DROP TABLE IF EXISTS {name}; \
              CREATE TABLE {name} (id integer PRIMARY KEY, label text, geom geometry(Point, 4326)); \
@@ -2358,9 +2378,20 @@ mod tests {
             assert_eq!(below, 2499, "{relation}");
             let (ds, _) = crate::source::materialize(&src).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(ds.features.len(), 5000, "{relation}");
+            // Cancelled at its second fetch, it stops, and the connection reads on.
+            let probe = Arc::new(crate::progress::tests::Counted { after_checks: Some(1), ..Default::default() });
+            let cancelled = {
+                let _progress = crate::progress::install(Some(probe));
+                src.visit_chunks(None, 64 * 1024, &mut |_| Ok(()))
+            };
+            assert!(matches!(cancelled, Err(DataError::Cancelled)), "{relation}: {cancelled:?}");
+            assert_eq!(src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.len(), 5000, "{relation}");
         }
     }
 
+    /// A definition query sent to a live server keeps the rows the expression keeps, no more and no
+    /// fewer, for each kind of term sent: nulls, NaN, letters that fold past ASCII, LIKE's
+    /// wildcards and a backslash. `RUSTGIS_TEST_POSTGIS` must allow creating a table.
     #[test]
     #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
     fn postgis_live_definition_query() {

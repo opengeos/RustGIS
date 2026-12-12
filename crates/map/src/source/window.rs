@@ -616,7 +616,7 @@ mod tests {
     }
 
     /// A sampled view of a source that applies part of the query keeps its sample when the
-    /// source doesn't walk views, though a whole read walks it.
+    /// source doesn't walk views, though it can be walked whole.
     #[test]
     fn a_source_that_doesnt_walk_views_keeps_its_sample() {
         let query = Query { text: "week = 1".into(), fields: vec![Field::new("week", FieldType::Integer)], env: Default::default() };
@@ -624,7 +624,7 @@ mod tests {
         let source = Loaded(Narrowing { whole: points(|_| true), applied: Applied::Part });
         let (batch, cache) = read_mode(&source, &req, usize::MAX, &crate::Projection::WebMercator, 0, true, None, Some(&query)).unwrap();
         assert_eq!((batch.matched, cache.filtered, cache.narrowed), (100, false, Some(Applied::Part)));
-        assert!(walked(&source, &query).is_none());
+        assert!(source.visits_chunks() && walked(&source, &query).is_none());
     }
 
     /// A view of a source that applies the query as it reads is a sample of the matches, counted,
