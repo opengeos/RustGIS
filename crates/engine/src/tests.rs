@@ -27457,9 +27457,11 @@ fn keys_read_by_commands() -> Vec<(String, std::collections::BTreeSet<String>)> 
                             keys.insert("table".to_string());
                         }
                     }
-                    // The functions it passes one of its parameter values to, at any position.
+                    // The functions it passes one of its parameter values to, at any position: of
+                    // those it calls at all, for [`calls`] looks for each name before a `(`.
+                    let called = called_names(&body);
                     for (m, (_, mfns)) in &modules {
-                        for (name, f) in mfns {
+                        for (name, f) in mfns.iter().filter(|(name, _)| called.contains(name.as_str())) {
                             let qualified = if m == "mod" { format!("super::{name}") } else { format!("{m}::{name}") };
                             let call = if *m == module { name.as_str() } else { qualified.as_str() };
                             let key = format!("{m}::{name}");
@@ -27511,6 +27513,18 @@ fn balanced(s: &str) -> &str {
         i += 1;
     }
     s
+}
+
+/// Each name in `body` just before a `(`: the whole run of letters, digits and `_` there.
+fn called_names(body: &str) -> std::collections::HashSet<&str> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    body.match_indices('(')
+        .filter_map(|(i, _)| {
+            let head = &body[..i];
+            let start = head.char_indices().rev().take_while(|(_, c)| word(*c)).last().map(|(j, _)| j)?;
+            Some(&body[start..i])
+        })
+        .collect()
 }
 
 /// Whether `body` calls `name(…)` (not as part of a longer name) with `arg` itself as one of its
@@ -40309,7 +40323,9 @@ fn a_model_trained_within_the_work_limit_says_so() {
     let r = s.run("dl.train", &small).unwrap();
     assert!(r.get("limited").is_none(), "{r}");
     assert_eq!(limited(&s, mark, "small"), 0);
-    // The largest network for every epoch passes the work limit: fewer epochs, said.
+    // The largest network for every epoch passes the work limit: fewer epochs, said. (A lower
+    // limit than the real one, which takes seconds of work to reach.)
+    let limit = rustgis_analysis::neural::WorkLimit::at(2e7);
     let big = json!({"layer": "scene", "training": "training", "classField": "class", "bands": [1, 2], "epochs": 500,
         "hidden": [256, 256, 256, 256], "model": "big"});
     let mark = s.notice_mark();
@@ -40328,6 +40344,7 @@ fn a_model_trained_within_the_work_limit_says_so() {
         .unwrap();
     assert!(r["limited"].as_str().is_some(), "{r}");
     assert_eq!(limited(&s, mark, "big2"), 1);
+    drop(limit);
     // More epochs than a training runs are refused, not cut without a word.
     for epochs in [json!(0), json!(501), json!(5000), json!(2.5), json!("2.5"), json!("500 epochs")] {
         let e = s.run("dl.train", &json!({"layer": "scene", "training": "training", "classField": "class", "epochs": epochs})).unwrap_err();
