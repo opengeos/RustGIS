@@ -1637,7 +1637,7 @@ pub(in crate::cmd) fn refuse_bad_saves<'p>(
             // A new file has no identity to compare yet: where the volume ignores case (the
             // macOS and Windows defaults), names that differ only in case are one file (#4368).
             let folded = fold_case(&path);
-            if folded.is_some() && written.iter().any(|earlier| fold_case(earlier) == folded) {
+            if written.iter().any(|earlier| fold_case(earlier) == folded) {
                 return Err("two parameters name files to write that differ only in letter case, which macOS and Windows take as one file; choose a different output file".into());
             }
             written.push(path);
@@ -4622,24 +4622,33 @@ pub(in crate::cmd) fn refuse_own_source(s: &Session, path: &std::path::Path) -> 
     Ok(())
 }
 
-/// `path` with its case folded, to compare names as a volume that ignores case does: each letter
-/// to its upper case then that to its lower, one letter for one, as Windows' case table maps them,
-/// so every case of a letter meets (`Σ`, `σ` and the final `ς`; `ẞ` and `ß`) and nothing grows
-/// into two (`ß` stays, `ﬁ` isn't `fi`). `None` for a path that isn't Unicode: only its exact
-/// bytes name it.
+/// `path` with its case folded, to compare names as a volume that ignores case does, a component
+/// at a time: in each, every letter to its upper case then that to its lower, one letter for one,
+/// as Windows' case table maps them, so every case of a letter meets (`Σ`, `σ` and the final `ς`;
+/// `ẞ` and `ß`) and nothing grows into two (`ß` stays, `ﬁ` isn't `fi`). A component that isn't
+/// Unicode is kept as its bytes.
 #[cfg(not(target_arch = "wasm32"))]
-fn fold_case(path: &std::path::Path) -> Option<String> {
+fn fold_case(path: &std::path::Path) -> Vec<Vec<u8>> {
     fn one(mut cases: impl Iterator<Item = char>, c: char) -> char {
         match (cases.next(), cases.next()) {
             (Some(single), None) => single,
             _ => c,
         }
     }
-    let folded = path.to_str()?.chars().map(|c| {
-        let upper = one(c.to_uppercase(), c);
-        one(upper.to_lowercase(), upper)
-    });
-    Some(folded.collect())
+    let fold = |name: &str| -> String {
+        name.chars()
+            .map(|c| {
+                let upper = one(c.to_uppercase(), c);
+                one(upper.to_lowercase(), upper)
+            })
+            .collect()
+    };
+    path.components()
+        .map(|c| {
+            let c = c.as_os_str();
+            c.to_str().map_or_else(|| c.as_encoded_bytes().to_vec(), |name| fold(name).into_bytes())
+        })
+        .collect()
 }
 
 /// Whether `a` and `b` are one file under two paths (a hard link), by the system's file identity.
@@ -5844,6 +5853,12 @@ mod file_tests {
             use std::os::unix::ffi::OsStrExt;
             let (a, b) = (root.join(std::ffi::OsStr::from_bytes(b"\x80.gpkg")), root.join(std::ffi::OsStr::from_bytes(b"\x81.gpkg")));
             assert!(refuse_bad_saves(&s, [a.as_path(), b.as_path()].into_iter(), &[]).is_ok());
+            // In a folder whose name isn't Unicode, the names in it are still compared by case.
+            let folder = root.join(std::ffi::OsStr::from_bytes(b"\x80"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let (upper, lower) = (folder.join("Out.gpkg"), folder.join("out.gpkg"));
+            let error = refuse_bad_saves(&s, [upper.as_path(), lower.as_path()].into_iter(), &[]).unwrap_err();
+            assert!(error.contains("differ only in letter case"), "{error}");
         }
         #[cfg(unix)]
         {
