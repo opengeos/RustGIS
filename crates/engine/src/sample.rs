@@ -254,9 +254,8 @@ pub fn world_project() -> Project {
     // the built project avoids re-parsing the four Natural Earth GeoJSON files and recomputing
     // Jenks breaks on every sample open and test. Renew live map and layer instance ids on each
     // copy so a fresh sample session never shares identities with an earlier one.
-    // One look at the view, so the countries are its own. (Not by comparing the text's address
-    // with `COUNTRIES`: a constant's text has an address in each crate that uses it, so that
-    // never matched here, and every sample was built again.)
+    // The view is read once and decides: the default view's countries are `COUNTRIES`, built in.
+    // (Not the text's address: each crate that uses the constant has its own copy of it.)
     let shown = view();
     if shown == View::DEFAULT {
         static DEFAULT_WORLD: std::sync::OnceLock<Project> = std::sync::OnceLock::new();
@@ -275,6 +274,8 @@ pub fn world_project() -> Project {
         }
         return p;
     }
+    // `view` gives a view only once its countries are at hand, so `text` has them; the fallback
+    // is what `countries` takes too.
     build_world_project(text(shown).unwrap_or(COUNTRIES))
 }
 
