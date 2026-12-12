@@ -269,6 +269,9 @@ fn keys_an_svg_arrow_does_not_draw_are_said() {
     assert!(said[0].starts_with("Element Properties: "), "{said:?}");
     assert!(said[0].contains("style, font, haloWidth"), "{said:?}");
     assert!(!said[0].contains("fill"), "{said:?}");
+    // One key reads as one: "style isn't drawn".
+    let said = update(&mut s, json!({"style": "compass"}));
+    assert!(said.len() == 1 && said[0].contains("style isn't drawn:"), "{said:?}");
     // The colours are drawn into the SVG: nothing to say.
     assert!(update(&mut s, json!({"fill": "#336699", "outline": "#112233"})).is_empty());
     // The same keys, with the SVG taken away in the same call: the arrow is drawn from them.

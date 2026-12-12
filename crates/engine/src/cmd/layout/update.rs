@@ -52,7 +52,10 @@ pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: us
     let given: Vec<&str> = ["style", "font", "fallback"].into_iter().chain(HALO_KEYS).filter(|k| gives(p, k)).collect();
     if svg && !given.is_empty() {
         let list = given.join(", ");
-        s.notify(format!("{title}: {list} aren't drawn: the SVG draws the arrow, the N too"), false);
+        s.notify(
+            format!("{title}: {list} {} drawn: the SVG draws the arrow, the N too", if given.len() == 1 { "isn't" } else { "aren't" }),
+            false,
+        );
     }
 }
 
