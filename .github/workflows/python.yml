@@ -75,7 +75,8 @@ jobs:
         run: |
           set -euo pipefail
           # An unlabelled pull request tests only when it changes the package (its bindings' source
-          # and tests take the fast path), and builds the sdist only when it changes packaging.
+          # and tests take the fast path), and builds the sdist only when it changes packaging or
+          # test_session.py, which the sdist job runs.
           run_tests=true
           pr_fast=false
           if [ "$EVENT" = pull_request ] && ! jq -e 'any(.[]; . == "ci:macos" or . == "ci:windows" or . == "ci:full")' <<<"${LABELS:-[]}" >/dev/null; then
@@ -84,10 +85,10 @@ jobs:
               changed_file="$(mktemp)"
               trap 'rm -f "$changed_file"' EXIT
               if git diff -z --no-renames --name-only "$fork_point" HEAD >"$changed_file" 2>/dev/null; then
-                if ! grep -zqE '^(apps/rustgis-python/|(.*/)?Cargo\.(toml|lock)$|\.github/workflows/(python|test-python)\.yml$|\.github/scripts/platforms\.sh$)' "$changed_file"; then
+                if ! grep -zqE '^(apps/rustgis-python/|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$|\.github/scripts/platforms\.sh$)' "$changed_file"; then
                   run_tests=false
                 fi
-                if ! grep -zqE '^(apps/rustgis-python/(pyproject\.toml|build\.rs|README\.md|LICENSE|THIRD-PARTY-LICENSES\.txt)$|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$)' "$changed_file"; then
+                if ! grep -zqE '^(apps/rustgis-python/(pyproject\.toml|build\.rs|README\.md|LICENSE|THIRD-PARTY-LICENSES\.txt|tests/test_session\.py)$|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$)' "$changed_file"; then
                   pr_fast=true
                 fi
               fi
