@@ -75,6 +75,7 @@ jobs:
       programs: ${{ steps.scopes.outputs.programs }}
       overlay: ${{ steps.scopes.outputs.overlay }}
       test_filter: ${{ steps.scopes.outputs.test_filter }}
+      python_labelled: ${{ steps.scopes.outputs.python_labelled }}
     steps:
       # The history, without file contents, to find where the branch left the base.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -155,56 +156,68 @@ jobs:
           programs=true
           overlay=true
           test_filter=""
+          python_labelled=false
           ci_full=false
+          ci_platform_label=false
           if jq -e 'type == "array" and index("ci:full") != null' <<<"${LABELS:-[]}" >/dev/null 2>&1; then
             ci_full=true
           fi
-          if [ "$ci_full" = false ] && { [ "$EVENT" = pull_request ] || [ "$EVENT" = merge_group ]; }; then
+          if jq -e 'type == "array" and any(.[]; . == "ci:macos" or . == "ci:windows" or . == "ci:full")' <<<"${LABELS:-[]}" >/dev/null 2>&1; then
+            ci_platform_label=true
+          fi
+          if [ "$EVENT" = pull_request ] || [ "$EVENT" = merge_group ]; then
             base="origin/${BASE_REF:-main}"
             if fork_point="$(git merge-base HEAD "$base" 2>/dev/null)"; then
               changed_file="$(mktemp)"
               trap 'rm -f "$changed_file"' EXIT
               if git diff -z --no-renames --name-only "$fork_point" HEAD >"$changed_file" 2>/dev/null; then
-                if ! grep -zqE '^(Cargo\.lock|(.*/)?Cargo\.toml|deny\.toml|about\.toml|xtask/src/(main|notices)\.rs|(.*/)?THIRD-PARTY-LICENSES\.txt|\.github/scripts/[^/]+\.py|\.github/workflows/ci\.yml|crates/map/src/color/(scientific|matplotlib)\.rs|crates/tiles/src/(symbols|style)\.rs|crates/data/src/(raster/crs|esripbf)\.rs)$|^third-party/' "$changed_file" && ! grep -ziqE '(^|/)\.cargo(/|$)' "$changed_file"; then
-                  licenses=false
+                # Labelled PRs (`ci:macos`/`ci:windows`/`ci:full`) that only change crate sources
+                # don't match python.yml's path filter, so run test-python.yml here on new pushes.
+                if [ "$EVENT" = pull_request ] && [ "$ci_platform_label" = true ] \
+                  && ! grep -zqE '^(apps/rustgis-python/|(.*/)?Cargo\.toml$|Cargo\.lock$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$|\.github/scripts/platforms\.sh$)' "$changed_file"; then
+                  python_labelled=true
                 fi
-                # Project schema derives live only in geom, data and engine project/schema files
-                # (plus any PR introducing `feature = "schema"` or `schemars` elsewhere). Always
-                # runs on push to main and ci:full.
-                if ! grep -zqE '^(crates/geom/src/lib\.rs|crates/data/src/(lib|date|geometry|value|raster/crs)\.rs|crates/engine/src/(lib|project|project_capabilities|schema)\.rs|crates/engine/src/project/|crates/engine/examples/project_schema\.rs|crates/(geom|data|engine)/Cargo\.toml|schema/|Cargo\.(toml|lock)$|rust-toolchain|xtask/src/main\.rs$|\.github/workflows/ci\.yml$)' "$changed_file" \
-                  && [ -z "$(git diff -G 'feature = "schema"|schemars' --name-only "$fork_point" HEAD -- crates/ 2>/dev/null)" ]; then
-                  schema=false
-                fi
-                # Non-web PRs still run `cargo check --target wasm32-unknown-unknown -p rustgis-web`;
-                # full Trunk packaging + Chrome smoke tests run on web PRs, push to main, and nightly.
-                if ! grep -zqE '^(apps/rustgis-web/|Cargo\.lock$|rust-toolchain|xtask/src/main\.rs$|\.github/workflows/ci\.yml$)' "$changed_file"; then
-                  wasm_browser=false
-                fi
-                # GDAL/DuckDB second pass runs on PRs touching GDAL/DuckDB/external/reload paths,
-                # plus every push to main and nightly.
-                if ! grep -zqE '^(crates/data/src/(source/(gdal|duckdb|external)|raster/gdal|filegdb)|crates/engine/src/(cmd/|project|sources)|crates/engine/tests/integration/portable_projects/|Cargo\.lock$|rust-toolchain|\.github/(scripts/(gdal-duckdb|install-gdal-duckdb)|workflows/(ci|test-rust)\.yml))' "$changed_file"; then
-                  programs=false
-                fi
-                # GEOS overlay comparison runs on PRs touching analysis or overlay code, plus
-                # every push to main and nightly (256 fresh-seed cases).
-                if ! grep -zqE '^(crates/analysis/|crates/data/src/overlay|Cargo\.lock$|rust-toolchain|\.github/workflows/(ci|test-rust)\.yml)' "$changed_file"; then
-                  overlay=false
-                fi
-                # Exhaustive slow suites that run on every push to main and nightly: skip on PRs
-                # unless their own crate/file changed.
-                excludes=()
-                if ! grep -zqE '^crates/(ui-egui|ui-touch)/' "$changed_file"; then
-                  excludes+=('test(/every_control_can_be_reached/)')
-                fi
-                if ! grep -zqE '^crates/engine/src/tests/cancellation\.rs$' "$changed_file"; then
-                  excludes+=('test(/cancelling_at_each_check_leaves_nothing_behind/)')
-                fi
-                if ! grep -zqE '^crates/data/src/filegdb' "$changed_file"; then
-                  excludes+=('test(/filegdb::tests::hostile_bytes_never_panic/)')
-                fi
-                if [ "${#excludes[@]}" -gt 0 ]; then
-                  joined="$(printf ' | %s' "${excludes[@]}")"
-                  test_filter="not (${joined# | })"
+                if [ "$ci_full" = false ]; then
+                  if ! grep -zqE '^(Cargo\.lock|(.*/)?Cargo\.toml|deny\.toml|about\.toml|xtask/src/(main|notices)\.rs|(.*/)?THIRD-PARTY-LICENSES\.txt|\.github/scripts/[^/]+\.py|\.github/workflows/ci\.yml|crates/map/src/color/(scientific|matplotlib)\.rs|crates/tiles/src/(symbols|style)\.rs|crates/data/src/(raster/crs|esripbf)\.rs)$|^third-party/' "$changed_file" && ! grep -ziqE '(^|/)\.cargo(/|$)' "$changed_file"; then
+                    licenses=false
+                  fi
+                  # Project schema derives live in geom, data, engine project/schema files, and
+                  # group_file.rs (LAYER_GROUP in CAPABILITIES), plus any diff touching `schemars`
+                  # or `feature = "schema"`. Always runs on push to main and ci:full.
+                  if ! grep -zqE '^(crates/geom/src/lib\.rs|crates/data/src/(lib|date|geometry|value|raster/crs)\.rs|crates/engine/src/(lib|project|project_capabilities|schema)\.rs|crates/engine/src/project/|crates/engine/src/cmd/group_file\.rs|crates/engine/examples/project_schema\.rs|crates/(geom|data|engine)/Cargo\.toml|schema/|Cargo\.(toml|lock)$|rust-toolchain|xtask/src/main\.rs$|\.github/workflows/ci\.yml$)' "$changed_file" \
+                    && [ -z "$(git diff -G 'feature = "schema"|schemars' --name-only "$fork_point" HEAD -- crates/ 2>/dev/null)" ]; then
+                    schema=false
+                  fi
+                  # Non-web PRs still run `cargo check --target wasm32-unknown-unknown -p rustgis-web`;
+                  # full Trunk packaging + Chrome smoke tests run on web PRs, push to main (before
+                  # web-deploy.yml publishes), ci:full, and nightly.
+                  if ! grep -zqE '^(apps/rustgis-web/|Cargo\.lock$|rust-toolchain|xtask/src/main\.rs$|\.github/workflows/ci\.yml$)' "$changed_file"; then
+                    wasm_browser=false
+                  fi
+                  # GDAL/DuckDB second pass runs on PRs touching GDAL/DuckDB/external/reload paths,
+                  # engine tests, or any diff touching `test_runs(`, plus every push to main and nightly.
+                  if ! grep -zqE '^(crates/data/src/(source/(gdal|duckdb|external)|raster/gdal|filegdb)|crates/engine/src/(cmd/|project|sources|tests)|crates/engine/tests/|Cargo\.lock$|rust-toolchain|\.github/(scripts/(gdal-duckdb|install-gdal-duckdb)|workflows/(ci|test-rust)\.yml))' "$changed_file" \
+                    && [ -z "$(git diff -G 'test_runs[[:space:]]*\(' --name-only "$fork_point" HEAD -- crates/data crates/engine 2>/dev/null)" ]; then
+                    programs=false
+                  fi
+                  # GEOS overlay comparison runs on PRs touching analysis or overlay code, plus
+                  # every push to main and nightly (256 fresh-seed cases).
+                  if ! grep -zqE '^(crates/analysis/|crates/data/src/overlay|Cargo\.lock$|rust-toolchain|\.github/workflows/(ci|test-rust)\.yml)' "$changed_file"; then
+                    overlay=false
+                  fi
+                  # Exhaustive slow suites that run on every push to main and nightly: skip on PRs
+                  # unless their own crate/module changed.
+                  excludes=()
+                  if ! grep -zqE '^crates/(ui-egui|ui-touch)/' "$changed_file"; then
+                    excludes+=('test(/every_control_can_be_reached/)')
+                  fi
+                  if ! grep -zqE '^crates/data/src/filegdb' "$changed_file"; then
+                    excludes+=('test(/filegdb::tests::hostile_bytes_never_panic/)')
+                  fi
+                  if [ "${#excludes[@]}" -gt 0 ]; then
+                    joined="$(printf ' | %s' "${excludes[@]}")"
+                    test_filter="not (${joined# | })"
+                  fi
                 fi
               fi
             fi
@@ -228,8 +241,9 @@ jobs:
             echo "programs=$programs"
             echo "overlay=$overlay"
             echo "test_filter=$test_filter"
+            echo "python_labelled=$python_labelled"
           } >> "$GITHUB_OUTPUT"
-          echo "Job scopes: licenses=$licenses schema=$schema wasm=$wasm wasm_browser=$wasm_browser rows=$rows programs=$programs overlay=$overlay test_filter=${test_filter:-<all>}"
+          echo "Job scopes: licenses=$licenses schema=$schema wasm=$wasm wasm_browser=$wasm_browser rows=$rows programs=$programs overlay=$overlay python_labelled=$python_labelled test_filter=${test_filter:-<all>}"
       # Timer waits and ignored tests carry their reasons. Runs on the whole workspace every time
       # (reuses the xtask already built above, #2289).
       - name: Test hygiene
@@ -467,6 +481,16 @@ jobs:
       overlay: ${{ needs.preflight.outputs.overlay == 'true' }}
       test-filter: ${{ needs.preflight.outputs.test_filter }}
 
+  # Labelled crate-only PRs (`ci:macos`, `ci:windows`, `ci:full`) don't trigger python.yml's path
+  # filter on subsequent pushes; run Python tests here for them without spawning python.yml on
+  # every unlabelled crate PR.
+  python_labelled:
+    needs: preflight
+    if: needs.preflight.outputs.python_labelled == 'true'
+    uses: ./.github/workflows/test-python.yml
+    with:
+      os: ${{ needs.preflight.outputs.os }}
+
   # A test that failed and then passed on a retry (.config/nextest.toml) on a push to main gets an
   # issue, or a comment on its open one: a retry hides a flaky test from the run, not from us. A
   # pull request only lists them in the test jobs' summaries. Like nightly.yml's report, it writes
@@ -513,7 +537,7 @@ jobs:
   # each conditional job was meant to run, and `preflight`, `lint`, and `test` always run.
   tests_pass:
     name: Tests pass
-    needs: [preflight, lint, wasm, ios, android, licenses, schema, test]
+    needs: [preflight, lint, wasm, ios, android, licenses, schema, test, python_labelled]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -524,6 +548,7 @@ jobs:
           RUNS_LICENSES: ${{ needs.preflight.outputs.licenses }}
           RUNS_SCHEMA: ${{ needs.preflight.outputs.schema }}
           RUNS_WASM: ${{ needs.preflight.outputs.wasm }}
+          RUNS_PYTHON_LABELLED: ${{ needs.preflight.outputs.python_labelled }}
         run: |
           set -euo pipefail
           meant_to_run() {
@@ -533,6 +558,7 @@ jobs:
               licenses) echo "$RUNS_LICENSES" ;;
               schema) echo "$RUNS_SCHEMA" ;;
               wasm) echo "$RUNS_WASM" ;;
+              python_labelled) echo "$RUNS_PYTHON_LABELLED" ;;
               *) echo true ;;
             esac
           }

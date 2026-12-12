@@ -1,8 +1,8 @@
-//! `cargo xtask rows [--update] [--list]`: counts the places outside `rustgis-data` that use a
-//! layer's rows directly (the row vector behind `Features`, or a `Feature`'s `id`, `geometry` and
-//! `attrs`) instead of the row accessors, and fails when there are more than `xtask/row-uses.txt`
-//! allows (#2431). Moving the rows to columns needs that number at zero; this stops it growing in
-//! the meantime.
+//! `cargo xtask rows [--update] [--list] [--workspace | -p <package>...]`: counts the places
+//! outside `rustgis-data` that use a layer's rows directly (the row vector behind `Features`, or a
+//! `Feature`'s `id`, `geometry` and `attrs`) instead of the row accessors, and fails when there are
+//! more than `xtask/row-uses.txt` allows (#2431). Moving the rows to columns needs that number at
+//! zero; this stops it growing in the meantime.
 //!
 //! The compiler finds them, not a pattern: `cargo check` of the workspace's libraries and programs
 //! (not tests, examples or benches) with `rustgis-data`'s `count-row-uses` feature, which marks the
@@ -104,8 +104,10 @@ fn errors(output: &str) -> Vec<String> {
 }
 
 /// Runs the check build and returns the uses it reports. When `packages` is empty, checks the whole
-/// workspace; otherwise checks only those packages (only allowed when the stored limit is zero, so
-/// a partial check can never miss a use that would push the count over a non-zero limit).
+/// workspace; otherwise checks only those packages (only allowed when the stored limit is zero).
+/// A `-p` build activates only features enabled by the listed packages, so callers that want full
+/// feature coverage pass the full reverse-dependency closure (as `cargo xtask changed --list` does)
+/// or leave `packages` empty to check `--workspace`.
 fn measure(root: &Path, packages: &[String]) -> Result<BTreeSet<Use>, String> {
     let mut args: Vec<String> = vec!["check".into()];
     if packages.is_empty() {

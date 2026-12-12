@@ -17,6 +17,7 @@ on:
     paths:
       - "apps/rustgis-python/**"
       - "Cargo.toml"
+      - "**/Cargo.toml"
       - "Cargo.lock"
       - "LICENSE"
       - "THIRD-PARTY-LICENSES.txt"
@@ -27,6 +28,7 @@ on:
     paths:
       - "apps/rustgis-python/**"
       - "Cargo.toml"
+      - "**/Cargo.toml"
       - "Cargo.lock"
       - "LICENSE"
       - "THIRD-PARTY-LICENSES.txt"

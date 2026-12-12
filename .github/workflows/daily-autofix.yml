@@ -4,12 +4,17 @@ name: Daily autofix
 # and has opened or updated a tracking issue.
 #
 # Two-job security boundary (matching claude-autofix.yml):
-#   fix      checks out the failing commit on main with no push credentials, collects the failed
-#            job logs, runs Claude with CLAUDE_CODE_OAUTH_TOKEN and a read-only GITHUB_TOKEN,
-#            verifies the fix and checks for leaked tokens, and uploads a git bundle.
+#   fix      checks out the failing commit on main with no push credentials, saves `.git/config`
+#            and `.git/hooks`, collects failed job logs, runs Claude WITHOUT Bash (read/edit only,
+#            so untrusted log text cannot execute shell commands next to CLAUDE_CODE_OAUTH_TOKEN),
+#            restores `.git/config` and `.git/hooks`, verifies the edits in a token-free step,
+#            commits and bundles in a token-free step, then scans the bundle for leaked tokens in
+#            its own step before uploading the bundle.
 #   open-pr  runs in a fresh runner with AUTOMERGE_TOKEN (never sees CLAUDE_CODE_OAUTH_TOKEN),
 #            verifies the bundle is based on GITHUB_SHA and touches nothing under `.github/`,
-#            pushes a branch, opens a PR referencing `Fixes #<issue>`, and comments on the issue.
+#            pushes `fix/daily-<slug>-<run_id>`, opens a PR referencing `Fixes #<issue>`, and
+#            comments on the issue. `fix/daily-*` branches are never auto-merged (automerge.yml
+#            requires a maintainer to add the `automerge` label).
 
 on:
   workflow_call:
@@ -96,10 +101,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.check.outputs.run == 'true'
         with:
-          shared-key: test
+          shared-key: lint
           save-if: false
 
-      - name: Collect failed job logs
+      - name: Save trusted git config and collect failed job logs
+        id: stage
         if: steps.check.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -110,8 +116,14 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ inputs.run-id }}
         run: |
           set -euo pipefail
-          mkdir -p .autofix
+          mkdir -p .autofix "$RUNNER_TEMP/git-saved"
           grep -qxF '/.autofix' .git/info/exclude 2>/dev/null || echo '/.autofix' >> .git/info/exclude
+          # Snapshot trusted `.git/config` and `.git/hooks` before Claude runs so any tampering
+          # is overwritten before post-agent git commands run.
+          cp .git/config "$RUNNER_TEMP/git-saved/config"
+          tar -cf "$RUNNER_TEMP/git-saved/hooks.tar" -C .git hooks
+          saved_sum="$(sha256sum "$RUNNER_TEMP/git-saved/config" "$RUNNER_TEMP/git-saved/hooks.tar" | sha256sum | cut -d' ' -f1)"
+          echo "saved_sum=$saved_sum" >> "$GITHUB_OUTPUT"
           cat > .autofix/context.md <<EOF
           - Workflow: ${SLUG}
           - Failing run: ${RUN_URL}
@@ -136,7 +148,11 @@ jobs:
             mv .autofix/failure-logs.tmp .autofix/failure-logs.txt
           fi
 
+      # Claude runs with Read/Grep/Glob/Edit/Write only (no Bash tool): untrusted failure logs are
+      # in the prompt alongside CLAUDE_CODE_OAUTH_TOKEN, so no shell or test code may execute here.
+      # Verification runs in the next token-free step after restoring trusted git configuration.
       - name: Attempt fix with Claude
+        id: claude
         if: steps.check.outputs.run == 'true'
         continue-on-error: true
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1 (Claude Code 2.1.220)
@@ -151,28 +167,26 @@ jobs:
 
             Diagnose the root cause of the failure:
               - If the failure is purely transient infrastructure or external network flakiness (for example an apt mirror error, download timeout, or upstream outage) with no code bug to fix, make NO code changes and explain why in `.autofix/summary.md`.
-              - Otherwise, make the smallest targeted code fix that resolves the failure and add a regression test where appropriate.
+              - Otherwise, make the smallest targeted code fix that resolves the failure and add a regression test where appropriate. Keep edits formatted the way rustfmt would format them.
               - Do not modify `.github/` files, do not add new Cargo dependencies, and do not use em-dashes in commit messages or summaries.
 
-            Verify your changes locally before finishing:
-              - Run `cargo fmt --all`
-              - Run `cargo clippy --locked -p <crate> --all-targets -- -D warnings` for each changed Rust crate
-              - Run `cargo test --locked -p <crate>` for each changed Rust crate (or `python3 -m unittest` / `python3 -m pytest` for Python changes)
-              - If your fix does not compile or pass tests, revert your edits so no broken patch is committed.
+            You have no shell tool here; the workflow verifies formatting and compilation in a later step and the opened PR runs CI. Only edit code you are confident compiles cleanly.
 
-            Do not commit or push; the workflow commits and opens the PR. Finish by writing:
+            Do not commit or push; the workflow commits and opens the PR. Finish by writing BOTH files:
               - `.autofix/commit-message.txt`: conventional commit subject under 70 characters (for example `fix(engine): ...`), blank line, short body explaining the root cause and fix.
-              - `.autofix/summary.md`: 2 to 5 concise bullet points explaining the root cause, the fix, and how it was verified.
+              - `.autofix/summary.md`: 2 to 5 concise bullet points explaining the root cause and the fix.
           claude_args: |
             --model claude-haiku-5-5
-            --max-turns 80
-            --tools "Read,Grep,Glob,Edit,Write,Bash"
+            --max-turns 60
+            --tools "Read,Grep,Glob,Edit,Write"
             --disallowedTools "Read(//proc/**),Read(//sys/**),Read(/${{ runner.temp }}/**),Read(~/.claude/**),Read(.git/config),Edit(/${{ runner.temp }}/**),Edit(.git/**),Edit(.github/**),Write(.github/**),Edit(~/.claude/**),Edit(~/.gitconfig),Edit(~/.config/git/**)"
-            --allowedTools "Read,Grep,Glob,Edit,Write,Bash(cargo fmt:*),Bash(cargo check:*),Bash(cargo clippy:*),Bash(cargo test:*),Bash(cargo xtask:*),Bash(python3 -m unittest:*),Bash(python3 -m pytest:*)"
+            --allowedTools "Read,Grep,Glob,Edit,Write"
 
-      - name: Commit, check for leaks, and bundle
+      # Token-free step: verify Claude finished cleanly, restore trusted `.git/config` and
+      # `.git/hooks`, format and compile-check any Rust edits, then commit and bundle.
+      - name: Verify, commit, and bundle
         id: commit
-        if: steps.check.outputs.run == 'true'
+        if: steps.check.outputs.run == 'true' && steps.claude.outcome == 'success'
         shell: /usr/bin/bash --noprofile --norc -p -eu {0}
         env:
           LD_PRELOAD: ""
@@ -189,17 +203,27 @@ jobs:
           GIT_AUTHOR_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
           GIT_COMMITTER_NAME: "github-actions[bot]"
           GIT_COMMITTER_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
-          ISSUE: ${{ inputs.issue }}
-          SLUG: ${{ inputs.slug }}
-          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          READ_TOKEN: ${{ github.token }}
-          OUTPUT: ${{ runner.temp }}/output.txt
+          SAVED_SUM: ${{ steps.stage.outputs.saved_sum }}
         run: |
           set -euo pipefail
-          PATH=/usr/bin:/bin
+          PATH=/usr/bin:/bin:$HOME/.cargo/bin
           for v in $(compgen -e); do
             case "$v" in GIT_AUTHOR_*|GIT_COMMITTER_*|GIT_CONFIG_GLOBAL|GIT_CONFIG_NOSYSTEM) ;; GIT_*) unset "$v" ;; esac
           done
+          actual_sum="$(sha256sum "$RUNNER_TEMP/git-saved/config" "$RUNNER_TEMP/git-saved/hooks.tar" | sha256sum | cut -d' ' -f1)"
+          if [ "$actual_sum" != "$SAVED_SUM" ]; then
+            echo "::error::Saved git configuration checksum mismatch; aborting."
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/git-saved/config" .git/config
+          rm -rf .git/hooks
+          tar -xf "$RUNNER_TEMP/git-saved/hooks.tar" -C .git
+          # Require both finish markers so a partial or aborted Claude run never opens a PR.
+          if [ ! -s .autofix/commit-message.txt ] || [ ! -s .autofix/summary.md ]; then
+            echo "Claude did not write both commit-message.txt and summary.md; skipping PR."
+            echo "fixed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git add -A -- .
           git reset -q -- .autofix
           if git diff --cached --quiet; then
@@ -213,20 +237,52 @@ jobs:
             echo "fixed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          msg=.autofix/commit-message.txt
-          if [ ! -s "$msg" ]; then
-            printf 'fix: repair daily %s failure (#%s)\n' "$SLUG" "$ISSUE" > "$msg"
+          # Verify Rust edits compile and lint cleanly before publishing a PR.
+          if [ -n "$(git diff --cached --name-only -- '*.rs' 'Cargo.toml' 'Cargo.lock')" ]; then
+            cargo fmt --all
+            git add -A -- .
+            git reset -q -- .autofix
+            if ! cargo clippy --workspace --all-targets --locked -- -D warnings; then
+              echo "::warning::Automated fix failed clippy; skipping PR."
+              echo "fixed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
-          git commit -q -F "$msg"
+          git commit -q -F .autofix/commit-message.txt
           git branch -f autofix HEAD
           git bundle create .autofix/autofix.bundle autofix --not "$GITHUB_SHA"
+          echo "fixed=true" >> "$GITHUB_OUTPUT"
+
+      # Dedicated token-leak check after `.git` restore and bundling: runs no `git add` and no
+      # build tools while tokens are in the environment.
+      - name: Check for a leaked token
+        if: steps.commit.outputs.fixed == 'true'
+        shell: /usr/bin/bash --noprofile --norc -p -eu {0}
+        env:
+          LD_PRELOAD: ""
+          LD_LIBRARY_PATH: ""
+          LD_AUDIT: ""
+          BASH_ENV: ""
+          ENV: ""
+          SHELLOPTS: ""
+          BASHOPTS: ""
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_EXEC_PATH: ""
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          READ_TOKEN: ${{ github.token }}
+          OUTPUT: ${{ runner.temp }}/output.txt
+        run: |
+          PATH=/usr/bin:/bin
+          for v in $(compgen -e); do case "$v" in GIT_CONFIG_GLOBAL|GIT_CONFIG_NOSYSTEM) ;; GIT_*) unset "$v" ;; esac; done
+          heads="$(git bundle list-heads .autofix/autofix.bundle | cut -d' ' -f1)"
+          [ "$heads" = "$(git rev-parse HEAD)" ] || { echo "::error::The bundle doesn't hold HEAD."; exit 1; }
           { cat .autofix/commit-message.txt .autofix/summary.md 2>/dev/null || true
             git log -p --text --format=%B "$GITHUB_SHA..HEAD"; } > "$OUTPUT"
           if [ -z "$TOKEN" ] || [ -z "$READ_TOKEN" ] || grep -qaF -- "$TOKEN" "$OUTPUT" || grep -qaF -- "$READ_TOKEN" "$OUTPUT"; then
             echo "::error::Generated output contains a token; aborting."
             exit 1
           fi
-          echo "fixed=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.commit.outputs.fixed == 'true'

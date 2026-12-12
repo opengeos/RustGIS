@@ -122,8 +122,11 @@ measures.
   dead code in the browser build and fails it: put it behind `#[cfg(not(target_arch = "wasm32"))]`
   and check as CI does, with
   `RUSTFLAGS='-D warnings' cargo build --locked --target wasm32-unknown-unknown -p rustgis-web`.
-  The same CI job then runs that build in Chrome (`apps/rustgis-web/smoke/run.mjs`, steps in its
-  header), failing on any page error, console error or panic, such as `std::time` in the browser.
+  The same CI job runs that build in Chrome (`apps/rustgis-web/smoke/run.mjs`, steps in its
+  header) on PRs touching `apps/rustgis-web/`, on every push to `main` (before `web-deploy.yml`
+  publishes `web.rustgis.app`), on `ci:full`, and daily in `nightly.yml` (other PRs run
+  `cargo check --locked --target wasm32-unknown-unknown -p rustgis-web`), failing on any page error,
+  console error or panic, such as `std::time` in the browser.
   The same smoke step runs the production Fetch-body reader in Chrome (`smoke/ranges.mjs`),
   checking range and budget boundaries, decoded gzip length and failed or pending cancellations;
   both runners share `smoke/chrome.mjs` for Chrome control.
@@ -178,10 +181,10 @@ A test that needs GDAL or DuckDB skips with `if !gdal::test_runs().unwrap() { re
 `raster::gdal::`), never on `available()` or `usable()`: CI's `GDAL and DuckDB` step (in
 `Test (ubuntu-latest)`) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
 so only then does a missing program fail it. On pull requests and in the merge queue, when
-GDAL, DuckDB, reload or engine command paths change, it runs every `test_runs()` caller in the selected
-packages (found by `.github/scripts/gdal-duckdb-filter.py`), while pushes to `main` and the daily
-nightly run execute the full `rustgis-data` and `rustgis-engine` suites (including fallback paths
-reached without calling `test_runs()`).
+GDAL, DuckDB, external/filegdb, reload, engine command/test, or `test_runs()` paths change, it runs
+every `test_runs()` caller in the selected packages (found by `.github/scripts/gdal-duckdb-filter.py`),
+while pushes to `main` and the daily nightly run execute the full `rustgis-data` and `rustgis-engine`
+suites (including fallback paths reached without calling `test_runs()`).
 `clippy.toml` refuses the four sphere measures in `rustgis-geom` (`haversine_m`, `geodesic_length_m`,
 `geodesic_ring_perimeter_m`, `geodesic_ring_area_m2`): the Earth measures on the WGS 84 ellipsoid
 (`wgs84_distance_m`, `wgs84_length_m`, `wgs84_step_m`, `wgs84_ring_perimeter_area_m2`), and a call kept on
