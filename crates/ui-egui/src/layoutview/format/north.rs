@@ -56,7 +56,7 @@ pub(super) fn north_arrow_rows(app: &mut RustGisApp, ui: &mut Ui, e: &Element, u
         });
         ui.end_row();
     }
-    // The grid's last rows: nothing after them needs to stay usable.
+    // Dims what follows, the N's font and halo: the SVG draws the N itself.
     if drawn {
         ui.disable();
     }

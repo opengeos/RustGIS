@@ -550,7 +550,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   To use your own north symbol, click **Choose File…** under **SVG** (desktop only) or give the
   north arrow an SVG from a command (`"svg"` with its text, or `"path"` with a file on this
   computer). **Remove**, or `"svg":null`, brings the arrow back. While the SVG is drawn, **Style**,
-  **Font** and the halo are dimmed. The SVG replaces the whole box, the N too, which the SVG draws itself as paths, with **Fill** and **Outline** set
+  **Font** and the halo are dimmed. The SVG replaces the whole box, the N too, which the SVG
+  draws itself as paths, with **Fill** and **Outline** set
   where the SVG has `param(fill)` and `param(outline)`, and turns with the map, N included. It is
   read as a marker's SVG is: one with filters, text, images, links to other files or animation, or
   with more to draw than a marker's may, or over 256 KiB of text, is refused and the layout left
