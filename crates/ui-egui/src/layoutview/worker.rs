@@ -121,7 +121,7 @@ impl Worker {
         }
         if self.jobs.is_none() {
             let (tx, rx) = mpsc::channel::<Option<Job>>();
-            std::thread::Builder::new().name("Layout page".into()).spawn(move || run(rx))?;
+            std::thread::Builder::new().name("Layout page".into()).spawn(move || rustgis_engine::data::raster::crs::on_worker(|| run(rx)))?;
             self.jobs = Some(tx);
         }
         self.jobs.as_ref().ok_or_else(|| std::io::Error::other("no thread"))
@@ -156,6 +156,8 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
             draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures)
         }));
         let crs_used = rustgis_engine::data::raster::crs::take_used();
+        // Its conversions are noted for this thread alone ([`on_worker`]), and nothing here says them.
+        let _ = rustgis_engine::data::raster::crs::take_converted();
         let done = match drawn {
             Ok(drawn) => Done { drawn, copy: Some(copy), crs_used },
             Err(payload) => {
