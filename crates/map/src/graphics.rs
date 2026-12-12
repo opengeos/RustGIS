@@ -425,11 +425,18 @@ mod tests {
         // Past either end, the clock stops there.
         assert_eq!(wall_clock(60, -3 * h), 0);
         assert_eq!(wall_clock(u64::MAX - 60, 9 * h), u64::MAX);
-        // The map's own values read the computer's clock.
-        let utc = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs();
-        assert_eq!(local_offset(utc), chrono::Local::now().offset().local_minus_utc());
+        // The map's own values read the computer's clock: between the clock read before and after.
+        use chrono::TimeZone;
+        let clock = || {
+            let utc = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs();
+            let at = chrono::Local.timestamp_opt(i64::try_from(utc).unwrap(), 0).single().unwrap();
+            assert_eq!(local_offset(utc), at.offset().local_minus_utc(), "the offset at {utc}");
+            wall_clock(utc, local_offset(utc))
+        };
+        let before = clock();
         let now = TokenValues::of(&crate::Map::new("m"), 1.0).now;
-        assert!(now.abs_diff(wall_clock(utc, local_offset(utc))) < 5, "{now} for {utc}");
+        let after = clock();
+        assert!((before..=after).contains(&now), "{now}, the clock {before} to {after}");
     }
 
     #[test]
