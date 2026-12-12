@@ -17,7 +17,7 @@ const-random-macro, constant_time_eq, core-foundation, core-foundation-sys, core
 cpufeatures, crossbeam-deque, crossbeam-epoch, crossbeam-queue, crossbeam-utils, crypto-common,
 ctutils, data-url, der, der_derive, derive_utils, digest, displaydoc, dunce, either, encoding_rs,
 equivalent, errno, euclid, event-listener, event-listener-strategy, fastrand, fdeflate,
-fearless_simd, filetime, find-msvc-tools, flagset, flatbuffers, flate2, float_eq, fnv,
+fearless_simd, filetime, find-msvc-tools, flagset, flatbuffers, flate2, flatgeobuf, float_eq, fnv,
 form_urlencoded, futures-lite, futures-timer, geo, geo-traits, geo-types, geozero, gif, guillotiere,
 half, hash32, hashbrown, hashlink, hayro, hayro-ccitt, hayro-cmap, hayro-font, hayro-interpret,
 hayro-jbig2, hayro-jpeg2000, hayro-postscript, hayro-syntax, heapless, heck, hkdf, hmac, httparse,
