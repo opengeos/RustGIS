@@ -461,3 +461,27 @@ fn a_colour_an_svg_takes_only_in_part_says_which_part() {
         "{said:?}"
     );
 }
+
+/// A saved SVG that can't be drawn leaves the built-in arrow, said by every export (#4308): a
+/// colour edit on that arrow isn't refused for it, keeps the text, and the export still says so.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_colour_edit_is_not_refused_for_a_saved_svg_that_cant_be_drawn() {
+    use rustgis_data::loss::LossCode;
+    let dir = scratch("saved-bad");
+    let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
+    let kind = &mut s.project.layouts[0].elements.iter_mut().find(|e| u64::from(e.id) == id).unwrap().kind;
+    let rustgis_map::layout::ElementKind::NorthArrow { svg, .. } = kind else { panic!("a north arrow") };
+    *svg = Some("not an image".into());
+    s.run("layout.update", &json!({"element": id, "fill": "#336699", "outline": "#112233"})).unwrap();
+    let element = s.project.layouts[0].elements.iter().find(|e| u64::from(e.id) == id).unwrap();
+    let rustgis_map::layout::ElementKind::NorthArrow { svg, fill, .. } = &element.kind else { panic!("a north arrow") };
+    assert_eq!(svg.as_deref(), Some("not an image"));
+    assert_eq!((fill.r(), fill.g(), fill.b()), (0x33, 0x66, 0x99));
+    let mark = s.notice_mark();
+    let path = dir.join("saved.png").display().to_string();
+    s.run("layout.export", &json!({"path": path, "dpi": 36})).unwrap();
+    assert_eq!(s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedNorthSvg)).count(), 1);
+    // An SVG that draws is still checked with a new colour: this one only has to draw.
+    s.run("layout.update", &json!({"element": id, "svg": SQUARE, "fill": "#445566"})).unwrap();
+}

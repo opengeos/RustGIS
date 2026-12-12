@@ -95,10 +95,17 @@ pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: us
 
 /// A north arrow's SVG after `p` (#4308): `svg` (its text) or `path` (a file), checked to draw in
 /// `fill` and `outline` as a marker's image is, before anything changes; `null` or blank removes it;
-/// `now` when `p` gives neither (checked again then, as a new colour may change what it costs).
+/// `now` when `p` gives neither (checked again then, as a new colour may change what it costs, unless
+/// it already couldn't be drawn in the colours `was`: it stays, said by the view and every export).
 /// A file is read on the command's thread, at most the [`rustgis_render::NORTH_SVG_BYTES`] an
 /// arrow's SVG may be, as [`picture_given`] reads a picture.
-fn north_svg_given(p: &Value, now: Option<&std::sync::Arc<str>>, fill: Rgba, outline: Rgba) -> Result<Option<std::sync::Arc<str>>, String> {
+fn north_svg_given(
+    p: &Value,
+    now: Option<&std::sync::Arc<str>>,
+    was: (Rgba, Rgba),
+    fill: Rgba,
+    outline: Rgba,
+) -> Result<Option<std::sync::Arc<str>>, String> {
     // Null or blank gives none: beside a `path` it gives the path, alone it takes the SVG away.
     let svg = p.get("svg").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
     let path = north_path_param(p)?;
@@ -126,6 +133,9 @@ fn north_svg_given(p: &Value, now: Option<&std::sync::Arc<str>>, fill: Rgba, out
         (None, None) => match now {
             // Only a new colour can change what the SVG costs: other edits keep the one there is.
             Some(t) if p.get("fill").is_none() && p.get("outline").is_none() => return Ok(Some(t.clone())),
+            // A saved text that already can't be drawn stays as it is: the view and every export say
+            // so and draw the built-in arrow, and a colour edit isn't refused for it.
+            Some(t) if rustgis_render::north_svg(t, was.0, was.1).is_err() => return Ok(Some(t.clone())),
             // The same text, so what the element holds stays where its drawn answers are kept.
             Some(t) => t.clone(),
             None => return Ok(None),
@@ -157,8 +167,9 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             };
             let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
             let halo = text_halo(p, *halo)?;
+            let was = (*fill, *outline);
             let (fill, outline) = (color(p, "fill", *fill)?, color(p, "outline", *outline)?);
-            let svg = north_svg_given(p, svg.as_ref(), fill, outline)?;
+            let svg = north_svg_given(p, svg.as_ref(), was, fill, outline)?;
             Ok(Some(ElementKind::NorthArrow { frame: *frame, style, fill, outline, font, font_name, halo, svg }))
         }
         ElementKind::ScaleBar {

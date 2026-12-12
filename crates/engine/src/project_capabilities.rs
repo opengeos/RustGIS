@@ -2148,7 +2148,8 @@ fn north_arrows_with_svg(e: &rustgis_map::layout::Element) -> bool {
 
 /// Whether a `layout.addElement` of a north arrow gives it an SVG, by its text or a file.
 fn adds_with_svg(params: &Value) -> bool {
-    params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("northArrow"))
+    // Exactly as `layout.addElement` reads it: another spelling is refused there.
+    params.get("kind").and_then(Value::as_str) == Some("northArrow")
         && ["svg", "path"].iter().any(|k| params.get(k).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty()))
 }
 
@@ -7733,5 +7734,20 @@ mod tests {
             assert_eq!(map_doc.get("requires").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x == "crs-wkt")), expected);
             assert_eq!(layer_doc.get("requires").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x == "crs-wkt")), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod north_svg_kind_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// `layout.addElement` reads `kind` exactly: only `"northArrow"` is an arrow that needs the capability.
+    #[test]
+    fn only_the_exact_kind_northarrow_asks_for_the_svg_capability() {
+        assert!(adds_with_svg(&json!({"kind": "northArrow", "svg": "<svg/>"})));
+        assert!(!adds_with_svg(&json!({"kind": "NorthArrow", "svg": "<svg/>"})));
+        assert!(!adds_with_svg(&json!({"kind": " northArrow", "svg": "<svg/>"})));
+        assert!(!adds_with_svg(&json!({"kind": "northArrow"})));
     }
 }
