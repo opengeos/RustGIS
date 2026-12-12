@@ -2445,8 +2445,12 @@ mod tests {
         // the same id named otherwise, is opened before it lands: the step names the layer zoomed.
         let first = app.session.map().name.clone();
         app.session.run("map.new", &json!({"name": "M2"})).unwrap();
-        let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
-        let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes.clone(), None, Box::new(Database(file)));
+        // Elsewhere: its features far from the first map's.
+        let mut far = Dataset::new("far", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+        far.push(Some(Geometry::Point(Coord::new(200.0, 50.0))), vec![V::Int(1)]);
+        let far = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&far).unwrap());
+        let file = rustgis_engine::data::source::open_shared("far.fgb", far.clone(), None).unwrap();
+        let source = rustgis_engine::map::source::SourceLayer::from_bytes("far.fgb", far, None, Box::new(Database(file)));
         let mut other = rustgis_engine::map::Layer::new_streamed(1, source);
         other.name = "Q".into();
         app.session.map_mut().layers.push(other);
@@ -2459,14 +2463,34 @@ mod tests {
         {
             *map = "M2".into();
         }
+        // Another query, so that it measures again.
+        app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 1 OR site = 7"})).unwrap();
         app.ws.recording = Some(Vec::new());
         app.session.run("layout.activate", &json!({"layout": "A"})).unwrap();
         app.run("layout.frameZoom", json!({"to": "layer", "layer": "R"})).unwrap();
         app.session.run("layout.activate", &json!({"layout": "D"})).unwrap();
         landed(&mut app, 60);
+        let a = app.session.project.layouts.iter().position(|l| l.name == "A").unwrap();
+        assert!((center(&app, a).x - 10.0).abs() < 1e-6, "the first map's layer 1, not M2's: {:?}", center(&app, a));
         let steps = app.ws.recording.clone().unwrap();
         let step = steps.iter().find(|s| s.command == "layout.frameZoom").expect("recorded");
         assert_eq!(step.params["layer"], "R", "{:?}", step.params);
+        // Its frame set to show another map, with a layer of the same id, before it lands: refused,
+        // and the frame left, not zoomed to that map's layer.
+        app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 1 OR site = 6"})).unwrap();
+        app.session.run("layout.activate", &json!({"layout": "A"})).unwrap();
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": "R"})).unwrap();
+        let before = center(&app, a);
+        let frame = app.session.project.layouts[a].first_frame().unwrap();
+        if let Some(rustgis_engine::map::layout::ElementKind::MapFrame { map, .. }) =
+            app.session.project.layouts[a].element_mut(frame).map(|e| &mut e.kind)
+        {
+            *map = "M2".into();
+        }
+        let mark = app.session.notice_mark();
+        landed(&mut app, 60);
+        assert_eq!(center(&app, a), before, "not zoomed to M2's layer");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("another map")), "{:?}", app.session.notices_since(mark));
     }
 
     /// Import QGIS Project runs on a copy of the session on a thread of its own (#2476): the map it
