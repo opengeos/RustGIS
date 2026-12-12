@@ -203,11 +203,14 @@ jobs:
           compression-level: 0
           retention-days: 1
       # A pull request that changes only a package with no tests runs none (`--no-tests=warn`).
+      # The restored cache may hold an earlier run's report.
       - name: Tests
         if: steps.build.outputs.shards == '[]'
         env:
           PACKAGES: ${{ inputs.packages }}
-        run: cargo nextest run $PACKAGES --locked --profile ci --no-tests=warn
+        run: |
+          rm -f target/nextest/ci/junit.xml
+          cargo nextest run $PACKAGES --locked --profile ci --no-tests=warn
       - name: Flaky tests
         id: flaky
         if: ${{ !cancelled() && steps.build.outputs.shards == '[]' }}
