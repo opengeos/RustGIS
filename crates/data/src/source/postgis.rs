@@ -18,10 +18,7 @@ use crate::raster::Crs;
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
 use postgres::types::ToSql;
 use rustgis_geom::Extent;
-use std::sync::{
-    Arc, Mutex, OnceLock, Weak,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 /// How long a statement may run on the server.
@@ -164,8 +161,8 @@ pub struct Conn {
     config: postgres::Config,
     tls: Tls,
     /// Whether the connection isn't encrypted (`sslmode=disable`, or `prefer` when the server
-    /// offered no TLS).
-    plain: AtomicBool,
+    /// offered no TLS when it was opened), for its life: clients made later never change it.
+    plain: bool,
     /// A connection that saves edits ([`connect_writable`]); every other one is read only.
     writable: bool,
     clients: Pool<postgres::Client>,
@@ -175,11 +172,11 @@ impl Conn {
     /// A connection whose pool starts with `first`: a writable one keeps to that one client.
     fn new(config: postgres::Config, tls: Tls, plain: bool, writable: bool, first: Option<postgres::Client>) -> Self {
         let size = if writable { 1 } else { Pool::<postgres::Client>::read_size() };
-        Conn { config, tls, plain: AtomicBool::new(plain), writable, clients: Pool::new(size, first) }
+        Conn { config, tls, plain, writable, clients: Pool::new(size, first) }
     }
 
     fn is_plain(&self) -> bool {
-        self.plain.load(Ordering::Acquire)
+        self.plain
     }
 
     /// Whether it has a client that may be open; one running a query or save counts, without
@@ -199,13 +196,13 @@ impl Conn {
     fn reconnect_client(&self) -> Result<postgres::Client> {
         let cfg = self.reconnect_cfg();
         let (client, plain) = open_client(&cfg, &self.tls, self.writable)?;
-        // A connection that was encrypted isn't continued in the clear.
+        // A connection that was encrypted isn't continued in the clear. One that started in the clear
+        // stays marked so, whatever its later clients get: they share the connection's note.
         if plain && !self.is_plain() {
             return Err(DataError::Format(
                 "the server no longer offers TLS: connect again with Home › Add › Add Data › Database… to accept that".into(),
             ));
         }
-        self.plain.store(plain, Ordering::Release);
         Ok(client)
     }
 
@@ -2208,6 +2205,7 @@ mod tests {
         let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
         let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
         let size = Pool::<postgres::Client>::read_size();
+        assert!(size > 1, "reading side by side needs more than one thread (the threads setting or the computer's cores)");
         // Each holds its client for a moment: as many backends as the pool holds serve them.
         let pids: Vec<i32> = std::thread::scope(|s| {
             let jobs: Vec<_> = (0..size)

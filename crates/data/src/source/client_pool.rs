@@ -91,14 +91,14 @@ impl<C: Client> Pool<C> {
             slots.idle.retain(|c| !c.is_closed());
             if let Some(client) = slots.idle.pop() {
                 slots.out += 1;
-                return Ok(Lease { pool: self, client: Some(client) });
+                return Ok(Lease { pool: self, client: Some(client), counted: true });
             }
             let held = slots.held_back.is_some_and(|until| Instant::now() < until) && slots.out > 0;
             if slots.out < self.most && !held {
                 slots.out += 1;
                 drop(slots);
                 // Gives the slot back however connecting ends, a panic included.
-                let mut lease = Lease { pool: self, client: None };
+                let mut lease = Lease { pool: self, client: None, counted: true };
                 // Connecting can take as long as its timeout: other layers don't wait for it.
                 match connect() {
                     Ok(client) => {
@@ -106,9 +106,14 @@ impl<C: Client> Pool<C> {
                         return Ok(lease);
                     }
                     Err(e) => {
-                        drop(lease);
+                        // The slot is given back and the hold-back set at once, so no other read
+                        // connects in between.
                         slots = self.lock();
+                        lease.counted = false;
+                        slots.out = slots.out.saturating_sub(1);
                         if slots.out == 0 && slots.idle.is_empty() {
+                            drop(slots);
+                            self.freed.notify_one();
                             return Err(e);
                         }
                         slots.held_back = Some(Instant::now() + HOLD_BACK);
@@ -126,11 +131,16 @@ impl<C: Client> Pool<C> {
 /// connection is open, else its slot freed. `client` is `None` after one that closed is let go.
 pub struct Lease<'a, C: Client> {
     pool: &'a Pool<C>,
-    pub client: Option<C>,
+    pub(super) client: Option<C>,
+    /// Whether it still holds its slot in `out` (a refused connect gives it back itself).
+    counted: bool,
 }
 
 impl<C: Client> Drop for Lease<'_, C> {
     fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
         let mut slots = self.pool.lock();
         slots.out = slots.out.saturating_sub(1);
         if let Some(c) = self.client.take().filter(|c| !c.is_closed()) {
