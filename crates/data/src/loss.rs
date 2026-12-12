@@ -239,6 +239,12 @@ loss_codes! {
         "A layer's drop shadow or outer glow was left out of a drawing, in whole or in part, because there wasn't memory for it, because a tilted view's extrusions cast none of it, or because a shadow's offset moved it mostly outside the layer's legend rows.",
         "Export a smaller map or page, or draw a smaller view, which may leave memory for it. In a tilted view, set the tilt to 0: a view with no tilt casts the effect under the extruded layer. In a legend, a taller legend patch or a smaller shadow offset may show it.",
     ),
+    DroppedLegendSwatch => (
+        "dropped.legend-swatch",
+        Dropped,
+        "A layer's legend swatch was left out because there wasn't memory for its picture.",
+        "Export a smaller page or at a lower dpi, or make the legend or its patch smaller, which may leave memory for it.",
+    ),
     DroppedOffPage => (
         "dropped.off-page",
         Dropped,
@@ -352,6 +358,12 @@ loss_codes! {
         Changed,
         "A map frame's graticule was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a step across of its own).",
         "Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.",
+    ),
+    ChangedGridTypeStep => (
+        "changed.grid-type-step",
+        Changed,
+        "A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.",
+        "Give the grid a step for its new type (`step`, and `stepY` for a step across of its own), with the type or after it.",
     ),
     ChangedOverlayGrid => (
         "changed.overlay-grid",

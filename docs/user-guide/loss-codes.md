@@ -245,6 +245,17 @@ shadow or an outer glow, when:
 it. In a tilted view, set the tilt to 0: a view with no tilt casts the effect under the extruded
 layer. In a legend, a taller legend patch or a smaller shadow offset may show it.
 
+### `dropped.legend-swatch` { #dropped.legend-swatch }
+
+A layer's legend swatch was left out because there wasn't memory for its picture.
+
+**Where you see it:** exporting or drawing a layout, report or presentation whose legend draws a
+composited swatch for a layer (a see-through, stacked, reference-scaled or overhanging line or
+polygon swatch, a see-through or oversized point swatch, or a see-through block of nested sizes),
+when there isn't memory for the swatch's own picture.
+
+**What to do:** Export a smaller page or at a lower dpi, or make the legend or its patch smaller, which may leave memory for it.
+
 ### `dropped.off-page` { #dropped.off-page }
 
 Part of a layout element lies past the page's edge, so the export cut it there, or the whole element
@@ -456,6 +467,14 @@ A map frame's graticule was drawn at a wider step than asked, because its step w
 **Where you see it:** drawing or exporting a layout whose map frame has a graticule with a fine **Interval** (`step`, or `stepY`) over a large extent.
 
 **What to do:** Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.
+
+### `changed.grid-type-step` { #changed.grid-type-step }
+
+A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.
+
+**Where you see it:** changing a map frame's grid **Type** in the Format pane, or its `type` with `layout.update` or `layout.addElement`, when the grid had an **Interval** (`step`) or an **Interval across** (`stepY`) of its own.
+
+**What to do:** Give the grid a step for its new type (`step`, and `stepY` for a step across of its own), with the type or after it.
 
 ### `changed.overlay-grid` { #changed.overlay-grid }
 

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::projection::Flat;
 use rustgis_data::RowRef;
-use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo, WindowRowOrder};
+use rustgis_data::source::{Applied, Batch, FeatureSource, Request, SourceInfo, WindowRowOrder};
 use rustgis_geom::{Coord, Extent};
 use serde::{Deserialize, Serialize};
 
@@ -248,6 +248,10 @@ pub struct SourceLayer {
     /// The layer's definition query, applied while a view is read rather than to the rows read.
     #[serde(skip)]
     pub(crate) query: Option<Query>,
+    /// The extent of the features a definition query keeps, measured for that query on this
+    /// opening ([`SourceLayer::measured_shown`]).
+    #[serde(skip)]
+    shown: Option<Shown>,
     /// A source by its web address being opened (its header or footer being fetched).
     #[serde(skip)]
     opening: Option<Opening>,
@@ -312,6 +316,51 @@ pub struct SourceLayer {
     /// For a layer read live from a SQL Server table (desktop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlserver: Option<SqlServerOrigin>,
+}
+
+/// What measuring the extent of a definition query's features found ([`ShownMeasure::run`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Measured {
+    /// The extent in longitude/latitude of the features it keeps: empty when none is located.
+    Extent(Extent),
+    /// The query shows every feature (one that doesn't parse).
+    Whole,
+    /// It can't be measured on this source, and why.
+    Refused(String),
+}
+
+/// A measured [`Measured`], for the query it was measured for and the source it was measured on.
+#[derive(Clone)]
+struct Shown {
+    query: Query,
+    of: Weak<dyn FeatureSource>,
+    measured: Measured,
+}
+
+/// The measure of the extent of a definition query's features on a source read in place
+/// ([`SourceLayer::shown_measure`]), to run on another thread.
+#[derive(Clone)]
+pub struct ShownMeasure {
+    source: Arc<dyn FeatureSource>,
+    query: Query,
+}
+
+impl ShownMeasure {
+    /// Measures it: by the source itself, which applies the whole query as it reads (a database),
+    /// in one request. A failure to read is an error.
+    pub fn run(&self) -> rustgis_data::Result<Measured> {
+        window::shown_extent(self.source.as_ref(), &self.query)
+    }
+}
+
+/// The query a measure is of: as the view applies it, without a map series page.
+fn shown_query(text: &str, fields: &[rustgis_data::Field]) -> Query {
+    Query { text: text.trim().to_string(), fields: fields.to_vec(), env: Default::default() }
+}
+
+/// Whether two handles are the same opening of a source.
+fn same_source(a: &Arc<dyn FeatureSource>, b: &Arc<dyn FeatureSource>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
 /// A PostGIS table a layer reads live.
@@ -777,6 +826,9 @@ pub struct Window {
     pub kept: usize,
     /// The read kept the definition query's matches: `matched` counts them.
     pub filtered: bool,
+    /// How much of the definition query the source applied as it read, when it applied some
+    /// ([`rustgis_data::source::Narrowed`]): `matched` counts the rows it kept.
+    pub narrowed: Option<Applied>,
     /// The same box in map units, when it was read in the map's own system, which is the
     /// source's ([`SourceLayer::wanted_in`]): a later view is tested against it there.
     pub own: Option<Extent>,
@@ -999,6 +1051,7 @@ impl SourceLayer {
             grids: _,
             window_fields: _,
             query: _,
+            shown: _,
             opening: _,
             error: _,
             schema_refused: _,
@@ -2133,19 +2186,79 @@ impl SourceLayer {
         self.handle.is_some()
     }
 
-    /// When `query` (on a layer of `fields`) can filter only a sample of a view, the source's
-    /// feature count (`None` when it doesn't say) and the most a view reads. That is when the view
-    /// isn't walked with it (a database, GeoJSON or LiDAR read in place, a file by its web address,
-    /// or a query using a row number), and the source holds more features than a view reads,
-    /// doesn't say how many, or the view read now is already a sample (of more bytes than a view
-    /// holds). `None` until open.
-    pub fn query_sample(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<(Option<u64>, usize)> {
+    /// The extent in longitude/latitude of the features `query` keeps (on a layer of `fields`),
+    /// measured on this opening of the source by [`ShownMeasure::run`] (opened again, it is
+    /// measured again).
+    pub fn measured_shown(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<Measured> {
+        let (shown, h) = (self.shown.as_ref()?, self.handle.as_ref()?);
+        let same = shown.of.upgrade().is_some_and(|of| same_source(&of, h));
+        (same && shown.query == shown_query(query, fields)).then(|| shown.measured.clone())
+    }
+
+    /// What measuring the extent of the features `query` keeps (on a layer of `fields`) needs, to
+    /// run on another thread: `None` before the source opens, when it can't be measured
+    /// ([`SourceLayer::shown_refusal`]), and when it is measured already. A source that applies the
+    /// query as it reads (a database) is measured each time: its rows can change while it is open,
+    /// and asking costs one request.
+    pub fn shown_measure(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<ShownMeasure> {
+        let (source, query) = (self.handle.clone()?, shown_query(query, fields));
+        if window::unmeasured(source.as_ref(), &query).is_some()
+            || (self.measured_shown(&query.text, fields).is_some() && window::narrows(source.as_ref(), &query).is_none())
+        {
+            return None;
+        }
+        Some(ShownMeasure { source, query })
+    }
+
+    /// Why the extent of the features `query` keeps (on a layer of `fields`) isn't measured on this
+    /// source, such as a file, which isn't read whole to find them: `None` when it is, or the source
+    /// isn't open. Reads nothing.
+    pub fn shown_refusal(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<&'static str> {
+        window::unmeasured(self.handle.as_deref()?, &shown_query(query, fields))
+    }
+
+    /// Whether `m` measures `query` (on a layer of `fields`) on this opening of the source.
+    fn measures_now(&self, m: &ShownMeasure, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        self.handle.as_ref().is_some_and(|h| same_source(h, &m.source)) && m.query == shown_query(query, fields)
+    }
+
+    /// Keeps what `m` measured, when it measures `query` (on a layer of `fields`) on this opening
+    /// of the source: whether it did. A measure of another query or opening is dropped, so it
+    /// can't stand in later without what it said.
+    pub fn keep_shown(&mut self, m: &ShownMeasure, measured: Measured, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        let now = self.measures_now(m, query, fields);
+        if now {
+            self.shown = Some(Shown { query: m.query.clone(), of: Arc::downgrade(&m.source), measured });
+        }
+        now
+    }
+
+    /// Forgets what was measured, when `m`, which failed, measures `query` (on a layer of
+    /// `fields`) on this opening, so no earlier extent stands in: whether it did. A failed measure
+    /// of another query or opening leaves the current one.
+    pub fn forget_shown(&mut self, m: &ShownMeasure, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        let now = self.measures_now(m, query, fields);
+        if now {
+            self.shown = None;
+        }
+        now
+    }
+
+    /// When a crowded view with `query` (on a layer of `fields`) can leave matches out, the
+    /// source's feature count (`None` when it doesn't say), the most a view reads, and how much of
+    /// the query the source applies as it reads ([`FeatureSource::narrowed`]; `None` for none of
+    /// it, and with all of it a view is a sample of the matches). That is when the
+    /// view isn't walked with it (GeoJSON or LiDAR read in place, a file by its web address, a
+    /// database, or a query using a row number), and the source holds more features than a view
+    /// reads, doesn't say how many, or the view read now is already a sample (of more bytes than a
+    /// view holds). `None` until open.
+    pub fn query_sample(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<(Option<u64>, usize, Option<Applied>)> {
         let h = self.handle.as_ref()?;
         let most = self.view_limit();
         let count = h.info().count;
         let query = Query { text: query.to_string(), fields: fields.to_vec(), env: Default::default() };
         let crowded = count.is_none_or(|c| c > most as u64) || self.sampled().is_some();
-        (window::walked(h.as_ref(), &query).is_none() && crowded).then_some((count, most))
+        (crowded && window::walked(h.as_ref(), &query).is_none()).then(|| (count, most, window::narrows(h.as_ref(), &query)))
     }
 
     pub fn info(&self) -> Option<&SourceInfo> {
@@ -2272,6 +2385,96 @@ impl SourceLayer {
         handles && openings && self.path == other.path && self.table == other.table
     }
 
+    /// Whether `other` (this source in another version of the project, before or after an Undo)
+    /// reads what this one reads: the same opening ([`SourceLayer::same_opening`]) with the same
+    /// settings. Its definition query isn't one of them: a view's rows are filtered by the query
+    /// as it is drawn, and a source given another one takes it as when it is changed
+    /// ([`SourceLayer::set_query`]).
+    pub fn reads_as(&self, other: &SourceLayer) -> bool {
+        // Every field named, so a new setting is compared here or said to be the view's own.
+        let SourceLayer {
+            path: _,
+            file_name,
+            table: _,
+            shapefile_crs,
+            lidar_crs,
+            dbf_encoding,
+            columns,
+            embedded,
+            handle: _,
+            conversion_info: _,
+            conversion_fallback: _,
+            conversion_notes_unsaid: _,
+            unread_dates: _,
+            rounded_dates: _,
+            unread_dates_said: _,
+            rounded_dates_said: _,
+            null_text: _,
+            null_text_said: _,
+            not_utf8: _,
+            not_utf8_in: _,
+            not_utf8_said: _,
+            read_notes: _,
+            read_note_kinds: _,
+            window: _,
+            row_order: _,
+            row_order_refused: _,
+            render_lod: _,
+            render_view: _,
+            render_projection: _,
+            render_drawn: _,
+            pending: _,
+            projection: _,
+            ready_cache: _,
+            byte_budget: _,
+            estimated_row_bytes: _,
+            full_read: _,
+            saved_selection: _,
+            grids: _,
+            window_fields: _,
+            query: _,
+            opening: _,
+            error: _,
+            schema_refused: _,
+            error_said: _,
+            login: _,
+            reconnect_required,
+            limit,
+            reads: _,
+            display_read_said: _,
+            noted_window: _,
+            recovered: _,
+            shared: _,
+            area_counts: _,
+            area_features: _,
+            shown: _,
+            gdal,
+            duckdb,
+            postgis,
+            mysql,
+            sqlserver,
+        } = self;
+        let embedded_same = match (embedded, &other.embedded) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.same_opening(other)
+            && embedded_same
+            && *file_name == other.file_name
+            && *shapefile_crs == other.shapefile_crs
+            && *lidar_crs == other.lidar_crs
+            && *dbf_encoding == other.dbf_encoding
+            && *columns == other.columns
+            && *reconnect_required == other.reconnect_required
+            && *limit == other.limit
+            && *gdal == other.gdal
+            && *duckdb == other.duckdb
+            && *postgis == other.postgis
+            && *mysql == other.mysql
+            && *sqlserver == other.sqlserver
+    }
+
     /// On a copy made to be drawn elsewhere: leaves to the layer it was copied from what that one
     /// had still to say, so [`SourceLayer::take_noted`] gives back only what the copy's own reads
     /// noted, and nothing the layer has said or got over since.
@@ -2392,6 +2595,8 @@ impl SourceLayer {
         self.render_view = Default::default();
         self.render_projection = Default::default();
         self.render_drawn = Default::default();
+        // Its contents may have changed (edits saved): what was measured is measured again.
+        self.shown = None;
         self.reset_window();
     }
 
@@ -2408,13 +2613,18 @@ impl SourceLayer {
         let text = text.map(str::trim).filter(|t| !t.is_empty());
         let page = env.page.as_ref().filter(|_| text.is_some_and(rustgis_data::query::reads_series_page));
         if self.query.as_ref().map(|q| (q.text.as_str(), q.fields.as_slice(), q.env.page.as_ref())) != text.map(|t| (t, fields, page)) {
-            let reread = self.handle.as_ref().is_some_and(|h| h.visits_chunks())
-                || [text, self.query.as_ref().map(|q| q.text.as_str())].into_iter().flatten().any(rustgis_data::query::reads_row_number);
-            self.query = text.map(|t| Query {
+            let new = text.map(|t| Query {
                 text: t.to_string(),
                 fields: fields.to_vec(),
                 env: rustgis_data::query::Env { page: page.cloned(), ..Default::default() },
             });
+            // A source that applies the query as it reads reads other rows for another one.
+            let narrowed =
+                |h: &Arc<dyn FeatureSource>| [&new, &self.query].into_iter().flatten().any(|q| window::narrows(h.as_ref(), q).is_some());
+            let numbered =
+                [text, self.query.as_ref().map(|q| q.text.as_str())].into_iter().flatten().any(rustgis_data::query::reads_row_number);
+            let reread = self.handle.as_ref().is_some_and(|h| h.visits_chunks() || narrowed(h)) || numbered;
+            self.query = new;
             // Row numbering also needs a fresh window to verify its order or report a refusal.
             if reread {
                 self.reread();
@@ -2591,7 +2801,8 @@ impl SourceLayer {
                 Err(e) => {
                     self.saved_selection.clear();
                     self.error = Some(format!("couldn't start reading the layer: {e}"));
-                    self.window = Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own });
+                    self.window =
+                        Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own });
                 }
             }
             return;
@@ -2612,8 +2823,8 @@ impl SourceLayer {
                     self.pending = None;
                     self.estimated_row_bytes = cache.mean_bytes;
                     let (extent, own) = (p.extent, p.own);
-                    let (kept, filtered, whole) = (b.features.len(), cache.filtered, cache.whole);
-                    let w = Window { extent, complete: b.complete, whole, matched: b.matched, kept, filtered, own };
+                    let (kept, filtered, narrowed, whole) = (b.features.len(), cache.filtered, cache.narrowed, cache.whole);
+                    let w = Window { extent, complete: b.complete, whole, matched: b.matched, kept, filtered, narrowed, own };
                     self.row_order = cache.row_order;
                     self.row_order_refused = cache.row_order_refused;
                     self.ready_cache = Some(cache);
@@ -2633,7 +2844,8 @@ impl SourceLayer {
                     self.error = Some(e.clone());
                     // Not read again until the view moves past it.
                     let (extent, own) = (p.extent, p.own);
-                    self.window = Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own });
+                    self.window =
+                        Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own });
                     return Polled::Failed(e);
                 }
                 None if block && cfg!(not(target_arch = "wasm32")) && start.elapsed() < web_time::Duration::from_secs(60) => {
@@ -2675,6 +2887,12 @@ impl SourceLayer {
     /// counts matches rather than every feature in view.
     pub fn sampled_matches(&self) -> bool {
         self.window.as_ref().is_some_and(|w| w.filtered)
+    }
+
+    /// How much of the definition query the view read's source applied, when it applied some, so
+    /// [`SourceLayer::sampled`] counts the rows it kept.
+    pub fn sampled_narrowed(&self) -> Option<Applied> {
+        self.window.as_ref().and_then(|w| w.narrowed)
     }
 }
 
@@ -2807,6 +3025,7 @@ impl SourceLayer {
             grids: _,
             window_fields: _,
             query: _,
+            shown: _,
             opening: _,
             error: _,
             schema_refused: _,
@@ -2923,7 +3142,8 @@ mod tests {
         let mut copy = live.clone();
         copy.area_counts = ambiguous();
         let extent = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
-        let window = super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own: None };
+        let window =
+            super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own: None };
         (copy.window, copy.reads) = (Some(window), 1);
         assert!(live.take_noted(&mut copy, true));
         (copy.window, copy.reads) = (None, 2);
@@ -2960,7 +3180,7 @@ mod tests {
 
     fn a_window(west: f64) -> super::Window {
         let extent = rustgis_geom::Extent::new(west, 0.0, west + 1.0, 1.0);
-        super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own: None }
+        super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own: None }
     }
 
     /// Whether the layer, holding `window` as its read `reads`, looks at it.
@@ -3287,7 +3507,7 @@ mod tests {
         // first's counts.
         let mut apart = Tally::default();
         let own = Some(Extent::new(0.0, 0.0, 1.0, 1.0));
-        let first = super::Window { extent: a, complete: true, whole: true, matched: 1, kept: 1, filtered: false, own };
+        let first = super::Window { extent: a, complete: true, whole: true, matched: 1, kept: 1, filtered: false, narrowed: None, own };
         let second = super::Window { own: Some(Extent::new(5.0, 5.0, 6.0, 6.0)), ..first };
         apart.saw(&first, &[1]);
         apart.saw(&second, &[0]);
