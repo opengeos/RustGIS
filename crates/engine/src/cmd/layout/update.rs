@@ -476,7 +476,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     if gives(p, "color") && matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
         return Err(NORTH_ARROW_NO_COLOR.into());
     }
-    if gives(p, "svg") && !matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
+    if p.get("svg").is_some() && !matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
         return Err("only a north arrow takes an svg".into());
     }
     if gives(p, "outline") && matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
@@ -762,9 +762,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let new_picture = match kind_now {
         Some(ElementKind::Picture { .. }) => picture_given(p)?,
         // A north arrow takes a file (`path`) for its SVG, never an image.
-        _ if gives_picture(p) && !(matches!(kind_now, Some(ElementKind::NorthArrow { .. })) && !gives(p, "image")) => {
-            return Err(ONLY_PICTURE_FILE.into());
+        Some(ElementKind::NorthArrow { .. }) if gives(p, "image") => {
+            return Err("a north arrow takes an svg or a path, not an image".into());
         }
+        Some(ElementKind::NorthArrow { .. }) => None,
+        _ if gives_picture(p) => return Err(ONLY_PICTURE_FILE.into()),
         _ => None,
     };
     let unremembered = new_picture.as_ref().is_some_and(|g| g.unremembered);

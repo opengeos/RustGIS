@@ -429,7 +429,8 @@ saved `layout.update` doesn't, for the reason given for a north arrow's font.
 Projects with a layout north arrow drawn from an SVG (`svg` on a north arrow) require
 `layout-north-arrow-svg`, so an older reader refuses them instead of drawing the built-in arrow and
 saving it again without the SVG (#4308). Saved commands require it as for a north arrow's font,
-and a saved `layout.update` doesn't, for the same reason.
+and so does a saved `layout.update` with an `svg` text; one with a `path` doesn't, since it doesn't
+say what kind of element it changes.
 
 Projects with a layout text whose halo is on (`halo.on` on a text) require `layout-text-halo`, so
 an older reader refuses them instead of drawing the text bare and saving it again without

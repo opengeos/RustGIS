@@ -2155,11 +2155,13 @@ fn adds_with_svg(params: &Value) -> bool {
 }
 
 /// A layout command that gives a north arrow an SVG (#4308), read as
-/// [`command_uses_north_arrow_font`] reads its font: a saved `layout.update` requires nothing, as
-/// it isn't told what kind of element it changes.
+/// [`command_uses_north_arrow_font`] reads its font, and a saved `layout.update` with an `svg`
+/// text too: only a north arrow takes one, and an older reader would apply the rest of its keys and
+/// leave the built-in arrow. A `path` doesn't say what kind of element it changes, so it requires nothing.
 fn command_uses_north_arrow_svg(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" => adds_with_svg(params),
+        "layout.update" => params.get("svg").and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty()),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"svg"], north_arrows_with_svg),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_north_arrow_svg)),
         _ => false,
@@ -6595,6 +6597,10 @@ mod tests {
             ("layout.addElement", json!({"kind": "northArrow", "path": "n.svg"}), true),
             ("layout.addElement", json!({"kind": "northArrow", "svg": null}), false),
             ("layout.addElement", json!({"kind": "northArrow"}), false),
+            ("layout.update", json!({"element": 2, "svg": "<svg/>", "x": 20}), true),
+            ("layout.update", json!({"element": 2, "svg": null}), false),
+            ("layout.update", json!({"element": 2, "svg": " "}), false),
+            ("layout.update", json!({"element": 2, "x": 20}), false),
         ] {
             let step = [ModelStep { tool: id.into(), params: params.clone() }];
             assert_eq!(model_capabilities(&step, None).contains(&"layout-north-arrow-svg"), required, "{id} {params}");

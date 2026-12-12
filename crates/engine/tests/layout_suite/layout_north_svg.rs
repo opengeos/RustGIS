@@ -90,6 +90,17 @@ fn an_svg_given_to_another_element_is_refused_not_ignored() {
     map_layout(&mut s);
     let id = s.run("layout.addElement", &json!({"kind": "scaleBar"})).unwrap()["element"].as_u64().unwrap();
     refused(&mut s, id, json!({"svg": SQUARE}), "only a north arrow takes an svg");
+    refused(&mut s, id, json!({"svg": null}), "only a north arrow takes an svg");
+}
+
+#[test]
+fn a_locked_north_arrow_keeps_its_svg_when_told_null() {
+    let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
+    s.run("layout.update", &json!({"element": id, "locked": true})).unwrap();
+    refused(&mut s, id, json!({"svg": null}), "locked");
+    assert_eq!(saved(&s, id)["svg"], json!(SQUARE));
+    s.run("layout.update", &json!({"element": id, "svg": null, "locked": false})).unwrap();
+    assert!(saved(&s, id).get("svg").is_none());
 }
 
 #[test]
@@ -106,8 +117,8 @@ fn a_null_svg_beside_a_path_gives_the_path() {
 #[test]
 fn an_image_given_to_a_north_arrow_is_refused_not_ignored() {
     let (mut s, id) = arrowed(json!({})).unwrap();
-    refused(&mut s, id, json!({"image": "AAAA"}), "only pictures take an image or a path");
-    refused(&mut s, id, json!({"svg": SQUARE, "image": "AAAA"}), "only pictures take an image or a path");
+    refused(&mut s, id, json!({"image": "AAAA"}), "a north arrow takes an svg or a path, not an image");
+    refused(&mut s, id, json!({"svg": SQUARE, "image": "AAAA"}), "a north arrow takes an svg or a path, not an image");
 }
 
 #[test]

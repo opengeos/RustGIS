@@ -985,6 +985,7 @@ impl ElementKind {
                 ElementKind::Text { .. } | ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. } | ElementKind::Legend { .. }
             ) && matches!(key, "haloColor" | "haloWidth"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
+            || (matches!(self, ElementKind::NorthArrow { .. }) && key == "svg")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
             || (matches!(self, ElementKind::Legend { .. })
                 && matches!(
