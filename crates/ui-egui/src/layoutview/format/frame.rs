@@ -484,7 +484,9 @@ pub(super) fn frame_sections(
         egui::CollapsingHeader::new(tl!("Grid")).id_salt(("frame_grid", id)).default_open(!grids.is_empty()).show(ui, |ui| {
             // The first grid's changes are sent as a frame's only grid's always were, without "index".
             let set = |app: &mut RustGisApp, n: usize, mut g: Value| {
-                if let Some(options) = g.as_object_mut().filter(|_| n > 0) {
+                if n > 0 {
+                    // A later grid is named: without a place the change would land on the first.
+                    let Some(options) = g.as_object_mut() else { return };
                     options.insert("index".into(), n.into());
                 }
                 update(app, json!({"grid": g}));
