@@ -110,6 +110,13 @@ jobs:
               sed 's/^/- `/; s/$/`/' "flaky-$RUNNER.txt"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+      # A warning for each test that took 5 s or longer, so the slowest don't grow unnoticed: they
+      # set how long the tests take, and the merge queue waits for them. Linux only, as its times
+      # are the ones compared.
+      - name: Slow tests
+        if: ${{ !cancelled() && inputs.packages != 'none' && matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        run: .github/scripts/slow-tests.sh 5 target/nextest/ci/junit.xml
       # ci.yml's `flaky` job reads these on a push to main. The nightly run and pull requests only
       # show the summary.
       - name: Keep the flaky tests' names
