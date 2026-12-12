@@ -5,17 +5,18 @@ use rustgis_map::layout::{TextFill, TextOutline};
 
 const MAGENTA: Rgba = Rgba::rgb(255, 0, 255);
 
-/// A 60 × 40 mm white page with a black 40 pt "H", outlined in magenta `width` points wide when
-/// given, filled as `fill`.
+/// A 60 × 40 mm white page with a black 80 pt "H", outlined in magenta `width` points wide when
+/// given, filled as `fill`. At 80 points its stems are wide enough to have an inside in the
+/// built-in face, the lightest a test may draw in.
 fn page(outline: Option<f64>, fill: TextFill) -> Layout {
     let mut l = Layout::new("Outline", 60.0, 40.0);
     l.paper = Some(Rgba::rgb(255, 255, 255));
-    let mut kind = ElementKind::text("H", 40.0, Rgba::rgb(0, 0, 0), true);
+    let mut kind = ElementKind::text("H", 80.0, Rgba::rgb(0, 0, 0), true);
     if let ElementKind::Text { outline: o, fill: f, .. } = &mut kind {
         *o = outline.map(|width| TextOutline::new(MAGENTA, width));
         *f = fill;
     }
-    l.add("Title", (10.0, 5.0, 45.0, 30.0), kind);
+    l.add("Title", (5.0, 2.0, 50.0, 36.0), kind);
     l
 }
 

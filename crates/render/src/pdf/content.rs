@@ -277,10 +277,13 @@ impl Writer<'_, '_> {
         }
         // An outline (#3459): in an embedded face, the text's own stroke (rendering mode 2, or 1
         // without its fill), so it stays text; in outlines, its glyphs' outlines stroked over the
-        // text, or alone without its fill.
+        // text, or alone without its fill. A translucent outline over a fill is stroked apart over
+        // the text in an embedded face too: mode 2 paints the fill and the stroke as one knockout
+        // group, so the stroke's inner half would show the page through it, not the fill as a
+        // PNG composites it.
         let outline = run.drawn_outline();
         if let Some(o) = outline
-            && !self.fonts.is_real(run.font)
+            && (!self.fonts.is_real(run.font) || (o.fill && o.color.alpha() < 1.0))
         {
             let Some(path) = run.outline() else { return };
             if o.fill {

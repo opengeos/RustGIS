@@ -1244,10 +1244,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         || (is_legend && ["titleBold", "titleColor", "titleSizeFactor"].iter().any(|k| p.get(*k).is_some()))
     {
         say_text_fit(s, li, id, true);
-    } else if given(&["x", "y", "rotation", "valign"]) || p.get("anchor").is_some() {
+    } else if given(&["x", "y", "rotation", "valign", "outline"]) || p.get("anchor").is_some() {
         // A move, a turn or a block alignment changes no line a text breaks into, but can take its
         // ink past the page's edge (#2703); a scale bar's labels move with it (#2581). An anchor,
-        // given or taken away with `null`, moves where the page draws it (#3925).
+        // given or taken away with `null`, moves where the page draws it (#3925). A text's wider
+        // outline reaches further past its letters (#3459).
         say_text_fit(s, li, id, false);
     }
     say_fit_unread(s, li, id, p);

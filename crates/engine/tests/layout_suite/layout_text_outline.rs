@@ -266,3 +266,26 @@ fn an_outlined_text_without_ink_says_the_lines_it_leaves_out() {
     let id = out["element"].as_u64().unwrap();
     assert_eq!(said(&mut s, "layout.update", json!({"element": id, "fill": "solid"})).1, 1);
 }
+
+/// An outline reaches half its width past its letters: a text whose letters end half a
+/// millimetre inside the page's edge runs off it with the widest outline, said when the outline
+/// is given and when the text is added with it.
+#[test]
+fn a_wide_outline_past_the_page_is_said() {
+    let mut s = world();
+    s.run("layout.new", &json!({"template": "blank", "width": 120, "height": 90})).unwrap();
+    let said = |s: &mut Session, cmd: &str, p: Value| {
+        s.notices.clear();
+        let out = s.run(cmd, &p).unwrap();
+        let n = s.notices.iter().filter(|n| n.text.contains("runs off the page")).count();
+        (out, n)
+    };
+    let edge = json!({"kind": "text", "text": "M", "x": 59.5, "y": 30, "w": 60, "h": 30, "size": 40, "align": "right"});
+    let (out, n) = said(&mut s, "layout.addElement", edge.clone());
+    assert_eq!(n, 0, "the letters alone stay on the page");
+    let id = out["element"].as_u64().unwrap();
+    assert_eq!(said(&mut s, "layout.update", json!({"element": id, "outline": {"color": "#000000", "width": 5}})).1, 1);
+    let mut outlined = edge;
+    outlined["outline"] = json!({"color": "#000000", "width": 5});
+    assert_eq!(said(&mut s, "layout.addElement", outlined).1, 1);
+}

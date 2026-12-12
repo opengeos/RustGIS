@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn an_outline_is_the_texts_own_stroke() {
         let font = face(|_| ());
-        let run = |fill: bool| GlyphRun {
+        let run = |fill: bool, a: u8| GlyphRun {
             font,
             size: 20.0,
             color: Color::BLACK,
@@ -420,17 +420,17 @@ mod tests {
             glyphs: "Rio".chars().zip(0..).map(|(ch, i)| Glyph { id: font.glyph_id(ch), x: 11.0 * i as f32, ch }).collect(),
             halo: None,
             decorative: false,
-            outline: Some(crate::vector::GlyphOutline { color: Color::from_rgba8(255, 0, 0, 128), width: 1.5, fill }),
+            outline: Some(crate::vector::GlyphOutline { color: Color::from_rgba8(255, 0, 0, a), width: 1.5, fill }),
         };
-        let page = |fill: bool| {
+        let page = |fill: bool, a: u8| {
             let mut d = Drawing::new(200.0, 100.0);
-            d.glyphs(run(fill));
+            d.glyphs(run(fill, a));
             Page::drawing(d, 100.0, 50.0)
         };
         let streams =
             |pdf: &[u8]| objects(pdf).into_iter().map(|o| String::from_utf8_lossy(&o.1).into_owned()).collect::<Vec<_>>().join("\n");
-        for (fill, mode) in [(true, "2 Tr\n"), (false, "1 Tr\n")] {
-            let (pdf, outlined) = write_with(&[page(fill)], "Outline", Options { text: Text::Fonts, ..Options::default() });
+        for (fill, a, mode) in [(true, 255, "2 Tr\n"), (false, 128, "1 Tr\n")] {
+            let (pdf, outlined) = write_with(&[page(fill, a)], "Outline", Options { text: Text::Fonts, ..Options::default() });
             assert!(outlined.is_empty());
             let content = streams(&pdf);
             let text = content.split("BT\n").nth(1).and_then(|t| t.split("ET\n").next()).unwrap_or_else(|| panic!("{content}"));
@@ -441,13 +441,20 @@ mod tests {
                 "{content}"
             );
             assert!(!content.contains("/Artifact") && content.matches("BT\n").count() == 1, "{content}");
-            let whole = String::from_utf8_lossy(&pdf);
-            assert!(whole.contains("/ca 1 /CA 0.501961"), "the outline's alpha alone: {whole}");
+            if a == 128 {
+                let whole = String::from_utf8_lossy(&pdf);
+                assert!(whole.contains("/ca 1 /CA 0.501961"), "the outline's alpha alone: {whole}");
+            }
         }
+        // A translucent outline over a fill: the letters filled as text, once, and the outline a
+        // path stroked over them, as a PNG composites it (mode 2 would knock the fill out under it).
+        let over = streams(&write_with(&[page(true, 128)], "Outline", Options { text: Text::Fonts, ..Options::default() }).0);
+        assert!(!over.contains(" Tr\n") && over.matches("BT\n").count() == 1 && over.contains("\nS\n"), "{over}");
+        assert!(!over.contains("/Artifact"), "{over}");
         // In outlines: a stroked path, over the letters set as text, or alone.
-        let filled = streams(&write_with(&[page(true)], "Outline", Options { text: Text::Outlines, ..Options::default() }).0);
+        let filled = streams(&write_with(&[page(true, 128)], "Outline", Options { text: Text::Outlines, ..Options::default() }).0);
         assert!(!filled.contains(" Tr\n") && filled.matches("BT\n").count() == 1 && filled.contains("\nS\n"), "{filled}");
-        let hollow = streams(&write_with(&[page(false)], "Outline", Options { text: Text::Outlines, ..Options::default() }).0);
+        let hollow = streams(&write_with(&[page(false, 128)], "Outline", Options { text: Text::Outlines, ..Options::default() }).0);
         assert!(!hollow.contains("BT\n") && hollow.contains("\nS\n"), "{hollow}");
     }
 

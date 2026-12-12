@@ -1074,6 +1074,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   for none) and `"fill": "solid"` or `"none"`. PDF keeps the outline as the text's own stroke, so it
   stays text that can be searched and copied, and SVG as the `<text>`'s stroke; in a PDF set in
   outlines, it is a path drawn over the letters, and letters without a fill are only that path. A
+  see-through outline over filled letters is a path drawn over them in either PDF, so it shows the
+  fill under it as the picture does; the letters stay text. A
   project with an outlined or unfilled text needs this release or a later one to open.
   **Vertical alignment** puts a text's block of lines at the **Top** of its box (the default, as
   texts always were), in its **Middle**, or at its **Bottom**, its last line on the box's lower
