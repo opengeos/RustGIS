@@ -418,6 +418,10 @@ fn scatter_refuses_an_extra_point_but_accepts_the_limit() {
     s.map_mut().add_dataset(ds);
     let p = json!({"layer":"Samples","form":"scatter","x":"n","y":"n"});
     assert!(s.run("info.chart", &p).unwrap_err().contains("In view"));
+    let mut view = p.clone();
+    view["scope"] = json!("view");
+    s.run("map.zoomToExtent", &json!({"extent":[-1,-1,1,1]})).unwrap();
+    assert!(s.run("info.chart", &view).unwrap_err().contains("zoom in"));
     s.run("layer.definitionQuery", &json!({"layer":"Samples","where":"n < 4096"})).unwrap();
     let result = s.run("info.chart", &p).unwrap();
     assert_eq!(result["form"], "scatter");

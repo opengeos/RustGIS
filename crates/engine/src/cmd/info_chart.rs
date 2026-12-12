@@ -1,5 +1,5 @@
-//! `info.chart`: one point per finite pair of numeric fields for scatter, or the bars of a chart of one layer for the Infographics pane (#3678), one per value
-//! of a field, counting its features or taking a statistic of a numeric field over them.
+//! `info.chart` reads a layer for the Infographics pane (#3678). Scatter plots keep each row's
+//! pair of numeric values together. Bars count features or aggregate a field by group.
 //!
 //! Its scope is given, never guessed: the whole layer, or only the features in view. Either way it
 //! reads the features the layer's definition query keeps, as the map draws them. The bars are a
@@ -162,43 +162,31 @@ fn gather_within(ds: &Dataset, t: &Target, tally_cap: Option<usize>) -> Result<D
         Ok(query) => (Some(query).filter(rustgis_data::rows::Query::is_filtered), None),
         Err(e) => (None, Some(e)),
     };
-    let kept: Option<Vec<bool>> = if query.is_none() && t.view.is_none() {
-        None
-    } else {
-        let env = rustgis_data::query::Env::default();
-        let mut kept = Vec::with_capacity(rows);
-        rustgis_data::progress::begin(rows);
-        for row in 0..rows {
-            if row % 1024 == 0 {
-                rustgis_data::progress::step((rows - row).min(1024)).map_err(|_| CANCELLED.to_string())?;
-            }
-            kept.push(
-                query.as_ref().is_none_or(|q| q.matches(ds, row, &env))
-                    && t.view.as_ref().is_none_or(|(view, _)| ds.features.geometry(row).is_some_and(|g| g.extent().intersects(view))),
-            );
-        }
-        Some(kept)
+    let env = rustgis_data::query::Env::default();
+    let in_scope = |row: usize| {
+        query.as_ref().is_none_or(|q| q.matches(ds, row, &env))
+            && t.view.as_ref().is_none_or(|(view, _)| ds.features.geometry(row).is_some_and(|g| g.extent().intersects(view)))
     };
-    let features = kept.as_ref().map_or(rows, |k| k.iter().filter(|k| **k).count());
     if let Some((x, y)) = &t.axes {
         let xi = ds.field_index(x).ok_or("missing X field")?;
         let yi = ds.field_index(y).ok_or("missing Y field")?;
         // Bound both the JSON reply and the work to paint it on each frame.
         const LIMIT: usize = 4096;
         let mut points = Vec::new();
-        let mut skipped = 0;
+        let mut skipped = 0usize;
         rustgis_data::progress::begin(rows);
         for row in 0..rows {
             if row % 1024 == 0 {
                 rustgis_data::progress::step((rows - row).min(1024)).map_err(|_| CANCELLED.to_string())?;
             }
-            if kept.as_ref().is_some_and(|k| k.get(row) != Some(&true)) {
+            if !in_scope(row) {
                 continue;
             }
             let number = |i| ds.value(row, i).as_f64().filter(|v| v.is_finite());
             if let (Some(a), Some(b)) = (number(xi), number(yi)) {
                 if points.len() >= LIMIT {
-                    return Err(format!("Scatter chart exceeds {LIMIT} points. Filter the layer or choose In view."));
+                    let action = if t.view.is_some() { "zoom in" } else { "choose In view" };
+                    return Err(format!("Scatter chart exceeds {LIMIT} points. Filter the layer or {action}."));
                 }
                 points.push(json!([a, b]));
             } else {
@@ -212,11 +200,26 @@ fn gather_within(ds: &Dataset, t: &Target, tally_cap: Option<usize>) -> Result<D
                 format!("{}: {skipped} features without a finite pair in '{x}' and '{y}' left out of the chart", t.layer),
             ));
         }
+        let features = points.len() + skipped;
         let mut answer = json!({"layer":t.layer,"layerId":t.id,"form":"scatter","x":x,"y":y,"features":features,"skipped":skipped,
             "scope":if t.view.is_some() {"view"} else {"layer"}, "extent":t.view.as_ref().map(|(_,e)| [e.min_x,e.min_y,e.max_x,e.max_y])});
         answer["points"] = Value::Array(points);
         return Ok(Done { answer, notices, query_error });
     }
+    let kept: Option<Vec<bool>> = if query.is_none() && t.view.is_none() {
+        None
+    } else {
+        let mut kept = Vec::with_capacity(rows);
+        rustgis_data::progress::begin(rows);
+        for row in 0..rows {
+            if row % 1024 == 0 {
+                rustgis_data::progress::step((rows - row).min(1024)).map_err(|_| CANCELLED.to_string())?;
+            }
+            kept.push(in_scope(row));
+        }
+        Some(kept)
+    };
+    let features = kept.as_ref().map_or(rows, |k| k.iter().filter(|k| **k).count());
     // A count reads no number: its field is only looked up, so the group's own stands in.
     let field = t.field.as_deref().unwrap_or(&t.group);
     // The fields were checked against these rows, so no bars is a read stopped by Cancel.

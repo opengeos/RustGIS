@@ -428,10 +428,11 @@ fn scatter(ui: &mut Ui, t: &Tokens, answer: &Value, x: &str, y: &str) {
             ((v * 0.5 - lo * 0.5) / (hi * 0.5 - lo * 0.5)) as f32
         }
     };
-    ui.small(format!("Y · {y}"));
+    ui.small(crate::i18n::fmt("Y · {field}", &[("field", y)]));
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 124.0), Sense::hover());
     let plot = egui::Rect::from_min_max(rect.min + vec2(36.0, 7.0), rect.max - vec2(15.0, 18.0));
     if !plot.is_positive() {
+        ui.small(crate::i18n::fmt("X · {field}", &[("field", x)]));
         return;
     }
     let paint = ui.painter();
@@ -468,7 +469,7 @@ fn scatter(ui: &mut Ui, t: &Tokens, answer: &Value, x: &str, y: &str) {
             t.accent,
         );
     }
-    ui.small(format!("X · {x}"));
+    ui.small(crate::i18n::fmt("X · {field}", &[("field", x)]));
 }
 
 /// On the overview's card of layer `id`: **Chart this layer…**, and the form it opens there to
