@@ -1378,10 +1378,10 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// Two layouts drawn in one export (a report) each say their SVG arrow is a picture, though
-    /// their arrows share an id: the notice names its layout.
+    /// Two layouts drawn in one export (a report) say their SVG arrows are pictures in one notice
+    /// that counts them and names each with its layout, though the arrows share an id.
     #[test]
-    fn two_layouts_with_svg_arrows_of_one_id_each_say_they_are_pictures() {
+    fn two_layouts_with_svg_arrows_of_one_id_say_they_are_pictures_in_one_notice() {
         let svg: std::sync::Arc<str> =
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M5 0 L10 9 L0 9 Z"/></svg>"#.into();
         let mut layouts = Vec::new();
@@ -1401,10 +1401,8 @@ mod tests {
             }
         });
         let texts: Vec<&str> = said.notices.iter().map(|n| n.text.as_str()).filter(|t| t.contains("as a picture")).collect();
-        assert_eq!(texts.len(), 2, "{texts:?}");
-        assert!(
-            texts.iter().any(|t| t.contains("in layout 'First'")) && texts.iter().any(|t| t.contains("in layout 'Second'")),
-            "{texts:?}"
-        );
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].starts_with("2 north-arrow SVG(s)"), "{texts:?}");
+        assert!(texts[0].contains("in layout 'First'") && texts[0].contains("in layout 'Second'"), "{texts:?}");
     }
 }
