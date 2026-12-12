@@ -517,3 +517,15 @@ fn an_image_given_with_a_path_is_refused_before_the_file_is_read() {
     refused(&mut s, id, json!({"image": "x", "path": "/nonexistent/folder/arrow.svg"}), "not an image");
     refused(&mut s, id, json!({"image": "x"}), "not an image");
 }
+
+/// Two colours an SVG takes only in part are said in one notice, as two it takes not at all are (#4308).
+#[test]
+fn colours_taken_only_in_part_are_said_in_one_notice() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="9" height="9" fill-opacity="param(fill-opacity) 1" stroke-opacity="param(outline-opacity) 1"/></svg>"#;
+    let (mut s, id) = arrowed(json!({"svg": svg})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "fill": "#ff000080", "outline": "#11223380"})).unwrap();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("only its opacity")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("fill's colour isn't applied") && said[0].contains("outline's colour isn't applied"), "{said:?}");
+}

@@ -379,7 +379,7 @@ A layout picture was drawn as a grey box because it has no image, or its image c
 **Where you see it:** the layout view, and every export of a layout or a report, name the pictures
 drawn as a grey box, with their layout's name in a report and their file's name when they keep one.
 
-**What to do:** Read the picture from its file again with layout.update and path (in the app, Choose File in the Format pane), or give it an image that is not damaged or too large.
+**What to do:** Read the picture from its file again with layout.update and path (in the app, Choose File in the Format pane, and on the command line; in the browser, give it an image), or give it an image that is not damaged or too large.
 
 ### `dropped.north-svg` { #dropped.north-svg }
 

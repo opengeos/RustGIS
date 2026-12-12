@@ -100,8 +100,8 @@ pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: us
         let missing = if missing.is_empty() { last } else { format!("{} or {last}", missing.join(", ")) };
         s.notify(format!("{title}: {} {} applied: the SVG has no {missing} to set", bare.join(", "), verb(bare.len())), false);
     }
-    for part in partly {
-        s.notify(format!("{title}: {part}"), false);
+    if !partly.is_empty() {
+        s.notify(format!("{title}: {}", partly.join("; ")), false);
     }
 }
 

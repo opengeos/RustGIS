@@ -303,7 +303,7 @@ loss_codes! {
         "dropped.picture",
         Dropped,
         "A layout picture was drawn as a grey box because it has no image, or its image can't be drawn: it is damaged, or too large to decode.",
-        "Read the picture from its file again with layout.update and path (in the app, Choose File in the Format pane), or give it an image that is not damaged or too large.",
+        "Read the picture from its file again with layout.update and path (in the app, Choose File in the Format pane, and on the command line; in the browser, give it an image), or give it an image that is not damaged or too large.",
     ),
     DroppedNorthSvg => (
         "dropped.north-svg",
